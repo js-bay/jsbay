@@ -106,8 +106,7 @@ test "LinePack: non-uniform distribution and strict binary search correctness" {
     var builder = LinePack.Builder.init(64);
     defer builder.deinit(alloc);
 
-    // Non-uniform checkpoint insertions:
-    // PC 0, PC 65, PC 500 (huge gap), PC 570, PC 1200
+    // Non-uniform checkpoint insertions across PC 0, 65, 500, 570, and 1200.
     try builder.maybeAddCheckpoint(alloc, 0, 1, 1, 0);
     try builder.maybeAddCheckpoint(alloc, 65, 5, 1, 10);
     try builder.maybeAddCheckpoint(alloc, 500, 20, 1, 50);

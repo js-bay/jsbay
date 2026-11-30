@@ -1,7 +1,6 @@
 //! Compact Bit-Matrix Dispatcher and Router.
 //!
-//! Uses single-cycle hardware count-trailing-zeros instructions to route events
-//! and listeners across bit-sets without branch cascades.
+//! Uses hardware count-trailing-zeros instructions to route events and listeners across bit-sets without branch cascades.
 
 const std = @import("std");
 const debug_gate = @import("debug_gate");
