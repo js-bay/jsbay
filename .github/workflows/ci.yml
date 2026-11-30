@@ -94,7 +94,12 @@ jobs:
       - name: Lint workflows (actionlint)
         run: |
           set -euo pipefail
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          source="$RUNNER_TEMP/actionlint"
+          git init "$source"
+          git -C "$source" remote add origin https://github.com/vvoland/actionlint.git
+          git -C "$source" fetch --depth=1 origin 644076a59742c2d1540ebd4686eab3c308f0e562
+          git -C "$source" checkout --detach FETCH_HEAD
+          go build -C "$source" -o "$(go env GOPATH)/bin/actionlint" ./cmd/actionlint
           "$(go env GOPATH)/bin/actionlint" -color=false
 
       - name: Test repository tools
