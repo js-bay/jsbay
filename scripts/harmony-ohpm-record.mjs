@@ -10,8 +10,8 @@ function runGh(args) {
     try {
       return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (error) {
-      const detail = `${error.message}\n${error.stderr?.toString() ?? ''}`;
-      const retryable = /(?:HTTP\s*)?(?:429|500|502|503|504)\b|rate limit|secondary rate|ECONNRESET|ETIMEDOUT|connection reset|TLS handshake timeout/i.test(detail);
+      const detail = error.stderr?.toString() ?? '';
+      const retryable = /(?:^|[^0-9])(?:HTTP\s+)?(?:500|502|503|504)(?:\b|$)|ECONNRESET|ETIMEDOUT|connection reset|TLS handshake timeout|socket hang up|EAI_AGAIN/i.test(detail);
       if (!retryable || attempt === 2) {
         if (error.stderr) process.stderr.write(error.stderr);
         throw error;

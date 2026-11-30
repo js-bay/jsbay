@@ -95,8 +95,10 @@ jobs:
         run: |
           set -euo pipefail
           source="$RUNNER_TEMP/actionlint"
-          git clone --filter=blob:none --no-checkout https://github.com/vvoland/actionlint.git "$source"
-          git -C "$source" checkout --detach 644076a59742c2d1540ebd4686eab3c308f0e562
+          git init "$source"
+          git -C "$source" remote add origin https://github.com/vvoland/actionlint.git
+          git -C "$source" fetch --depth=1 origin 644076a59742c2d1540ebd4686eab3c308f0e562
+          git -C "$source" checkout --detach FETCH_HEAD
           go build -C "$source" -o "$(go env GOPATH)/bin/actionlint" ./cmd/actionlint
           "$(go env GOPATH)/bin/actionlint" -color=false
 

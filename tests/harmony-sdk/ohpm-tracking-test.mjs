@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createSubmissionState, renderIssueState, renderIssueTitle } from '../../scripts/harmony-ohpm-state.mjs';
-import { selectTrackingIssues, selectVerifiedIssues, selectRecordCandidates, trackingSlot, untrackedReleasePackages, registryIntegrity } from '../../scripts/harmony-ohpm-monitor.mjs';
+import { selectTrackingIssues, selectVerifiedIssues, selectRecordCandidates, selectRecordMatrix, trackingSlot, untrackedReleasePackages, registryIntegrity } from '../../scripts/harmony-ohpm-monitor.mjs';
+import { discoverCandidates, parseIssueEventPages, readIssueEvents } from '../../scripts/harmony-ohpm-discover.mjs';
 
 function issue(number, version, backend, status) {
   const state = createSubmissionState({ version, backend, releaseTag: `v${version}`, releaseId: '12', sourceSha: 'a'.repeat(40), assetName: `jsbay-${version}-harmony-${backend}-arm64-v8a.har`, sha256: 'b'.repeat(64), sha512: 'c'.repeat(128) }, { runId: '1', time: '2026-01-01T00:00:00Z' });
@@ -33,10 +34,7 @@ assert.deepEqual(selectTrackingIssues([...input, verifiedIssue]), [
   { issue: 3, version: '1.0.2', backend: 'quickjs' },
 ]);
 assert.deepEqual(selectVerifiedIssues([...input, verifiedIssue, previouslyLabeled]), [{ issue: 9, version: '1.0.3', backend: 'quickjs_ng' }]);
-const discovery = JSON.parse(execFileSync(process.execPath, [resolve('scripts/harmony-ohpm-monitor.mjs'), 'discover'], {
-  encoding: 'utf8',
-  input: JSON.stringify([...input.slice(0, 3), verifiedIssue, previouslyLabeled]),
-}));
+const discovery = discoverCandidates([...input.slice(0, 3), verifiedIssue, previouslyLabeled], () => [], 0);
 assert.deepEqual(discovery.include, [
   { issue: 1, version: '1.0.0', backend: 'quickjs' },
   { issue: 2, version: '1.0.1', backend: 'quickjs_ng' },
@@ -61,6 +59,42 @@ assert.equal(new Set(recordBatches.flat().filter(({ mode }) => mode === 'verify'
 assert.equal(new Set(recordBatches.flat().filter(({ mode }) => mode === 'recover').map(({ issue: number }) => number)).size, 900);
 assert.equal(selectRecordCandidates(recordPending.slice(0, 12), [], 0).length, 12);
 assert.equal(selectRecordCandidates([], recordRecovery, 0).length, 256);
+const inventory = ['harmony-proof-1'];
+const recordMatrix = selectRecordMatrix(selectRecordCandidates(recordPending.slice(0, 2), recordRecovery.slice(0, 2), 0), inventory);
+assert.deepEqual(recordMatrix.map(({ issue: number }) => number), [1, 901, 902]);
+assert(recordMatrix.length <= 256);
+const trackingWorkflow = readFileSync(resolve('.github/workflows/harmony-ohpm-monitor.yml'), 'utf8');
+const publishWorkflow = readFileSync(resolve('.github/workflows/harmony-ohpm-publish.yml'), 'utf8');
+assert.doesNotMatch(trackingWorkflow.slice(0, trackingWorkflow.indexOf('jobs:')), /concurrency:/);
+assert.match(trackingWorkflow, /group: harmony-ohpm-\$\{\{ matrix\.version \}\}-\$\{\{ matrix\.backend \}\}\n\s+queue: max/);
+assert.match(publishWorkflow, /group: harmony-ohpm-\$\{\{ inputs\.version \}\}-\$\{\{ inputs\.backend \}\}\n\s+queue: max/);
+assert.match(trackingWorkflow, /matrix:\n\s+include: \$\{\{ fromJSON\(needs\.proof-artifacts\.outputs\.records\) \}\}/);
+const proofJob = trackingWorkflow.split('  proof-artifacts:\n')[1].split('  record:\n')[0];
+assert.match(proofJob, /needs\.discover\.outputs\.records_count != '0'/);
+assert.match(proofJob, /permissions:\n\s+actions: read\n\s+contents: read/);
+assert.match(proofJob, /uses: actions\/checkout@v7\n\s+with:\n\s+persist-credentials: false/);
+const reopenedPending = issue(1901, '9.0.1', 'quickjs', 'submitted');
+const reopenedRecovery = issue(1902, '9.0.2', 'quickjs_ng', 'install-verified');
+const activePending = issue(1903, '9.0.3', 'quickjs', 'submitted');
+const activeRecovery = issue(1904, '9.0.4', 'quickjs_ng', 'install-verified');
+const reopenedDiscovery = discoverCandidates([reopenedPending, reopenedRecovery, activePending, activeRecovery], (number) => {
+  if (number === 1901 || number === 1902) return parseIssueEventPages([[{ event: 'assigned' }], [{ event: 'reopened' }]], number);
+  return parseIssueEventPages([[]], number);
+}, 0);
+assert.deepEqual(reopenedDiscovery.reopened, [1901, 1902]);
+assert.deepEqual(reopenedDiscovery.include.map(({ issue: number }) => number), [1903]);
+assert.deepEqual(reopenedDiscovery.recovery.map(({ issue: number }) => number), [1904]);
+assert.deepEqual(parseIssueEventPages([[{ event: 'assigned' }], [{ event: 'reopened' }]], 1901), [{ event: 'assigned' }, { event: 'reopened' }]);
+let eventRequest;
+assert.deepEqual(readIssueEvents(1901, 'example/jsbay', (program, args) => {
+  eventRequest = { program, args };
+  return JSON.stringify([[{ event: 'assigned' }], [{ event: 'reopened' }]]);
+}), [{ event: 'assigned' }, { event: 'reopened' }]);
+assert.equal(eventRequest.program, 'gh');
+assert.deepEqual(eventRequest.args, ['api', '--paginate', '--slurp', 'repos/example/jsbay/issues/1901/events?per_page=100']);
+assert.throws(() => readIssueEvents(1901, 'example/jsbay', () => { throw new Error('events unavailable'); }), /events unavailable/);
+assert.throws(() => parseIssueEventPages([{ event: 'reopened' }], 1901), /Invalid event history/);
+assert.throws(() => discoverCandidates([reopenedPending], () => { throw new Error('events unavailable'); }, 0), /events unavailable/);
 const many = Array.from({ length: 300 }, (_, i) => issue(i + 10, `1.0.${i}`, 'quickjs', 'submitted'));
 const first = selectTrackingIssues(many, 0);
 const second = selectTrackingIssues(many, 1);

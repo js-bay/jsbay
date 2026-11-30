@@ -45,6 +45,11 @@ export function selectRecordCandidates(pending, recovery, slot = trackingSlot())
   ];
 }
 
+export function selectRecordMatrix(records, artifacts) {
+  const available = new Set(artifacts);
+  return records.filter((item) => item.mode === 'recover' || available.has(`harmony-proof-${item.issue}`));
+}
+
 export function selectVerifiedIssues(issues) {
   const verified = [];
   for (const issue of issues) {
@@ -94,16 +99,10 @@ export function registryIntegrity(status, body, version) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === 'discover') {
-    const issues = JSON.parse(readFileSync(0, 'utf8'));
-    const pending = selectTrackingIssues(issues, trackingSlot(), Number.MAX_SAFE_INTEGER);
-    const recovery = selectVerifiedIssues(issues);
-    const records = selectRecordCandidates(pending, recovery);
-    process.stdout.write(JSON.stringify({
-      include: records.filter((item) => item.mode === 'verify').map(({ mode, ...item }) => item),
-      recovery: records.filter((item) => item.mode === 'recover').map(({ mode, ...item }) => item),
-      records,
-    }));
+  if (process.argv[2] === 'filter-records') {
+    const records = JSON.parse(process.env.RECORD_CANDIDATES ?? 'null');
+    const artifacts = JSON.parse(readFileSync(0, 'utf8'));
+    process.stdout.write(JSON.stringify(selectRecordMatrix(records, artifacts)));
   } else if (process.argv[2] === 'probe') {
     const result = registryIntegrity(Number(process.argv[3]), readFileSync(process.argv[5], 'utf8'), process.argv[4]);
     process.stdout.write(result ?? 'not-public');

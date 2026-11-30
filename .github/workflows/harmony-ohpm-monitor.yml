@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/harmony-ohpm-monitor.yml'
+      - 'scripts/harmony-ohpm-discover.mjs'
       - 'scripts/harmony-ohpm-monitor.mjs'
       - 'scripts/harmony-ohpm-record.mjs'
       - 'scripts/harmony-ohpm-state.mjs'
@@ -23,10 +24,6 @@ on:
 permissions:
   contents: read
   issues: read
-
-concurrency:
-  group: harmony-ohpm-monitor-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
   test:
@@ -64,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?state=open&labels=harmony-ohpm-publication&per_page=100" | jq '[.[][] | select(.pull_request == null)]' > "$RUNNER_TEMP/issues.json"
-          discovery=$(node scripts/harmony-ohpm-monitor.mjs discover < "$RUNNER_TEMP/issues.json")
+          discovery=$(node scripts/harmony-ohpm-discover.mjs < "$RUNNER_TEMP/issues.json")
           matrix=$(jq -c '{include:.include}' <<< "$discovery")
           {
             echo "matrix=$matrix"
@@ -200,23 +197,41 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       actions: read
+      contents: read
     outputs:
       artifacts: ${{ steps.proofs.outputs.artifacts }}
+      records: ${{ steps.proofs.outputs.records }}
+      records_count: ${{ steps.proofs.outputs.records_count }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: List available verification proofs
         id: proofs
         env:
           GH_TOKEN: ${{ github.token }}
+          RECORD_CANDIDATES: ${{ needs.discover.outputs.records }}
         run: |
           set -euo pipefail
-          pages=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
-          artifacts=$(jq -ce 'if type != "array" or any(.[]; type != "object" or (.artifacts | type) != "array") then error("invalid workflow artifact response") else [.[] | .artifacts[] | select(.expired == false) | .name | select(type == "string" and test("^harmony-proof-[1-9][0-9]*$"))] end' <<< "$pages")
-          echo "artifacts=$artifacts" >> "$GITHUB_OUTPUT"
+          candidates="${RECORD_CANDIDATES:-[]}"
+          has_verification=$(jq -r 'any(.[]; .mode == "verify")' <<< "$candidates")
+          if [[ "$has_verification" != true ]]; then
+            artifacts='[]'
+          else
+            pages=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
+            artifacts=$(jq -ce 'if type != "array" or any(.[]; type != "object" or (.artifacts | type) != "array") then error("invalid workflow artifact response") else [.[] | .artifacts[] | select(.expired == false) | .name | select(type == "string" and test("^harmony-proof-[1-9][0-9]*$"))] end' <<< "$pages")
+          fi
+          records=$(RECORD_CANDIDATES="$candidates" node scripts/harmony-ohpm-monitor.mjs filter-records <<< "$artifacts")
+          {
+            echo "artifacts=$artifacts"
+            echo "records=$records"
+            echo "records_count=$(jq 'length' <<< "$records")"
+          } >> "$GITHUB_OUTPUT"
 
   record:
     name: Record ${{ matrix.backend }} ${{ matrix.version }}
     needs: [discover, verify, proof-artifacts]
-    if: always() && !cancelled() && needs.discover.result == 'success' && needs.proof-artifacts.result == 'success' && github.ref == 'refs/heads/main' && needs.discover.outputs.records_count != '0'
+    if: always() && !cancelled() && needs.discover.result == 'success' && needs.proof-artifacts.result == 'success' && github.ref == 'refs/heads/main' && needs.proof-artifacts.outputs.records_count != '0'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -224,7 +239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.discover.outputs.records) }}
+        include: ${{ fromJSON(needs.proof-artifacts.outputs.records) }}
     concurrency:
       group: harmony-ohpm-${{ matrix.version }}-${{ matrix.backend }}
       queue: max

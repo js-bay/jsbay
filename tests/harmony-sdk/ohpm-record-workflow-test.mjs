@@ -39,6 +39,14 @@ if (args[0] === 'api') {
   }
 } else if (args[0] === 'issue' && args[1] === 'edit' && args.includes('--body-file')) {
   if (fail === 'body') process.exit(42);
+  if (fail === 'body-403' || fail === 'body-429') {
+    const callsPath = process.env.MOCK_GH_CALLS;
+    const calls = JSON.parse(readFileSync(callsPath, 'utf8'));
+    calls.body = (calls.body ?? 0) + 1;
+    writeFileSync(callsPath, JSON.stringify(calls));
+    process.stderr.write(fail === 'body-403' ? 'HTTP 403 Forbidden\\n' : 'HTTP 429 Too Many Requests\\n');
+    process.exit(1);
+  }
   failOnce('body');
   issue.body = readFileSync(args[args.indexOf('--body-file') + 1], 'utf8');
   writeFileSync(file, JSON.stringify(issue));
@@ -197,6 +205,23 @@ try {
   const completedAfterTransientFailure = JSON.parse(readFileSync(issuePath, 'utf8'));
   assert.equal(completedAfterTransientFailure.state, 'closed');
   assert.equal(JSON.parse(readFileSync(failuresPath, 'utf8')).body, 1);
+
+  const issue1500 = { ...issue, number: 1500, labels: [] };
+  const proof1500Path = join(root, 'proof-1500.json');
+  writeFileSync(issuePath, JSON.stringify(issue1500));
+  writeFileSync(proof1500Path, JSON.stringify({ ...proof, issue: '1500' }));
+  writeFileSync(eventsPath, JSON.stringify([[]]));
+  const callsPath = join(root, 'gh-calls.json');
+  writeFileSync(callsPath, JSON.stringify({}));
+  environment.MOCK_GH_CALLS = callsPath;
+  environment.MOCK_GH_TRANSIENT_FAIL_STEP = '';
+  environment.MOCK_GH_FAIL_STEP = 'body-403';
+  assert.notEqual(runRecord(1500, proof1500Path, environment).status, 0);
+  assert.equal(JSON.parse(readFileSync(callsPath, 'utf8')).body, 1, '403 is permanent and issue number 1500 is not a retry signal');
+  writeFileSync(callsPath, JSON.stringify({}));
+  environment.MOCK_GH_FAIL_STEP = 'body-429';
+  assert.notEqual(runRecord(1500, proof1500Path, environment).status, 0);
+  assert.equal(JSON.parse(readFileSync(callsPath, 'utf8')).body, 1, 'rate limits wait for the next scheduled run');
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
