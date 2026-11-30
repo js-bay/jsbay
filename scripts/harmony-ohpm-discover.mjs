@@ -21,23 +21,28 @@ export function discoverCandidates(issues, readEvents, slot = trackingSlot()) {
   const pending = selectTrackingIssues(issues, slot, Number.MAX_SAFE_INTEGER);
   const recovery = selectVerifiedIssues(issues);
   const reopened = [];
-  const active = (candidates) => candidates.filter((candidate) => {
-    const events = readEvents(candidate.issue);
-    if (!Array.isArray(events)) throw new Error(`Invalid event history for issue ${candidate.issue}`);
-    if (events.some((event) => event?.event === 'reopened')) {
-      reopened.push(candidate.issue);
-      return false;
+  const eventFailures = [];
+  const records = [];
+  for (const candidate of selectRecordCandidates(pending, recovery, slot)) {
+    if (candidate.mode === 'verify') {
+      records.push(candidate);
+      continue;
     }
-    return true;
-  });
-  const eligiblePending = active(pending);
-  const eligibleRecovery = active(recovery);
-  const records = selectRecordCandidates(eligiblePending, eligibleRecovery, slot);
+    try {
+      const events = readEvents(candidate.issue);
+      if (!Array.isArray(events)) throw new Error('Invalid issue event history');
+      if (events.some((event) => event?.event === 'reopened')) reopened.push(candidate.issue);
+      else records.push(candidate);
+    } catch {
+      eventFailures.push(candidate.issue);
+    }
+  }
   return {
     include: records.filter((item) => item.mode === 'verify').map(({ mode, ...item }) => item),
     recovery: records.filter((item) => item.mode === 'recover').map(({ mode, ...item }) => item),
     records,
     reopened,
+    eventFailures,
   };
 }
 
@@ -47,7 +52,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (!/^[^/]+\/[^/]+$/.test(repository ?? '')) throw new Error('Invalid GitHub repository');
     const issues = JSON.parse(readFileSync(0, 'utf8'));
     const result = discoverCandidates(issues, (number) => readIssueEvents(number, repository));
-    for (const number of result.reopened) console.error(`::notice::Skipping manually reopened OHPM issue #${number}`);
+    for (const number of result.reopened) console.error(`::notice::Skipping recovery for manually reopened OHPM issue #${number}`);
+    for (const number of result.eventFailures) console.error(`::warning::Could not inspect reopen history for OHPM issue #${number}; recovery was deferred.`);
     process.stdout.write(JSON.stringify(result));
   } catch (error) {
     console.error(error.message);

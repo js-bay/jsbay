@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createSubmissionState, renderIssueState, renderIssueTitle, transitionIssueState, parseIssueState } from '../../scripts/harmony-ohpm-state.mjs';
 import { selectVerifiedIssues } from '../../scripts/harmony-ohpm-monitor.mjs';
+import { discoverCandidates } from '../../scripts/harmony-ohpm-discover.mjs';
 
 const monitorWorkflow = readFileSync(resolve('.github/workflows/harmony-ohpm-monitor.yml'), 'utf8');
 const recordJob = monitorWorkflow.split('  record:\n')[1];
@@ -179,14 +180,25 @@ try {
   const reopenedDuringVerification = { ...issue, labels: [] };
   writeFileSync(issuePath, JSON.stringify(reopenedDuringVerification));
   writeFileSync(eventsPath, JSON.stringify([[{ event: 'reopened', created_at: '2026-11-20T12:02:00.000Z' }]]));
-  assert.equal(runRecord(issue.number, proofPath, environment).status, 0);
-  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), reopenedDuringVerification);
+  const reopenedVerification = runRecord(issue.number, proofPath, environment);
+  assert.equal(reopenedVerification.status, 0);
+  assert.match(reopenedVerification.stderr, /reopened/i);
+  const verifiedReopenedIssue = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(verifiedReopenedIssue.state, 'open');
+  assert.equal(parseIssueState(verifiedReopenedIssue.body).status, 'install-verified');
+  assert.equal(verifiedReopenedIssue.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
+  const nextReopenedDiscovery = discoverCandidates([verifiedReopenedIssue], () => [{ event: 'reopened' }], 0);
+  assert.deepEqual(nextReopenedDiscovery.include, []);
+  assert.deepEqual(nextReopenedDiscovery.recovery, []);
 
   const oldReopen = { ...issue, labels: [] };
   writeFileSync(issuePath, JSON.stringify(oldReopen));
   writeFileSync(eventsPath, JSON.stringify([[{ event: 'reopened', created_at: '2026-11-20T12:00:30.000Z' }]]));
   assert.equal(runRecord(issue.number, proofPath, environment).status, 0);
-  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), oldReopen);
+  const verifiedOldReopen = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(verifiedOldReopen.state, 'open');
+  assert.equal(parseIssueState(verifiedOldReopen.body).status, 'install-verified');
+  assert.equal(verifiedOldReopen.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
 
   writeFileSync(issuePath, JSON.stringify(issue));
   writeFileSync(eventsPath, JSON.stringify([[{ event: 'reopened', created_at: '2026-11-20T12:04:00.000Z' }]]));

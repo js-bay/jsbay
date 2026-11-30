@@ -38,7 +38,11 @@ export function recordVerifiedIssue(issueNumber, proofPath, environment = proces
   if (!/^[^/]+\/[^/]+$/.test(environment.GITHUB_REPOSITORY ?? '')) throw new Error('Invalid GitHub repository');
   const issue = JSON.parse(runGh(['api', `repos/${environment.GITHUB_REPOSITORY}/issues/${issueNumber}`]));
   if (issue.state === 'closed') return;
-  if (wasReopened(issue, environment.GITHUB_REPOSITORY)) return;
+  const reopened = wasReopened(issue, environment.GITHUB_REPOSITORY);
+  if (reopened && !proofPath) {
+    console.error(`::notice::Leaving manually reopened OHPM issue #${issueNumber} open.`);
+    return;
+  }
   const proof = proofPath ? JSON.parse(readFileSync(proofPath, 'utf8')) : null;
   if (proof && String(proof.issue) !== String(issueNumber)) throw new Error('OHPM proof issue does not match the requested issue');
   const completion = completeVerifiedIssue(issue, {
@@ -53,7 +57,13 @@ export function recordVerifiedIssue(issueNumber, proofPath, environment = proces
     writeFileSync(bodyPath, completion.body);
     runGh(['issue', 'edit', String(issueNumber), '--repo', environment.GITHUB_REPOSITORY, '--body-file', bodyPath]);
     runGh(['issue', 'edit', String(issueNumber), '--repo', environment.GITHUB_REPOSITORY, '--add-label', 'harmony-ohpm-install-verified']);
-    if (completion.close) runGh(['issue', 'close', String(issueNumber), '--repo', environment.GITHUB_REPOSITORY]);
+    if (completion.close) {
+      if (reopened || wasReopened(issue, environment.GITHUB_REPOSITORY)) {
+        console.error(`::notice::Verification recorded for OHPM issue #${issueNumber}; leaving the reopened issue open.`);
+      } else {
+        runGh(['issue', 'close', String(issueNumber), '--repo', environment.GITHUB_REPOSITORY]);
+      }
+    }
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

@@ -77,13 +77,19 @@ const reopenedPending = issue(1901, '9.0.1', 'quickjs', 'submitted');
 const reopenedRecovery = issue(1902, '9.0.2', 'quickjs_ng', 'install-verified');
 const activePending = issue(1903, '9.0.3', 'quickjs', 'submitted');
 const activeRecovery = issue(1904, '9.0.4', 'quickjs_ng', 'install-verified');
-const reopenedDiscovery = discoverCandidates([reopenedPending, reopenedRecovery, activePending, activeRecovery], (number) => {
-  if (number === 1901 || number === 1902) return parseIssueEventPages([[{ event: 'assigned' }], [{ event: 'reopened' }]], number);
+const failedRecovery = issue(1905, '9.0.5', 'quickjs', 'install-verified');
+const eventRequests = [];
+const reopenedDiscovery = discoverCandidates([reopenedPending, reopenedRecovery, activePending, activeRecovery, failedRecovery], (number) => {
+  eventRequests.push(number);
+  if (number === 1902) return parseIssueEventPages([[{ event: 'assigned' }], [{ event: 'reopened' }]], number);
+  if (number === 1905) throw new Error('events unavailable');
   return parseIssueEventPages([[]], number);
 }, 0);
-assert.deepEqual(reopenedDiscovery.reopened, [1901, 1902]);
-assert.deepEqual(reopenedDiscovery.include.map(({ issue: number }) => number), [1903]);
+assert.deepEqual(reopenedDiscovery.reopened, [1902]);
+assert.deepEqual(reopenedDiscovery.eventFailures, [1905]);
+assert.deepEqual(reopenedDiscovery.include.map(({ issue: number }) => number), [1901, 1903]);
 assert.deepEqual(reopenedDiscovery.recovery.map(({ issue: number }) => number), [1904]);
+assert.deepEqual(eventRequests, [1902, 1904, 1905]);
 assert.deepEqual(parseIssueEventPages([[{ event: 'assigned' }], [{ event: 'reopened' }]], 1901), [{ event: 'assigned' }, { event: 'reopened' }]);
 let eventRequest;
 assert.deepEqual(readIssueEvents(1901, 'example/jsbay', (program, args) => {
@@ -94,7 +100,12 @@ assert.equal(eventRequest.program, 'gh');
 assert.deepEqual(eventRequest.args, ['api', '--paginate', '--slurp', 'repos/example/jsbay/issues/1901/events?per_page=100']);
 assert.throws(() => readIssueEvents(1901, 'example/jsbay', () => { throw new Error('events unavailable'); }), /events unavailable/);
 assert.throws(() => parseIssueEventPages([{ event: 'reopened' }], 1901), /Invalid event history/);
-assert.throws(() => discoverCandidates([reopenedPending], () => { throw new Error('events unavailable'); }, 0), /events unavailable/);
+assert.equal(discoverCandidates([reopenedPending], () => { throw new Error('must not query pending events'); }, 0).include[0].issue, reopenedPending.number);
+const recoveryBatch = Array.from({ length: 900 }, (_, i) => ({ issue: i + 1, version: `5.0.${i}`, backend: 'quickjs', mode: 'recover' }));
+let recoveryEventQueries = 0;
+const boundedDiscovery = discoverCandidates([...recordPending.map((item) => ({ ...issue(item.issue + 2000, item.version, 'quickjs', 'submitted') })), ...recoveryBatch.map((item) => issue(item.issue + 4000, item.version, 'quickjs_ng', 'install-verified'))], () => { recoveryEventQueries += 1; return []; }, 7);
+assert(recoveryEventQueries <= 128);
+assert(boundedDiscovery.records.length <= 256);
 const many = Array.from({ length: 300 }, (_, i) => issue(i + 10, `1.0.${i}`, 'quickjs', 'submitted'));
 const first = selectTrackingIssues(many, 0);
 const second = selectTrackingIssues(many, 1);
