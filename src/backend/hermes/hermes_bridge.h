@@ -86,6 +86,7 @@ HermesValue hermes_new_bool(JsbayHermesContext *ctx, bool v);
 HermesValue hermes_new_int32(JsbayHermesContext *ctx, int32_t v);
 HermesValue hermes_new_float64(JsbayHermesContext *ctx, double v);
 HermesValue hermes_new_string(JsbayHermesContext *ctx, const char *utf8, size_t len);
+HermesValue hermes_new_string_utf16(JsbayHermesContext *ctx, const uint16_t *utf16, size_t len);
 HermesValue hermes_new_object(JsbayHermesContext *ctx);
 HermesValue hermes_new_array(JsbayHermesContext *ctx, uint32_t len);
 
@@ -116,6 +117,7 @@ bool hermes_to_float64(JsbayHermesContext *ctx, HermesValue v, double *out);
 
 char *hermes_value_to_utf8(JsbayHermesContext *ctx, HermesValue v);
 char *hermes_value_to_utf8_n(JsbayHermesContext *ctx, HermesValue v, size_t *out_len);
+uint16_t *hermes_value_to_utf16_n(JsbayHermesContext *ctx, HermesValue v, size_t *out_len);
 char *hermes_json_stringify(JsbayHermesContext *ctx, HermesValue v);
 HermesValue hermes_json_parse(JsbayHermesContext *ctx, const char *utf8, size_t len);
 

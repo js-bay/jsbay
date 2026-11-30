@@ -986,6 +986,7 @@ fn preparePatchedQuickJs(b: *std.Build, tool: *std.Build.Step.Compile) std.Build
     run.addFileArg(b.path("vendor/quickjs-debug-step.patch"));
     run.addFileArg(b.path("vendor/quickjs-debug-exception-state.patch"));
     run.addFileArg(b.path("vendor/quickjs-module-rejection.patch"));
+    run.addFileArg(b.path("vendor/quickjs-utf16.patch"));
     return out;
 }
 
@@ -1227,6 +1228,7 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
             hash.update(@embedFile("vendor/quickjs-debug-step.patch"));
             hash.update(@embedFile("vendor/quickjs-debug-exception-state.patch"));
             hash.update(@embedFile("vendor/quickjs-module-rejection.patch"));
+            hash.update(@embedFile("vendor/quickjs-utf16.patch"));
             hash.update(@embedFile("src/backend/quickjs/quickjs_shim.h"));
             hash.update(@embedFile("src/backend/quickjs/qjs_wrapper_quickjs.c"));
             hash.update(@embedFile("src/backend/quickjs/bytecode.zig"));

@@ -15,6 +15,8 @@ typedef void (*jsbay_log_handler_t)(int instance_id, jsbay_log_level_t level, co
 typedef uint64_t jsbay_value_t; /* 0 is invalid; undefined has a non-zero handle. */
 typedef struct { const uint8_t *data; size_t len; } jsbay_utf8_t;
 typedef struct { uint8_t *data; size_t len; } jsbay_bytes_t;
+typedef struct { const uint16_t *data; size_t len; } jsbay_utf16_t;
+typedef struct { uint16_t *data; size_t len; } jsbay_utf16_buffer_t;
 
 typedef enum {
     JSBAY_OK = 0, JSBAY_EXCEPTION, JSBAY_INVALID_ARGUMENT,
@@ -318,6 +320,8 @@ jsbay_status_t jsbay_value_null(int instance_id, jsbay_value_t *out_value);
 jsbay_status_t jsbay_value_new_bool(int instance_id, bool input, jsbay_value_t *out_value);
 jsbay_status_t jsbay_value_new_number(int instance_id, double input, jsbay_value_t *out_value);
 jsbay_status_t jsbay_value_new_string(int instance_id, jsbay_utf8_t input, jsbay_value_t *out_value);
+/* Lengths are UTF-16 code units. Unpaired surrogates and embedded NUL are preserved. */
+jsbay_status_t jsbay_value_new_string_utf16(int instance_id, jsbay_utf16_t input, jsbay_value_t *out_value);
 typedef void (*jsbay_bytes_deallocator_t)(void *user_data, void *bytes, size_t len);
 jsbay_status_t jsbay_value_new_array_buffer(int instance_id, const uint8_t *data, size_t len, jsbay_value_t *out_value);
 /* Wrap caller-owned bytes as an ArrayBuffer without copying. If deallocator is non-NULL, it is guaranteed to be invoked exactly once: either when the ArrayBuffer is collected, or immediately during this call if instance is invalid, wrong thread, out of memory, or arguments are invalid. bytes must not be NULL when len > 0. When len == 0, deallocator (if non-NULL) fires immediately and an empty ArrayBuffer is returned. Owner thread only. */
@@ -330,6 +334,8 @@ jsbay_status_t jsbay_value_type(jsbay_value_t value, jsbay_value_kind_t *out_kin
 jsbay_status_t jsbay_value_to_bool(jsbay_value_t value, bool *out_value);
 jsbay_status_t jsbay_value_to_number(jsbay_value_t value, double *out_value);
 jsbay_status_t jsbay_value_to_utf8(jsbay_value_t value, jsbay_bytes_t *out_bytes, jsbay_value_t *out_exception);
+jsbay_status_t jsbay_value_to_utf16(jsbay_value_t value, jsbay_utf16_buffer_t *out_text, jsbay_value_t *out_exception);
+void jsbay_free_utf16(jsbay_utf16_buffer_t text);
 /* Direct zero-allocation extraction of inline SSO small strings (<= 6 bytes). Writes string bytes to out_buf if value is an SSO string; otherwise returns JSBAY_INVALID_ARGUMENT. */
 jsbay_status_t jsbay_value_to_sso_utf8(jsbay_value_t value, char out_buf[6], size_t *out_len);
 /* Construct an inline small string directly into a register without touching any engine instance or heap. Fails if len > 6 or invalid UTF-8. */

@@ -98,6 +98,7 @@ EscargotValue escargot_new_bool(bool v);
 EscargotValue escargot_new_int32(int32_t v);
 EscargotValue escargot_new_float64(double v);
 EscargotValue escargot_new_string(EscargotContext *ctx, const char *utf8, size_t len);
+EscargotValue escargot_new_string_utf16(EscargotContext *ctx, const uint16_t *utf16, size_t len);
 EscargotValue escargot_new_object(EscargotContext *ctx);
 EscargotValue escargot_new_array(EscargotContext *ctx, uint32_t len);
 
@@ -123,6 +124,7 @@ bool escargot_to_float64(EscargotContext *ctx, EscargotValue v, double *out);
 /* Heap UTF-8; caller frees with free(). NULL on failure. */
 char *escargot_value_to_utf8(EscargotContext *ctx, EscargotValue v);
 char *escargot_value_to_utf8_n(EscargotContext *ctx, EscargotValue v, size_t *out_len);
+uint16_t *escargot_value_to_utf16_n(EscargotContext *ctx, EscargotValue v, size_t *out_len);
 char *escargot_json_stringify(EscargotContext *ctx, EscargotValue v);
 EscargotValue escargot_json_parse(EscargotContext *ctx, const char *utf8, size_t len);
 

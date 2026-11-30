@@ -1935,6 +1935,14 @@ pub const Utf8 = extern struct {
     data: ?[*]const u8,
     len: usize,
 };
+pub const Utf16 = extern struct {
+    data: ?[*]const u16,
+    len: usize,
+};
+pub const Utf16Buffer = extern struct {
+    data: ?[*]u16,
+    len: usize,
+};
 pub const Bytes = extern struct {
     data: ?[*]u8,
     len: usize,
@@ -2351,6 +2359,42 @@ pub export fn jsbay_value_new_string(instance_id: c_int, input: Utf8, out_value:
         .exception => |exception| {
             ActiveEngine.freeValue(op.ctx, exception);
             return API_OUT_OF_MEMORY;
+        },
+        .out_of_memory => API_OUT_OF_MEMORY,
+    };
+}
+
+pub export fn jsbay_value_new_string_utf16(instance_id: c_int, input: Utf16, out_value: *u64) c_int {
+    out_value.* = 0;
+    const units: []const u16 = if (input.data) |ptr| ptr[0..input.len] else if (input.len == 0) &.{} else return API_INVALID_ARGUMENT;
+    const id: i32 = @intCast(instance_id);
+    if (packedTagOf(id) != null) {
+        const ready = switch (packedInstanceReady(id)) {
+            .status => |status| return status,
+            .ok => |ok| ok,
+        };
+        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
+            .status => |status| return status,
+            .ok => |ok| ok,
+        };
+        defer packed_js.deinit();
+        const result = @import("backend_dispatch.zig").valueNewStringUtf16(ready.tag, ready.ctx_addr, units);
+        if (!drainPackedJobs(&packed_js)) {
+            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
+            return API_INSTANCE_NOT_FOUND;
+        }
+        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
+    }
+    var op = switch (beginApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    return switch (api_backend.newStringUtf16(op.ctx, units)) {
+        .ok => |val| apiStore(id, val, out_value),
+        .exception => |exception| blk: {
+            ActiveEngine.freeValue(op.ctx, exception);
+            break :blk API_OUT_OF_MEMORY;
         },
         .out_of_memory => API_OUT_OF_MEMORY,
     };
@@ -3181,6 +3225,90 @@ pub export fn jsbay_value_to_utf8(value: u64, out_bytes: *Bytes, out_exception: 
         .out_of_memory => return API_OUT_OF_MEMORY,
         .invalid_argument => return API_INVALID_ARGUMENT,
     }
+}
+
+fn utf8ToOwnedUtf16(bytes: []const u8) ?[]u16 {
+    const units = std.unicode.utf8ToUtf16LeAlloc(std.heap.c_allocator, bytes) catch return null;
+    if (@import("builtin").cpu.arch.endian() == .big) {
+        for (units) |*unit| unit.* = std.mem.littleToNative(u16, unit.*);
+    }
+    return units;
+}
+
+pub export fn jsbay_value_to_utf16(value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
+    out_text.* = .{ .data = null, .len = 0 };
+    out_exception.* = 0;
+    const val = value_mod.HyperValue{ .raw = value };
+    if (val.isSso()) {
+        if (val.ssoLength() > 6) return API_STALE_VALUE;
+        var buffer: [6]u8 = undefined;
+        const units = utf8ToOwnedUtf16(buffer[0..val.copySso(&buffer)]) orelse return API_OUT_OF_MEMORY;
+        out_text.* = .{ .data = units.ptr, .len = units.len };
+        return API_OK;
+    }
+    if (val.isPrimitive()) return API_INVALID_ARGUMENT;
+    if (host_string_values.get(value)) |entry| {
+        const units = utf8ToOwnedUtf16(entry.bytes) orelse return API_OUT_OF_MEMORY;
+        out_text.* = .{ .data = units.ptr, .len = units.len };
+        return API_OK;
+    }
+    if (packed_api_value.isPackedHandle(value)) {
+        var data = switch (beginPackedValueOp(value)) {
+            .status => |status| return status,
+            .ok => |ok| ok,
+        };
+        defer data.deinit();
+        const dispatch = @import("backend_dispatch.zig");
+        const result = dispatch.valueToUtf16(std.heap.c_allocator, data.js.tag, data.js.ctx_addr, data.bytes());
+        if (!drainPackedJobs(&data.js)) {
+            if (result.units) |units| std.heap.c_allocator.free(units);
+            if (result.exception) |exc| dispatch.timerFreeValue(data.js.tag, data.js.ctx_addr, exc.slice());
+            return API_INSTANCE_NOT_FOUND;
+        }
+        if (@import("runtime/instance_map.zig").isTeardownPending(data.js.id)) {
+            if (result.units) |units| std.heap.c_allocator.free(units);
+            if (result.exception) |exc| dispatch.timerFreeValue(data.js.tag, data.js.ctx_addr, exc.slice());
+            return API_INSTANCE_NOT_FOUND;
+        }
+        if (result.exception) |exc| {
+            const status = packedStore(data.js.id, data.js.tag, data.js.ctx_addr, exc, out_exception);
+            return if (status == API_OK) 1 else status;
+        }
+        if (result.invalid_argument) return API_INVALID_ARGUMENT;
+        const units = result.units orelse return API_OUT_OF_MEMORY;
+        out_text.* = .{ .data = units.ptr, .len = units.len };
+        return API_OK;
+    }
+    var data = switch (beginValueOp(value)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer data.deinit();
+    const result = api_backend.toUtf16(std.heap.c_allocator, data.op.ctx, data.value);
+    if (!drainApiJobs(&data.op)) {
+        switch (result) {
+            .ok => |units| std.heap.c_allocator.free(units),
+            .exception => |exc| ActiveEngine.freeValue(data.op.ctx, exc),
+            else => {},
+        }
+        return API_INSTANCE_NOT_FOUND;
+    }
+    return switch (result) {
+        .ok => |units| blk: {
+            out_text.* = .{ .data = units.ptr, .len = units.len };
+            break :blk API_OK;
+        },
+        .exception => |exc| blk: {
+            const status = apiStore(data.op.id, exc, out_exception);
+            break :blk if (status == API_OK) 1 else status;
+        },
+        .out_of_memory => API_OUT_OF_MEMORY,
+        .invalid_argument => API_INVALID_ARGUMENT,
+    };
+}
+
+pub export fn jsbay_free_utf16(text: Utf16Buffer) void {
+    if (text.data) |data| std.heap.c_allocator.free(data[0..text.len]);
 }
 pub export fn jsbay_value_to_sso_utf8(value: u64, out_buf: ?[*]u8, out_len: ?*usize) c_int {
     const len_ptr = out_len orelse return API_INVALID_ARGUMENT;

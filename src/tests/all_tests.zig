@@ -231,6 +231,8 @@ comptime {
     _ = @import("jsc_sentinel_tests.zig");
     _ = @import("jsc_typed_text_oom_tests.zig");
     _ = @import("jsc_copy_buffer_tests.zig");
+    _ = @import("c_api_utf16_tests.zig");
+    _ = @import("quickjs_utf16_rope_tests.zig");
     // C copyBuffer contract: Escargot/Hermes have getArrayBufferSlice + transfer; exercise on spike too.
     _ = @import("buffer_copy_contract_tests.zig");
     if (!spike) {

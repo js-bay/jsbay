@@ -9,6 +9,8 @@ pub const qjs = @import("qjs");
 
 // ---- Wrapper functions (inline functions exposed via qjs_wrapper.c) ----
 pub extern fn jsbay_qjs_JS_NewString(ctx: ?*qjs.JSContext, str: [*:0]const u8) qjs.JSValue;
+pub extern fn jsbay_qjs_NewStringUTF16(ctx: ?*qjs.JSContext, buf: [*]const u16, len: usize) qjs.JSValue;
+pub extern fn jsbay_qjs_CopyStringUTF16(val: qjs.JSValue, out: ?[*]u16, capacity: usize, out_len: *usize) c_int;
 pub extern fn jsbay_qjs_JS_NewBool(ctx: ?*qjs.JSContext, val: c_int) qjs.JSValue;
 pub extern fn jsbay_qjs_JS_NewInt32(ctx: ?*qjs.JSContext, val: i32) qjs.JSValue;
 pub extern fn jsbay_qjs_JS_NewFloat64(ctx: ?*qjs.JSContext, val: f64) qjs.JSValue;

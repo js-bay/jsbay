@@ -26,12 +26,28 @@ pub const BytesResult = union(enum) {
     invalid_argument,
 };
 
+pub const Utf16Result = union(enum) {
+    ok: []u16,
+    exception: ActiveEngine.Value,
+    out_of_memory,
+    invalid_argument,
+};
+
 pub fn toUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => qjsToUtf8(allocator, ctx, value),
         .jsc => jscToUtf8(allocator, ctx, value),
         .escargot => spikeToUtf8(allocator, ctx, .escargot, value),
         .hermes => spikeToUtf8(allocator, ctx, .hermes, value),
+    };
+}
+
+pub fn toUtf16(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) Utf16Result {
+    return switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => qjsToUtf16(allocator, ctx, value),
+        .jsc => jscToUtf16(allocator, ctx, value),
+        .escargot => spikeToUtf16(allocator, ctx, .escargot, value),
+        .hermes => spikeToUtf16(allocator, ctx, .hermes, value),
     };
 }
 
@@ -197,6 +213,21 @@ pub fn newString(ctx: ActiveEngine.Context, input: []const u8) Result {
             break :blk if (v == null) .out_of_memory else .{ .ok = v };
         },
     };
+}
+
+pub fn newStringUtf16(ctx: ActiveEngine.Context, input: []const u16) Result {
+    if (consumeConstructorFault()) return .out_of_memory;
+    const value = ActiveEngine.newStringValUtf16(ctx, input);
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        const m = backend.ActiveEngineModule;
+        if (m.c_api.jsIsException(value)) {
+            ActiveEngine.freeValue(ctx, value);
+            const exc = m.qjs.JS_GetException(ctx);
+            ActiveEngine.freeValue(ctx, exc);
+            return .out_of_memory;
+        }
+    } else if (value == null) return .out_of_memory;
+    return .{ .ok = value };
 }
 
 /// Object construction follows the same no-pending-exception contract as strings. A constructor API has no exception output, so every backend-side allocation failure is reported as OUT_OF_MEMORY with a cleared output.
@@ -475,6 +506,15 @@ fn qjsBytes(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: Acti
 
 fn qjsToUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
     return qjsBytes(allocator, ctx, value);
+}
+
+fn qjsToUtf16(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) Utf16Result {
+    const m = backend.ActiveEngineModule;
+    const string = m.qjs.JS_ToString(ctx, value);
+    if (m.c_api.jsIsException(string)) return .{ .exception = m.qjs.JS_GetException(ctx) };
+    defer m.qjs.JS_FreeValue(ctx, string);
+    const units = ActiveEngine.valueToUtf16Alloc(allocator, ctx, string) orelse return .out_of_memory;
+    return .{ .ok = units };
 }
 
 fn qjsToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
@@ -758,6 +798,25 @@ fn jscToUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: Act
     return .{ .ok = @import("../backend/jsc/common.zig").jsStringToOwnedAlloc(allocator, text) orelse return .out_of_memory };
 }
 
+fn jscToUtf16(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) Utf16Result {
+    const m = @import("../backend/jsc.zig");
+    const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+    var exception: m.jsc.JSValueRef = null;
+    const string = m.jsc.JSValueToStringCopy(ctx_ref, @import("../backend/jsc/common.zig").liftValue(ctx_ref, value), &exception);
+    if (exception != null) {
+        m.jsc.JSValueProtect(ctx_ref, exception);
+        return .{ .exception = exception };
+    }
+    const text = string orelse return .out_of_memory;
+    defer m.jsc.JSStringRelease(text);
+    const len = m.jsc.JSStringGetLength(text);
+    const chars = m.jsc.JSStringGetCharactersPtr(text);
+    if (len != 0 and chars == null) return .out_of_memory;
+    const units = allocator.alloc(u16, len) catch return .out_of_memory;
+    if (len != 0) @memcpy(units, chars[0..len]);
+    return .{ .ok = units };
+}
+
 fn jscToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
     const m = @import("../backend/jsc.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
@@ -843,6 +902,21 @@ fn spikeToUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, comptime
             defer ActiveEngine.freeValue(ctx, str_val);
             const bytes = ActiveEngine.valueToStringAlloc(allocator, ctx, str_val) orelse return .out_of_memory;
             return .{ .ok = bytes };
+        },
+    }
+}
+
+fn spikeToUtf16(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, comptime which: enum { escargot, hermes }, value: ActiveEngine.Value) Utf16Result {
+    const op = switch (which) {
+        .escargot => escargotOp(@import("../backend/escargot/c_api.zig").escargot_value_to_string_result(ctx, value)),
+        .hermes => hermesOp(@import("../backend/hermes/c_api.zig").hermes_value_to_string_result(ctx, value)),
+    };
+    switch (op) {
+        .exception => |exception| return .{ .exception = exception },
+        .out_of_memory => return .out_of_memory,
+        .ok => |str_val| {
+            defer ActiveEngine.freeValue(ctx, str_val);
+            return .{ .ok = ActiveEngine.valueToUtf16Alloc(allocator, ctx, str_val) orelse return .out_of_memory };
         },
     }
 }
