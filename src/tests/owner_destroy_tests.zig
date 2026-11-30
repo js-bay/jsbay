@@ -52,6 +52,7 @@ const Probe = struct {
         out.* = 0;
         exception.* = 0;
         if (self.destroy_from_callback) {
+            if (c.jsbay_value_undefined(instance_id, out) != 0) return 2;
             c.jsbay_engine_destroy(instance_id);
             self.vm_frees_during_callback = engine.testing.vm_free_calls.load(.seq_cst);
             return 0;

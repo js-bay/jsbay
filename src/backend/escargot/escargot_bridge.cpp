@@ -54,7 +54,6 @@ enum class GcThreadRegistrationState : uint8_t {
     PreExistingRegistration,
 };
 
-static thread_local int g_escargot_thread_depth = 0;
 static thread_local GcThreadRegistrationState g_gc_registration_state = GcThreadRegistrationState::Uninitialized;
 
 struct NoCopyPack;
@@ -110,52 +109,6 @@ static void queueReclaimedPack(NoCopyPack *pk) {
     std::lock_guard<std::mutex> lock(g_reclaimed_packs_mu);
     pk->next_reclaimed = g_reclaimed_packs_head;
     g_reclaimed_packs_head = pk;
-}
-
-static void drainReclaimedBufferDeleters() {
-    NoCopyPack *head = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_reclaimed_packs_mu);
-        if (!g_reclaimed_packs_head) return;
-        head = g_reclaimed_packs_head;
-        g_reclaimed_packs_head = nullptr;
-    }
-    while (head) {
-        NoCopyPack *pk = head;
-        head = head->next_reclaimed;
-        EscargotBufferDeleter d = nullptr;
-        void *u = nullptr;
-        EscargotContextOpaque *owner = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(pk->mu);
-            d = pk->deleter;
-            u = pk->user_data;
-            pk->deleter = nullptr;
-            owner = pk->owner;
-            pk->owner = nullptr;
-        }
-        if (d) {
-            d(u);
-        }
-        bool dropped_by_owner = false;
-        if (owner) {
-            std::lock_guard<std::mutex> lock(owner->buffers_mu);
-            if (owner->pending_buffers.erase(pk) > 0) {
-                dropped_by_owner = true;
-            }
-            if (owner->in_flight_deallocators > 0) {
-                --owner->in_flight_deallocators;
-            }
-            owner->buffers_cv.notify_all();
-        }
-        bool should_delete = (pk->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1);
-        if (!should_delete && dropped_by_owner) {
-            should_delete = (pk->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1);
-        }
-        if (should_delete) {
-            delete pk;
-        }
-    }
 }
 
 struct EscargotContextOpaque {
@@ -229,6 +182,52 @@ struct EscargotContextOpaque {
     std::unordered_map<void *, DebugCode> debug_codes;
 #endif
 };
+
+static void drainReclaimedBufferDeleters() {
+    NoCopyPack *head = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_reclaimed_packs_mu);
+        if (!g_reclaimed_packs_head) return;
+        head = g_reclaimed_packs_head;
+        g_reclaimed_packs_head = nullptr;
+    }
+    while (head) {
+        NoCopyPack *pk = head;
+        head = head->next_reclaimed;
+        EscargotBufferDeleter d = nullptr;
+        void *u = nullptr;
+        EscargotContextOpaque *owner = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(pk->mu);
+            d = pk->deleter;
+            u = pk->user_data;
+            pk->deleter = nullptr;
+            owner = pk->owner;
+            pk->owner = nullptr;
+        }
+        if (d) {
+            d(u);
+        }
+        bool dropped_by_owner = false;
+        if (owner) {
+            std::lock_guard<std::mutex> lock(owner->buffers_mu);
+            if (owner->pending_buffers.erase(pk) > 0) {
+                dropped_by_owner = true;
+            }
+            if (owner->in_flight_deallocators > 0) {
+                --owner->in_flight_deallocators;
+            }
+            owner->buffers_cv.notify_all();
+        }
+        bool should_delete = (pk->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1);
+        if (!should_delete && dropped_by_owner) {
+            should_delete = (pk->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1);
+        }
+        if (should_delete) {
+            delete pk;
+        }
+    }
+}
 
 
 static std::mutex g_ctx_map_mu;
