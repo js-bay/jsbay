@@ -605,7 +605,7 @@ fn valueNewStringReal(comptime tag: Backend, ctx_addr: usize, input: []const u8)
     }
 }
 
-fn valueNewStringUtf16Real(comptime tag: Backend, ctx_addr: usize, input: []const u16) EvalValueResult {
+fn valueNewStringUtf16Real(comptime tag: Backend, ctx_addr: usize, input: []const u16) error{OutOfMemory}!ErasedValue {
     const E = backend.Engine(tag);
     const Mod = backend.EngineModule(tag);
     const ctx = restorePtr(E.Context, ctx_addr);
@@ -615,10 +615,10 @@ fn valueNewStringUtf16Real(comptime tag: Backend, ctx_addr: usize, input: []cons
             E.freeValue(ctx, value);
             const exc = Mod.qjs.JS_GetException(ctx);
             E.freeValue(ctx, exc);
-            return .{ .out_of_memory = true };
+            return error.OutOfMemory;
         }
-    } else if (value == null) return .{ .out_of_memory = true };
-    return .{ .value = storeErased(E, value) };
+    } else if (value == null) return error.OutOfMemory;
+    return storeErased(E, value);
 }
 
 fn valueNewObjectReal(comptime tag: Backend, ctx_addr: usize) EvalValueResult {
@@ -877,8 +877,16 @@ pub fn valueNewString(tag: Backend, ctx_addr: usize, input: []const u8) EvalValu
     return dispatchEvalValue(tag, valueNewStringReal, .{ ctx_addr, input });
 }
 
-pub fn valueNewStringUtf16(tag: Backend, ctx_addr: usize, input: []const u16) EvalValueResult {
-    return dispatchEvalValue(tag, valueNewStringUtf16Real, .{ ctx_addr, input });
+pub fn valueNewStringUtf16(tag: Backend, ctx_addr: usize, input: []const u16) error{ OutOfMemory, InvalidArgument }!ErasedValue {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
+        if (cand == tag) {
+            if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
+                return valueNewStringUtf16Real(cand, ctx_addr, input);
+            }
+            return error.InvalidArgument;
+        }
+    }
+    return error.InvalidArgument;
 }
 
 pub fn valueNewObject(tag: Backend, ctx_addr: usize) EvalValueResult {

@@ -2380,10 +2380,14 @@ pub export fn jsbay_value_new_string_utf16(instance_id: c_int, input: Utf16, out
         defer packed_js.deinit();
         const result = @import("backend_dispatch.zig").valueNewStringUtf16(ready.tag, ready.ctx_addr, units);
         if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
+            if (result) |value| @import("backend_dispatch.zig").timerFreeValue(ready.tag, ready.ctx_addr, value.slice()) else |_| {}
             return API_INSTANCE_NOT_FOUND;
         }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
+        const value = result catch |err| return switch (err) {
+            error.OutOfMemory => API_OUT_OF_MEMORY,
+            error.InvalidArgument => API_INVALID_ARGUMENT,
+        };
+        return packedNewFromResult(id, .{ .value = value }, ready.tag, ready.ctx_addr, out_value);
     }
     var op = switch (beginApiOp(id)) {
         .status => |status| return status,

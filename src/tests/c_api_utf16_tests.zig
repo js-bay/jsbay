@@ -158,3 +158,8 @@ test "UTF-16 dispatch rejects malformed value storage" {
     const dispatch = @import("../backend_dispatch.zig");
     try testing.expectError(error.InvalidArgument, dispatch.valueToUtf16(testing.allocator, @import("../backend.zig").active_backend, 0, &.{}));
 }
+
+test "UTF-16 constructor rejects unsupported packed backend" {
+    const dispatch = @import("../backend_dispatch.zig");
+    try testing.expectError(error.InvalidArgument, dispatch.valueNewStringUtf16(.hermes, 0, &.{}));
+}
