@@ -258,7 +258,7 @@ jobs:
         if: matrix.mode == 'verify' && !contains(fromJSON(needs.proof-artifacts.outputs.artifacts), format('harmony-proof-{0}', matrix.issue))
         run: echo '::notice::No successful verification proof exists for this issue.'
       - name: Record verified installation and consumer build
-        if: matrix.mode == 'recover' || contains(fromJSON(needs.proof-artifacts.outputs.artifacts), format('harmony-proof-{0}', matrix.issue))
+        if: matrix.mode == 'recover' || matrix.mode == 'manual-review' || contains(fromJSON(needs.proof-artifacts.outputs.artifacts), format('harmony-proof-{0}', matrix.issue))
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ matrix.issue }}
@@ -273,6 +273,7 @@ jobs:
             exit 1
           fi
           gh label create harmony-ohpm-install-verified --repo "$GITHUB_REPOSITORY" --color 0e8a16 --description 'OHPM package installed and consumer built' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-install-verified" > /dev/null
+          gh label create harmony-ohpm-manual-review --repo "$GITHUB_REPOSITORY" --color fbca04 --description 'OHPM issue reopened and requires manual review' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-manual-review" > /dev/null
           args=(scripts/harmony-ohpm-record.mjs "$ISSUE")
           if [[ "$MODE" == verify ]]; then args+=("$proof"); fi
           node "${args[@]}"

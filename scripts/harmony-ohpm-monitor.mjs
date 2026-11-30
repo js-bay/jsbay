@@ -47,7 +47,7 @@ export function selectRecordCandidates(pending, recovery, slot = trackingSlot())
 
 export function selectRecordMatrix(records, artifacts) {
   const available = new Set(artifacts);
-  return records.filter((item) => item.mode === 'recover' || available.has(`harmony-proof-${item.issue}`));
+  return records.filter((item) => ['recover', 'manual-review'].includes(item.mode) || available.has(`harmony-proof-${item.issue}`));
 }
 
 export function selectVerifiedIssues(issues) {
@@ -56,7 +56,8 @@ export function selectVerifiedIssues(issues) {
     if (!Number.isSafeInteger(issue.number) || issue.number <= 0) continue;
     try {
       const state = stateFromIssue(issue);
-      if (state.status === 'install-verified') verified.push({ issue: issue.number, version: state.version, backend: state.backend });
+      const manualReview = Array.isArray(issue.labels) && issue.labels.some((label) => label.name === 'harmony-ohpm-manual-review');
+      if (state.status === 'install-verified' && !manualReview) verified.push({ issue: issue.number, version: state.version, backend: state.backend });
     } catch { /* Invalid issue records are never candidates for automatic closure. */ }
   }
   return verified;

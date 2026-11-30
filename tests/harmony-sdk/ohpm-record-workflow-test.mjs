@@ -12,7 +12,8 @@ const recordJob = monitorWorkflow.split('  record:\n')[1];
 const downloadStep = recordJob.split('      - name: Record verified installation')[0];
 assert.match(downloadStep, /pattern: harmony-proof-\$\{\{ matrix\.issue \}\}/);
 assert.doesNotMatch(downloadStep, /continue-on-error:/);
-assert.match(recordJob, /if: matrix\.mode == 'recover' \|\| contains\(fromJSON\(needs\.proof-artifacts\.outputs\.artifacts\)/);
+assert.match(recordJob, /if: matrix\.mode == 'recover' \|\| matrix\.mode == 'manual-review' \|\| contains\(fromJSON\(needs\.proof-artifacts\.outputs\.artifacts\)/);
+assert.match(recordJob, /gh label create harmony-ohpm-manual-review/);
 assert.match(recordJob, /name: Skip unverified issue/);
 
 const mockGh = `#!/usr/bin/env node
@@ -34,6 +35,13 @@ function failOnce(step) {
 if (args[0] === 'api') {
   if (args.some((argument) => argument.endsWith('/events?per_page=100'))) {
     if (process.env.MOCK_GH_FAIL_EVENTS === 'true') process.exit(42);
+    if (process.env.MOCK_GH_FAIL_EVENTS_ONCE === 'true') {
+      const failuresPath = process.env.MOCK_GH_EVENT_FAILURES;
+      const failures = JSON.parse(readFileSync(failuresPath, 'utf8'));
+      failures.calls += 1;
+      writeFileSync(failuresPath, JSON.stringify(failures));
+      if (failures.calls === 1) process.exit(42);
+    }
     process.stdout.write(readFileSync(process.env.MOCK_GH_EVENTS, 'utf8'));
   } else {
     process.stdout.write(JSON.stringify(issue));
@@ -175,7 +183,18 @@ try {
   assert.equal(selectVerifiedIssues([reopenedIssue]).length, 1);
   const reopenedRecovery = runRecord(issue.number, undefined, environment);
   assert.equal(reopenedRecovery.status, 0);
-  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), reopenedIssue);
+  const manuallyReviewedRecovery = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(manuallyReviewedRecovery.state, 'open');
+  assert.equal(manuallyReviewedRecovery.labels.some((label) => label.name === 'harmony-ohpm-manual-review'), true);
+  assert.equal(selectVerifiedIssues([manuallyReviewedRecovery]).length, 0);
+  const manuallyUnmarked = { ...manuallyReviewedRecovery, labels: manuallyReviewedRecovery.labels.filter((label) => label.name !== 'harmony-ohpm-manual-review') };
+  writeFileSync(issuePath, JSON.stringify(manuallyUnmarked));
+  const unmarkedRecovery = discoverCandidates([manuallyUnmarked], () => [{ event: 'reopened' }], 0);
+  assert.equal(unmarkedRecovery.records[0].mode, 'manual-review');
+  assert.equal(runRecord(issue.number, undefined, environment).status, 0);
+  const remarkAfterHistoryCheck = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(remarkAfterHistoryCheck.state, 'open');
+  assert.equal(remarkAfterHistoryCheck.labels.some((label) => label.name === 'harmony-ohpm-manual-review'), true);
 
   const reopenedDuringVerification = { ...issue, labels: [] };
   writeFileSync(issuePath, JSON.stringify(reopenedDuringVerification));
@@ -204,7 +223,10 @@ try {
   writeFileSync(eventsPath, JSON.stringify([[{ event: 'reopened', created_at: '2026-11-20T12:04:00.000Z' }]]));
   environment.MOCK_GH_FAIL_EVENTS = 'true';
   assert.notEqual(runRecord(issue.number, proofPath, environment).status, 0);
-  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), issue);
+  const proofSavedBeforeEventsFailure = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(proofSavedBeforeEventsFailure.state, 'open');
+  assert.equal(parseIssueState(proofSavedBeforeEventsFailure.body).status, 'install-verified');
+  assert.equal(proofSavedBeforeEventsFailure.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
 
   writeFileSync(issuePath, JSON.stringify(issue));
   writeFileSync(eventsPath, JSON.stringify([[]]));
@@ -217,6 +239,30 @@ try {
   const completedAfterTransientFailure = JSON.parse(readFileSync(issuePath, 'utf8'));
   assert.equal(completedAfterTransientFailure.state, 'closed');
   assert.equal(JSON.parse(readFileSync(failuresPath, 'utf8')).body, 1);
+
+  const proofBeforeEventFailure = { ...issue, labels: [] };
+  writeFileSync(issuePath, JSON.stringify(proofBeforeEventFailure));
+  writeFileSync(eventsPath, JSON.stringify([[]]));
+  const eventFailuresPath = join(root, 'event-failures.json');
+  writeFileSync(eventFailuresPath, JSON.stringify({ calls: 0 }));
+  environment.MOCK_GH_EVENT_FAILURES = eventFailuresPath;
+  environment.MOCK_GH_FAIL_EVENTS_ONCE = 'true';
+  const proofWithTransientEventFailure = runRecord(issue.number, proofPath, environment);
+  assert.notEqual(proofWithTransientEventFailure.status, 0);
+  const persistedProof = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(persistedProof.state, 'open');
+  assert.equal(parseIssueState(persistedProof.body).status, 'install-verified');
+  assert.equal(persistedProof.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
+  delete environment.MOCK_GH_FAIL_EVENTS_ONCE;
+  assert.equal(runRecord(issue.number, undefined, environment).status, 0);
+  assert.equal(JSON.parse(readFileSync(issuePath, 'utf8')).state, 'closed');
+
+  const recoveryEventFailureIssue = { ...persistedProof, labels: [{ name: 'harmony-ohpm-install-verified' }] };
+  writeFileSync(issuePath, JSON.stringify(recoveryEventFailureIssue));
+  environment.MOCK_GH_FAIL_EVENTS = 'true';
+  assert.notEqual(runRecord(issue.number, undefined, environment).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), recoveryEventFailureIssue);
+  environment.MOCK_GH_FAIL_EVENTS = 'false';
 
   const issue1500 = { ...issue, number: 1500, labels: [] };
   const proof1500Path = join(root, 'proof-1500.json');

@@ -31,15 +31,19 @@ export function discoverCandidates(issues, readEvents, slot = trackingSlot()) {
     try {
       const events = readEvents(candidate.issue);
       if (!Array.isArray(events)) throw new Error('Invalid issue event history');
-      if (events.some((event) => event?.event === 'reopened')) reopened.push(candidate.issue);
-      else records.push(candidate);
+      if (events.some((event) => event?.event === 'reopened')) {
+        reopened.push(candidate.issue);
+        records.push({ ...candidate, mode: 'manual-review' });
+      } else {
+        records.push(candidate);
+      }
     } catch {
       eventFailures.push(candidate.issue);
     }
   }
   return {
     include: records.filter((item) => item.mode === 'verify').map(({ mode, ...item }) => item),
-    recovery: records.filter((item) => item.mode === 'recover').map(({ mode, ...item }) => item),
+    recovery: records.filter((item) => ['recover', 'manual-review'].includes(item.mode)).map(({ mode, ...item }) => item),
     records,
     reopened,
     eventFailures,

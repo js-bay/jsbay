@@ -27,6 +27,8 @@ assert.deepEqual(selectTrackingIssues([...input, issue(8, '1.0.0', 'quickjs', 's
   { issue: 3, version: '1.0.2', backend: 'quickjs' },
 ]);
 const verifiedIssue = { ...issue(9, '1.0.3', 'quickjs_ng', 'install-verified'), labels: [{ name: 'harmony-ohpm-install-verified' }] };
+const manuallyReviewed = { ...issue(11, '1.0.5', 'quickjs', 'install-verified'), labels: [{ name: 'harmony-ohpm-manual-review' }] };
+assert.deepEqual(selectVerifiedIssues([manuallyReviewed]), []);
 const previouslyLabeled = { ...issue(10, '1.0.4', 'quickjs', 'submitted'), labels: [{ name: 'harmony-ohpm-install-verified' }] };
 assert.deepEqual(selectTrackingIssues([...input, verifiedIssue]), [
   { issue: 1, version: '1.0.0', backend: 'quickjs' },
@@ -60,8 +62,8 @@ assert.equal(new Set(recordBatches.flat().filter(({ mode }) => mode === 'recover
 assert.equal(selectRecordCandidates(recordPending.slice(0, 12), [], 0).length, 12);
 assert.equal(selectRecordCandidates([], recordRecovery, 0).length, 256);
 const inventory = ['harmony-proof-1'];
-const recordMatrix = selectRecordMatrix(selectRecordCandidates(recordPending.slice(0, 2), recordRecovery.slice(0, 2), 0), inventory);
-assert.deepEqual(recordMatrix.map(({ issue: number }) => number), [1, 901, 902]);
+const recordMatrix = selectRecordMatrix([...selectRecordCandidates(recordPending.slice(0, 2), recordRecovery.slice(0, 2), 0), { issue: 999, version: '5.0.0', backend: 'quickjs', mode: 'manual-review' }], inventory);
+assert.deepEqual(recordMatrix.map(({ issue: number }) => number), [1, 901, 902, 999]);
 assert(recordMatrix.length <= 256);
 const trackingWorkflow = readFileSync(resolve('.github/workflows/harmony-ohpm-monitor.yml'), 'utf8');
 const publishWorkflow = readFileSync(resolve('.github/workflows/harmony-ohpm-publish.yml'), 'utf8');
@@ -88,7 +90,8 @@ const reopenedDiscovery = discoverCandidates([reopenedPending, reopenedRecovery,
 assert.deepEqual(reopenedDiscovery.reopened, [1902]);
 assert.deepEqual(reopenedDiscovery.eventFailures, [1905]);
 assert.deepEqual(reopenedDiscovery.include.map(({ issue: number }) => number), [1901, 1903]);
-assert.deepEqual(reopenedDiscovery.recovery.map(({ issue: number }) => number), [1904]);
+assert.deepEqual(reopenedDiscovery.recovery.map(({ issue: number }) => number), [1902, 1904]);
+assert.equal(reopenedDiscovery.records.find(({ issue: number }) => number === 1902).mode, 'manual-review');
 assert.deepEqual(eventRequests, [1902, 1904, 1905]);
 assert.deepEqual(parseIssueEventPages([[{ event: 'assigned' }], [{ event: 'reopened' }]], 1901), [{ event: 'assigned' }, { event: 'reopened' }]);
 let eventRequest;
