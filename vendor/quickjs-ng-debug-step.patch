@@ -323,7 +323,7 @@ index 8ed639c..3a2e641 100644
 -                if (opcode == OP_tail_call)
 +                if (opcode == OP_tail_call) {
 +#if JSBAY_INSPECTOR
-+                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque)))
++                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque, b->debugger_script_tag)))
 +                        js_notify_location_internal(ctx, b, pc - 3, 1);
 +#endif
                      goto done;
@@ -338,7 +338,7 @@ index 8ed639c..3a2e641 100644
 -                if (opcode == OP_tail_call_method)
 +                if (opcode == OP_tail_call_method) {
 +#if JSBAY_INSPECTOR
-+                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque)))
++                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque, b->debugger_script_tag)))
 +                        js_notify_location_internal(ctx, b, pc - 3, 1);
 +#endif
                      goto done;
@@ -355,7 +355,7 @@ index 8ed639c..3a2e641 100644
 +             opcode == OP_yield_star || opcode == OP_async_yield_star) &&
 +            !JS_IsException(ret_val)) {
 +            sf->jsbay_debug_resume_suppressed = rt->location_handler &&
-+                (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque));
++                (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque, b->debugger_script_tag));
 +        }
 +#endif
          sf->cur_pc = pc;

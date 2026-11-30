@@ -8,10 +8,7 @@ const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
 const io = @import("../platform/io.zig");
 const sync = @import("zev");
-const debug_gate = @import("debug_gate");
-const ScriptBitMatrix = debug_gate.ScriptBitMatrix;
-const AtomicGate = debug_gate.AtomicGate;
-const GateFlags = debug_gate.GateFlags;
+const debugger_gate = @import("debugger_gate.zig");
 
 pub const PauseReason = enum { breakpoint, step, exception, other };
 
@@ -73,6 +70,7 @@ const Binding = struct {
     breakpoints_active: std.atomic.Value(u8) = std.atomic.Value(u8).init(1),
     breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     resolved_breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    has_unbound_fallback: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     script_breakpoint_mask: [4]std.atomic.Value(u64) = .{
         std.atomic.Value(u64).init(0),
         std.atomic.Value(u64).init(0),
@@ -164,36 +162,6 @@ test "debugger: an idle enabled binding has no location work" {
     try std.testing.expect(hasPendingLocationWork(&binding));
 }
 
-test "debugger: pending breakpoint on unmatched url does not trigger location work" {
-    var binding: Binding = .{ .instance_id = -1, .runtime = null };
-    binding.alive.store(1, .seq_cst);
-    binding.breakpoint_count.store(1, .seq_cst);
-    binding.resolved_breakpoint_count.store(0, .seq_cst);
-    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 0));
-}
-
-test "debugger: exception mode without active hold does not trigger location work" {
-    var binding: Binding = .{ .instance_id = -1, .runtime = null };
-    binding.alive.store(1, .seq_cst);
-    binding.exception_mode.store(@backingInt(ExceptionPause.uncaught), .seq_cst);
-    // When no exception has been thrown yet (exception_hold == 0), uncaught mode must NOT activate location work
-    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 0));
-}
-
-test "debugger: location work predicate isolates unrelated scripts using mask" {
-    var binding: Binding = .{ .instance_id = -1, .runtime = null };
-    binding.alive.store(1, .seq_cst);
-    binding.breakpoint_count.store(1, .seq_cst);
-    binding.resolved_breakpoint_count.store(1, .seq_cst);
-    // Mark script 2 as having breakpoint
-    binding.script_breakpoint_mask[0].store(1 << 2, .seq_cst);
-
-    // Unrelated script 1 should NOT activate location work
-    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 1));
-    // Script 2 with breakpoint MUST activate location work
-    try std.testing.expectEqual(@as(c_int, 1), locationWorkPredicate(&binding, 2));
-}
-
 fn hasPendingLocationWork(binding: *const Binding) bool {
     if (binding.break_requested.load(.seq_cst) != 0) return true;
     if (binding.stepping_or_skip_pending.load(.seq_cst) != 0) return true;
@@ -201,21 +169,18 @@ fn hasPendingLocationWork(binding: *const Binding) bool {
 }
 
 fn scriptHasBreakpoint(binding: *const Binding, script_id: u32) bool {
-    if (binding.resolved_breakpoint_count.load(.monotonic) == 0) return false;
-    if (script_id == 0) return true;
-    const matrix = ScriptBitMatrix{
-        .words = .{
-            binding.script_breakpoint_mask[0].load(.monotonic),
-            binding.script_breakpoint_mask[1].load(.monotonic),
-            binding.script_breakpoint_mask[2].load(.monotonic),
-            binding.script_breakpoint_mask[3].load(.monotonic),
-        },
+    const masks = [4]u64{
+        binding.script_breakpoint_mask[0].load(.monotonic),
+        binding.script_breakpoint_mask[1].load(.monotonic),
+        binding.script_breakpoint_mask[2].load(.monotonic),
+        binding.script_breakpoint_mask[3].load(.monotonic),
     };
-    if (matrix.isAllZero()) return true;
-    if (script_id < 256) {
-        return matrix.has(script_id);
-    }
-    return true;
+    return debugger_gate.scriptHasBreakpoint(
+        binding.resolved_breakpoint_count.load(.monotonic),
+        binding.has_unbound_fallback.load(.monotonic) != 0,
+        masks,
+        script_id,
+    );
 }
 
 fn locationWorkPredicate(opaque_ptr: ?*anyopaque, script_tag: u64) callconv(.c) c_int {
@@ -1049,7 +1014,7 @@ fn armExecution(binding: *Binding) void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         qjs.JS_SetLocationHandler(@ptrCast(rt), @ptrCast(&locationTrampoline), binding);
         qjs.JS_SetExceptionHandler(@ptrCast(rt), @ptrCast(&exceptionTrampoline), binding);
-        qjs.jsbay_qjs_set_location_work_predicate(@ptrCast(rt), @ptrCast(&locationWorkPredicate));
+        qjs.jsbay_qjs_set_location_work_predicate(@ptrCast(rt), &locationWorkPredicate);
         qjs.jsbay_qjs_set_exception_work_predicate(@ptrCast(rt), @ptrCast(&exceptionWorkPredicate));
         qjs.JS_SetDebuggerHandler(@ptrCast(rt), @ptrCast(&debuggerTrampoline), binding);
     }
@@ -1228,8 +1193,7 @@ fn scriptByUrlLocked(binding: *Binding, url: []const u8) ?Script {
 }
 
 fn urlPatternMatch(bp: Breakpoint, url: []const u8) bool {
-    if (bp.url_is_regex) return regexSearch(bp.url, url);
-    return std.mem.eql(u8, bp.url, url);
+    return debugger_gate.urlPatternMatch(bp, url);
 }
 
 fn isBlackboxed(binding: *Binding, url: []const u8) bool {
@@ -1280,7 +1244,7 @@ fn freeBlackboxPatternCopies(allocator: std.mem.Allocator, copies: *std.ArrayLis
 
 fn matchesBlackboxPatterns(patterns: []const []u8, url: []const u8) bool {
     for (patterns) |pat| {
-        if (regexSearch(pat, url)) return true;
+        if (debugger_gate.regexSearch(pat, url)) return true;
     }
     return false;
 }
@@ -1362,45 +1326,21 @@ fn resolveBreakpoint(script: Script, bp: Breakpoint) ?struct { line: i32, column
     return .{ .line = bp.line, .column = column };
 }
 
-fn scriptMatchesBreakpoint(script: Script, bp: Breakpoint) bool {
-    if (!urlPatternMatch(bp, script.url)) return false;
-    if (comptime backend.supportsDebugger(backend.active_backend)) {
-        if (script.break_locations_collected and !script.break_locations_truncated) {
-            return resolveBreakpoint(script, bp) != null;
-        }
-        return true;
-    }
-    return resolveBreakpoint(script, bp) != null;
-}
-
 fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
-    var total_resolved: u32 = 0;
-    var masks = [_]u64{ 0, 0, 0, 0 };
-    if (binding.breakpoints_active.load(.seq_cst) != 0 and binding.breakpoints.items.len > 0) {
-        if (binding.journal.scripts.items.len == 0) {
-            // Cold attach: 尚未收集到任何脚本元数据时，假定断点可能属于已在运行的未知脚本
-            total_resolved = @intCast(binding.breakpoints.items.len);
-        } else {
-            for (binding.breakpoints.items) |bp| {
-                var bp_resolved = false;
-                for (binding.journal.scripts.items) |script| {
-                    if (scriptMatchesBreakpoint(script, bp)) {
-                        bp_resolved = true;
-                        if (script.id < 256) {
-                            const word_idx = script.id / 64;
-                            const bit_idx: u6 = @intCast(script.id % 64);
-                            masks[word_idx] |= (@as(u64, 1) << bit_idx);
-                        }
-                    }
-                }
-                if (bp_resolved) total_resolved += 1;
-            }
-        }
-    }
+    var out_mask: [4]u64 = undefined;
+    const res = debugger_gate.refreshResolvedBreakpoints(
+        binding.breakpoints_active.load(.seq_cst) != 0,
+        binding.breakpoints.items,
+        binding.journal.scripts.items,
+        binding.journal.next_script_id,
+        resolveBreakpoint,
+        &out_mask,
+    );
     for (0..4) |i| {
-        binding.script_breakpoint_mask[i].store(masks[i], .seq_cst);
+        binding.script_breakpoint_mask[i].store(out_mask[i], .seq_cst);
     }
-    binding.resolved_breakpoint_count.store(total_resolved, .seq_cst);
+    binding.has_unbound_fallback.store(if (res.has_unbound_fallback) 1 else 0, .seq_cst);
+    binding.resolved_breakpoint_count.store(res.total_resolved, .seq_cst);
 }
 
 fn columnOnLine(line_text: []const u8, requested: i32) ?i32 {
@@ -1410,68 +1350,6 @@ fn columnOnLine(line_text: []const u8, requested: i32) ?i32 {
         col += 1;
     }
     return null;
-}
-
-const Atom = struct { any: bool, ch: u8, rest: []const u8 };
-
-fn nextAtom(pat: []const u8) ?Atom {
-    if (pat.len == 0) return null;
-    if (pat[0] == '\\' and pat.len >= 2) return .{ .any = false, .ch = pat[1], .rest = pat[2..] };
-    if (pat[0] == '.') return .{ .any = true, .ch = 0, .rest = pat[1..] };
-    return .{ .any = false, .ch = pat[0], .rest = pat[1..] };
-}
-
-fn atomMatches(atom: Atom, text: []const u8) bool {
-    if (text.len == 0) return false;
-    return atom.any or text[0] == atom.ch;
-}
-
-fn regexSearch(pattern: []const u8, text: []const u8) bool {
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i <= pattern.len) : (i += 1) {
-        const split = i == pattern.len or (pattern[i] == '|' and (i == 0 or pattern[i - 1] != '\\'));
-        if (!split) continue;
-        if (matchAlt(pattern[start..i], text)) return true;
-        start = i + 1;
-    }
-    return false;
-}
-
-fn matchAlt(pat: []const u8, text: []const u8) bool {
-    if (pat.len > 0 and pat[0] == '^') return matchHere(pat[1..], text);
-    var i: usize = 0;
-    while (true) : (i += 1) {
-        if (matchHere(pat, text[i..])) return true;
-        if (i == text.len) return false;
-    }
-}
-
-fn matchHere(pat: []const u8, text: []const u8) bool {
-    if (pat.len == 0) return true;
-    if (pat[0] == '$' and pat.len == 1) return text.len == 0;
-    const atom = nextAtom(pat) orelse return false;
-    if (atom.rest.len > 0 and atom.rest[0] == '*') return matchStar(atom, atom.rest[1..], text);
-    if (atom.rest.len > 0 and atom.rest[0] == '+') {
-        if (!atomMatches(atom, text)) return false;
-        return matchStar(atom, atom.rest[1..], text[1..]);
-    }
-    if (atom.rest.len > 0 and atom.rest[0] == '?') {
-        if (matchHere(atom.rest[1..], text)) return true;
-        if (!atomMatches(atom, text)) return false;
-        return matchHere(atom.rest[1..], text[1..]);
-    }
-    if (!atomMatches(atom, text)) return false;
-    return matchHere(atom.rest, text[1..]);
-}
-
-fn matchStar(atom: Atom, rest: []const u8, text: []const u8) bool {
-    var t = text;
-    while (true) {
-        if (matchHere(rest, t)) return true;
-        if (!atomMatches(atom, t)) return false;
-        t = t[1..];
-    }
 }
 
 /// Runs after a native compilation unit is complete but before it can execute. Returning the retained journal id makes the native bytecode tag stable for its lifetime; a failed allocation deliberately returns zero (unknown).

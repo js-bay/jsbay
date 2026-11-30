@@ -58,7 +58,7 @@ index efc19ae..823b81c 100644
      JSStackFrame *current_frame;
      const uint8_t *saved_pc;
 @@ -2573,21 +2594,62 @@ static void js_notify_location(JSContext *ctx, JSFunctionBytecode *b, const uint
-     if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque))) return;
+     if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque, b->jsbay_script_tag))) return;
      line = find_line_num(ctx, b, (int)(pc - b->byte_code_buf), &column);
      if (line <= 0) return;
 +    current_frame = rt->current_stack_frame;
@@ -280,7 +280,7 @@ index efc19ae..823b81c 100644
 -                if (opcode == OP_tail_call)
 +                if (opcode == OP_tail_call) {
 +#if JSBAY_INSPECTOR
-+                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque)))
++                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque, b->jsbay_script_tag)))
 +                        js_notify_location_internal(ctx, b, pc - 3, 1);
 +#endif
                      goto done;
@@ -295,7 +295,7 @@ index efc19ae..823b81c 100644
 -                if (opcode == OP_tail_call_method)
 +                if (opcode == OP_tail_call_method) {
 +#if JSBAY_INSPECTOR
-+                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque)))
++                    if (rt->location_handler && (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque, b->jsbay_script_tag)))
 +                        js_notify_location_internal(ctx, b, pc - 3, 1);
 +#endif
                      goto done;
@@ -312,7 +312,7 @@ index efc19ae..823b81c 100644
 +             opcode == OP_yield_star || opcode == OP_async_yield_star) &&
 +            !JS_IsException(ret_val)) {
 +            sf->jsbay_debug_resume_suppressed = rt->location_handler &&
-+                (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque));
++                (!rt->location_work_predicate || rt->location_work_predicate(rt->location_opaque, b->jsbay_script_tag));
 +        }
 +#endif
          sf->cur_pc = pc;
@@ -400,7 +400,7 @@ index c1b63cb..efc19ae 100644
 +#if JSBAY_INSPECTOR
 +    JSLocationHandler *location_handler;
 +    void *location_opaque;
-+    jsbay_qjs_debugger_work_predicate_t *location_work_predicate;
++    jsbay_qjs_debugger_location_predicate_t *location_work_predicate;
 +    JSBreakLocationHandler *break_location_handler;
 +    void *break_location_opaque;
 +    int location_last_line;
@@ -499,7 +499,7 @@ index c1b63cb..efc19ae 100644
 +    rt->exception_opaque = opaque;
 +}
 +
-+void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_work_predicate_t *predicate)
++void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_location_predicate_t *predicate)
 +{
 +    rt->location_work_predicate = predicate;
 +}
@@ -648,7 +648,7 @@ index c1b63cb..efc19ae 100644
 +    JSStackFrame *current_frame;
 +    const uint8_t *saved_pc;
 +    const char *filename = NULL;
-+    if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque))) return;
++    if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque, b->jsbay_script_tag))) return;
 +    line = find_line_num(ctx, b, (int)(pc - b->byte_code_buf), &column);
 +    if (line <= 0) return;
 +    force = __atomic_exchange_n(&rt->location_force_notify, 0, __ATOMIC_SEQ_CST);

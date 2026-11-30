@@ -523,7 +523,6 @@ pub fn build(b: *std.Build) void {
         const run_bytecode_cache_package = b.addRunArtifact(bytecode_cache_tests);
         test_step.dependOn(&run_bytecode_cache_package.step);
         package_test_step.dependOn(&run_bytecode_cache_package.step);
-
         const commonjs_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = commonjs_dep.path("src/tests.zig"),
             .target = target,
@@ -532,7 +531,6 @@ pub fn build(b: *std.Build) void {
         const run_commonjs_package = b.addRunArtifact(commonjs_tests);
         test_step.dependOn(&run_commonjs_package.step);
         package_test_step.dependOn(&run_commonjs_package.step);
-
         const hyper_box_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = hyper_box_dep.path("src/tests.zig"),
             .target = target,
@@ -543,33 +541,15 @@ pub fn build(b: *std.Build) void {
         const run_hyper_box_package = b.addRunArtifact(hyper_box_tests);
         test_step.dependOn(&run_hyper_box_package.step);
         package_test_step.dependOn(&run_hyper_box_package.step);
-
-        const cmph_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = cmph_dep.path("src/tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "cmph", .module = cmph }},
-        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const cmph_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = cmph_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "cmph", .module = cmph }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_cmph_package = b.addRunArtifact(cmph_tests);
         test_step.dependOn(&run_cmph_package.step);
         package_test_step.dependOn(&run_cmph_package.step);
-
-        const simd_utf_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = simd_utf_dep.path("src/tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "simd_utf", .module = simd_utf }},
-        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const simd_utf_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = simd_utf_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "simd_utf", .module = simd_utf }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_simd_utf_package = b.addRunArtifact(simd_utf_tests);
         test_step.dependOn(&run_simd_utf_package.step);
         package_test_step.dependOn(&run_simd_utf_package.step);
-
-        const debug_gate_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = debug_gate_dep.path("src/tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "debug_gate", .module = debug_gate }},
-        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const debug_gate_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = debug_gate_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug_gate", .module = debug_gate }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_debug_gate_package = b.addRunArtifact(debug_gate_tests);
         test_step.dependOn(&run_debug_gate_package.step);
         package_test_step.dependOn(&run_debug_gate_package.step);
@@ -755,14 +735,10 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "Run js-bay benchmarks");
     bench_step.dependOn(&run_bench.step);
 
-    const ms_hyper_box_dep = b.dependency("hyper_box", .{ .target = target, .optimize = .ReleaseFast });
-    const ms_hyper_box = ms_hyper_box_dep.module("hyper_box");
-    const ms_cmph_dep = b.dependency("cmph", .{ .target = target, .optimize = .ReleaseFast });
-    const ms_cmph = ms_cmph_dep.module("cmph");
-    const ms_simd_utf_dep = b.dependency("simd_utf", .{ .target = target, .optimize = .ReleaseFast });
-    const ms_simd_utf = ms_simd_utf_dep.module("simd_utf");
-    const ms_debug_gate_dep = b.dependency("debug_gate", .{ .target = target, .optimize = .ReleaseFast });
-    const ms_debug_gate = ms_debug_gate_dep.module("debug_gate");
+    const ms_hyper_box = b.dependency("hyper_box", .{ .target = target, .optimize = .ReleaseFast }).module("hyper_box");
+    const ms_cmph = b.dependency("cmph", .{ .target = target, .optimize = .ReleaseFast }).module("cmph");
+    const ms_simd_utf = b.dependency("simd_utf", .{ .target = target, .optimize = .ReleaseFast }).module("simd_utf");
+    const ms_debug_gate = b.dependency("debug_gate", .{ .target = target, .optimize = .ReleaseFast }).module("debug_gate");
     const bit_matrix_mod = b.createModule(.{
         .root_source_file = b.path("src/runtime/bit_matrix.zig"),
         .target = target,
