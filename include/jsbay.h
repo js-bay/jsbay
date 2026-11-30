@@ -66,6 +66,8 @@ typedef struct {
 jsbay_backend_t jsbay_library_backend(void);
 /* out must be non-NULL; set struct_size to sizeof(*out) before the call. Returns false if out is NULL or struct_size < 4. */
 bool jsbay_library_capabilities(jsbay_engine_capabilities_t *out);
+/* Any thread. Returns the selected instance backend and its public capabilities. Returns false for NULL out, struct_size < 4, or a missing/tearing-down instance. */
+bool jsbay_engine_capabilities(int instance_id, jsbay_engine_capabilities_t *out);
 /* Writes up to cap packed engines into out[0..cap). Returns the packed count (required capacity), even when cap is smaller; clamp iteration to min(returned, cap). out may be NULL when cap is 0. */
 size_t jsbay_available_backends(jsbay_backend_t *out, size_t cap);
 /* Create with an explicit packed backend. options must be non-NULL; struct_size >= sizeof(*options).
@@ -178,11 +180,19 @@ bool jsbay_engine_create(int instance_id, jsbay_log_handler_t log_handler, void 
 bool jsbay_engine_create_with_limits(int instance_id, jsbay_log_handler_t log_handler, void *log_user_data, const jsbay_resource_limits_t *limits);
 /* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone (including waking a blocking run_loop). Prefer owner-thread destroy after releasing values when following the embed shutdown checklist. A destroy requested from a JS/native callback on the owner may defer physical cleanup until that callback unwinds; a later destroy joins that work. */
 void jsbay_engine_destroy(int instance_id);
+/* Destroy only when instance_id still names generation. Safe against id reuse. */
+void jsbay_engine_destroy_generation(int instance_id, uint64_t generation);
 typedef void (*jsbay_value_scope_callback_t)(void *user_data);
 /* Owner-thread synchronous scope for batching typed Value API calls. The return status reports admission; the callback records operation results through user_data. Value handle ownership is unchanged. The callback must return without yielding or crossing threads, and C++ exceptions must not cross the callback boundary; each typed API call keeps its normal validation and error behavior. This is not a transaction and does not roll back changes. A destroy requested by the callback follows the existing deferred-destroy rules and physical teardown waits until the callback returns. Nested scopes for the same instance are supported. */
 jsbay_status_t jsbay_engine_with_value_scope(int instance_id, jsbay_value_scope_callback_t callback,
                                              void *user_data);
+/* Run a synchronous callback only while the requested generation is admitted and pinned. */
+jsbay_status_t jsbay_engine_with_generation_scope(int instance_id, uint64_t generation,
+                                                  jsbay_value_scope_callback_t callback,
+                                                  void *user_data);
 bool jsbay_engine_request_interrupt(int instance_id);
+/* Thread-safe. Refuses stale generations and pins the instance until the request is complete. */
+bool jsbay_engine_request_interrupt_for_generation(int instance_id, uint64_t generation);
 bool jsbay_engine_clear_interrupt(int instance_id);
 bool jsbay_engine_cancel(int instance_id, uint64_t generation);
 /* Shared deadline: now + millis; 0 disables. VM entries do not refresh it. Setting a non-zero time limit establishes a new execution window and automatically clears pending user-interrupt requests. Explicit jsbay_engine_clear_interrupt is also available to clear pending user interrupts on the owner thread. QuickJS checks interrupts at bytecode safe points (every ~10,000 opcode ticks, sub-millisecond in compute loops); JavaScriptCore (JSC) relies on a watchdog timer checking thread CPU time at min(remaining, 50ms) intervals (clamped to >= 5ms). */
@@ -197,9 +207,9 @@ typedef enum {
     JSBAY_SUBMISSION_CANCELLED = 2,
 } jsbay_submission_status_t;
 typedef void (*jsbay_submission_callback_t)(int instance_id, uint64_t generation, jsbay_submission_status_t status, const uint8_t *error_data, size_t error_len, void *user_data);
-/* Thread-safe generation-scoped submission. source and filename are copied before this returns. An accepted submission invokes callback exactly once after its VM checkpoint; rejected submissions return false and never invoke callback. Lifecycle cancellation observed at core completion takes precedence over execution results; ordinary exceptions and recoverable execution limits report EXCEPTION. error_data is valid only during callback. */
+/* Thread-safe generation-scoped submission for primary-backend instances. Packed secondary instances and other rejected submissions return false and never invoke callback. source and filename are copied before this returns. A successfully evaluated script reports COMPLETED without converting or serializing its JavaScript result; thrown exceptions and recoverable execution limits report EXCEPTION. An accepted submission invokes a non-NULL callback exactly once; executed scripts complete on the engine owner thread after their microtask checkpoint, while queued work cancelled during teardown reports CANCELLED without entering the VM and completes on the teardown thread, which may be a non-owner destroy caller. Keep callback data valid until completion and make cancellation callbacks safe on that thread. Lifecycle cancellation observed at core completion takes precedence over execution results; error_data is valid only during callback. */
 bool jsbay_engine_post_script(int instance_id, uint64_t generation, jsbay_utf8_t source, jsbay_utf8_t filename, jsbay_submission_callback_t callback, void *user_data);
-/* A fence has no JS body and completes after every preceding submission checkpoint. seal_shutdown seals only after the fence was admitted; its completion changes a sealed shutdown to drained, or reports cancelled when the deadline has expired. */
+/* A fence has no JS body and completes after preceding work reaches the queue position; scripts that execute have completed their microtask checkpoints, while work cancelled before execution has no checkpoint. Teardown may cancel a queued fence without entering the VM; an accepted non-NULL callback then receives CANCELLED on the teardown thread, which may be a non-owner destroy caller. Packed secondary instances and other rejected submissions return false and never invoke callback. seal_shutdown seals only after the fence was admitted; its completion changes a sealed shutdown to drained, or reports cancelled when the deadline has expired. */
 bool jsbay_engine_post_fence(int instance_id, uint64_t generation, bool seal_shutdown, jsbay_submission_callback_t callback, void *user_data);
 /* Thread-safe generation-scoped asynchronous GC request posted to the engine event loop. Redundant requests queued before the turn runs are debounced. Returns false if the instance is missing or already closing/cancelled. */
 bool jsbay_engine_post_gc(int instance_id, uint64_t generation);

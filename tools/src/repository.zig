@@ -1,5 +1,6 @@
 const std = @import("std");
 const Dir = std.Io.Dir;
+const maven_artifact = @import("maven_artifact.zig");
 
 pub fn handles(command: []const u8) bool {
     inline for (.{ "privacy", "release-version", "check-release-assets", "package-apple-release", "export-public-source", "patch-quickjs", "patch-quickjs-ng", "instrument-debug-eval", "check-docs", "check-tooling", "simulator-list", "harmony-facade", "check-maven" }) |name| {
@@ -44,15 +45,12 @@ const Context = struct {
         return path;
     }
     fn exists(c: Context, path: []const u8) !bool {
-        Dir.cwd().access(c.init.io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
+        Dir.cwd().access(c.init.io, path, .{}) catch |err| return if (err == error.FileNotFound) false else err;
         return true;
     }
 };
 
-fn successful(result: std.process.RunResult) bool {
+pub fn successful(result: std.process.RunResult) bool {
     return switch (result.term) {
         .exited => |code| code == 0,
         else => false,
@@ -256,7 +254,7 @@ fn copyTree(c: Context, source: []const u8, destination: []const u8, exclude_git
     }
 }
 
-fn debugEvalInstrumented(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
+pub fn debugEvalInstrumented(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
     const needle = "helper = JS_Eval(ctx, factory_source, factory_source_len, \"<debugger>\", JS_EVAL_TYPE_GLOBAL);";
     if (std.mem.count(u8, source, needle) != 1) return error.InvalidDebugEvalSource;
     return std.mem.replaceOwned(u8, allocator, source, needle, "puts(\"JSBAY_DEBUG_EVAL_HELPER_COMPILED\"); fflush(stdout); " ++ needle);
@@ -270,14 +268,12 @@ fn instrumentDebugEval(c: Context, args: []const []const u8) !void {
     try c.write(try c.fmt("{s}/quickjs.c", .{args[1]}), instrumented);
 }
 
-test "debugger compilation instrumentation rejects missing or ambiguous sites" {
-    const needle = "helper = JS_Eval(ctx, factory_source, factory_source_len, \"<debugger>\", JS_EVAL_TYPE_GLOBAL);";
-    try std.testing.expectError(error.InvalidDebugEvalSource, debugEvalInstrumented(std.testing.allocator, ""));
-    try std.testing.expectError(error.InvalidDebugEvalSource, debugEvalInstrumented(std.testing.allocator, needle ++ needle));
+pub fn validatePatchEngineArgs(args: []const []const u8, ng: bool) !void {
+    if (args.len != @as(usize, if (ng) 18 else 19)) return error.Usage;
 }
 
 fn patchEngine(c: Context, args: []const []const u8, ng: bool) !void {
-    if (args.len != 18) return error.Usage;
+    try validatePatchEngineArgs(args, ng);
     if (!try c.exists(try c.fmt("{s}/{s}", .{ args[0], if (ng) "quickjs.h" else "quickjs.c" }))) return error.MissingUpstream;
     try copyTree(c, args[0], args[1], true);
     const cwd = try std.process.currentPathAlloc(c.init.io, c.allocator());
@@ -289,8 +285,7 @@ fn patchEngine(c: Context, args: []const []const u8, ng: bool) !void {
 }
 
 fn applyPatch(c: Context, destination: []const u8, cwd: []const u8, patch: []const u8) !void {
-    const absolute = if (std.fs.path.isAbsolute(patch)) patch else try c.fmt("{s}/{s}", .{ cwd, patch });
-    _ = try c.command(&.{ "patch", "-p1", "-i", absolute }, destination);
+    _ = try c.command(&.{ "patch", "-p1", "-i", if (std.fs.path.isAbsolute(patch)) patch else try c.fmt("{s}/{s}", .{ cwd, patch }) }, destination);
 }
 
 fn packageApple(c: Context, args: []const []const u8) !void {
@@ -466,13 +461,8 @@ fn harmonyFacade(c: Context, args: []const []const u8) !void {
 }
 
 fn checkMaven(c: Context, args: []const []const u8) !void {
-    if (args.len != 3 or !safeLabel(args[1])) return error.Usage;
-    const artifact = if (std.mem.eql(u8, args[2], "quickjs"))
-        "jsbayquickjs"
-    else if (std.mem.eql(u8, args[2], "quickjs_ng"))
-        "jsbayquickjsng"
-    else
-        return error.Usage;
+    if ((args.len != 3 and args.len != 4) or !safeLabel(args[1])) return error.Usage;
+    const artifact = maven_artifact.resolve(args[2], if (args.len == 4) args[3] else null) orelse return error.Usage;
     const File = struct { name: []const u8, size: u64, md5: []const u8, sha1: []const u8, sha256: []const u8, sha512: []const u8 };
     const Metadata = struct { variants: []const struct { files: []const File = &.{} } };
     const name = try c.fmt("{s}-{s}.aar", .{ artifact, args[1] });
