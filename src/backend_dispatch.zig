@@ -9,7 +9,7 @@ const multi_pack = @import("multi_pack.zig");
 
 pub const Backend = backend.BackendType;
 
-fn restorePtr(comptime P: type, addr: usize) P {
+pub fn restorePtr(comptime P: type, addr: usize) P {
     if (addr == 0) {
         switch (@typeInfo(P)) {
             .optional => return null,
@@ -91,7 +91,7 @@ pub fn valueByteSize(tag: Backend) usize {
     return 0;
 }
 
-fn loadValue(comptime E: type, bytes: []const u8) E.Value {
+pub fn loadValue(comptime E: type, bytes: []const u8) E.Value {
     var v: E.Value = undefined;
     @memcpy(std.mem.asBytes(&v), bytes);
     return v;
@@ -292,7 +292,7 @@ pub const EvalValueResult = struct {
     out_of_memory: bool = false,
 };
 
-fn storeErased(comptime E: type, value: E.Value) ErasedValue {
+pub fn storeErased(comptime E: type, value: E.Value) ErasedValue {
     var out: ErasedValue = .{};
     out.len = @intCast(storeValue(E, value, out.bytes[0..]));
     return out;
@@ -452,11 +452,7 @@ pub fn valueToFloat64(tag: Backend, ctx_addr: usize, callback_bytes: []const u8)
 pub fn valueToUtf8(tag: Backend, ctx_addr: usize, callback_bytes: []const u8) BytesValueResult {
     return dispatchBytesValue(tag, valueToUtf8Real, .{ ctx_addr, callback_bytes });
 }
-
-pub fn valueToUtf16(allocator: std.mem.Allocator, tag: Backend, ctx_addr: usize, callback_bytes: []const u8) Utf16ValueResult {
-    return dispatchUtf16Value(tag, valueToUtf16Real, .{ allocator, ctx_addr, callback_bytes });
-}
-
+pub const valueToUtf16 = @import("utf16_dispatch.zig").valueToUtf16;
 fn valueToUtf8Real(comptime tag: Backend, ctx_addr: usize, value_bytes: []const u8) BytesValueResult {
     const E = backend.Engine(tag);
     const Mod = backend.EngineModule(tag);
@@ -483,40 +479,6 @@ fn valueToUtf8Real(comptime tag: Backend, ctx_addr: usize, value_bytes: []const 
         const text = string orelse return .{ .out_of_memory = true };
         defer jsc.JSStringRelease(text);
         return .{ .bytes = common.jsStringToOwnedAlloc(std.heap.c_allocator, text) orelse return .{ .out_of_memory = true } };
-    }
-}
-
-fn valueToUtf16Real(comptime tag: Backend, allocator: std.mem.Allocator, ctx_addr: usize, value_bytes: []const u8) Utf16ValueResult {
-    const E = backend.Engine(tag);
-    const Mod = backend.EngineModule(tag);
-    if (value_bytes.len != @sizeOf(E.Value)) return error.InvalidArgument;
-    const ctx = restorePtr(E.Context, ctx_addr);
-    const value = loadValue(E, value_bytes);
-    if (comptime backend.isQuickJsApiBackend(tag)) {
-        const string = Mod.qjs.JS_ToString(ctx, value);
-        if (Mod.c_api.jsIsException(string)) return .{ .exception = storeErased(E, Mod.qjs.JS_GetException(ctx)) };
-        defer Mod.qjs.JS_FreeValue(ctx, string);
-        return .{ .units = E.valueToUtf16Alloc(allocator, ctx, string) orelse return error.OutOfMemory };
-    } else if (comptime tag == .jsc) {
-        const common = @import("backend/jsc/common.zig");
-        const jsc = Mod.jsc;
-        const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
-        var exception: jsc.JSValueRef = null;
-        const string = jsc.JSValueToStringCopy(ctx_ref, common.liftValue(ctx_ref, value), &exception);
-        if (exception != null) {
-            jsc.JSValueProtect(ctx_ref, exception);
-            return .{ .exception = storeErased(E, exception) };
-        }
-        const text = string orelse return error.OutOfMemory;
-        defer jsc.JSStringRelease(text);
-        const len = jsc.JSStringGetLength(text);
-        const chars = jsc.JSStringGetCharactersPtr(text);
-        if (len != 0 and chars == null) return error.OutOfMemory;
-        const units = allocator.alloc(u16, len) catch return error.OutOfMemory;
-        if (len != 0) @memcpy(units, chars[0..len]);
-        return .{ .units = units };
-    } else {
-        @compileError("UTF-16 packed dispatch only supports packed backends");
     }
 }
 
@@ -603,22 +565,6 @@ fn valueNewStringReal(comptime tag: Backend, ctx_addr: usize, input: []const u8)
         if (value == null) return .{ .out_of_memory = true };
         return .{ .value = storeErased(E, value) };
     }
-}
-
-fn valueNewStringUtf16Real(comptime tag: Backend, ctx_addr: usize, input: []const u16) error{OutOfMemory}!ErasedValue {
-    const E = backend.Engine(tag);
-    const Mod = backend.EngineModule(tag);
-    const ctx = restorePtr(E.Context, ctx_addr);
-    const value = E.newStringValUtf16(ctx, input);
-    if (comptime backend.isQuickJsApiBackend(tag)) {
-        if (Mod.c_api.jsIsException(value)) {
-            E.freeValue(ctx, value);
-            const exc = Mod.qjs.JS_GetException(ctx);
-            E.freeValue(ctx, exc);
-            return error.OutOfMemory;
-        }
-    } else if (value == null) return error.OutOfMemory;
-    return storeErased(E, value);
 }
 
 fn valueNewObjectReal(comptime tag: Backend, ctx_addr: usize) EvalValueResult {
@@ -876,19 +822,7 @@ pub fn valueNewNumber(tag: Backend, ctx_addr: usize, input: f64) EvalValueResult
 pub fn valueNewString(tag: Backend, ctx_addr: usize, input: []const u8) EvalValueResult {
     return dispatchEvalValue(tag, valueNewStringReal, .{ ctx_addr, input });
 }
-
-pub fn valueNewStringUtf16(tag: Backend, ctx_addr: usize, input: []const u16) error{ OutOfMemory, InvalidArgument }!ErasedValue {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
-        if (cand == tag) {
-            if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
-                return valueNewStringUtf16Real(cand, ctx_addr, input);
-            }
-            return error.InvalidArgument;
-        }
-    }
-    return error.InvalidArgument;
-}
-
+pub const valueNewStringUtf16 = @import("utf16_dispatch.zig").valueNewStringUtf16;
 pub fn valueNewObject(tag: Backend, ctx_addr: usize) EvalValueResult {
     return dispatchEvalValue(tag, valueNewObjectReal, .{ctx_addr});
 }
@@ -930,12 +864,7 @@ pub const BytesValueResult = struct {
     out_of_memory: bool = false,
     invalid_argument: bool = false,
 };
-
-pub const Utf16ValueResult = error{ OutOfMemory, InvalidArgument }!union(enum) {
-    units: []u16,
-    exception: ErasedValue,
-};
-
+pub const Utf16ValueResult = @import("utf16_dispatch.zig").Utf16ValueResult;
 fn dispatchBoolValue(tag: Backend, comptime real: anytype, args: anytype) BoolValueResult {
     inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
         if (cand == tag) {
@@ -958,18 +887,6 @@ fn dispatchBytesValue(tag: Backend, comptime real: anytype, args: anytype) Bytes
         }
     }
     return .{ .out_of_memory = true };
-}
-
-fn dispatchUtf16Value(tag: Backend, comptime real: anytype, args: anytype) Utf16ValueResult {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
-        if (cand == tag) {
-            if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
-                return @call(.auto, real, .{cand} ++ args);
-            }
-            return error.InvalidArgument;
-        }
-    }
-    return error.InvalidArgument;
 }
 
 pub fn valueIsBool(tag: Backend, ctx_addr: usize, callback_bytes: []const u8) bool {

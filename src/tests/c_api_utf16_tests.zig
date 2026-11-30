@@ -59,6 +59,22 @@ test "c_api: packed non-primary backend preserves UTF-16 code units" {
         defer c_api.jsbay_free_utf16(output);
         try testing.expectEqual(@as(u64, 0), exception);
         try testing.expectEqualSlices(u16, &expected, output.data.?[0..output.len]);
+
+        const source = "({toString(){throw 'utf16-error'}})";
+        var object: u64 = 0;
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = "<utf16-test>", .len = 12 }, null, &object, &exception));
+        defer _ = c_api.jsbay_value_release(object);
+        var thrown_output = c_api.Utf16Buffer{ .data = null, .len = 0 };
+        try testing.expectEqual(@as(c_int, 1), c_api.jsbay_value_to_utf16(object, &thrown_output, &exception));
+        try testing.expect(thrown_output.data == null);
+        try testing.expect(exception != 0);
+        defer _ = c_api.jsbay_value_release(exception);
+        var thrown_text = c_api.Utf16Buffer{ .data = null, .len = 0 };
+        var nested_exception: u64 = 0;
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_utf16(exception, &thrown_text, &nested_exception));
+        defer c_api.jsbay_free_utf16(thrown_text);
+        try testing.expectEqual(@as(u64, 0), nested_exception);
+        try testing.expectEqualSlices(u16, &[_]u16{ 'u', 't', 'f', '1', '6', '-', 'e', 'r', 'r', 'o', 'r' }, thrown_text.data.?[0..thrown_text.len]);
     }
 
     // Single-backend builds have no packed non-primary engine to exercise.

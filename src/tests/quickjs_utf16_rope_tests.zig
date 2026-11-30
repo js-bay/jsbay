@@ -19,7 +19,7 @@ test "QuickJS UTF-16 rope conversion returns concatenated code units" {
             const value = ActiveEngine.getPropertyVal(ctx, global, "__utf16_rope") orelse return error.MissingValue;
             defer ActiveEngine.freeValue(ctx, value);
 
-            const actual = ActiveEngine.valueToUtf16Alloc(testing.allocator, ctx, value) orelse return error.NoUtf16;
+            const actual = backend.ActiveEngineModule.value.valueToUtf16Alloc(testing.allocator, ctx, value) orelse return error.NoUtf16;
             defer testing.allocator.free(actual);
             var expected: [9003]u16 = undefined;
             @memset(expected[0..9000], 'x');

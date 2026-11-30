@@ -360,16 +360,7 @@ pub fn newStringVal(ctx: Context, str: []const u8) Value {
     jsc.JSValueProtect(ctx_ref, result);
     return result;
 }
-
-pub fn newStringValUtf16(ctx: Context, str: []const u16) Value {
-    const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
-    const js_str = common.jsStringFromUtf16(str) orelse return null;
-    defer jsc.JSStringRelease(js_str);
-    const val = jsc.JSValueMakeString(ctx_ref, js_str);
-    if (val != null) jsc.JSValueProtect(ctx_ref, val);
-    return val;
-}
-
+pub const newStringValUtf16 = @import("utf16.zig").newStringVal;
 pub fn newNullVal(ctx: Context) Value {
     const result = jsc.JSValueMakeNull(@ptrCast(ctx));
     jsc.JSValueProtect(@ptrCast(ctx), result);
@@ -484,18 +475,7 @@ pub fn valueToStringAlloc(allocator: std.mem.Allocator, ctx: Context, val: Value
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     return common.valueToStringAlloc(allocator, ctx_ref, common.liftSentinel(ctx_ref, val));
 }
-
-pub fn valueToUtf16Alloc(allocator: std.mem.Allocator, ctx: Context, val: Value) ?[]u16 {
-    if (val == null) return null;
-    const string = jsc.JSValueToStringCopy(@ptrCast(ctx), val, null) orelse return null;
-    defer jsc.JSStringRelease(string);
-    const len = jsc.JSStringGetLength(string);
-    const chars = jsc.JSStringGetCharactersPtr(string);
-    if (len == 0) return allocator.alloc(u16, 0) catch null;
-    if (chars == null) return null;
-    return allocator.dupe(u16, chars[0..len]) catch null;
-}
-
+pub const valueToUtf16Alloc = @import("utf16.zig").valueToAlloc;
 pub fn valueToStringVal(ctx: Context, val: Value) ?[]const u8 {
     return valueToStringAlloc(std.heap.c_allocator, ctx, val);
 }
