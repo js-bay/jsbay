@@ -42,22 +42,22 @@ export function recordVerifiedIssue(issueNumber, proofPath, environment = proces
   const proof = proofPath ? JSON.parse(readFileSync(proofPath, 'utf8')) : null;
   if (proof && String(proof.issue) !== String(issueNumber)) throw new Error('OHPM proof issue does not match the requested issue');
 
-  let reopened = false;
-  if (!proof) {
-    reopened = wasReopened(issue, repository);
-    if (reopened) {
-      runGh(['issue', 'edit', String(issueNumber), '--repo', repository, '--add-label', 'harmony-ohpm-manual-review']);
-      console.error(`::notice::OHPM issue #${issueNumber} was reopened and is now marked for manual review.`);
-      return;
-    }
-  }
-
   const completion = completeVerifiedIssue(issue, {
     identity: proof?.identity,
     runId: environment.GITHUB_RUN_ID,
     runAttempt: environment.GITHUB_RUN_ATTEMPT ?? '1',
     time: new Date().toISOString(),
   });
+  let reopened = false;
+  if (!proof) {
+    reopened = wasReopened(issue, repository);
+    if (reopened) {
+      runGh(['issue', 'edit', String(issueNumber), '--repo', repository, '--add-label', 'harmony-ohpm-install-verified']);
+      runGh(['issue', 'edit', String(issueNumber), '--repo', repository, '--add-label', 'harmony-ohpm-manual-review']);
+      console.error(`::notice::OHPM issue #${issueNumber} was reopened and is now marked for manual review.`);
+      return;
+    }
+  }
   const temp = mkdtempSync(join(tmpdir(), 'jsbay-ohpm-record-'));
   try {
     const bodyPath = join(temp, 'issue.md');

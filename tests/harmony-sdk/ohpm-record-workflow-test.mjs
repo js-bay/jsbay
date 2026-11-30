@@ -98,8 +98,9 @@ if (args[0] === 'label' && args[1] === 'create') {
   issue.body = readFileSync(args[args.indexOf('--body-file') + 1], 'utf8');
   writeFileSync(file, JSON.stringify(issue));
 } else if (args[0] === 'issue' && args[1] === 'edit' && args.includes('--add-label')) {
-  if (fail === 'label') process.exit(42);
-  issue.labels.push({ name: args[args.indexOf('--add-label') + 1] });
+  const name = args[args.indexOf('--add-label') + 1];
+  if (fail === 'label' || fail === 'label-' + name) process.exit(42);
+  if (!issue.labels.some((label) => label.name === name)) issue.labels.push({ name });
   writeFileSync(file, JSON.stringify(issue));
 } else if (args[0] === 'issue' && args[1] === 'close') {
   if (fail === 'close') process.exit(42);
@@ -259,6 +260,30 @@ try {
   assert.equal(manuallyReviewedRecovery.state, 'open');
   assert.equal(manuallyReviewedRecovery.labels.some((label) => label.name === 'harmony-ohpm-manual-review'), true);
   assert.equal(selectVerifiedIssues([manuallyReviewedRecovery]).length, 0);
+
+  const missingVerifiedLabelRecovery = { ...reopenedIssue, labels: [] };
+  writeFileSync(issuePath, JSON.stringify(missingVerifiedLabelRecovery));
+  const restoredLabels = runRecord(issue.number, undefined, environment);
+  assert.equal(restoredLabels.status, 0, restoredLabels.stderr);
+  const restoredIssue = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(restoredIssue.state, 'open');
+  assert.equal(restoredIssue.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
+  assert.equal(restoredIssue.labels.some((label) => label.name === 'harmony-ohpm-manual-review'), true);
+
+  const interruptedManualLabel = { ...reopenedIssue, labels: [] };
+  writeFileSync(issuePath, JSON.stringify(interruptedManualLabel));
+  environment.MOCK_GH_FAIL_STEP = 'label-harmony-ohpm-manual-review';
+  assert.notEqual(runRecord(issue.number, undefined, environment).status, 0);
+  const stateAfterManualLabelFailure = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(stateAfterManualLabelFailure.state, 'open');
+  assert.equal(stateAfterManualLabelFailure.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
+  assert.equal(stateAfterManualLabelFailure.labels.some((label) => label.name === 'harmony-ohpm-manual-review'), false);
+  delete environment.MOCK_GH_FAIL_STEP;
+  assert.equal(runRecord(issue.number, undefined, environment).status, 0);
+  const stateAfterManualLabelRetry = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(stateAfterManualLabelRetry.state, 'open');
+  assert.equal(stateAfterManualLabelRetry.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
+  assert.equal(stateAfterManualLabelRetry.labels.some((label) => label.name === 'harmony-ohpm-manual-review'), true);
   const manuallyUnmarked = { ...manuallyReviewedRecovery, labels: manuallyReviewedRecovery.labels.filter((label) => label.name !== 'harmony-ohpm-manual-review') };
   writeFileSync(issuePath, JSON.stringify(manuallyUnmarked));
   const unmarkedRecovery = discoverCandidates([manuallyUnmarked], () => [{ event: 'reopened' }], 0);
