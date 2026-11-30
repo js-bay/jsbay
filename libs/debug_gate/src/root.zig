@@ -1,7 +1,6 @@
 //! debug_gate: High-performance, hardware-sympathetic cross-engine debug flow control.
 //!
-//! Provides zero-cost execution gating, hardware-accelerated script breakpoint
-//! bit matrices, and compact sparse position indexers.
+//! Provides zero-cost execution gating, hardware-accelerated script breakpoint bit matrices, and compact sparse position indexers.
 
 pub const gatekeeper = @import("gatekeeper.zig");
 pub const script_matrix = @import("script_matrix.zig");

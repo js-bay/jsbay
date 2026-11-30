@@ -1,7 +1,6 @@
 //! ScriptBitMatrix: Hardware-accelerated 256-bit sparse script breakpoint matrix.
 //!
-//! Uses hardware bit operations (@ctz, @popCount) to achieve O(1) single-cycle
-//! script breakpoint filtering and membership testing across 256 distinct script IDs.
+//! Uses hardware bit operations to achieve O(1) single-cycle script breakpoint filtering and membership testing across 256 distinct script IDs.
 
 const std = @import("std");
 

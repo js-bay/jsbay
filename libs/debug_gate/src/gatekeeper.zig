@@ -1,8 +1,6 @@
 //! Gatekeeper: Hardware-sympathetic 64-bit atomic debug flow control gate.
 //!
-//! Exposes a single 64-bit atomic state word that can be shared across language
-//! engines (QuickJS, JSC, Hermes, etc.) to allow zero-branch, single-cycle
-//! short-circuiting in engine dispatch hot paths.
+//! Exposes a single 64-bit atomic state word that can be shared across language engines to allow zero-branch, single-cycle short-circuiting in engine dispatch hot paths.
 
 const std = @import("std");
 const ScriptBitMatrix = @import("script_matrix.zig").ScriptBitMatrix;
@@ -32,8 +30,7 @@ pub const AtomicGate = struct {
         return .{ .state = .init(initial) };
     }
 
-    /// Single-cycle test for engine hot loop. If this returns false, the engine
-    /// can execute without entering any debugger or location tracking code.
+    /// Single-cycle test for engine hot loop that returns false when execution can proceed without entering debug hooks.
     pub inline fn isActive(self: *const AtomicGate) bool {
         return self.state.load(.monotonic) != GateFlags.NONE;
     }
@@ -54,9 +51,7 @@ pub const AtomicGate = struct {
         self.state.store(flags, .release);
     }
 
-    /// Fast-path decision for hot location notification hooks.
-    /// Evaluates inhibitions (suppress, skip_all, dead), global demands,
-    /// and script-isolated resolved breakpoints in a single 64-bit atomic test.
+    /// Evaluates inhibitions, global demands, and script-isolated resolved breakpoints in a single 64-bit atomic test.
     pub inline fn evaluateLocationWork(
         self: *const AtomicGate,
         script_id: u32,

@@ -71,6 +71,7 @@ const Binding = struct {
     breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     resolved_breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     has_unbound_fallback: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    has_pre_collector_bytecode: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     script_breakpoint_mask: [4]std.atomic.Value(u64) = .{
         std.atomic.Value(u64).init(0),
         std.atomic.Value(u64).init(0),
@@ -262,6 +263,7 @@ pub fn attachSourceCollector(instance_id: i32, runtime: *anyopaque) bool {
         defer existing.mutex.unlock();
         if (existing.abandoned) return false;
         existing.runtime = runtime;
+        existing.has_pre_collector_bytecode.store(1, .seq_cst);
         existing.source_collection_owned.store(true, .seq_cst);
         armSource(existing);
         return existing.source_armed.load(.seq_cst);
@@ -271,6 +273,7 @@ pub fn attachSourceCollector(instance_id: i32, runtime: *anyopaque) bool {
         .instance_id = instance_id,
         .runtime = runtime,
         .alive = std.atomic.Value(u8).init(0),
+        .has_pre_collector_bytecode = std.atomic.Value(u8).init(1),
     };
     map.put(instance_id, binding) catch {
         destroyBinding(binding);
@@ -1333,6 +1336,7 @@ fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
         binding.breakpoints.items,
         binding.journal.scripts.items,
         binding.journal.next_script_id,
+        binding.has_pre_collector_bytecode.load(.seq_cst) != 0,
         resolveBreakpoint,
         &out_mask,
     );

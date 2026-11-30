@@ -1,7 +1,6 @@
 //! Low-overhead debugger execution gating and script breakpoint routing.
 //!
-//! Provides fast-path predicates to bypass location work for scripts without breakpoints
-//! while conservatively preserving breakpoint hits for cold-attached or journal-evicted scripts.
+//! Provides fast-path predicates to bypass location work for scripts without breakpoints while conservatively preserving breakpoint hits for cold-attached or journal-evicted scripts.
 
 const std = @import("std");
 const debug_gate = @import("debug_gate");
@@ -108,6 +107,7 @@ pub fn refreshResolvedBreakpoints(
     breakpoints: anytype,
     scripts: []const Script,
     next_script_id: u32,
+    has_pre_collector_bytecode: bool,
     resolve_fn: anytype,
     out_mask: *[4]u64,
 ) struct { total_resolved: u32, has_unbound_fallback: bool } {
@@ -117,10 +117,8 @@ pub fn refreshResolvedBreakpoints(
 
     if (breakpoints_active and breakpoints.len > 0) {
         const has_evictions = next_script_id > 1 and (next_script_id - 1) > scripts.len;
-        if (scripts.len == 0 or has_evictions) {
-            // Cold attach or journal eviction: if retained scripts do not account for all
-            // historically loaded sources, retain a conservative fallback count so live
-            // functions from evicted scripts continue to trigger location inspection.
+        if (scripts.len == 0 or has_evictions or has_pre_collector_bytecode) {
+            // Retain a conservative fallback when pre-collector bytecode or journal evictions may leave live functions outside the retained script inventory.
             has_unbound = true;
         }
 
@@ -167,7 +165,7 @@ test "debugger_gate: pending breakpoint on unmatched url does not trigger locati
     var out_mask: [4]u64 = undefined;
     const bp = [_]Breakpoint{.{ .id = 1, .line = 10, .column = 0, .url = "unmatched.js", .condition = "" }};
     const scripts = [_]Script{};
-    const res = refreshResolvedBreakpoints(true, &bp, &scripts, 1, struct {
+    const res = refreshResolvedBreakpoints(true, &bp, &scripts, 1, false, struct {
         fn resolve(_: Script, _: anytype) ?struct { line: i32, column: i32 } {
             return null;
         }

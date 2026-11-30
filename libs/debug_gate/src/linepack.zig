@@ -1,10 +1,6 @@
 //! LinePack: Hardware-friendly compact sparse line index.
 //!
-//! Inspired by Redis's listpack architecture, LinePack overlays a contiguous,
-//! fixed-stride checkpoint directory on top of raw stream-encoded position tables.
-//! Uses mathematically strict, cache-friendly binary search over flat sorted
-//! checkpoints to guarantee O(log K) lookups (where K is typically < 64) with
-//! zero heap allocation and 100% L1 cache line residency.
+//! Overlays a contiguous, fixed-stride checkpoint directory on top of raw stream-encoded position tables. Binary search over flat sorted checkpoints guarantees O(log K) lookups with zero heap allocation.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -35,8 +31,7 @@ pub const LinePack = struct {
             self.entries.deinit(allocator);
         }
 
-        /// Ingests a decoded location during the initial parse pass.
-        /// Records a checkpoint whenever the PC exceeds the stride boundary.
+        /// Ingests a decoded location during the initial parse pass and records a checkpoint when the PC exceeds the stride boundary.
         pub fn maybeAddCheckpoint(
             self: *Builder,
             allocator: Allocator,
@@ -70,10 +65,7 @@ pub const LinePack = struct {
         self.* = undefined;
     }
 
-    /// Finds the closest preceding checkpoint where checkpoint.pc <= target_pc.
-    /// Uses strict upper-bound binary search over the flat contiguous checkpoint slice.
-    /// Guaranteed to return the nearest preceding checkpoint in at most 4~6 comparisons
-    /// within a single L1 data cache line.
+    /// Finds the closest preceding checkpoint where checkpoint.pc <= target_pc using upper-bound binary search over flat sorted checkpoints.
     pub inline fn findAnchor(self: *const LinePack, target_pc: u32) Checkpoint {
         if (self.checkpoints.len == 0) {
             return .{ .pc = 0, .line = 1, .col = 1, .buf_offset = 0 };
@@ -91,8 +83,7 @@ pub const LinePack = struct {
             }
         }
 
-        // low is the index of first checkpoint with pc > target_pc.
-        // Therefore, the closest preceding checkpoint is at low - 1.
+        // Return the closest preceding checkpoint when low exceeds zero.
         if (low > 0) {
             return self.checkpoints[low - 1];
         }
