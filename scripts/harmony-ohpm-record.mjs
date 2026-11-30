@@ -6,22 +6,47 @@ import { fileURLToPath } from 'node:url';
 import { completeVerifiedIssue } from './harmony-ohpm-state.mjs';
 
 function runGh(args) {
-  return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      const detail = `${error.message}\n${error.stderr?.toString() ?? ''}`;
+      const retryable = /(?:HTTP\s*)?(?:429|500|502|503|504)\b|rate limit|secondary rate|ECONNRESET|ETIMEDOUT|connection reset|TLS handshake timeout/i.test(detail);
+      if (!retryable || attempt === 2) {
+        if (error.stderr) process.stderr.write(error.stderr);
+        throw error;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250 * (2 ** attempt));
+    }
+  }
+  throw new Error('GitHub CLI retry loop ended unexpectedly');
+}
+
+function wasReopened(issue, repository) {
+  const pages = JSON.parse(runGh([
+    'api', '--paginate', '--slurp',
+    `repos/${repository}/issues/${issue.number}/events?per_page=100`,
+  ]));
+  if (!Array.isArray(pages) || pages.some((page) => !Array.isArray(page))) {
+    throw new Error('Invalid GitHub issue event history');
+  }
+  return pages.flat().some((event) => event?.event === 'reopened');
 }
 
 export function recordVerifiedIssue(issueNumber, proofPath, environment = process.env) {
   if (!/^[1-9]\d*$/.test(String(issueNumber))) throw new Error('Invalid OHPM issue number');
   if (!/^[^/]+\/[^/]+$/.test(environment.GITHUB_REPOSITORY ?? '')) throw new Error('Invalid GitHub repository');
   const issue = JSON.parse(runGh(['api', `repos/${environment.GITHUB_REPOSITORY}/issues/${issueNumber}`]));
+  if (issue.state === 'closed') return;
+  if (wasReopened(issue, environment.GITHUB_REPOSITORY)) return;
   const proof = proofPath ? JSON.parse(readFileSync(proofPath, 'utf8')) : null;
+  if (proof && String(proof.issue) !== String(issueNumber)) throw new Error('OHPM proof issue does not match the requested issue');
   const completion = completeVerifiedIssue(issue, {
     identity: proof?.identity,
     runId: environment.GITHUB_RUN_ID,
     runAttempt: environment.GITHUB_RUN_ATTEMPT ?? '1',
     time: new Date().toISOString(),
   });
-  if (issue.state === 'closed' && !completion.close) return;
-
   const temp = mkdtempSync(join(tmpdir(), 'jsbay-ohpm-record-'));
   try {
     const bodyPath = join(temp, 'issue.md');

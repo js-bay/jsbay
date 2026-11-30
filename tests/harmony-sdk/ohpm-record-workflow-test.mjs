@@ -6,16 +6,40 @@ import { join, resolve } from 'node:path';
 import { createSubmissionState, renderIssueState, renderIssueTitle, transitionIssueState, parseIssueState } from '../../scripts/harmony-ohpm-state.mjs';
 import { selectVerifiedIssues } from '../../scripts/harmony-ohpm-monitor.mjs';
 
+const monitorWorkflow = readFileSync(resolve('.github/workflows/harmony-ohpm-monitor.yml'), 'utf8');
+const recordJob = monitorWorkflow.split('  record:\n')[1];
+const downloadStep = recordJob.split('      - name: Record verified installation')[0];
+assert.match(downloadStep, /pattern: harmony-proof-\$\{\{ matrix\.issue \}\}/);
+assert.doesNotMatch(downloadStep, /continue-on-error:/);
+assert.match(recordJob, /if: matrix\.mode == 'recover' \|\| contains\(fromJSON\(needs\.proof-artifacts\.outputs\.artifacts\)/);
+assert.match(recordJob, /name: Skip unverified issue/);
+
 const mockGh = `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 const file = process.env.MOCK_GH_ISSUE;
 const issue = JSON.parse(readFileSync(file, 'utf8'));
 const fail = process.env.MOCK_GH_FAIL_STEP;
+function failOnce(step) {
+  if (process.env.MOCK_GH_TRANSIENT_FAIL_STEP !== step) return false;
+  const failuresPath = process.env.MOCK_GH_FAILURES;
+  const failures = JSON.parse(readFileSync(failuresPath, 'utf8'));
+  if (failures[step]) return false;
+  failures[step] = 1;
+  writeFileSync(failuresPath, JSON.stringify(failures));
+  process.stderr.write('HTTP 503 Service Unavailable\\n');
+  process.exit(1);
+}
 if (args[0] === 'api') {
-  process.stdout.write(JSON.stringify(issue));
+  if (args.some((argument) => argument.endsWith('/events?per_page=100'))) {
+    if (process.env.MOCK_GH_FAIL_EVENTS === 'true') process.exit(42);
+    process.stdout.write(readFileSync(process.env.MOCK_GH_EVENTS, 'utf8'));
+  } else {
+    process.stdout.write(JSON.stringify(issue));
+  }
 } else if (args[0] === 'issue' && args[1] === 'edit' && args.includes('--body-file')) {
   if (fail === 'body') process.exit(42);
+  failOnce('body');
   issue.body = readFileSync(args[args.indexOf('--body-file') + 1], 'utf8');
   writeFileSync(file, JSON.stringify(issue));
 } else if (args[0] === 'issue' && args[1] === 'edit' && args.includes('--add-label')) {
@@ -46,7 +70,7 @@ function makeSubmittedIssue() {
     runId: '77', runAttempt: '1', time: '2026-11-20T12:01:00.000Z', result: 'OHPM accepted the submission request.',
   });
   return {
-    issue: { number: 42, state: 'open', title: renderIssueTitle(submitted), body: renderIssueState(submitted), labels: [] },
+    issue: { number: 42, state: 'open', updated_at: '2026-11-20T12:01:00.000Z', title: renderIssueTitle(submitted), body: renderIssueState(submitted), labels: [] },
     proof: { issue: '42', identity: submitted },
   };
 }
@@ -62,6 +86,7 @@ try {
   const bin = join(root, 'bin');
   const issuePath = join(root, 'issue.json');
   const proofPath = join(root, 'proof.json');
+  const eventsPath = join(root, 'events.json');
   const ghPath = join(bin, 'gh');
   const { issue, proof } = makeSubmittedIssue();
   const serializedIdentity = proof.identity;
@@ -71,6 +96,7 @@ try {
   writeFileSync(ghPath, mockGh);
   chmodSync(ghPath, 0o755);
   writeFileSync(proofPath, JSON.stringify(proof));
+  writeFileSync(eventsPath, JSON.stringify([[]]));
 
   for (const failStep of ['body', 'label', 'close']) {
     const initial = { ...issue, labels: [] };
@@ -82,6 +108,7 @@ try {
       GITHUB_RUN_ID: '88',
       GITHUB_RUN_ATTEMPT: '1',
       MOCK_GH_ISSUE: issuePath,
+      MOCK_GH_EVENTS: eventsPath,
       MOCK_GH_FAIL_STEP: failStep,
     };
     const firstRun = runRecord(issue.number, proofPath, environment);
@@ -102,7 +129,7 @@ try {
     const retry = failStep === 'body'
       ? runRecord(issue.number, proofPath, environment)
       : runRecord(issue.number, undefined, environment);
-    assert.equal(retry.status, 0, `${failStep} interruption should recover on retry`);
+    assert.equal(retry.status, 0, `${failStep} interruption should recover on retry: ${retry.stderr}`);
     const completed = JSON.parse(readFileSync(issuePath, 'utf8'));
     assert.equal(completed.state, 'closed');
     assert.equal(parseIssueState(completed.body).status, 'install-verified');
@@ -117,11 +144,59 @@ try {
     GITHUB_REPOSITORY: 'example/jsbay',
     GITHUB_RUN_ID: '88',
     MOCK_GH_ISSUE: issuePath,
+    MOCK_GH_EVENTS: eventsPath,
   };
   assert.notEqual(runRecord(issue.number, undefined, environment).status, 0);
   assert.equal(JSON.parse(readFileSync(issuePath, 'utf8')).state, 'open');
+  const missingProof = join(root, 'missing-proof.json');
+  assert.notEqual(runRecord(issue.number, missingProof, environment).status, 0, 'listed proof missing after download must fail');
+  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), oldLabel);
   assert.equal(runRecord(issue.number, proofPath, environment).status, 0);
   assert.equal(JSON.parse(readFileSync(issuePath, 'utf8')).state, 'closed');
+
+  const verifiedState = transitionIssueState(issue, 'public-verified', {
+    runId: '77', runAttempt: '1', time: '2026-11-20T12:02:00.000Z', result: 'Public package matched the release asset.',
+  });
+  const installState = transitionIssueState({ ...issue, body: renderIssueState(verifiedState) }, 'install-verified', {
+    runId: '77', runAttempt: '1', time: '2026-11-20T12:03:00.000Z', result: 'Public package install and consumer build passed.',
+  });
+  const reopenedIssue = { ...issue, body: renderIssueState(installState), labels: [{ name: 'harmony-ohpm-install-verified' }] };
+  writeFileSync(issuePath, JSON.stringify(reopenedIssue));
+  writeFileSync(eventsPath, JSON.stringify([[{ event: 'assigned' }], [{ event: 'reopened', created_at: '2026-11-20T12:04:00.000Z' }]]));
+  assert.equal(selectVerifiedIssues([reopenedIssue]).length, 1);
+  const reopenedRecovery = runRecord(issue.number, undefined, environment);
+  assert.equal(reopenedRecovery.status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), reopenedIssue);
+
+  const reopenedDuringVerification = { ...issue, labels: [] };
+  writeFileSync(issuePath, JSON.stringify(reopenedDuringVerification));
+  writeFileSync(eventsPath, JSON.stringify([[{ event: 'reopened', created_at: '2026-11-20T12:02:00.000Z' }]]));
+  assert.equal(runRecord(issue.number, proofPath, environment).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), reopenedDuringVerification);
+
+  const oldReopen = { ...issue, labels: [] };
+  writeFileSync(issuePath, JSON.stringify(oldReopen));
+  writeFileSync(eventsPath, JSON.stringify([[{ event: 'reopened', created_at: '2026-11-20T12:00:30.000Z' }]]));
+  assert.equal(runRecord(issue.number, proofPath, environment).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), oldReopen);
+
+  writeFileSync(issuePath, JSON.stringify(issue));
+  writeFileSync(eventsPath, JSON.stringify([[{ event: 'reopened', created_at: '2026-11-20T12:04:00.000Z' }]]));
+  environment.MOCK_GH_FAIL_EVENTS = 'true';
+  assert.notEqual(runRecord(issue.number, proofPath, environment).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(issuePath, 'utf8')), issue);
+
+  writeFileSync(issuePath, JSON.stringify(issue));
+  writeFileSync(eventsPath, JSON.stringify([[]]));
+  const failuresPath = join(root, 'transient-failures.json');
+  writeFileSync(failuresPath, JSON.stringify({}));
+  environment.MOCK_GH_FAIL_EVENTS = 'false';
+  environment.MOCK_GH_TRANSIENT_FAIL_STEP = 'body';
+  environment.MOCK_GH_FAILURES = failuresPath;
+  assert.equal(runRecord(issue.number, proofPath, environment).status, 0);
+  const completedAfterTransientFailure = JSON.parse(readFileSync(issuePath, 'utf8'));
+  assert.equal(completedAfterTransientFailure.state, 'closed');
+  assert.equal(JSON.parse(readFileSync(failuresPath, 'utf8')).body, 1);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

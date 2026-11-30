@@ -53,6 +53,8 @@ jobs:
       count: ${{ steps.pending.outputs.count }}
       recovery: ${{ steps.pending.outputs.recovery }}
       recovery_count: ${{ steps.pending.outputs.recovery_count }}
+      records: ${{ steps.pending.outputs.records }}
+      records_count: ${{ steps.pending.outputs.records_count }}
     steps:
       - uses: actions/checkout@v7
       - name: Select submitted packages
@@ -69,6 +71,8 @@ jobs:
             echo "count=$(jq '.include | length' <<< "$matrix")"
             echo "recovery=$(jq -c '.recovery' <<< "$discovery")"
             echo "recovery_count=$(jq '.recovery | length' <<< "$discovery")"
+            echo "records=$(jq -c '.records' <<< "$discovery")"
+            echo "records_count=$(jq '.records | length' <<< "$discovery")"
           } >> "$GITHUB_OUTPUT"
 
   reconcile:
@@ -189,48 +193,71 @@ jobs:
           path: ${{ runner.temp }}/harmony-proof.json
           if-no-files-found: error
 
-  record:
-    name: Record verified Harmony packages
+  proof-artifacts:
+    name: Find verification proofs
     needs: [discover, verify]
-    if: always() && !cancelled() && needs.discover.result == 'success' && github.ref == 'refs/heads/main' && (needs.discover.outputs.count != '0' || needs.discover.outputs.recovery_count != '0')
+    if: always() && !cancelled() && needs.discover.result == 'success' && github.ref == 'refs/heads/main' && needs.discover.outputs.records_count != '0'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      artifacts: ${{ steps.proofs.outputs.artifacts }}
+    steps:
+      - name: List available verification proofs
+        id: proofs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pages=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
+          artifacts=$(jq -ce 'if type != "array" or any(.[]; type != "object" or (.artifacts | type) != "array") then error("invalid workflow artifact response") else [.[] | .artifacts[] | select(.expired == false) | .name | select(type == "string" and test("^harmony-proof-[1-9][0-9]*$"))] end' <<< "$pages")
+          echo "artifacts=$artifacts" >> "$GITHUB_OUTPUT"
+
+  record:
+    name: Record ${{ matrix.backend }} ${{ matrix.version }}
+    needs: [discover, verify, proof-artifacts]
+    if: always() && !cancelled() && needs.discover.result == 'success' && needs.proof-artifacts.result == 'success' && github.ref == 'refs/heads/main' && needs.discover.outputs.records_count != '0'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover.outputs.records) }}
+    concurrency:
+      group: harmony-ohpm-${{ matrix.version }}-${{ matrix.backend }}
+      queue: max
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
-        if: needs.discover.outputs.count != '0'
+        if: matrix.mode == 'verify' && contains(fromJSON(needs.proof-artifacts.outputs.artifacts), format('harmony-proof-{0}', matrix.issue))
         with:
-          pattern: harmony-proof-*
+          pattern: harmony-proof-${{ matrix.issue }}
           path: ${{ runner.temp }}/harmony-proofs
-      - name: Record successful installation and consumer build
+          merge-multiple: true
+      - name: Skip unverified issue
+        if: matrix.mode == 'verify' && !contains(fromJSON(needs.proof-artifacts.outputs.artifacts), format('harmony-proof-{0}', matrix.issue))
+        run: echo '::notice::No successful verification proof exists for this issue.'
+      - name: Record verified installation and consumer build
+        if: matrix.mode == 'recover' || contains(fromJSON(needs.proof-artifacts.outputs.artifacts), format('harmony-proof-{0}', matrix.issue))
         env:
           GH_TOKEN: ${{ github.token }}
-          RECOVERY: ${{ needs.discover.outputs.recovery }}
+          ISSUE: ${{ matrix.issue }}
+          MODE: ${{ matrix.mode }}
+          VERSION: ${{ matrix.version }}
+          BACKEND: ${{ matrix.backend }}
         run: |
           set -euo pipefail
-          gh label create harmony-ohpm-install-verified --repo "$GITHUB_REPOSITORY" --color 0e8a16 --description 'OHPM package installed and consumer built' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-install-verified" > /dev/null
-          failed=0
-          if compgen -G "$RUNNER_TEMP/harmony-proofs/*/harmony-proof.json" > /dev/null; then
-            for proof in "$RUNNER_TEMP"/harmony-proofs/*/harmony-proof.json; do
-              issue=$(jq -er '.issue | select(test("^[0-9]+$"))' "$proof") || { failed=1; continue; }
-              if ! node scripts/harmony-ohpm-record.mjs "$issue" "$proof"; then
-                echo "::error::Could not record verification result from $proof"
-                failed=1
-              fi
-            done
-          fi
-          while IFS= read -r issue; do
-            [[ "$issue" =~ ^[0-9]+$ ]] || { failed=1; continue; }
-            if ! node scripts/harmony-ohpm-record.mjs "$issue"; then
-              echo "::error::Could not close previously verified issue $issue"
-              failed=1
-            fi
-          done < <(jq -r '.[].issue' <<< "$RECOVERY")
-          if [[ "$failed" != 0 ]]; then
-            echo '::error::One or more verified OHPM issues could not be completed.'
+          proof="$RUNNER_TEMP/harmony-proofs/harmony-proof.json"
+          if [[ "$MODE" == verify && ! -f "$proof" ]]; then
+            echo '::error::The listed verification proof was not downloaded.'
             exit 1
           fi
+          gh label create harmony-ohpm-install-verified --repo "$GITHUB_REPOSITORY" --color 0e8a16 --description 'OHPM package installed and consumer built' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-install-verified" > /dev/null
+          args=(scripts/harmony-ohpm-record.mjs "$ISSUE")
+          if [[ "$MODE" == verify ]]; then args+=("$proof"); fi
+          node "${args[@]}"

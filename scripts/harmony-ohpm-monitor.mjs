@@ -8,7 +8,7 @@ export function trackingSlot(now = Date.now()) {
   return Math.floor(now / 21600000);
 }
 
-export function selectTrackingIssues(issues, slot = trackingSlot()) {
+export function selectTrackingIssues(issues, slot = trackingSlot(), limit = 256) {
   const candidates = new Map();
   for (const issue of issues) {
     if (!Number.isSafeInteger(issue.number) || issue.number <= 0) continue;
@@ -19,10 +19,30 @@ export function selectTrackingIssues(issues, slot = trackingSlot()) {
     if (candidates.has(key)) candidates.set(key, null);
     else candidates.set(key, { issue: issue.number, version: state.version, backend: state.backend });
   }
-  const selected = [...candidates.values()].filter(Boolean);
-  if (selected.length <= 256) return selected;
-  const start = (slot * 256) % selected.length;
-  return Array.from({ length: 256 }, (_, i) => selected[(start + i) % selected.length]);
+  return rotateCandidates([...candidates.values()].filter(Boolean), limit, slot);
+}
+
+function rotateCandidates(candidates, limit, slot) {
+  const count = Math.min(candidates.length, limit);
+  if (count === candidates.length) return candidates;
+  const start = (slot * count) % candidates.length;
+  return Array.from({ length: count }, (_, i) => candidates[(start + i) % candidates.length]);
+}
+
+export function selectRecordCandidates(pending, recovery, slot = trackingSlot()) {
+  const pendingBase = pending.length > 0 && recovery.length > 0 ? 128 : pending.length > 0 ? 256 : 0;
+  const recoveryBase = pending.length > 0 && recovery.length > 0 ? 128 : recovery.length > 0 ? 256 : 0;
+  let pendingCount = Math.min(pending.length, pendingBase);
+  let recoveryCount = Math.min(recovery.length, recoveryBase);
+  let remaining = 256 - pendingCount - recoveryCount;
+  const pendingExtra = Math.min(pending.length - pendingCount, remaining);
+  pendingCount += pendingExtra;
+  remaining -= pendingExtra;
+  recoveryCount += Math.min(recovery.length - recoveryCount, remaining);
+  return [
+    ...rotateCandidates(pending, pendingCount, slot).map((item) => ({ ...item, mode: 'verify' })),
+    ...rotateCandidates(recovery, recoveryCount, slot).map((item) => ({ ...item, mode: 'recover' })),
+  ];
 }
 
 export function selectVerifiedIssues(issues) {
@@ -30,7 +50,8 @@ export function selectVerifiedIssues(issues) {
   for (const issue of issues) {
     if (!Number.isSafeInteger(issue.number) || issue.number <= 0) continue;
     try {
-      if (stateFromIssue(issue).status === 'install-verified') verified.push({ issue: issue.number });
+      const state = stateFromIssue(issue);
+      if (state.status === 'install-verified') verified.push({ issue: issue.number, version: state.version, backend: state.backend });
     } catch { /* Invalid issue records are never candidates for automatic closure. */ }
   }
   return verified;
@@ -75,7 +96,14 @@ export function registryIntegrity(status, body, version) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv[2] === 'discover') {
     const issues = JSON.parse(readFileSync(0, 'utf8'));
-    process.stdout.write(JSON.stringify({ include: selectTrackingIssues(issues), recovery: selectVerifiedIssues(issues) }));
+    const pending = selectTrackingIssues(issues, trackingSlot(), Number.MAX_SAFE_INTEGER);
+    const recovery = selectVerifiedIssues(issues);
+    const records = selectRecordCandidates(pending, recovery);
+    process.stdout.write(JSON.stringify({
+      include: records.filter((item) => item.mode === 'verify').map(({ mode, ...item }) => item),
+      recovery: records.filter((item) => item.mode === 'recover').map(({ mode, ...item }) => item),
+      records,
+    }));
   } else if (process.argv[2] === 'probe') {
     const result = registryIntegrity(Number(process.argv[3]), readFileSync(process.argv[5], 'utf8'), process.argv[4]);
     process.stdout.write(result ?? 'not-public');
