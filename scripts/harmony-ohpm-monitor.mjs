@@ -4,7 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { stateFromIssue } from './harmony-ohpm-state.mjs';
 import { validHarmonyVersion } from './validate-harmony-version.mjs';
 
-export function selectTrackingIssues(issues, slot = Math.floor(Date.now() / 7200000)) {
+export function trackingSlot(now = Date.now()) {
+  return Math.floor(now / 21600000);
+}
+
+export function selectTrackingIssues(issues, slot = trackingSlot(), limit = 256) {
   const candidates = new Map();
   for (const issue of issues) {
     if (!Number.isSafeInteger(issue.number) || issue.number <= 0) continue;
@@ -15,10 +19,48 @@ export function selectTrackingIssues(issues, slot = Math.floor(Date.now() / 7200
     if (candidates.has(key)) candidates.set(key, null);
     else candidates.set(key, { issue: issue.number, version: state.version, backend: state.backend });
   }
-  const selected = [...candidates.values()].filter(Boolean);
-  if (selected.length <= 256) return selected;
-  const start = (slot * 256) % selected.length;
-  return Array.from({ length: 256 }, (_, i) => selected[(start + i) % selected.length]);
+  return rotateCandidates([...candidates.values()].filter(Boolean), limit, slot);
+}
+
+function rotateCandidates(candidates, limit, slot) {
+  const count = Math.min(candidates.length, limit);
+  if (count === candidates.length) return candidates;
+  const start = (slot * count) % candidates.length;
+  return Array.from({ length: count }, (_, i) => candidates[(start + i) % candidates.length]);
+}
+
+export function selectRecordCandidates(pending, recovery, slot = trackingSlot()) {
+  const pendingBase = pending.length > 0 && recovery.length > 0 ? 128 : pending.length > 0 ? 256 : 0;
+  const recoveryBase = pending.length > 0 && recovery.length > 0 ? 128 : recovery.length > 0 ? 256 : 0;
+  let pendingCount = Math.min(pending.length, pendingBase);
+  let recoveryCount = Math.min(recovery.length, recoveryBase);
+  let remaining = 256 - pendingCount - recoveryCount;
+  const pendingExtra = Math.min(pending.length - pendingCount, remaining);
+  pendingCount += pendingExtra;
+  remaining -= pendingExtra;
+  recoveryCount += Math.min(recovery.length - recoveryCount, remaining);
+  return [
+    ...rotateCandidates(pending, pendingCount, slot).map((item) => ({ ...item, mode: 'verify' })),
+    ...rotateCandidates(recovery, recoveryCount, slot).map((item) => ({ ...item, mode: 'recover' })),
+  ];
+}
+
+export function selectRecordMatrix(records, artifacts) {
+  const available = new Set(artifacts);
+  return records.filter((item) => ['recover', 'manual-review'].includes(item.mode) || available.has(`harmony-proof-${item.issue}`));
+}
+
+export function selectVerifiedIssues(issues) {
+  const verified = [];
+  for (const issue of issues) {
+    if (!Number.isSafeInteger(issue.number) || issue.number <= 0) continue;
+    try {
+      const state = stateFromIssue(issue);
+      const manualReview = Array.isArray(issue.labels) && issue.labels.some((label) => label.name === 'harmony-ohpm-manual-review');
+      if (state.status === 'install-verified' && !manualReview) verified.push({ issue: issue.number, version: state.version, backend: state.backend });
+    } catch { /* Invalid issue records are never candidates for automatic closure. */ }
+  }
+  return verified;
 }
 
 export function untrackedReleasePackages(releases, issues, now = Date.now()) {
@@ -58,7 +100,11 @@ export function registryIntegrity(status, body, version) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === 'probe') {
+  if (process.argv[2] === 'filter-records') {
+    const records = JSON.parse(process.env.RECORD_CANDIDATES ?? 'null');
+    const artifacts = JSON.parse(readFileSync(0, 'utf8'));
+    process.stdout.write(JSON.stringify(selectRecordMatrix(records, artifacts)));
+  } else if (process.argv[2] === 'probe') {
     const result = registryIntegrity(Number(process.argv[3]), readFileSync(process.argv[5], 'utf8'), process.argv[4]);
     process.stdout.write(result ?? 'not-public');
   } else if (process.argv[2] === 'reconcile') {
