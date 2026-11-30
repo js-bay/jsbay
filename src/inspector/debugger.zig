@@ -72,12 +72,8 @@ const Binding = struct {
     resolved_breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     has_unbound_fallback: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     has_pre_collector_bytecode: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
-    script_breakpoint_mask: [4]std.atomic.Value(u64) = .{
-        std.atomic.Value(u64).init(0),
-        std.atomic.Value(u64).init(0),
-        std.atomic.Value(u64).init(0),
-        std.atomic.Value(u64).init(0),
-    },
+    script_breakpoint_mask: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
+    script_retained_mask: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
     break_requested: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     stepping_or_skip_pending: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     exception_mode: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
@@ -170,18 +166,9 @@ fn hasPendingLocationWork(binding: *const Binding) bool {
 }
 
 fn scriptHasBreakpoint(binding: *const Binding, script_id: u32) bool {
-    const masks = [4]u64{
-        binding.script_breakpoint_mask[0].load(.monotonic),
-        binding.script_breakpoint_mask[1].load(.monotonic),
-        binding.script_breakpoint_mask[2].load(.monotonic),
-        binding.script_breakpoint_mask[3].load(.monotonic),
-    };
-    return debugger_gate.scriptHasBreakpoint(
-        binding.resolved_breakpoint_count.load(.monotonic),
-        binding.has_unbound_fallback.load(.monotonic) != 0,
-        masks,
-        script_id,
-    );
+    const bp_masks = [4]u64{ binding.script_breakpoint_mask[0].load(.monotonic), binding.script_breakpoint_mask[1].load(.monotonic), binding.script_breakpoint_mask[2].load(.monotonic), binding.script_breakpoint_mask[3].load(.monotonic) };
+    const ret_masks = [4]u64{ binding.script_retained_mask[0].load(.monotonic), binding.script_retained_mask[1].load(.monotonic), binding.script_retained_mask[2].load(.monotonic), binding.script_retained_mask[3].load(.monotonic) };
+    return debugger_gate.scriptHasBreakpoint(binding.resolved_breakpoint_count.load(.monotonic), binding.has_unbound_fallback.load(.monotonic) != 0, bp_masks, ret_masks, script_id);
 }
 
 fn locationWorkPredicate(opaque_ptr: ?*anyopaque, script_tag: u64) callconv(.c) c_int {
@@ -194,7 +181,7 @@ fn locationWorkPredicate(opaque_ptr: ?*anyopaque, script_tag: u64) callconv(.c) 
     if (binding.stepping_or_skip_pending.load(.seq_cst) != 0) return 1;
     if (binding.breakpoints_active.load(.seq_cst) == 0) return 0;
     if (binding.resolved_breakpoint_count.load(.seq_cst) == 0) return 0;
-    if (script_tag != 0 and script_tag <= std.math.maxInt(u32)) {
+    if (script_tag <= std.math.maxInt(u32)) {
         if (!scriptHasBreakpoint(binding, @intCast(script_tag))) return 0;
     }
     return 1;
@@ -1330,7 +1317,8 @@ fn resolveBreakpoint(script: Script, bp: Breakpoint) ?struct { line: i32, column
 }
 
 fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
-    var out_mask: [4]u64 = undefined;
+    var out_bp_mask: [4]u64 = undefined;
+    var out_ret_mask: [4]u64 = undefined;
     const res = debugger_gate.refreshResolvedBreakpoints(
         binding.breakpoints_active.load(.seq_cst) != 0,
         binding.breakpoints.items,
@@ -1338,10 +1326,12 @@ fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
         binding.journal.next_script_id,
         binding.has_pre_collector_bytecode.load(.seq_cst) != 0,
         resolveBreakpoint,
-        &out_mask,
+        &out_bp_mask,
+        &out_ret_mask,
     );
     for (0..4) |i| {
-        binding.script_breakpoint_mask[i].store(out_mask[i], .seq_cst);
+        binding.script_breakpoint_mask[i].store(out_bp_mask[i], .seq_cst);
+        binding.script_retained_mask[i].store(out_ret_mask[i], .seq_cst);
     }
     binding.has_unbound_fallback.store(if (res.has_unbound_fallback) 1 else 0, .seq_cst);
     binding.resolved_breakpoint_count.store(res.total_resolved, .seq_cst);

@@ -109,11 +109,21 @@ pub fn refreshResolvedBreakpoints(
     next_script_id: u32,
     has_pre_collector_bytecode: bool,
     resolve_fn: anytype,
-    out_mask: *[4]u64,
+    out_bp_mask: *[4]u64,
+    out_ret_mask: *[4]u64,
 ) struct { total_resolved: u32, has_unbound_fallback: bool } {
     var total_resolved: u32 = 0;
-    var masks = [_]u64{ 0, 0, 0, 0 };
+    var bp_masks = [_]u64{ 0, 0, 0, 0 };
+    var ret_masks = [_]u64{ 0, 0, 0, 0 };
     var has_unbound = false;
+
+    for (scripts) |script| {
+        if (script.id < 256) {
+            const word_idx = script.id / 64;
+            const bit_idx: u6 = @intCast(script.id % 64);
+            ret_masks[word_idx] |= (@as(u64, 1) << bit_idx);
+        }
+    }
 
     if (breakpoints_active and breakpoints.len > 0) {
         const has_evictions = next_script_id > 1 and (next_script_id - 1) > scripts.len;
@@ -130,7 +140,7 @@ pub fn refreshResolvedBreakpoints(
                     if (script.id < 256) {
                         const word_idx = script.id / 64;
                         const bit_idx: u6 = @intCast(script.id % 64);
-                        masks[word_idx] |= (@as(u64, 1) << bit_idx);
+                        bp_masks[word_idx] |= (@as(u64, 1) << bit_idx);
                     }
                 }
             }
@@ -142,39 +152,48 @@ pub fn refreshResolvedBreakpoints(
         }
     }
 
-    out_mask.* = masks;
+    out_bp_mask.* = bp_masks;
+    out_ret_mask.* = ret_masks;
     return .{ .total_resolved = total_resolved, .has_unbound_fallback = has_unbound };
 }
 
 pub fn scriptHasBreakpoint(
     resolved_count: u32,
     has_unbound_fallback: bool,
-    masks: [4]u64,
+    bp_masks: [4]u64,
+    ret_masks: [4]u64,
     script_id: u32,
 ) bool {
     if (resolved_count == 0) return false;
-    if (script_id == 0 or has_unbound_fallback) return true;
     if (script_id < 256) {
-        const matrix = ScriptBitMatrix{ .words = masks };
-        return matrix.has(script_id);
+        const word_idx = script_id / 64;
+        const bit_idx: u6 = @intCast(script_id % 64);
+        const bit = @as(u64, 1) << bit_idx;
+        // Retained scripts have definitive breakpoint membership and ignore unbound fallbacks.
+        if ((ret_masks[word_idx] & bit) != 0) {
+            return (bp_masks[word_idx] & bit) != 0;
+        }
     }
-    return true;
+    return has_unbound_fallback;
 }
 
 test "debugger_gate: pending breakpoint on unmatched url does not trigger location work" {
-    var out_mask: [4]u64 = undefined;
+    var out_bp_mask: [4]u64 = undefined;
+    var out_ret_mask: [4]u64 = undefined;
     const bp = [_]Breakpoint{.{ .id = 1, .line = 10, .column = 0, .url = "unmatched.js", .condition = "" }};
     const scripts = [_]Script{};
     const res = refreshResolvedBreakpoints(true, &bp, &scripts, 1, false, struct {
         fn resolve(_: Script, _: anytype) ?struct { line: i32, column: i32 } {
             return null;
         }
-    }.resolve, &out_mask);
+    }.resolve, &out_bp_mask, &out_ret_mask);
     try std.testing.expect(res.has_unbound_fallback);
 }
 
 test "debugger_gate: script bitmask correctly isolates unrelated script IDs" {
-    const masks = [_]u64{ 1 << 2, 0, 0, 0 };
-    try std.testing.expect(!scriptHasBreakpoint(1, false, masks, 1));
-    try std.testing.expect(scriptHasBreakpoint(1, false, masks, 2));
+    const bp_masks = [_]u64{ 1 << 2, 0, 0, 0 };
+    const ret_masks = [_]u64{ (1 << 1) | (1 << 2), 0, 0, 0 };
+    try std.testing.expect(!scriptHasBreakpoint(1, true, bp_masks, ret_masks, 1));
+    try std.testing.expect(scriptHasBreakpoint(1, false, bp_masks, ret_masks, 2));
+    try std.testing.expect(scriptHasBreakpoint(1, true, bp_masks, ret_masks, 0));
 }
