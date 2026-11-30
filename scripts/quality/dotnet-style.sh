@@ -41,13 +41,34 @@ if [ "$MODE" = self-test ]; then
     exit 0
 fi
 
+run_format() {
+    local log status
+    log="$(mktemp "${TMPDIR:-/tmp}/jsbay-dotnet-format.XXXXXX")"
+    if "$DOTNET_BIN" format "$@" 2>"$log"; then
+        cat "$log" >&2
+        rm -f "$log"
+        return 0
+    else
+        status=$?
+    fi
+    cat "$log" >&2
+    if [ "$status" -eq 4 ] && grep -Fxq 'Unable to locate dotnet CLI. Ensure that it is on the PATH.' "$log"; then
+        echo 'Retrying dotnet format after CLI discovery failed.' >&2
+        rm -f "$log"
+        "$DOTNET_BIN" format "$@"
+        return $?
+    fi
+    rm -f "$log"
+    return "$status"
+}
+
 for project in "${PROJECTS[@]}"; do
     if [ "$MODE" = fix ]; then
-        "$DOTNET_BIN" format whitespace "$project" --verbosity minimal
-        "$DOTNET_BIN" format style "$project" --severity warn --verbosity minimal
-        "$DOTNET_BIN" format whitespace "$project" --verbosity minimal
+        run_format whitespace "$project" --verbosity minimal
+        run_format style "$project" --severity warn --verbosity minimal
+        run_format whitespace "$project" --verbosity minimal
     fi
-    "$DOTNET_BIN" format whitespace "$project" --verify-no-changes --verbosity minimal
-    "$DOTNET_BIN" format style "$project" --severity warn --verify-no-changes --verbosity minimal
+    run_format whitespace "$project" --verify-no-changes --verbosity minimal
+    run_format style "$project" --severity warn --verify-no-changes --verbosity minimal
 done
 printf '.NET style: SDK and consumer checked with SDK %s\n' "$EXPECTED_DOTNET"

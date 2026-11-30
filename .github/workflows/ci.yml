@@ -164,6 +164,7 @@ jobs:
 
       - name: SDK quality — tool regression probes
         run: |
+          node --test tests/ci/dotnet-style-retry-test.mjs
           bash scripts/quality/native-style.sh self-test
           bash scripts/quality/dotnet-style.sh self-test
           bash scripts/quality/dotnet-lint.sh self-test
