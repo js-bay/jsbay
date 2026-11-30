@@ -19,11 +19,17 @@ assert.match(recordJob, /needs: \[discover, verify, proof-artifacts, prepare-lab
 assert.match(recordJob, /needs\.prepare-labels\.result == 'success'/);
 const labelJob = monitorWorkflow.split('  prepare-labels:\n')[1].split('  record:\n')[0];
 assert.match(labelJob, /needs\.proof-artifacts\.outputs\.records_count != '0'/);
-assert.match(labelJob, /permissions:\n\s+issues: write/);
-assert.equal((labelJob.match(/gh label create harmony-ohpm-/g) ?? []).length, 2);
-assert.match(labelJob, /harmony-ohpm-install-verified/);
-assert.match(labelJob, /harmony-ohpm-manual-review/);
+assert.match(labelJob, /permissions:\n\s+contents: read\n\s+issues: write/);
+assert.equal((labelJob.match(/node scripts\/harmony-ohpm-prepare-labels\.mjs/g) ?? []).length, 1);
+assert.match(labelJob, /uses: actions\/checkout@v7\n\s+with:\n\s+persist-credentials: false/);
+const labelScript = readFileSync(resolve('scripts/harmony-ohpm-prepare-labels.mjs'), 'utf8');
+assert.match(labelScript, /harmony-ohpm-install-verified/);
+assert.match(labelScript, /harmony-ohpm-manual-review/);
+assert.match(labelScript, /run\(\['api', `repos\/\$\{repository\}\/labels\/\$\{label\.name\}`\]\)/);
 assert.doesNotMatch(labelJob, /strategy:\n\s+matrix:/);
+assert.doesNotMatch(labelJob, /continue-on-error:/);
+assert.match(recordJob, /needs: \[discover, verify, proof-artifacts, prepare-labels\]/);
+assert.match(recordJob, /needs\.prepare-labels\.result == 'success'/);
 
 const mockGh = `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -41,7 +47,30 @@ function failOnce(step) {
   process.stderr.write('HTTP 503 Service Unavailable\\n');
   process.exit(1);
 }
-if (args[0] === 'api') {
+if (args[0] === 'label' && args[1] === 'create') {
+  const name = args[2];
+  const callsPath = process.env.MOCK_GH_LABEL_CALLS;
+  const calls = JSON.parse(readFileSync(callsPath, 'utf8'));
+  calls[name] = (calls[name] ?? 0) + 1;
+  writeFileSync(callsPath, JSON.stringify(calls));
+  if (process.env.MOCK_GH_FAIL_LABEL_CREATE === 'true') {
+    process.stderr.write('HTTP 403 Forbidden\\n');
+    process.exit(1);
+  }
+  failOnce('label-' + name);
+  const statePath = process.env.MOCK_GH_LABEL_STATE;
+  const state = JSON.parse(readFileSync(statePath, 'utf8'));
+  if (!state.labels.includes(name)) state.labels.push(name);
+  writeFileSync(statePath, JSON.stringify(state));
+} else if (args[0] === 'api' && args.at(-1).includes('/labels/')) {
+  const name = args.at(-1).split('/').at(-1);
+  const state = JSON.parse(readFileSync(process.env.MOCK_GH_LABEL_STATE, 'utf8'));
+  if (!state.labels.includes(name)) {
+    process.stderr.write('HTTP 404 Not Found\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ name }));
+} else if (args[0] === 'api') {
   if (args.some((argument) => argument.endsWith('/events?per_page=100'))) {
     if (process.env.MOCK_GH_FAIL_EVENTS === 'true') process.exit(42);
     if (process.env.MOCK_GH_FAIL_EVENTS_ONCE === 'true') {
@@ -107,6 +136,10 @@ function runRecord(issueNumber, proofPath, environment) {
   return spawnSync(process.execPath, args, { encoding: 'utf8', env: environment });
 }
 
+function runPrepareLabels(environment) {
+  return spawnSync(process.execPath, [resolve('scripts/harmony-ohpm-prepare-labels.mjs')], { encoding: 'utf8', env: environment });
+}
+
 const root = mkdtempSync(join(tmpdir(), 'jsbay-ohpm-record-workflow-'));
 try {
   const bin = join(root, 'bin');
@@ -161,6 +194,36 @@ try {
     assert.equal(parseIssueState(completed.body).status, 'install-verified');
     assert.equal(completed.labels.some((label) => label.name === 'harmony-ohpm-install-verified'), true);
   }
+
+  const labelStatePath = join(root, 'label-state.json');
+  const labelCallsPath = join(root, 'label-calls.json');
+  const labelFailuresPath = join(root, 'label-failures.json');
+  writeFileSync(labelStatePath, JSON.stringify({ labels: [] }));
+  writeFileSync(labelCallsPath, JSON.stringify({}));
+  writeFileSync(labelFailuresPath, JSON.stringify({}));
+  const labelEnvironment = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    GITHUB_REPOSITORY: 'example/jsbay',
+    MOCK_GH_ISSUE: issuePath,
+    MOCK_GH_LABEL_STATE: labelStatePath,
+    MOCK_GH_LABEL_CALLS: labelCallsPath,
+    MOCK_GH_TRANSIENT_FAIL_STEP: 'label-harmony-ohpm-install-verified',
+    MOCK_GH_FAILURES: labelFailuresPath,
+  };
+  const transientLabelPreparation = runPrepareLabels(labelEnvironment);
+  assert.equal(transientLabelPreparation.status, 0, transientLabelPreparation.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(labelStatePath, 'utf8')).labels, ['harmony-ohpm-install-verified', 'harmony-ohpm-manual-review']);
+  assert.deepEqual(JSON.parse(readFileSync(labelCallsPath, 'utf8')), { 'harmony-ohpm-install-verified': 2, 'harmony-ohpm-manual-review': 1 });
+
+  writeFileSync(labelStatePath, JSON.stringify({ labels: [] }));
+  writeFileSync(labelCallsPath, JSON.stringify({}));
+  labelEnvironment.MOCK_GH_TRANSIENT_FAIL_STEP = '';
+  labelEnvironment.MOCK_GH_FAIL_LABEL_CREATE = 'true';
+  const permanentLabelFailure = runPrepareLabels(labelEnvironment);
+  assert.notEqual(permanentLabelFailure.status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(labelCallsPath, 'utf8')), { 'harmony-ohpm-install-verified': 1 });
+  assert.deepEqual(JSON.parse(readFileSync(labelStatePath, 'utf8')).labels, []);
 
   const oldLabel = { ...issue, labels: [{ name: 'harmony-ohpm-install-verified' }] };
   writeFileSync(issuePath, JSON.stringify(oldLabel));

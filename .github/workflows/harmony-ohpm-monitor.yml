@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/harmony-ohpm-monitor.yml'
       - 'scripts/harmony-ohpm-discover.mjs'
+      - 'scripts/harmony-ohpm-prepare-labels.mjs'
       - 'scripts/harmony-ohpm-monitor.mjs'
       - 'scripts/harmony-ohpm-record.mjs'
       - 'scripts/harmony-ohpm-state.mjs'
@@ -234,15 +235,16 @@ jobs:
     if: always() && !cancelled() && needs.discover.result == 'success' && needs.proof-artifacts.result == 'success' && github.ref == 'refs/heads/main' && needs.proof-artifacts.outputs.records_count != '0'
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       issues: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Create or confirm tracking labels
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh label create harmony-ohpm-install-verified --repo "$GITHUB_REPOSITORY" --color 0e8a16 --description 'OHPM package installed and consumer built' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-install-verified" > /dev/null
-          gh label create harmony-ohpm-manual-review --repo "$GITHUB_REPOSITORY" --color fbca04 --description 'OHPM issue reopened and requires manual review' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-manual-review" > /dev/null
+        run: node scripts/harmony-ohpm-prepare-labels.mjs
 
   record:
     name: Record ${{ matrix.backend }} ${{ matrix.version }}

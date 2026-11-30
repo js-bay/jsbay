@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { completeVerifiedIssue } from './harmony-ohpm-state.mjs';
 
-function runGh(args) {
+export function runGh(args) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
