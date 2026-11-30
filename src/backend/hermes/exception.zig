@@ -6,12 +6,11 @@
 //! reported as `async_uncaught` by the host timer path. Interrupt and time-limit deferral
 //! match the QuickJS observer contract: keep pending events, stay quiet until recovery.
 
-const std = @import("std");
-const sync = @import("zev");
 const c_api = @import("c_api.zig");
 const types = @import("../../types.zig");
 const api_value = @import("../../abi/api_value.zig");
 const control = @import("../../runtime/runtime_control.zig");
+const instances = @import("../../runtime/instance_map.zig");
 
 const Context = c_api.Context;
 const Value = c_api.Value;
@@ -21,18 +20,10 @@ const StoredObserver = struct {
     userdata: ?*anyopaque,
 };
 
-var mutex: sync.Mutex = .{};
-var observers: ?std.AutoHashMap(i32, StoredObserver) = null;
-
-fn observerMap() *std.AutoHashMap(i32, StoredObserver) {
-    if (observers == null) observers = std.AutoHashMap(i32, StoredObserver).init(std.heap.c_allocator);
-    return &observers.?;
-}
-
 fn copyObserver(instance_id: i32) ?StoredObserver {
-    mutex.lock();
-    defer mutex.unlock();
-    return observerMap().get(instance_id);
+    const inst = instances.getInstance(instance_id) orelse return null;
+    const func = inst.error_observer orelse return null;
+    return .{ .func = func, .userdata = inst.error_observer_userdata };
 }
 
 pub fn shouldDefer(instance_id: i32) bool {
@@ -74,24 +65,70 @@ pub fn reportAsyncUncaught(_: ?*Context, instance_id: i32, value: Value) void {
 }
 
 pub fn setErrorObserver(ctx: ?*Context, instance_id: i32, observer: ?types.ErrorObserver, userdata: ?*anyopaque) bool {
+    return setErrorObserverWithRegistration(ctx, instance_id, observer, userdata, c_api.hermes_set_error_observer);
+}
+
+const RegisterObserverFn = *const fn (
+    ?*Context,
+    i32,
+    ?c_api.ErrorObserverFn,
+    ?c_api.ShouldDeferFn,
+    ?*anyopaque,
+) callconv(.c) bool;
+
+fn setErrorObserverWithRegistration(
+    ctx: ?*Context,
+    instance_id: i32,
+    observer: ?types.ErrorObserver,
+    userdata: ?*anyopaque,
+    register: RegisterObserverFn,
+) bool {
     const c = ctx orelse return false;
-    mutex.lock();
-    if (observer) |func| {
-        observerMap().put(instance_id, .{ .func = func, .userdata = userdata }) catch {
-            mutex.unlock();
-            return false;
-        };
-    } else {
-        _ = observerMap().remove(instance_id);
-    }
-    mutex.unlock();
+    const inst = instances.getInstance(instance_id) orelse return false;
     const fn_ptr: ?c_api.ErrorObserverFn = if (observer != null) &onObserver else null;
     const defer_ptr: ?c_api.ShouldDeferFn = if (observer != null) &shouldDeferC else null;
-    return c_api.hermes_set_error_observer(c, instance_id, fn_ptr, defer_ptr, null);
+    if (!register(c, instance_id, fn_ptr, defer_ptr, null)) return false;
+    inst.error_observer = observer;
+    inst.error_observer_userdata = if (observer != null) userdata else null;
+    return true;
+}
+
+fn testObserver(_: *const types.ErrorEvent, _: ?*anyopaque) callconv(.c) void {}
+
+fn rejectObserverRegistration(
+    _: ?*Context,
+    _: i32,
+    _: ?c_api.ErrorObserverFn,
+    _: ?c_api.ShouldDeferFn,
+    _: ?*anyopaque,
+) callconv(.c) bool {
+    return false;
+}
+
+test "failed Hermes observer registration preserves the active observer" {
+    const backend = @import("../../backend.zig");
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
+
+    const testing = @import("std").testing;
+    const engine = @import("../../engine.zig");
+    const helpers = @import("../../tests/test_helpers.zig");
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    var first_userdata: u8 = 1;
+    var rejected_userdata: u8 = 2;
+    const ctx = engine.getContext(id);
+    try testing.expect(setErrorObserver(ctx, id, &testObserver, &first_userdata));
+
+    try testing.expect(!setErrorObserverWithRegistration(ctx, id, &testObserver, &rejected_userdata, &rejectObserverRegistration));
+    const active = copyObserver(id) orelse return error.MissingObserver;
+    try testing.expect(active.func == &testObserver);
+    try testing.expect(active.userdata == &first_userdata);
 }
 
 pub fn dropObserver(instance_id: i32) void {
-    mutex.lock();
-    defer mutex.unlock();
-    if (observers) |*map| _ = map.remove(instance_id);
+    const inst = instances.getInstance(instance_id) orelse return;
+    inst.error_observer = null;
+    inst.error_observer_userdata = null;
 }

@@ -160,6 +160,52 @@ test "error observer: retains rejection handles and reports late handling" {
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(log.value));
 }
 
+test "Hermes error observers use each instance allocator and stay isolated" {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
+
+    const instance_map = @import("../runtime/instance_map.zig");
+    const hermes_exception = @import("../backend/hermes/exception.zig");
+    const id_a = helpers.nextInstanceId();
+    const id_b = helpers.nextInstanceId();
+    var allocator_a = testing.FailingAllocator.init(testing.allocator, .{});
+    var allocator_b = testing.FailingAllocator.init(testing.allocator, .{});
+
+    try testing.expect(engine.create(id_a, .{ .allocator = allocator_a.allocator() }));
+    defer engine.destroy(id_a);
+    try testing.expect(engine.create(id_b, .{ .allocator = allocator_b.allocator() }));
+    defer engine.destroy(id_b);
+
+    var log_a = EventCount{};
+    var log_b = EventCount{};
+    allocator_a.fail_index = allocator_a.alloc_index;
+    const registered_a = hermes_exception.setErrorObserver(engine.getContext(id_a), id_a, &EventCount.handler, &log_a);
+    try testing.expect(registered_a);
+    allocator_a.fail_index = std.math.maxInt(usize);
+
+    allocator_b.fail_index = allocator_b.alloc_index;
+    const registered_b = hermes_exception.setErrorObserver(engine.getContext(id_b), id_b, &EventCount.handler, &log_b);
+    try testing.expect(registered_b);
+    allocator_b.fail_index = std.math.maxInt(usize);
+
+    const inst_a = instance_map.getInstance(id_a) orelse return error.MissingFirstInstance;
+    const inst_b = instance_map.getInstance(id_b) orelse return error.MissingSecondInstance;
+    try testing.expect(inst_a.error_observer.? == &EventCount.handler);
+    try testing.expect(inst_a.error_observer_userdata == &log_a);
+    try testing.expect(inst_b.error_observer.? == &EventCount.handler);
+    try testing.expect(inst_b.error_observer_userdata == &log_b);
+
+    try helpers.evalOk(id_a, "Promise.reject({ marker: 'a' });");
+    try testing.expectEqual(@as(u32, 1), log_a.count);
+    try testing.expectEqual(@as(u32, 0), log_b.count);
+    try helpers.evalOk(id_b, "Promise.reject({ marker: 'b' });");
+    try testing.expectEqual(@as(u32, 1), log_a.count);
+    try testing.expectEqual(@as(u32, 1), log_b.count);
+
+    try testing.expect(hermes_exception.setErrorObserver(engine.getContext(id_a), id_a, null, null));
+    try testing.expect(inst_a.error_observer == null);
+    try testing.expect(inst_a.error_observer_userdata == null);
+}
+
 test "secondary QuickJS instance: observer and Inspector support boundaries" {
     if (backend.active_backend != .jsc) return error.SkipZigTest;
 
