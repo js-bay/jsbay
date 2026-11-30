@@ -126,12 +126,8 @@ pub fn refreshResolvedBreakpoints(
 
     if (breakpoints_active and breakpoints.len > 0) {
         const has_evictions = next_script_id > 1 and (next_script_id - 1) > scripts.len;
-        if (scripts.len == 0 or has_evictions or has_pre_collector_bytecode) {
-            // Retain a conservative fallback when pre-collector bytecode or journal evictions may leave live functions outside the retained script inventory.
-            has_unbound = true;
-        }
+        const potential_unretained = scripts.len == 0 or has_evictions or has_pre_collector_bytecode;
 
-        var has_unbound_bp = false;
         var has_unrepresentable_bp = false;
         for (breakpoints) |bp| {
             var matched_retained = false;
@@ -148,16 +144,12 @@ pub fn refreshResolvedBreakpoints(
                     }
                 }
             }
-            if (matched_retained) {
+            if (matched_retained or potential_unretained) {
                 total_resolved += 1;
-            } else {
-                has_unbound_bp = true;
-                if (has_unbound) {
-                    total_resolved += 1;
-                }
             }
         }
-        has_unbound = has_unrepresentable_bp or (has_unbound and has_unbound_bp);
+        // Fallback is required when pre-collector bytecode or journal evictions may leave live functions outside the retained inventory, or when matching scripts exceed the 256-bit mask.
+        has_unbound = (potential_unretained and total_resolved > 0) or has_unrepresentable_bp;
     }
 
     out_bp_mask.* = bp_masks;
@@ -237,13 +229,59 @@ test "debugger_gate: matched breakpoints tighten and clear unbound fallback" {
         .break_locations_collected = true,
         .break_locations_truncated = false,
     }};
-    const res = refreshResolvedBreakpoints(true, &bp, &scripts, 2, true, struct {
+    const res = refreshResolvedBreakpoints(true, &bp, &scripts, 2, false, struct {
         fn resolve(_: Script, _: anytype) ?struct { line: i32, column: i32 } {
             return .{ .line = 10, .column = 0 };
         }
     }.resolve, &out_bp_mask, &out_ret_mask);
     try std.testing.expect(!res.has_unbound_fallback);
     try std.testing.expectEqual(@as(u32, 1), res.total_resolved);
+}
+
+test "debugger_gate: matched breakpoints preserve unbound fallback when pre-collector bytecode exists" {
+    var out_bp_mask: [4]u64 = undefined;
+    var out_ret_mask: [4]u64 = undefined;
+    const bp = [_]Breakpoint{.{ .id = 1, .line = 10, .column = 0, .url = "matched.js", .condition = "" }};
+    var url_buf1 = "matched.js".*;
+    var src_buf1 = "x".*;
+    var url_buf2 = "clean.js".*;
+    var src_buf2 = "y".*;
+    const scripts = [_]Script{
+        .{
+            .id = 1,
+            .url = &url_buf1,
+            .source = &src_buf1,
+            .end_line = 1,
+            .end_column = 1,
+            .hash = undefined,
+            .source_map_url = &.{},
+            .break_locations_collected = true,
+            .break_locations_truncated = false,
+        },
+        .{
+            .id = 2,
+            .url = &url_buf2,
+            .source = &src_buf2,
+            .end_line = 1,
+            .end_column = 1,
+            .hash = undefined,
+            .source_map_url = &.{},
+            .break_locations_collected = true,
+            .break_locations_truncated = false,
+        },
+    };
+    const res = refreshResolvedBreakpoints(true, &bp, &scripts, 3, true, struct {
+        fn resolve(s: Script, _: anytype) ?struct { line: i32, column: i32 } {
+            if (std.mem.eql(u8, s.url, "matched.js")) return .{ .line = 10, .column = 0 };
+            return null;
+        }
+    }.resolve, &out_bp_mask, &out_ret_mask);
+    try std.testing.expect(res.has_unbound_fallback);
+    try std.testing.expectEqual(@as(u32, 1), res.total_resolved);
+    // Known clean script with retained metadata filters through the bitmask and does not trigger location work.
+    try std.testing.expect(!scriptHasBreakpoint(res.total_resolved, res.has_unbound_fallback, out_bp_mask, out_ret_mask, 2));
+    // Old untagged function with tag 0 routes to fallback.
+    try std.testing.expect(scriptHasBreakpoint(res.total_resolved, res.has_unbound_fallback, out_bp_mask, out_ret_mask, 0));
 }
 
 test "debugger_gate: script IDs above 255 retain unbound fallback for matching breakpoints" {
