@@ -200,6 +200,39 @@ export function transitionIssueState(issue, nextStatus, { runId, runAttempt = '1
   return validateState(state);
 }
 
+export function completeVerifiedIssue(issue, { identity, runId, runAttempt = '1', time, result = 'Public registry integrity and consumer build passed.' }) {
+  if (!issue || !Number.isSafeInteger(issue.number) || issue.number <= 0 || !['open', 'closed'].includes(issue.state)) {
+    throw new Error('Invalid GitHub issue for OHPM verification');
+  }
+  const state = stateFromIssue(issue);
+  if (identity) {
+    assertIssueIdentity(issue, {
+      version: identity.version,
+      backend: identity.backend,
+      releaseTag: identity.release_tag ?? identity.releaseTag,
+      releaseId: identity.release_id ?? identity.releaseId,
+      sourceSha: identity.source_sha ?? identity.sourceSha,
+      assetName: identity.asset_name ?? identity.assetName,
+      sha256: identity.sha256,
+      sha512: identity.sha512,
+    });
+  } else if (state.status !== 'install-verified') {
+    throw new Error('An install-verified state is required to recover a completed issue');
+  }
+  if (['submitting', 'submitted', 'submit-unknown', 'timeout-unknown'].includes(state.status)) {
+    const publicIssue = { ...issue, body: renderIssueState(transitionIssueState(issue, 'public-verified', { runId, runAttempt, time, result: 'Public package matched the release asset.' })) };
+    const installState = transitionIssueState(publicIssue, 'install-verified', { runId, runAttempt, time, result });
+    return { body: renderIssueState(installState), close: issue.state === 'open' };
+  }
+  if (state.status === 'public-verified') {
+    return { body: renderIssueState(transitionIssueState(issue, 'install-verified', { runId, runAttempt, time, result })), close: issue.state === 'open' };
+  }
+  if (state.status !== 'install-verified' && state.status !== 'device-verified') {
+    throw new Error(`Cannot close an OHPM issue in ${state.status} state`);
+  }
+  return { body: issue.body, close: issue.state === 'open' };
+}
+
 async function main(args) {
   if (args[0] === 'create' && args.length === 2) {
     const input = JSON.parse(readFileSync(args[1], 'utf8'));
@@ -227,7 +260,13 @@ async function main(args) {
     process.stdout.write(renderIssueState(state));
     return;
   }
-  throw new Error('Usage: harmony-ohpm-state.mjs create <input.json> | transition <issue.json> <status> <run-id:run-attempt> <timestamp> <result> [--confirmed-attempt <run-id:run-attempt>]');
+  if (args[0] === 'complete-verified' && args.length === 3) {
+    const issue = JSON.parse(readFileSync(args[1], 'utf8'));
+    const options = JSON.parse(readFileSync(args[2], 'utf8'));
+    process.stdout.write(JSON.stringify(completeVerifiedIssue(issue, options)));
+    return;
+  }
+  throw new Error('Usage: harmony-ohpm-state.mjs create <input.json> | transition <issue.json> <status> <run-id:run-attempt> <timestamp> <result> [--confirmed-attempt <run-id:run-attempt>] | complete-verified <issue.json> <options.json>');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

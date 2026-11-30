@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { assertIssueIdentity, classifyPublishOutcome, createSubmissionState, parseIssueState, renderIssueState, renderIssueTitle, transitionIssueState } from '../../scripts/harmony-ohpm-state.mjs';
+import { assertIssueIdentity, classifyPublishOutcome, completeVerifiedIssue, createSubmissionState, parseIssueState, renderIssueState, renderIssueTitle, transitionIssueState } from '../../scripts/harmony-ohpm-state.mjs';
 
 assert.equal(classifyPublishOutcome('success', 'true'), 'submitted');
 assert.equal(classifyPublishOutcome('failure', ''), 'preflight-failed');
@@ -45,6 +45,33 @@ const verified = transitionIssueState(verifiedIssue, 'install-verified', { runId
 assert.equal(verified.status, 'install-verified');
 assert.equal(verified.release_id, identity.releaseId);
 assert.equal(verified.attempts.length, 1);
+const verificationProof = {
+  version: identity.version,
+  backend: identity.backend,
+  release_tag: identity.releaseTag,
+  release_id: identity.releaseId,
+  source_sha: identity.sourceSha,
+  asset_name: identity.assetName,
+  sha256: identity.sha256,
+  sha512: identity.sha512,
+};
+const completion = completeVerifiedIssue({ ...verifiedIssue, number: 55, state: 'open' }, { identity: verificationProof, runId: '88', runAttempt: '1', time: '2026-11-20T12:00:01.000Z' });
+assert.equal(parseIssueState(completion.body).status, 'install-verified');
+assert.equal(completion.close, true);
+assert.throws(() => completeVerifiedIssue({ ...issue, number: 56, state: 'open' }, { runId: '88', time: '2026-11-20T12:00:01.000Z' }), /install-verified state is required/);
+assert.throws(() => completeVerifiedIssue({ ...verifiedIssue, number: 57, state: 'open' }, { identity: { ...verificationProof, sha256: 'd'.repeat(64) }, runId: '88', time: '2026-11-20T12:00:01.000Z' }), /does not match/);
+const installVerifiedIssue = { ...verifiedIssue, body: renderIssueState(verified) };
+const recoverable = { ...installVerifiedIssue, number: 58, state: 'open', labels: [{ name: 'harmony-ohpm-install-verified' }] };
+const recovered = completeVerifiedIssue(recoverable, { runId: '88', time: '2026-11-20T12:00:01.000Z' });
+assert.equal(parseIssueState(recovered.body).status, 'install-verified');
+assert.equal(recovered.close, true);
+const recoveredWithoutLabel = completeVerifiedIssue({ ...installVerifiedIssue, number: 61, state: 'open' }, { runId: '88', time: '2026-11-20T12:00:01.000Z' });
+assert.equal(recoveredWithoutLabel.close, true);
+const legacyVerified = { ...verifiedIssue, number: 60, state: 'open', body: renderIssueState(submitted), labels: [{ name: 'harmony-ohpm-install-verified' }] };
+assert.throws(() => completeVerifiedIssue(legacyVerified, { runId: '88', time: '2026-11-20T12:00:01.000Z' }), /install-verified state is required/);
+const closedAgain = completeVerifiedIssue({ ...recoverable, state: 'closed', body: recovered.body }, { runId: '88', time: '2026-11-20T12:00:02.000Z' });
+assert.equal(closedAgain.close, false);
+assert.equal(closedAgain.body, recovered.body);
 assert.throws(() => transitionIssueState({ ...issue, body: renderIssueState(initial) }, 'device-verified', { runId: '89', runAttempt: '1', time: '2026-11-20T12:01:00.000Z', result: 'device pass' }), /Invalid Harmony OHPM transition/);
 assert.equal(transitionIssueState({ ...issue, body: renderIssueState(verified) }, 'device-verified', { runId: '89', runAttempt: '1', time: '2026-11-20T12:01:00.000Z', result: 'device pass' }).status, 'device-verified');
 
@@ -83,6 +110,13 @@ try {
   assert.throws(() => execFileSync(process.execPath, [resolve('scripts/harmony-ohpm-state.mjs'), 'transition', issuePath, 'submitting', '91:1', '2026-11-21T12:00:00.000Z', 'retry', '--confirmed-attempt', '77:2'], { encoding: 'utf8', stdio: 'pipe' }));
   const retryBody = execFileSync(process.execPath, [resolve('scripts/harmony-ohpm-state.mjs'), 'transition', issuePath, 'submitting', '91:1', '2026-11-21T12:00:00.000Z', 'retry', '--confirmed-attempt', '77:1'], { encoding: 'utf8' });
   assert.equal(parseIssueState(retryBody).attempts[1].run_id, '91');
+  const completionIssuePath = join(temp, 'completion-issue.json');
+  const completionOptionsPath = join(temp, 'completion-options.json');
+  writeFileSync(completionIssuePath, JSON.stringify({ ...verifiedIssue, number: 59, state: 'open' }));
+  writeFileSync(completionOptionsPath, JSON.stringify({ identity: verificationProof, runId: '88', runAttempt: '1', time: '2026-11-20T12:00:01.000Z' }));
+  const completed = JSON.parse(execFileSync(process.execPath, [resolve('scripts/harmony-ohpm-state.mjs'), 'complete-verified', completionIssuePath, completionOptionsPath], { encoding: 'utf8' }));
+  assert.equal(parseIssueState(completed.body).status, 'install-verified');
+  assert.equal(completed.close, true);
   writeFileSync(issuePath, JSON.stringify({ title: renderIssueTitle(initial), body: renderIssueState(preflightFailed) }));
   const preflightRetryBody = execFileSync(process.execPath, [resolve('scripts/harmony-ohpm-state.mjs'), 'transition', issuePath, 'submitting', '92:1', '2026-11-22T12:00:00.000Z', 'automatic retry after skipped publish'], { encoding: 'utf8' });
   assert.equal(parseIssueState(preflightRetryBody).attempts.at(-1).run_id, '92');

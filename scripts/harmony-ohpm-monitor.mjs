@@ -4,7 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { stateFromIssue } from './harmony-ohpm-state.mjs';
 import { validHarmonyVersion } from './validate-harmony-version.mjs';
 
-export function selectTrackingIssues(issues, slot = Math.floor(Date.now() / 7200000)) {
+export function trackingSlot(now = Date.now()) {
+  return Math.floor(now / 21600000);
+}
+
+export function selectTrackingIssues(issues, slot = trackingSlot()) {
   const candidates = new Map();
   for (const issue of issues) {
     if (!Number.isSafeInteger(issue.number) || issue.number <= 0) continue;
@@ -19,6 +23,17 @@ export function selectTrackingIssues(issues, slot = Math.floor(Date.now() / 7200
   if (selected.length <= 256) return selected;
   const start = (slot * 256) % selected.length;
   return Array.from({ length: 256 }, (_, i) => selected[(start + i) % selected.length]);
+}
+
+export function selectVerifiedIssues(issues) {
+  const verified = [];
+  for (const issue of issues) {
+    if (!Number.isSafeInteger(issue.number) || issue.number <= 0) continue;
+    try {
+      if (stateFromIssue(issue).status === 'install-verified') verified.push({ issue: issue.number });
+    } catch { /* Invalid issue records are never candidates for automatic closure. */ }
+  }
+  return verified;
 }
 
 export function untrackedReleasePackages(releases, issues, now = Date.now()) {
@@ -58,7 +73,10 @@ export function registryIntegrity(status, body, version) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === 'probe') {
+  if (process.argv[2] === 'discover') {
+    const issues = JSON.parse(readFileSync(0, 'utf8'));
+    process.stdout.write(JSON.stringify({ include: selectTrackingIssues(issues), recovery: selectVerifiedIssues(issues) }));
+  } else if (process.argv[2] === 'probe') {
     const result = registryIntegrity(Number(process.argv[3]), readFileSync(process.argv[5], 'utf8'), process.argv[4]);
     process.stdout.write(result ?? 'not-public');
   } else if (process.argv[2] === 'reconcile') {
