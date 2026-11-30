@@ -13,8 +13,17 @@ const downloadStep = recordJob.split('      - name: Record verified installation
 assert.match(downloadStep, /pattern: harmony-proof-\$\{\{ matrix\.issue \}\}/);
 assert.doesNotMatch(downloadStep, /continue-on-error:/);
 assert.match(recordJob, /if: matrix\.mode == 'recover' \|\| matrix\.mode == 'manual-review' \|\| contains\(fromJSON\(needs\.proof-artifacts\.outputs\.artifacts\)/);
-assert.match(recordJob, /gh label create harmony-ohpm-manual-review/);
 assert.match(recordJob, /name: Skip unverified issue/);
+assert.doesNotMatch(recordJob, /gh label create harmony-ohpm-/);
+assert.match(recordJob, /needs: \[discover, verify, proof-artifacts, prepare-labels\]/);
+assert.match(recordJob, /needs\.prepare-labels\.result == 'success'/);
+const labelJob = monitorWorkflow.split('  prepare-labels:\n')[1].split('  record:\n')[0];
+assert.match(labelJob, /needs\.proof-artifacts\.outputs\.records_count != '0'/);
+assert.match(labelJob, /permissions:\n\s+issues: write/);
+assert.equal((labelJob.match(/gh label create harmony-ohpm-/g) ?? []).length, 2);
+assert.match(labelJob, /harmony-ohpm-install-verified/);
+assert.match(labelJob, /harmony-ohpm-manual-review/);
+assert.doesNotMatch(labelJob, /strategy:\n\s+matrix:/);
 
 const mockGh = `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
