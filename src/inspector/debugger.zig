@@ -166,9 +166,15 @@ fn hasPendingLocationWork(binding: *const Binding) bool {
 }
 
 fn scriptHasBreakpoint(binding: *const Binding, script_id: u32) bool {
-    const bp_masks = [4]u64{ binding.script_breakpoint_mask[0].load(.monotonic), binding.script_breakpoint_mask[1].load(.monotonic), binding.script_breakpoint_mask[2].load(.monotonic), binding.script_breakpoint_mask[3].load(.monotonic) };
-    const ret_masks = [4]u64{ binding.script_retained_mask[0].load(.monotonic), binding.script_retained_mask[1].load(.monotonic), binding.script_retained_mask[2].load(.monotonic), binding.script_retained_mask[3].load(.monotonic) };
-    return debugger_gate.scriptHasBreakpoint(binding.resolved_breakpoint_count.load(.monotonic), binding.has_unbound_fallback.load(.monotonic) != 0, bp_masks, ret_masks, script_id);
+    const resolved = binding.resolved_breakpoint_count.load(.monotonic);
+    if (resolved == 0) return false;
+    if (script_id < 256) {
+        const word_idx = script_id / 64;
+        const bp_word = binding.script_breakpoint_mask[word_idx].load(.monotonic);
+        const ret_word = binding.script_retained_mask[word_idx].load(.monotonic);
+        return debugger_gate.scriptHasWordBreakpoint(resolved, binding.has_unbound_fallback.load(.monotonic) != 0, bp_word, ret_word, script_id);
+    }
+    return binding.has_unbound_fallback.load(.monotonic) != 0;
 }
 
 fn locationWorkPredicate(opaque_ptr: ?*anyopaque, script_tag: u64) callconv(.c) c_int {

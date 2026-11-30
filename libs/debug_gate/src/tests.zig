@@ -143,6 +143,22 @@ test "LinePack: non-uniform distribution and strict binary search correctness" {
     try testing.expectEqual(@as(u32, 1200), pack.findAnchor(5000).pc);
 }
 
+test "LinePack: anchor falls back to baseline when target precedes first checkpoint" {
+    const alloc = testing.allocator;
+    var builder = LinePack.Builder.init(64);
+    defer builder.deinit(alloc);
+
+    try builder.maybeAddCheckpoint(alloc, 100, 10, 1, 50);
+    try builder.maybeAddCheckpoint(alloc, 200, 20, 1, 100);
+
+    var pack = try builder.finish(alloc);
+    defer pack.deinit(alloc);
+
+    const anchor = pack.findAnchor(50);
+    try testing.expectEqual(@as(u32, 0), anchor.pc);
+    try testing.expectEqual(@as(u32, 1), anchor.line);
+}
+
 test "BitMatrix: routing and iteration" {
     const active: u64 = 0b1010_1100;
     const filter: u64 = 0b0010_1000;

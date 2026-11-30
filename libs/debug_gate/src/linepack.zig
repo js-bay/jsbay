@@ -83,10 +83,10 @@ pub const LinePack = struct {
             }
         }
 
-        // Return the closest preceding checkpoint when low exceeds zero.
+        // Return the closest preceding checkpoint when low exceeds zero, or a baseline origin checkpoint if the target precedes all checkpoints.
         if (low > 0) {
             return self.checkpoints[low - 1];
         }
-        return self.checkpoints[0];
+        return .{ .pc = 0, .line = 1, .col = 1, .buf_offset = 0 };
     }
 };
