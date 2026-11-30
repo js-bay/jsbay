@@ -228,10 +228,26 @@ jobs:
             echo "records_count=$(jq 'length' <<< "$records")"
           } >> "$GITHUB_OUTPUT"
 
+  prepare-labels:
+    name: Ensure Harmony tracking labels exist
+    needs: [discover, proof-artifacts]
+    if: always() && !cancelled() && needs.discover.result == 'success' && needs.proof-artifacts.result == 'success' && github.ref == 'refs/heads/main' && needs.proof-artifacts.outputs.records_count != '0'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Create or confirm tracking labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label create harmony-ohpm-install-verified --repo "$GITHUB_REPOSITORY" --color 0e8a16 --description 'OHPM package installed and consumer built' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-install-verified" > /dev/null
+          gh label create harmony-ohpm-manual-review --repo "$GITHUB_REPOSITORY" --color fbca04 --description 'OHPM issue reopened and requires manual review' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-manual-review" > /dev/null
+
   record:
     name: Record ${{ matrix.backend }} ${{ matrix.version }}
-    needs: [discover, verify, proof-artifacts]
-    if: always() && !cancelled() && needs.discover.result == 'success' && needs.proof-artifacts.result == 'success' && github.ref == 'refs/heads/main' && needs.proof-artifacts.outputs.records_count != '0'
+    needs: [discover, verify, proof-artifacts, prepare-labels]
+    if: always() && !cancelled() && needs.discover.result == 'success' && needs.proof-artifacts.result == 'success' && needs.prepare-labels.result == 'success' && github.ref == 'refs/heads/main' && needs.proof-artifacts.outputs.records_count != '0'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -272,8 +288,6 @@ jobs:
             echo '::error::The listed verification proof was not downloaded.'
             exit 1
           fi
-          gh label create harmony-ohpm-install-verified --repo "$GITHUB_REPOSITORY" --color 0e8a16 --description 'OHPM package installed and consumer built' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-install-verified" > /dev/null
-          gh label create harmony-ohpm-manual-review --repo "$GITHUB_REPOSITORY" --color fbca04 --description 'OHPM issue reopened and requires manual review' 2>/dev/null || gh api "repos/$GITHUB_REPOSITORY/labels/harmony-ohpm-manual-review" > /dev/null
           args=(scripts/harmony-ohpm-record.mjs "$ISSUE")
           if [[ "$MODE" == verify ]]; then args+=("$proof"); fi
           node "${args[@]}"
