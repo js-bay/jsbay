@@ -132,6 +132,7 @@ pub fn refreshResolvedBreakpoints(
         }
 
         var has_unbound_bp = false;
+        var has_unrepresentable_bp = false;
         for (breakpoints) |bp| {
             var matched_retained = false;
             for (scripts) |script| {
@@ -141,6 +142,9 @@ pub fn refreshResolvedBreakpoints(
                         const word_idx = script.id / 64;
                         const bit_idx: u6 = @intCast(script.id % 64);
                         bp_masks[word_idx] |= (@as(u64, 1) << bit_idx);
+                    } else {
+                        // Matching scripts whose IDs exceed the 256-bit mask cannot be tracked in the bitmask, requiring fallback routing.
+                        has_unrepresentable_bp = true;
                     }
                 }
             }
@@ -153,7 +157,7 @@ pub fn refreshResolvedBreakpoints(
                 }
             }
         }
-        has_unbound = has_unbound and has_unbound_bp;
+        has_unbound = has_unrepresentable_bp or (has_unbound and has_unbound_bp);
     }
 
     out_bp_mask.* = bp_masks;
@@ -240,4 +244,31 @@ test "debugger_gate: matched breakpoints tighten and clear unbound fallback" {
     }.resolve, &out_bp_mask, &out_ret_mask);
     try std.testing.expect(!res.has_unbound_fallback);
     try std.testing.expectEqual(@as(u32, 1), res.total_resolved);
+}
+
+test "debugger_gate: script IDs above 255 retain unbound fallback for matching breakpoints" {
+    var out_bp_mask: [4]u64 = undefined;
+    var out_ret_mask: [4]u64 = undefined;
+    const bp = [_]Breakpoint{.{ .id = 1, .line = 10, .column = 0, .url = "high-id.js", .condition = "" }};
+    var url_buf = "high-id.js".*;
+    var src_buf = "x".*;
+    const scripts = [_]Script{.{
+        .id = 300,
+        .url = &url_buf,
+        .source = &src_buf,
+        .end_line = 1,
+        .end_column = 1,
+        .hash = undefined,
+        .source_map_url = &.{},
+        .break_locations_collected = true,
+        .break_locations_truncated = false,
+    }};
+    const res = refreshResolvedBreakpoints(true, &bp, &scripts, 301, false, struct {
+        fn resolve(_: Script, _: anytype) ?struct { line: i32, column: i32 } {
+            return .{ .line = 10, .column = 0 };
+        }
+    }.resolve, &out_bp_mask, &out_ret_mask);
+    try std.testing.expect(res.has_unbound_fallback);
+    try std.testing.expectEqual(@as(u32, 1), res.total_resolved);
+    try std.testing.expect(scriptHasBreakpoint(res.total_resolved, res.has_unbound_fallback, out_bp_mask, out_ret_mask, 300));
 }

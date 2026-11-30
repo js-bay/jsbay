@@ -75,6 +75,7 @@ fn pumpResponse(session: *Session, from: usize, id: i64) !void {
 test "debugger: hot loop performance does not regress with uncaught exception pause enabled" {
     if (comptime !backend.supportsDebugger(backend.active_backend)) return;
     if (comptime !build_options.inspector) return;
+    if (comptime !build_options.inspector_transport) return;
     const alloc = testing.allocator;
     var session = try openCapiSession(alloc, "bench-uncaught-loop");
     defer session.deinit();
@@ -120,6 +121,7 @@ test "debugger: hot loop performance does not regress with uncaught exception pa
 test "debugger: pending breakpoint on unmatched url does not regress execution time of clean script" {
     if (comptime !backend.supportsDebugger(backend.active_backend)) return;
     if (comptime !build_options.inspector) return;
+    if (comptime !build_options.inspector_transport) return;
     const alloc = testing.allocator;
     var session = try openCapiSession(alloc, "bench-unmatched-bp");
     defer session.deinit();
@@ -160,6 +162,7 @@ test "debugger: pending breakpoint on unmatched url does not regress execution t
 test "debugger: hot loop in script with breakpoint does not suffer quadratic decode penalty" {
     if (comptime !backend.supportsDebugger(backend.active_backend)) return;
     if (comptime !build_options.inspector) return;
+    if (comptime !build_options.inspector_transport) return;
     const alloc = testing.allocator;
     var session = try openCapiSession(alloc, "bench-resolved-bp");
     defer session.deinit();

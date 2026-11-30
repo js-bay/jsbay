@@ -40,7 +40,9 @@ comptime {
         _ = @import("execution_cpu_yield_runtime_tests.zig");
         _ = @import("internal_thread_safety_tests.zig");
         _ = @import("debugger_tests.zig");
-        _ = @import("debugger_perf_tests.zig");
+        if (build_options.inspector_transport) {
+            _ = @import("debugger_perf_tests.zig");
+        }
     }
     if (!spike and (build_options.inspector_transport or !build_options.inspector)) {
         _ = @import("debug_cold_contract_tests.zig");
