@@ -101,6 +101,18 @@ test "ScriptBitMatrix: operations and hardware intrinsics" {
     try testing.expectEqual(@as(usize, 0), matrix.count());
 }
 
+test "ScriptBitMatrix: population count across all words without overflow" {
+    var matrix = ScriptBitMatrix.init();
+    matrix.words = [_]u64{ std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64) };
+    try testing.expectEqual(@as(usize, 256), matrix.count());
+
+    matrix.words[0] = std.math.maxInt(u64);
+    matrix.words[1] = std.math.maxInt(u64);
+    matrix.words[2] = 0;
+    matrix.words[3] = 0;
+    try testing.expectEqual(@as(usize, 128), matrix.count());
+}
+
 test "LinePack: non-uniform distribution and strict binary search correctness" {
     const alloc = testing.allocator;
     var builder = LinePack.Builder.init(64);

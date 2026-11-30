@@ -42,10 +42,10 @@ pub const ScriptBitMatrix = struct {
 
     /// Total number of active scripts with breakpoints using hardware popCount.
     pub inline fn count(self: *const ScriptBitMatrix) usize {
-        return @popCount(self.words[0]) +
-            @popCount(self.words[1]) +
-            @popCount(self.words[2]) +
-            @popCount(self.words[3]);
+        return @as(usize, @popCount(self.words[0])) +
+            @as(usize, @popCount(self.words[1])) +
+            @as(usize, @popCount(self.words[2])) +
+            @as(usize, @popCount(self.words[3]));
     }
 
     /// Finds the first active script ID using hardware Count-Trailing-Zeros (@ctz).
