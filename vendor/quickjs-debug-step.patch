@@ -1,7 +1,7 @@
-diff --git a/quickjs.c b/quickjs.c
-index a64fe34..dab4e60 100644
---- a/quickjs.c
-+++ b/quickjs.c
+diff --git c/quickjs.c w/quickjs.c
+index efc19ae..823b81c 100644
+--- c/quickjs.c
++++ w/quickjs.c
 @@ -377,7 +377,12 @@ struct JSRuntime {
      int location_last_line;
      int location_last_column;
@@ -15,7 +15,7 @@ index a64fe34..dab4e60 100644
      JSExceptionHandler *exception_handler;
      void *exception_opaque;
      jsbay_qjs_debugger_work_predicate_t *exception_work_predicate;
-@@ -452,6 +457,12 @@ typedef struct JSStackFrame {
+@@ -452,6 +457,17 @@ typedef struct JSStackFrame {
      /* Borrowed from the active call or its async state. */
      JSValue jsbay_debug_this;
      BOOL jsbay_debug_this_valid;
@@ -25,10 +25,15 @@ index a64fe34..dab4e60 100644
 +    int jsbay_debug_last_line;
 +    int jsbay_debug_last_column;
 +    BOOL jsbay_debug_resume_suppressed;
++    const struct JSFunctionBytecode *jsbay_cursor_b;
++    const uint8_t *jsbay_cursor_p;
++    uint32_t jsbay_cursor_pc;
++    int jsbay_cursor_line;
++    int jsbay_cursor_col;
  #endif
      int catch_count;
  } JSStackFrame;
-@@ -2393,6 +2404,8 @@ void JS_SetLocationHandler(JSRuntime *rt, JSLocationHandler *cb, void *opaque)
+@@ -2396,6 +2412,8 @@ void JS_SetLocationHandler(JSRuntime *rt, JSLocationHandler *cb, void *opaque)
      rt->location_last_line = -1;
      rt->location_last_column = -1;
      rt->location_last_func = NULL;
@@ -37,7 +42,7 @@ index a64fe34..dab4e60 100644
  }
  
  void JS_SetBreakLocationHandler(JSRuntime *rt, JSBreakLocationHandler *cb, void *opaque)
-@@ -2559,10 +2572,13 @@ static void jsbay_collect_break_locations(JSContext *ctx, JSFunctionBytecode *by
+@@ -2562,10 +2580,13 @@ static void jsbay_collect_break_locations(JSContext *ctx, JSFunctionBytecode *by
  
  
  
@@ -52,7 +57,7 @@ index a64fe34..dab4e60 100644
      JSStackFrame *frame;
      JSStackFrame *current_frame;
      const uint8_t *saved_pc;
-@@ -2570,21 +2586,62 @@ static void js_notify_location(JSContext *ctx, JSFunctionBytecode *b, const uint
+@@ -2573,21 +2594,62 @@ static void js_notify_location(JSContext *ctx, JSFunctionBytecode *b, const uint
      if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque))) return;
      line = find_line_num(ctx, b, (int)(pc - b->byte_code_buf), &column);
      if (line <= 0) return;
@@ -118,7 +123,84 @@ index a64fe34..dab4e60 100644
  static JSStackFrame *js_debug_frame(JSContext *ctx, int index)
  {
      JSStackFrame *frame = ctx->rt->current_stack_frame;
-@@ -8392,6 +8449,43 @@ int JS_CopyDebugStack(JSContext *ctx, JSDebugFrameInfo *out, int max)
+@@ -8355,6 +8417,10 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+     int new_line_num, line_num, pc, v, ret, new_col_num, col_num;
+     uint32_t val;
+     unsigned int op;
++    const uint8_t *last_committed_p;
++    uint32_t last_committed_pc;
++    JSStackFrame *sf = (ctx && ctx->rt) ? ctx->rt->current_stack_frame : NULL;
++    BOOL is_cur_sf = (sf && JS_GetFunctionBytecode(sf->cur_func) == b);
+ 
+     if (!b->has_debug || !b->debug.pc2line_buf)
+         goto fail; /* function was stripped */
+@@ -8362,21 +8428,33 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+     p = b->debug.pc2line_buf;
+     p_end = p + b->debug.pc2line_len;
+ 
+-    /* get the function line and column numbers */
+-    ret = get_leb128(&val, p, p_end);
+-    if (ret < 0)
+-        goto fail;
+-    p += ret;
+-    line_num = val + 1;
++    if (is_cur_sf && sf->jsbay_cursor_b == b &&
++        pc_value >= sf->jsbay_cursor_pc &&
++        sf->jsbay_cursor_p >= b->debug.pc2line_buf &&
++        sf->jsbay_cursor_p <= p_end) {
++        p = sf->jsbay_cursor_p;
++        pc = sf->jsbay_cursor_pc;
++        line_num = sf->jsbay_cursor_line;
++        col_num = sf->jsbay_cursor_col;
++    } else {
++        /* get the function line and column numbers */
++        ret = get_leb128(&val, p, p_end);
++        if (ret < 0)
++            goto fail;
++        p += ret;
++        line_num = val + 1;
+ 
+-    ret = get_leb128(&val, p, p_end);
+-    if (ret < 0)
+-        goto fail;
+-    p += ret;
+-    col_num = val + 1;
+-
+-    if (pc_value != -1) {
++        ret = get_leb128(&val, p, p_end);
++        if (ret < 0)
++            goto fail;
++        p += ret;
++        col_num = val + 1;
+         pc = 0;
++    }
++
++    last_committed_p = p;
++    last_committed_pc = pc;
++    if (pc_value != -1) {
+         while (p < p_end) {
+             op = *p++;
+             if (op == 0) {
+@@ -8405,9 +8483,18 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+                 goto done;
+             line_num = new_line_num;
+             col_num = new_col_num;
++            last_committed_p = p;
++            last_committed_pc = pc;
+         }
+     }
+  done:
++    if (is_cur_sf) {
++        sf->jsbay_cursor_b = b;
++        sf->jsbay_cursor_p = last_committed_p;
++        sf->jsbay_cursor_pc = last_committed_pc;
++        sf->jsbay_cursor_line = line_num;
++        sf->jsbay_cursor_col = col_num;
++    }
+     *pcol_num = col_num;
+     return line_num;
+  fail:
+@@ -8457,6 +8544,43 @@ int JS_CopyDebugStack(JSContext *ctx, JSDebugFrameInfo *out, int max)
  }
  #endif
  
@@ -162,7 +244,7 @@ index a64fe34..dab4e60 100644
  /* return a string property without executing arbitrary JS code (used
     when dumping the stack trace or in debug print). */
  static const char *get_prop_string(JSContext *ctx, JSValueConst obj, JSAtom prop)
-@@ -18741,6 +18835,10 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
+@@ -18806,6 +18930,10 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
      ctx = p->u.cfunc.realm; /* change the current realm */
      sf->js_mode = 0;
      sf->catch_count = 0;
@@ -173,7 +255,7 @@ index a64fe34..dab4e60 100644
      sf->cur_func = (JSValue)func_obj;
      sf->arg_count = argc;
      arg_buf = argv;
-@@ -19011,6 +19109,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19076,6 +19204,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
      sf->js_mode = b->js_mode;
      sf->catch_count = 0;
  #if JSBAY_INSPECTOR
@@ -183,10 +265,15 @@ index a64fe34..dab4e60 100644
 +    sf->jsbay_debug_last_func = NULL;
 +    sf->jsbay_debug_last_line = -1;
 +    sf->jsbay_debug_last_column = -1;
++    sf->jsbay_cursor_b = NULL;
++    sf->jsbay_cursor_p = NULL;
++    sf->jsbay_cursor_pc = 0;
++    sf->jsbay_cursor_line = -1;
++    sf->jsbay_cursor_col = -1;
      sf->jsbay_debug_this = (JSValue)this_obj;
      sf->jsbay_debug_this_valid = TRUE;
  #endif
-@@ -19369,8 +19473,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19434,8 +19573,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                            JS_UNDEFINED, call_argc, call_argv, 0);
                  if (unlikely(JS_IsException(ret_val)))
                      goto exception;
@@ -201,7 +288,7 @@ index a64fe34..dab4e60 100644
                  for(i = -1; i < call_argc; i++)
                      JS_FreeValue(ctx, call_argv[i]);
                  sp -= call_argc + 1;
-@@ -19405,8 +19514,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19470,8 +19614,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                            JS_UNDEFINED, call_argc, call_argv, 0);
                  if (unlikely(JS_IsException(ret_val)))
                      goto exception;
@@ -216,7 +303,7 @@ index a64fe34..dab4e60 100644
                  for(i = -2; i < call_argc; i++)
                      JS_FreeValue(ctx, call_argv[i]);
                  sp -= call_argc + 2;
-@@ -22006,6 +22120,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -22075,6 +22224,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         generator function. */
      if (b->func_kind != JS_FUNC_NORMAL) {
      done_generator:
@@ -231,7 +318,7 @@ index a64fe34..dab4e60 100644
          sf->cur_pc = pc;
          sf->cur_sp = sp;
      } else {
-@@ -22226,6 +22348,14 @@ static JSAsyncFunctionState *async_func_init(JSContext *ctx,
+@@ -22295,6 +22452,19 @@ static JSAsyncFunctionState *async_func_init(JSContext *ctx,
      sf = &s->frame;
      sf->js_mode = b->js_mode | JS_MODE_ASYNC;
      sf->catch_count = 0;
@@ -242,11 +329,16 @@ index a64fe34..dab4e60 100644
 +    sf->jsbay_debug_last_func = NULL;
 +    sf->jsbay_debug_last_line = -1;
 +    sf->jsbay_debug_last_column = -1;
++    sf->jsbay_cursor_b = NULL;
++    sf->jsbay_cursor_p = NULL;
++    sf->jsbay_cursor_pc = 0;
++    sf->jsbay_cursor_line = -1;
++    sf->jsbay_cursor_col = -1;
 +#endif
      sf->cur_pc = b->byte_code_buf;
      sf->arg_buf = (JSValue *)(s + 1);
      sf->cur_func = JS_DupValue(ctx, func_obj);
-@@ -30264,6 +30394,10 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30333,6 +30503,10 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      JSContext *ctx = s->ctx;
      JSFunctionDef *fd = s->cur_func;
      JSAtom var_name;
@@ -257,7 +349,7 @@ index a64fe34..dab4e60 100644
      BOOL has_initializer, is_for_of, has_destructuring;
      int tok, tok1, opcode, scope, block_scope_level;
      int label_next, label_expr, label_cont, label_body, label_break;
-@@ -30295,6 +30429,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30364,6 +30538,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
  
      pos_next = s->cur_func->byte_code.size;
      emit_label(s, label_next);
@@ -267,7 +359,7 @@ index a64fe34..dab4e60 100644
  
      tok = s->token.val;
      switch (is_let(s, DECL_MASK_OTHER)) {
-@@ -30414,6 +30551,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30483,6 +30660,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      }
      JS_FreeAtom(ctx, var_name);
  
@@ -277,7 +369,7 @@ index a64fe34..dab4e60 100644
      if (token_is_pseudo_keyword(s, JS_ATOM_of)) {
          is_for_of = TRUE;
          if (has_initializer)
-@@ -30435,6 +30575,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30504,6 +30684,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      }
      if (next_token(s))
          return -1;
@@ -287,7 +379,7 @@ index a64fe34..dab4e60 100644
      if (is_for_of) {
          if (js_parse_assign_expr(s))
              return -1;
-@@ -30506,6 +30649,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
+@@ -30575,6 +30758,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
      close_scopes(s, s->cur_func->scope_level, block_scope_level);
  
      emit_label(s, label_cont);
@@ -297,10 +389,845 @@ index a64fe34..dab4e60 100644
      if (is_for_of) {
          if (is_async) {
              /* stack: iter_obj next catch_offset */
-diff --git a/quickjs.h b/quickjs.h
+diff --git c/quickjs.c.orig w/quickjs.c.orig
+index c1b63cb..efc19ae 100644
+--- c/quickjs.c.orig
++++ w/quickjs.c.orig
+@@ -368,6 +368,24 @@ struct JSRuntime {
+     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
+     void *host_promise_rejection_tracker_opaque;
+ 
++#if JSBAY_INSPECTOR
++    JSLocationHandler *location_handler;
++    void *location_opaque;
++    jsbay_qjs_debugger_work_predicate_t *location_work_predicate;
++    JSBreakLocationHandler *break_location_handler;
++    void *break_location_opaque;
++    int location_last_line;
++    int location_last_column;
++    void *location_last_func;
++    int location_force_notify;
++    JSExceptionHandler *exception_handler;
++    void *exception_opaque;
++    jsbay_qjs_debugger_work_predicate_t *exception_work_predicate;
++    int in_exception_hook;
++    JSDebuggerHandler *debugger_handler;
++    void *debugger_opaque;
++#endif
++
+     struct list_head job_list; /* list of JSJobEntry.link */
+ #if JSBAY_INSPECTOR
+     JSScriptTagHandler *jsbay_script_tag_handler;
+@@ -430,6 +448,12 @@ typedef struct JSStackFrame {
+     /* only used in generators. Current stack pointer value. NULL if
+        the function is running. */
+     JSValue *cur_sp;
++#if JSBAY_INSPECTOR
++    /* Borrowed from the active call or its async state. */
++    JSValue jsbay_debug_this;
++    BOOL jsbay_debug_this_valid;
++#endif
++    int catch_count;
+ } JSStackFrame;
+ 
+ typedef enum {
+@@ -716,6 +740,9 @@ typedef struct JSFunctionBytecode {
+     uint8_t has_debug : 1;
+     uint8_t read_only_bytecode : 1;
+     uint8_t is_direct_or_indirect_eval : 1; /* used by JS_GetScriptOrModuleName() */
++#if JSBAY_INSPECTOR
++    uint8_t jsbay_debug_eval_helper : 1;
++#endif
+     /* XXX: 10 bits available */
+     uint8_t *byte_code_buf; /* (self pointer) */
+     int byte_code_len;
+@@ -1361,6 +1388,8 @@ static void js_async_function_resolve_mark(JSRuntime *rt, JSValueConst val,
+ #if JSBAY_INSPECTOR
+ #define JSBAY_SCRIPT_TAG_MAX_DEPTH 256
+ static BOOL js_class_has_bytecode(JSClassID class_id);
++static void jsbay_collect_break_locations(JSContext *ctx, JSFunctionBytecode *bytecode, const char *filename, uint64_t script_tag);
++static int jsbay_opcode_size(uint8_t opcode);
+ 
+ void JS_SetScriptTagHandler(JSRuntime *rt, JSScriptTagHandler *cb, void *opaque)
+ {
+@@ -1423,7 +1452,10 @@ uint64_t JS_RebindScriptTag(JSContext *ctx, JSValueConst value,
+     if (filename_atom == JS_ATOM_NULL) return 0;
+     tag = ctx->rt->jsbay_script_tag_handler(ctx, filename, source, source_len,
+                                              ctx->rt->jsbay_script_tag_opaque);
+-    if (tag) jsbay_set_script_tag(ctx, b, tag, filename_atom, ancestors, 0);
++    if (tag) {
++        jsbay_set_script_tag(ctx, b, tag, filename_atom, ancestors, 0);
++        jsbay_collect_break_locations(ctx, b, filename, tag);
++    }
+     JS_FreeAtom(ctx, filename_atom);
+     return tag;
+ }
+@@ -2356,6 +2388,415 @@ void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque)
+     rt->interrupt_opaque = opaque;
+ }
+ 
++#if JSBAY_INSPECTOR
++void JS_SetLocationHandler(JSRuntime *rt, JSLocationHandler *cb, void *opaque)
++{
++    rt->location_handler = cb;
++    rt->location_opaque = opaque;
++    rt->location_last_line = -1;
++    rt->location_last_column = -1;
++    rt->location_last_func = NULL;
++}
++
++void JS_SetBreakLocationHandler(JSRuntime *rt, JSBreakLocationHandler *cb, void *opaque)
++{
++    rt->break_location_handler = cb;
++    rt->break_location_opaque = opaque;
++}
++
++void JS_RequestLocationCallback(JSRuntime *rt)
++{
++    __atomic_store_n(&rt->location_force_notify, 1, __ATOMIC_SEQ_CST);
++}
++
++void JS_SetDebuggerHandler(JSRuntime *rt, JSDebuggerHandler *cb, void *opaque)
++{
++    rt->debugger_handler = cb;
++    rt->debugger_opaque = opaque;
++}
++
++void JS_SetExceptionHandler(JSRuntime *rt, JSExceptionHandler *cb, void *opaque)
++{
++    rt->exception_handler = cb;
++    rt->exception_opaque = opaque;
++}
++
++void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_work_predicate_t *predicate)
++{
++    rt->location_work_predicate = predicate;
++}
++
++void jsbay_qjs_set_exception_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_work_predicate_t *predicate)
++{
++    rt->exception_work_predicate = predicate;
++}
++
++static int find_line_num(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc_value, int *pcol_num);
++static int get_leb128(uint32_t *pval, const uint8_t *buf, const uint8_t *buf_end);
++static int get_sleb128(int32_t *pval, const uint8_t *buf, const uint8_t *buf_end);
++static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val);
++
++#define JSBAY_BREAK_LOCATION_MAX 8192
++
++typedef struct {
++    const uint8_t *p;
++    const uint8_t *p_end;
++    int pc;
++    int line;
++    int column;
++    int next_pc;
++    int next_line;
++    int next_column;
++    int has_next;
++} JSBayBreakLocationCursor;
++
++static int jsbay_break_location_cursor_next(JSBayBreakLocationCursor *cursor)
++{
++    uint32_t val;
++    int ret, v;
++    unsigned int op;
++
++    if (cursor->p >= cursor->p_end) {
++        cursor->has_next = 0;
++        return 0;
++    }
++    op = *cursor->p++;
++    if (op == 0) {
++        ret = get_leb128(&val, cursor->p, cursor->p_end);
++        if (ret < 0) return -1;
++        cursor->p += ret;
++        cursor->next_pc = cursor->pc + val;
++        ret = get_sleb128(&v, cursor->p, cursor->p_end);
++        if (ret < 0) return -1;
++        cursor->p += ret;
++        cursor->next_line = cursor->line + v;
++    } else {
++        op -= PC2LINE_OP_FIRST;
++        cursor->next_pc = cursor->pc + (op / PC2LINE_RANGE);
++        cursor->next_line = cursor->line + (op % PC2LINE_RANGE) + PC2LINE_BASE;
++    }
++    ret = get_sleb128(&v, cursor->p, cursor->p_end);
++    if (ret < 0) return -1;
++    cursor->p += ret;
++    cursor->next_column = cursor->column + v;
++    cursor->has_next = 1;
++    return 0;
++}
++
++static int jsbay_break_location_cursor_init(JSBayBreakLocationCursor *cursor, JSFunctionBytecode *bytecode)
++{
++    uint32_t val;
++    int ret;
++
++    if (!bytecode->has_debug || !bytecode->debug.pc2line_buf) return -1;
++    cursor->p = bytecode->debug.pc2line_buf;
++    cursor->p_end = cursor->p + bytecode->debug.pc2line_len;
++    ret = get_leb128(&val, cursor->p, cursor->p_end);
++    if (ret < 0) return -1;
++    cursor->p += ret;
++    cursor->line = val + 1;
++    ret = get_leb128(&val, cursor->p, cursor->p_end);
++    if (ret < 0) return -1;
++    cursor->p += ret;
++    cursor->column = val + 1;
++    cursor->pc = 0;
++    cursor->has_next = 0;
++    return jsbay_break_location_cursor_next(cursor);
++}
++
++static int jsbay_break_location_cursor_line(JSBayBreakLocationCursor *cursor, int pc, int *column)
++{
++    while (cursor->has_next && pc >= cursor->next_pc) {
++        cursor->pc = cursor->next_pc;
++        cursor->line = cursor->next_line;
++        cursor->column = cursor->next_column;
++        if (jsbay_break_location_cursor_next(cursor) < 0) return 0;
++    }
++    *column = cursor->column;
++    return cursor->line;
++}
++
++static void jsbay_collect_break_locations_one(JSContext *ctx, JSFunctionBytecode *bytecode, const char *filename, uint64_t script_tag, JSFunctionBytecode **ancestors, int depth, int *count, int *truncated)
++{
++    JSRuntime *rt = ctx->rt;
++    JSBayBreakLocationCursor cursor;
++    int last_line = -1, last_column = -1;
++    int pc, index;
++    if (!rt->break_location_handler || *truncated || depth >= JSBAY_SCRIPT_TAG_MAX_DEPTH) return;
++    for (index = 0; index < depth; index++) if (ancestors[index] == bytecode) return;
++    ancestors[depth] = bytecode;
++    if (jsbay_break_location_cursor_init(&cursor, bytecode) < 0) return;
++    for (pc = 0; pc < bytecode->byte_code_len;) {
++        int column;
++        int opcode_size = jsbay_opcode_size(bytecode->byte_code_buf[pc]);
++        if (opcode_size <= 0 || opcode_size > bytecode->byte_code_len - pc) return;
++        int line = jsbay_break_location_cursor_line(&cursor, pc, &column);
++        if (line > 0 && (line != last_line || column != last_column)) {
++            if (*count >= JSBAY_BREAK_LOCATION_MAX) {
++                *truncated = 1;
++                return;
++            }
++            last_line = line;
++            last_column = column;
++            rt->break_location_handler(ctx, filename, line, column, script_tag, 0, 0, rt->break_location_opaque);
++            (*count)++;
++        }
++        pc += opcode_size;
++    }
++    for (index = 0; index < bytecode->cpool_count; index++) {
++        JSFunctionBytecode *child = jsbay_script_tag_child(bytecode->cpool[index]);
++        if (child) jsbay_collect_break_locations_one(ctx, child, filename, script_tag, ancestors, depth + 1, count, truncated);
++        if (*truncated) return;
++    }
++}
++
++static void jsbay_collect_break_locations(JSContext *ctx, JSFunctionBytecode *bytecode, const char *filename, uint64_t script_tag)
++{
++    JSFunctionBytecode *ancestors[JSBAY_SCRIPT_TAG_MAX_DEPTH];
++    JSRuntime *rt = ctx->rt;
++    int count = 0, truncated = 0;
++    if (!rt->break_location_handler) return;
++    jsbay_collect_break_locations_one(ctx, bytecode, filename, script_tag, ancestors, 0, &count, &truncated);
++    rt->break_location_handler(ctx, NULL, 0, 0, script_tag, 1, truncated, rt->break_location_opaque);
++}
++
++
++
++static void js_notify_location(JSContext *ctx, JSFunctionBytecode *b, const uint8_t *pc)
++{
++    JSRuntime *rt = ctx->rt;
++    int line, column, depth = 0, force;
++    JSStackFrame *frame;
++    JSStackFrame *current_frame;
++    const uint8_t *saved_pc;
++    const char *filename = NULL;
++    if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque))) return;
++    line = find_line_num(ctx, b, (int)(pc - b->byte_code_buf), &column);
++    if (line <= 0) return;
++    force = __atomic_exchange_n(&rt->location_force_notify, 0, __ATOMIC_SEQ_CST);
++    if (!force && line == rt->location_last_line && column == rt->location_last_column && rt->location_last_func == b) return;
++    rt->location_last_line = line;
++    rt->location_last_column = column;
++    rt->location_last_func = b;
++    if (b->debug.filename != JS_ATOM_NULL) filename = JS_AtomToCString(ctx, b->debug.filename);
++    current_frame = rt->current_stack_frame;
++    saved_pc = current_frame ? current_frame->cur_pc : NULL;
++    if (current_frame) current_frame->cur_pc = pc + 1;
++    for (frame = rt->current_stack_frame; frame; frame = frame->prev_frame) depth++;
++    rt->location_handler(ctx, filename ? filename : "", line, column, depth, b->jsbay_script_tag, rt->location_opaque);
++    if (current_frame) current_frame->cur_pc = saved_pc;
++    if (filename) JS_FreeCString(ctx, filename);
++}
++
++static JSStackFrame *js_debug_frame(JSContext *ctx, int index)
++{
++    JSStackFrame *frame = ctx->rt->current_stack_frame;
++    while (frame && index-- > 0) frame = frame->prev_frame;
++    return frame;
++}
++
++static JSValue js_debug_local_variables(JSContext *ctx, JSStackFrame *frame)
++{
++    JSFunctionBytecode *bytecode;
++    JSObject *function;
++    JSValue result = JS_NewObjectProto(ctx, JS_NULL);
++    int index, has_this = 0, this_tdz = 0;
++    if (JS_IsException(result) || !frame) return result;
++    bytecode = JS_GetFunctionBytecode(frame->cur_func);
++    if (!bytecode) return result;
++    for (index = 0; index < bytecode->arg_count + bytecode->var_count; index++) {
++        JSValue value = index < bytecode->arg_count ? frame->arg_buf[index] : frame->var_buf[index - bytecode->arg_count];
++        if (bytecode->vardefs[index].var_name == JS_ATOM_this && JS_IsUninitialized(value)) {
++            this_tdz = 1;
++        } else if (!JS_IsUninitialized(value)) {
++            if (bytecode->vardefs[index].var_name == JS_ATOM_this)
++                has_this = 1;
++            if (JS_DefinePropertyValue(ctx, result, bytecode->vardefs[index].var_name, JS_DupValue(ctx, value), JS_PROP_C_W_E) < 0) {
++                JS_FreeValue(ctx, result);
++                return JS_EXCEPTION;
++            }
++        }
++    }
++    function = JS_VALUE_GET_TAG(frame->cur_func) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(frame->cur_func) : NULL;
++    if (!has_this && function && function->u.func.var_refs) {
++        for (index = 0; index < bytecode->closure_var_count; index++) {
++            JSVarRef *ref = function->u.func.var_refs[index];
++            if (bytecode->closure_var[index].var_name == JS_ATOM_this && ref && ref->pvalue) {
++                if (JS_IsUninitialized(*ref->pvalue)) {
++                    this_tdz = 1;
++                    break;
++                }
++                if (JS_DefinePropertyValue(ctx, result, JS_ATOM_this, JS_DupValue(ctx, *ref->pvalue), JS_PROP_C_W_E) < 0) {
++                    JS_FreeValue(ctx, result);
++                    return JS_EXCEPTION;
++                }
++                has_this = 1;
++                break;
++            }
++        }
++    }
++    if (!has_this && !this_tdz && frame->jsbay_debug_this_valid) {
++        JSValue value;
++        uint32_t tag = JS_VALUE_GET_TAG(frame->jsbay_debug_this);
++        if (!(bytecode->js_mode & JS_MODE_STRICT)) {
++            if (likely(tag == JS_TAG_OBJECT)) {
++                value = JS_DupValue(ctx, frame->jsbay_debug_this);
++            } else if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED) {
++                value = JS_DupValue(ctx, ctx->global_obj);
++            } else {
++                value = JS_ToObject(ctx, frame->jsbay_debug_this);
++            }
++        } else {
++            value = JS_DupValue(ctx, frame->jsbay_debug_this);
++        }
++        if (JS_IsException(value) || JS_DefinePropertyValue(ctx, result, JS_ATOM_this, value, JS_PROP_C_W_E) < 0) {
++            JS_FreeValue(ctx, result);
++            return JS_EXCEPTION;
++        }
++    }
++    if (this_tdz && JS_DefinePropertyValue(ctx, result, JS_ATOM_this, JS_UNINITIALIZED, JS_PROP_C_W_E) < 0) {
++        JS_FreeValue(ctx, result);
++        return JS_EXCEPTION;
++    }
++    return result;
++}
++
++static JSValue js_debug_closure_variables(JSContext *ctx, JSStackFrame *frame)
++{
++    JSFunctionBytecode *bytecode;
++    JSObject *function;
++    JSValue result = JS_NewObjectProto(ctx, JS_NULL);
++    int index;
++    if (JS_IsException(result) || !frame || JS_VALUE_GET_TAG(frame->cur_func) != JS_TAG_OBJECT) return result;
++    function = JS_VALUE_GET_OBJ(frame->cur_func);
++    bytecode = JS_GetFunctionBytecode(frame->cur_func);
++    if (!bytecode || !function->u.func.var_refs) return result;
++    for (index = 0; index < bytecode->closure_var_count; index++) {
++        JSVarRef *ref = function->u.func.var_refs[index];
++        if (ref && ref->pvalue && !JS_IsUninitialized(*ref->pvalue) && JS_DefinePropertyValue(ctx, result, bytecode->closure_var[index].var_name, JS_DupValue(ctx, *ref->pvalue), JS_PROP_C_W_E) < 0) {
++            JS_FreeValue(ctx, result);
++            return JS_EXCEPTION;
++        }
++    }
++    return result;
++}
++
++JSValue JS_CopyDebugScope(JSContext *ctx, int frame_index, int scope)
++{
++    JSStackFrame *frame = js_debug_frame(ctx, frame_index);
++    if (scope == 2 || !frame) return JS_GetGlobalObject(ctx);
++    if (scope == 1) return js_debug_closure_variables(ctx, frame);
++    return js_debug_local_variables(ctx, frame);
++}
++
++static void jsbay_mark_debug_eval_helper(JSValue value)
++{
++    JSFunctionBytecode *bytecode = jsbay_script_tag_child(value);
++    int index;
++    if (!bytecode || bytecode->jsbay_debug_eval_helper) return;
++    bytecode->jsbay_debug_eval_helper = 1;
++    for (index = 0; index < bytecode->cpool_count; index++)
++        jsbay_mark_debug_eval_helper(bytecode->cpool[index]);
++}
++
++static char *jsbay_debug_eval_source(JSContext *ctx, const char *expr, size_t len, int strict, int tdz)
++{
++    static const char hex[] = "0123456789abcdef";
++    const char *prefix = tdz ? "(function(){with(arguments[0]){return class extends null{constructor(){return {value:eval(\"" : strict ? "(function(){with(arguments[0]){return function(){'use strict';return eval(\"" : "(function(){with(arguments[0]){return function(){return eval(\"";
++    const char *suffix = tdz ? "\")};}}}})" : "\")};}})";
++    char *out, *p;
++    size_t index, cap;
++    if (len > (SIZE_MAX - 256) / 6) return NULL;
++    cap = len * 6 + 256;
++    out = js_malloc(ctx, cap);
++    if (!out) return NULL;
++    p = out;
++    memcpy(p, prefix, strlen(prefix)); p += strlen(prefix);
++    for (index = 0; index < len; index++) {
++        unsigned char c = (unsigned char)expr[index];
++        if (c == '\\' || c == '\"') { *p++ = '\\'; *p++ = c; }
++        else if (c < 0x20) { memcpy(p, "\\u00", 4); p += 4; *p++ = hex[c >> 4]; *p++ = hex[c & 15]; }
++        else if (c == 0xe2 && index + 2 < len && (unsigned char)expr[index + 1] == 0x80 && ((unsigned char)expr[index + 2] == 0xa8 || (unsigned char)expr[index + 2] == 0xa9)) { memcpy(p, (unsigned char)expr[index + 2] == 0xa8 ? "\\u2028" : "\\u2029", 6); p += 6; index += 2; }
++        else *p++ = c;
++    }
++    memcpy(p, suffix, strlen(suffix)); p += strlen(suffix);
++    *p = '\0';
++    return out;
++}
++
++JSValue JS_EvalInDebugFrame(JSContext *ctx, int frame_index, const char *expr, size_t len)
++{
++    JSStackFrame *frame = js_debug_frame(ctx, frame_index);
++    JSFunctionBytecode *bytecode = frame ? JS_GetFunctionBytecode(frame->cur_func) : NULL;
++    JSValue local = js_debug_local_variables(ctx, frame);
++    JSValue closure = js_debug_closure_variables(ctx, frame);
++    JSValue helper, runner, global, result;
++    int has_this, this_tdz;
++    JSValue this_value;
++    char *source;
++    JSScriptTagHandler *saved_source_handler;
++    if (JS_IsException(local) || JS_IsException(closure)) {
++        JS_FreeValue(ctx, local);
++        JS_FreeValue(ctx, closure);
++        return JS_EXCEPTION;
++    }
++    if (JS_SetPrototype(ctx, local, closure) < 0) {
++        JS_FreeValue(ctx, closure);
++        JS_FreeValue(ctx, local);
++        return JS_EXCEPTION;
++    }
++    JS_FreeValue(ctx, closure);
++    this_tdz = 0;
++    if (JS_HasProperty(ctx, local, JS_ATOM_this) > 0) {
++        this_value = JS_GetProperty(ctx, local, JS_ATOM_this);
++        if (JS_IsException(this_value)) { JS_FreeValue(ctx, local); return this_value; }
++        this_tdz = JS_IsUninitialized(this_value);
++        JS_FreeValue(ctx, this_value);
++    }
++    source = jsbay_debug_eval_source(ctx, expr, len, bytecode && (bytecode->js_mode & JS_MODE_STRICT), this_tdz);
++    if (!source) { JS_FreeValue(ctx, local); return JS_ThrowOutOfMemory(ctx); }
++    saved_source_handler = ctx->rt->jsbay_script_tag_handler;
++    ctx->rt->jsbay_script_tag_handler = NULL;
++    helper = JS_Eval(ctx, source, strlen(source), "<debugger>", JS_EVAL_TYPE_GLOBAL);
++    ctx->rt->jsbay_script_tag_handler = saved_source_handler;
++    js_free(ctx, source);
++    if (JS_IsException(helper)) { JS_FreeValue(ctx, local); return helper; }
++    jsbay_mark_debug_eval_helper(helper);
++    has_this = JS_HasProperty(ctx, local, JS_ATOM_this);
++    if (has_this < 0) {
++        JS_FreeValue(ctx, helper);
++        JS_FreeValue(ctx, local);
++        return JS_EXCEPTION;
++    }
++    global = JS_GetPropertyStr(ctx, local, "this");
++    if (JS_IsException(global)) {
++        JS_FreeValue(ctx, helper);
++        JS_FreeValue(ctx, local);
++        return JS_EXCEPTION;
++    }
++    if ((!has_this || JS_IsUninitialized(global)) && !(bytecode && (bytecode->js_mode & JS_MODE_STRICT))) {
++        JS_FreeValue(ctx, global);
++        global = JS_GetGlobalObject(ctx);
++    }
++    runner = JS_Call(ctx, helper, JS_UNDEFINED, 1, &local);
++    if (JS_IsException(runner)) result = runner;
++    else if (this_tdz) {
++        JSValue boxed = JS_CallConstructor(ctx, runner, 0, NULL);
++        if (JS_IsException(boxed)) result = boxed;
++        else {
++            result = JS_GetPropertyStr(ctx, boxed, "value");
++            JS_FreeValue(ctx, boxed);
++        }
++    }
++    else result = JS_Call(ctx, runner, global, 0, NULL);
++    JS_FreeValue(ctx, runner);
++    JS_FreeValue(ctx, global);
++    JS_FreeValue(ctx, helper);
++    JS_FreeValue(ctx, local);
++    return result;
++}
++#endif
++
+ void JS_SetLocaleCallbacks(JSContext *ctx, const JSLocaleCallbacks *callbacks)
+ {
+     ctx->locale_callbacks = callbacks;
+@@ -7822,6 +8263,16 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj)
+     JSRuntime *rt = ctx->rt;
+     JS_FreeValue(ctx, rt->current_exception);
+     rt->current_exception = obj;
++#if JSBAY_INSPECTOR
++    if (rt->exception_handler && !rt->in_exception_hook && (!rt->exception_work_predicate || rt->exception_work_predicate(rt->exception_opaque))) {
++        JSStackFrame *frame;
++        int caught = 0;
++        for (frame = rt->current_stack_frame; frame; frame = frame->prev_frame) if (frame->catch_count > 0) { caught = 1; break; }
++        rt->in_exception_hook = 1;
++        rt->exception_handler(ctx, caught, rt->exception_opaque);
++        rt->in_exception_hook = 0;
++    }
++#endif
+     rt->current_exception_is_uncatchable = FALSE;
+     return JS_EXCEPTION;
+ }
+@@ -7995,8 +8446,8 @@ int JS_CopyDebugStack(JSContext *ctx, JSDebugFrameInfo *out, int max)
+                                        JS_AtomGetStr(ctx, buf, sizeof(buf), b->debug.filename));
+             }
+             frame->script_tag = b->jsbay_script_tag;
+-            if (sf->cur_pc && b->byte_code_buf && sf->cur_pc >= b->byte_code_buf) {
+-                uint32_t off = (uint32_t)(sf->cur_pc - b->byte_code_buf);
++            if (sf->cur_pc && b->byte_code_buf && sf->cur_pc > b->byte_code_buf) {
++                uint32_t off = (uint32_t)(sf->cur_pc - b->byte_code_buf - 1);
+                 frame->line = find_line_num(ctx, b, off, &frame->column);
+             }
+         }
+@@ -8040,9 +8491,56 @@ static const char *get_prop_string(JSContext *ctx, JSValueConst obj, JSAtom prop
+ 
+ #define JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL (1 << 0)
+ 
++static void jsbay_append_error_stack_header(JSContext *ctx, DynBuf *dbuf,
++                                      JSValueConst error_obj)
++{
++    static const char * const native_error_names[JS_NATIVE_ERROR_COUNT] = {
++        "EvalError", "RangeError", "ReferenceError", "SyntaxError",
++        "TypeError", "URIError", "InternalError", "AggregateError",
++        "SuppressedError",
++    };
++    JSObject *error;
++    JSObject *proto;
++    JSProperty *pr;
++    JSShapeProperty *prs;
++    const char *name = "Error";
++    const char *message = NULL;
++    size_t message_len = 0;
++    int i;
++    int matched = 0;
++
++    if (!JS_IsObject(error_obj))
++        return;
++    error = JS_VALUE_GET_OBJ(error_obj);
++    proto = error->shape->proto;
++    while (proto && !matched) {
++        for (i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
++            if (proto == JS_VALUE_GET_OBJ(ctx->native_error_proto[i])) {
++                name = native_error_names[i];
++                matched = 1;
++                break;
++            }
++        }
++        proto = proto->shape->proto;
++    }
++    prs = find_own_property(&pr, error, JS_ATOM_message);
++    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
++        JS_IsString(pr->u.value)) {
++        message = JS_ToCStringLen(ctx, &message_len, pr->u.value);
++    }
++    if (message && message_len != 0) {
++        dbuf_printf(dbuf, "%s: ", name);
++        dbuf_put(dbuf, (const uint8_t *)message, message_len);
++        dbuf_putc(dbuf, '\n');
++    } else {
++        dbuf_printf(dbuf, "%s\n", name);
++    }
++    JS_FreeCString(ctx, message);
++}
++
+ /* if filename != NULL, an additional level is added with the filename
+    and line number information (used for parse error). */
+-static void build_backtrace(JSContext *ctx, JSValueConst error_obj,
++static void jsbay_build_backtrace_body(JSContext *ctx, JSValueConst error_obj,
+                             const char *filename, int line_num, int col_num,
+                             int backtrace_flags)
+ {
+@@ -8057,6 +8555,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_obj,
+         return; /* protection in the out of memory case */
+     
+     js_dbuf_init(ctx, &dbuf);
++    jsbay_append_error_stack_header(ctx, &dbuf, error_obj);
+     if (filename) {
+         dbuf_printf(&dbuf, "    at %s", filename);
+         if (line_num != -1)
+@@ -8117,12 +8616,23 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_obj,
+     if (dbuf_error(&dbuf))
+         str = JS_NULL;
+     else
+-        str = JS_NewString(ctx, (char *)dbuf.buf);
++        str = JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size - 1);
+     dbuf_free(&dbuf);
+     JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, str,
+                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+ }
+ 
++/* Stack formatting can allocate and replace the pending exception. */
++static void build_backtrace(JSContext *ctx, JSValueConst error_obj,
++                            const char *filename, int line_num, int col_num,
++                            int backtrace_flags)
++{
++    JSValue retained = JS_DupValue(ctx, error_obj);
++    jsbay_build_backtrace_body(ctx, retained, filename, line_num, col_num,
++                              backtrace_flags);
++    JS_FreeValue(ctx, retained);
++}
++
+ /* Note: it is important that no exception is returned by this function */
+ static BOOL is_backtrace_needed(JSContext *ctx, JSValueConst obj)
+ {
+@@ -18295,6 +18805,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
+     rt->current_stack_frame = sf;
+     ctx = p->u.cfunc.realm; /* change the current realm */
+     sf->js_mode = 0;
++    sf->catch_count = 0;
+     sf->cur_func = (JSValue)func_obj;
+     sf->arg_count = argc;
+     arg_buf = argv;
+@@ -18472,7 +18983,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+     size_t alloca_size;
+ 
+ #if !DIRECT_DISPATCH
++#if JSBAY_INSPECTOR
++#define SWITCH(pc)      if (unlikely(ctx->rt->location_handler)) js_notify_location(ctx, b, (pc)); switch (opcode = *pc++)
++#else
+ #define SWITCH(pc)      switch (opcode = *pc++)
++#endif
+ #define CASE(op)        case op
+ #define DEFAULT         default
+ #define BREAK           break
+@@ -18487,7 +19002,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #include "quickjs-opcode.h"
+         [ OP_COUNT ... 255 ] = &&case_default
+     };
++#if JSBAY_INSPECTOR
++#define SWITCH(pc)      if (unlikely(ctx->rt->location_handler)) js_notify_location(ctx, b, (pc)); goto *dispatch_table[opcode = *pc++];
++#else
+ #define SWITCH(pc)      goto *dispatch_table[opcode = *pc++];
++#endif
+ #ifdef OPCODE_ASM_LABEL
+ #define CASE(op)        case_ ## op: asm volatile("label_" #op ":\n.globl label_" #op); dummy_case_ ## op
+ #else
+@@ -18515,6 +19034,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+             sp = sf->cur_sp;
+             sf->cur_sp = NULL; /* cur_sp is NULL if the function is running */
+             pc = sf->cur_pc;
++#if JSBAY_INSPECTOR
++            sf->jsbay_debug_this = s->this_val;
++            sf->jsbay_debug_this_valid = TRUE;
++#endif
+             sf->prev_frame = rt->current_stack_frame;
+             rt->current_stack_frame = sf;
+             if (s->throw_flag)
+@@ -18551,6 +19074,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+         return JS_ThrowStackOverflow(caller_ctx);
+ 
+     sf->js_mode = b->js_mode;
++    sf->catch_count = 0;
++#if JSBAY_INSPECTOR
++    sf->jsbay_debug_this = (JSValue)this_obj;
++    sf->jsbay_debug_this_valid = TRUE;
++#endif
+     arg_buf = argv;
+     sf->arg_count = argc;
+     sf->cur_func = (JSValue)func_obj;
+@@ -18734,6 +19262,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+             BREAK;
+ 
+         CASE(OP_drop):
++            if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_CATCH_OFFSET && JS_VALUE_GET_INT(sp[-1]) != 0 && sf->catch_count > 0) sf->catch_count--;
+             JS_FreeValue(ctx, sp[-1]);
+             sp--;
+             BREAK;
+@@ -19039,6 +19568,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+             BREAK;
+ 
+         CASE(OP_throw):
++            sf->cur_pc = pc;
+             JS_Throw(ctx, *--sp);
+             goto exception;
+ 
+@@ -19086,7 +19616,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 pc += 4;
+                 call_argv = sp - call_argc;
+                 sf->cur_pc = pc;
++#if JSBAY_INSPECTOR
++                if (b->jsbay_debug_eval_helper || js_same_value(ctx, call_argv[-1], ctx->eval_obj)) {
++#else
+                 if (js_same_value(ctx, call_argv[-1], ctx->eval_obj)) {
++#endif
+                     if (call_argc >= 1)
+                         obj = call_argv[0];
+                     else
+@@ -19643,6 +20177,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 sp[0] = JS_NewCatchOffset(ctx, pc + diff - b->byte_code_buf);
+                 sp++;
+                 pc += 4;
++                if (JS_VALUE_GET_INT(sp[-1]) != 0) sf->catch_count++;
+             }
+             BREAK;
+         CASE(OP_gosub):
+@@ -19754,6 +20289,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                     JS_FreeValue(ctx, ret_val);
+                     goto exception;
+                 }
++                if (JS_VALUE_GET_INT(sp[-1]) != 0 && sf->catch_count > 0) sf->catch_count--;
+                 sp[-1] = ret_val;
+             }
+             BREAK;
+@@ -21443,6 +21979,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ 
+         CASE(OP_nop):
+             BREAK;
++        CASE(OP_debugger):
++#if JSBAY_INSPECTOR
++            if (rt->debugger_handler) {
++                const uint8_t *saved_pc = sf->cur_pc;
++                sf->cur_pc = pc;
++                rt->debugger_handler(ctx, rt->debugger_opaque);
++                sf->cur_pc = saved_pc;
++            }
++#endif
++            BREAK;
+         CASE(OP_is_undefined_or_null):
+             if (JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_UNDEFINED ||
+                 JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_NULL) {
+@@ -21517,6 +22063,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                     *sp++ = rt->current_exception;
+                     rt->current_exception = JS_UNINITIALIZED;
+                     pc = b->byte_code_buf + pos;
++                    if (sf->catch_count > 0) sf->catch_count--;
+                     goto restart;
+                 }
+             }
+@@ -21747,10 +22294,15 @@ static JSAsyncFunctionState *async_func_init(JSContext *ctx,
+ 
+     sf = &s->frame;
+     sf->js_mode = b->js_mode | JS_MODE_ASYNC;
++    sf->catch_count = 0;
+     sf->cur_pc = b->byte_code_buf;
+     sf->arg_buf = (JSValue *)(s + 1);
+     sf->cur_func = JS_DupValue(ctx, func_obj);
+     s->this_val = JS_DupValue(ctx, this_obj);
++#if JSBAY_INSPECTOR
++    sf->jsbay_debug_this = s->this_val;
++    sf->jsbay_debug_this_valid = TRUE;
++#endif
+     s->argc = argc;
+     sf->arg_count = arg_buf_len;
+     sf->var_buf = sf->arg_buf + arg_buf_len;
+@@ -23029,6 +23581,14 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
+ #define short_opcode_info(op) opcode_info[op]
+ #endif
+ 
++#if JSBAY_INSPECTOR
++static int jsbay_opcode_size(uint8_t opcode)
++{
++    if (opcode == 0 || opcode >= OP_COUNT) return 0;
++    return short_opcode_info(opcode).size;
++}
++#endif
++
+ static __exception int next_token(JSParseState *s);
+ 
+ static void free_token(JSParseState *s, JSToken *token)
+@@ -30839,7 +31399,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
+         break;
+ 
+     case TOK_DEBUGGER:
+-        /* currently no debugger, so just skip the keyword */
++        emit_source_pos(s, s->token.ptr);
++        emit_op(s, OP_debugger);
+         if (next_token(s))
+             goto fail;
+         if (js_parse_expect_semi(s))
+@@ -34137,6 +34698,39 @@ static inline void capture_var(JSFunctionDef *s, JSVarDef *vd)
+     }
+ }
+ 
++#if JSBAY_INSPECTOR
++static int jsbay_capture_arrow_this(JSContext *ctx, JSFunctionDef *s)
++{
++    JSFunctionDef *fd;
++    int var_idx;
++
++    for (fd = s->parent; fd; fd = fd->parent) {
++        if (fd->has_this_binding) {
++            var_idx = resolve_pseudo_var(ctx, fd, JS_ATOM_this);
++            if (var_idx < 0)
++                return -1;
++            capture_var(fd, &fd->vars[var_idx]);
++            return get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, var_idx,
++                                   JS_ATOM_this, FALSE, fd->vars[var_idx].is_lexical,
++                                   JS_VAR_NORMAL) < 0 ? -1 : 0;
++        }
++        if (fd->is_eval) {
++            var_idx = find_closure_var(ctx, fd, JS_ATOM_this);
++            if (var_idx >= 0) {
++                JSClosureVar *cv = &fd->closure_var[var_idx];
++                JSClosureTypeEnum closure_type = cv->closure_type == JS_CLOSURE_GLOBAL ||
++                    cv->closure_type == JS_CLOSURE_GLOBAL_DECL ||
++                    cv->closure_type == JS_CLOSURE_GLOBAL_REF ? JS_CLOSURE_GLOBAL_REF : JS_CLOSURE_REF;
++                return get_closure_var(ctx, s, fd, closure_type, var_idx,
++                                       cv->var_name, cv->is_const, cv->is_lexical,
++                                       cv->var_kind) < 0 ? -1 : 0;
++            }
++        }
++    }
++    return 0;
++}
++#endif
++
+ /* return the position of the next opcode or -1 if error */
+ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+                              JSAtom var_name, int scope_level, int op,
+@@ -36710,7 +37304,8 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
+                 /* transformation: put_x(n) get_x(n) -> set_x(n) */
+                 int idx;
+                 idx = get_u16(bc_buf + pos + 1);
+-                if (code_match(&cc, pos_next, op - 1, idx, -1)) {
++                if (code_match(&cc, pos_next, op - 1, idx, -1) &&
++                    (!JSBAY_INSPECTOR || cc.line_num < 0 || cc.line_num == line_num)) {
+                     if (cc.line_num >= 0) line_num = cc.line_num;
+                     add_pc2line_info(s, bc_out.size, line_num);
+                     put_short_code(&bc_out, op + 1, idx);
+@@ -37324,6 +37919,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+     if (fd->has_eval_call)
+         add_eval_variables(ctx, fd);
+ 
++#if JSBAY_INSPECTOR
++    if (fd->func_type == JS_PARSE_FUNC_ARROW && jsbay_capture_arrow_this(ctx, fd))
++        goto fail;
++#endif
++
+     /* add the module global variables in the closure */
+     if (fd->is_eval) {
+         if (add_global_variables(ctx, fd))
+diff --git c/quickjs.h w/quickjs.h
 index 798e994..00822a3 100644
---- a/quickjs.h
-+++ b/quickjs.h
+--- c/quickjs.h
++++ w/quickjs.h
 @@ -1010,6 +1010,9 @@ void jsbay_qjs_set_exception_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_wo
  JSValue JS_CopyDebugScope(JSContext *ctx, int frame_index, int scope);
  JSValue JS_EvalInDebugFrame(JSContext *ctx, int frame_index, const char *expr, size_t len);

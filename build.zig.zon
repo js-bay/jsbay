@@ -13,6 +13,7 @@
         .hyper_box = .{ .path = "libs/hyper_box" },
         .cmph = .{ .path = "libs/cmph" },
         .simd_utf = .{ .path = "libs/simd_utf" },
+        .debug_gate = .{ .path = "libs/debug_gate" },
         .state_tcas = .{
             .url = "git+https://github.com/lbb00/state_tcas.git#v0.3.1",
             .hash = "state_tcas-0.3.1-4jw0KOc_BwDoNgKW5lFxvB6MrNbAzuu-llwW9K6VyGcN",
@@ -43,6 +44,7 @@
         "libs/hyper_box",
         "libs/cmph",
         "libs/simd_utf",
+        "libs/debug_gate",
         "vendor/quickjs",
         "vendor/quickjs-ng",
         "vendor/quickjs-finalizer.patch",

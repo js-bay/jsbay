@@ -15,7 +15,7 @@ index 8ed639c..3a2e641 100644
      JSExceptionHandler *exception_handler;
      jsbay_qjs_debugger_work_predicate_t *exception_work_predicate;
      void *exception_opaque;
-@@ -489,6 +494,12 @@ typedef struct JSStackFrame {
+@@ -489,6 +494,17 @@ typedef struct JSStackFrame {
      /* Borrowed from the active call or its async state. */
      JSValue jsbay_debug_this;
      bool jsbay_debug_this_valid;
@@ -25,6 +25,11 @@ index 8ed639c..3a2e641 100644
 +    int jsbay_debug_last_line;
 +    int jsbay_debug_last_column;
 +    bool jsbay_debug_resume_suppressed;
++    const struct JSFunctionBytecode *jsbay_cursor_b;
++    const uint8_t *jsbay_cursor_p;
++    uint32_t jsbay_cursor_pc;
++    int jsbay_cursor_line;
++    int jsbay_cursor_col;
  #endif
  } JSStackFrame;
  
@@ -97,6 +102,92 @@ index 8ed639c..3a2e641 100644
  #endif
      sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
      sf->cur_func = unsafe_unconst(func_obj);
+@@ -8078,50 +8130,85 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+                          uint32_t pc_value, int *col)
+ {
+     const uint8_t *p_end, *p;
+     int new_line_num, new_col_num, line_num, col_num, pc, ret;
+     int32_t v;
+     unsigned int op;
++    const uint8_t *last_committed_p;
++    uint32_t last_committed_pc;
++#if JSBAY_INSPECTOR
++    JSStackFrame *sf = ctx ? ctx->rt->current_stack_frame : NULL;
++    int is_cur_sf = 0;
++    if (sf && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
++        JSObject *p_obj = JS_VALUE_GET_OBJ(sf->cur_func);
++        if (js_class_has_bytecode(p_obj->class_id) && p_obj->u.func.function_bytecode == b)
++            is_cur_sf = 1;
++    }
++#endif
+ 
+     *col = 1;
+     p = b->pc2line_buf;
+     if (!p)
+         goto fail;
+     p_end = p + b->pc2line_len;
+     pc = 0;
+     line_num = b->line_num;
+     col_num = b->col_num;
++#if JSBAY_INSPECTOR
++    if (is_cur_sf && sf->jsbay_cursor_b == b &&
++        pc_value >= sf->jsbay_cursor_pc &&
++        sf->jsbay_cursor_p >= b->pc2line_buf &&
++        sf->jsbay_cursor_p <= p_end) {
++        p = sf->jsbay_cursor_p;
++        pc = sf->jsbay_cursor_pc;
++        line_num = sf->jsbay_cursor_line;
++        col_num = sf->jsbay_cursor_col;
++    }
++#endif
++    last_committed_p = p;
++    last_committed_pc = pc;
+     while (p < p_end) {
+         op = *p++;
+         if (op == 0) {
+             uint32_t val;
+             ret = get_leb128(&val, p, p_end);
+             if (ret < 0)
+                 goto fail;
+             pc += val;
+             p += ret;
+             ret = get_sleb128(&v, p, p_end);
+             if (ret < 0)
+                 goto fail;
+             p += ret;
+             new_line_num = line_num + v;
+         } else {
+             op -= PC2LINE_OP_FIRST;
+             pc += (op / PC2LINE_RANGE);
+             new_line_num = line_num + (op % PC2LINE_RANGE) + PC2LINE_BASE;
+         }
+         ret = get_sleb128(&v, p, p_end);
+         if (ret < 0)
+             goto fail;
+         p += ret;
+         new_col_num = col_num + v;
+         if (pc_value < pc)
+             break;
+         line_num = new_line_num;
+         col_num = new_col_num;
++        last_committed_p = p;
++        last_committed_pc = pc;
+     }
++#if JSBAY_INSPECTOR
++    if (is_cur_sf) {
++        sf->jsbay_cursor_b = b;
++        sf->jsbay_cursor_p = last_committed_p;
++        sf->jsbay_cursor_pc = last_committed_pc;
++        sf->jsbay_cursor_line = line_num;
++        sf->jsbay_cursor_col = col_num;
++    }
++#endif
+     *col = col_num;
+     return line_num;
+ fail:
+     /* should never happen */
+     return b->line_num;
+ }
 @@ -18800,6 +18852,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
      sf->is_strict_mode = false;
  #if JSBAY_INSPECTOR
@@ -207,7 +298,7 @@ index 8ed639c..3a2e641 100644
  #endif
  
  /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
-@@ -19132,6 +19233,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19132,6 +19233,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
      sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
  #if JSBAY_INSPECTOR
      sf->catch_count = 0;
@@ -217,6 +308,11 @@ index 8ed639c..3a2e641 100644
 +    sf->jsbay_debug_last_func = NULL;
 +    sf->jsbay_debug_last_line = -1;
 +    sf->jsbay_debug_last_column = -1;
++    sf->jsbay_cursor_b = NULL;
++    sf->jsbay_cursor_p = NULL;
++    sf->jsbay_cursor_pc = 0;
++    sf->jsbay_cursor_line = -1;
++    sf->jsbay_cursor_col = -1;
      sf->jsbay_debug_this = unsafe_unconst(this_obj);
      sf->jsbay_debug_this_valid = true;
  #endif
@@ -265,7 +361,7 @@ index 8ed639c..3a2e641 100644
          sf->cur_pc = pc;
          sf->cur_sp = sp;
      } else {
-@@ -22228,6 +22353,12 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
+@@ -22228,6 +22353,17 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
      sf->is_constructor = false;
  #if JSBAY_INSPECTOR
      sf->catch_count = 0;
@@ -275,6 +371,11 @@ index 8ed639c..3a2e641 100644
 +    sf->jsbay_debug_last_func = NULL;
 +    sf->jsbay_debug_last_line = -1;
 +    sf->jsbay_debug_last_column = -1;
++    sf->jsbay_cursor_b = NULL;
++    sf->jsbay_cursor_p = NULL;
++    sf->jsbay_cursor_pc = 0;
++    sf->jsbay_cursor_line = -1;
++    sf->jsbay_cursor_col = -1;
  #endif
      sf->cur_pc = b->byte_code_buf;
      arg_buf_len = max_int(b->arg_count, argc);

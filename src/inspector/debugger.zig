@@ -8,6 +8,10 @@ const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
 const io = @import("../platform/io.zig");
 const sync = @import("zev");
+const debug_gate = @import("debug_gate");
+const ScriptBitMatrix = debug_gate.ScriptBitMatrix;
+const AtomicGate = debug_gate.AtomicGate;
+const GateFlags = debug_gate.GateFlags;
 
 pub const PauseReason = enum { breakpoint, step, exception, other };
 
@@ -68,6 +72,13 @@ const Binding = struct {
     skip_all_pauses: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     breakpoints_active: std.atomic.Value(u8) = std.atomic.Value(u8).init(1),
     breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    resolved_breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    script_breakpoint_mask: [4]std.atomic.Value(u64) = .{
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+        std.atomic.Value(u64).init(0),
+    },
     break_requested: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     stepping_or_skip_pending: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     exception_mode: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
@@ -142,6 +153,7 @@ test "debugger: an idle enabled binding has no location work" {
     var binding: Binding = .{ .instance_id = -1, .runtime = null };
     try std.testing.expect(!hasPendingLocationWork(&binding));
     binding.breakpoint_count.store(1, .seq_cst);
+    binding.resolved_breakpoint_count.store(1, .seq_cst);
     try std.testing.expect(hasPendingLocationWork(&binding));
     binding.breakpoints_active.store(0, .seq_cst);
     try std.testing.expect(!hasPendingLocationWork(&binding));
@@ -152,28 +164,81 @@ test "debugger: an idle enabled binding has no location work" {
     try std.testing.expect(hasPendingLocationWork(&binding));
 }
 
+test "debugger: pending breakpoint on unmatched url does not trigger location work" {
+    var binding: Binding = .{ .instance_id = -1, .runtime = null };
+    binding.alive.store(1, .seq_cst);
+    binding.breakpoint_count.store(1, .seq_cst);
+    binding.resolved_breakpoint_count.store(0, .seq_cst);
+    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 0));
+}
+
+test "debugger: exception mode without active hold does not trigger location work" {
+    var binding: Binding = .{ .instance_id = -1, .runtime = null };
+    binding.alive.store(1, .seq_cst);
+    binding.exception_mode.store(@backingInt(ExceptionPause.uncaught), .seq_cst);
+    // When no exception has been thrown yet (exception_hold == 0), uncaught mode must NOT activate location work
+    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 0));
+}
+
+test "debugger: location work predicate isolates unrelated scripts using mask" {
+    var binding: Binding = .{ .instance_id = -1, .runtime = null };
+    binding.alive.store(1, .seq_cst);
+    binding.breakpoint_count.store(1, .seq_cst);
+    binding.resolved_breakpoint_count.store(1, .seq_cst);
+    // Mark script 2 as having breakpoint
+    binding.script_breakpoint_mask[0].store(1 << 2, .seq_cst);
+
+    // Unrelated script 1 should NOT activate location work
+    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 1));
+    // Script 2 with breakpoint MUST activate location work
+    try std.testing.expectEqual(@as(c_int, 1), locationWorkPredicate(&binding, 2));
+}
+
 fn hasPendingLocationWork(binding: *const Binding) bool {
     if (binding.break_requested.load(.seq_cst) != 0) return true;
     if (binding.stepping_or_skip_pending.load(.seq_cst) != 0) return true;
-    return binding.breakpoints_active.load(.seq_cst) != 0 and binding.breakpoint_count.load(.seq_cst) != 0;
+    return binding.breakpoints_active.load(.seq_cst) != 0 and binding.resolved_breakpoint_count.load(.seq_cst) != 0;
 }
 
-fn locationWorkPredicate(opaque_ptr: ?*anyopaque) callconv(.c) c_int {
+fn scriptHasBreakpoint(binding: *const Binding, script_id: u32) bool {
+    if (binding.resolved_breakpoint_count.load(.monotonic) == 0) return false;
+    if (script_id == 0) return true;
+    const matrix = ScriptBitMatrix{
+        .words = .{
+            binding.script_breakpoint_mask[0].load(.monotonic),
+            binding.script_breakpoint_mask[1].load(.monotonic),
+            binding.script_breakpoint_mask[2].load(.monotonic),
+            binding.script_breakpoint_mask[3].load(.monotonic),
+        },
+    };
+    if (matrix.isAllZero()) return true;
+    if (script_id < 256) {
+        return matrix.has(script_id);
+    }
+    return true;
+}
+
+fn locationWorkPredicate(opaque_ptr: ?*anyopaque, script_tag: u64) callconv(.c) c_int {
     const binding: *Binding = @ptrCast(@alignCast(opaque_ptr orelse return 0));
     if (binding.alive.load(.seq_cst) == 0) return 0;
     if (binding.skip_all_pauses.load(.seq_cst) != 0) return 0;
     if (binding.suppress.load(.seq_cst) != 0) return 0;
     if (binding.exception_hold.load(.seq_cst) != 0) return 1;
-    // Exception pauses depend on source transitions to suppress repeated throw notifications.
-    if (binding.exception_mode.load(.seq_cst) != @backingInt(ExceptionPause.none)) return 1;
-    return @intFromBool(hasPendingLocationWork(binding));
+    if (binding.break_requested.load(.seq_cst) != 0) return 1;
+    if (binding.stepping_or_skip_pending.load(.seq_cst) != 0) return 1;
+    if (binding.breakpoints_active.load(.seq_cst) == 0) return 0;
+    if (binding.resolved_breakpoint_count.load(.seq_cst) == 0) return 0;
+    if (script_tag != 0 and script_tag <= std.math.maxInt(u32)) {
+        if (!scriptHasBreakpoint(binding, @intCast(script_tag))) return 0;
+    }
+    return 1;
 }
 
 test "debugger: suppressed evaluation preserves the pending exception pause" {
     var binding: Binding = .{ .instance_id = -1, .runtime = null };
     binding.exception_hold.store(1, .seq_cst);
     binding.suppress.store(1, .seq_cst);
-    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding));
+    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 0));
     locationTrampoline(null, null, 1, 1, 0, 0, &binding);
     try std.testing.expectEqual(@as(u8, 1), binding.exception_hold.load(.seq_cst));
 }
@@ -342,7 +407,10 @@ pub fn stopCollector(instance_id: i32) void {
 
 pub fn setBreakpointsActive(instance_id: i32, active: bool) void {
     const binding = lookup(instance_id) orelse return;
+    binding.mutex.lock();
+    defer binding.mutex.unlock();
     binding.breakpoints_active.store(if (active) 1 else 0, .seq_cst);
+    refreshResolvedBreakpointsLocked(binding);
 }
 
 pub fn setSkipAllPauses(instance_id: i32, skip: bool) void {
@@ -430,6 +498,7 @@ pub fn setBreakpointEx(
         return 0;
     };
     _ = binding.breakpoint_count.fetchAdd(1, .seq_cst);
+    refreshResolvedBreakpointsLocked(binding);
     binding.mutex.unlock();
     return id;
 }
@@ -464,6 +533,7 @@ pub fn removeBreakpoint(instance_id: i32, id: u32) bool {
         if (bp.condition.len > 0) std.heap.c_allocator.free(bp.condition);
         _ = binding.breakpoints.swapRemove(i);
         _ = binding.breakpoint_count.fetchSub(1, .seq_cst);
+        refreshResolvedBreakpointsLocked(binding);
         return true;
     }
     return false;
@@ -515,6 +585,7 @@ fn registerScript(instance_id: i32, url: []const u8, source: []const u8) u32 {
     const prepared = source_journal.prepare(url, source);
     binding.mutex.lock();
     const registration = binding.journal.registerLocked(prepared);
+    refreshResolvedBreakpointsLocked(binding);
     binding.mutex.unlock();
     if (registration.published) |info| {
         defer freeScriptInfo(info);
@@ -1291,6 +1362,47 @@ fn resolveBreakpoint(script: Script, bp: Breakpoint) ?struct { line: i32, column
     return .{ .line = bp.line, .column = column };
 }
 
+fn scriptMatchesBreakpoint(script: Script, bp: Breakpoint) bool {
+    if (!urlPatternMatch(bp, script.url)) return false;
+    if (comptime backend.supportsDebugger(backend.active_backend)) {
+        if (script.break_locations_collected and !script.break_locations_truncated) {
+            return resolveBreakpoint(script, bp) != null;
+        }
+        return true;
+    }
+    return resolveBreakpoint(script, bp) != null;
+}
+
+fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
+    var total_resolved: u32 = 0;
+    var masks = [_]u64{ 0, 0, 0, 0 };
+    if (binding.breakpoints_active.load(.seq_cst) != 0 and binding.breakpoints.items.len > 0) {
+        if (binding.journal.scripts.items.len == 0) {
+            // Cold attach: 尚未收集到任何脚本元数据时，假定断点可能属于已在运行的未知脚本
+            total_resolved = @intCast(binding.breakpoints.items.len);
+        } else {
+            for (binding.breakpoints.items) |bp| {
+                var bp_resolved = false;
+                for (binding.journal.scripts.items) |script| {
+                    if (scriptMatchesBreakpoint(script, bp)) {
+                        bp_resolved = true;
+                        if (script.id < 256) {
+                            const word_idx = script.id / 64;
+                            const bit_idx: u6 = @intCast(script.id % 64);
+                            masks[word_idx] |= (@as(u64, 1) << bit_idx);
+                        }
+                    }
+                }
+                if (bp_resolved) total_resolved += 1;
+            }
+        }
+    }
+    for (0..4) |i| {
+        binding.script_breakpoint_mask[i].store(masks[i], .seq_cst);
+    }
+    binding.resolved_breakpoint_count.store(total_resolved, .seq_cst);
+}
+
 fn columnOnLine(line_text: []const u8, requested: i32) ?i32 {
     var col: i32 = 0;
     for (line_text) |byte| {
@@ -1397,6 +1509,7 @@ fn breakLocationTrampoline(
             binding.mutex.unlock();
             return;
         };
+        refreshResolvedBreakpointsLocked(binding);
         binding.mutex.unlock();
         if (break_locations_hook.load(.seq_cst)) |hook| hook(binding.instance_id, script_id);
         return;
