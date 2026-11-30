@@ -3260,24 +3260,27 @@ pub export fn jsbay_value_to_utf16(value: u64, out_text: *Utf16Buffer, out_excep
         defer data.deinit();
         const dispatch = @import("backend_dispatch.zig");
         const result = dispatch.valueToUtf16(std.heap.c_allocator, data.js.tag, data.js.ctx_addr, data.bytes());
-        if (!drainPackedJobs(&data.js)) {
-            if (result.units) |units| std.heap.c_allocator.free(units);
-            if (result.exception) |exc| dispatch.timerFreeValue(data.js.tag, data.js.ctx_addr, exc.slice());
+        if (!drainPackedJobs(&data.js) or @import("runtime/instance_map.zig").isTeardownPending(data.js.id)) {
+            if (result) |payload| switch (payload) {
+                .units => |units| std.heap.c_allocator.free(units),
+                .exception => |exc| dispatch.timerFreeValue(data.js.tag, data.js.ctx_addr, exc.slice()),
+            } else |_| {}
             return API_INSTANCE_NOT_FOUND;
         }
-        if (@import("runtime/instance_map.zig").isTeardownPending(data.js.id)) {
-            if (result.units) |units| std.heap.c_allocator.free(units);
-            if (result.exception) |exc| dispatch.timerFreeValue(data.js.tag, data.js.ctx_addr, exc.slice());
-            return API_INSTANCE_NOT_FOUND;
-        }
-        if (result.exception) |exc| {
-            const status = packedStore(data.js.id, data.js.tag, data.js.ctx_addr, exc, out_exception);
-            return if (status == API_OK) 1 else status;
-        }
-        if (result.invalid_argument) return API_INVALID_ARGUMENT;
-        const units = result.units orelse return API_OUT_OF_MEMORY;
-        out_text.* = .{ .data = units.ptr, .len = units.len };
-        return API_OK;
+        const payload = result catch |err| return switch (err) {
+            error.OutOfMemory => API_OUT_OF_MEMORY,
+            error.InvalidArgument => API_INVALID_ARGUMENT,
+        };
+        return switch (payload) {
+            .exception => |exc| blk: {
+                const status = packedStore(data.js.id, data.js.tag, data.js.ctx_addr, exc, out_exception);
+                break :blk if (status == API_OK) 1 else status;
+            },
+            .units => |units| blk: {
+                out_text.* = .{ .data = units.ptr, .len = units.len };
+                break :blk API_OK;
+            },
+        };
     }
     var data = switch (beginValueOp(value)) {
         .status => |status| return status,

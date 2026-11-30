@@ -489,14 +489,14 @@ fn valueToUtf8Real(comptime tag: Backend, ctx_addr: usize, value_bytes: []const 
 fn valueToUtf16Real(comptime tag: Backend, allocator: std.mem.Allocator, ctx_addr: usize, value_bytes: []const u8) Utf16ValueResult {
     const E = backend.Engine(tag);
     const Mod = backend.EngineModule(tag);
-    if (value_bytes.len != @sizeOf(E.Value)) return .{ .out_of_memory = true };
+    if (value_bytes.len != @sizeOf(E.Value)) return error.InvalidArgument;
     const ctx = restorePtr(E.Context, ctx_addr);
     const value = loadValue(E, value_bytes);
     if (comptime backend.isQuickJsApiBackend(tag)) {
         const string = Mod.qjs.JS_ToString(ctx, value);
         if (Mod.c_api.jsIsException(string)) return .{ .exception = storeErased(E, Mod.qjs.JS_GetException(ctx)) };
         defer Mod.qjs.JS_FreeValue(ctx, string);
-        return .{ .units = E.valueToUtf16Alloc(allocator, ctx, string) orelse return .{ .out_of_memory = true } };
+        return .{ .units = E.valueToUtf16Alloc(allocator, ctx, string) orelse return error.OutOfMemory };
     } else if (comptime tag == .jsc) {
         const common = @import("backend/jsc/common.zig");
         const jsc = Mod.jsc;
@@ -507,12 +507,12 @@ fn valueToUtf16Real(comptime tag: Backend, allocator: std.mem.Allocator, ctx_add
             jsc.JSValueProtect(ctx_ref, exception);
             return .{ .exception = storeErased(E, exception) };
         }
-        const text = string orelse return .{ .out_of_memory = true };
+        const text = string orelse return error.OutOfMemory;
         defer jsc.JSStringRelease(text);
         const len = jsc.JSStringGetLength(text);
         const chars = jsc.JSStringGetCharactersPtr(text);
-        if (len != 0 and chars == null) return .{ .out_of_memory = true };
-        const units = allocator.alloc(u16, len) catch return .{ .out_of_memory = true };
+        if (len != 0 and chars == null) return error.OutOfMemory;
+        const units = allocator.alloc(u16, len) catch return error.OutOfMemory;
         if (len != 0) @memcpy(units, chars[0..len]);
         return .{ .units = units };
     } else {
@@ -923,11 +923,9 @@ pub const BytesValueResult = struct {
     invalid_argument: bool = false,
 };
 
-pub const Utf16ValueResult = struct {
-    units: ?[]u16 = null,
-    exception: ?ErasedValue = null,
-    out_of_memory: bool = false,
-    invalid_argument: bool = false,
+pub const Utf16ValueResult = error{ OutOfMemory, InvalidArgument }!union(enum) {
+    units: []u16,
+    exception: ErasedValue,
 };
 
 fn dispatchBoolValue(tag: Backend, comptime real: anytype, args: anytype) BoolValueResult {
@@ -960,10 +958,10 @@ fn dispatchUtf16Value(tag: Backend, comptime real: anytype, args: anytype) Utf16
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 return @call(.auto, real, .{cand} ++ args);
             }
-            return .{ .out_of_memory = true };
+            return error.InvalidArgument;
         }
     }
-    return .{ .out_of_memory = true };
+    return error.InvalidArgument;
 }
 
 pub fn valueIsBool(tag: Backend, ctx_addr: usize, callback_bytes: []const u8) bool {

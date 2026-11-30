@@ -153,3 +153,8 @@ test "c_api: UTF-16 output preserves toString exceptions" {
     try testing.expect(exception != 0);
     defer _ = c_api.jsbay_value_release(exception);
 }
+
+test "UTF-16 dispatch rejects malformed value storage" {
+    const dispatch = @import("../backend_dispatch.zig");
+    try testing.expectError(error.InvalidArgument, dispatch.valueToUtf16(testing.allocator, @import("../backend.zig").active_backend, 0, &.{}));
+}
