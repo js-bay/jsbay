@@ -40,6 +40,34 @@ pub fn invoke(ctx: ActiveEngine.Context, wrapper_fn: ActiveEngine.Value, require
 }
 
 fn callWrapper(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value, exception_sink: ExceptionSink) error{CallFailed}!ActiveEngine.Value {
+    if (comptime backend.isHermesBackend(backend.active_backend)) {
+        // hermes_call only keeps an error string. hermes_call_result preserves the thrown JS value (including non-Error / undefined) so require() can rethrow with identity.
+        const c_api = @import("../../backend/hermes/c_api.zig");
+        const result = c_api.hermes_call_result(
+            ctx,
+            function,
+            ActiveEngine.undefinedValue(),
+            if (args.len > 0) args.ptr else null,
+            args.len,
+        );
+        if (result.exception != null) {
+            exception_sink(ctx, OwnedValue.init(ctx, result.exception));
+            if (result.value != null) ActiveEngine.freeValue(ctx, result.value);
+            return error.CallFailed;
+        }
+        if (result.value == null) return ActiveEngine.newUndefinedVal(ctx);
+        return result.value;
+    }
+    if (comptime backend.isEscargotBackend(backend.active_backend)) {
+        const c_api = @import("../../backend/escargot/c_api.zig");
+        const result = c_api.escargot_call_result(ctx, function, ActiveEngine.undefinedValue(), if (args.len > 0) args.ptr else null, args.len);
+        if (result.exception != null) {
+            exception_sink(ctx, OwnedValue.init(ctx, result.exception));
+            if (result.value != null) ActiveEngine.freeValue(ctx, result.value);
+            return error.CallFailed;
+        }
+        return if (result.value == null) ActiveEngine.newUndefinedVal(ctx) else result.value;
+    }
     if (comptime backend.active_backend == .jsc) {
         const jsc = @import("../../backend/jsc.zig").jsc;
         const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
@@ -163,7 +191,7 @@ fn consumeSpikeResult(ctx: ActiveEngine.Context, result: anytype, exception_sink
         return error.CallFailed;
     }
     if (result.value != null) return result.value;
-    return error.CallFailed;
+    return ActiveEngine.newUndefinedVal(ctx);
 }
 
 /// Shared framing bytes remain fingerprinted through the existing cjs_wrapper.zig path.

@@ -185,7 +185,7 @@ pub fn timerCallNoArgsObserved(tag: Backend, ctx_addr: usize, callback_bytes: []
                 const E = backend.Engine(cand);
                 if (callback_bytes.len != @sizeOf(E.Value)) return null;
                 const ctx = restorePtr(E.Context, ctx_addr);
-                if (comptime backend.isQuickJsApiBackend(cand)) {
+                if (comptime backend.isQuickJsApiBackend(cand) or backend.isHermesBackend(cand) or backend.isEscargotBackend(cand)) {
                     return E.callFunctionNoArgsObserved(ctx, loadValue(E, callback_bytes), instance_id);
                 }
                 return E.callFunctionNoArgs(ctx, loadValue(E, callback_bytes));
@@ -1332,4 +1332,36 @@ pub fn valueToJson(tag: Backend, ctx_addr: usize, value_bytes: []const u8) Bytes
 
 pub fn valueCopyBuffer(tag: Backend, ctx_addr: usize, value_bytes: []const u8) BytesValueResult {
     return dispatchBytesValue(tag, valueCopyBufferReal, .{ ctx_addr, value_bytes });
+}
+
+test "backend_dispatch: create/eval/destroy via erased handles for each packed tag" {
+    const testing = std.testing;
+    const tags = [_]Backend{ .quickjs_ng, .quickjs, .jsc };
+    for (tags) |tag| {
+        if (!multi_pack.isPacked(tag)) continue;
+        const handles = createPacked(tag) orelse return error.CreatePackedFailed;
+        finishCreate(tag, handles, 42, 256 * 1024);
+        const res = evalPacked(tag, handles, "1+1", "<backend_dispatch>");
+        defer {
+            if (res.result) |s| std.heap.c_allocator.free(@constCast(s));
+            if (res.err_is_heap) {
+                if (res.err) |e| std.heap.c_allocator.free(@constCast(e));
+            }
+        }
+        try testing.expect(res.err == null);
+        try testing.expectEqualStrings("2", res.result.?);
+        processPendingJobsPacked(tag, handles);
+        destroyPacked(tag, handles);
+    }
+}
+
+test "backend_dispatch: refused when tag not packed" {
+    // On a single-pack Linux NG build, jsc is not packed.
+    if (comptime multi_pack.isPacked(.jsc)) return error.SkipZigTest;
+    try std.testing.expect(createPacked(.jsc) == null);
+}
+
+test "backend_dispatch: createPacked does not admit Hermes" {
+    // Production API: createPacked only instantiates packed QuickJS/JSC engines. Hermes is a mono -Dbackend=hermes spike (docs/capability.md: not a multi-engine pack). This remains true even when the primary backend is Hermes and the packed-bit for .hermes is unset.
+    try std.testing.expect(createPacked(.hermes) == null);
 }

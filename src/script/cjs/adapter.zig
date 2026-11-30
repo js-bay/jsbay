@@ -333,7 +333,7 @@ pub fn runCommonJS(instance_id: i32, bytes: []const u8, filename: []const u8) Cj
     }
 }
 
-// JSC getter exceptions are explicitly protected while crossing Zig error unions; host-returning APIs release them rather than leaving a stale capture.
+// Getter and call exceptions remain owned while they cross Zig error unions; host callbacks either transfer or release that ownership.
 fn captureException(ctx: ActiveEngine.Context, exception: OwnedValue) void {
     const state = stateFromCtx(ctx) orelse {
         var owned = exception;

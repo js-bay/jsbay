@@ -173,6 +173,9 @@ pub fn isSynchronouslyWaiting(instance_id: i32) bool {
 pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
     if (engine_thread.ownerHasYielded(instance_id)) return;
     const instance = instance_map.getInstance(instance_id) orelse return;
+    if (@import("runtime_control.zig").remainingEffectiveExecutionLimitMillis(instance_id)) |remaining| {
+        if (remaining == 0) return;
+    }
     var cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else execution_cpu.Scope{};
     defer cpu_scope.end();
     var guard = instance.loop.scheduler.beginCheckpoint() orelse return;
@@ -195,6 +198,9 @@ pub fn checkpointInstance(instance_id: i32) void {
         .mono => |m| checkpoint(instance_id, m.ctx),
         .packed_alt => |a| {
             if (engine_thread.ownerHasYielded(instance_id)) return;
+            if (@import("runtime_control.zig").remainingEffectiveExecutionLimitMillis(instance_id)) |remaining| {
+                if (remaining == 0) return;
+            }
             var guard = instance.loop.scheduler.beginCheckpoint() orelse return;
             defer guard.end();
             if (!instance.loop.scheduler.beginBackendDrain()) return;

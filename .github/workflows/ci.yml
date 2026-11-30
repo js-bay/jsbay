@@ -102,6 +102,8 @@ jobs:
           set -euo pipefail
           zig build test-tools --summary all
           bash tests/native_prefix_stamp_test.sh
+          bash tests/ci/hermes-generator-shell-test.sh
+          bash tests/android-unit-tests/runner-contract.sh
           bash tests/ci/swift-package-tag-test.sh
           bash tests/ci/apple-simulator-diagnostics-test.sh
           bash tests/ci/dotnet-windows-target-test.sh

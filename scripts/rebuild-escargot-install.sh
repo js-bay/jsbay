@@ -13,7 +13,7 @@ if [[ ! -f "$SRC/CMakeLists.txt" ]]; then
   exit 1
 fi
 
-for patch_file in "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-shared-gc.patch"; do
+for patch_file in "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-default-async.patch" "$ROOT/vendor/escargot-module-bindings.patch" "$ROOT/vendor/escargot-execution-termination.patch" "$ROOT/vendor/escargot-shared-gc.patch"; do
   if [[ -f "$patch_file" ]]; then
     if git -C "$SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
       echo "Escargot patch $(basename "$patch_file") already applied"

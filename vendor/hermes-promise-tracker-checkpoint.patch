@@ -30,20 +30,18 @@
    function handle(self, deferred) {
 -    while (self._i === 3) {
 -      self = self._j;
--    }
++    while (self._y === 3) {
++      self = self._z;
+     }
 -    if (Promise._l) {
 -      Promise._l(self);
--    }
++    if (Promise._B) {
++      Promise._B(self);
+     }
 -    if (self._i === 0) {
 -      if (self._h === 0) {
 -        self._h = 1;
 -        self._k = deferred;
-+    while (self._y === 3) {
-+      self = self._z;
-+    }
-+    if (Promise._B) {
-+      Promise._B(self);
-+    }
 +    if (self._y === 0) {
 +      if (self._x === 0) {
 +        self._x = 1;
@@ -123,20 +121,18 @@
 -    if (self._h === 1) {
 -      handle(self, self._k);
 -      self._k = null;
--    }
--    if (self._h === 2) {
--      for (var i = 0; i < self._k.length; i++) {
--        handle(self, self._k[i]);
--      }
--      self._k = null;
 +    if (self._x === 1) {
 +      handle(self, self._A);
 +      self._A = null;
-+    }
+     }
+-    if (self._h === 2) {
+-      for (var i = 0; i < self._k.length; i++) {
+-        handle(self, self._k[i]);
 +    if (self._x === 2) {
 +      for (var i = 0; i < self._A.length; i++) {
 +        handle(self, self._A[i]);
-+      }
+       }
+-      self._k = null;
 +      self._A = null;
      }
    }
@@ -170,7 +166,7 @@
              val.then(function (val) {
                res(i, val);
              }, reject);
-@@ -418,8 +418,8 @@
+@@ -418,50 +418,85 @@
    var disable_1 = disable;
    function disable() {
      enabled = false;
@@ -181,7 +177,12 @@
    }
  
    var enable_1 = enable;
-@@ -430,38 +430,57 @@
+   function enable(options) {
+     options = options || {};
++    var setRejectionTimeout = options.setTimeout || setTimeout;
++    var clearRejectionTimeout = options.clearTimeout || clearTimeout;
+     if (enabled) disable();
+     enabled = true;
      var id = 0;
      var displayId = 0;
      var rejections = {};
@@ -197,7 +198,15 @@
 -          onHandled(promise._o);
 +        if (options.reportAfterDrain) {
 +          if (options.onHandled) {
-+            options.onHandled(promise._E, promise._R);
++            options.onHandled(promise._E, promise._R, promise);
++          }
++          var rejection = rejections[promise._E];
++          if (rejection && options.onErrorHandled) {
++            if (rejection.logged) {
++              options.onErrorHandled(promise._E, rejection.error, promise);
++            } else {
++              clearRejectionTimeout(rejection.timeout);
++            }
 +          }
 +          delete promise._R;
 +          delete rejections[promise._E];
@@ -205,10 +214,9 @@
 +          onHandled(promise._E);
          } else {
 -          clearTimeout(rejections[promise._o].timeout);
--        }
--        delete rejections[promise._o];
 +          clearTimeout(rejections[promise._E].timeout);
-+        }
+         }
+-        delete rejections[promise._o];
 +        if (!options.reportAfterDrain) delete rejections[promise._E];
        }
      };
@@ -243,9 +251,15 @@
 +          ) {
 +            queued = options.onUnhandled(promise._E, err, promise) !== false;
 +          }
-+          if (queued) {
-+            rejections[promise._E] = true;
++          var rejection = {queued: queued, logged: false, error: err, promise: promise};
++          if (options.onErrorUnhandled) {
++            rejection.timeout = setRejectionTimeout(function() {
++              if (rejections[promise._E] !== rejection) return;
++              rejection.logged = true;
++              options.onErrorUnhandled(promise._E, err, promise);
++            }, matchWhitelist(err, DEFAULT_WHITELIST) ? 100 : 2000);
 +          }
++          if (queued || options.onErrorUnhandled) rejections[promise._E] = rejection;
 +        } else {
 +          rejections[promise._E] = {
 +            displayId: null,
@@ -266,7 +280,7 @@
        }
      };
      function onUnhandled(id) {
-@@ -477,8 +496,7 @@
+@@ -477,8 +512,7 @@
            rejections[id].logged = true;
            options.onUnhandled(
              rejections[id].displayId,
@@ -276,7 +290,7 @@
            );
          } else {
            rejections[id].logged = true;
-@@ -492,11 +510,7 @@
+@@ -492,11 +526,7 @@
      function onHandled(id) {
        if (rejections[id].logged) {
          if (options.onHandled) {

@@ -269,11 +269,12 @@ fn instrumentDebugEval(c: Context, args: []const []const u8) !void {
 }
 
 pub fn validatePatchEngineArgs(args: []const []const u8, ng: bool) !void {
-    if (args.len != @as(usize, if (ng) 18 else 19)) return error.Usage;
+    if (args.len != @as(usize, if (ng) 21 else 20)) return error.Usage;
 }
 
 fn patchEngine(c: Context, args: []const []const u8, ng: bool) !void {
     try validatePatchEngineArgs(args, ng);
+    // NG inspects args[2] and args[3] to choose the debugger base patch, then applies args[4..].
     if (!try c.exists(try c.fmt("{s}/{s}", .{ args[0], if (ng) "quickjs.h" else "quickjs.c" }))) return error.MissingUpstream;
     try copyTree(c, args[0], args[1], true);
     const cwd = try std.process.currentPathAlloc(c.init.io, c.allocator());

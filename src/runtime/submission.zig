@@ -1,13 +1,13 @@
 //! Generation-scoped source submissions executed by the owner's native dispatch queue.
 
 const std = @import("std");
+const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const dispatch = @import("dispatch.zig");
 const engine_thread = @import("engine_thread.zig");
 const instance_map = @import("instance_map.zig");
 const runtime_control = @import("runtime_control.zig");
 const host_value = @import("../abi/host_value.zig");
-const backend = @import("../backend.zig");
 const c_api = @import("../c_api.zig");
 
 pub const Status = enum(c_int) {
@@ -400,4 +400,347 @@ test "submission: stale generation is rejected without a callback" {
     var probe = Probe{};
     try testing.expect(!postScript(instance_id, old_token.generation, "1", "<stale>", record, @ptrCast(&probe)));
     try testing.expectEqual(@as(usize, 0), probe.calls);
+}
+
+test "submission: resource limits admit a script larger than one mebibyte" {
+    const instance_id: i32 = 58_307;
+    const source_len = 1024 * 1024 + 1;
+    try testing.expect(engine.create(instance_id, .{ .resource_limits = .{ .max_pending_bytes = source_len + 64 } }));
+    defer engine.destroy(instance_id);
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    const source = try testing.allocator.alloc(u8, source_len);
+    defer testing.allocator.free(source);
+    @memset(source, ' ');
+    source[0] = '/';
+    source[1] = '/';
+    var probe = Probe{};
+    try testing.expect(postScript(instance_id, token.generation, source, "<large-comment>", record, @ptrCast(&probe)));
+    engine.runEventLoopOnce(instance_id);
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(Status.completed, probe.statuses[0]);
+}
+
+test "submission: failed queue append releases reservation before destroy" {
+    const instance_id: i32 = 58_308;
+    try testing.expect(engine.create(instance_id, .{}));
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    var probe = Probe{};
+    dispatch.failNextQueueAllocationForTesting();
+    try testing.expect(!postScript(instance_id, token.generation, "1", "<append-fail>", record, @ptrCast(&probe)));
+    try testing.expectEqual(@as(usize, 0), probe.calls);
+    engine.destroy(instance_id);
+    try testing.expect(engine.getContext(instance_id) == null);
+}
+
+test "submission: source copy failure releases reservation before destroy" {
+    const instance_id: i32 = 58_309;
+    try testing.expect(engine.create(instance_id, .{}));
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var probe = Probe{};
+    try testing.expect(!postScriptWithAllocator(failing.allocator(), instance_id, token.generation, "source", "<copy-fail>", record, @ptrCast(&probe)));
+    try testing.expectEqual(@as(usize, 0), probe.calls);
+    engine.destroy(instance_id);
+    try testing.expect(engine.getContext(instance_id) == null);
+}
+
+test "submission: exhausted pending-byte budget rejects before source allocation" {
+    const instance_id: i32 = 58_310;
+    try testing.expect(engine.create(instance_id, .{ .resource_limits = .{ .max_pending_bytes = 1 } }));
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var probe = Probe{};
+    try testing.expect(!postScriptWithAllocator(failing.allocator(), instance_id, token.generation, "source", "<over-budget>", record, @ptrCast(&probe)));
+    try testing.expectEqual(@as(usize, 0), failing.alloc_index);
+    try testing.expectEqual(@as(usize, 0), probe.calls);
+    engine.destroy(instance_id);
+    try testing.expect(engine.getContext(instance_id) == null);
+}
+
+test "submission: close between reserve and commit releases the reservation" {
+    const instance_id: i32 = 58_311;
+    const source = "1";
+    const filename = "<close-between-reserve-and-commit>";
+    try testing.expect(engine.create(instance_id, .{}));
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    const bytes = try std.math.add(usize, source.len, filename.len);
+    var reservation = dispatch.reserveTaskWithToken(token, .script_task, bytes) orelse return error.ReservationRejected;
+    var released = false;
+    defer if (!released) reservation.deinit();
+    const submission = try Submission.fromSourceWithAllocator(testing.allocator, instance_id, token.generation, source, filename, null, null);
+    var submission_destroyed = false;
+    defer if (!submission_destroyed) submission.destroy();
+    var hook: instance_map.testing.TeardownOverlapHook = .{};
+    defer hook.deinit();
+    hook.cleanup.allow();
+    instance_map.testing.installTeardownOverlapHook(&hook);
+    defer instance_map.testing.installTeardownOverlapHook(null);
+    var destroy_done = std.atomic.Value(bool).init(false);
+    const Destroyer = struct {
+        fn run(id: i32, done: *std.atomic.Value(bool)) void {
+            engine.destroy(id);
+            done.store(true, .seq_cst);
+        }
+    };
+    const destroyer = try std.Thread.spawn(.{}, Destroyer.run, .{ instance_id, &destroy_done });
+    var joined = false;
+    defer if (!joined) {
+        if (!submission_destroyed) {
+            submission.destroy();
+            submission_destroyed = true;
+        }
+        if (!released) {
+            reservation.deinit();
+            released = true;
+        }
+        hook.before_wait.allow();
+        destroyer.join();
+    };
+
+    try hook.before_wait.waitArrived();
+    try testing.expect(instance_map.isTeardownPending(instance_id));
+    try testing.expect(!destroy_done.load(.seq_cst));
+    const usage = reservation.resources.?.usage();
+    try testing.expectEqual(bytes, usage.bytes);
+    try testing.expect(!dispatch.postReservedTaskWithToken(token, &reservation, .{
+        .ctx = @ptrCast(submission),
+        .run = runScript,
+        .cancel = cancel,
+        .complete = complete,
+        .completion_ctx = @ptrCast(submission),
+        .resource_kind = .script_task,
+        .resource_bytes = bytes,
+        .admission_check = canAdmit,
+    }));
+    submission.destroy();
+    submission_destroyed = true;
+    reservation.deinit();
+    released = true;
+    hook.before_wait.allow();
+    destroyer.join();
+    joined = true;
+    try testing.expect(destroy_done.load(.seq_cst));
+    try testing.expect(engine.getContext(instance_id) == null);
+}
+
+test "escargot: late waitForControlOps cannot pass in-progress owner JS teardown" {
+    // Deterministic barrier: teardown is marked, the destroyer is parked before waitForControlOps, then the owner drops the last lease and is held inside cleanup. The destroyer must enter the wait and must not return or destroy the instance until cleanup is released.
+    if (comptime !backend.isEscargotBackend(backend.active_backend)) return error.SkipZigTest;
+    const instance_id: i32 = 58_320;
+    try testing.expect(engine.create(instance_id, .{}));
+    var hook: instance_map.testing.TeardownOverlapHook = .{};
+    defer hook.deinit();
+    instance_map.testing.installTeardownOverlapHook(&hook);
+    defer instance_map.testing.installTeardownOverlapHook(null);
+
+    const lease = instance_map.beginControlPlane(instance_id) orelse return error.MissingControlLease;
+    var lease_ended = false;
+    defer if (!lease_ended) lease.end();
+
+    var destroy_done = std.atomic.Value(bool).init(false);
+    const Destroyer = struct {
+        fn run(id: i32, done: *std.atomic.Value(bool)) void {
+            engine.destroy(id);
+            done.store(true, .seq_cst);
+        }
+    };
+    const destroyer = try std.Thread.spawn(.{}, Destroyer.run, .{ instance_id, &destroy_done });
+    var joined = false;
+    defer if (!joined) {
+        hook.cleanup.allow();
+        hook.before_wait.allow();
+        if (!lease_ended) {
+            lease.end();
+            lease_ended = true;
+        }
+        destroyer.join();
+    };
+
+    try hook.before_wait.waitArrived();
+    try testing.expect(instance_map.isTeardownPending(instance_id));
+    try testing.expect(!destroy_done.load(.seq_cst));
+    try testing.expect(!hook.entered_wait.load(.acquire));
+
+    const Watcher = struct {
+        fn run(h: *instance_map.testing.TeardownOverlapHook, done: *std.atomic.Value(bool), id: i32) void {
+            h.cleanup.waitArrived() catch @panic("owner cleanup did not arrive");
+            h.before_wait.allow();
+            h.entered_gate.waitArrived() catch @panic("destroyer did not enter waitForControlOps");
+            // Zig 0.17 has no std.Thread.sleep; a short pause lets a buggy
+            // early wait return become visible before we release cleanup.
+            var req = std.os.linux.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&req, null);
+            if (h.wait_returned.load(.acquire) or done.load(.seq_cst) or engine.getContext(id) == null) {
+                @panic("destroyer passed waitForControlOps while owner JS cleanup was still in progress");
+            }
+            h.cleanup.allow();
+        }
+    };
+    const watcher = try std.Thread.spawn(.{}, Watcher.run, .{ &hook, &destroy_done, instance_id });
+    var watcher_joined = false;
+    defer if (!watcher_joined) watcher.join();
+
+    lease.end();
+    lease_ended = true;
+    watcher.join();
+    watcher_joined = true;
+    destroyer.join();
+    joined = true;
+    try testing.expect(destroy_done.load(.seq_cst));
+    try testing.expect(hook.wait_returned.load(.acquire));
+    try testing.expect(engine.getContext(instance_id) == null);
+}
+
+test "escargot: foreign destroy with no remaining owner lease does not delete ctx off-owner" {
+    const instance_id: i32 = 58_321;
+    try testing.expect(engine.create(instance_id, .{}));
+    var destroy_done = std.atomic.Value(bool).init(false);
+    const Destroyer = struct {
+        fn run(id: i32, done: *std.atomic.Value(bool)) void {
+            engine.destroy(id);
+            done.store(true, .seq_cst);
+        }
+    };
+    const destroyer = try std.Thread.spawn(.{}, Destroyer.run, .{ instance_id, &destroy_done });
+    destroyer.join();
+    try testing.expect(destroy_done.load(.seq_cst));
+    try testing.expect(engine.getContext(instance_id) == null);
+}
+
+test "submission: rejected reservation releases its control lease before destroy" {
+    const instance_id: i32 = 58_306;
+    try testing.expect(engine.create(instance_id, .{}));
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    const stale = dispatch.InstanceToken{ .instance_id = instance_id, .generation = token.generation + 1 };
+    try testing.expect(dispatch.reserveTaskWithToken(stale, .script_task, 1) == null);
+    engine.destroy(instance_id);
+    try testing.expect(engine.getContext(instance_id) == null);
+}
+
+test "submission: close cancels one accepted pending callback" {
+    const instance_id: i32 = 58_303;
+    try testing.expect(engine.create(instance_id, .{}));
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    var probe = Probe{};
+    try testing.expect(postScript(instance_id, token.generation, "globalThis.submissionValue = 1", "<close>", record, @ptrCast(&probe)));
+    engine.destroy(instance_id);
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(Status.cancelled, probe.statuses[0]);
+}
+
+test "submission: shutdown cancellation skips an accepted script before it runs" {
+    const instance_id: i32 = 58_312;
+    try testing.expect(engine.create(instance_id, .{}));
+    defer engine.destroy(instance_id);
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    var callback_probe = Probe{};
+    var side_effect_probe = SideEffectProbe{};
+    try testing.expect(engine_thread.hostInstall(instance_id, "recordSubmissionSideEffect", SideEffectProbe.call, @ptrCast(&side_effect_probe)));
+    try testing.expect(postScript(instance_id, token.generation, "recordSubmissionSideEffect()", "<cancelled-before-run>", record, @ptrCast(&callback_probe)));
+    try testing.expect(runtime_control.requestShutdownCancel(instance_id));
+    engine.runEventLoopOnce(instance_id);
+    try testing.expectEqual(@as(usize, 0), side_effect_probe.calls);
+    try testing.expectEqual(@as(usize, 1), callback_probe.calls);
+    try testing.expectEqual(Status.cancelled, callback_probe.statuses[0]);
+}
+
+test "submission: cancelled sealing fence does not mark shutdown drained" {
+    const instance_id: i32 = 58_305;
+    try testing.expect(engine.create(instance_id, .{}));
+    defer engine.destroy(instance_id);
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    var probe = Probe{};
+    try testing.expect(runtime_control.beginShutdown(instance_id, 1_000));
+    try testing.expect(postFence(instance_id, token.generation, true, record, @ptrCast(&probe)));
+    try testing.expect(runtime_control.requestShutdownCancel(instance_id));
+    engine.runEventLoopOnce(instance_id);
+    const status = runtime_control.shutdownStatus(instance_id) orelse return error.MissingStatus;
+    try testing.expectEqual(runtime_control.ShutdownPhase.cancelled, status.phase);
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(Status.cancelled, probe.statuses[0]);
+}
+
+test "submission: source copy releases earlier allocations when filename copy fails" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
+    try testing.expectError(error.OutOfMemory, Submission.fromSourceWithAllocator(failing.allocator(), 58_304, 1, "source", "filename", null, null));
+}
+
+test "submission: asynchronous GC task debouncing and lifecycle" {
+    const instance_id: i32 = 58_315;
+    try testing.expect(engine.create(instance_id, .{}));
+    defer engine.destroy(instance_id);
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+
+    const posted = try postGcWithAllocator(testing.allocator, instance_id, token.generation);
+    try testing.expect(posted);
+
+    const debounced = try postGcWithAllocator(testing.allocator, instance_id, token.generation);
+    try testing.expect(!debounced);
+
+    engine.runEventLoopOnce(instance_id);
+
+    const posted_after = try postGcWithAllocator(testing.allocator, instance_id, token.generation);
+    try testing.expect(posted_after);
+    engine.runEventLoopOnce(instance_id);
+}
+
+test "submission: postGcWithAllocator error propagation" {
+    const instance_id: i32 = 58_316;
+
+    // 1. InstanceNotFound
+    try testing.expectError(error.InstanceNotFound, postGcWithAllocator(testing.allocator, 999_998, 1));
+
+    // 2. StaleGeneration
+    try testing.expect(engine.create(instance_id, .{}));
+    defer engine.destroy(instance_id);
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+
+    try testing.expectError(error.StaleGeneration, postGcWithAllocator(testing.allocator, instance_id, token.generation + 10));
+
+    // 3. ShutdownInProgress (sealed shutdown rejects submissions)
+    try testing.expect(runtime_control.beginShutdown(instance_id, 1_000));
+    try testing.expect(runtime_control.sealShutdown(instance_id));
+    try testing.expectError(error.ShutdownInProgress, postGcWithAllocator(testing.allocator, instance_id, token.generation));
+    _ = runtime_control.requestShutdownCancel(instance_id);
+}
+
+test "submission: teardown marking waits for an owner control critical section" {
+    const instance_id: i32 = 58_322;
+    try testing.expect(engine.create(instance_id, .{}));
+    defer engine.destroy(instance_id);
+    const inst = instance_map.getInstance(instance_id) orelse return error.MissingInstance;
+    var gate: instance_map.testing.Gate = .{};
+    defer gate.deinit();
+    var done = std.atomic.Value(bool).init(false);
+    const Marker = struct {
+        fn run(id: i32, started: *instance_map.testing.Gate, completed: *std.atomic.Value(bool)) void {
+            started.arriveAndWait();
+            instance_map.markTeardownPending(id);
+            completed.store(true, .release);
+        }
+    };
+    inst.dispatch_mutex.lock();
+    var locked = true;
+    defer if (locked) inst.dispatch_mutex.unlock();
+    const marker = try std.Thread.spawn(.{}, Marker.run, .{ instance_id, &gate, &done });
+    var joined = false;
+    defer if (!joined) {
+        gate.allow();
+        if (locked) {
+            inst.dispatch_mutex.unlock();
+            locked = false;
+        }
+        marker.join();
+    };
+    try gate.waitArrived();
+    gate.allow();
+    @import("../platform/io.zig").sleepMs(50);
+    const marked_while_owner_locked = done.load(.acquire);
+    inst.dispatch_mutex.unlock();
+    locked = false;
+    marker.join();
+    joined = true;
+    try testing.expect(!marked_while_owner_locked);
+    try testing.expect(done.load(.acquire));
+    try testing.expect(instance_map.beginControlPlane(instance_id) == null);
 }

@@ -192,6 +192,51 @@ test "test_release_builds_and_uploads_verified_android_aar" {
     for ([_][]const u8{ "jni/arm64-v8a/libjsbay_android.so", "jni/x86_64/libjsbay_android.so", "proguard.txt", "jsbay-${{ steps.ver.outputs.label }}-android-${{ matrix.backend }}.aar", "jsbay-*.aar" }) |needle| try contains(release, needle);
 }
 
+test "test_android_release_includes_maven_metadata_and_transitive_kotlin" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const cwd = try root(a, io);
+    const release = try read(a, io, cwd, &.{ ".github", "workflows", "release.yml" });
+    const gradle = try read(a, io, cwd, &.{ "sdk", "android", "jsbay", "build.gradle.kts" });
+    for ([_][]const u8{ "maven-publish", "api(\"org.jetbrains.kotlin:kotlin-stdlib", "\"quickjs\" -> \"jsbayquickjs\"", "\"quickjs_ng\" -> \"jsbayquickjsng\"", "assets/jsbay-backend.txt", "artifactId = jsbayArtifactId", "name = \"GitHubPackages\"", "https://maven.pkg.github.com/${githubRepository.lowercase()}", "GITHUB_ACTOR", "GITHUB_TOKEN" }) |needle| try contains(gradle, needle);
+    for ([_][]const u8{ ":jsbay:publishReleasePublicationToStagingRepository", "-PjsbayVersion=", "-PjsbayBackend=\"$backend\"", "-PjsbayMavenRepo=", "archive=\"jsbay-${ver}-android-${backend}-maven.zip\"", "tests/android-sdk/maven-consumer.sh", "env -u ANDROID_HOME ANDROID_SDK_ROOT=\"$ANDROID_SDK_ROOT\"", "-PjsbayVersion=\"${{ steps.ver.outputs.label }}\"", "tool -- check-maven \"$module\" \"$ver\" \"$backend\"" }) |needle| try contains(release, needle);
+}
+
+test "test_library_build_accepts_empty_and_explicit_targets_with_runner_bash" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const cwd = try root(a, io);
+    const fixture = try temp(a, io, "jsbay-release-runner");
+    defer Dir.cwd().deleteTree(io, fixture) catch {};
+    const cases = [_]struct { job: []const u8, step: []const u8, target: []const u8, apple: bool }{
+        .{ .job = "build-libs-linux", .step = "Build library quickjs_ng (linux-x86_64)", .target = "x86_64-linux-gnu", .apple = false },
+        .{ .job = "build-libs-macos", .step = "Build library quickjs_ng (macos-aarch64)", .target = "aarch64-macos.11.0", .apple = true },
+        .{ .job = "build-libs-macos", .step = "Build library quickjs (macos-aarch64)", .target = "aarch64-macos.11.0", .apple = true },
+    };
+    const zig = try join(a, fixture, &.{"zig"});
+    const xcrun = try join(a, fixture, &.{"xcrun"});
+    const args = try join(a, fixture, &.{"args.txt"});
+    try executable(a, io, fixture, zig, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ZIG_ARGS_FILE\"\n");
+    try executable(a, io, fixture, xcrun, "#!/bin/sh\nprintf '%s\\n' \"$FAKE_APPLE_SDK\"\n");
+    const env_path = try pathEnv(a, fixture);
+    for (cases) |case| {
+        const script_extract = try std.fmt.allocPrint(a, "require 'yaml'; steps = YAML.load_file(ARGV.fetch(0)).fetch('jobs').fetch('{s}').fetch('steps'); puts steps.find {{ |step| step['name'] == '{s}' }}.fetch('run')", .{ case.job, case.step });
+        var extracted = try mustRun(a, io, cwd, &.{ "ruby", "-e", script_extract, ".github/workflows/release.yml" });
+        defer extracted.deinit();
+        var out = try sdk.run(a, io, &.{ "env", env_path, try std.fmt.allocPrint(a, "ZIG_ARGS_FILE={s}", .{args}), try std.fmt.allocPrint(a, "FAKE_APPLE_SDK={s}", .{fixture}), "bash", "-euo", "pipefail", "-c", extracted.result.stdout }, cwd);
+        defer out.deinit();
+        try testing.expect(out.succeeded());
+        const recorded = try read(a, io, fixture, &.{"args.txt"});
+        try contains(recorded, try std.fmt.allocPrint(a, "-Dtarget={s}", .{case.target}));
+        if (case.apple) try contains(recorded, try std.fmt.allocPrint(a, "-Dapple-sysroot={s}", .{fixture})) else try notContains(recorded, "-Dapple-sysroot=");
+        if (std.mem.indexOf(u8, case.step, "quickjs (") != null) try contains(recorded, "-Dbackend=quickjs") else try contains(recorded, "-Dbackend=quickjs_ng");
+    }
+}
+
 test "test_android_sdk_distribution_uses_tracked_source_only" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

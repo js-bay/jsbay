@@ -1236,6 +1236,7 @@ pub fn beforeDestroyGeneration(instance_id: i32, generation: u64) void {
     unlockGenerationDestroyGate(&gate_lease);
     switch (claim) {
         .stale => return,
+        .owner_requested => engine.destroyForGeneration(instance_id, generation),
         .already_claimed => {
             if (!isTeardownOwnerThread(instance_id, generation) and !isEngineThreadForGeneration(instance_id, generation))
                 waitGenerationGone(instance_id, generation);

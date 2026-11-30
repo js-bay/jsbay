@@ -42,6 +42,8 @@ var finish_eval_destroy_hook_for_testing: ?*const fn (i32, ?*anyopaque) void = n
 var finish_eval_destroy_context_for_testing: ?*anyopaque = null;
 var before_teardown_claim_hook_for_testing: ?*const fn (i32, ?u64, ?*anyopaque) void = null;
 var before_teardown_claim_context_for_testing: ?*anyopaque = null;
+var before_owner_destroy_wait_hook_for_testing: ?*const fn (i32, u64, ?*anyopaque) void = null;
+var before_owner_destroy_wait_context_for_testing: ?*anyopaque = null;
 
 pub fn setCreateBeforeDebuggerAttachHookForTesting(hook: ?*const fn (i32, ?*anyopaque) void, ctx: ?*anyopaque) void {
     create_before_debugger_attach_hook_for_testing = hook;
@@ -65,10 +67,18 @@ pub fn setBeforeTeardownClaimHookForTesting(hook: ?*const fn (i32, ?u64, ?*anyop
     before_teardown_claim_hook_for_testing = hook;
 }
 
+pub fn setBeforeOwnerDestroyWaitHookForTesting(hook: ?*const fn (i32, u64, ?*anyopaque) void, ctx: ?*anyopaque) void {
+    if (!builtin.is_test) return;
+    before_owner_destroy_wait_context_for_testing = ctx;
+    before_owner_destroy_wait_hook_for_testing = hook;
+}
+
 /// End a JS entry lease and perform a destroy requested by one of its native callbacks only after the outermost entry has left the runtime.
 pub fn finishEvalEntry(instance_id: i32, lease: @import("runtime/engine_thread.zig").EvalLease) void {
     const engine_thread = @import("runtime/engine_thread.zig");
-    if (engine_thread.endEvalAndTakeDeferred(lease)) |generation| {
+    const deferred_generation = engine_thread.endEvalAndTakeDeferred(lease);
+    resumeOwnerThreadJsTeardown(instance_id);
+    if (deferred_generation) |generation| {
         if (builtin.is_test) {
             if (finish_eval_destroy_hook_for_testing) |hook| hook(instance_id, finish_eval_destroy_context_for_testing);
         }
@@ -512,6 +522,16 @@ pub fn runEventLoopOnce(instance_id: i32) void {
 }
 
 pub const testing = if (@import("builtin").is_test) struct {
+    pub var vm_free_calls: std.atomic.Value(usize) = .init(0);
+    pub var context_free_calls: std.atomic.Value(usize) = .init(0);
+    pub var last_vm_free_tid: std.atomic.Value(std.Thread.Id) = .init(0);
+
+    pub fn resetOwnerDestroyCounters() void {
+        vm_free_calls.store(0, .seq_cst);
+        context_free_calls.store(0, .seq_cst);
+        last_vm_free_tid.store(0, .seq_cst);
+    }
+
     /// L0 host-tick: clamp-push clock + gated turn. ABI frozen — `now_ms < 0` /
     /// not admitted / idle → `-1`; never `ClockRewind`. Stale-host product contract
     /// (see `timers_tests`). For strict install use `setNow`.
@@ -712,6 +732,47 @@ pub fn dispatchTask(instance_id: i32, script: [*:0]const u8) bool {
     return dispatched;
 }
 
+pub const OwnerDestroyError = instance_map.OwnerDestroyError;
+pub const OwnerDestroyProgress = instance_map.OwnerDestroyProgress;
+
+/// Request creator-thread teardown without transferring VM ownership to the caller.
+pub fn requestDestroy(instance_id: i32, generation: u64) OwnerDestroyError!OwnerDestroyProgress {
+    const request = try instance_map.requestOwnerDestroy(instance_id, generation);
+    if (request.lease) |lease| {
+        defer lease.end();
+        lease.ptrs.loop.requestStop();
+        lease.ptrs.loop.wake();
+        @import("js_event_loop").native_sync.cancelForInstance(instance_id);
+        debugger_mod.abandon(instance_id);
+        _ = @import("runtime/runtime_control.zig").requestTeardownInterrupt(instance_id, generation);
+    }
+    return request.progress;
+}
+
+pub fn destroyProgress(instance_id: i32, generation: u64) OwnerDestroyError!OwnerDestroyProgress {
+    if (generation == 0) return error.InvalidGeneration;
+    const info = instance_map.ownerDestroyInfo(instance_id) orelse return .complete;
+    if (info.generation != generation) return .complete;
+    return if (info.requested) .pending else .live;
+}
+
+pub fn drainDestroy(instance_id: i32, generation: u64) OwnerDestroyError!OwnerDestroyProgress {
+    if (generation == 0) return error.InvalidGeneration;
+    const info = instance_map.ownerDestroyInfo(instance_id) orelse return .complete;
+    if (info.generation != generation) return error.StaleGeneration;
+    if (!info.on_creator) return error.WrongThread;
+    if (!info.requested) return .live;
+    const engine_thread = @import("runtime/engine_thread.zig");
+    if (info.draining or engine_thread.isEvalActiveOnCurrentThread(instance_id) or dispatch.isRunningTaskForInstance(instance_id)) return .pending;
+    switch (try instance_map.claimOwnerDestroy(instance_id, generation)) {
+        .live => return .live,
+        .pending => return .pending,
+        .complete => return .complete,
+        .ready => destroyGeneration(instance_id, generation),
+    }
+    return destroyProgress(instance_id, generation);
+}
+
 /// Destroy an engine instance.
 pub fn destroy(instance_id: i32) void {
     const generation = instance_map.generationOf(instance_id) orelse {
@@ -726,7 +787,25 @@ pub fn destroyGeneration(instance_id: i32, generation: u64) void {
     if (builtin.is_test) {
         if (before_teardown_claim_hook_for_testing) |hook| hook(instance_id, generation, before_teardown_claim_context_for_testing);
     }
-    if (!instance_map.markTeardownPendingForGeneration(instance_id, generation)) return;
+    instance_map.beginLegacyDestroyForGeneration(instance_id, generation) catch |err| switch (err) {
+        error.StaleGeneration => return,
+        error.OwnerDrainRequested => {
+            const info = instance_map.ownerDestroyInfo(instance_id) orelse return;
+            if (info.generation != generation) return;
+            if (info.on_creator) {
+                _ = drainDestroy(instance_id, generation) catch {};
+            } else if (!engine_thread.isEngineThreadForGeneration(instance_id, generation) and
+                !engine_thread.isEvalActiveOnCurrentThread(instance_id) and
+                !dispatch.isRunningTaskForInstance(instance_id))
+            {
+                if (builtin.is_test) {
+                    if (before_owner_destroy_wait_hook_for_testing) |hook| hook(instance_id, generation, before_owner_destroy_wait_context_for_testing);
+                }
+                engine_thread.waitGenerationGone(instance_id, generation);
+            }
+            return;
+        },
+    };
     if (engine_thread.isDestroying(instance_id)) return;
     if (engine_thread.isEvalActiveOnCurrentThread(instance_id)) {
         _ = engine_thread.requestDeferredEvalDestroy(instance_id);
@@ -739,7 +818,7 @@ pub fn destroyGeneration(instance_id: i32, generation: u64) void {
     if (!engine_thread.lockDestroyGateForGeneration(instance_id, generation, &gate_lease)) return;
     const claim = instance_map.claimTeardownForGeneration(instance_id, generation);
     engine_thread.unlockGenerationDestroyGate(&gate_lease);
-    if (claim == .stale) return;
+    if (claim == .stale or claim == .owner_requested) return;
     if (claim == .already_claimed) {
         if (!engine_thread.isTeardownOwnerThread(instance_id, generation) and
             !engine_thread.isEngineThreadForGeneration(instance_id, generation))
@@ -802,8 +881,10 @@ fn finishClaimedRuntimeTeardown(instance_id: i32, claimed_instance: *instance_ma
         @panic("engine generation teardown already active");
     defer inspector_state.endEngineDestroy(&inspector_destroy_lease);
     const instance = beginRuntimeTeardown(instance_id, claimed_instance) orelse return false;
-    releaseRuntimeResources(instance_id, instance);
-    freeInstanceRuntime(instance_id, instance);
+    if (!instance.js_teardown_done.load(.acquire)) {
+        releaseRuntimeResources(instance_id, instance);
+        freeInstanceRuntime(instance_id, instance);
+    }
     finishInstanceTeardown(instance_id, instance);
     return true;
 }
@@ -819,6 +900,36 @@ fn beginRuntimeTeardown(instance_id: i32, expected_instance: *instance_map.Engin
     dispatch.waitForInstanceTasks(instance_id);
     instance_map.waitForRefOps(instance_id);
     return instance;
+}
+
+/// Complete Escargot VM release on the creating thread when a control lease is the last admitted user.
+pub fn finishOwnerThreadJsTeardown(instance_id: i32) bool {
+    const instance = instance_map.getInstance(instance_id) orelse return false;
+    if (instance.js_teardown_done.load(.acquire)) return true;
+    if (instance.js_owner_tid != std.Thread.getCurrentId() or
+        @import("runtime/engine_thread.zig").isEvalActiveOnCurrentThread(instance_id) or
+        dispatch.isRunningTaskForInstance(instance_id) or
+        @import("runtime/ref_admission.zig").hasOwnerThreadRefOps(instance_id)) return false;
+    instance.dispatch_mutex.lock();
+    if (!instance.js_teardown_in_progress or instance.js_teardown_cleanup_active or instance.js_teardown_done.load(.acquire)) {
+        const done = instance.js_teardown_done.load(.acquire);
+        instance.dispatch_mutex.unlock();
+        return done;
+    }
+    instance.js_teardown_cleanup_active = true;
+    instance.dispatch_mutex.unlock();
+    _ = dispatch.closeInstanceTasks(instance_id);
+    dispatch.waitForInstanceTasks(instance_id);
+    instance_map.waitForRefOps(instance_id);
+    releaseRuntimeResources(instance_id, instance);
+    freeInstanceRuntime(instance_id, instance);
+    instance.js_teardown_done.store(true, .release);
+    return true;
+}
+
+pub fn resumeOwnerThreadJsTeardown(instance_id: i32) void {
+    const instance = instance_map.getInstance(instance_id) orelse return;
+    if (finishOwnerThreadJsTeardown(instance_id)) instance_map.completeOwnerThreadJsTeardown(instance);
 }
 
 fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInstance) void {
@@ -848,8 +959,13 @@ fn freeInstanceRuntime(instance_id: i32, instance: *instance_map.EngineInstance)
             if (m.ctx != null and m.runtime != null) {
                 ActiveEngine.runGc(m.runtime);
                 ActiveEngine.freeContext(m.ctx);
+                if (comptime @import("builtin").is_test) _ = testing.context_free_calls.fetchAdd(1, .seq_cst);
                 ActiveEngine.runGc(m.runtime);
                 ActiveEngine.freeRuntime(m.runtime);
+                if (comptime @import("builtin").is_test) {
+                    _ = testing.vm_free_calls.fetchAdd(1, .seq_cst);
+                    testing.last_vm_free_tid.store(std.Thread.getCurrentId(), .seq_cst);
+                }
             }
         },
         .packed_alt => |a| @import("backend_dispatch.zig").destroyPacked(a.tag, .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr }),

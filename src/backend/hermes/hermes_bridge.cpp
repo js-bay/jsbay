@@ -109,6 +109,15 @@ struct JsbayHermesContextOpaque {
     HermesRejectionTrackerFn rejection_fn = nullptr;
     void *rejection_ud = nullptr;
     int32_t rejection_instance_id = 0;
+    HermesErrorObserverFn rejection_observer_fn = nullptr;
+    HermesShouldDeferFn rejection_should_defer = nullptr;
+    void *rejection_observer_ud = nullptr;
+    struct PendingObserverEvent {
+        int32_t kind;
+        jsi::Value promise;
+        jsi::Value reason;
+    };
+    std::deque<PendingObserverEvent> pending_observer_events;
     std::vector<std::pair<bool, std::string>> pending_rejections;
     std::deque<HermesPendingTrackerRejection> tracker_pending_unhandled;
     std::unordered_set<uint64_t> tracker_pending_unhandled_ids;
@@ -119,7 +128,7 @@ struct JsbayHermesContextOpaque {
     uint64_t rejection_registration_generation = 0;
     bool rejection_flush_in_progress = false;
     bool rejection_hook_installed = false;
-    int32_t rejection_timer_next = 1;
+    int32_t rejection_timer_next = 0x40000000;
     std::unordered_map<int32_t, std::shared_ptr<bool>> rejection_timer_cancelled;
     // Host macrotask pump for sync TLA waits (registered from Zig).
     HermesHostProgressFn host_progress_fn = nullptr;
@@ -590,6 +599,12 @@ extern "C" void hermes_context_free(JsbayHermesContext *ctx) {
     if (!ctx) return;
     ctx->rejection_fn = nullptr;
     ctx->rejection_ud = nullptr;
+    ctx->rejection_observer_fn = nullptr;
+    ctx->rejection_should_defer = nullptr;
+    ctx->rejection_observer_ud = nullptr;
+    ctx->pending_observer_events.clear();
+    for (auto &timer : ctx->rejection_timer_cancelled) *timer.second = true;
+    ctx->rejection_timer_cancelled.clear();
     ++ctx->rejection_registration_generation;
     ctx->pending_rejections.clear();
     ctx->tracker_pending_unhandled.clear();
@@ -3640,7 +3655,38 @@ static std::string hermes_rejection_message(jsi::Runtime &rt, const jsi::Value &
     return message;
 }
 static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
-    if (!c || !c->rejection_fn) return;
+    if (!c) return;
+    if (c->rejection_observer_fn &&
+        (!c->rejection_should_defer || !c->rejection_should_defer(c->rejection_instance_id))) {
+        auto observer_events = std::move(c->pending_observer_events);
+        c->pending_observer_events.clear();
+        for (size_t i = 0; i < observer_events.size(); ++i) {
+            auto &event = observer_events[i];
+            if (c->rejection_should_defer && c->rejection_should_defer(c->rejection_instance_id)) {
+                for (size_t j = i; j < observer_events.size(); ++j)
+                    c->pending_observer_events.push_back(std::move(observer_events[j]));
+                break;
+            }
+            HermesValue promise = nullptr;
+            HermesValue reason = nullptr;
+            bool keep_going = true;
+            try {
+                promise = retainMove(c, jsi::Value(*c->rt, event.promise));
+                reason = retainMove(c, jsi::Value(*c->rt, event.reason));
+                keep_going = c->rejection_observer_fn(c->rejection_instance_id, event.kind, promise, reason,
+                                                       c->rejection_observer_ud);
+            } catch (...) {
+            }
+            if (promise) hermes_free_value(c, promise);
+            if (reason) hermes_free_value(c, reason);
+            if (!keep_going) {
+                for (size_t j = i + 1; j < observer_events.size(); ++j)
+                    c->pending_observer_events.push_back(std::move(observer_events[j]));
+                break;
+            }
+        }
+    }
+    if (!c->rejection_fn) return;
     auto pending = std::move(c->pending_rejections);
     c->pending_rejections.clear();
     const uint64_t pending_generation = c->rejection_registration_generation;
@@ -3789,6 +3835,65 @@ static void hermes_clear_rejection_registration(JsbayHermesContext *ctx) {
     ctx->tracker_formatting_handled = false;
 }
 
+// These cancellable microtask timers are scoped to HermesInternal rejection tracking.
+static void hermesSetRejectionTimers(JsbayHermesContext *ctx, jsi::Object &options) {
+    auto &rt = *ctx->rt;
+    auto set_timeout = jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "setTimeout"), 2,
+        [ctx](jsi::Runtime &runtime, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+            if (!count || !args[0].isObject() || !args[0].getObject(runtime).isFunction(runtime)) return jsi::Value::undefined();
+            const int32_t id = ctx->rejection_timer_next++;
+            auto cancelled = std::make_shared<bool>(false);
+            ctx->rejection_timer_cancelled[id] = cancelled;
+            auto callback = std::make_shared<jsi::Function>(args[0].getObject(runtime).getFunction(runtime));
+            auto queue_second = [ctx, cancelled, callback, id]() {
+                if (!ctx->rt || *cancelled) return;
+                ctx->rt->queueMicrotask(jsi::Function::createFromHostFunction(
+                    *ctx->rt, jsi::PropNameID::forAscii(*ctx->rt, "jsbayRejectionTimer2"), 0,
+                    [ctx, cancelled, callback, id](jsi::Runtime &rt2, const jsi::Value &, const jsi::Value *, size_t) -> jsi::Value {
+                        if (*cancelled) return jsi::Value::undefined();
+                        *cancelled = true;
+                        ctx->rejection_timer_cancelled.erase(id);
+                        callback->call(rt2);
+                        return jsi::Value::undefined();
+                    }));
+            };
+            runtime.queueMicrotask(jsi::Function::createFromHostFunction(
+                runtime, jsi::PropNameID::forAscii(runtime, "jsbayRejectionTimer1"), 0,
+                [cancelled, queue_second](jsi::Runtime &, const jsi::Value &, const jsi::Value *, size_t) -> jsi::Value {
+                    if (!*cancelled) queue_second();
+                    return jsi::Value::undefined();
+                }));
+            return jsi::Value(static_cast<double>(id));
+        });
+    auto clear_timeout = jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "clearTimeout"), 1,
+        [ctx](jsi::Runtime &, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+            if (count && args[0].isNumber()) {
+                auto it = ctx->rejection_timer_cancelled.find(static_cast<int32_t>(args[0].asNumber()));
+                if (it != ctx->rejection_timer_cancelled.end()) {
+                    *it->second = true;
+                    ctx->rejection_timer_cancelled.erase(it);
+                }
+            }
+            return jsi::Value::undefined();
+        });
+    options.setProperty(rt, "setTimeout", set_timeout);
+    options.setProperty(rt, "clearTimeout", clear_timeout);
+}
+
+static void hermes_enqueue_observer_event(JsbayHermesContext *ctx, int32_t kind,
+                                          const jsi::Value *reason, const jsi::Value *promise) {
+    if (!ctx || !ctx->rejection_observer_fn || !ctx->rt) return;
+    try {
+        ctx->pending_observer_events.push_back({
+            kind,
+            promise ? jsi::Value(*ctx->rt, *promise) : jsi::Value::undefined(),
+            reason ? jsi::Value(*ctx->rt, *reason) : jsi::Value::undefined()});
+    } catch (...) {
+    }
+}
+
 extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t instance_id,
                                               HermesRejectionTrackerFn fn, void *ud) {
     if (!ctx || !ctx->rt) return false;
@@ -3803,7 +3908,7 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
         ctx->tracker_pending_handled.clear();
         ctx->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
         ctx->tracker_formatting_handled = false;
-        return true;
+        if (!ctx->rejection_observer_fn) return true;
     }
     if (ctx->rejection_hook_installed) return true;
 
@@ -3873,11 +3978,26 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
                 }
                 return jsi::Value::undefined();
             });
+        auto hostErrorUnhandled = jsi::Function::createFromHostFunction(
+            rt, jsi::PropNameID::forAscii(rt, "onErrorUnhandled"), 3,
+            [ctx](jsi::Runtime &, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+                hermes_enqueue_observer_event(ctx, 1, count >= 2 ? &args[1] : nullptr, count >= 3 ? &args[2] : nullptr);
+                return jsi::Value::undefined();
+            });
+        auto hostErrorHandled = jsi::Function::createFromHostFunction(
+            rt, jsi::PropNameID::forAscii(rt, "onErrorHandled"), 3,
+            [ctx](jsi::Runtime &, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+                hermes_enqueue_observer_event(ctx, 2, count >= 2 ? &args[1] : nullptr, count >= 3 ? &args[2] : nullptr);
+                return jsi::Value::undefined();
+            });
         jsi::Object opts(rt);
+        hermesSetRejectionTimers(ctx, opts);
         opts.setProperty(rt, "allRejections", true);
         opts.setProperty(rt, "reportAfterDrain", true);
         opts.setProperty(rt, "onUnhandled", hostUnhandled);
         opts.setProperty(rt, "onHandled", hostHandled);
+        opts.setProperty(rt, "onErrorUnhandled", hostErrorUnhandled);
+        opts.setProperty(rt, "onErrorHandled", hostErrorHandled);
         enable.getObject(rt).getFunction(rt).callWithThis(rt, hiObj, opts);
         ctx->rejection_hook_installed = true;
     } catch (...) {
@@ -3885,4 +4005,30 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
         return false;
     }
     return ctx->rejection_hook_installed;
+}
+
+extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t instance_id,
+                                          HermesErrorObserverFn fn, HermesShouldDeferFn should_defer,
+                                          void *ud) {
+    if (!ctx || !ctx->rt) return false;
+    auto previous_fn = ctx->rejection_observer_fn;
+    auto previous_defer = ctx->rejection_should_defer;
+    void *previous_ud = ctx->rejection_observer_ud;
+    const int32_t previous_id = ctx->rejection_instance_id;
+    ctx->rejection_observer_fn = fn;
+    ctx->rejection_should_defer = should_defer;
+    ctx->rejection_observer_ud = ud;
+    ctx->rejection_instance_id = instance_id;
+    ctx->pending_observer_events.clear();
+    if (!fn) {
+        for (auto &timer : ctx->rejection_timer_cancelled) *timer.second = true;
+        ctx->rejection_timer_cancelled.clear();
+        return true;
+    }
+    if (hermes_set_rejection_tracker(ctx, instance_id, ctx->rejection_fn, ctx->rejection_ud)) return true;
+    ctx->rejection_observer_fn = previous_fn;
+    ctx->rejection_should_defer = previous_defer;
+    ctx->rejection_observer_ud = previous_ud;
+    ctx->rejection_instance_id = previous_id;
+    return false;
 }

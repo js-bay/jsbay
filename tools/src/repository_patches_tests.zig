@@ -9,17 +9,17 @@ test "debugger compilation instrumentation rejects missing or ambiguous sites" {
 }
 
 test "patch engine argument count matches the backend patch list" {
-    var quickjs_args: [19][]const u8 = undefined;
+    var quickjs_args: [20][]const u8 = undefined;
     @memset(&quickjs_args, "patch");
     quickjs_args[0] = "source";
     quickjs_args[1] = "destination";
     try repository.validatePatchEngineArgs(&quickjs_args, false);
-    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_args[0..18], false));
+    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_args[0..19], false));
 
-    var quickjs_ng_args: [18][]const u8 = undefined;
+    var quickjs_ng_args: [21][]const u8 = undefined;
     @memset(&quickjs_ng_args, "patch");
     try repository.validatePatchEngineArgs(&quickjs_ng_args, true);
-    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_ng_args[0..17], true));
+    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_ng_args[0..20], true));
     try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(&quickjs_args, true));
 }
 

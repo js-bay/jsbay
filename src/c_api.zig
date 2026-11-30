@@ -1362,18 +1362,50 @@ test "c_api: engine creation keeps recursion below native stack limits" {
     try std.testing.expectEqualStrings("42", std.mem.span(result));
 }
 
+pub export fn jsbay_engine_destroy_protocol_version() u32 {
+    return 2;
+}
+
+fn ownerDestroyErrorStatus(err: engine.OwnerDestroyError) c_int {
+    return switch (err) {
+        error.InvalidGeneration => 3,
+        error.WrongThread => 4,
+        error.StaleGeneration => 5,
+        error.AlreadyClosing => 6,
+    };
+}
+
+pub export fn jsbay_engine_request_destroy(instance_id: c_int, generation: u64) c_int {
+    return @backingInt(engine.requestDestroy(@intCast(instance_id), generation) catch |err| return ownerDestroyErrorStatus(err));
+}
+
+pub export fn jsbay_engine_drain_destroy(instance_id: c_int, generation: u64) c_int {
+    return @backingInt(engine.drainDestroy(@intCast(instance_id), generation) catch |err| return ownerDestroyErrorStatus(err));
+}
+
+pub export fn jsbay_engine_destroy_status(instance_id: c_int, generation: u64) c_int {
+    return @backingInt(engine.destroyProgress(@intCast(instance_id), generation) catch |err| return ownerDestroyErrorStatus(err));
+}
+
 pub export fn jsbay_engine_destroy(instance_id: c_int) void {
     if (host_wake.isNotifying()) return;
     const id: i32 = @intCast(instance_id);
+    if (instance_registry.isOwnerThreadCleanupActive(id)) return;
     if (destroySignalsActive(id)) return;
-    // Choose the instance lifetime and close its public admission before touching any ID-indexed host state.
-    const generation = instance_registry.closeAdmissionAndGetGeneration(id) orelse return;
+    // Select the generation and let either legacy teardown or creator drain close admission first.
+    const admission = instance_registry.beginLegacyDestroy(id) orelse return;
+    const generation = admission.generation;
+    if (admission.owner_requested) {
+        engine.destroyForGeneration(id, generation);
+        return;
+    }
     notifyDestroyAdmissionHookForTesting(id);
     notifyDestroyStageHookForTesting(id, .before_detach);
     notifyDestroyStageHookForTesting(id, .before_wake_drop);
 
     const signals = instance_registry.beginTeardownSignals(id, generation) orelse {
         engine.destroyForGeneration(id, generation);
+
         return;
     };
     {
@@ -1383,8 +1415,8 @@ pub export fn jsbay_engine_destroy(instance_id: c_int) void {
         };
         destroy_signal_top = &frame;
         defer {
-            destroy_signal_top = frame.previous;
             signals.end();
+            destroy_signal_top = frame.previous;
         }
 
         // Preserve destroy-then-terminate behavior while keeping detach and wake removal bound to the selected generation.
@@ -4406,5 +4438,20 @@ comptime {
             }
         };
         @export(&fault.trigger, .{ .name = "jsbay_test_trigger_native_fault" });
+        const owner_probe = struct {
+            fn reset() callconv(.c) void {
+                engine.testing.resetOwnerDestroyCounters();
+            }
+            fn read(index: u32) callconv(.c) u64 {
+                return switch (index) {
+                    0 => engine.testing.context_free_calls.load(.seq_cst),
+                    1 => engine.testing.vm_free_calls.load(.seq_cst),
+                    2 => engine.testing.last_vm_free_tid.load(.seq_cst),
+                    else => 0,
+                };
+            }
+        };
+        @export(&owner_probe.reset, .{ .name = "jsbay_test_owner_destroy_reset" });
+        @export(&owner_probe.read, .{ .name = "jsbay_test_owner_destroy_read" });
     }
 }

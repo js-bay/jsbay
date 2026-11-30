@@ -9,3 +9,4 @@ index e8a1f47..cb2fce4 100644
 +  result.url = callFrameInfo.location.fileName;
  
    uint32_t scopeCount = lexicalInfo.getScopesCount();
+ 

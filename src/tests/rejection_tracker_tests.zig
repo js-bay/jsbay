@@ -160,6 +160,52 @@ test "error observer: retains rejection handles and reports late handling" {
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(log.value));
 }
 
+test "Hermes error observers use each instance allocator and stay isolated" {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
+
+    const instance_map = @import("../runtime/instance_map.zig");
+    const hermes_exception = @import("../backend/hermes/exception.zig");
+    const id_a = helpers.nextInstanceId();
+    const id_b = helpers.nextInstanceId();
+    var allocator_a = testing.FailingAllocator.init(testing.allocator, .{});
+    var allocator_b = testing.FailingAllocator.init(testing.allocator, .{});
+
+    try testing.expect(engine.create(id_a, .{ .allocator = allocator_a.allocator() }));
+    defer engine.destroy(id_a);
+    try testing.expect(engine.create(id_b, .{ .allocator = allocator_b.allocator() }));
+    defer engine.destroy(id_b);
+
+    var log_a = EventCount{};
+    var log_b = EventCount{};
+    allocator_a.fail_index = allocator_a.alloc_index;
+    const registered_a = hermes_exception.setErrorObserver(engine.getContext(id_a), id_a, &EventCount.handler, &log_a);
+    try testing.expect(registered_a);
+    allocator_a.fail_index = std.math.maxInt(usize);
+
+    allocator_b.fail_index = allocator_b.alloc_index;
+    const registered_b = hermes_exception.setErrorObserver(engine.getContext(id_b), id_b, &EventCount.handler, &log_b);
+    try testing.expect(registered_b);
+    allocator_b.fail_index = std.math.maxInt(usize);
+
+    const inst_a = instance_map.getInstance(id_a) orelse return error.MissingFirstInstance;
+    const inst_b = instance_map.getInstance(id_b) orelse return error.MissingSecondInstance;
+    try testing.expect(inst_a.error_observer.? == &EventCount.handler);
+    try testing.expect(inst_a.error_observer_userdata == &log_a);
+    try testing.expect(inst_b.error_observer.? == &EventCount.handler);
+    try testing.expect(inst_b.error_observer_userdata == &log_b);
+
+    try helpers.evalOk(id_a, "Promise.reject({ marker: 'a' });");
+    try testing.expectEqual(@as(u32, 1), log_a.count);
+    try testing.expectEqual(@as(u32, 0), log_b.count);
+    try helpers.evalOk(id_b, "Promise.reject({ marker: 'b' });");
+    try testing.expectEqual(@as(u32, 1), log_a.count);
+    try testing.expectEqual(@as(u32, 1), log_b.count);
+
+    try testing.expect(hermes_exception.setErrorObserver(engine.getContext(id_a), id_a, null, null));
+    try testing.expect(inst_a.error_observer == null);
+    try testing.expect(inst_a.error_observer_userdata == null);
+}
+
 test "secondary QuickJS instance: observer and Inspector support boundaries" {
     if (backend.active_backend != .jsc) return error.SkipZigTest;
 
@@ -288,7 +334,15 @@ test "error observer: synchronous evaluation and interrupted timer stay quiet" {
     try helpers.evalErr(id, "throw { marker: 101 };");
     try testing.expectEqual(@as(u32, 0), log.count);
     try helpers.evalOk(id, "setTimeout(function () { throw { marker: 102 }; }, 0);");
-    try testing.expect(c_api.jsbay_engine_request_interrupt(id));
+    const interrupt_accepted = c_api.jsbay_engine_request_interrupt(id);
+    if (comptime backend.isHermesBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend)) {
+        // Documented spike contract: requestInterrupt returns false and does not set the mid-script bit.
+        //
+        // A host-defer bit still pauses typed observer reports for this turn.
+        try testing.expect(!interrupt_accepted);
+    } else {
+        try testing.expect(interrupt_accepted);
+    }
     engine.runEventLoopOnce(id);
     try testing.expectEqual(@as(u32, 0), log.count);
     try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
@@ -304,7 +358,8 @@ test "error observer: execution budget cancellation stays quiet for timers and m
         try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_error_observer(id, EventCount.handler, &log));
         try helpers.evalOk(id, "globalThis.__budget_started = false; globalThis.__budget_finished = false;");
         try testing.expect(c_api.jsbay_engine_set_execution_budget(id, 10));
-        const source: []const u8 = schedule ++ "(function () { globalThis.__budget_started = true; const end = Date.now() + 100; while (Date.now() < end) {} globalThis.__budget_finished = true; }, 0);";
+        // A finite wall-clock loop can end after the owner is descheduled before its next bytecode interrupt poll. Only budget cancellation may end this workload.
+        const source: []const u8 = schedule ++ "(function () { globalThis.__budget_started = true; while (true) {} globalThis.__budget_finished = true; }, 0);";
         var value: u64 = 0;
         var exception: u64 = 0;
         defer {
@@ -399,6 +454,42 @@ test "error observer: interrupted unhandled rejection is reported after recovery
     try helpers.evalOk(id, "void 0;");
     try testing.expectEqual(@as(u32, 1), log.count);
     try testing.expectEqual(types.ErrorKind.unhandled_rejection, log.kind);
+}
+
+test "execution: expired time limit does not drain an unbounded batch of leftover short jobs" {
+    // Product contract for QJS/NG processPendingJobsImpl: an already-expired
+    // execution deadline must still enter leftover jobs so a queued
+    // `queueMicrotask(() => { while (true) {} })` can be aborted in this turn
+    // (do not delete the existing while(true) tests), but it must not keep
+    // starting new short jobs without bound. This is a drain-boundary test,
+    // not a change to the public time-limit API.
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+
+    try helpers.evalOk(id,
+        \\globalThis.n = 0;
+        \\setTimeout(function () {
+        \\  const end = Date.now() + 40;
+        \\  while (Date.now() < end) {}
+        \\}, 0);
+        \\setTimeout(function () {
+        \\  var i = 0;
+        \\  while (i < 10000) {
+        \\    queueMicrotask(function () { globalThis.n = (globalThis.n || 0) + 1; });
+        \\    i++;
+        \\  }
+        \\}, 0);
+    );
+    try testing.expect(c_api.jsbay_engine_set_execution_time_limit(id, 20));
+    engine.runEventLoopOnce(id);
+    // A second turn covers helpers that process only one due macrotask per call.
+    engine.runEventLoopOnce(id);
+    // Clear the limit before the probe eval so a leftover-expired interrupt cannot abort the read. expectEvalEquals captures n during eval, then processPendingJobs may drain any remaining short jobs after the value is already recorded.
+    try testing.expect(c_api.jsbay_engine_set_execution_time_limit(id, 0));
+    try helpers.expectEvalEquals(id, "String(globalThis.n < 100)", "true");
+    try helpers.evalOk(id, "void 0;");
 }
 
 test "error observer: interrupt during a batch preserves unreported rejections" {
@@ -509,4 +600,162 @@ test "rejection: unhandled rejection is reported once, then handled" {
             try helpers.expectEvalEquals(id, "1+1", "2");
         }
     }.run);
+}
+
+test "rejection: replaced Error that throws does not break unhandled reporting" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            var log = RejectionLog{};
+            // JSC has no host rejection tracker. Skip the assertions; the test still has to compile on that backend.
+            if (!install(id, &log)) return;
+            defer _ = promise.setRejectionTracker(id, null, null);
+
+            // `toString` calls the replaced Error while the host formats the unhandled reason. That throw must not assert or recurse.
+            try helpers.evalOk(id,
+                \\globalThis.Error = function () { throw "broken-error"; };
+                \\globalThis.__rej = Promise.reject({
+                \\  toString: function () { return new Error("during-report"); }
+                \\});
+            );
+            engine.runEventLoopOnce(id);
+
+            // The tracker may run once, or give up when `Error` throws. Either way the report must not recurse.
+            try testing.expect(log.count <= 2);
+            try helpers.expectEvalEquals(id, "1+1", "2");
+        }
+    }.run);
+}
+
+test "rejection: timer callback rejection is reported before teardown and tracker is clean after ID reuse" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    var first_instance_alive = true;
+    defer if (first_instance_alive) {
+        // Keep the callback userdata valid until the tracker is unregistered on failure paths. The success path intentionally destroys while the tracker is still installed.
+        _ = promise.setRejectionTracker(id, null, null);
+        engine.destroy(id);
+    };
+
+    var log = RejectionLog{};
+    if (!install(id, &log)) return;
+
+    try helpers.evalOk(
+        id,
+        "setTimeout(function () { Promise.reject(new Error('timer-rejection-marker')); }, 0);",
+    );
+
+    var attempts: u32 = 0;
+    while (attempts < 200 and log.count == 0) : (attempts += 1) {
+        engine.runEventLoopOnce(id);
+        if (log.count == 0) io.sleepMs(5);
+    }
+
+    try testing.expectEqual(@as(u32, 1), log.count);
+    // Keep draining after the first report so a duplicate notification cannot hide behind the loop's early-exit condition.
+    var extra_drains: u32 = 0;
+    while (extra_drains < 5) : (extra_drains += 1) {
+        engine.runEventLoopOnce(id);
+        io.sleepMs(1);
+    }
+    try testing.expectEqual(@as(u32, 1), log.count);
+    try testing.expect(!log.handled[0]);
+    try testing.expect(std.mem.indexOf(u8, log.text(0), "timer-rejection-marker") != null);
+
+    // Do not unregister the tracker first: teardown must release it while its userdata is valid, after the timer callback has reported.
+    engine.destroy(id);
+    try testing.expect(engine.getContext(id) == null);
+    first_instance_alive = false;
+
+    try testing.expect(engine.create(id, .{}));
+    defer {
+        _ = promise.setRejectionTracker(id, null, null);
+        engine.destroy(id);
+    }
+
+    var second_log = RejectionLog{};
+    if (!install(id, &second_log)) return;
+    try helpers.evalOk(id, "Promise.reject(new Error('reused-id-rejection-marker'));");
+
+    try testing.expectEqual(@as(u32, 1), second_log.count);
+    try testing.expect(!second_log.handled[0]);
+    try testing.expect(std.mem.indexOf(u8, second_log.text(0), "reused-id-rejection-marker") != null);
+    try testing.expectEqual(@as(u32, 1), log.count);
+    try testing.expect(std.mem.indexOf(u8, log.text(0), "timer-rejection-marker") != null);
+    try testing.expect(std.mem.indexOf(u8, log.text(0), "reused-id-rejection-marker") == null);
+}
+
+test "rejection: a timer callback that catches its own rejection reports nothing" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            var log = RejectionLog{};
+            if (!install(id, &log)) return;
+            defer _ = promise.setRejectionTracker(id, null, null);
+
+            try helpers.evalOk(id,
+                \\globalThis.__timerRan = 0;
+                \\globalThis.__caught = 0;
+                \\setTimeout(function () {
+                \\    globalThis.__timerRan = 1;
+                \\    Promise.reject(new Error('timer-caught')).catch(function () { globalThis.__caught = 1; });
+                \\}, 0);
+            );
+
+            // Keep draining past the point the callback has run, so a late notification cannot hide behind an early exit.
+            var attempts: u32 = 0;
+            while (attempts < 200) : (attempts += 1) {
+                engine.runEventLoopOnce(id);
+                const ran = try helpers.evalInt(id, "globalThis.__timerRan + globalThis.__caught");
+                if (ran == 2) break;
+                io.sleepMs(5);
+            }
+            try helpers.expectEvalEquals(id, "globalThis.__timerRan + ',' + globalThis.__caught", "1,1");
+            var extra: u32 = 0;
+            while (extra < 5) : (extra += 1) {
+                engine.runEventLoopOnce(id);
+                io.sleepMs(1);
+            }
+            try testing.expectEqual(@as(u32, 0), log.count);
+            try helpers.expectEvalEquals(id, "1+1", "2");
+        }
+    }.run);
+}
+
+test "rejection tracker: application timers keep delays arguments and identity" {
+    for ([_]bool{ false, true }) |typed| {
+        const id = helpers.nextInstanceId();
+        try testing.expect(c_api.jsbay_engine_create(id, null, null));
+        defer c_api.jsbay_engine_destroy(id);
+        try helpers.evalOk(id,
+            \\globalThis.timerCalls = []; globalThis.timerHits = []; globalThis.timerCleared = [];
+            \\globalThis.setTimeout = function (fn, delay) { timerCalls.push([fn, delay, Array.prototype.slice.call(arguments, 2)]); return 1073741824 + timerCalls.length; };
+            \\globalThis.clearTimeout = function (id) { timerCleared.push(id); };
+            \\globalThis.originalTimer = setTimeout; globalThis.originalClear = clearTimeout;
+        );
+        var legacy = RejectionLog{};
+        var observer = EventCount{};
+        if (typed) {
+            const status = c_api.jsbay_engine_set_error_observer(id, EventCount.handler, &observer);
+            if (backend.active_backend == .jsc) {
+                try testing.expectEqual(@as(c_int, 7), status);
+                continue;
+            }
+            try testing.expectEqual(@as(c_int, 0), status);
+        } else if (!install(id, &legacy)) {
+            try testing.expectEqual(backend.BackendType.jsc, backend.active_backend);
+            continue;
+        }
+        try helpers.evalOk(id,
+            \\function onUnhandled(a, b) { timerHits.push(String(a) + ':' + String(b)); }
+            \\globalThis.firstTimer = setTimeout(onUnhandled.bind(null, 7), 100, 9);
+            \\setTimeout(onUnhandled, 2000, 'two', 'args');
+            \\Promise.reject('private-tracker');
+        );
+        try helpers.expectEvalEquals(id, "String(setTimeout === originalTimer && clearTimeout === originalClear)", "true");
+        try helpers.expectEvalEquals(id, "String(timerCalls.length === 2 && timerHits.length === 0 && timerCalls[0][1] === 100 && timerCalls[1][1] === 2000)", "true");
+        try helpers.expectEvalEquals(id, "String(timerCalls[0][2][0] === 9 && timerCalls[1][2].join(':') === 'two:args')", "true");
+        try helpers.evalOk(id, "timerCalls.forEach(function (v) { v[0].apply(undefined, v[2]); }); clearTimeout(firstTimer);");
+        try helpers.expectEvalEquals(id, "timerHits.join(',')", "7:9,two:args");
+        try helpers.expectEvalEquals(id, "String(timerCleared[0] === firstTimer)", "true");
+        try testing.expectEqual(@as(u32, 1), if (typed) observer.count else legacy.count);
+    }
 }

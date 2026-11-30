@@ -11,7 +11,7 @@
 //!
 //! Backend notes:
 //! - QuickJS: full native support via `JS_SetInterruptHandler`. The JS VM throws an InternalError on the next interrupt check.
-//! - JSC: uses the private `JSContextGroupSetExecutionTimeLimit` API exported by JavaScriptCore.framework. The callback explicitly re-arms its next 50ms check after returning false so interrupts and deadlines do not depend on framework-specific callback repetition. `runGc` requests collection through the public `JSGarbageCollect` API; completion timing is controlled by the framework. Memory usage is not queryable through JSC's public C API and is reported as zeros.
+//! - JSC: uses the private `JSContextGroupSetExecutionTimeLimit` API exported by JavaScriptCore.framework. The callback re-arms its next check on both outcomes so a protected nested API boundary cannot consume the only watchdog timer while its caller remains active. `runGc` requests collection through the public `JSGarbageCollect` API; completion timing is controlled by the framework. Memory usage is not queryable through JSC's public C API and is reported as zeros.
 //! - Escargot: `runGc` → `Memory::gc`. Soft `getMemoryUsage` via `Memory::heapSize`/`totalSize`. No public heap cap (`setMemoryLimit` false). No mid-script interrupt in this pin.
 //! - Hermes: `runGc` via `instrumentation().collectGarbage`. Soft `getMemoryUsage` via `getHeapInfo` (`hermes_allocatedBytes`/`hermes_heapSize`). `setMemoryLimit` false (use EngineConfig.max_heap_size / -Dhermes-max-heap at create; GCConfig.MaxHeapSize create-time only). User `requestInterrupt` sets a bit only (does **not** call `asyncTriggerTimeout` — sticky Timeout AsyncBreak would poison later evals); mid-script abort is via stop/destroy → `requestStopInterrupt` + softRearm/drain. Escargot: bit only, **no** mid-script abort.
 
@@ -47,12 +47,38 @@ const supportsMidScriptUserInterruptForState = control_registry.supportsMidScrip
 const isHandlerReady = control_registry.isHandlerReady;
 const takeState = control_registry.takeState;
 
+/// Track a nested host callback in instance-owned state without allocating after admission.
+pub fn beginHostCallback(instance_id: i32) void {
+    instance_map.beginHostCallback(instance_id);
+}
+
+pub fn endHostCallback(instance_id: i32) void {
+    instance_map.endHostCallback(instance_id);
+}
+
+fn isHostCallbackActive(instance_id: i32) bool {
+    return instance_map.isHostCallbackActive(instance_id);
+}
+
 fn jscPollingControlsUnavailable(state: *const InterruptState) bool {
     if (comptime !backend.isPacked(.jsc)) return false;
     return state.backend_tag == .jsc and !@import("../backend/jsc/polling_config.zig").supportsInterrupt();
 }
 
 pub const softRearmHermesStopAfterHost = hermes_watchdog.softRearmHermesStopAfterHost;
+
+pub fn armHermesDeadlineWatch(instance_id: i32) void {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    const remaining = remainingEffectiveExecutionLimitMillis(instance_id) orelse return;
+    hermesWatchTimeLimit(instance_id, if (remaining == 0) 1 else remaining);
+}
+
+pub fn disarmHermesDeadlineWatch(instance_id: i32) void {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    hermesWatchTimeLimit(instance_id, 0);
+    if (isHostCallbackActive(instance_id)) return;
+    hermesDrainAsyncTimeout(instance_id);
+}
 const hermesTriggerTeardownTimeout = hermes_watchdog.hermesTriggerTeardownTimeout;
 
 /// Request that the JS runtime interrupt execution on the next interrupt check. Thread-safe. Returns false if the instance was never init()'d or has been deinit()'d.
@@ -72,6 +98,16 @@ pub fn supportsMidScriptUserInterrupt() bool {
 
 /// Request mid-script interrupt when the backend supports it. Returns true only when the instance exists **and** mid-script user interrupt is supported (bit armed). Escargot: always false (no Public hook). Hermes: always false for this API — mid-script abort is stop/destroy via `requestStopInterrupt` → `asyncTriggerTimeout` (sticky; softRearm/drain required).
 pub fn requestInterrupt(instance_id: i32) bool {
+    if (!supportsMidScriptUserInterrupt()) {
+        // Refuse mid-script stop: do not set the user bit (engine_thread/spike honesty: requestInterrupt returns false and isInterruptRequested stays false). Still record a host-defer bit so typed error-observer flush can pause remaining events, matching the existing observer contract without claiming a mid-script abort.
+        registry_mutex.lock();
+        defer registry_mutex.unlock();
+        const state = registry.get(instance_id) orelse return false;
+        const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
+        _ = p.fetchOr(8, .monotonic);
+        return false;
+    }
+
     registry_mutex.lock();
     defer registry_mutex.unlock();
     const state = registry.get(instance_id) orelse return false;
@@ -441,19 +477,21 @@ pub fn clearInterrupt(instance_id: i32) bool {
         registry_mutex.unlock();
         return false;
     };
-    if (!isHandlerReady(state)) {
-        registry_mutex.unlock();
-        return false;
-    }
-    const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
-    target_ptr.store(0, .monotonic);
-    const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
-    _ = p.fetchAnd(~@as(u8, 1), .monotonic);
+    clearUserInterruptState(state);
+
     registry_mutex.unlock();
     // Unwatch only — do not evaluate here (may race a live mid-script eval).
     // Sticky Timeout AsyncBreak from stop/destroy is drained in clearStopInterrupt after join.
     hermesWatchTimeLimit(instance_id, 0);
     return true;
+}
+
+fn clearUserInterruptState(state: *InterruptState) void {
+    const target: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
+    target.store(0, .monotonic);
+    const flags: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
+    // Clear user/observer deferral, never lifecycle stop or terminal generation cancellation.
+    _ = flags.fetchAnd(~@as(u8, 1 | 8), .monotonic);
 }
 
 /// Request an interrupt owned by lifecycle shutdown without clearing a caller's explicit interrupt request or a configured deadline.
@@ -470,7 +508,17 @@ pub fn requestStopInterrupt(instance_id: i32) bool {
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = p.fetchOr(2, .monotonic);
     registry_mutex.unlock();
-    hermesTriggerTimeout(instance_id);
+    // Hermes emits AsyncBreakCheck before Ret. A sticky asyncTriggerTimeout while a
+    // host trampoline is on the stack would abort finite work after the callback
+    // (`holdEval(); 42`, `hostDestroy(); 42`). It would also tempt softRearm to peel
+    // the bit with a nested evaluateJavaScript, which hangs. Skip the sticky trigger
+    // only while a host callback is in flight; the trampoline then arms a short watch.
+    // External stop/destroy of a tight `while (true) {}` (no host frame) still triggers
+    // immediately. "Eval active on this thread" is not the right test: an external
+    // destroy thread is never inside the eval, but may arrive during holdEval().
+    if (!isHostCallbackActive(instance_id)) {
+        hermesTriggerTimeout(instance_id);
+    }
     return true;
 }
 
@@ -796,6 +844,19 @@ pub fn isInterruptRequested(instance_id: i32) bool {
     }
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     const requested = (p.load(.monotonic) & 1) != 0;
+    registry_mutex.unlock();
+    return requested;
+}
+
+/// Host-side observer/flush deferral recorded by requestInterrupt on spikes that cannot abort mid-script JS.
+pub fn isHostDeferRequested(instance_id: i32) bool {
+    registry_mutex.lock();
+    const state = registry.get(instance_id) orelse {
+        registry_mutex.unlock();
+        return false;
+    };
+    const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
+    const requested = (p.load(.monotonic) & 8) != 0;
     registry_mutex.unlock();
     return requested;
 }

@@ -178,8 +178,21 @@ typedef struct {
 bool jsbay_engine_create(int instance_id, jsbay_log_handler_t log_handler, void *log_user_data);
 /* limits may be NULL for the same defaults as jsbay_engine_create. Otherwise struct_size must be sizeof(*limits). */
 bool jsbay_engine_create_with_limits(int instance_id, jsbay_log_handler_t log_handler, void *log_user_data, const jsbay_resource_limits_t *limits);
-/* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone (including waking a blocking run_loop). Prefer owner-thread destroy after releasing values when following the embed shutdown checklist. A destroy requested from a JS/native callback on the owner may defer physical cleanup until that callback unwinds; a later destroy joins that work. */
+/* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone, including waking a blocking run_loop. A creator-drain request that already won admission is completed by its creator; foreign destroy callers wait for that generation. */
 void jsbay_engine_destroy(int instance_id);
+#define JSBAY_DESTROY_PROTOCOL_VERSION 2u
+typedef enum {
+    JSBAY_DESTROY_LIVE = 0, JSBAY_DESTROY_PENDING = 1, JSBAY_DESTROY_COMPLETE = 2,
+    JSBAY_DESTROY_INVALID_ARGUMENT = 3, JSBAY_DESTROY_WRONG_THREAD = 4,
+    JSBAY_DESTROY_STALE = 5, JSBAY_DESTROY_ALREADY_CLOSING = 6,
+} jsbay_destroy_status_t;
+uint32_t jsbay_engine_destroy_protocol_version(void);
+/* Capture generation from snapshot before closing. request is any-thread and allocation-free; it closes admission and returns PENDING without running finalizers. */
+jsbay_destroy_status_t jsbay_engine_request_destroy(int instance_id, uint64_t generation);
+/* Creator only, outside callbacks and admitted work. PENDING means retry after unwinding. */
+jsbay_destroy_status_t jsbay_engine_drain_destroy(int instance_id, uint64_t generation);
+/* Any-thread, data-only status for a previously captured valid token. COMPLETE means teardown has ended, including after id replacement. */
+jsbay_destroy_status_t jsbay_engine_destroy_status(int instance_id, uint64_t generation);
 /* Destroy only when instance_id still names generation. Safe against id reuse. */
 void jsbay_engine_destroy_generation(int instance_id, uint64_t generation);
 typedef void (*jsbay_value_scope_callback_t)(void *user_data);

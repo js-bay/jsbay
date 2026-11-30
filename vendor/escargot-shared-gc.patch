@@ -165,7 +165,7 @@ index 22885794..abf5fb06 100644
  MAY_THREAD_LOCAL size_t ThreadLocal::g_gcEpoch = 0;
  
 -#if !defined(OS_BAREMETAL)
-+#if !defined(OS_BAREMETAL) && !defined(GC_THREADS)
++#if !defined(OS_BAREMETAL)
  class GlobalDeleteChecker {
  public:
      GlobalDeleteChecker();
