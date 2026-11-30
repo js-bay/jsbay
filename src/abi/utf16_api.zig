@@ -56,28 +56,28 @@ pub fn Operations(comptime Utf16: type, comptime Utf16Buffer: type, comptime ops
             };
         }
 
-        fn utf8ToOwnedUtf16(bytes: []const u8) ?[]u16 {
-            const units = std.unicode.utf8ToUtf16LeAlloc(std.heap.c_allocator, bytes) catch return null;
+        fn utf8ToOwnedUtf16(allocator: std.mem.Allocator, bytes: []const u8) ?[]u16 {
+            const units = std.unicode.utf8ToUtf16LeAlloc(allocator, bytes) catch return null;
             if (@import("builtin").cpu.arch.endian() == .big) {
                 for (units) |*unit| unit.* = std.mem.littleToNative(u16, unit.*);
             }
             return units;
         }
 
-        pub fn toUtf16(value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
+        pub fn toUtf16(allocator: std.mem.Allocator, value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
             out_text.* = .{ .data = null, .len = 0 };
             out_exception.* = 0;
             const val = value_mod.HyperValue{ .raw = value };
             if (val.isSso()) {
                 if (val.ssoLength() > 6) return API_STALE_VALUE;
                 var buffer: [6]u8 = undefined;
-                const units = utf8ToOwnedUtf16(buffer[0..val.copySso(&buffer)]) orelse return API_OUT_OF_MEMORY;
+                const units = utf8ToOwnedUtf16(allocator, buffer[0..val.copySso(&buffer)]) orelse return API_OUT_OF_MEMORY;
                 out_text.* = .{ .data = units.ptr, .len = units.len };
                 return API_OK;
             }
             if (val.isPrimitive()) return API_INVALID_ARGUMENT;
             if (hostStringGet(value)) |entry| {
-                const units = utf8ToOwnedUtf16(entry.bytes) orelse return API_OUT_OF_MEMORY;
+                const units = utf8ToOwnedUtf16(allocator, entry.bytes) orelse return API_OUT_OF_MEMORY;
                 out_text.* = .{ .data = units.ptr, .len = units.len };
                 return API_OK;
             }
@@ -88,10 +88,10 @@ pub fn Operations(comptime Utf16: type, comptime Utf16Buffer: type, comptime ops
                 };
                 defer data.deinit();
                 const dispatch = @import("../backend_dispatch.zig");
-                const result = dispatch.valueToUtf16(std.heap.c_allocator, data.js.tag, data.js.ctx_addr, data.bytes());
+                const result = dispatch.valueToUtf16(allocator, data.js.tag, data.js.ctx_addr, data.bytes());
                 if (!ops.drainPackedJobs(&data.js) or @import("../runtime/instance_map.zig").isTeardownPending(data.js.id)) {
                     if (result) |payload| switch (payload) {
-                        .units => |units| std.heap.c_allocator.free(units),
+                        .units => |units| allocator.free(units),
                         .exception => |exc| dispatch.timerFreeValue(data.js.tag, data.js.ctx_addr, exc.slice()),
                     } else |_| {}
                     return API_INSTANCE_NOT_FOUND;
@@ -116,10 +116,10 @@ pub fn Operations(comptime Utf16: type, comptime Utf16Buffer: type, comptime ops
                 .ok => |ok| ok,
             };
             defer data.deinit();
-            const result = utf16_backend.toUtf16(std.heap.c_allocator, data.op.ctx, data.value);
+            const result = utf16_backend.toUtf16(allocator, data.op.ctx, data.value);
             if (!ops.drainApiJobs(&data.op)) {
                 switch (result) {
-                    .ok => |units| std.heap.c_allocator.free(units),
+                    .ok => |units| allocator.free(units),
                     .exception => |exc| ActiveEngine.freeValue(data.op.ctx, exc),
                     else => {},
                 }
@@ -139,8 +139,8 @@ pub fn Operations(comptime Utf16: type, comptime Utf16Buffer: type, comptime ops
             };
         }
 
-        pub fn freeUtf16(text: Utf16Buffer) void {
-            if (text.data) |data| std.heap.c_allocator.free(data[0..text.len]);
+        pub fn freeUtf16(allocator: std.mem.Allocator, text: Utf16Buffer) void {
+            if (text.data) |data| allocator.free(data[0..text.len]);
         }
     };
 }

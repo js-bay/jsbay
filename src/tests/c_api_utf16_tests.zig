@@ -60,6 +60,16 @@ test "c_api: packed non-primary backend preserves UTF-16 code units" {
         try testing.expectEqual(@as(u64, 0), exception);
         try testing.expectEqualSlices(u16, &expected, output.data.?[0..output.len]);
 
+        var failed_output = c_api.Utf16Buffer{ .data = null, .len = 0 };
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectEqual(@as(c_int, 6), c_api.utf16_api.toUtf16(failing.allocator(), value, &failed_output, &exception));
+        try testing.expect(failed_output.data == null);
+        try testing.expectEqual(@as(u64, 0), exception);
+        var allocated_output = c_api.Utf16Buffer{ .data = null, .len = 0 };
+        try testing.expectEqual(@as(c_int, 0), c_api.utf16_api.toUtf16(testing.allocator, value, &allocated_output, &exception));
+        defer c_api.utf16_api.freeUtf16(testing.allocator, allocated_output);
+        try testing.expectEqualSlices(u16, &expected, allocated_output.data.?[0..allocated_output.len]);
+
         const source = "({toString(){throw 'utf16-error'}})";
         var object: u64 = 0;
         try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = "<utf16-test>", .len = 12 }, null, &object, &exception));
@@ -178,4 +188,34 @@ test "UTF-16 dispatch rejects malformed value storage" {
 test "UTF-16 constructor rejects unsupported packed backend" {
     const dispatch = @import("../backend_dispatch.zig");
     try testing.expectError(error.InvalidArgument, dispatch.valueNewStringUtf16(.hermes, 0, &.{}));
+}
+
+test "UTF-16 conversion uses the supplied allocator" {
+    var value: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_sso_string("hello", 5, &value));
+    var output = c_api.Utf16Buffer{ .data = null, .len = 0 };
+    var exception: u64 = 0;
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectEqual(@as(c_int, 6), c_api.utf16_api.toUtf16(failing.allocator(), value, &output, &exception));
+    try testing.expect(output.data == null);
+    try testing.expectEqual(@as(u64, 0), exception);
+    try testing.expectEqual(@as(c_int, 0), c_api.utf16_api.toUtf16(testing.allocator, value, &output, &exception));
+    defer c_api.utf16_api.freeUtf16(testing.allocator, output);
+    try testing.expectEqualSlices(u16, &[_]u16{ 'h', 'e', 'l', 'l', 'o' }, output.data.?[0..output.len]);
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    const expected = [_]u16{ 'a', 0xd800, 'z' };
+    var engine_value: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_string_utf16(id, .{ .data = &expected, .len = expected.len }, &engine_value));
+    defer _ = c_api.jsbay_value_release(engine_value);
+    var engine_output = c_api.Utf16Buffer{ .data = null, .len = 0 };
+    var engine_failure = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectEqual(@as(c_int, 6), c_api.utf16_api.toUtf16(engine_failure.allocator(), engine_value, &engine_output, &exception));
+    try testing.expect(engine_output.data == null);
+    try testing.expectEqual(@as(u64, 0), exception);
+    try testing.expectEqual(@as(c_int, 0), c_api.utf16_api.toUtf16(testing.allocator, engine_value, &engine_output, &exception));
+    defer c_api.utf16_api.freeUtf16(testing.allocator, engine_output);
+    try testing.expectEqualSlices(u16, &expected, engine_output.data.?[0..engine_output.len]);
 }

@@ -2074,7 +2074,7 @@ const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
 });
 
 const sso_api = @import("abi/sso_api.zig").Operations(.{ .ok = API_OK, .invalid_argument = API_INVALID_ARGUMENT, .stale_value = API_STALE_VALUE });
-const utf16_api = @import("abi/utf16_api.zig").Operations(Utf16, Utf16Buffer, value_operation, host_string_values.get, .{
+pub const utf16_api = @import("abi/utf16_api.zig").Operations(Utf16, Utf16Buffer, value_operation, host_string_values.get, .{
     .ok = API_OK,
     .invalid_argument = API_INVALID_ARGUMENT,
     .instance_not_found = API_INSTANCE_NOT_FOUND,
@@ -3193,10 +3193,10 @@ pub export fn jsbay_value_to_utf8(value: u64, out_bytes: *Bytes, out_exception: 
 }
 
 pub export fn jsbay_value_to_utf16(value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
-    return utf16_api.toUtf16(value, out_text, out_exception);
+    return utf16_api.toUtf16(std.heap.c_allocator, value, out_text, out_exception);
 }
 pub export fn jsbay_free_utf16(text: Utf16Buffer) void {
-    utf16_api.freeUtf16(text);
+    utf16_api.freeUtf16(std.heap.c_allocator, text);
 }
 pub export fn jsbay_value_to_sso_utf8(value: u64, out_buf: ?[*]u8, out_len: ?*usize) c_int {
     return sso_api.toUtf8(value, out_buf, out_len);
