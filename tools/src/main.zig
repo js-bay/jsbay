@@ -10,6 +10,7 @@ const Exit = error{ Usage, InvalidInput, PolicyFailure, ExternalFailure };
 
 test {
     _ = repository;
+    _ = @import("repository_patches_tests.zig");
     _ = sdk_abi;
     _ = @import("contracts.zig");
     _ = @import("package_contracts.zig");
@@ -19,6 +20,9 @@ test {
     _ = @import("ios_stdlib.zig");
     _ = @import("r8_tests.zig");
     _ = @import("distribution_tests.zig");
+    _ = @import("distribution_runner_tests.zig");
+    _ = @import("android_maven_distribution_tests.zig");
+    _ = @import("maven_artifact.zig");
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -33,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
         };
         return;
     }
-    const code = dispatch(argv[1], argv[2..]) catch |err| switch (err) {
+    const code = dispatch(argv[1], argv[2..], init.environ_map) catch |err| switch (err) {
         error.Usage => 2,
         error.PolicyFailure => 1,
         error.ExternalFailure => 1,
@@ -47,9 +51,9 @@ fn usage() !void {
     return error.Usage;
 }
 
-fn dispatch(command: []const u8, args: []const []const u8) !u8 {
+fn dispatch(command: []const u8, args: []const []const u8, environ: *const std.process.Environ.Map) !u8 {
     if (std.mem.eql(u8, command, "check-r8")) return checkR8(args);
-    if (std.mem.eql(u8, command, "check-c-abi")) return checkCAbi(args);
+    if (std.mem.eql(u8, command, "check-c-abi")) return checkCAbi(args, environ);
     if (std.mem.eql(u8, command, "write-android-exports-map")) return writeAndroidExportsMap(args);
     _ = usage() catch {};
     return error.Usage;
@@ -137,7 +141,7 @@ fn readLe16(slice: []const u8) ?usize {
     return @as(usize, slice[0]) | (@as(usize, slice[1]) << 8);
 }
 
-fn checkCAbi(args: []const []const u8) !u8 {
+fn checkCAbi(args: []const []const u8, environ: *const std.process.Environ.Map) !u8 {
     var nm: []const u8 = "nm";
     var zig_compiler: ?[]const u8 = null;
     var library: ?[]const u8 = null;
@@ -169,16 +173,16 @@ fn checkCAbi(args: []const []const u8) !u8 {
     var compiler_env = std.process.Environ.Map.init(std.heap.page_allocator);
     defer compiler_env.deinit();
     if (zig_compiler != null) {
-        try compiler_env.put("ZIG_GLOBAL_CACHE_DIR", ".zig-cache/abi-probes");
+        try compiler_env.put("ZIG_GLOBAL_CACHE_DIR", environ.get("ZIG_GLOBAL_CACHE_DIR") orelse ".zig-cache/abi-probes");
         try std.Io.Dir.cwd().createDirPath(threaded.io(), ".zig-cache/abi-probes");
     }
     for (consumers) |consumer| {
         if (zig_compiler) |zig| {
-            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ zig, "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o", ".zig-cache/abi-probes/probe.o", "-I", "include", consumer }, if (zig_compiler != null) &compiler_env else null);
-            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ zig, "c++", "-x", "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-c", "-o", ".zig-cache/abi-probes/probe.o", "-I", "include", consumer }, if (zig_compiler != null) &compiler_env else null);
+            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ zig, "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o", ".zig-cache/abi-probes/probe.o", "-I", "include", consumer }, &compiler_env);
+            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ zig, "c++", "-x", "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-c", "-o", ".zig-cache/abi-probes/probe.o", "-I", "include", consumer }, &compiler_env);
         } else {
-            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", "include", consumer }, if (zig_compiler != null) &compiler_env else null);
-            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ cxx, "-x", "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", "include", consumer }, if (zig_compiler != null) &compiler_env else null);
+            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", "include", consumer }, null);
+            try requireExternal(std.heap.page_allocator, threaded.io(), &.{ cxx, "-x", "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", "include", consumer }, null);
         }
     }
     const lib = library orelse return 0;

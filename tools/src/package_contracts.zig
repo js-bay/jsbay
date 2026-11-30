@@ -272,6 +272,20 @@ fn testPublishedPackageInputs() !void {
     try testing.expect(unpacked.succeeded());
     const artifact = try path(allocator, extracted, &.{hash});
     try testing.expect(try exists(io, allocator, artifact, &.{"build.zig"}));
+    const root_build = try read(allocator, io, cwd, &.{"build.zig"});
+    const root_manifest = try read(allocator, io, cwd, &.{"build.zig.zon"});
+    try expectContains(root_build, "@import(\"build_support.zig\")");
+    try expectContains(root_manifest, "\"build_support.zig\"");
+    var imports = root_build;
+    while (std.mem.indexOf(u8, imports, "@import(\"")) |start| {
+        imports = imports[start + "@import(\"".len ..];
+        const end = std.mem.indexOfScalar(u8, imports, '"') orelse break;
+        const imported = imports[0..end];
+        if (std.mem.endsWith(u8, imported, ".zig")) {
+            try testing.expect(try exists(io, allocator, artifact, &.{imported}));
+        }
+        imports = imports[end + 1 ..];
+    }
     // The sixth local package must survive Zig's public package inventory, not merely work in a developer's checkout.
     for ([_][]const u8{ "LICENSE", "readme.md", "build.zig", "build.zig.zon", "src/root.zig", "src/registry.zig", "src/loader.zig", "src/tests.zig" }) |input| {
         try testing.expect(try exists(io, allocator, artifact, &.{ "libs", "commonjs", input }));
@@ -378,8 +392,7 @@ fn testCommonjsIsolation() !void {
             const imported = imports[0..end];
             if (!std.mem.eql(u8, imported, "std") and !std.mem.eql(u8, imported, "builtin")) {
                 const resolved = try std.fs.path.resolve(allocator, &.{ std.fs.path.dirname(name).?, imported });
-                const prefix = try std.fmt.allocPrint(allocator, "{s}/", .{package});
-                try testing.expect(std.mem.startsWith(u8, resolved, prefix));
+                try testing.expect(std.mem.startsWith(u8, resolved, package) and resolved.len > package.len and resolved[package.len] == '/');
             }
             imports = imports[end + 1 ..];
         }

@@ -3,7 +3,7 @@ pub fn Module(comptime Host: type) type {
     //
     // The state table follows the same pattern as `tsfn.zig` / `console_tap.zig`: a global `AutoHashMap(i32, *InspectorState)` guarded by `inspector_mutex`. Every entry-point that wants to look up state for an `instance_id` goes through here.
     //
-    // Per-session bookkeeping (`addSession` / `removeSession` / `setSessionRuntimeEnabled` / `snapshotEnabledSessions`) lives on the `InspectorState.sessions` list and is guarded by the per-state mutex.
+    // Per-session bookkeeping lives on the `InspectorState.sessions` list and is guarded by the per-state mutex.
     //
     // `console_entries` stores recent `Runtime.consoleAPICalled` payloads collected while Runtime is enabled so later sessions can replay them. `removeStateByPtr` only unlinks the state. `inspector.stop` and `inspector.dropInstance` both free the buffer from `releaseInspector`.
 
@@ -15,9 +15,14 @@ pub fn Module(comptime Host: type) type {
         const sync = Host.sync;
         const transport_mod = @import("transport.zig");
         const object_table_mod = @import("object_table.zig").Module(Host);
+        const engine_destroy_gate_module = @import("state_destroy_gate.zig");
+        const engine_destroy_gate = engine_destroy_gate_module.Gate(Host);
         const test_faults = Host.test_faults;
+        const console_replay = @import("console_replay.zig").Module;
+        const command_queue = @import("command_queue.zig").Module(Host);
 
         pub const ObjectTable = object_table_mod.ObjectTable;
+        pub const EngineDestroyLease = engine_destroy_gate.DestroyLease;
 
         pub const ReportedRejection = struct {
             identity: usize,
@@ -27,7 +32,7 @@ pub fn Module(comptime Host: type) type {
 
         pub const Session = struct {
             id: transport_mod.SessionId,
-            runtime_enabled: bool = false,
+            runtime: console_replay.Session = .{},
             debugger_enabled: bool = false,
             /// Requested by this CDP session through Debugger.setAsyncCallStackDepth. The owner thread applies the maximum request across live sessions.
             async_stack_depth: u32 = 0,
@@ -44,17 +49,13 @@ pub fn Module(comptime Host: type) type {
         };
 
         // Oldest entries are dropped once the console buffer reaches this size.
-        pub const console_buffer_cap: usize = 100;
+        pub const console_buffer_cap = console_replay.console_buffer_cap;
 
         // Id written by executionContextCreated, scriptParsed, and consoleAPICalled.
         pub const default_execution_context_id = 1;
 
         // Copied console events for one `Runtime.enable` replay. `owned` is false when `entries` is an empty static slice.
-        pub const BufferedConsole = struct {
-            entries: [][]u8 = &.{},
-            owned: bool = false,
-            failed: bool = false,
-        };
+        pub const BufferedConsole = console_replay.BufferedConsole;
 
         // One buffered console event. `object_ids` names exactly the ObjectTable entries retained while serializing this event; it is never exposed through CDP.
         pub const ConsoleEntry = struct {
@@ -74,10 +75,12 @@ pub fn Module(comptime Host: type) type {
             pub fn deinitSynchronization(self: *InspectorState) void {
                 self.task_wake.deinit();
                 self.task_mutex.deinit();
+                command_queue.deinit(&self.commands, self.allocator);
                 self.mutex.deinit();
             }
 
             instance_id: i32,
+            generation: u64 = 0,
             allocator: std.mem.Allocator,
             transport: *transport_mod.Transport,
             title: []u8,
@@ -88,6 +91,7 @@ pub fn Module(comptime Host: type) type {
 
             /// Per-session bookkeeping. Protected by `mutex`.
             mutex: sync.Mutex = .{},
+            commands: command_queue.Queue = .{},
             /// Protects task admission and the lifetime of tasks holding this state.
             task_mutex: sync.Mutex = .{},
             task_wake: sync.Condition = .init,
@@ -123,6 +127,8 @@ pub fn Module(comptime Host: type) type {
             /// Full `Runtime.consoleAPICalled` JSON texts, oldest first. A group owns only the ObjectTable entries created for that event. Protected by `mutex`.
             console_entries: std.ArrayList(ConsoleEntry) = .empty,
             console_entries_head: usize = 0,
+            /// Bytes copied into Runtime replay snapshots and per-session queues. Protected by `mutex`.
+            runtime_delivery: console_replay.Account = .{},
 
             /// Retained remote objects. Entries live until explicitly released or inspector shutdown. Allocated with `allocator`.
             object_table: ObjectTable,
@@ -194,7 +200,9 @@ pub fn Module(comptime Host: type) type {
         }
 
         fn hasEnabledRuntimeSessionLocked(state: *InspectorState) bool {
-            for (state.sessions.items) |session| if (session.runtime_enabled) return true;
+            for (state.sessions.items) |session| {
+                if (session.runtime.enabled or session.runtime.enabling or session.runtime.replaying) return true;
+            }
             return false;
         }
 
@@ -276,15 +284,21 @@ pub fn Module(comptime Host: type) type {
         // Number of InspectorStates that have an async-depth transition awaiting an owner-thread application. The zero fast path keeps normal JS admission from taking the inspector registry mutex.
         var pending_async_depth_reconciliations = std.atomic.Value(usize).init(0);
         var starting_ids: ?std.AutoHashMap(i32, void) = null;
-        var destroying_ids: ?std.AutoHashMap(i32, void) = null;
         var retired_states: ?*InspectorState = null;
         var state_changed: sync.Condition = .init;
 
         // Reserve an instance id before start performs context capture or opens a transport. The reservation is serialized with state registration.
         pub fn reserveStart(instance_id: i32) bool {
+            return reserveStartForGeneration(instance_id, 0);
+        }
+
+        pub fn reserveStartForGeneration(instance_id: i32, generation: u64) bool {
+            const key = engine_destroy_gate.EngineGenerationKey{ .instance_id = instance_id, .generation = generation };
             inspector_mutex.lock();
             defer inspector_mutex.unlock();
-            if (destroying_ids) |*destroying| if (destroying.contains(instance_id)) return false;
+            if (generation != 0 and Host.instance_map.generationOf(instance_id) != generation) return false;
+            if (generation != 0 and Host.instance_map.isTeardownPending(instance_id)) return false;
+            if (engine_destroy_gate_module.isDestroying(engine_destroy_gate, key)) return false;
             if (states) |*map| if (map.contains(instance_id)) return false;
             if (starting_ids == null) starting_ids = std.AutoHashMap(i32, void).init(std.heap.c_allocator);
             const reservations = &starting_ids.?;
@@ -301,21 +315,12 @@ pub fn Module(comptime Host: type) type {
         }
 
         // Close Inspector startup admission for the full engine runtime teardown. The caller holds this gate until the engine context has left instance_map.
-        pub fn beginEngineDestroy(instance_id: i32) bool {
-            inspector_mutex.lock();
-            defer inspector_mutex.unlock();
-            if (destroying_ids == null) destroying_ids = std.AutoHashMap(i32, void).init(std.heap.c_allocator);
-            const destroying = &destroying_ids.?;
-            if (destroying.contains(instance_id)) return false;
-            destroying.put(instance_id, {}) catch return false;
-            return true;
+        pub fn beginEngineDestroy(instance_id: i32, generation: u64, lease: *EngineDestroyLease) bool {
+            return engine_destroy_gate_module.begin(engine_destroy_gate, &inspector_mutex, instance_id, generation, lease);
         }
 
-        pub fn endEngineDestroy(instance_id: i32) void {
-            inspector_mutex.lock();
-            defer inspector_mutex.unlock();
-            if (destroying_ids) |*destroying| _ = destroying.remove(instance_id);
-            state_changed.broadcast();
+        pub fn endEngineDestroy(lease: *EngineDestroyLease) void {
+            engine_destroy_gate_module.end(engine_destroy_gate, &inspector_mutex, &state_changed, lease);
         }
 
         pub fn registerReservedStart(instance_id: i32, state: *InspectorState) bool {
@@ -537,6 +542,7 @@ pub fn Module(comptime Host: type) type {
             var i: usize = 0;
             while (i < state.sessions.items.len) : (i += 1) {
                 if (state.sessions.items[i].id == session_id) {
+                    console_replay.deinitQueue(state, &state.sessions.items[i]);
                     _ = state.sessions.swapRemove(i);
                     requestExecutionCpuMeasurementReconciliationLocked(state);
                     return true;
@@ -561,6 +567,7 @@ pub fn Module(comptime Host: type) type {
             while (i < state.sessions.items.len) : (i += 1) {
                 if (state.sessions.items[i].id != session_id) continue;
                 const removed_debugger = state.sessions.items[i].debugger_enabled;
+                console_replay.deinitQueue(state, &state.sessions.items[i]);
                 _ = state.sessions.swapRemove(i);
                 requestExecutionCpuMeasurementReconciliationLocked(state);
                 var has_debugger = false;
@@ -712,17 +719,6 @@ pub fn Module(comptime Host: type) type {
             }
         }
 
-        pub fn setSessionRuntimeEnabled(state: *InspectorState, session_id: transport_mod.SessionId, enabled: bool) void {
-            state.mutex.lock();
-            defer state.mutex.unlock();
-            for (state.sessions.items) |*s| {
-                if (s.id == session_id) {
-                    s.runtime_enabled = enabled;
-                    return;
-                }
-            }
-        }
-
         pub fn configureSessionPerformance(
             state: *InspectorState,
             session_id: transport_mod.SessionId,
@@ -827,7 +823,7 @@ pub fn Module(comptime Host: type) type {
             state.mutex.lock();
             defer state.mutex.unlock();
             for (state.sessions.items) |s| {
-                if (s.runtime_enabled) {
+                if (s.runtime.enabled) {
                     out.append(state.allocator, s.id) catch {};
                 }
             }
@@ -856,9 +852,9 @@ pub fn Module(comptime Host: type) type {
             };
 
             const enabled_start = enabled_out.items.len;
-            for (state.sessions.items) |s| {
-                if (s.runtime_enabled) {
-                    enabled_out.append(state.allocator, s.id) catch {
+            for (state.sessions.items) |*session| {
+                if (session.runtime.enabled) {
+                    enabled_out.append(state.allocator, session.id) catch {
                         state.mutex.unlock();
                         if (ctx) |js_ctx| {
                             for (enabled_out.items[enabled_start..]) |granted| {
@@ -870,7 +866,7 @@ pub fn Module(comptime Host: type) type {
                         state.allocator.free(ids_copy);
                         return error.OutOfMemory;
                     };
-                    state.object_table.grantConsoleLease(s.id, object_ids) catch {
+                    state.object_table.grantConsoleLease(session.id, object_ids) catch {
                         _ = enabled_out.pop();
                         state.mutex.unlock();
                         if (ctx) |js_ctx| {
@@ -883,6 +879,8 @@ pub fn Module(comptime Host: type) type {
                         state.allocator.free(ids_copy);
                         return error.OutOfMemory;
                     };
+                } else if (session.runtime.replaying and !session.runtime.replay_failed) {
+                    console_replay.queueEventLocked(state, session, json, object_ids);
                 }
             }
 
@@ -908,6 +906,7 @@ pub fn Module(comptime Host: type) type {
             }
             _ = console_entry_live.fetchAdd(1, .monotonic);
             state.mutex.unlock();
+            console_replay.closeFailedSessions(state);
             if (evicted) |old| {
                 freeConsoleEntry(state, old, ctx);
                 _ = console_entry_live.fetchSub(1, .monotonic);
@@ -941,6 +940,9 @@ pub fn Module(comptime Host: type) type {
         }
 
         pub const TestCases = if (@import("builtin").is_test) struct {
+            pub const CommandQueue = command_queue;
+            pub const ConsoleReplay = console_replay;
+
             pub fn consoleBufferReleasesEveryPartialAllocationFailure() !void {
                 const testing = std.testing;
                 try testing.checkAllAllocationFailures(testing.allocator, exerciseBufferConsoleEventAllocationFailure, .{});
@@ -1026,7 +1028,7 @@ pub fn Module(comptime Host: type) type {
 
                 failing.fail_index = std.math.maxInt(usize);
                 failing.resize_fail_index = std.math.maxInt(usize);
-                setSessionRuntimeEnabled(&state, healthy_session, true);
+                console_replay.setEnabled(&state, healthy_session, true);
                 try bufferConsoleEvent(&state, "healthy-live", ctx, &.{object_id}, &enabled);
                 try testing.expectEqual(healthy_session, enabled.pop().?);
                 state.object_table.drainClosedConsoleSessions(ctx);
@@ -1101,17 +1103,6 @@ pub fn Module(comptime Host: type) type {
                     .wait => {},
                     else => return error.DestroyMissedInspectorStartReservation,
                 }
-            }
-
-            pub fn startAdmissionStaysClosedDuringEngineRuntimeTeardown() !void {
-                const testing = std.testing;
-                const instance_id: i32 = 61_770;
-                try testing.expect(beginEngineDestroy(instance_id));
-                defer endEngineDestroy(instance_id);
-                try testing.expect(!reserveStart(instance_id));
-                endEngineDestroy(instance_id);
-                try testing.expect(reserveStart(instance_id));
-                cancelStartReservation(instance_id);
             }
 
             pub fn stateShutdownWaitsForInFlightCallbackLease() !void {
@@ -1311,7 +1302,7 @@ pub fn Module(comptime Host: type) type {
             var found_session = false;
             for (state.sessions.items) |*s| {
                 if (s.id == session_id) {
-                    s.runtime_enabled = true;
+                    s.runtime.enabled = true;
                     found_session = true;
                     break;
                 }
@@ -1337,7 +1328,7 @@ pub fn Module(comptime Host: type) type {
                     state.allocator.free(out);
                     for (state.sessions.items) |*session| {
                         if (session.id == session_id) {
-                            session.runtime_enabled = false;
+                            session.runtime.enabled = false;
                             break;
                         }
                     }
@@ -1349,9 +1340,7 @@ pub fn Module(comptime Host: type) type {
         }
 
         pub fn freeBufferedConsole(state: *InspectorState, buffered: BufferedConsole) void {
-            if (!buffered.owned) return;
-            for (buffered.entries) |entry| state.allocator.free(entry);
-            state.allocator.free(buffered.entries);
+            console_replay.freeBuffered(state, buffered);
         }
 
         // Drop every buffered console event. `Runtime.discardConsoleEntries` calls this.

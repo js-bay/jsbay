@@ -1,5 +1,6 @@
 const std = @import("std");
 const zev_build = @import("zev");
+const build_support = @import("build_support.zig");
 
 const quickjs_root = "vendor/quickjs";
 const quickjs_ng_root = "vendor/quickjs-ng";
@@ -32,12 +33,7 @@ fn backendBit(tag: Backend) u32 {
 }
 
 fn parseBackendName(name: []const u8) ?Backend {
-    if (std.mem.eql(u8, name, "quickjs_ng")) return .quickjs_ng;
-    if (std.mem.eql(u8, name, "quickjs")) return .quickjs;
-    if (std.mem.eql(u8, name, "jsc")) return .jsc;
-    if (std.mem.eql(u8, name, "escargot")) return .escargot;
-    if (std.mem.eql(u8, name, "hermes")) return .hermes;
-    return null;
+    return std.meta.stringToEnum(Backend, name);
 }
 
 const ResolvedBackends = struct {
@@ -114,22 +110,7 @@ fn resolveBackends(b: *std.Build, os: std.Target.Os.Tag) ResolvedBackends {
     return .{ .list = list, .primary = primary, .bits = backendBit(primary) };
 }
 
-/// Link the public module and core with the compiler configuration they require.
-pub fn linkConsumer(consumer: *std.Build.Step.Compile, dependency: *std.Build.Dependency) void {
-    const core = dependency.artifact("jsbay");
-    consumer.root_module.addImport("jsbay", dependency.module("jsbay"));
-    consumer.root_module.linkLibrary(core);
-    for (core.root_module.include_dirs.items) |include| switch (include) {
-        .framework_path => |path| consumer.root_module.addFrameworkPath(path),
-        .framework_path_system => |path| consumer.root_module.addSystemFrameworkPath(path),
-        else => {},
-    };
-    for (core.root_module.lib_paths.items) |path| consumer.root_module.addLibraryPath(path);
-    if (core.zig_lib_dir) |compiler_lib| {
-        consumer.zig_lib_dir = compiler_lib;
-        compiler_lib.addStepDependencies(&consumer.step);
-    }
-}
+pub const linkConsumer = build_support.linkConsumer;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -191,6 +172,7 @@ pub fn build(b: *std.Build) void {
     const heap_snapshot = inspector_enabled and requested_heap_snapshot;
     const bytecode_cache_enabled = b.option(bool, "bytecode-cache", "Include persistent bytecode-cache reads and writes") orelse true;
     const stress_tests = b.option(bool, "stress-tests", "Run tests whose names include stress, including high-load event-loop and timer tests") orelse false;
+    const escargot_eval_fault_tests = b.option(bool, "escargot-eval-fault-tests", "Run Escargot eval boundary tests against a test-instrumented bridge object") orelse false;
     // Test-only: exports jsbay_test_trigger_native_fault. NEVER enable for publish / library-only ReleaseFast product builds.
     const fault_injection = b.option(bool, "fault-injection", "Export test-only native fault probe (jsbay_test_trigger_native_fault); default OFF") orelse false;
     const asan = b.option(bool, "asan", "Instrument QuickJS/NG C with -fsanitize=address; on host linux-x86_64, also link GCC libasan (Zig 0.17 ships no ASan RT)") orelse false;
@@ -237,10 +219,7 @@ pub fn build(b: *std.Build) void {
         _ = b.run(&.{ "bash", stamp_script, @tagName(backend), "check", install_path });
     }
 
-    const zev_dep = b.dependency("zev", .{
-        .target = target,
-        .optimize = optimize,
-    });
+    const zev_dep = b.dependency("zev", .{ .target = target, .optimize = optimize });
     const zev = zev_dep.module("zev");
     zev_build.build_support_api.configureOhosMutex(b, zev, target, ohos_sysroot);
     const js_event_loop_dep = b.dependency("js_event_loop", .{ .target = target, .optimize = optimize });
@@ -282,6 +261,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(u32, "packed_backend_bits", packed_backend_bits);
     build_options.addOption(bool, "multi_pack", multi_pack);
     build_options.addOption(bool, "stress_tests", stress_tests);
+    build_options.addOption(bool, "escargot_eval_fault_tests", escargot_eval_fault_tests);
     build_options.addOption(bool, "inspector", inspector_enabled);
     build_options.addOption(bool, "inspector_transport", inspector_transport_enabled);
     build_options.addOption(bool, "heap_snapshot", heap_snapshot);
@@ -392,16 +372,16 @@ pub fn build(b: *std.Build) void {
     }
 
     addPlatformCompatSources(b, lib_module);
-    addBackendSources(b, lib_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir);
+    addBackendSources(b, lib_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
 
-    lib_module.linkSystemLibrary("m", .{});
+    build_support.linkMathLibrary(lib_module, os);
     const lib = b.addLibrary(.{
         .name = "jsbay",
         .root_module = lib_module,
         .linkage = if (shared) .dynamic else .static,
         .zig_lib_dir = if (os == .ios) prepareIosStdlib(b, tool) else null,
     });
-    if (!shared and (os.isDarwin() or (os == .linux and !target.result.abi.isAndroid() and !ohos)))
+    if (!shared and (os.isDarwin() or (os == .linux and !target.result.abi.isAndroid() and !ohos) or os == .windows))
         lib.bundle_compiler_rt = true;
     if (android_libc) |libc| {
         if (!target.result.abi.isAndroid()) std.process.fatal("-Dandroid-libc requires Android", .{});
@@ -434,7 +414,6 @@ pub fn build(b: *std.Build) void {
     wireImports(internal_tools_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, qjs_mod);
     if (qjs_root) |root| internal_tools_module.addIncludePath(root);
 
-    // --- Unit tests ---
     const test_module = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -450,7 +429,7 @@ pub fn build(b: *std.Build) void {
         test_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sysroot}) });
     }
     addPlatformCompatSources(b, test_module);
-    addBackendSources(b, test_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir);
+    addBackendSources(b, test_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
 
     const android_test_libc = b.option([]const u8, "android-test-libc", "NDK libc description for the Android device test executable");
     const android_test_libdir = b.option([]const u8, "android-test-libdir", "NDK link directory for the Android device test executable");
@@ -468,7 +447,7 @@ pub fn build(b: *std.Build) void {
         // The self-hosted x86 backend emits native ELF TLS in Debug even for
         // Android API 24. Bionic before API 29 requires emulated TLS; LLVM
         // honors the target API and avoids writes into the read-only TCB page.
-        .use_llvm = if (android_test_libc != null) true else null,
+        .use_llvm = if (android_test_libc != null) true else b.option(bool, "test-llvm", "Use LLVM for engine tests"),
         .root_module = test_module,
         .filters = if (stress_tests) &.{"stress"} else if (test_filter) |filter| &.{filter} else &.{},
         .zig_lib_dir = if (os == .ios) prepareIosStdlib(b, tool) else null,
@@ -517,7 +496,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-state-tcas-engine", "Run state_tcas harnesses over ActiveEngine + host dispatch / JS queues").dependOn(&run_state_tcas_engine.step);
 
     if (!stress_tests) {
-        const package_test_step = b.step("test-packages", "Run all six independent local package suites");
+        const package_test_step = b.step("test-packages", "Run local package suites and the state_tcas harness");
         const zev_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = zev_dep.path("src/tests.zig"),
@@ -653,14 +632,11 @@ pub fn build(b: *std.Build) void {
         const check_explore_gates = b.addRunArtifact(gate_check_exe);
         check_explore_gates.setCwd(b.path("."));
         const explore_harnesses = [_][]const u8{
-            "src/tests/state_tcas_calendar_harness.zig",
-            "src/tests/state_tcas_engine_harness.zig",
-            "src/tests/state_tcas_event_loop_harness.zig",
-            "src/tests/state_tcas_harness.zig",
-            "src/tests/state_tcas_js_event_loop_driver_harness.zig",
-            "src/tests/state_tcas_js_event_loop_harness.zig",
-            "src/tests/state_tcas_monitor_harness.zig",
-            "src/tests/state_tcas_tla_harness.zig",
+            "src/tests/state_tcas_calendar_harness.zig",             "src/tests/state_tcas_engine_harness.zig",
+            "src/tests/state_tcas_event_loop_harness.zig",           "src/tests/state_tcas_harness.zig",
+            "src/tests/state_tcas_js_event_loop_driver_harness.zig", "src/tests/state_tcas_js_event_loop_harness.zig",
+            "src/tests/state_tcas_scheduler_run_turn_harness.zig",   "src/tests/state_tcas_engine_timer_cancel_harness.zig",
+            "src/tests/state_tcas_monitor_harness.zig",              "src/tests/state_tcas_tla_harness.zig",
         };
         for (explore_harnesses) |harness_path| {
             check_explore_gates.addArgs(&.{
@@ -673,12 +649,9 @@ pub fn build(b: *std.Build) void {
             });
         }
         check_explore_gates.addArgs(&.{
-            "--path",            "src/tests/state_tcas_engine_harness.zig",
-            "--forbid",          "explore.bfs(",
-            "--ignore-comments", "--rule-end",
-            "--path",            "src/tests/state_tcas_js_event_loop_driver_harness.zig",
-            "--forbid",          "explore.bfs(",
-            "--ignore-comments", "--rule-end",
+            "--path", "src/tests/state_tcas_engine_harness.zig",               "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
+            "--path", "src/tests/state_tcas_engine_timer_cancel_harness.zig",  "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
+            "--path", "src/tests/state_tcas_js_event_loop_driver_harness.zig", "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
         });
         const check_explore_gates_step = b.step("check-state-tcas-explore-gates", "Ban L2 Ungated / loop.dispatchEvents* in state_tcas explore harnesses");
         check_explore_gates_step.dependOn(&check_explore_gates.step);
@@ -714,7 +687,7 @@ pub fn build(b: *std.Build) void {
         });
         wireImports(contract_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, qjs_mod);
         addPlatformCompatSources(b, contract_module);
-        addBackendSources(b, contract_module, packed_backends, false, os, instrumented_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir);
+        addBackendSources(b, contract_module, packed_backends, false, os, instrumented_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
         contract_module.linkSystemLibrary("m", .{});
         const contract_library = b.addLibrary(.{ .name = "jsbay_debug_eval_contract", .root_module = contract_module, .linkage = .static });
         const consumer_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true });
@@ -742,7 +715,7 @@ pub fn build(b: *std.Build) void {
     });
     wireImports(conformance_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, qjs_mod);
     addPlatformCompatSources(b, conformance_module);
-    addBackendSources(b, conformance_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir);
+    addBackendSources(b, conformance_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
     const conformance_library = b.addLibrary(.{
         .name = "jsbay_test262",
         .root_module = conformance_module,
@@ -799,7 +772,7 @@ pub fn build(b: *std.Build) void {
     wireImports(bench_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, qjs_mod);
 
     addPlatformCompatSources(b, bench_module);
-    addBackendSources(b, bench_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir);
+    addBackendSources(b, bench_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
 
     const bench_exe = b.addExecutable(.{
         .name = b.fmt("bench-{s}", .{@tagName(backend)}),
@@ -856,7 +829,7 @@ pub fn build(b: *std.Build) void {
     wireImports(demo_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, qjs_mod);
 
     addPlatformCompatSources(b, demo_module);
-    addBackendSources(b, demo_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir);
+    addBackendSources(b, demo_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
 
     const demo_exe = b.addExecutable(.{
         .name = b.fmt("inspector-demo-{s}", .{@tagName(backend)}),
@@ -900,7 +873,7 @@ pub fn build(b: *std.Build) void {
         embed_module.linkLibrary(lib);
         if (backend == .escargot) {
             // The C-only consumer resolves the static bridge and its native dependencies.
-            addEscargotSources(b, embed_module, spike_escargot_install, spike_libstdcxx.?);
+            addEscargotSources(b, embed_module, spike_escargot_install, spike_libstdcxx.?, false);
         }
         for (lib.root_module.include_dirs.items) |include| switch (include) {
             .framework_path => |p| embed_module.addFrameworkPath(p),
@@ -951,16 +924,13 @@ pub fn build(b: *std.Build) void {
         }
         safari_module.addImport("jsbay_tools", internal_tools_module);
         wireImports(safari_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, null);
+        addBackendSources(b, safari_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
         safari_module.linkFramework("JavaScriptCore", .{});
         safari_module.linkFramework("Foundation", .{});
         safari_module.linkFramework("CoreFoundation", .{});
         safari_module.addCSourceFile(.{
             .file = b.path("examples/apple_run_loop.c"),
             .flags = if (apple_sysroot) |sysroot| &.{ "-isysroot", sysroot } else &.{},
-        });
-        safari_module.addCSourceFile(.{
-            .file = b.path("src/backend/jsc/module_loader.m"),
-            .flags = if (apple_sysroot) |sysroot| &.{ "-fobjc-arc", "-Wno-unused-function", "-isysroot", sysroot } else &.{ "-fobjc-arc", "-Wno-unused-function" },
         });
         addPlatformCompatSources(b, safari_module);
 
@@ -1062,6 +1032,7 @@ fn preparePatchedQuickJs(b: *std.Build, tool: *std.Build.Step.Compile) std.Build
     run.addFileArg(b.path("vendor/quickjs-debug-step.patch"));
     run.addFileArg(b.path("vendor/quickjs-debug-exception-state.patch"));
     run.addFileArg(b.path("vendor/quickjs-promise-interrupt.patch"));
+    run.addFileArg(b.path("vendor/quickjs-module-rejection.patch"));
     return out;
 }
 
@@ -1080,11 +1051,12 @@ fn addBackendSources(
     hermes_install: []const u8,
     libstdcxx: ?[]const u8,
     icu_lib_dir: ?[]const u8,
+    escargot_eval_fault_tests: bool,
 ) void {
     m.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
     m.addCMacro("JSBAY_HEAP_SNAPSHOT", if (heap_snapshot) "1" else "0");
     for (engines) |tag| {
-        addOneBackendSources(b, m, tag, quickjs_gc_stress, os, qjs_root, asan, escargot_install, hermes_install, libstdcxx, icu_lib_dir);
+        addOneBackendSources(b, m, tag, quickjs_gc_stress, os, qjs_root, asan, escargot_install, hermes_install, libstdcxx, icu_lib_dir, escargot_eval_fault_tests);
     }
 }
 
@@ -1100,6 +1072,7 @@ fn addOneBackendSources(
     hermes_install: []const u8,
     libstdcxx: ?[]const u8,
     icu_lib_dir: ?[]const u8,
+    escargot_eval_fault_tests: bool,
 ) void {
     switch (tag) {
         .quickjs_ng => addQuickJsNgSources(b, m, quickjs_gc_stress, qjs_root.?, asan),
@@ -1119,17 +1092,18 @@ fn addOneBackendSources(
                 m.linkSystemLibrary("JavaScriptCore", .{});
             }
         },
-        .escargot => addEscargotSources(b, m, escargot_install, libstdcxx.?),
+        .escargot => addEscargotSources(b, m, escargot_install, libstdcxx.?, escargot_eval_fault_tests),
         .hermes => addHermesSources(b, m, hermes_install, libstdcxx.?, icu_lib_dir.?),
     }
 }
 
-fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: []const u8) void {
+fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: []const u8, eval_fault_tests: bool) void {
     // EscargotPublic C bridge + libescargot (g++/local-exec TLS). Zig's linkSystemLibrary("stdc++") is special-cased to libc++ — link libstdc++.a by path.
     const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(install_prefix)) .{ .cwd_relative = install_prefix } else b.path(install_prefix);
     m.addIncludePath(install.path(b, "include"));
     m.addIncludePath(b.path("src/backend/escargot"));
-    m.addObjectFile(install.path(b, "lib/escargot_bridge.o"));
+    const bridge_rel = if (eval_fault_tests) "lib/escargot_bridge_testing.o" else "lib/escargot_bridge.o";
+    m.addObjectFile(install.path(b, bridge_rel));
     const libs = [_][]const u8{
         "lib/libescargot.a",
         "lib/libgc-lib.a",
@@ -1336,6 +1310,7 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
             hash.update(@embedFile("vendor/quickjs-debug-receiver.patch"));
             hash.update(@embedFile("vendor/quickjs-debug-step.patch"));
             hash.update(@embedFile("vendor/quickjs-debug-exception-state.patch"));
+            hash.update(@embedFile("vendor/quickjs-module-rejection.patch"));
             hash.update(@embedFile("src/backend/quickjs/quickjs_shim.h"));
             hash.update(@embedFile("src/backend/quickjs/qjs_wrapper_quickjs.c"));
             hash.update(@embedFile("src/backend/quickjs/bytecode.zig"));

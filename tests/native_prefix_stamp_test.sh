@@ -7,7 +7,7 @@ mkdir -p "$WORK/scripts" "$WORK/src/backend/escargot" "$WORK/vendor" "$WORK/pref
 cp "$ROOT/scripts/native-prefix-stamp.sh" "$WORK/scripts/"
 cp "$ROOT/scripts/rebuild-escargot-install.sh" "$ROOT/scripts/rebuild-escargot-android-install.sh" "$WORK/scripts/"
 cp "$ROOT/src/backend/escargot/escargot_bridge.cpp" "$ROOT/src/backend/escargot/escargot_bridge.h" "$WORK/src/backend/escargot/"
-cp "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-default-async.patch" "$ROOT/vendor/escargot-module-bindings.patch" "$ROOT/vendor/escargot-execution-termination.patch" "$WORK/vendor/"
+cp "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-default-async.patch" "$ROOT/vendor/escargot-module-bindings.patch" "$ROOT/vendor/escargot-execution-termination.patch" "$ROOT/vendor/escargot-shared-gc.patch" "$WORK/vendor/"
 check=(bash "$WORK/scripts/native-prefix-stamp.sh" escargot check "$WORK/prefix")
 if "${check[@]}"; then echo 'Missing native stamp was accepted.' >&2; exit 1; fi
 bash "$WORK/scripts/native-prefix-stamp.sh" escargot write "$WORK/prefix"
@@ -16,7 +16,7 @@ printf '\n' >> "$WORK/src/backend/escargot/escargot_bridge.cpp"
 if "${check[@]}"; then echo 'Changed native bridge was accepted.' >&2; exit 1; fi
 bash "$WORK/scripts/native-prefix-stamp.sh" escargot write "$WORK/prefix"
 "${check[@]}"
-for input in vendor/escargot-default-async.patch vendor/escargot-module-bindings.patch vendor/escargot-execution-termination.patch scripts/rebuild-escargot-android-install.sh; do
+for input in vendor/escargot-default-async.patch vendor/escargot-module-bindings.patch vendor/escargot-execution-termination.patch vendor/escargot-shared-gc.patch scripts/rebuild-escargot-android-install.sh; do
     printf '\n' >> "$WORK/$input"
     if "${check[@]}"; then echo "Changed native prefix input was accepted: $input" >&2; exit 1; fi
     bash "$WORK/scripts/native-prefix-stamp.sh" escargot write "$WORK/prefix"
@@ -44,7 +44,7 @@ for backend in escargot hermes; do
     bash "$WORK/package/scripts/native-prefix-stamp.sh" "$backend" write "$WORK/package-prefix-$backend"
     bash "$WORK/package/scripts/native-prefix-stamp.sh" "$backend" check "$WORK/package-prefix-$backend"
     if [[ "$backend" == hermes ]]; then
-        for input in scripts/hermes-compilejs-libs.sh vendor/hermes-rejection-timers.patch; do
+        for input in scripts/hermes-compilejs-libs.sh vendor/hermes-promise-tracker-source.patch; do
             printf '\n' >> "$WORK/package/$input"
             if bash "$WORK/package/scripts/native-prefix-stamp.sh" hermes check "$WORK/package-prefix-hermes"; then
                 echo "Changed Hermes build input was accepted: $input" >&2

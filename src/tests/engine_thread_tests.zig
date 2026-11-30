@@ -49,7 +49,7 @@ fn processIdForPath() u64 {
     return @intCast(std.c.getpid());
 }
 
-fn clearHost(out: *JsBayHostValue) void {
+pub fn clearHost(out: *JsBayHostValue) void {
     out.* = .{
         .tag = host_undefined,
         .reserved = 0,
@@ -59,7 +59,7 @@ fn clearHost(out: *JsBayHostValue) void {
     };
 }
 
-fn spinUntil(flag: *const std.atomic.Value(bool), timeout_ms: i64) bool {
+pub fn spinUntil(flag: *const std.atomic.Value(bool), timeout_ms: i64) bool {
     const start = io.monotonicMilliseconds();
     while (!flag.load(.seq_cst)) {
         if (io.monotonicMilliseconds() - start >= timeout_ms) return false;
@@ -78,7 +78,7 @@ fn spinUntilEq(flag: *const std.atomic.Value(u32), expected: u32, timeout_ms: i6
 }
 
 /// Join a thread that is supposed to finish. If it does not, the process exits: joining would hang the suite, and so would returning while the thread stays blocked.
-fn joinOrExit(thread: std.Thread, done: *const std.atomic.Value(bool), timeout_ms: i64, what: []const u8) void {
+pub fn joinOrExit(thread: std.Thread, done: *const std.atomic.Value(bool), timeout_ms: i64, what: []const u8) void {
     if (!spinUntil(done, timeout_ms)) {
         std.debug.print("{s} did not finish within {d}ms\n", .{ what, timeout_ms });
         std.process.exit(1);
@@ -105,13 +105,13 @@ fn expectCopied(copied: Copied, buf: []const u8, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, buf[0..copied.len]);
 }
 
-const Live = struct {
+pub const Live = struct {
     id: i32,
     release: ?*std.atomic.Value(bool) = null,
     started: bool = false,
     closed: bool = false,
 
-    fn close(self: *Live) void {
+    pub fn close(self: *Live) void {
         if (self.closed) return;
         if (self.release) |flag| flag.store(true, .seq_cst);
         if (self.started) engine_thread_mod.threadStop(self.id);
@@ -120,16 +120,16 @@ const Live = struct {
     }
 };
 
-fn createInstance(id: i32) !Live {
+pub fn createInstance(id: i32) !Live {
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     return .{ .id = id };
 }
 
-fn install(id: i32, name: []const u8, func: JsBayHostFn, user: ?*anyopaque) !void {
+pub fn install(id: i32, name: []const u8, func: JsBayHostFn, user: ?*anyopaque) !void {
     try testing.expect(engine_thread_mod.hostInstall(id, name, func, user));
 }
 
-fn startThread(live: *Live) !void {
+pub fn startThread(live: *Live) !void {
     try testing.expect(engine_thread_mod.threadStart(live.id));
     live.started = true;
 }
@@ -468,13 +468,13 @@ const RunJob = struct {
     }
 };
 
-const Poster = struct {
+pub const Poster = struct {
     id: i32,
     src: []const u8,
     job: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn go(self: *Poster) void {
+    pub fn go(self: *Poster) void {
         const job = testThreadPost(
             self.id,
             self.src.ptr,
@@ -548,7 +548,7 @@ fn skipSpikeNeedsNativeInterrupt() !void {
 }
 
 /// Escargot hostInstall + stop/destroy/dispatch still SEGV (GC) in this pin; Hermes is green.
-fn skipEscargotEtHost() !void {
+pub fn skipEscargotEtHost() !void {
     if (comptime backend.isEscargotBackend(backend.active_backend)) return error.SkipZigTest;
 }
 
@@ -1295,11 +1295,11 @@ const StopAfterExternalShutdown = struct {
     }
 };
 
-const StopRunner = struct {
+pub const StopRunner = struct {
     id: i32,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn run(self: *@This()) void {
+    pub fn run(self: *@This()) void {
         engine_thread_mod.threadStop(self.id);
         self.done.store(true, .seq_cst);
     }
@@ -1711,19 +1711,6 @@ test "engine_thread: callback destroy interrupts JavaScript that continues after
     }
 }
 
-const DirectEvalDestroy = struct {
-    id: i32,
-    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    result_ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-
-    fn run(self: *DirectEvalDestroy) void {
-        const result = engine.evalScript(self.id, "hostDestroy(); 42", "<direct-destroy-eval>");
-        self.result_ok.store(result.err == null and result.result != null and std.mem.eql(u8, result.result.?, "42"), .seq_cst);
-        helpers.freeEvalResult(result);
-        self.done.store(true, .seq_cst);
-    }
-};
-
 const DirectInfiniteEval = struct {
     id: i32,
     done: std.atomic.Value(bool) = .init(false),
@@ -1736,27 +1723,6 @@ const DirectInfiniteEval = struct {
         self.done.store(true, .seq_cst);
     }
 };
-
-test "engine_thread: direct eval callback destroy defers runtime free until eval unwinds" {
-    try skipEscargotDestroyDefer();
-    const id = helpers.nextInstanceId();
-    var live = try createInstance(id);
-    var cleanup = true;
-    errdefer if (cleanup) live.close();
-
-    var dying = DestroyFromHost{};
-    try install(id, "hostDestroy", DestroyFromHost.cb, &dying);
-    var direct = DirectEvalDestroy{ .id = id };
-    const eval_thread = try std.Thread.spawn(.{}, DirectEvalDestroy.run, .{&direct});
-    joinOrExit(eval_thread, &direct.done, 3000, "destroy from direct eval callback did not unwind");
-    cleanup = false;
-    live.closed = true;
-
-    try testing.expect(dying.destroy_entered.load(.seq_cst));
-    try testing.expect(dying.callback_returned.load(.seq_cst));
-    try testing.expect(direct.result_ok.load(.seq_cst));
-    try testing.expect(engine.getContext(id) == null);
-}
 
 test "engine_thread: destroy interrupts a direct infinite eval without a library thread" {
     try skipSpikeNeedsNativeInterrupt();

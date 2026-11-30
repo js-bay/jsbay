@@ -4,102 +4,20 @@ const sdk = @import("sdk.zig");
 
 const testing = std.testing;
 const Dir = std.Io.Dir;
+const support = @import("distribution_test_support.zig");
 
-fn root(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    return std.process.currentPathAlloc(io, allocator);
-}
-
-fn temp(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
-    var random: [12]u8 = undefined;
-    io.random(&random);
-    const directory = try std.fmt.allocPrint(allocator, "/tmp/{s}-{s}", .{ prefix, std.fmt.bytesToHex(random, .lower) });
-    try Dir.cwd().createDir(io, directory, .default_dir);
-    return directory;
-}
-
-fn join(allocator: std.mem.Allocator, base: []const u8, parts: []const []const u8) ![]u8 {
-    var all: std.ArrayList([]const u8) = .empty;
-    defer all.deinit(allocator);
-    try all.append(allocator, base);
-    try all.appendSlice(allocator, parts);
-    return std.fs.path.join(allocator, all.items);
-}
-
-fn write(io: std.Io, name: []const u8, contents: []const u8) !void {
-    try Dir.cwd().writeFile(io, .{ .sub_path = name, .data = contents });
-}
-
-fn read(allocator: std.mem.Allocator, io: std.Io, base: []const u8, parts: []const []const u8) ![]u8 {
-    return Dir.cwd().readFileAlloc(io, try join(allocator, base, parts), allocator, .limited(16 * 1024 * 1024));
-}
-
-fn contains(haystack: []const u8, needle: []const u8) !void {
-    try testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
-}
-
-fn notContains(haystack: []const u8, needle: []const u8) !void {
-    try testing.expect(std.mem.indexOf(u8, haystack, needle) == null);
-}
-
-fn mustRun(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, argv: []const []const u8) !sdk.Output {
-    var output = try sdk.run(allocator, io, argv, cwd);
-    if (!output.succeeded()) {
-        std.debug.print("command failed:", .{});
-        for (argv) |arg| std.debug.print(" {s}", .{arg});
-        std.debug.print("\n{s}{s}", .{ output.result.stdout, output.result.stderr });
-        output.deinit();
-        return error.CommandFailed;
-    }
-    return output;
-}
-
-fn expectSucceeded(output: sdk.Output, label: []const u8) !void {
-    if (output.succeeded()) return;
-    std.debug.print("{s} failed:\n{s}{s}\n", .{ label, output.result.stdout, output.result.stderr });
-    return error.TestUnexpectedResult;
-}
-
-fn executable(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, name: []const u8, contents: []const u8) !void {
-    try write(io, name, contents);
-    var output = try mustRun(allocator, io, cwd, &.{ "chmod", "+x", name });
-    output.deinit();
-}
-
-fn pathEnv(allocator: std.mem.Allocator, tools: []const u8) ![]u8 {
-    // Keep this libc-free: `zig build test-tools` does not link libc on CI.
-    //
-    // tools/ must stay first so fixture stubs win over host binaries.
-    return std.fmt.allocPrint(allocator, "PATH={s}:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin", .{tools});
-}
-
-fn androidFixture(allocator: std.mem.Allocator, io: std.Io, fixture: []const u8) ![]u8 {
-    const tools = try join(allocator, fixture, &.{"tools"});
-    const bin = try join(allocator, fixture, &.{ "ndk", "toolchains", "llvm", "prebuilt", "test", "bin" });
-    var output = try mustRun(allocator, io, fixture, &.{ "mkdir", "-p", tools, bin, try join(allocator, fixture, &.{ "ndk", "toolchains", "llvm", "prebuilt", "test", "sysroot" }) });
-    output.deinit();
-    const clang =
-        \\#!/bin/sh
-        \\out=""; previous=""
-        \\for arg in "$@"; do [ "$previous" = -o ] && out="$arg"; previous="$arg"; done
-        \\[ -n "$out" ] && { mkdir -p "$(dirname "$out")"; printf object > "$out"; }
-        \\
-    ;
-    try executable(allocator, io, fixture, try join(allocator, bin, &.{"aarch64-linux-android24-clang"}), clang);
-    try executable(allocator, io, fixture, try join(allocator, bin, &.{"x86_64-linux-android24-clang"}), clang);
-    try executable(allocator, io, fixture, try join(allocator, bin, &.{"llvm-ar"}), "#!/bin/sh\nif [ \"$1\" = x ]; then printf object > unit.o; fi\nexit 0\n");
-    try executable(allocator, io, fixture, try join(allocator, bin, &.{"llvm-nm"}), "#!/bin/sh\nexit 0\n");
-    try executable(allocator, io, fixture, try join(allocator, bin, &.{"llvm-objcopy"}), "#!/bin/sh\nexit 0\n");
-    try executable(allocator, io, fixture, try join(allocator, tools, &.{"zig"}),
-        \\#!/bin/sh
-        \\[ "$1" = build ] && [ "$2" = tool ] && exit 0
-        \\target=""; prefix=""; previous=""
-        \\for arg in "$@"; do case "$arg" in -Dtarget=*) target="${arg#-Dtarget=}" ;; esac; [ "$previous" = --prefix ] && prefix="$arg"; previous="$arg"; done
-        \\if [ "${FAIL_X64:-}" = 1 ] && [ "${target#x86_64}" != "$target" ]; then exit 42; fi
-        \\mkdir -p "$prefix/lib"; printf archive > "$prefix/lib/libjsbay.a"
-        \\
-    );
-    return tools;
-}
+const root = support.root;
+const temp = support.temp;
+const join = support.join;
+const write = support.write;
+const read = support.read;
+const contains = support.contains;
+const notContains = support.notContains;
+const mustRun = support.mustRun;
+const expectSucceeded = support.expectSucceeded;
+const executable = support.executable;
+const pathEnv = support.pathEnv;
+const androidFixture = support.androidFixture;
 
 test "test_android_failed_second_arch_keeps_existing_output_unchanged" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -150,7 +68,7 @@ fn appleFixture(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, fixtu
     const tools = try join(allocator, fixture, &.{"tools"});
     var setup = try mustRun(allocator, io, fixture, &.{ "mkdir", "-p", tools, try join(allocator, repo, &.{"scripts"}), try join(allocator, repo, &.{"include"}), try join(allocator, repo, &.{ "tests", "zig-consumer" }) });
     defer setup.deinit();
-    for ([_][]const []const u8{ &.{ try join(allocator, cwd, &.{"build-apple.sh"}), try join(allocator, repo, &.{"build-apple.sh"}) }, &.{ try join(allocator, cwd, &.{ "scripts", "apple_consumer_probe.c" }), try join(allocator, repo, &.{ "scripts", "apple_consumer_probe.c" }) }, &.{ try join(allocator, cwd, &.{ "scripts", "apple_consumer_ios_main.m" }), try join(allocator, repo, &.{ "scripts", "apple_consumer_ios_main.m" }) }, &.{ try join(allocator, cwd, &.{ "scripts", "apple_consumer_ios_Info.plist" }), try join(allocator, repo, &.{ "scripts", "apple_consumer_ios_Info.plist" }) } }) |copy| {
+    for ([_][]const []const u8{ &.{ try join(allocator, cwd, &.{"build-apple.sh"}), try join(allocator, repo, &.{"build-apple.sh"}) }, &.{ try join(allocator, cwd, &.{ "scripts", "apple_consumer_probe.c" }), try join(allocator, repo, &.{ "scripts", "apple_consumer_probe.c" }) }, &.{ try join(allocator, cwd, &.{ "scripts", "apple_consumer_ios_main.m" }), try join(allocator, repo, &.{ "scripts", "apple_consumer_ios_main.m" }) }, &.{ try join(allocator, cwd, &.{ "scripts", "apple_consumer_ios_Info.plist" }), try join(allocator, repo, &.{ "scripts", "apple_consumer_ios_Info.plist" }) }, &.{ try join(allocator, cwd, &.{ "scripts", "apple_simulator_diagnostics.sh" }), try join(allocator, repo, &.{ "scripts", "apple_simulator_diagnostics.sh" }) } }) |copy| {
         var out = try mustRun(allocator, io, fixture, &.{ "cp", copy[0], copy[1] });
         out.deinit();
     }
@@ -507,7 +425,7 @@ test "test_release_downloads_assets after checkout and builds portable Linux npm
     const checkout = std.mem.indexOf(u8, draft, "uses: actions/checkout@v7") orelse return error.MissingDraftCheckout;
     const download = std.mem.indexOf(u8, draft, "name: jsbay-final-release-assets") orelse return error.MissingReleaseAssetDownload;
     try testing.expect(checkout < download);
-    try contains(npm, "if [[ \"$PLATFORM\" == linux ]]; then\n            zig_args+=(\"-Dcpu=baseline\")\n          fi");
+    try contains(npm, "elif [[ \"$JSBAY_NPM_PLATFORM\" == linux ]]; then\n            cmake_args+=(-DJSBAY_LIBRARY=\"$core/lib/libjsbay.a\")\n            zig_args+=(\"-Dcpu=baseline\")");
 }
 
 test "publication jobs require the release environment" {

@@ -7,6 +7,7 @@
 //! - withInstance(): hold the lock for a short closure (no JS callbacks inside)
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const types = @import("../types.zig");
@@ -21,12 +22,20 @@ pub const RefEntry = struct {
     prev: ?*RefEntry = null,
     /// Called by engine.destroy to release the retained JS value (if any) BEFORE the context is freed. The entry is already unlinked from the bookkeeping list by the caller, so implementations must not touch the list — they only need to freeValue/mark the cell released.
     reset_fn: *const fn (entry: *RefEntry) void,
+    free_fn: *const fn (entry: *RefEntry) void,
+    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(RefEntryState.linked)),
 };
+
+pub const RefEntryState = enum(u8) { linked, releasing, released, abandoned, releasing_abandoned, freed };
 
 /// Per-engine intrusive list of live Global/Weak references. Mutex-protected because Global.reset may be invoked from a finalizer or another thread during teardown.
 pub const RefBookkeeping = struct {
     head: ?*RefEntry = null,
     mutex: sync.Mutex = .{},
+    wake: sync.Condition = .init,
+    active_ops: usize = 0,
+    owner_thread_active_ops: usize = 0,
+    admission_closed: bool = false,
 };
 
 pub const EngineHandles = union(enum) {
@@ -43,11 +52,7 @@ pub const EngineHandles = union(enum) {
     },
 };
 
-pub const GcSubmissionState = enum(u8) {
-    idle = 0,
-    submitting = 1,
-    queued = 2,
-};
+pub const GcSubmissionState = @import("gc_submission_state.zig").GcSubmissionState;
 
 pub const EngineInstance = struct {
     /// Called after registry removal and all admitted users have drained.
@@ -56,6 +61,7 @@ pub const EngineInstance = struct {
         self.dispatch_mutex.deinit();
         self.native_task_queue.mutex.deinit();
         self.task_mutex.deinit();
+        self.ref_bookkeeping.wake.deinit();
         self.ref_bookkeeping.mutex.deinit();
     }
 
@@ -99,11 +105,16 @@ pub const EngineInstance = struct {
     native_task_queue: @import("dispatch.zig").NativeTaskQueue = .{},
     /// Blocks new work before destruction can detach engine-thread state.
     teardown_pending: bool = false,
+    teardown_generation: u64 = 0,
+    teardown_owner_claimed: bool = false,
+    teardown_claimed: bool = false,
     dispatch_mutex: sync.Mutex = .{},
     dispatch_wake: sync.Condition = .init,
     active_dispatch_tasks: usize = 0,
     /// In-flight cross-thread control-plane ops (suspend/resume/stop/is_suspended). Destroy waits before freeing the Driver.
     active_control_ops: usize = 0,
+    /// Nested host callbacks currently executing inside the VM. Guarded by dispatch_mutex.
+    host_callback_depth: u32 = 0,
     /// OS thread that created the JS runtime/context. Escargot Context is affine to this thread: `delete ctx` on another thread SIGSEGVs even after threadEnter.
     js_owner_tid: std.Thread.Id = undefined,
     js_owner_incarnation: u64 = 0,
@@ -119,6 +130,7 @@ pub const EngineInstance = struct {
     ///
     /// `waitForControlOps` waits on this as well as `active_control_ops`, so a destroyer that enters wait after the last lease hits zero still cannot proceed during owner cleanup.
     js_teardown_in_progress: bool = false,
+    js_teardown_cleanup_active: bool = false,
     /// Coalesces concurrent cross-thread post_gc requests before the scheduled run executes.
     gc_state: std.atomic.Value(GcSubmissionState) = std.atomic.Value(GcSubmissionState).init(.idle),
     // Extension points for host apps
@@ -128,105 +140,23 @@ pub const EngineInstance = struct {
     event_user_data: ?*anyopaque = null,
     /// Bookkeeping list for live Global(T) / Weak(T) references.
     ref_bookkeeping: RefBookkeeping = .{},
-    /// Frame bump arena for per-turn transient memory, bulk-reset at checkpoint boundaries.
-    turn_arena: FrameArena = .{},
 };
 
-/// Fixed-capacity cache-line aligned bump arena for per-turn transient allocations.
-pub const FrameArena = struct {
-    const BUFFER_CAP: usize = 64 * 1024;
-    buffer: [BUFFER_CAP]u8 align(64) = undefined,
-    offset: usize = 0,
-
-    pub fn allocator(self: *FrameArena) std.mem.Allocator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .alloc = allocFn,
-                .resize = resizeFn,
-                .free = freeFn,
-            },
-        };
-    }
-
-    fn allocFn(ctx: *anyopaque, len: usize, ptr_align: u8, ret_addr: usize) ?[*]u8 {
-        _ = ret_addr;
-        const self: *FrameArena = @ptrCast(@alignCast(ctx));
-        const align_size = @as(usize, 1) << @intCast(ptr_align);
-        const aligned = std.mem.alignForward(usize, self.offset, align_size);
-        if (aligned > BUFFER_CAP or len > BUFFER_CAP - aligned) return null;
-        self.offset = aligned + len;
-        return @ptrCast(&self.buffer[aligned]);
-    }
-
-    fn resizeFn(ctx: *anyopaque, buf: []u8, buf_align: u8, new_len: usize, ret_addr: usize) bool {
-        _ = .{ ctx, buf, buf_align, new_len, ret_addr };
-        return false;
-    }
-
-    fn freeFn(ctx: *anyopaque, buf: []u8, buf_align: u8, ret_addr: usize) void {
-        _ = .{ ctx, buf, buf_align, ret_addr };
-    }
-
-    pub fn reset(self: *FrameArena) void {
-        self.offset = 0;
-    }
-};
-
-/// Queue for dispatched tasks (thread-safe via task_mutex on EngineInstance).
-const TaskQueue = struct {
-    items: std.ArrayList([:0]const u8) = .empty,
-    head: usize = 0,
-
-    pub fn pendingLen(self: *const TaskQueue) usize {
-        return self.items.items.len - self.head;
-    }
-
-    pub fn pendingSlice(self: *const TaskQueue) []const [:0]const u8 {
-        return self.items.items[self.head..];
-    }
-
-    pub fn push(self: *TaskQueue, allocator: std.mem.Allocator, script: [:0]const u8) !void {
-        if (self.head > 0 and self.head == self.items.items.len) {
-            self.items.clearRetainingCapacity();
-            self.head = 0;
-        }
-        try self.items.append(allocator, script);
-    }
-
-    pub fn popFront(self: *TaskQueue) ?[:0]const u8 {
-        if (self.head >= self.items.items.len) return null;
-        const script = self.items.items[self.head];
-        self.head += 1;
-        if (self.head == self.items.items.len) {
-            self.items.clearRetainingCapacity();
-            self.head = 0;
-        } else if (self.head >= 64 and self.head >= self.items.items.len / 2) {
-            const remain = self.items.items[self.head..];
-            var write: usize = 0;
-            while (write < remain.len) : (write += 1) {
-                self.items.items[write] = remain[write];
-            }
-            self.items.shrinkRetainingCapacity(remain.len);
-            self.head = 0;
-        }
-        return script;
-    }
-
-    pub fn clear(self: *TaskQueue, allocator: std.mem.Allocator) void {
-        self.items.deinit(allocator);
-        self.items = .empty;
-        self.head = 0;
-    }
-};
+const TaskQueue = @import("task_queue.zig").TaskQueue;
 
 const InstanceMap = std.AutoHashMap(i32, *EngineInstance);
 
-var instances: InstanceMap = InstanceMap.init(std.heap.c_allocator);
-var mutex: sync.Mutex = .{};
+pub var instances: InstanceMap = InstanceMap.init(std.heap.c_allocator);
+pub var mutex: sync.Mutex = .{};
 var next_generation: u64 = 1;
 var next_owner_incarnation: u64 = 1;
 threadlocal var owner_incarnation: u64 = 0;
+const ref_admission = @import("ref_admission.zig");
+pub const RefLease = ref_admission.RefLease;
+pub const beginRefOp = ref_admission.beginRefOp;
+pub const waitForRefOps = ref_admission.waitForRefOps;
+pub const setRefHooksForTesting = ref_admission.setRefHooksForTesting;
+pub const noteRefBookkeepingDrainedForTesting = ref_admission.noteRefBookkeepingDrainedForTesting;
 
 pub fn insert(instance: *EngineInstance) bool {
     return insertWith(instance, struct {
@@ -251,6 +181,8 @@ pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) bool {
     }
     instance.js_owner_tid = std.Thread.getCurrentId();
     instance.js_owner_incarnation = owner_incarnation;
+    instance.js_owner_tid = std.Thread.getCurrentId();
+    instance.js_owner_incarnation = owner_incarnation;
     instances.put(instance.instance_id, instance) catch return false;
     if (!on_inserted.call(instance)) {
         _ = instances.fetchRemove(instance.instance_id);
@@ -268,9 +200,75 @@ pub fn captureGeneration(instance_id: i32) ?u64 {
     return inst.generation;
 }
 
+/// Read a generation while its registry entry is still present, including during teardown.
+pub fn generationOf(instance_id: i32) ?u64 {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return inst.generation;
+}
+
+/// Read the generation while synchronous evaluation is admitted.
+pub fn captureEvalGeneration(instance_id: i32) ?u64 {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    if (inst.teardown_pending) return null;
+    return inst.generation;
+}
+
+/// Read the generation of a registered instance, including one already closing admission.
+pub fn registeredGeneration(instance_id: i32) ?u64 {
+    return generationOf(instance_id);
+}
+
+/// Close admission only if the requested lifetime is still registered.
+pub fn markTeardownPendingForGeneration(instance_id: i32, generation: u64) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    if (inst.generation != generation) return false;
+    if (inst.teardown_generation != 0 and inst.teardown_generation != generation) return false;
+    inst.teardown_generation = generation;
+    closeInstanceAdmission(inst);
+    return true;
+}
+
+pub const TeardownClaim = enum { claimed, already_claimed, stale, owner_requested };
+
+/// Assign one owner to stop the engine thread and begin generation teardown.
+pub fn claimTeardownForGeneration(instance_id: i32, generation: u64) TeardownClaim {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return .stale;
+    if (inst.generation != generation) return .stale;
+    if (inst.teardown_generation != 0 and inst.teardown_generation != generation) return .stale;
+    if (inst.owner_destroy_requested and
+        !(inst.owner_destroy_draining and owner_incarnation != 0 and
+            inst.js_owner_incarnation == owner_incarnation and inst.js_owner_tid == std.Thread.getCurrentId()))
+    {
+        return .owner_requested;
+    }
+    inst.teardown_generation = generation;
+    closeInstanceAdmission(inst);
+    if (inst.teardown_owner_claimed) return .already_claimed;
+    inst.teardown_owner_claimed = true;
+    return .claimed;
+}
+
 pub fn remove(instance_id: i32) ?*EngineInstance {
     mutex.lock();
     defer mutex.unlock();
+    const kv = instances.fetchRemove(instance_id) orelse return null;
+    return kv.value;
+}
+
+/// Remove an entry only when it still names the expected lifetime.
+pub fn removeGeneration(instance_id: i32, generation: u64) ?*EngineInstance {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    if (inst.generation != generation) return null;
     const kv = instances.fetchRemove(instance_id) orelse return null;
     return kv.value;
 }
@@ -310,7 +308,8 @@ pub fn requestOwnerDestroy(instance_id: i32, generation: u64) OwnerDestroyError!
     if (inst.owner_destroy_requested) return .{ .progress = .pending };
     if (inst.teardown_pending or inst.js_teardown_in_progress or inst.js_teardown_done.load(.acquire)) return error.AlreadyClosing;
     inst.owner_destroy_requested = true;
-    inst.teardown_pending = true;
+    inst.teardown_generation = generation;
+    closeInstanceAdmissionLocked(inst);
     inst.active_control_ops += 1;
     return .{ .progress = .pending, .lease = .{ .inst = inst, .ptrs = switch (inst.engine_handles) {
         .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
@@ -329,7 +328,7 @@ pub fn claimOwnerDestroy(instance_id: i32, generation: u64) OwnerDestroyError!Ow
     inst.dispatch_mutex.lock();
     defer inst.dispatch_mutex.unlock();
     if (!inst.owner_destroy_requested) return .live;
-    if (inst.owner_destroy_draining or inst.active_control_ops != 0 or inst.active_dispatch_tasks != 0 or inst.js_teardown_in_progress) return .pending;
+    if (inst.owner_destroy_draining or inst.active_control_ops != 0 or inst.active_dispatch_tasks != 0 or inst.host_callback_depth != 0 or inst.js_teardown_in_progress) return .pending;
     inst.owner_destroy_draining = true;
     return .ready;
 }
@@ -387,6 +386,10 @@ fn beginControlPlaneInner(instance_id: i32, allow_teardown: bool) ?ControlLease 
     const inst = instances.get(instance_id) orelse return null;
     if (!allow_teardown and inst.teardown_pending) return null;
     inst.dispatch_mutex.lock();
+    if (inst.js_teardown_in_progress) {
+        inst.dispatch_mutex.unlock();
+        return null;
+    }
     inst.active_control_ops += 1;
     inst.dispatch_mutex.unlock();
     return .{
@@ -402,16 +405,30 @@ fn beginControlPlaneInner(instance_id: i32, allow_teardown: bool) ?ControlLease 
     };
 }
 
+/// Keep a closing instance registered while its teardown signals are delivered.
+pub fn beginTeardownSignals(instance_id: i32, generation: u64) ?ControlLease {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    if (inst.generation != generation or !inst.teardown_pending or inst.teardown_claimed) return null;
+    inst.dispatch_mutex.lock();
+    inst.active_control_ops += 1;
+    inst.dispatch_mutex.unlock();
+    return .{
+        .inst = inst,
+        .ptrs = switch (inst.engine_handles) {
+            .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
+            .packed_alt => |a| .{ .ctx = @ptrFromInt(0), .loop = inst.loop, .backend_tag = a.tag },
+        },
+    };
+}
+
 pub fn endControlPlane(inst: *EngineInstance) void {
     inst.dispatch_mutex.lock();
     std.debug.assert(inst.active_control_ops != 0);
     inst.active_control_ops -= 1;
     const last = inst.active_control_ops == 0;
-    // Escargot: if this last lease is dropped on the JS owner thread after
-    // teardown started, free the Context here *before* waking destroyRuntime.
-    // The crash test holds the reservation on the creator thread, drops it,
-    // then join()s the foreign destroyer — hopping delete after join starts
-    // would deadlock, and threadEnter on the destroyer is not enough.
+    // Escargot requires Context release on its creating thread. Keep teardown waiters blocked until owner-thread cleanup completes, including when cleanup must resume after an active eval, task, or reference operation unwinds.
     const owner_js = (comptime backend.isEscargotBackend(backend.active_backend)) and last and inst.teardown_pending and !inst.owner_destroy_requested and inst.js_owner_tid == std.Thread.getCurrentId() and !inst.js_teardown_done.load(.acquire);
     if (!owner_js) {
         inst.dispatch_wake.broadcast();
@@ -421,13 +438,36 @@ pub fn endControlPlane(inst: *EngineInstance) void {
     // Publish in-progress under the same lock as the decrement so a late waitForControlOps cannot observe ops==0 with cleanup not yet started (and must not observe in_progress==false before cleanup returns).
     inst.js_teardown_in_progress = true;
     inst.dispatch_mutex.unlock();
+    var cleanup_completed = false;
     defer {
-        inst.dispatch_mutex.lock();
+        if (cleanup_completed) {
+            inst.dispatch_mutex.lock();
+            inst.js_teardown_cleanup_active = false;
+            inst.js_teardown_in_progress = false;
+            inst.dispatch_wake.broadcast();
+            inst.dispatch_mutex.unlock();
+        }
+    }
+    cleanup_completed = @import("../engine.zig").finishOwnerThreadJsTeardown(inst.instance_id);
+}
+
+pub fn completeOwnerThreadJsTeardown(inst: *EngineInstance) void {
+    inst.dispatch_mutex.lock();
+    if (inst.js_teardown_in_progress) {
+        inst.js_teardown_cleanup_active = false;
         inst.js_teardown_in_progress = false;
         inst.dispatch_wake.broadcast();
-        inst.dispatch_mutex.unlock();
     }
-    @import("../engine.zig").finishOwnerThreadJsTeardown(inst.instance_id);
+    inst.dispatch_mutex.unlock();
+}
+
+pub fn isOwnerThreadCleanupActive(instance_id: i32) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    inst.dispatch_mutex.lock();
+    defer inst.dispatch_mutex.unlock();
+    return inst.js_teardown_cleanup_active and inst.js_owner_tid == std.Thread.getCurrentId();
 }
 
 /// Wait until control-plane leases admitted before teardown have completed, and until any owner JS cleanup started on last-lease drop has returned.
@@ -450,6 +490,36 @@ pub fn waitForControlOps(instance_id: i32) void {
     if (comptime @import("builtin").is_test) testing.markWaitReturnedIfHooked();
 }
 
+/// Record nested VM host callback entry without allocating after callback admission.
+pub fn beginHostCallback(instance_id: i32) void {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return;
+    inst.dispatch_mutex.lock();
+    defer inst.dispatch_mutex.unlock();
+    inst.host_callback_depth += 1;
+}
+
+pub fn endHostCallback(instance_id: i32) void {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return;
+    inst.dispatch_mutex.lock();
+    defer inst.dispatch_mutex.unlock();
+    std.debug.assert(inst.host_callback_depth != 0);
+    inst.host_callback_depth -= 1;
+    inst.dispatch_wake.broadcast();
+}
+
+pub fn isHostCallbackActive(instance_id: i32) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    inst.dispatch_mutex.lock();
+    defer inst.dispatch_mutex.unlock();
+    return inst.host_callback_depth != 0;
+}
+
 /// Return the EngineInstance pointer for the given id, or null if missing. The pointer is stable between insert and remove; callers that need to mutate shared state on the instance must use their own synchronisation (e.g. RefBookkeeping.mutex for the ref list).
 pub fn getInstance(instance_id: i32) ?*EngineInstance {
     mutex.lock();
@@ -459,13 +529,83 @@ pub fn getInstance(instance_id: i32) ?*EngineInstance {
 
 /// Block new public JS entries while teardown finishes and preserves runtime state for any admitted work.
 pub fn markTeardownPending(instance_id: i32) void {
+    _ = closeAdmissionAndGetGeneration(instance_id);
+}
+
+pub fn closeAdmissionAndGetGeneration(instance_id: i32) ?u64 {
     mutex.lock();
     defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return;
-    // Admission readers hold the registry mutex; owner lease release reads this flag under dispatch_mutex. Writers hold both in registry-to-dispatch order.
+    const inst = instances.get(instance_id) orelse return null;
+    closeInstanceAdmission(inst);
+    return inst.generation;
+}
+
+pub const LegacyDestroyAdmission = struct { generation: u64, owner_requested: bool };
+pub const LegacyDestroyAdmissionError = error{ StaleGeneration, OwnerDrainRequested };
+
+/// Close admission for legacy teardown atomically with any creator-drain request.
+pub fn beginLegacyDestroy(instance_id: i32) ?LegacyDestroyAdmission {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    if (inst.owner_destroy_requested) return .{ .generation = inst.generation, .owner_requested = true };
+    if (inst.teardown_generation == 0) inst.teardown_generation = inst.generation;
+    closeInstanceAdmission(inst);
+    return .{ .generation = inst.generation, .owner_requested = false };
+}
+
+/// Close admission for one generation unless creator-drain already owns its teardown.
+pub fn beginLegacyDestroyForGeneration(instance_id: i32, generation: u64) LegacyDestroyAdmissionError!void {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return error.StaleGeneration;
+    if (inst.generation != generation) return error.StaleGeneration;
+    if (inst.owner_destroy_requested and
+        !(inst.owner_destroy_draining and owner_incarnation != 0 and
+            inst.js_owner_incarnation == owner_incarnation and inst.js_owner_tid == std.Thread.getCurrentId()))
+    {
+        return error.OwnerDrainRequested;
+    }
+    if (inst.teardown_generation != 0 and inst.teardown_generation != generation) return error.StaleGeneration;
+    inst.teardown_generation = generation;
+    closeInstanceAdmission(inst);
+}
+
+/// Claim the final runtime teardown for one published instance generation.
+pub fn claimTeardown(instance_id: i32, expected_generation: ?u64) ?*EngineInstance {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    if (expected_generation) |generation| if (inst.generation != generation) return null;
+    if (inst.teardown_owner_claimed or inst.teardown_claimed) return null;
+    inst.teardown_claimed = true;
+    closeInstanceAdmission(inst);
+    return inst;
+}
+
+/// Claim runtime release after the generation-scoped teardown owner has stopped admitted work.
+pub fn claimRuntimeTeardownForGeneration(instance_id: i32, generation: u64) ?*EngineInstance {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    if (inst.generation != generation or !inst.teardown_pending) return null;
+    if (inst.teardown_generation != generation or !inst.teardown_owner_claimed or inst.teardown_claimed) return null;
+    inst.teardown_claimed = true;
+    return inst;
+}
+
+fn closeInstanceAdmission(inst: *EngineInstance) void {
     inst.dispatch_mutex.lock();
-    defer inst.dispatch_mutex.unlock();
+    closeInstanceAdmissionLocked(inst);
+    inst.dispatch_mutex.unlock();
+}
+
+fn closeInstanceAdmissionLocked(inst: *EngineInstance) void {
     inst.teardown_pending = true;
+    inst.ref_bookkeeping.mutex.lock();
+    inst.ref_bookkeeping.admission_closed = true;
+    inst.ref_bookkeeping.wake.broadcast();
+    inst.ref_bookkeeping.mutex.unlock();
 }
 
 /// Checked by engine-thread admission both before and after it creates or retains its per-instance state. The instance-map mutex serializes this transition with teardown marking.
@@ -510,6 +650,7 @@ pub fn endDispatchTask(inst: *EngineInstance) void {
     inst.active_dispatch_tasks -= 1;
     inst.dispatch_wake.broadcast();
     inst.dispatch_mutex.unlock();
+    @import("../engine.zig").resumeOwnerThreadJsTeardown(inst.instance_id);
 }
 
 /// Wait until snapshots admitted before task closure have completed. The runtime stays in `instances` until this returns.

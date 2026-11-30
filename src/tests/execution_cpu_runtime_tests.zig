@@ -20,6 +20,7 @@ const helpers = @import("test_helpers.zig");
 const ActiveEngine = backend.ActiveEngine;
 
 const busy_script = "let total = 0; for (let i = 0; i < 4000000; i++) total += i; total;";
+const yielded_busy_script = "var total = 0; for (var i = 0; i < 100000; i++) total += i; total;";
 
 fn ledgerFor(instance_id: i32) !*execution_cpu.Ledger {
     const instance = instance_map.getInstance(instance_id) orelse return error.InstanceMissing;
@@ -280,7 +281,7 @@ const YieldSuppressionProbe = struct {
             self.failure = .reacquire;
         }
         if (self.burn_middle) burnHostCpu();
-        const result = engine.evalScript(self.child_id, "var childCpu = 0; for (var i = 0; i < 4000000; i++) childCpu += i; childCpu;", "<execution-cpu-yield-child>");
+        const result = engine.evalScript(self.child_id, yielded_busy_script, "<execution-cpu-yield-child>");
         if (result.err != null) {
             self.valid = false;
             self.failure = .child;

@@ -15,6 +15,8 @@ const promise = @import("../runtime/promise.zig");
 const helpers = @import("test_helpers.zig");
 const c_api = @import("../c_api.zig");
 const api_value = @import("../abi/api_value.zig");
+const value_api = @import("../value/root.zig");
+const runtime_control = @import("../runtime/runtime_control.zig");
 
 const max_events = 4;
 const max_reason = 96;
@@ -99,6 +101,30 @@ const LegacyInterruptAfterFirst = struct {
     }
 };
 
+const UnregisterOnRejection = struct {
+    count: u32 = 0,
+    handled: [max_events]bool = @splat(false),
+    reason: [max_events][max_reason]u8 = @splat(@as([max_reason]u8, @splat(0))),
+    reason_len: [max_events]u8 = @splat(0),
+
+    fn handler(instance_id: i32, is_handled: bool, reason_ptr: [*]const u8, reason_len: usize, userdata: ?*anyopaque) callconv(.c) void {
+        const self: *UnregisterOnRejection = @ptrCast(@alignCast(userdata orelse return));
+        if (self.count < max_events) {
+            const index = self.count;
+            self.handled[index] = is_handled;
+            const n = @min(reason_len, max_reason);
+            if (n > 0) @memcpy(self.reason[index][0..n], reason_ptr[0..n]);
+            self.reason_len[index] = @intCast(n);
+        }
+        self.count += 1;
+        _ = promise.setRejectionTracker(instance_id, null, null);
+    }
+
+    fn text(self: *const UnregisterOnRejection, index: usize) []const u8 {
+        return self.reason[index][0..self.reason_len[index]];
+    }
+};
+
 test "error observer: retains rejection handles and reports late handling" {
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
@@ -132,6 +158,41 @@ test "error observer: retains rejection handles and reports late handling" {
     try testing.expect(log.value != 0);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(log.promise));
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(log.value));
+}
+
+test "secondary QuickJS instance: observer and Inspector support boundaries" {
+    if (backend.active_backend != .jsc) return error.SkipZigTest;
+
+    var available: [8]c_api.BackendC = undefined;
+    const count = c_api.jsbay_available_backends(&available, available.len);
+    var exercised: usize = 0;
+    for (available[0..count]) |tag| {
+        const selected = backend.backendFromC(@backingInt(tag)) orelse return error.InvalidBackendTag;
+        if (!backend.isQuickJsApiBackend(selected)) continue;
+
+        const id = helpers.nextInstanceId();
+        var options = c_api.EngineCreateOptionsC{
+            .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
+            .backend = tag,
+        };
+        try testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
+        defer c_api.jsbay_engine_destroy(id);
+
+        var log = ErrorLog{};
+        try testing.expectEqual(@as(c_int, 7), c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log));
+        try helpers.evalOk(id, "Promise.reject({ marker: 17 })");
+        try testing.expectEqual(@as(u32, 0), log.count);
+
+        var bound_port: u16 = 0xA55A;
+        const started = c_api.jsbay_engine_inspector_start(id, 0, &bound_port);
+        if (started) c_api.jsbay_engine_inspector_stop(id);
+        try testing.expect(!started);
+        try testing.expectEqual(@as(u16, 0xA55A), bound_port);
+        try testing.expect(!c_api.jsbay_engine_inspector_start(id, 0, &bound_port));
+        try testing.expectEqual(@as(u16, 0xA55A), bound_port);
+        exercised += 1;
+    }
+    if (exercised == 0) return error.SkipZigTest;
 }
 
 test "error observer: same-turn catch stays quiet and unregister suppresses future reports" {
@@ -482,6 +543,10 @@ test "rejection: unhandled rejection is reported once, then handled" {
             try testing.expectEqual(@as(u32, 1), log.count);
             try testing.expect(!log.handled[0]);
             try testing.expect(std.mem.indexOf(u8, log.text(0), "oops") != null);
+
+            var extra_drains: u32 = 0;
+            while (extra_drains < 3) : (extra_drains += 1) engine.runEventLoopOnce(id);
+            try testing.expectEqual(@as(u32, 1), log.count);
 
             try helpers.evalOk(id, "globalThis.__rej.catch(function () {});");
             try testing.expectEqual(@as(u32, 2), log.count);

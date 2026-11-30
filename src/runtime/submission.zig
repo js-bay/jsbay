@@ -8,6 +8,7 @@ const engine_thread = @import("engine_thread.zig");
 const instance_map = @import("instance_map.zig");
 const runtime_control = @import("runtime_control.zig");
 const host_value = @import("../abi/host_value.zig");
+const c_api = @import("../c_api.zig");
 
 pub const Status = enum(c_int) {
     completed = 0,
@@ -17,7 +18,7 @@ pub const Status = enum(c_int) {
 
 pub const Callback = *const fn (i32, u64, Status, ?[*]const u8, usize, ?*anyopaque) callconv(.c) void;
 
-const Submission = struct {
+pub const Submission = struct {
     allocator: std.mem.Allocator,
     instance_id: i32,
     generation: u64,
@@ -30,7 +31,7 @@ const Submission = struct {
     seal_shutdown: bool = false,
     sealed: bool = false,
 
-    fn fromSourceWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) !*Submission {
+    pub fn fromSourceWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) !*Submission {
         const submission = try allocator.create(Submission);
         errdefer allocator.destroy(submission);
         const source_copy = try allocator.dupe(u8, source);
@@ -63,7 +64,7 @@ const Submission = struct {
         return submission;
     }
 
-    fn destroy(self: *Submission) void {
+    pub fn destroy(self: *Submission) void {
         if (self.source.len != 0) self.allocator.free(self.source);
         if (self.filename.len != 0) self.allocator.free(self.filename);
         if (self.error_message) |error_message| self.allocator.free(error_message);
@@ -75,7 +76,7 @@ fn data(ctx: ?*anyopaque) *Submission {
     return @ptrCast(@alignCast(ctx orelse unreachable));
 }
 
-fn canAdmit(ctx: ?*anyopaque) bool {
+pub fn canAdmit(ctx: ?*anyopaque) bool {
     return runtime_control.canSubmit(data(ctx).instance_id);
 }
 
@@ -84,7 +85,7 @@ fn sealAfterAdmission(ctx: ?*anyopaque) void {
     submission.sealed = runtime_control.sealShutdown(submission.instance_id);
 }
 
-fn runScript(ctx: ?*anyopaque) void {
+pub fn runScript(ctx: ?*anyopaque) void {
     const submission = data(ctx);
     if (runtime_control.shutdownStatus(submission.instance_id)) |shutdown| {
         if (shutdown.phase == .cancelled) {
@@ -92,7 +93,7 @@ fn runScript(ctx: ?*anyopaque) void {
             return;
         }
     }
-    const result = engine.evalScript(submission.instance_id, submission.source, submission.filename);
+    const result = engine.evalScriptWithOptions(submission.instance_id, submission.source, submission.filename, .{ .stringify_result = false });
     defer if (result.result) |value| std.heap.c_allocator.free(@constCast(value));
     defer if (result.err_is_heap) if (result.err) |message| std.heap.c_allocator.free(@constCast(message));
     if (result.err) |message| {
@@ -102,11 +103,11 @@ fn runScript(ctx: ?*anyopaque) void {
     }
 }
 
-fn cancel(ctx: ?*anyopaque) void {
+pub fn cancel(ctx: ?*anyopaque) void {
     data(ctx).status = .cancelled;
 }
 
-fn complete(ctx: ?*anyopaque) void {
+pub fn complete(ctx: ?*anyopaque) void {
     const submission = data(ctx);
     defer submission.destroy();
     if (runtime_control.shutdownStatus(submission.instance_id)) |shutdown| {
@@ -151,7 +152,7 @@ fn submit(submission: *Submission, run: *const fn (?*anyopaque) void) bool {
 
 fn runFence(_: ?*anyopaque) void {}
 
-fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
+pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
     const bytes = std.math.add(usize, source.len, filename.len) catch return false;
     if (!runtime_control.canSubmit(instance_id)) return false;
     const token: dispatch.InstanceToken = .{ .instance_id = instance_id, .generation = generation };
@@ -321,6 +322,72 @@ test "submission: exception completes before a following fence" {
     try testing.expectEqual(@as(usize, 2), probe.calls);
     try testing.expectEqual(Status.exception, probe.statuses[0]);
     try testing.expectEqual(Status.completed, probe.statuses[1]);
+}
+
+test "submission: discards successful object results without invoking toJSON" {
+    const instance_id: i32 = 58_313;
+    try testing.expect(engine.create(instance_id, .{}));
+    defer engine.destroy(instance_id);
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    const CallbackProbe = struct {
+        calls: usize = 0,
+        status: Status = .cancelled,
+
+        fn record(_: i32, _: u64, status: Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
+            self.calls += 1;
+            self.status = status;
+        }
+    };
+    var probe = CallbackProbe{};
+    const source = "globalThis.__submission_json_count = 0; globalThis.__submission_checkpoint = 0; queueMicrotask(() => { __submission_checkpoint = 1; }); ({ toJSON() { __submission_json_count += 1; return 1; } })";
+    try testing.expect(postScript(instance_id, token.generation, source, "<submission-result>", CallbackProbe.record, @ptrCast(&probe)));
+    try testing.expect(dispatch.tickInstance(instance_id) >= 1);
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(Status.completed, probe.status);
+
+    const state = engine.evalScript(instance_id, "__submission_json_count + ':' + __submission_checkpoint", "<submission-result-check>");
+    defer if (state.result) |value| std.heap.c_allocator.free(@constCast(value));
+    try testing.expect(state.err == null);
+    try testing.expectEqualStrings("0:1", state.result.?);
+}
+
+test "submission: packed backend discards successful object results" {
+    if (!backend.multi_pack) return error.SkipZigTest;
+    var available: [8]c_api.BackendC = undefined;
+    const count = c_api.jsbay_available_backends(&available, available.len);
+    const primary = c_api.jsbay_library_backend();
+    var exercised: usize = 0;
+    for (available[0..count]) |tag| {
+        if (@backingInt(tag) == primary) continue;
+        const instance_id: i32 = 58_314 + @as(i32, @intCast(exercised));
+        var options = c_api.EngineCreateOptionsC{ .struct_size = @sizeOf(c_api.EngineCreateOptionsC), .backend = tag };
+        try testing.expect(c_api.jsbay_engine_create_with_options(instance_id, &options));
+        defer engine.destroy(instance_id);
+        const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+        const CallbackProbe = struct {
+            calls: usize = 0,
+            status: Status = .cancelled,
+
+            fn record(_: i32, _: u64, status: Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
+                self.calls += 1;
+                self.status = status;
+            }
+        };
+        var probe = CallbackProbe{};
+        const source = "globalThis.__submission_json_count = 0; globalThis.__submission_checkpoint = 0; queueMicrotask(() => { __submission_checkpoint = 1; }); ({ toJSON() { __submission_json_count += 1; return 1; } })";
+        try testing.expect(postScript(instance_id, token.generation, source, "<packed-submission-result>", CallbackProbe.record, @ptrCast(&probe)));
+        try testing.expect(dispatch.tickInstance(instance_id) >= 1);
+        try testing.expectEqual(@as(usize, 1), probe.calls);
+        try testing.expectEqual(Status.completed, probe.status);
+        const state = engine.evalScript(instance_id, "__submission_json_count + ':' + __submission_checkpoint", "<packed-submission-result-check>");
+        defer if (state.result) |value| std.heap.c_allocator.free(@constCast(value));
+        try testing.expect(state.err == null);
+        try testing.expectEqualStrings("0:1", state.result.?);
+        exercised += 1;
+    }
+    if (exercised == 0) return error.SkipZigTest;
 }
 
 test "submission: stale generation is rejected without a callback" {

@@ -9,18 +9,6 @@ const multi_pack = @import("multi_pack.zig");
 
 pub const Backend = backend.BackendType;
 
-fn erasePtr(p: anytype) usize {
-    const T = @TypeOf(p);
-    switch (@typeInfo(T)) {
-        .optional => {
-            const v = p orelse return 0;
-            return erasePtr(v);
-        },
-        .pointer => return @intFromPtr(p),
-        else => @compileError("erasePtr expects a pointer or optional pointer"),
-    }
-}
-
 fn restorePtr(comptime P: type, addr: usize) P {
     if (addr == 0) {
         switch (@typeInfo(P)) {
@@ -44,43 +32,12 @@ pub const Handles = struct {
     ctx_addr: usize,
 };
 
-fn createReal(comptime tag: Backend) ?Handles {
-    if (comptime !multi_pack.isPacked(tag)) return null;
-    const E = backend.Engine(tag);
-    const rt = E.newRuntime() orelse return null;
-    const ctx = E.newContext(rt) orelse {
-        E.freeRuntime(rt);
-        return null;
-    };
-    return .{
-        .runtime_addr = erasePtr(rt),
-        .ctx_addr = erasePtr(ctx),
-    };
-}
-
-/// Whether `createPacked` can instantiate `tag`.
-///
-/// `multi_pack.isPacked` / `packed_backend_bits` is set for any monomorphic `-Dbackend=`
-/// primary, including Hermes and Escargot. The instantiate loop below only admits packed
-/// QuickJS and JSC; spike tags always get null here. Tests that force a packed_alt for the
-/// primary must key off this predicate, not the raw packed bit, or they would skip real
-/// QuickJS/JSC proofs or fail on Hermes for a documented refusal.
-pub fn admitsPacked(tag: Backend) bool {
-    return switch (tag) {
-        .quickjs_ng, .quickjs, .jsc => multi_pack.isPacked(tag),
-        .escargot, .hermes => false,
-    };
-}
-
 pub fn createPacked(tag: Backend) ?Handles {
-    if (!admitsPacked(tag)) return null;
-    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
-        if (cand == tag) {
-            if (comptime multi_pack.isPacked(cand)) return createReal(cand);
-            return null;
-        }
-    }
-    return null;
+    const instance = multi_pack.createWithBackend(tag) orelse return null;
+    return .{
+        .runtime_addr = instance.runtime_addr,
+        .ctx_addr = instance.ctx_addr,
+    };
 }
 
 pub fn finishCreate(tag: Backend, handles: Handles, instance_id: i32, max_stack_size: usize) void {
@@ -265,6 +222,20 @@ pub fn evalPacked(tag: Backend, handles: Handles, script: []const u8, filename: 
                 const E = backend.Engine(cand);
                 const ctx = restorePtr(E.Context, handles.ctx_addr);
                 return E.eval(ctx, script, filename);
+            }
+            return .{ .result = null, .err = "backend not packed", .err_is_heap = false };
+        }
+    }
+    return .{ .result = null, .err = "unknown backend", .err_is_heap = false };
+}
+
+pub fn evalPackedDiscardingResult(tag: Backend, handles: Handles, script: []const u8, filename: []const u8) types.EvalResult {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
+        if (cand == tag) {
+            if (comptime multi_pack.isPacked(cand)) {
+                const E = backend.Engine(cand);
+                const ctx = restorePtr(E.Context, handles.ctx_addr);
+                return E.evalDiscardingResult(ctx, script, filename);
             }
             return .{ .result = null, .err = "backend not packed", .err_is_heap = false };
         }

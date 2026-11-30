@@ -63,7 +63,15 @@ pub fn readUntilEof(alloc: std.mem.Allocator, stream: TestStream, out: *std.Arra
 }
 
 pub fn readHttpHeaders(alloc: std.mem.Allocator, stream: TestStream) ![]u8 {
-    return readHttpHeadersImpl(alloc, stream, null);
+    return readHttpHeadersWithTimeout(alloc, stream, 5_000);
+}
+
+pub fn readHttpHeadersWithTimeout(alloc: std.mem.Allocator, stream: TestStream, timeout_ms: u64) ![]u8 {
+    const deadline = io.monotonicMilliseconds() + @as(i64, @intCast(timeout_ms));
+    return readHttpHeadersUntil(alloc, stream, deadline) catch |err| switch (err) {
+        error.HeaderTimeout => error.HttpHeadersTimeout,
+        else => err,
+    };
 }
 
 /// SO_RCVTIMEO is a polling interval, not the complete HTTP upgrade budget.
@@ -71,19 +79,18 @@ pub fn readHttpHeadersUntil(alloc: std.mem.Allocator, stream: TestStream, deadli
     return readHttpHeadersImpl(alloc, stream, deadline);
 }
 
-fn readHttpHeadersImpl(alloc: std.mem.Allocator, stream: TestStream, deadline: ?i64) ![]u8 {
+fn readHttpHeadersImpl(alloc: std.mem.Allocator, stream: TestStream, deadline: i64) ![]u8 {
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(alloc);
     var buf: [1]u8 = undefined;
     while (true) {
-        if (deadline) |end| {
-            const remaining = end - io.monotonicMilliseconds();
-            if (remaining <= 0) return error.HeaderTimeout;
-            var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, @intCast(@min(remaining, 50))) == 0) continue;
-        }
+        const remaining = deadline - io.monotonicMilliseconds();
+        if (remaining <= 0) return error.HeaderTimeout;
+        // Poll first so a failed SO_RCVTIMEO setup cannot leave this helper blocked past its deadline.
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, @intCast(@min(remaining, std.math.maxInt(i32)))) == 0) continue;
         const n = stream.read(&buf) catch |err| switch (err) {
-            error.WouldBlock => if (deadline != null) continue else return err,
+            error.WouldBlock => continue,
             else => return err,
         };
         if (n == 0) return error.EndOfStream;
@@ -223,14 +230,14 @@ pub const FrameReader = struct {
 };
 
 pub fn doWsHandshake(alloc: std.mem.Allocator, stream: TestStream, target_id: []const u8) !void {
-    return doWsHandshakeImpl(alloc, stream, target_id, null);
+    return doWsHandshakeImpl(alloc, stream, target_id, io.monotonicMilliseconds() + 5_000);
 }
 
 pub fn doWsHandshakeUntil(alloc: std.mem.Allocator, stream: TestStream, target_id: []const u8, deadline: i64) !void {
     return doWsHandshakeImpl(alloc, stream, target_id, deadline);
 }
 
-fn doWsHandshakeImpl(alloc: std.mem.Allocator, stream: TestStream, target_id: []const u8, deadline: ?i64) !void {
+fn doWsHandshakeImpl(alloc: std.mem.Allocator, stream: TestStream, target_id: []const u8, deadline: i64) !void {
     const req = try std.fmt.allocPrint(
         alloc,
         "GET /{s} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
@@ -239,7 +246,7 @@ fn doWsHandshakeImpl(alloc: std.mem.Allocator, stream: TestStream, target_id: []
     defer alloc.free(req);
     try stream.writeAll(req);
 
-    const hdrs = try readHttpHeadersImpl(alloc, stream, deadline);
+    const hdrs = try readHttpHeadersUntil(alloc, stream, deadline);
     defer alloc.free(hdrs);
     try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 101"));
 }
@@ -258,15 +265,12 @@ fn headerTestPair() ![2]TestStream {
     return .{ .{ .handle = fds[0] }, .{ .handle = fds[1] } };
 }
 
-test "wire: HTTP legacy reader exposes the exact polling negative control" {
-    for ([_][]const u8{ "", "HTTP/1.1 101" }) |prefix| {
-        const pair = try headerTestPair();
-        defer pair[0].close();
-        defer pair[1].close();
-        try pair[1].writeAll(prefix);
-        // No writer exists: this negative control cannot race an arbitrary sleep.
-        try testing.expectError(error.WouldBlock, readHttpHeaders(testing.allocator, pair[0]));
-    }
+test "wire: HTTP header reader times out after its budget" {
+    const pair = try headerTestPair();
+    defer pair[0].close();
+    defer pair[1].close();
+    try pair[1].writeAll("HTTP/1.1 101");
+    try testing.expectError(error.HttpHeadersTimeout, readHttpHeadersWithTimeout(testing.allocator, pair[0], 40));
 }
 
 test "wire: HTTP upgrade retains first-byte and partial-header polls" {
