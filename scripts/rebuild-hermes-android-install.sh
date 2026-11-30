@@ -17,7 +17,7 @@ for name in hermes-drain-microtasks-hint.patch hermes-cdp-frame-url.patch hermes
     fi
 done
 JSBAY_HERMES_PROMISE_TRACKER_PATCH="$ROOT/vendor/hermes-promise-tracker-source.patch" \
-    sh "$SRC/utils/gen-promise-internal-bc.sh"
+    bash "$SRC/utils/gen-promise-internal-bc.sh"
 cmake -S "$SRC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=x86_64 -DANDROID_PLATFORM="android-$API" \

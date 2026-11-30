@@ -41,7 +41,7 @@ apply_hermes_patch "$ROOT/vendor/hermes-cdp-cancel-pending.patch" "Hermes pendin
 apply_hermes_patch "$ROOT/vendor/hermes-debugger-step-out.patch" "Hermes return breakpoint restoration"
 apply_hermes_patch "$ROOT/vendor/hermes-promise-generator-hook.patch" "Hermes Promise generator hook"
 JSBAY_HERMES_PROMISE_TRACKER_PATCH="$ROOT/vendor/hermes-promise-tracker-source.patch" \
-  sh "$SRC/utils/gen-promise-internal-bc.sh"
+  bash "$SRC/utils/gen-promise-internal-bc.sh"
 source "$ROOT/scripts/hermes-cmake-linker-flags.sh"
 CMAKE_EXE_LINKER_FLAGS="$(hermes_cmake_exe_linker_flags_for_build "$BUILD_OS" "$ICU/lib" "$BUILD/CMakeCache.txt" "${LDFLAGS:-}")"
 ICU_LINK_FLAGS=""
