@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
-import { analyzeZigSources, filterCoberturaInlineTests } from '../../scripts/quality/zig-inline-test-coverage.mjs'
+import { analyzeZigSources, filterCoberturaInlineTests, filterMultipleCoberturaInlineTests } from '../../scripts/quality/zig-inline-test-coverage.mjs'
 
 const xml = `<coverage line-rate="1" lines-covered="5" lines-valid="5"><packages><package name="bytecode_cache" line-rate="1" lines-covered="5" lines-valid="5"><classes><class filename="bytecode_cache/src/root.zig" line-rate="1" lines-covered="5" lines-valid="5"><lines><line number="1" hits="1"/><line number="2" hits="1"/><line number="3" hits="0"/><line number="4" hits="1"/><line number="5" hits="0"/></lines></class></classes></package></packages></coverage>`
 
@@ -81,4 +81,15 @@ test('keeps in-memory AST probes outside the repository during concurrent packag
 
   assert.ok(relative(resolve('.'), probePath).startsWith('..'), `AST probe must stay outside the package root: ${probePath}`)
   assert.deepEqual([...analyzed.get('fixture.zig').lines], [1])
+})
+
+test('validates test-class paths before filtering them through either report entry point', () => {
+  const unsafeTestClass = '<coverage lines-valid="1" lines-covered="1"><class filename="../tests/escape.zig" lines-valid="1" lines-covered="1"><lines><line number="1" hits="1"/></lines></class></coverage>'
+
+  assert.throws(() => filterCoberturaInlineTests(unsafeTestClass, new Map()), /Unsafe Cobertura source path: \.\.\/tests\/escape\.zig/)
+  assert.throws(() => filterMultipleCoberturaInlineTests([unsafeTestClass], resolve('libs')), /Unsafe Cobertura source path: \.\.\/tests\/escape\.zig/)
+
+  const ordinarySupport = '<coverage lines-valid="1" lines-covered="1"><class filename="zev/src/platform_support.zig" lines-valid="1" lines-covered="1"><lines><line number="1" hits="1"/></lines></class></coverage>'
+  const preserved = filterCoberturaInlineTests(ordinarySupport, new Map([['zev/src/platform_support.zig', new Set()]]))
+  assert.match(preserved, /filename="zev\/src\/platform_support\.zig"/)
 })
