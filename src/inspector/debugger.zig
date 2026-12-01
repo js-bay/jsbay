@@ -8,6 +8,7 @@ const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
 const io = @import("../platform/io.zig");
 const sync = @import("zev");
+const debugger_gate = @import("debugger_gate.zig");
 
 pub const PauseReason = enum { breakpoint, step, exception, other };
 
@@ -68,6 +69,11 @@ const Binding = struct {
     skip_all_pauses: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     breakpoints_active: std.atomic.Value(u8) = std.atomic.Value(u8).init(1),
     breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    resolved_breakpoint_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    has_unbound_fallback: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    has_pre_collector_bytecode: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    script_breakpoint_mask: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
+    script_retained_mask: [4]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0), .init(0) },
     break_requested: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     stepping_or_skip_pending: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
     exception_mode: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
@@ -142,6 +148,7 @@ test "debugger: an idle enabled binding has no location work" {
     var binding: Binding = .{ .instance_id = -1, .runtime = null };
     try std.testing.expect(!hasPendingLocationWork(&binding));
     binding.breakpoint_count.store(1, .seq_cst);
+    binding.resolved_breakpoint_count.store(1, .seq_cst);
     try std.testing.expect(hasPendingLocationWork(&binding));
     binding.breakpoints_active.store(0, .seq_cst);
     try std.testing.expect(!hasPendingLocationWork(&binding));
@@ -155,25 +162,42 @@ test "debugger: an idle enabled binding has no location work" {
 fn hasPendingLocationWork(binding: *const Binding) bool {
     if (binding.break_requested.load(.seq_cst) != 0) return true;
     if (binding.stepping_or_skip_pending.load(.seq_cst) != 0) return true;
-    return binding.breakpoints_active.load(.seq_cst) != 0 and binding.breakpoint_count.load(.seq_cst) != 0;
+    return binding.breakpoints_active.load(.seq_cst) != 0 and binding.resolved_breakpoint_count.load(.seq_cst) != 0;
 }
 
-fn locationWorkPredicate(opaque_ptr: ?*anyopaque) callconv(.c) c_int {
+fn scriptHasBreakpoint(binding: *const Binding, script_id: u32) bool {
+    const resolved = binding.resolved_breakpoint_count.load(.monotonic);
+    if (resolved == 0) return false;
+    if (script_id < 256) {
+        const word_idx = script_id / 64;
+        const bp_word = binding.script_breakpoint_mask[word_idx].load(.monotonic);
+        const ret_word = binding.script_retained_mask[word_idx].load(.monotonic);
+        return debugger_gate.scriptHasWordBreakpoint(resolved, binding.has_unbound_fallback.load(.monotonic) != 0, bp_word, ret_word, script_id);
+    }
+    return binding.has_unbound_fallback.load(.monotonic) != 0;
+}
+
+fn locationWorkPredicate(opaque_ptr: ?*anyopaque, script_tag: u64) callconv(.c) c_int {
     const binding: *Binding = @ptrCast(@alignCast(opaque_ptr orelse return 0));
     if (binding.alive.load(.seq_cst) == 0) return 0;
     if (binding.skip_all_pauses.load(.seq_cst) != 0) return 0;
     if (binding.suppress.load(.seq_cst) != 0) return 0;
     if (binding.exception_hold.load(.seq_cst) != 0) return 1;
-    // Exception pauses depend on source transitions to suppress repeated throw notifications.
-    if (binding.exception_mode.load(.seq_cst) != @backingInt(ExceptionPause.none)) return 1;
-    return @intFromBool(hasPendingLocationWork(binding));
+    if (binding.break_requested.load(.seq_cst) != 0) return 1;
+    if (binding.stepping_or_skip_pending.load(.seq_cst) != 0) return 1;
+    if (binding.breakpoints_active.load(.seq_cst) == 0) return 0;
+    if (binding.resolved_breakpoint_count.load(.seq_cst) == 0) return 0;
+    if (script_tag <= std.math.maxInt(u32)) {
+        if (!scriptHasBreakpoint(binding, @intCast(script_tag))) return 0;
+    }
+    return 1;
 }
 
 test "debugger: suppressed evaluation preserves the pending exception pause" {
     var binding: Binding = .{ .instance_id = -1, .runtime = null };
     binding.exception_hold.store(1, .seq_cst);
     binding.suppress.store(1, .seq_cst);
-    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding));
+    try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 0));
     locationTrampoline(null, null, 1, 1, 0, 0, &binding);
     try std.testing.expectEqual(@as(u8, 1), binding.exception_hold.load(.seq_cst));
 }
@@ -232,6 +256,7 @@ pub fn attachSourceCollector(instance_id: i32, runtime: *anyopaque) bool {
         defer existing.mutex.unlock();
         if (existing.abandoned) return false;
         existing.runtime = runtime;
+        existing.has_pre_collector_bytecode.store(1, .seq_cst);
         existing.source_collection_owned.store(true, .seq_cst);
         armSource(existing);
         return existing.source_armed.load(.seq_cst);
@@ -241,6 +266,7 @@ pub fn attachSourceCollector(instance_id: i32, runtime: *anyopaque) bool {
         .instance_id = instance_id,
         .runtime = runtime,
         .alive = std.atomic.Value(u8).init(0),
+        .has_pre_collector_bytecode = std.atomic.Value(u8).init(1),
     };
     map.put(instance_id, binding) catch {
         destroyBinding(binding);
@@ -342,7 +368,10 @@ pub fn stopCollector(instance_id: i32) void {
 
 pub fn setBreakpointsActive(instance_id: i32, active: bool) void {
     const binding = lookup(instance_id) orelse return;
+    binding.mutex.lock();
+    defer binding.mutex.unlock();
     binding.breakpoints_active.store(if (active) 1 else 0, .seq_cst);
+    refreshResolvedBreakpointsLocked(binding);
 }
 
 pub fn setSkipAllPauses(instance_id: i32, skip: bool) void {
@@ -430,6 +459,7 @@ pub fn setBreakpointEx(
         return 0;
     };
     _ = binding.breakpoint_count.fetchAdd(1, .seq_cst);
+    refreshResolvedBreakpointsLocked(binding);
     binding.mutex.unlock();
     return id;
 }
@@ -464,6 +494,7 @@ pub fn removeBreakpoint(instance_id: i32, id: u32) bool {
         if (bp.condition.len > 0) std.heap.c_allocator.free(bp.condition);
         _ = binding.breakpoints.swapRemove(i);
         _ = binding.breakpoint_count.fetchSub(1, .seq_cst);
+        refreshResolvedBreakpointsLocked(binding);
         return true;
     }
     return false;
@@ -515,6 +546,7 @@ fn registerScript(instance_id: i32, url: []const u8, source: []const u8) u32 {
     const prepared = source_journal.prepare(url, source);
     binding.mutex.lock();
     const registration = binding.journal.registerLocked(prepared);
+    refreshResolvedBreakpointsLocked(binding);
     binding.mutex.unlock();
     if (registration.published) |info| {
         defer freeScriptInfo(info);
@@ -978,7 +1010,7 @@ fn armExecution(binding: *Binding) void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         qjs.JS_SetLocationHandler(@ptrCast(rt), @ptrCast(&locationTrampoline), binding);
         qjs.JS_SetExceptionHandler(@ptrCast(rt), @ptrCast(&exceptionTrampoline), binding);
-        qjs.jsbay_qjs_set_location_work_predicate(@ptrCast(rt), @ptrCast(&locationWorkPredicate));
+        qjs.jsbay_qjs_set_location_work_predicate(@ptrCast(rt), &locationWorkPredicate);
         qjs.jsbay_qjs_set_exception_work_predicate(@ptrCast(rt), @ptrCast(&exceptionWorkPredicate));
         qjs.JS_SetDebuggerHandler(@ptrCast(rt), @ptrCast(&debuggerTrampoline), binding);
     }
@@ -1157,8 +1189,7 @@ fn scriptByUrlLocked(binding: *Binding, url: []const u8) ?Script {
 }
 
 fn urlPatternMatch(bp: Breakpoint, url: []const u8) bool {
-    if (bp.url_is_regex) return regexSearch(bp.url, url);
-    return std.mem.eql(u8, bp.url, url);
+    return debugger_gate.urlPatternMatch(bp, url);
 }
 
 fn isBlackboxed(binding: *Binding, url: []const u8) bool {
@@ -1209,7 +1240,7 @@ fn freeBlackboxPatternCopies(allocator: std.mem.Allocator, copies: *std.ArrayLis
 
 fn matchesBlackboxPatterns(patterns: []const []u8, url: []const u8) bool {
     for (patterns) |pat| {
-        if (regexSearch(pat, url)) return true;
+        if (debugger_gate.regexSearch(pat, url)) return true;
     }
     return false;
 }
@@ -1291,6 +1322,27 @@ fn resolveBreakpoint(script: Script, bp: Breakpoint) ?struct { line: i32, column
     return .{ .line = bp.line, .column = column };
 }
 
+fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
+    var out_bp_mask: [4]u64 = undefined;
+    var out_ret_mask: [4]u64 = undefined;
+    const res = debugger_gate.refreshResolvedBreakpoints(
+        binding.breakpoints_active.load(.seq_cst) != 0,
+        binding.breakpoints.items,
+        binding.journal.scripts.items,
+        binding.journal.next_script_id,
+        binding.has_pre_collector_bytecode.load(.seq_cst) != 0,
+        resolveBreakpoint,
+        &out_bp_mask,
+        &out_ret_mask,
+    );
+    for (0..4) |i| {
+        binding.script_breakpoint_mask[i].store(out_bp_mask[i], .seq_cst);
+        binding.script_retained_mask[i].store(out_ret_mask[i], .seq_cst);
+    }
+    binding.has_unbound_fallback.store(if (res.has_unbound_fallback) 1 else 0, .seq_cst);
+    binding.resolved_breakpoint_count.store(res.total_resolved, .seq_cst);
+}
+
 fn columnOnLine(line_text: []const u8, requested: i32) ?i32 {
     var col: i32 = 0;
     for (line_text) |byte| {
@@ -1298,68 +1350,6 @@ fn columnOnLine(line_text: []const u8, requested: i32) ?i32 {
         col += 1;
     }
     return null;
-}
-
-const Atom = struct { any: bool, ch: u8, rest: []const u8 };
-
-fn nextAtom(pat: []const u8) ?Atom {
-    if (pat.len == 0) return null;
-    if (pat[0] == '\\' and pat.len >= 2) return .{ .any = false, .ch = pat[1], .rest = pat[2..] };
-    if (pat[0] == '.') return .{ .any = true, .ch = 0, .rest = pat[1..] };
-    return .{ .any = false, .ch = pat[0], .rest = pat[1..] };
-}
-
-fn atomMatches(atom: Atom, text: []const u8) bool {
-    if (text.len == 0) return false;
-    return atom.any or text[0] == atom.ch;
-}
-
-fn regexSearch(pattern: []const u8, text: []const u8) bool {
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i <= pattern.len) : (i += 1) {
-        const split = i == pattern.len or (pattern[i] == '|' and (i == 0 or pattern[i - 1] != '\\'));
-        if (!split) continue;
-        if (matchAlt(pattern[start..i], text)) return true;
-        start = i + 1;
-    }
-    return false;
-}
-
-fn matchAlt(pat: []const u8, text: []const u8) bool {
-    if (pat.len > 0 and pat[0] == '^') return matchHere(pat[1..], text);
-    var i: usize = 0;
-    while (true) : (i += 1) {
-        if (matchHere(pat, text[i..])) return true;
-        if (i == text.len) return false;
-    }
-}
-
-fn matchHere(pat: []const u8, text: []const u8) bool {
-    if (pat.len == 0) return true;
-    if (pat[0] == '$' and pat.len == 1) return text.len == 0;
-    const atom = nextAtom(pat) orelse return false;
-    if (atom.rest.len > 0 and atom.rest[0] == '*') return matchStar(atom, atom.rest[1..], text);
-    if (atom.rest.len > 0 and atom.rest[0] == '+') {
-        if (!atomMatches(atom, text)) return false;
-        return matchStar(atom, atom.rest[1..], text[1..]);
-    }
-    if (atom.rest.len > 0 and atom.rest[0] == '?') {
-        if (matchHere(atom.rest[1..], text)) return true;
-        if (!atomMatches(atom, text)) return false;
-        return matchHere(atom.rest[1..], text[1..]);
-    }
-    if (!atomMatches(atom, text)) return false;
-    return matchHere(atom.rest, text[1..]);
-}
-
-fn matchStar(atom: Atom, rest: []const u8, text: []const u8) bool {
-    var t = text;
-    while (true) {
-        if (matchHere(rest, t)) return true;
-        if (!atomMatches(atom, t)) return false;
-        t = t[1..];
-    }
 }
 
 /// Runs after a native compilation unit is complete but before it can execute. Returning the retained journal id makes the native bytecode tag stable for its lifetime; a failed allocation deliberately returns zero (unknown).
@@ -1397,6 +1387,7 @@ fn breakLocationTrampoline(
             binding.mutex.unlock();
             return;
         };
+        refreshResolvedBreakpointsLocked(binding);
         binding.mutex.unlock();
         if (break_locations_hook.load(.seq_cst)) |hook| hook(binding.instance_id, script_id);
         return;
