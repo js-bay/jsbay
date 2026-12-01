@@ -1,5 +1,5 @@
 # JS Bay CI — see docs/testing.md#ci for the matrix rationale.
-# PR jobs: linux (governance) / linux-coverage / linux-engine×2 / macos / macos-jsc-kcov-preflight / macos-ios (simulator smoke) / macos-android / windows.
+# PR jobs: linux (governance) / linux-coverage / linux-engine×2 / macos / macos-ios (simulator smoke) / macos-android / windows.
 # Modest splits only: isolate coverage tooling, peel iOS, and parallelize Linux backends; keep platform tests aggregated. Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
 name: CI
 
@@ -198,7 +198,6 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
-          cache-build: 'false'
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -736,35 +735,6 @@ jobs:
           if command -v dotnet >/dev/null 2>&1; then
             dotnet build-server shutdown
           fi
-
-  macos-jsc-kcov-preflight:
-    name: JSC kcov preflight (${{ matrix.runner }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, macos-26]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-        with:
-          version: 0.17.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-
-      - name: Install kcov
-        run: if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
-
-      - name: Probe Zig test compilation and kcov
-        timeout-minutes: 5
-        run: bash tests/ci/jsc-kcov-preflight.sh
 
   macos-ios:
     name: macos-ios
