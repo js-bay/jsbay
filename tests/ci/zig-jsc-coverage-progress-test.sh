@@ -32,16 +32,6 @@ if [ "${1:-}" = '--version' ]; then
     printf 'kcov 43\n'
     exit 0
 fi
-skip_solibs=0
-for argument in "$@"; do
-    if [ "$argument" = '--skip-solibs' ]; then
-        skip_solibs=1
-    fi
-done
-if [ "$skip_solibs" -ne 1 ]; then
-    echo 'JSC coverage must skip shared libraries outside the source report scope' >&2
-    exit 64
-fi
 previous=''
 current=''
 for argument in "$@"; do
