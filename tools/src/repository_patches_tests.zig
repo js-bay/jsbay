@@ -23,6 +23,20 @@ test "patch engine argument count matches the backend patch list" {
     try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(&quickjs_args, true));
 }
 
+test "upstream regression patch lists satisfy the patch command" {
+    const source = try Dir.cwd().readFileAlloc(std.testing.io, "build.zig", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(source);
+    inline for (.{ .{ "fn preparePatchedQuickJs(", false }, .{ "fn preparePatchedQuickJsNg(", true } }) |entry| {
+        const start = std.mem.indexOf(u8, source, entry[0]) orelse return error.MissingPatchList;
+        const end = std.mem.indexOfPos(u8, source, start, "\n}") orelse return error.MissingPatchList;
+        const count = std.mem.count(u8, source[start..end], ".patch\"");
+        const args = try std.testing.allocator.alloc([]const u8, count + 2);
+        defer std.testing.allocator.free(args);
+        @memset(args, "argument");
+        try repository.validatePatchEngineArgs(args, entry[1]);
+    }
+}
+
 test "Hermes frame URL patch applies once and reverse detection succeeds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
