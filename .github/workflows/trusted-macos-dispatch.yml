@@ -8,9 +8,10 @@ on:
     branches: [main]
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
   trusted_macos:
     if: vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true'
-    uses: js-bay/jsbay/.github/workflows/trusted-macos-runner.yml@a32f114fe9a9f2f582ff0f56abf8652edb4fdeb8
+    uses: js-bay/jsbay/.github/workflows/trusted-macos-runner.yml@2df78447c2ba1837d0d8976c7781bc357065346a
