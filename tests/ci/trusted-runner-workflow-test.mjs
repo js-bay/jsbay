@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 const loadWorkflow = () => JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', 'puts JSON.generate(YAML.load_file(ARGV.fetch(0)))', '.github/workflows/trusted-macos-runner.yml'], { encoding: 'utf8' }))
@@ -32,5 +33,10 @@ test('the caller is opt-in and pins the reusable workflow to a commit', () => {
   const job = workflow.jobs.trusted_macos
   assert.equal(job.if, "vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true'")
   assert.match(job.uses, /^js-bay\/jsbay\/\.github\/workflows\/trusted-macos-runner\.yml@[a-f0-9]{40}$/)
+  const pinned = job.uses.split('@')[1]
+  const file = '.github/workflows/trusted-macos-runner.yml'
+  const committed = execFileSync('git', ['show', `${pinned}:${file}`], { encoding: 'utf8' })
+  const current = readFileSync(file, 'utf8')
+  assert.equal(committed, current)
   assert.deepEqual(workflow.permissions, { contents: 'read' })
 })
