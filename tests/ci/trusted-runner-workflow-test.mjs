@@ -6,7 +6,8 @@ const loadWorkflow = () => JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', 
 
 test('pull requests require the approval environment before entering the runner group', () => {
   const jobs = loadWorkflow().jobs
-  assert.equal(jobs.pull_request.if, "github.repository_id == '1438639108' && github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.sha != ''")
+  assert.equal(jobs.pull_request.if, "vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true' && github.repository_id == '1438639108' && github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.sha != ''")
+  assert.equal(jobs.pull_request.name, 'PR #${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }}')
   assert.equal(jobs.pull_request.environment, 'jsbay-runner-approval')
   assert.equal(jobs.pull_request['runs-on'].group, 'jsbay-trusted-macos-arm64')
   assert.equal(jobs.pull_request.steps[0].with.ref, '${{ github.event.pull_request.head.sha }}')
@@ -17,7 +18,7 @@ test('pull requests require the approval environment before entering the runner 
 test('automatic execution is restricted to main push events', () => {
   const workflow = loadWorkflow()
   const job = workflow.jobs.main
-  assert.equal(job.if, "github.repository_id == '1438639108' && github.event_name == 'push' && github.ref == 'refs/heads/main'")
+  assert.equal(job.if, "vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true' && github.repository_id == '1438639108' && github.event_name == 'push' && github.ref == 'refs/heads/main'")
   assert.equal(job['runs-on'].group, 'jsbay-trusted-macos-arm64')
   assert.equal(job.steps[0].with['allow-unsafe-pr-checkout'], undefined)
   assert.equal(job.steps[0].with.ref, '${{ github.sha }}')
