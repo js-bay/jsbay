@@ -1,0 +1,16 @@
+name: Optional trusted macOS runner
+run-name: "${{ github.event_name == 'pull_request' && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('Main: {0}', github.sha) }}"
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  trusted_macos:
+    if: vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true'
+    uses: js-bay/jsbay/.github/workflows/trusted-macos-runner.yml@06bdaab4415a28fec96d20c59156fe487d682557

@@ -25,3 +25,11 @@ test('automatic execution is restricted to main push events', () => {
   assert.deepEqual(Object.keys(workflow.true), ['workflow_call'])
   assert.deepEqual(workflow.permissions, { contents: 'read' })
 })
+
+test('the caller is opt-in and pins the reusable workflow to a commit', () => {
+  const workflow = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', 'puts JSON.generate(YAML.load_file(ARGV.fetch(0)))', '.github/workflows/trusted-macos-dispatch.yml'], { encoding: 'utf8' }))
+  const job = workflow.jobs.trusted_macos
+  assert.equal(job.if, "vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true'")
+  assert.match(job.uses, /^js-bay\/jsbay\/\.github\/workflows\/trusted-macos-runner\.yml@[a-f0-9]{40}$/)
+  assert.deepEqual(workflow.permissions, { contents: 'read' })
+})
