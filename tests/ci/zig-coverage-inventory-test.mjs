@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { buildCoverageInventory } from '../../scripts/quality/zig-coverage-inventory.mjs'
 
@@ -120,4 +121,27 @@ test('lists every first-party Zig source and keeps unreported files separate', (
   assert.deepEqual(result.scopes.examples.unreportedFiles, ['examples/embed.zig'])
   assert.deepEqual(result.scopes.tests.unreportedFiles, ['tests/a.zig'])
   assert.equal(result.totalFiles, paths.length)
+})
+
+test('classifies tracked build and package test-support sources from the actual Git file list', () => {
+  const tracked = spawnSync('git', ['ls-files', '-z', '--', '*.zig'], { encoding: 'buffer' })
+  assert.equal(tracked.status, 0, tracked.stderr.toString())
+  const paths = tracked.stdout.toString().split('\0').filter(Boolean)
+  assert.ok(paths.includes('build_support.zig'))
+  assert.ok(paths.includes('libs/zev/src/platform_test_main.zig'))
+  assert.ok(paths.includes('libs/inspector_transport/src/writer_test_support.zig'))
+
+  const result = buildCoverageInventory(paths)
+  assert.ok(result.scopes.root.unreportedFiles.includes('build_support.zig'))
+  assert.equal(result.scopes.root.files.find(file => file.path === 'build_support.zig')?.category, 'implementation')
+  for (const path of [
+    'libs/zev/src/platform_test_main.zig',
+    'libs/inspector_transport/src/writer_test_support.zig',
+  ]) {
+    const file = result.scopes.libs.files.find(candidate => candidate.path === path)
+    assert.equal(file?.category, 'test', path)
+  }
+
+  const ordinarySupport = buildCoverageInventory(['libs/zev/src/platform_support.zig'])
+  assert.equal(ordinarySupport.scopes.libs.files[0].category, 'implementation')
 })

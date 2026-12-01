@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { isTestZigSource, rootZigSources } from './zig-source-classification.mjs'
 
 const sourceScopes = ['bench', 'devtools', 'examples', 'libs', 'src', 'tests', 'tools', 'root']
 
@@ -14,12 +15,6 @@ function safeSourcePath(filename, scope) {
   if (parts.some(part => !part || part === '.' || part === '..')) return false
   if (scope === 'root') return parts.length === 1
   return true
-}
-
-function isTestFile(path) {
-  const parts = path.split('/')
-  const basename = parts.at(-1)
-  return parts.includes('tests') || /^(?:test.*|.*_tests?|tests)\.zig$/.test(basename)
 }
 
 function parseReport(xml, scope) {
@@ -56,10 +51,10 @@ export function buildCoverageInventory(trackedPaths, reports = []) {
     const parts = path.split('/')
     const scope = parts.length === 1 ? 'root' : parts[0]
     if (!sourceScopes.includes(scope)) throw new Error(`Unclassified first-party Zig source: ${path}`)
-    if (scope === 'root' && path !== 'build.zig') throw new Error(`Unclassified root-level Zig source: ${path}`)
+    if (scope === 'root' && !rootZigSources.has(path)) throw new Error(`Unclassified root-level Zig source: ${path}`)
     if (knownFiles.has(path)) throw new Error(`Tracked Zig source is listed more than once: ${path}`)
     knownFiles.add(path)
-    scopes[scope].push({ path, category: isTestFile(path) ? 'test' : 'implementation', status: 'unreported' })
+    scopes[scope].push({ path, category: isTestZigSource(path) ? 'test' : 'implementation', status: 'unreported' })
   }
 
   const reported = new Set()
@@ -90,7 +85,7 @@ export function buildCoverageInventory(trackedPaths, reports = []) {
       files,
     }
   }
-  const testFiles = tracked.filter(isTestFile)
+  const testFiles = tracked.filter(isTestZigSource)
   return {
     totalFiles: tracked.length,
     testFiles,

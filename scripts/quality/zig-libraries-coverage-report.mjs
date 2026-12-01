@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { isTestZigSource } from './zig-source-classification.mjs'
 
 const packageNames = new Set([
   'bytecode_cache',
@@ -21,12 +22,11 @@ const filenames = new Set()
 for (const [, source] of classes) {
   const filename = source.match(/\bfilename\s*=\s*(?:"([^"]*)"|'([^']*)')/)?.slice(1).find(Boolean) ?? ''
   const parts = filename.split('/')
-  const basename = parts.at(-1) ?? ''
   if (!filename || !filename.endsWith('.zig') || filename.startsWith('/') || filename.includes('\\') || parts.some(part => !part || part === '.' || part === '..')) {
     console.error('Library coverage report contains an unsafe source path')
     process.exit(1)
   }
-  if (basename.startsWith('test') || basename.endsWith('_tests.zig') || parts.includes('tests')) {
+  if (isTestZigSource(filename)) {
     console.error('Library coverage report includes test source: ' + filename)
     process.exit(1)
   }

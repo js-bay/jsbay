@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { isTestZigSource } from './zig-source-classification.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const libsRoot = realpathSync(resolve(root, 'libs'))
@@ -11,6 +12,12 @@ const libsRoot = realpathSync(resolve(root, 'libs'))
 function attributes(source) {
   return Object.fromEntries([...source.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)]
     .map(([, name, doubleQuoted, singleQuoted]) => [name, doubleQuoted ?? singleQuoted]))
+}
+
+function validateCoberturaSourcePath(filename) {
+  if (!/^[a-z0-9_/-]+\.zig$/.test(filename) || filename.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new Error(`Unsafe Cobertura source path: ${filename}`)
+  }
 }
 
 function setAttribute(source, name, value) {
@@ -100,6 +107,11 @@ export function filterCoberturaInlineTests(xml, astLinesByFile) {
   const filteredClasses = []
   for (const [, rawAttributes, body] of classes) {
     const filename = attributes(rawAttributes).filename ?? ''
+    validateCoberturaSourcePath(filename)
+    if (isTestZigSource(filename)) {
+      filteredClasses.push('')
+      continue
+    }
     const linesToExclude = astLinesByFile.get(filename)
     if (!linesToExclude) throw new Error(`AST result is missing source file ${filename}`)
     const lines = [...body.matchAll(/<lines\b[^>]*>[\s\S]*?<\/lines\s*>/g)].at(-1)
@@ -113,7 +125,7 @@ export function filterCoberturaInlineTests(xml, astLinesByFile) {
   }
 
   let classIndex = 0
-  let output = cleaned.replace(/<class\b[^>]*>[\s\S]*?<\/class\s*>/g, () => filteredClasses[classIndex++])
+  let output = cleaned.replace(/<class\b[^>]*>[\s\S]*?<\/class\s*>/g, () => filteredClasses[classIndex++] ?? '')
   output = replaceTagBlocks(output, 'package')
   const coverage = output.match(/<coverage\b([^>]*)>([\s\S]*?)<\/coverage\s*>/)
   if (!coverage) throw new Error('Cobertura report has no coverage root')
@@ -255,6 +267,8 @@ export function filterMultipleCoberturaInlineTests(reports, sourceRoot, zigBinar
   const unique = new Map()
   for (const block of classes) {
     const filename = attributes(block.match(/<class\b([^>]*)>/)?.[1] ?? '').filename ?? ''
+    validateCoberturaSourcePath(filename)
+    if (isTestZigSource(filename)) continue
     if (!unique.has(filename)) unique.set(filename, block)
   }
   const probe = `<coverage><packages><package><classes>${[...unique.values()].join('')}</classes></package></packages></coverage>`
@@ -264,12 +278,11 @@ export function filterMultipleCoberturaInlineTests(reports, sourceRoot, zigBinar
 
 function collectAstLines(xml, zigBinary, sourceRoot = libsRoot) {
   const classes = [...xml.matchAll(/<class\b([^>]*)>/g)]
-  const sourceFiles = classes.map(([, attrs]) => {
+  const sourceFiles = classes.flatMap(([, attrs]) => {
     const filename = attributes(attrs).filename ?? ''
-    if (!/^[a-z0-9_/-]+\.zig$/.test(filename) || filename.split('/').some(part => !part || part === '.' || part === '..')) {
-      throw new Error(`Unsafe Cobertura source path: ${filename}`)
-    }
-    return { filename, embedded: true, expression: `@embedFile(${JSON.stringify(relative(root, resolve(sourceRoot, filename)))})` }
+    validateCoberturaSourcePath(filename)
+    if (isTestZigSource(filename)) return []
+    return [{ filename, embedded: true, expression: `@embedFile(${JSON.stringify(relative(root, resolve(sourceRoot, filename)))})` }]
   })
   const filenames = sourceFiles.map(({ filename }) => filename)
   if (new Set(filenames).size !== filenames.length) throw new Error('Cobertura report contains duplicate source classes')
