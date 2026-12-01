@@ -17,8 +17,8 @@ const packages = [
   'zev',
 ]
 
-function buildLog(cache, roots = packages, hashes = packages.map((_, index) => index.toString(16).padStart(32, '0'))) {
-  const compilations = roots.map(name => 'info(verbose): zig test -Odebug -Mroot=libs/' + name + '/src/tests.zig --cache-dir ' + cache + ' --listen=-').join('\n')
+function buildLog(cache, roots = packages, hashes = packages.map((_, index) => index.toString(16).padStart(32, '0')), llvm = false) {
+  const compilations = roots.map(name => 'info(verbose): zig test -Odebug ' + (llvm ? '-fllvm ' : '') + '-Mroot=libs/' + name + '/src/tests.zig --cache-dir ' + cache + ' --listen=-').join('\n')
   const executions = hashes.map(hash => 'info(verbose): ' + cache + '/o/' + hash + '/test --cache-dir=' + cache + ' --seed=0x1 --listen=-').join('\n')
   return compilations + '\n' + executions + '\n'
 }
@@ -91,4 +91,21 @@ test('rejects a referenced executable absent from the fresh cache', () => {
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test('requires all nine package compile commands to select LLVM when requested', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'jsbay-package-targets-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const cache = resolve(join(directory, 'zig-cache'))
+  const hashes = packages.map((_, index) => index.toString(16).padStart(32, '0'))
+  for (const hash of hashes) {
+    const output = join(cache, 'o', hash)
+    mkdirSync(output, { recursive: true })
+    const binary = join(output, 'test')
+    writeFileSync(binary, '')
+    chmodSync(binary, 0o755)
+  }
+  assert.doesNotThrow(() => packageTestBinaries(buildLog(cache, packages, hashes, true), cache, { requireLlvm: true }))
+  const oneDefault = buildLog(cache, packages, hashes, true).replace('-fllvm -Mroot=libs/simd_utf/', '-Mroot=libs/simd_utf/')
+  assert.throws(() => packageTestBinaries(oneDefault, cache, { requireLlvm: true }), /LLVM backend/)
 })

@@ -13,16 +13,19 @@ const packageNames = [
   'zev',
 ]
 
-function packageTestBinaries(log, cacheDirectory) {
+function packageTestBinaries(log, cacheDirectory, { requireLlvm = false } = {}) {
   const cache = resolve(cacheDirectory)
   const expectedRoots = new Set(packageNames)
   const roots = []
+  const llvmFlags = []
   const binaries = []
   const executablePattern = /^info\(verbose\): (.+)\/o\/([a-f0-9]{32})\/test --cache-dir=(\S+) --seed=/
 
   for (const line of log.split(/\r?\n/)) {
     if (line.includes('zig test ') && line.includes('-Mroot=libs/')) {
-      for (const match of line.matchAll(/-Mroot=libs\/([^/]+)\/src\/tests\.zig(?=\s|$)/g)) {
+      const lineRoots = [...line.matchAll(/-Mroot=libs\/([^/]+)\/src\/tests\.zig(?=\s|$)/g)]
+      llvmFlags.push(...lineRoots.map(() => /(?:^|\s)-fllvm(?:\s|$)/.test(line)))
+      for (const match of lineRoots) {
         if (!expectedRoots.has(match[1])) throw new Error('unexpected package test root: ' + match[1])
         roots.push(match[1])
       }
@@ -39,6 +42,9 @@ function packageTestBinaries(log, cacheDirectory) {
 
   if (roots.length !== packageNames.length || new Set(roots).size !== packageNames.length || roots.some(name => !expectedRoots.has(name))) {
     throw new Error('expected all 9 package test roots exactly once; found ' + roots.join(', '))
+  }
+  if (requireLlvm && (llvmFlags.length !== packageNames.length || llvmFlags.some(enabled => !enabled))) {
+    throw new Error('all 9 package test roots must use the LLVM backend')
   }
 
   if (binaries.length !== packageNames.length || new Set(binaries).size !== packageNames.length) {
@@ -59,7 +65,8 @@ function packageTestBinaries(log, cacheDirectory) {
 export { packageTestBinaries }
 
 if (process.argv[1]?.endsWith('/zig-package-coverage-targets.mjs')) {
-  if (process.argv.length !== 4) throw new Error('Usage: zig-package-coverage-targets.mjs <build-log> <cache-directory>')
+  const requireLlvm = process.argv[4] === '--require-llvm'
+  if (process.argv.length !== (requireLlvm ? 5 : 4)) throw new Error('Usage: zig-package-coverage-targets.mjs <build-log> <cache-directory> [--require-llvm]')
   const [, , logPath, cacheDirectory] = process.argv
-  process.stdout.write(packageTestBinaries(readFileSync(logPath, 'utf8'), cacheDirectory).join('\n') + '\n')
+  process.stdout.write(packageTestBinaries(readFileSync(logPath, 'utf8'), cacheDirectory, { requireLlvm }).join('\n') + '\n')
 }

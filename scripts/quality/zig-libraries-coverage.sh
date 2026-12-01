@@ -23,11 +23,11 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/jsbay-libraries-coverage.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 
 cd "$root"
-if ! zig build --verbose test-packages --cache-dir "$work/zig-cache" > "$work/build.log" 2>&1; then
+if ! zig build --verbose test-packages -Dpackage-test-llvm=true --cache-dir "$work/zig-cache" > "$work/build.log" 2>&1; then
     cat "$work/build.log" >&2
     exit 2
 fi
-if ! node scripts/quality/zig-package-coverage-targets.mjs "$work/build.log" "$work/zig-cache" > "$work/binaries"; then
+if ! node scripts/quality/zig-package-coverage-targets.mjs "$work/build.log" "$work/zig-cache" --require-llvm > "$work/binaries"; then
     cat "$work/build.log" >&2
     exit 2
 fi

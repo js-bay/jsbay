@@ -211,7 +211,7 @@ jobs:
           node --test tests/ci/zig-coverage-merge-test.mjs
           node --test tests/ci/zig-coverage-aggregate-test.mjs
           node --test tests/ci/zig-coverage-inventory-test.mjs
-          node --test tests/ci/zig-package-coverage-targets-test.mjs tests/ci/zig-libraries-coverage-report-test.mjs tests/ci/zig-inline-test-coverage-test.mjs
+          node --test tests/ci/zig-package-coverage-targets-test.mjs tests/ci/zig-libraries-coverage-report-test.mjs tests/ci/zig-inline-test-coverage-test.mjs tests/ci/zig-package-test-helper-consumer-test.mjs
           if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
           bash scripts/quality/zig-coverage.sh "$RUNNER_TEMP/jsbay-coverage"
 
