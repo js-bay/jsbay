@@ -19,12 +19,15 @@ test "kcov records Zig test coverage" {
 }
 ZIG
 
-if ! zig test "$work/probe.zig" --cache-dir "$work/zig-cache" --global-cache-dir "$ZIG_GLOBAL_CACHE_DIR" -femit-bin="$work/probe" > "$work/compile.log" 2>&1; then
+echo 'JSC kcov preflight: compiling probe' >&2
+if ! zig test --test-no-exec "$work/probe.zig" --cache-dir "$work/zig-cache" --global-cache-dir "$ZIG_GLOBAL_CACHE_DIR" -femit-bin="$work/probe" > "$work/compile.log" 2>&1; then
     cat "$work/compile.log" >&2
     exit 1
 fi
+echo 'JSC kcov preflight: compilation complete' >&2
 
 mkdir -p "$work/kcov"
+echo 'JSC kcov preflight: starting kcov' >&2
 if ! kcov --include-path="$work/" "$work/kcov" "$work/probe" 2>&1 | tee "$work/tests.log"; then
     echo 'JSC kcov preflight collection failed' >&2
     exit 1
@@ -40,6 +43,7 @@ if [ "${#reports[@]}" -ne 1 ] || [ ! -s "${reports[0]}" ] || ! grep -Eq '<line[^
     exit 1
 fi
 
+echo 'JSC kcov preflight: test summary' >&2
 echo 'JSC kcov preflight passed:' >&2
 cat "$work/tests.json" >&2
 printf 'Cobertura probe report bytes: %s\n' "$(wc -c < "${reports[0]}" | tr -d ' ')" >&2

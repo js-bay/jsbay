@@ -1,5 +1,5 @@
 # JS Bay CI — see docs/testing.md#ci for the matrix rationale.
-# PR jobs: linux (governance) / linux-coverage / linux-engine×2 / macos / macos-15-jsc-coverage-diagnostic / macos-ios (simulator smoke) / macos-android / windows.
+# PR jobs: linux (governance) / linux-coverage / linux-engine×2 / macos / macos-jsc-kcov-preflight / macos-ios (simulator smoke) / macos-android / windows.
 # Modest splits only: isolate coverage tooling, peel iOS, and parallelize Linux backends; keep platform tests aggregated. Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
 name: CI
 
@@ -643,7 +643,6 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
-          bash tests/ci/jsc-kcov-preflight.sh
           bash scripts/quality/zig-jsc-coverage.sh "$RUNNER_TEMP/jsbay-jsc-coverage"
           echo "$GITHUB_SHA" > "$RUNNER_TEMP/jsbay-jsc-coverage/source-commit.txt"
 
@@ -738,15 +737,17 @@ jobs:
             dotnet build-server shutdown
           fi
 
-  macos-15-jsc-coverage-diagnostic:
-    name: macos-15 JSC coverage diagnostic
-    runs-on: macos-15
-    timeout-minutes: 45
+  macos-jsc-kcov-preflight:
+    name: JSC kcov preflight (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
@@ -758,23 +759,12 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Engine coverage (jsc)
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
-          bash scripts/quality/zig-jsc-coverage.sh "$RUNNER_TEMP/jsbay-jsc-coverage-macos-15"
-          echo "$GITHUB_SHA" > "$RUNNER_TEMP/jsbay-jsc-coverage-macos-15/source-commit.txt"
+      - name: Install kcov
+        run: if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
 
-      - name: Upload JSC coverage diagnostic
-        uses: actions/upload-artifact@v6
-        with:
-          name: jsc-engine-coverage-macos-15-diagnostic
-          path: |
-            ${{ runner.temp }}/jsbay-jsc-coverage-macos-15/jsc-coverage.cobertura.xml
-            ${{ runner.temp }}/jsbay-jsc-coverage-macos-15/jsc-tests.json
-            ${{ runner.temp }}/jsbay-jsc-coverage-macos-15/source-commit.txt
-          if-no-files-found: error
+      - name: Probe Zig test compilation and kcov
+        timeout-minutes: 5
+        run: bash tests/ci/jsc-kcov-preflight.sh
 
   macos-ios:
     name: macos-ios
