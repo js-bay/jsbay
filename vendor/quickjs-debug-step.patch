@@ -123,18 +123,20 @@ index efc19ae..823b81c 100644
  static JSStackFrame *js_debug_frame(JSContext *ctx, int index)
  {
      JSStackFrame *frame = ctx->rt->current_stack_frame;
-@@ -8355,6 +8417,10 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+@@ -8355,6 +8417,12 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
      int new_line_num, line_num, pc, v, ret, new_col_num, col_num;
      uint32_t val;
      unsigned int op;
++#if JSBAY_INSPECTOR
 +    const uint8_t *last_committed_p;
 +    uint32_t last_committed_pc;
 +    JSStackFrame *sf = (ctx && ctx->rt) ? ctx->rt->current_stack_frame : NULL;
 +    BOOL is_cur_sf = (sf && JS_GetFunctionBytecode(sf->cur_func) == b);
++#endif
  
      if (!b->has_debug || !b->debug.pc2line_buf)
          goto fail; /* function was stripped */
-@@ -8362,21 +8428,33 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+@@ -8362,21 +8428,38 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
      p = b->debug.pc2line_buf;
      p_end = p + b->debug.pc2line_len;
  
@@ -144,6 +146,7 @@ index efc19ae..823b81c 100644
 -        goto fail;
 -    p += ret;
 -    line_num = val + 1;
++#if JSBAY_INSPECTOR
 +    if (is_cur_sf && sf->jsbay_cursor_b == b &&
 +        pc_value >= sf->jsbay_cursor_pc &&
 +        sf->jsbay_cursor_p >= b->debug.pc2line_buf &&
@@ -152,7 +155,9 @@ index efc19ae..823b81c 100644
 +        pc = sf->jsbay_cursor_pc;
 +        line_num = sf->jsbay_cursor_line;
 +        col_num = sf->jsbay_cursor_col;
-+    } else {
++    } else
++#endif
++    {
 +        /* get the function line and column numbers */
 +        ret = get_leb128(&val, p, p_end);
 +        if (ret < 0)
@@ -175,21 +180,26 @@ index efc19ae..823b81c 100644
          pc = 0;
 +    }
 +
++#if JSBAY_INSPECTOR
 +    last_committed_p = p;
 +    last_committed_pc = pc;
++#endif
 +    if (pc_value != -1) {
          while (p < p_end) {
              op = *p++;
              if (op == 0) {
-@@ -8405,9 +8483,18 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+@@ -8405,9 +8483,22 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
                  goto done;
              line_num = new_line_num;
              col_num = new_col_num;
++#if JSBAY_INSPECTOR
 +            last_committed_p = p;
 +            last_committed_pc = pc;
++#endif
          }
      }
   done:
++#if JSBAY_INSPECTOR
 +    if (is_cur_sf) {
 +        sf->jsbay_cursor_b = b;
 +        sf->jsbay_cursor_p = last_committed_p;
@@ -197,6 +207,7 @@ index efc19ae..823b81c 100644
 +        sf->jsbay_cursor_line = line_num;
 +        sf->jsbay_cursor_col = col_num;
 +    }
++#endif
      *pcol_num = col_num;
      return line_num;
   fail:

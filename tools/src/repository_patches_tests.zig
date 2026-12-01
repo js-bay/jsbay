@@ -23,6 +23,27 @@ test "patch engine argument count matches the backend patch list" {
     try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(&quickjs_args, true));
 }
 
+test "upstream regression patch lists satisfy the patch command" {
+    const source = try Dir.cwd().readFileAlloc(std.testing.io, "build.zig", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(source);
+    const support = try Dir.cwd().readFileAlloc(std.testing.io, "build_support.zig", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(support);
+    inline for (.{ .{ "fn preparePatchedQuickJs(", false }, .{ "fn preparePatchedQuickJsNg(", true } }) |entry| {
+        const start = std.mem.indexOf(u8, source, entry[0]) orelse return error.MissingPatchList;
+        const end = std.mem.indexOfPos(u8, source, start, "\n}") orelse return error.MissingPatchList;
+        var count = std.mem.count(u8, source[start..end], ".patch\"");
+        if (std.mem.indexOf(u8, source[start..end], "build_support.addQuickJsPatches(") != null) {
+            const helper_start = std.mem.indexOf(u8, support, "fn addQuickJsPatches(") orelse return error.MissingPatchList;
+            const helper_end = std.mem.indexOfPos(u8, support, helper_start, "\n}") orelse return error.MissingPatchList;
+            count += std.mem.count(u8, support[helper_start..helper_end], ".patch\"");
+        }
+        const args = try std.testing.allocator.alloc([]const u8, count + 2);
+        defer std.testing.allocator.free(args);
+        @memset(args, "argument");
+        try repository.validatePatchEngineArgs(args, entry[1]);
+    }
+}
+
 test "Hermes frame URL patch applies once and reverse detection succeeds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

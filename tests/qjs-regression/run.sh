@@ -74,7 +74,19 @@ else
 fi
 [ -f "$src/quickjs.c" ] || { echo "engine source missing (submodule not checked out?): $src" >&2; exit 66; }
 
-patch_paths=$(awk -v fn="fn $zig_fn(" 'index($0, fn) {on=1} on && /^}/ {exit} on' "$root/build.zig" |
+patch_paths=$(awk -v fn="fn $zig_fn(" -v support="$root/build_support.zig" '
+    index($0, fn) {on=1}
+    on && /^}/ {exit}
+    on && /build_support[.]addQuickJsPatches\(/ {
+        while ((getline line < support) > 0) {
+            if (index(line, "fn addQuickJsPatches(")) helper=1
+            if (helper && line ~ /^}/) break
+            if (helper) print line
+        }
+        close(support)
+    }
+    on {print}
+' "$root/build.zig" |
     grep -o 'vendor/[A-Za-z0-9_.-]*\.patch' || true)
 if [ -z "$patch_paths" ]; then
     echo "no engine patches found in build.zig $zig_fn" >&2
