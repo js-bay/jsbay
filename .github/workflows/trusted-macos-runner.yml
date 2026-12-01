@@ -4,11 +4,26 @@ on:
   workflow_call:
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
+  guard:
+    if: vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true' && github.repository_id == '1438639108'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify the approval environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/environments/jsbay-runner-approval" --jq '(.can_admins_bypass == false) and any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)' | grep -Fx true
+
   main:
     if: vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true' && github.repository_id == '1438639108' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: guard
+    permissions:
+      contents: read
     runs-on:
       group: jsbay-trusted-macos-arm64
       labels: jsbay-trusted-arm64
@@ -51,6 +66,9 @@ jobs:
   pull_request:
     name: "PR #${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }}"
     if: vars.JSBAY_TRUSTED_RUNNER_ENABLED == 'true' && github.repository_id == '1438639108' && github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.sha != ''
+    needs: guard
+    permissions:
+      contents: read
     environment: jsbay-runner-approval
     runs-on:
       group: jsbay-trusted-macos-arm64
