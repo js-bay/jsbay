@@ -1,0 +1,92 @@
+name: Trusted macOS runner
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  main:
+    if: github.repository_id == '1438639108' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on:
+      group: jsbay-trusted-macos-arm64
+      labels: jsbay-trusted-arm64
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: 0.17.0
+          cache-build: 'false'
+          cache-toolchain: 'false'
+      - name: Build and test the QuickJS Node package
+        shell: bash
+        run: |
+          set -euo pipefail
+          core="$RUNNER_TEMP/jsbay-core"
+          sysroot="$(xcrun --sdk macosx --show-sdk-path)"
+          zig build -Dbackend=quickjs -Dlibrary-only=true -Doptimize=ReleaseFast -Dtarget=aarch64-macos.11.0 -Dapple-sysroot="$sysroot" --prefix "$core" --summary all
+          node_root="$(dirname "$(dirname "$(command -v node)")")"
+          cmake -S sdk/node -B "$RUNNER_TEMP/jsbay-node" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build "$RUNNER_TEMP/jsbay-node" --config Release
+          addon="$RUNNER_TEMP/jsbay-node/jsbay_node.node"
+          bash scripts/check-macos-deployment-target.sh 11.0 "$core/lib/libjsbay.a" "$addon"
+          JSBAY_NODE_BACKEND=quickjs JSBAY_NODE_PLATFORM=darwin JSBAY_NODE_ARCH=arm64 JSBAY_LIBRARY="$core/lib/libjsbay.a" JSBAY_NODE_RELEASE_ADDON="$addon" NODE_INCLUDE="$node_root/include/node" bash tests/node-sdk/run_native_consumer.sh
+          version="$(zig build tool -- release-version '' refs/heads/main "0.0.0-ci.$GITHUB_RUN_ID")"
+          node scripts/package-node-npm.mjs main quickjs "$version" "$RUNNER_TEMP/npm-package"
+          node scripts/package-node-npm.mjs platform quickjs "$version" darwin arm64 "$addon" "$RUNNER_TEMP/npm-package"
+          mkdir -p "$RUNNER_TEMP/npm-main" "$RUNNER_TEMP/npm-platform"
+          npm pack --pack-destination "$RUNNER_TEMP/npm-main" "$RUNNER_TEMP/npm-package/quickjs"
+          npm pack --pack-destination "$RUNNER_TEMP/npm-platform" "$RUNNER_TEMP/npm-package/quickjs-macos-arm64"
+          node tests/node-sdk/npm_package_test.mjs "$RUNNER_TEMP/npm-main/jsbay-quickjs-$version.tgz" "$RUNNER_TEMP/npm-platform/jsbay-quickjs-macos-arm64-$version.tgz" quickjs
+  pull_request:
+    if: github.repository_id == '1438639108' && github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.sha != ''
+    environment: jsbay-runner-approval
+    runs-on:
+      group: jsbay-trusted-macos-arm64
+      labels: jsbay-trusted-arm64
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: 0.17.0
+          cache-build: 'false'
+          cache-toolchain: 'false'
+      - name: Build and test the QuickJS Node package
+        shell: bash
+        run: |
+          set -euo pipefail
+          core="$RUNNER_TEMP/jsbay-core"
+          sysroot="$(xcrun --sdk macosx --show-sdk-path)"
+          zig build -Dbackend=quickjs -Dlibrary-only=true -Doptimize=ReleaseFast -Dtarget=aarch64-macos.11.0 -Dapple-sysroot="$sysroot" --prefix "$core" --summary all
+          node_root="$(dirname "$(dirname "$(command -v node)")")"
+          cmake -S sdk/node -B "$RUNNER_TEMP/jsbay-node" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build "$RUNNER_TEMP/jsbay-node" --config Release
+          addon="$RUNNER_TEMP/jsbay-node/jsbay_node.node"
+          bash scripts/check-macos-deployment-target.sh 11.0 "$core/lib/libjsbay.a" "$addon"
+          JSBAY_NODE_BACKEND=quickjs JSBAY_NODE_PLATFORM=darwin JSBAY_NODE_ARCH=arm64 JSBAY_LIBRARY="$core/lib/libjsbay.a" JSBAY_NODE_RELEASE_ADDON="$addon" NODE_INCLUDE="$node_root/include/node" bash tests/node-sdk/run_native_consumer.sh
+          version="$(zig build tool -- release-version '' refs/heads/main "0.0.0-ci.$GITHUB_RUN_ID")"
+          node scripts/package-node-npm.mjs main quickjs "$version" "$RUNNER_TEMP/npm-package"
+          node scripts/package-node-npm.mjs platform quickjs "$version" darwin arm64 "$addon" "$RUNNER_TEMP/npm-package"
+          mkdir -p "$RUNNER_TEMP/npm-main" "$RUNNER_TEMP/npm-platform"
+          npm pack --pack-destination "$RUNNER_TEMP/npm-main" "$RUNNER_TEMP/npm-package/quickjs"
+          npm pack --pack-destination "$RUNNER_TEMP/npm-platform" "$RUNNER_TEMP/npm-package/quickjs-macos-arm64"
+          node tests/node-sdk/npm_package_test.mjs "$RUNNER_TEMP/npm-main/jsbay-quickjs-$version.tgz" "$RUNNER_TEMP/npm-platform/jsbay-quickjs-macos-arm64-$version.tgz" quickjs

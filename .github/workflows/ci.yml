@@ -112,6 +112,7 @@ jobs:
           bash tests/ci/dotnet-windows-target-test.sh
           bash tests/android-sdk/maven-consumer-auth-test.sh
           node --test tests/ci/github-release-test.mjs tests/ci/npm-visibility-test.mjs tests/ci/node-windows-npm-workflow-test.mjs tests/ci/published-windows-package-test.mjs
+          node --test tests/ci/trusted-runner-workflow-test.mjs
 
       - name: Check generated CDP protocols
         run: node scripts/generate-cdp-protocol.mjs --fetch --check

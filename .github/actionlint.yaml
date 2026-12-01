@@ -1,5 +1,6 @@
 self-hosted-runner:
   labels:
+    - jsbay-trusted-arm64
     - jsbay-harmony-sdk12
     - jsbay-android-device
     - jsbay-ios-device
