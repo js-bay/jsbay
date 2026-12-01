@@ -1016,6 +1016,30 @@ struct EscargotEvalFaultProbe {
 #ifdef JSBAY_TESTING
 namespace {
 thread_local int g_escargot_eval_test_fault = 0;
+thread_local bool g_escargot_utf16_test_fault = false;
+}
+
+bool escargotTestFailUtf16Extraction() {
+    if (!g_escargot_utf16_test_fault) return false;
+    g_escargot_utf16_test_fault = false;
+    return true;
+}
+
+struct EscargotUtf16FaultProbe {
+    int escaped_exception;
+    int has_result;
+};
+
+extern "C" EscargotUtf16FaultProbe escargot_test_probe_utf16_fault(
+    EscargotContext *c, EscargotValue v, size_t *out_len) {
+    g_escargot_utf16_test_fault = true;
+    try {
+        uint16_t *result = escargot_value_to_utf16_n(c, v, out_len);
+        std::free(result);
+        return EscargotUtf16FaultProbe{0, result != nullptr};
+    } catch (...) {
+        return EscargotUtf16FaultProbe{1, 0};
+    }
 }
 
 extern "C" void escargot_test_arm_eval_fault(int fault) {
@@ -1094,6 +1118,15 @@ extern "C" EscargotValue escargot_new_float64(double v) { return ValueRef::creat
 extern "C" EscargotValue escargot_new_string(EscargotContext *c, const char *utf8, size_t len) {
     if (!c) return nullptr;
     return retain(c, StringRef::createFromUTF8(utf8 ? utf8 : "", len));
+}
+extern "C" EscargotValue escargot_new_string_utf16(EscargotContext *c, const uint16_t *utf16, size_t len) {
+    if (!c || (len != 0 && !utf16)) return nullptr;
+    try {
+        std::u16string text;
+        text.resize(len);
+        for (size_t i = 0; i < len; ++i) text[i] = static_cast<char16_t>(utf16[i]);
+        return retain(c, StringRef::createFromUTF16(text.data(), text.size()));
+    } catch (...) { return nullptr; }
 }
 
 extern "C" EscargotValue escargot_new_object(EscargotContext *c) {
@@ -1254,6 +1287,27 @@ extern "C" char *escargot_value_to_utf8_n(EscargotContext *c, EscargotValue v, s
     std::string utf8 = s->toStdUTF8String();
     if (out_len) *out_len = utf8.size();
     return dupCString(utf8);
+}
+extern "C" uint16_t *escargot_value_to_utf16_n(EscargotContext *c, EscargotValue v, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!c || !v || !asVal(v)->isString()) return nullptr;
+    try {
+#ifdef JSBAY_TESTING
+    extern bool escargotTestFailUtf16Extraction();
+    if (escargotTestFailUtf16Extraction()) throw std::bad_alloc();
+#endif
+        StringRef::StringBufferAccessDataRef data = asVal(v)->asString()->stringBufferAccessData();
+        if (data.length > SIZE_MAX / sizeof(uint16_t)) return nullptr;
+        const size_t bytes = data.length * sizeof(uint16_t);
+        auto *out = static_cast<uint16_t *>(std::malloc(bytes == 0 ? sizeof(uint16_t) : bytes));
+        if (!out) return nullptr;
+        for (size_t i = 0; i < data.length; ++i) out[i] = data.charAt(i);
+        if (out_len) *out_len = data.length;
+        return out;
+    } catch (...) {
+        if (out_len) *out_len = 0;
+        return nullptr;
+    }
 }
 
 extern "C" char *escargot_json_stringify(EscargotContext *c, EscargotValue v) {

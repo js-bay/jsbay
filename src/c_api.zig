@@ -1931,14 +1931,10 @@ fn scriptBytes(script: [*]const u8, script_len: usize) []const u8 {
     return script[0..script_len];
 }
 
-pub const Utf8 = extern struct {
-    data: ?[*]const u8,
-    len: usize,
-};
-pub const Bytes = extern struct {
-    data: ?[*]u8,
-    len: usize,
-};
+pub const Utf8 = @import("abi/string_types.zig").Utf8;
+pub const Utf16 = @import("abi/string_types.zig").Utf16;
+pub const Utf16Buffer = @import("abi/string_types.zig").Utf16Buffer;
+pub const Bytes = @import("abi/string_types.zig").Bytes;
 
 pub const EvalOptions = extern struct {
     struct_size: u32,
@@ -2075,6 +2071,15 @@ const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
     .API_OUT_OF_MEMORY = API_OUT_OF_MEMORY,
     .API_UNSUPPORTED = API_UNSUPPORTED,
     .API_LOOP_FAILED = API_LOOP_FAILED,
+});
+
+const sso_api = @import("abi/sso_api.zig").Operations(.{ .ok = API_OK, .invalid_argument = API_INVALID_ARGUMENT, .stale_value = API_STALE_VALUE });
+pub const utf16_api = @import("abi/utf16_api.zig").Operations(Utf16, Utf16Buffer, value_operation, host_string_values.get, .{
+    .ok = API_OK,
+    .invalid_argument = API_INVALID_ARGUMENT,
+    .instance_not_found = API_INSTANCE_NOT_FOUND,
+    .stale_value = API_STALE_VALUE,
+    .out_of_memory = API_OUT_OF_MEMORY,
 });
 
 const ApiOp = value_operation.ApiOp;
@@ -2354,6 +2359,10 @@ pub export fn jsbay_value_new_string(instance_id: c_int, input: Utf8, out_value:
         },
         .out_of_memory => API_OUT_OF_MEMORY,
     };
+}
+
+pub export fn jsbay_value_new_string_utf16(instance_id: c_int, input: Utf16, out_value: *u64) c_int {
+    return utf16_api.newString(instance_id, input, out_value);
 }
 
 pub export fn jsbay_value_new_array_buffer(instance_id: c_int, data: ?[*]const u8, len: usize, out_value: *u64) c_int {
@@ -3182,28 +3191,18 @@ pub export fn jsbay_value_to_utf8(value: u64, out_bytes: *Bytes, out_exception: 
         .invalid_argument => return API_INVALID_ARGUMENT,
     }
 }
+
+pub export fn jsbay_value_to_utf16(value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
+    return utf16_api.toUtf16(std.heap.c_allocator, value, out_text, out_exception);
+}
+pub export fn jsbay_free_utf16(text: Utf16Buffer) void {
+    utf16_api.freeUtf16(std.heap.c_allocator, text);
+}
 pub export fn jsbay_value_to_sso_utf8(value: u64, out_buf: ?[*]u8, out_len: ?*usize) c_int {
-    const len_ptr = out_len orelse return API_INVALID_ARGUMENT;
-    len_ptr.* = 0;
-    const buf = out_buf orelse return API_INVALID_ARGUMENT;
-    const val = value_mod.HyperValue{ .raw = value };
-    if (!val.isSso()) return API_INVALID_ARGUMENT;
-    const len = val.ssoLength();
-    if (len > 6) return API_STALE_VALUE;
-    var sso_buf: [6]u8 = undefined;
-    const copied = val.copySso(&sso_buf);
-    @memcpy(buf[0..copied], sso_buf[0..copied]);
-    len_ptr.* = copied;
-    return API_OK;
+    return sso_api.toUtf8(value, out_buf, out_len);
 }
 pub export fn jsbay_value_new_sso_string(utf8: ?[*]const u8, len: usize, out_value: ?*u64) c_int {
-    const out = out_value orelse return API_INVALID_ARGUMENT;
-    out.* = 0;
-    if (len > 6) return API_INVALID_ARGUMENT;
-    const slice = if (len == 0) "" else (utf8 orelse return API_INVALID_ARGUMENT)[0..len];
-    const val = value_mod.HyperValue.fromSso(slice) orelse return API_INVALID_ARGUMENT;
-    out.* = val.raw;
-    return API_OK;
+    return sso_api.newString(utf8, len, out_value);
 }
 pub export fn jsbay_value_to_json(value: u64, out_bytes: *Bytes, out_exception: *u64) c_int {
     out_bytes.* = .{ .data = null, .len = 0 };

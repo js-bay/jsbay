@@ -168,7 +168,7 @@ pub fn failNextConstructorForTesting() void {
     if (builtin.is_test) fail_next_constructor_for_testing = true;
 }
 
-fn consumeConstructorFault() bool {
+pub fn consumeConstructorFault() bool {
     if (!builtin.is_test or !fail_next_constructor_for_testing) return false;
     fail_next_constructor_for_testing = false;
     return true;

@@ -269,7 +269,7 @@ fn instrumentDebugEval(c: Context, args: []const []const u8) !void {
 }
 
 pub fn validatePatchEngineArgs(args: []const []const u8, ng: bool) !void {
-    if (args.len != @as(usize, if (ng) 18 else 19)) return error.Usage;
+    if (args.len != @as(usize, if (ng) 18 else 20)) return error.Usage;
 }
 
 fn patchEngine(c: Context, args: []const []const u8, ng: bool) !void {

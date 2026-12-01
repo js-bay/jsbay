@@ -6,6 +6,7 @@ const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const helpers = @import("test_helpers.zig");
+const escargot_c = @import("../backend/escargot/c_api.zig");
 
 const EvalFaultProbe = extern struct {
     escaped_exception: c_int,
@@ -23,6 +24,17 @@ extern "c" fn escargot_test_probe_eval_fault(
     filename_len: usize,
 ) EvalFaultProbe;
 extern "c" fn escargot_test_arm_eval_fault(fault: c_int) void;
+
+const Utf16FaultProbe = extern struct {
+    escaped_exception: c_int,
+    has_result: c_int,
+};
+
+extern "c" fn escargot_test_probe_utf16_fault(
+    ctx: ?*escargot_c.Context,
+    value: escargot_c.Value,
+    out_len: *usize,
+) Utf16FaultProbe;
 
 const EvalApi = enum { normal, discarding };
 const EvalFault = enum(c_int) { parser_oom = 1, error_text_allocation = 2, native_exception = 3, native_error_conversion_oom = 4 };
@@ -136,4 +148,22 @@ test "Escargot eval boundary catches native error conversion allocation failure"
 
 test "Escargot discard eval boundary catches native error conversion allocation failure" {
     try expectNativeErrorConversionDoesNotEscape(.discarding);
+}
+
+test "Escargot UTF-16 extraction maps allocation exceptions to null" {
+    if (comptime backend.active_backend != .escargot) return error.SkipZigTest;
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const ctx = (instance_map.getPtrs(id) orelse return error.InstanceMissing).ctx;
+    const source = "rope test payload";
+    const string = escargot_c.escargot_new_string(ctx, source.ptr, source.len);
+    defer escargot_c.escargot_free_value(ctx, string);
+
+    var out_len: usize = 99;
+    const probe = escargot_test_probe_utf16_fault(ctx, string, &out_len);
+    try testing.expectEqual(@as(c_int, 0), probe.escaped_exception);
+    try testing.expectEqual(@as(c_int, 0), probe.has_result);
+    try testing.expectEqual(@as(usize, 0), out_len);
 }

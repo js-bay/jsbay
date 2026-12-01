@@ -1,0 +1,36 @@
+diff --git a/quickjs.c b/quickjs.c
+index 84f35f5..8a3954d 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -4029,6 +4029,31 @@ static JSValue js_new_string16_len(JSContext *ctx, const uint16_t *buf, int len)
+     return JS_MKPTR(JS_TAG_STRING, str);
+ }
+ 
++JSValue jsbay_qjs_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
++{
++    if (len > JS_STRING_LEN_MAX)
++        return JS_ThrowRangeError(ctx, "invalid string length");
++    if (len == 0)
++        return js_new_string8_len(ctx, "", 0);
++    return js_new_string16_len(ctx, buf, (int)len);
++}
++
++int jsbay_qjs_CopyStringUTF16(JSValueConst val, uint16_t *out, size_t capacity, size_t *out_len)
++{
++    JSString *str;
++    size_t i;
++
++    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING || !out_len)
++        return -1;
++    str = JS_VALUE_GET_STRING(val);
++    *out_len = str->len;
++    if (capacity < str->len)
++        return 1;
++    for (i = 0; i < str->len; i++)
++        out[i] = str->is_wide_char ? str->u.str16[i] : str->u.str8[i];
++    return 0;
++}
++
+ static JSValue js_new_string_char(JSContext *ctx, uint16_t c)
+ {
+     if (c < 0x100) {

@@ -360,7 +360,7 @@ pub fn newStringVal(ctx: Context, str: []const u8) Value {
     jsc.JSValueProtect(ctx_ref, result);
     return result;
 }
-
+pub const newStringValUtf16 = @import("utf16.zig").newStringVal;
 pub fn newNullVal(ctx: Context) Value {
     const result = jsc.JSValueMakeNull(@ptrCast(ctx));
     jsc.JSValueProtect(@ptrCast(ctx), result);
@@ -475,7 +475,7 @@ pub fn valueToStringAlloc(allocator: std.mem.Allocator, ctx: Context, val: Value
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     return common.valueToStringAlloc(allocator, ctx_ref, common.liftSentinel(ctx_ref, val));
 }
-
+pub const valueToUtf16Alloc = @import("utf16.zig").valueToAlloc;
 pub fn valueToStringVal(ctx: Context, val: Value) ?[]const u8 {
     return valueToStringAlloc(std.heap.c_allocator, ctx, val);
 }

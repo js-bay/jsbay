@@ -32,6 +32,8 @@ An exception is the original JavaScript value and may not be an `Error`. All out
 
 `jsbay_utf8_t` is length-delimited UTF-8 and may contain NUL in content values. `{ NULL, 0 }` is an empty string; a null data pointer with a nonzero length is invalid. Inputs that become names or paths reject embedded NUL. A returned `jsbay_bytes_t` is library-owned and must be freed by `jsbay_free_bytes` **exactly once**; bindings should copy it before exposing it to their language runtime. Calling `jsbay_free_bytes` twice on the same bytes (or freeing bytes the library did not return) is undefined and typically aborts the process (glibc double-free / AddressSanitizer). The API does not scrub the caller's `jsbay_bytes_t` after free.
 
+For JavaScript string values, `jsbay_value_new_string_utf16` and `jsbay_value_to_utf16` also accept and return native-endian 16-bit code units. Their lengths count code units, and embedded NUL and unpaired surrogates are preserved. The returned `jsbay_utf16_buffer_t` belongs to the library and must be freed exactly once with `jsbay_free_utf16`. The UTF-8 interfaces remain available; conversion to valid UTF-8 replaces unpaired surrogates.
+
 ## Value ownership
 
 `jsbay_value_t` is an opaque, nonzero handle. A successful value-producing operation transfers one caller-owned reference. Each such reference must be released once. `retain` creates another owned reference. Values are scoped to one engine; foreign, released, destroyed, and pre-reuse handles are stale.

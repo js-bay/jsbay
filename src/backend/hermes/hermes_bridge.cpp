@@ -740,6 +740,15 @@ extern "C" HermesValue hermes_new_string(JsbayHermesContext *c, const char *utf8
             *c->rt, reinterpret_cast<const uint8_t *>(utf8 ? utf8 : ""), len)));
     } catch (...) { return nullptr; }
 }
+extern "C" HermesValue hermes_new_string_utf16(JsbayHermesContext *c, const uint16_t *utf16, size_t len) {
+    if (!c || !c->rt || (len != 0 && !utf16)) return nullptr;
+    try {
+        std::u16string text;
+        text.resize(len);
+        for (size_t i = 0; i < len; ++i) text[i] = static_cast<char16_t>(utf16[i]);
+        return retainMove(c, jsi::Value(jsi::String::createFromUtf16(*c->rt, text.data(), text.size())));
+    } catch (...) { return nullptr; }
+}
 extern "C" HermesValue hermes_new_object(JsbayHermesContext *c) {
     if (!c || !c->rt) return nullptr;
     try { return retainMove(c, jsi::Value(jsi::Object(*c->rt))); }
@@ -994,6 +1003,20 @@ extern "C" char *hermes_value_to_utf8_n(JsbayHermesContext *c, HermesValue v, si
         if (!s.empty()) std::memcpy(out, s.data(), s.size());
         out[s.size()] = 0;
         if (out_len) *out_len = s.size();
+        return out;
+    } catch (...) { return nullptr; }
+}
+extern "C" uint16_t *hermes_value_to_utf16_n(JsbayHermesContext *c, HermesValue v, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!c || !c->rt || !v || !asVal(v)->isString()) return nullptr;
+    try {
+        const std::u16string text = asVal(v)->getString(*c->rt).utf16(*c->rt);
+        if (text.size() > SIZE_MAX / sizeof(uint16_t)) return nullptr;
+        const size_t bytes = text.size() * sizeof(uint16_t);
+        auto *out = static_cast<uint16_t *>(std::malloc(bytes == 0 ? sizeof(uint16_t) : bytes));
+        if (!out) return nullptr;
+        if (bytes != 0) std::memcpy(out, text.data(), bytes);
+        if (out_len) *out_len = text.size();
         return out;
     } catch (...) { return nullptr; }
 }

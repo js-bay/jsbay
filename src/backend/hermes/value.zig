@@ -86,6 +86,9 @@ pub fn newFloat64Val(ctx: Context, v: f64) Value {
 pub fn newStringVal(ctx: Context, s: []const u8) Value {
     return c_api.hermes_new_string(ctx, s.ptr, s.len);
 }
+pub fn newStringValUtf16(ctx: Context, s: []const u16) Value {
+    return c_api.hermes_new_string_utf16(ctx, s.ptr, s.len);
+}
 pub fn newNullVal(_: Context) Value {
     return c_api.hermes_null();
 }
@@ -211,6 +214,12 @@ pub fn valueToStringAlloc(allocator: std.mem.Allocator, ctx: Context, v: Value) 
     };
     _ = std.c.free(p);
     return owned;
+}
+pub fn valueToUtf16Alloc(allocator: std.mem.Allocator, ctx: Context, v: Value) ?[]u16 {
+    var len: usize = 0;
+    const ptr = c_api.hermes_value_to_utf16_n(ctx, v, &len) orelse return null;
+    defer _ = std.c.free(ptr);
+    return allocator.dupe(u16, ptr[0..len]) catch null;
 }
 pub fn valueToStringVal(ctx: Context, v: Value) ?[]const u8 {
     return valueToStringAlloc(std.heap.c_allocator, ctx, v);

@@ -46,6 +46,7 @@
         "vendor/quickjs",
         "vendor/quickjs-ng",
         "vendor/quickjs-finalizer.patch",
+        "vendor/quickjs-utf16.patch",
         "vendor/quickjs-heap.patch",
         "vendor/quickjs-heap-labels.patch",
         "vendor/quickjs-promise-then.patch",

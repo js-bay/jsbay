@@ -9,7 +9,7 @@ const multi_pack = @import("multi_pack.zig");
 
 pub const Backend = backend.BackendType;
 
-fn restorePtr(comptime P: type, addr: usize) P {
+pub fn restorePtr(comptime P: type, addr: usize) P {
     if (addr == 0) {
         switch (@typeInfo(P)) {
             .optional => return null,
@@ -91,7 +91,7 @@ pub fn valueByteSize(tag: Backend) usize {
     return 0;
 }
 
-fn loadValue(comptime E: type, bytes: []const u8) E.Value {
+pub fn loadValue(comptime E: type, bytes: []const u8) E.Value {
     var v: E.Value = undefined;
     @memcpy(std.mem.asBytes(&v), bytes);
     return v;
@@ -292,7 +292,7 @@ pub const EvalValueResult = struct {
     out_of_memory: bool = false,
 };
 
-fn storeErased(comptime E: type, value: E.Value) ErasedValue {
+pub fn storeErased(comptime E: type, value: E.Value) ErasedValue {
     var out: ErasedValue = .{};
     out.len = @intCast(storeValue(E, value, out.bytes[0..]));
     return out;
@@ -452,7 +452,7 @@ pub fn valueToFloat64(tag: Backend, ctx_addr: usize, callback_bytes: []const u8)
 pub fn valueToUtf8(tag: Backend, ctx_addr: usize, callback_bytes: []const u8) BytesValueResult {
     return dispatchBytesValue(tag, valueToUtf8Real, .{ ctx_addr, callback_bytes });
 }
-
+pub const valueToUtf16 = @import("utf16_dispatch.zig").valueToUtf16;
 fn valueToUtf8Real(comptime tag: Backend, ctx_addr: usize, value_bytes: []const u8) BytesValueResult {
     const E = backend.Engine(tag);
     const Mod = backend.EngineModule(tag);
@@ -822,7 +822,7 @@ pub fn valueNewNumber(tag: Backend, ctx_addr: usize, input: f64) EvalValueResult
 pub fn valueNewString(tag: Backend, ctx_addr: usize, input: []const u8) EvalValueResult {
     return dispatchEvalValue(tag, valueNewStringReal, .{ ctx_addr, input });
 }
-
+pub const valueNewStringUtf16 = @import("utf16_dispatch.zig").valueNewStringUtf16;
 pub fn valueNewObject(tag: Backend, ctx_addr: usize) EvalValueResult {
     return dispatchEvalValue(tag, valueNewObjectReal, .{ctx_addr});
 }
@@ -864,7 +864,7 @@ pub const BytesValueResult = struct {
     out_of_memory: bool = false,
     invalid_argument: bool = false,
 };
-
+pub const Utf16ValueResult = @import("utf16_dispatch.zig").Utf16ValueResult;
 fn dispatchBoolValue(tag: Backend, comptime real: anytype, args: anytype) BoolValueResult {
     inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
         if (cand == tag) {
