@@ -22,6 +22,11 @@ pub fn linkMathLibrary(module: *std.Build.Module, os: std.Target.Os.Tag) void {
     module.linkSystemLibrary("m", .{});
 }
 
+pub fn addQuickJsPatches(build: *std.Build, run: *std.Build.Step.Run) void {
+    run.addFileArg(build.path("vendor/quickjs-module-rejection.patch"));
+    run.addFileArg(build.path("vendor/quickjs-utf16.patch"));
+}
+
 pub fn hashQuickJsPatches(hash: *std.crypto.hash.sha2.Sha256) void {
     hash.update(@embedFile("vendor/quickjs-module-rejection.patch"));
     hash.update(@embedFile("vendor/quickjs-utf16.patch"));
