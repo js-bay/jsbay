@@ -198,6 +198,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-build: 'false'
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
