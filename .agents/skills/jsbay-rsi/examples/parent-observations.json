@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "agent": "parent",
+  "tasks": [
+    {"id": "loader-resolution", "status": "complete", "metric": 1, "tokens": 2100, "seconds": 72.4},
+    {"id": "error-reporting", "status": "complete", "metric": 0, "tokens": 3200, "seconds": 91.8}
+  ]
+}
