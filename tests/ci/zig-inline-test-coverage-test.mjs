@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import { analyzeZigSources, filterCoberturaInlineTests } from '../../scripts/quality/zig-inline-test-coverage.mjs'
 
@@ -63,4 +66,19 @@ test('Zig AST reports same-line production tokens as an unsafe mixed line', () =
   }])
   assert.deepEqual([...analyzed.get('mixed.zig').mixed], [1])
   assert.deepEqual([...analyzed.get('mixed.zig').lines], [1, 2, 3])
+})
+
+test('keeps in-memory AST probes outside the repository during concurrent package fetches', t => {
+  const temporary = mkdtempSync(join(tmpdir(), 'jsbay-inline-probe-path-'))
+  t.after(() => rmSync(temporary, { recursive: true, force: true }))
+  const capturedSource = join(temporary, 'probe-path.txt')
+  const fakeZig = join(temporary, 'zig')
+  writeFileSync(fakeZig, `#!/usr/bin/env node\nconst fs = require('node:fs')\nfs.writeFileSync(${JSON.stringify(capturedSource)}, process.argv[3])\nprocess.stdout.write('ASTLINE 0 1\\n')\n`)
+  chmodSync(fakeZig, 0o755)
+
+  const analyzed = analyzeZigSources([{ filename: 'fixture.zig', source: 'test "fixture" {}\n' }], fakeZig)
+  const probePath = readFileSync(capturedSource, 'utf8').trim()
+
+  assert.ok(relative(resolve('.'), probePath).startsWith('..'), `AST probe must stay outside the package root: ${probePath}`)
+  assert.deepEqual([...analyzed.get('fixture.zig').lines], [1])
 })

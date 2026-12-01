@@ -207,10 +207,13 @@ pub fn main() !void {
 }
 
 function runAstProbe(sourceFiles, zigBinary, sourceRoot = libsRoot) {
-  const sourcePath = resolve(root, `.zig-inline-test-${randomUUID()}.zig`)
-  const cachePath = mkdtempSync(resolve(tmpdir(), 'jsbay-zig-ast-'))
+  const isolatedProbe = sourceFiles.every(({ embedded }) => !embedded)
+  const probeDirectory = isolatedProbe ? mkdtempSync(resolve(tmpdir(), 'jsbay-zig-probe-')) : root
+  const sourcePath = resolve(probeDirectory, `.zig-inline-test-${randomUUID()}.zig`)
+  let cachePath
   let sourceCreated = false
   try {
+    cachePath = mkdtempSync(resolve(tmpdir(), 'jsbay-zig-ast-'))
     const descriptor = openSync(sourcePath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600)
     sourceCreated = true
     try {
@@ -232,7 +235,8 @@ function runAstProbe(sourceFiles, zigBinary, sourceRoot = libsRoot) {
     return byIndex
   } finally {
     if (sourceCreated) rmSync(sourcePath, { force: true })
-    rmSync(cachePath, { recursive: true, force: true })
+    if (cachePath) rmSync(cachePath, { recursive: true, force: true })
+    if (isolatedProbe) rmSync(probeDirectory, { recursive: true, force: true })
   }
 }
 
