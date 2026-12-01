@@ -4,12 +4,12 @@ import { resolve } from 'node:path'
 import { test } from 'node:test'
 
 const script = resolve('scripts/quality/zig-libraries-coverage-report.mjs')
-const packages = ['bytecode_cache', 'cmph', 'commonjs', 'hyper_box', 'inspector', 'inspector_transport', 'js_event_loop', 'simd_utf', 'zev']
+const packages = ['bytecode_cache', 'cmph', 'commonjs', 'debug_gate', 'hyper_box', 'inspector', 'inspector_transport', 'js_event_loop', 'simd_utf', 'zev']
 const report = paths => '<coverage lines-valid="9" lines-covered="9">' + paths.map(path => '<class filename="' + path + '"><lines><line number="1" hits="1"/></lines></class>').join('') + '</coverage>'
 const validate = input => spawnSync(process.execPath, [script], { input, encoding: 'utf8' })
 const packageFiles = packages.map(name => name + '/src/root.zig')
 
-test('accepts a merged report with implementation files from all nine package targets', () => {
+test('accepts a merged report with implementation files from all ten package targets', () => {
   const result = validate(report(packageFiles))
   assert.equal(result.status, 0, result.stderr)
 })

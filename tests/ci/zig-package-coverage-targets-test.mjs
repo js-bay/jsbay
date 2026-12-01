@@ -9,6 +9,7 @@ const packages = [
   'bytecode_cache',
   'cmph',
   'commonjs',
+  'debug_gate',
   'hyper_box',
   'inspector',
   'inspector_transport',
@@ -43,7 +44,7 @@ test('rejects a missing independent package target', () => {
   const directory = mkdtempSync(join(tmpdir(), 'jsbay-package-targets-'))
   try {
     const cache = resolve(join(directory, 'zig-cache'))
-    assert.throws(() => packageTestBinaries(buildLog(cache, packages.slice(1)), cache), /expected all 9 package test roots/)
+    assert.throws(() => packageTestBinaries(buildLog(cache, packages.slice(1)), cache), /expected all 10 package test roots/)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -75,9 +76,9 @@ test('rejects missing or duplicate test executable runs', () => {
   try {
     const cache = resolve(join(directory, 'zig-cache'))
     const log = buildLog(cache)
-    assert.throws(() => packageTestBinaries(log.replace(/info\(verbose\): .*\/test --cache-dir=.*\n?$/, ''), cache), /expected 9 distinct package test executables/)
+    assert.throws(() => packageTestBinaries(log.replace(/info\(verbose\): .*\/test --cache-dir=.*\n?$/, ''), cache), /expected 10 distinct package test executables/)
     const duplicateLog = log.replace('/o/00000000000000000000000000000000/test --cache-dir=', '/o/00000000000000000000000000000001/test --cache-dir=')
-    assert.throws(() => packageTestBinaries(duplicateLog, cache), /expected 9 distinct package test executables/)
+    assert.throws(() => packageTestBinaries(duplicateLog, cache), /expected 10 distinct package test executables/)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -93,7 +94,7 @@ test('rejects a referenced executable absent from the fresh cache', () => {
   }
 })
 
-test('requires all nine package compile commands to select LLVM when requested', t => {
+test('requires all ten package compile commands to select LLVM when requested', t => {
   const directory = mkdtempSync(join(tmpdir(), 'jsbay-package-targets-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const cache = resolve(join(directory, 'zig-cache'))

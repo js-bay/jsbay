@@ -7,6 +7,9 @@ const sync = @import("zev");
 
 // Translated from vendor/quickjs-ng/quickjs.h by the build script.
 pub const qjs = @import("qjs");
+pub extern fn JS_NewStringUTF16(ctx: ?*qjs.JSContext, buf: [*]const u16, len: usize) qjs.JSValue;
+pub extern fn JS_ToCStringLenUTF16(ctx: ?*qjs.JSContext, out_len: *usize, val: qjs.JSValue) ?[*]const u16;
+pub extern fn JS_FreeCStringUTF16(ctx: ?*qjs.JSContext, ptr: ?[*]const u16) void;
 
 // ---- Wrapper functions (inline functions exposed via qjs_wrapper.c) ----
 pub extern fn jsbay_qjs_JS_NewString(ctx: ?*qjs.JSContext, str: [*:0]const u8) qjs.JSValue;

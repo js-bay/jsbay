@@ -5,6 +5,7 @@ const packageNames = [
   'bytecode_cache',
   'cmph',
   'commonjs',
+  'debug_gate',
   'hyper_box',
   'inspector',
   'inspector_transport',
@@ -41,14 +42,14 @@ function packageTestBinaries(log, cacheDirectory, { requireLlvm = false } = {}) 
   }
 
   if (roots.length !== packageNames.length || new Set(roots).size !== packageNames.length || roots.some(name => !expectedRoots.has(name))) {
-    throw new Error('expected all 9 package test roots exactly once; found ' + roots.join(', '))
+    throw new Error('expected all 10 package test roots exactly once; found ' + roots.join(', '))
   }
   if (requireLlvm && (llvmFlags.length !== packageNames.length || llvmFlags.some(enabled => !enabled))) {
-    throw new Error('all 9 package test roots must use the LLVM backend')
+    throw new Error('all 10 package test roots must use the LLVM backend')
   }
 
   if (binaries.length !== packageNames.length || new Set(binaries).size !== packageNames.length) {
-    throw new Error('expected 9 distinct package test executables; found ' + binaries.length)
+    throw new Error('expected 10 distinct package test executables; found ' + binaries.length)
   }
 
   for (const binary of binaries) {

@@ -5,7 +5,15 @@ pub const Runtime = opaque {};
 pub const Context = opaque {};
 pub const Value = ?*anyopaque;
 
+pub const EvalStatus = enum(c_int) {
+    success = 0,
+    javascript_error = 1,
+    out_of_memory = 2,
+    native_error = 3,
+};
+
 pub const EvalResultC = extern struct {
+    status: EvalStatus,
     result: ?[*]u8,
     result_len: usize,
     err: ?[*]u8,
@@ -48,6 +56,7 @@ pub extern fn escargot_debugger_scope(ctx: ?*Context, frame: c_int, scope_index:
 pub extern fn escargot_debugger_this(ctx: ?*Context, frame: c_int) Value;
 pub extern fn escargot_debugger_eval_frame(ctx: ?*Context, frame: c_int, expr: [*]const u8, expr_len: usize, out_exception: *Value) Value;
 pub extern fn escargot_eval(ctx: ?*Context, src: [*]const u8, src_len: usize, filename: [*]const u8, filename_len: usize) EvalResultC;
+pub extern fn escargot_eval_discarding_result(ctx: ?*Context, src: [*]const u8, src_len: usize, filename: [*]const u8, filename_len: usize) EvalResultC;
 pub extern fn escargot_eval_result_free(r: EvalResultC) void;
 pub extern fn escargot_undefined() Value;
 pub extern fn escargot_null() Value;
@@ -55,6 +64,7 @@ pub extern fn escargot_new_bool(v: bool) Value;
 pub extern fn escargot_new_int32(v: i32) Value;
 pub extern fn escargot_new_float64(v: f64) Value;
 pub extern fn escargot_new_string(ctx: ?*Context, utf8: [*]const u8, len: usize) Value;
+pub extern fn escargot_new_string_utf16(ctx: ?*Context, utf16: [*]const u16, len: usize) Value;
 pub extern fn escargot_new_object(ctx: ?*Context) Value;
 pub extern fn escargot_new_array(ctx: ?*Context, len: u32) Value;
 pub extern fn escargot_dup(ctx: ?*Context, v: Value) Value;
@@ -74,6 +84,7 @@ pub extern fn escargot_to_int32(ctx: ?*Context, v: Value, out: *i32) bool;
 pub extern fn escargot_to_float64(ctx: ?*Context, v: Value, out: *f64) bool;
 pub extern fn escargot_value_to_utf8(ctx: ?*Context, v: Value) ?[*:0]u8;
 pub extern fn escargot_value_to_utf8_n(ctx: ?*Context, v: Value, out_len: *usize) ?[*]u8;
+pub extern fn escargot_value_to_utf16_n(ctx: ?*Context, v: Value, out_len: *usize) ?[*]u16;
 pub extern fn escargot_json_stringify(ctx: ?*Context, v: Value) ?[*:0]u8;
 pub extern fn escargot_json_parse(ctx: ?*Context, utf8: [*]const u8, len: usize) Value;
 pub extern fn escargot_get_global(ctx: ?*Context) Value;

@@ -112,7 +112,7 @@ pub fn newStringVal(ctx: Context, str: []const u8) Value {
     // Length is part of the API, so an embedded 0x00 is payload. A zero length returns the empty string without reading the pointer.
     return qjs.JS_NewStringLen(ctx, str.ptr, str.len);
 }
-
+pub const newStringValUtf16 = @import("utf16.zig").newStringVal;
 pub fn newNullVal(_: Context) Value {
     return c.JS_NULL;
 }
@@ -211,7 +211,7 @@ pub fn jsonStringifyVal(ctx: Context, val: Value) ?[]const u8 {
 pub fn valueToStringAlloc(allocator: std.mem.Allocator, ctx: Context, val: Value) ?[]u8 {
     return exception.valueToStringAlloc(allocator, ctx, val);
 }
-
+pub const valueToUtf16Alloc = @import("utf16.zig").valueToAlloc;
 pub fn valueToStringVal(ctx: Context, val: Value) ?[]const u8 {
     return valueToStringAlloc(std.heap.c_allocator, ctx, val);
 }

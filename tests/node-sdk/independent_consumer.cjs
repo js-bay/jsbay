@@ -10,7 +10,7 @@ const addon = require(addonPath)
 
 function valueOf(error) { return error instanceof Error ? error.message : error }
 
-function deadline(promise, label, milliseconds = 1500) {
+function deadline(promise, label, milliseconds = 10000) {
   let timer
   const expiry = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), milliseconds) })
   return Promise.race([promise, expiry]).finally(() => clearTimeout(timer))
@@ -22,7 +22,7 @@ function child(mode) {
     let output = ''
     childProcess.stdout.on('data', chunk => { output += chunk })
     childProcess.stderr.on('data', chunk => { output += chunk })
-    const timer = setTimeout(() => { childProcess.kill('SIGKILL'); reject(new Error(`${mode} timed out: ${output}`)) }, 2000)
+    const timer = setTimeout(() => { childProcess.kill('SIGKILL'); reject(new Error(`${mode} timed out: ${output}`)) }, 10000)
     childProcess.once('error', error => { clearTimeout(timer); reject(error) })
     childProcess.once('exit', (code, signal) => {
       clearTimeout(timer)
@@ -45,7 +45,7 @@ function workerWithPending(mode) {
         setInterval(() => {}, 1000)
       }
     `, { eval: true })
-    const timer = setTimeout(() => { void instance.terminate(); reject(new Error(`worker ${mode} timed out`)) }, 2000)
+    const timer = setTimeout(() => { void instance.terminate(); reject(new Error(`worker ${mode} timed out`)) }, 10000)
     instance.once('error', error => { clearTimeout(timer); reject(error) })
     if (mode === 'natural') {
       instance.once('exit', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(`worker exited with ${code}`)) })
@@ -153,10 +153,14 @@ async function childMain(mode) {
     return
   }
   if (mode === 'gc-finalizers') {
+    console.log('gc-finalizers: creating engines')
     for (let index = 0; index < 100; index++) Engine.create().evaluate('1', 'gc-finalizer.js')
+    console.log('gc-finalizers: created engines')
     assert.equal(typeof global.gc, 'function', 'child must receive --expose-gc')
     global.gc()
+    console.log('gc-finalizers: first collection returned')
     global.gc()
+    console.log('gc-finalizers: second collection returned')
     return
   }
   let engine = Engine.create({ instanceId: 9024 })

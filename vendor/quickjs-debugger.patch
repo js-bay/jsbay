@@ -7,7 +7,7 @@
 +#if JSBAY_INSPECTOR
 +    JSLocationHandler *location_handler;
 +    void *location_opaque;
-+    jsbay_qjs_debugger_work_predicate_t *location_work_predicate;
++    jsbay_qjs_debugger_location_predicate_t *location_work_predicate;
 +    JSBreakLocationHandler *break_location_handler;
 +    void *break_location_opaque;
 +    int location_last_line;
@@ -91,7 +91,7 @@
 +    rt->exception_opaque = opaque;
 +}
 +
-+void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_work_predicate_t *predicate)
++void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_location_predicate_t *predicate)
 +{
 +    rt->location_work_predicate = predicate;
 +}
@@ -240,7 +240,7 @@
 +    JSStackFrame *current_frame;
 +    const uint8_t *saved_pc;
 +    const char *filename = NULL;
-+    if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque))) return;
++    if (!rt->location_handler || (rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque, b->jsbay_script_tag))) return;
 +    line = find_line_num(ctx, b, (int)(pc - b->byte_code_buf), &column);
 +    if (line <= 0) return;
 +    force = __atomic_exchange_n(&rt->location_force_notify, 0, __ATOMIC_SEQ_CST);
@@ -516,13 +516,14 @@
                      put_short_code(&bc_out, op + 1, idx);
 --- a/quickjs.h
 +++ b/quickjs.h
-@@ -993,6 +993,23 @@
+@@ -993,6 +993,24 @@
  /* return != 0 if the JS code needs to be interrupted */
  typedef int JSInterruptHandler(JSRuntime *rt, void *opaque);
  void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
 +
 +#if JSBAY_INSPECTOR
 +typedef int jsbay_qjs_debugger_work_predicate_t(void *opaque);
++typedef int jsbay_qjs_debugger_location_predicate_t(void *opaque, uint64_t script_tag);
 +typedef void JSLocationHandler(JSContext *ctx, const char *filename, int line, int column, int depth, uint64_t script_tag, void *opaque);
 +typedef void JSExceptionHandler(JSContext *ctx, int caught, void *opaque);
 +typedef void JSBreakLocationHandler(JSContext *ctx, const char *filename, int line, int column, uint64_t script_tag, int complete, int truncated, void *opaque);
@@ -532,7 +533,7 @@
 +void JS_RequestLocationCallback(JSRuntime *rt);
 +void JS_SetDebuggerHandler(JSRuntime *rt, JSDebuggerHandler *cb, void *opaque);
 +void JS_SetExceptionHandler(JSRuntime *rt, JSExceptionHandler *cb, void *opaque);
-+void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_work_predicate_t *predicate);
++void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_location_predicate_t *predicate);
 +void jsbay_qjs_set_exception_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_work_predicate_t *predicate);
 +JSValue JS_CopyDebugScope(JSContext *ctx, int frame_index, int scope);
 +JSValue JS_EvalInDebugFrame(JSContext *ctx, int frame_index, const char *expr, size_t len);

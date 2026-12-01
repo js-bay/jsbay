@@ -161,25 +161,8 @@ pub fn isBigIntFunction(ctx: Context) ?jsc.JSObjectRef {
     return entry.is_big_int orelse return null;
 }
 
-test "JSC context intrinsics remain usable when BigInt is absent" {
-    const testing = std.testing;
-    const group = jsc.JSContextGroupCreate() orelse return error.OutOfMemory;
-    defer jsc.JSContextGroupRelease(group);
-    const ctx = jsc.JSGlobalContextCreateInGroup(group, null) orelse return error.OutOfMemory;
-    defer jsc.JSGlobalContextRelease(ctx);
-    const remove = common.jsStringFromSlice("delete globalThis.BigInt") orelse return error.OutOfMemory;
-    defer jsc.JSStringRelease(remove);
-    var exception: jsc.JSValueRef = null;
-    _ = jsc.JSEvaluateScript(ctx, remove, null, null, 1, &exception);
-    try testing.expect(exception == null);
-    try testing.expect(captureFunctionApply(ctx));
-    defer releaseFunctionApply(ctx);
-    const ordinary = common.jsStringFromSlice("40 + 2") orelse return error.OutOfMemory;
-    defer jsc.JSStringRelease(ordinary);
-    exception = null;
-    const result = jsc.JSEvaluateScript(ctx, ordinary, null, null, 1, &exception);
-    try testing.expect(exception == null and result != null);
-    try testing.expectEqual(@as(f64, 42), jsc.JSValueToNumber(ctx, result, &exception));
+test {
+    _ = @import("value_tests.zig");
 }
 
 // ---- Top-level value singletons ----
@@ -377,7 +360,7 @@ pub fn newStringVal(ctx: Context, str: []const u8) Value {
     jsc.JSValueProtect(ctx_ref, result);
     return result;
 }
-
+pub const newStringValUtf16 = @import("utf16.zig").newStringVal;
 pub fn newNullVal(ctx: Context) Value {
     const result = jsc.JSValueMakeNull(@ptrCast(ctx));
     jsc.JSValueProtect(@ptrCast(ctx), result);
@@ -492,7 +475,7 @@ pub fn valueToStringAlloc(allocator: std.mem.Allocator, ctx: Context, val: Value
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     return common.valueToStringAlloc(allocator, ctx_ref, common.liftSentinel(ctx_ref, val));
 }
-
+pub const valueToUtf16Alloc = @import("utf16.zig").valueToAlloc;
 pub fn valueToStringVal(ctx: Context, val: Value) ?[]const u8 {
     return valueToStringAlloc(std.heap.c_allocator, ctx, val);
 }

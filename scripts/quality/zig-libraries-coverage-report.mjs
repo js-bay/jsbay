@@ -4,6 +4,7 @@ const packageNames = new Set([
   'bytecode_cache',
   'cmph',
   'commonjs',
+  'debug_gate',
   'hyper_box',
   'inspector',
   'inspector_transport',

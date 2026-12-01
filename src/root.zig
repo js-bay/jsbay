@@ -92,6 +92,8 @@ pub const simd_utf = @import("simd_utf");
 /// Stable Zig access to the installed typed C ABI.  Keep implementation-only helpers in c_api.zig private to the package: importing this module must not expose test-only string-evaluation or fault-injection helpers.
 pub const c_api = struct {
     pub const Utf8 = c_api_impl.Utf8;
+    pub const Utf16 = c_api_impl.Utf16;
+    pub const Utf16Buffer = c_api_impl.Utf16Buffer;
     pub const Bytes = c_api_impl.Bytes;
     pub const EvalOptions = c_api_impl.EvalOptions;
     pub const VersionInfo = c_api_impl.VersionInfo;
@@ -118,6 +120,8 @@ pub const c_api = struct {
     pub const jsbay_engine_create = c_api_impl.jsbay_engine_create;
     pub const jsbay_engine_create_with_limits = c_api_impl.jsbay_engine_create_with_limits;
     pub const jsbay_engine_destroy = c_api_impl.jsbay_engine_destroy;
+    pub const jsbay_engine_destroy_generation = c_api_impl.jsbay_engine_destroy_generation;
+    pub const jsbay_engine_with_generation_scope = c_api_impl.jsbay_engine_with_generation_scope;
     pub const jsbay_engine_set_resource_limits = c_api_impl.jsbay_engine_set_resource_limits;
     pub const jsbay_engine_get_resource_usage = c_api_impl.jsbay_engine_get_resource_usage;
     pub const jsbay_resource_global_usage = c_api_impl.jsbay_resource_global_usage;
@@ -127,10 +131,12 @@ pub const c_api = struct {
     pub const jsbay_engine_set_error_observer = c_api_impl.jsbay_engine_set_error_observer;
     pub const jsbay_library_backend = c_api_impl.jsbay_library_backend;
     pub const jsbay_library_capabilities = c_api_impl.jsbay_library_capabilities;
+    pub const jsbay_engine_capabilities = c_api_impl.jsbay_engine_capabilities;
     pub const jsbay_available_backends = c_api_impl.jsbay_available_backends;
     pub const jsbay_engine_create_with_options = c_api_impl.jsbay_engine_create_with_options;
     pub const EngineCreateOptionsC = c_api_impl.EngineCreateOptionsC;
     pub const jsbay_engine_request_interrupt = c_api_impl.jsbay_engine_request_interrupt;
+    pub const jsbay_engine_request_interrupt_for_generation = c_api_impl.jsbay_engine_request_interrupt_for_generation;
     pub const jsbay_engine_clear_interrupt = c_api_impl.jsbay_engine_clear_interrupt;
     pub const jsbay_engine_set_execution_time_limit = c_api_impl.jsbay_engine_set_execution_time_limit;
     pub const jsbay_engine_set_execution_budget = c_api_impl.jsbay_engine_set_execution_budget;
@@ -170,6 +176,7 @@ pub const c_api = struct {
     pub const jsbay_value_new_bool = c_api_impl.jsbay_value_new_bool;
     pub const jsbay_value_new_number = c_api_impl.jsbay_value_new_number;
     pub const jsbay_value_new_string = c_api_impl.jsbay_value_new_string;
+    pub const jsbay_value_new_string_utf16 = c_api_impl.jsbay_value_new_string_utf16;
     pub const jsbay_value_new_array_buffer = c_api_impl.jsbay_value_new_array_buffer;
     pub const jsbay_value_new_array_buffer_no_copy = c_api_impl.jsbay_value_new_array_buffer_no_copy;
     pub const jsbay_value_new_json = c_api_impl.jsbay_value_new_json;
@@ -180,6 +187,8 @@ pub const c_api = struct {
     pub const jsbay_value_to_bool = c_api_impl.jsbay_value_to_bool;
     pub const jsbay_value_to_number = c_api_impl.jsbay_value_to_number;
     pub const jsbay_value_to_utf8 = c_api_impl.jsbay_value_to_utf8;
+    pub const jsbay_value_to_utf16 = c_api_impl.jsbay_value_to_utf16;
+    pub const jsbay_free_utf16 = c_api_impl.jsbay_free_utf16;
     pub const jsbay_value_to_json = c_api_impl.jsbay_value_to_json;
     pub const jsbay_value_copy_buffer = c_api_impl.jsbay_value_copy_buffer;
     pub const jsbay_value_get = c_api_impl.jsbay_value_get;
@@ -196,6 +205,11 @@ pub const c_api = struct {
 // Force export C API symbols in static/shared library builds
 comptime {
     _ = c_api_impl;
+    _ = @import("abi/interrupt_control.zig");
+    _ = @import("abi/generation_scope.zig");
+    _ = &c_api_impl.jsbay_value_new_string_utf16;
+    _ = &c_api_impl.jsbay_value_to_utf16;
+    _ = &c_api_impl.jsbay_free_utf16;
 }
 
 // Pull in the test aggregator so `zig build test` discovers the suites under src/tests/.
@@ -204,4 +218,11 @@ comptime {
         _ = @import("tests/all_tests.zig");
         _ = @import("multi_pack.zig");
     }
+}
+
+test "public C ABI exposes UTF-16 types" {
+    const input: c_api.Utf16 = .{ .data = null, .len = 0 };
+    const output: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
+    try @import("std").testing.expectEqual(@as(usize, 0), input.len);
+    try @import("std").testing.expectEqual(@as(usize, 0), output.len);
 }

@@ -17,3 +17,5 @@ void JS_WalkHeapGraph(JSRuntime *, JSHeapGraphNodeVisitor *, JSHeapGraphEdgeVisi
 #if JSBAY_INSPECTOR
 #endif
 int jsbay_qjs_JS_IsPromise(JSContext *, JSValueConst);
+JSValue jsbay_qjs_NewStringUTF16(JSContext *, const uint16_t *, size_t);
+int jsbay_qjs_CopyStringUTF16(JSValueConst, uint16_t *, size_t, size_t *);

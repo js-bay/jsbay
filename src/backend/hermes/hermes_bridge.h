@@ -75,6 +75,9 @@ void hermes_inspector_source_end(JsbayHermesContext *ctx);
 
 HermesEvalResult hermes_eval(JsbayHermesContext *ctx, const char *src, size_t src_len,
                              const char *filename, size_t filename_len);
+HermesEvalResult hermes_eval_discarding_result(JsbayHermesContext *ctx, const char *src,
+                                               size_t src_len, const char *filename,
+                                               size_t filename_len);
 void hermes_eval_result_free(HermesEvalResult r);
 
 HermesValue hermes_undefined(void);
@@ -83,6 +86,7 @@ HermesValue hermes_new_bool(JsbayHermesContext *ctx, bool v);
 HermesValue hermes_new_int32(JsbayHermesContext *ctx, int32_t v);
 HermesValue hermes_new_float64(JsbayHermesContext *ctx, double v);
 HermesValue hermes_new_string(JsbayHermesContext *ctx, const char *utf8, size_t len);
+HermesValue hermes_new_string_utf16(JsbayHermesContext *ctx, const uint16_t *utf16, size_t len);
 HermesValue hermes_new_object(JsbayHermesContext *ctx);
 HermesValue hermes_new_array(JsbayHermesContext *ctx, uint32_t len);
 
@@ -113,6 +117,7 @@ bool hermes_to_float64(JsbayHermesContext *ctx, HermesValue v, double *out);
 
 char *hermes_value_to_utf8(JsbayHermesContext *ctx, HermesValue v);
 char *hermes_value_to_utf8_n(JsbayHermesContext *ctx, HermesValue v, size_t *out_len);
+uint16_t *hermes_value_to_utf16_n(JsbayHermesContext *ctx, HermesValue v, size_t *out_len);
 char *hermes_json_stringify(JsbayHermesContext *ctx, HermesValue v);
 HermesValue hermes_json_parse(JsbayHermesContext *ctx, const char *utf8, size_t len);
 
@@ -244,7 +249,10 @@ HermesOpResult hermes_value_to_string_result(JsbayHermesContext *ctx, HermesValu
 HermesOpResult hermes_set_property_result(JsbayHermesContext *ctx, HermesValue obj, const char *key, HermesValue val);
 HermesOpResult hermes_call_result(JsbayHermesContext *ctx, HermesValue fn, HermesValue this_val,
                                   const HermesValue *args, size_t argc);
-void hermes_throw_value(JsbayHermesContext *ctx, HermesValue exception);
+/* Consume an exclusively owned exception handle without copying. False leaves it owned by the caller. */
+bool hermes_take_throw_value(JsbayHermesContext *ctx, HermesValue exception);
+/* Store a process-lifetime literal throw message without allocating. */
+void hermes_throw_static(JsbayHermesContext *ctx, const char *message);
 HermesOpResult hermes_construct(JsbayHermesContext *ctx, HermesValue ctor,
                                 const HermesValue *args, size_t argc);
 HermesBoolOpResult hermes_has_in(JsbayHermesContext *ctx, HermesValue obj, const char *key);

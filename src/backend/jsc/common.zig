@@ -86,6 +86,10 @@ pub fn jsStringFromSlice(s: []const u8) jsc.JSStringRef {
     return jsc.JSStringCreateWithCharacters(utf16.ptr, count);
 }
 
+pub fn jsStringFromUtf16(s: []const u16) jsc.JSStringRef {
+    return jsc.JSStringCreateWithCharacters(s.ptr, s.len);
+}
+
 var fail_next_typed_string_for_testing = std.atomic.Value(bool).init(false);
 
 pub fn failNextTypedStringForTesting() void {

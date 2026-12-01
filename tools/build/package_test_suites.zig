@@ -107,4 +107,14 @@ pub fn add(b: *std.Build, test_step: *std.Build.Step, target: anytype, optimize:
     const run_simd_utf_package = b.addRunArtifact(simd_utf_tests);
     test_step.dependOn(&run_simd_utf_package.step);
     package_test_step.dependOn(&run_simd_utf_package.step);
+
+    const debug_gate_tests = b.addTest(.{ .use_llvm = use_llvm, .root_module = b.createModule(.{
+        .root_source_file = dependencies.debug_gate.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "debug_gate", .module = modules.debug_gate }},
+    }), .filters = filters });
+    const run_debug_gate_package = b.addRunArtifact(debug_gate_tests);
+    test_step.dependOn(&run_debug_gate_package.step);
+    package_test_step.dependOn(&run_debug_gate_package.step);
 }
