@@ -39,7 +39,7 @@ fi
 
 mkdir -p "$work/kcov"
 echo 'Running JSC tests under kcov' >&2
-if ! kcov --include-path="$root/src/" --exclude-path="$root/src/tests/" "$work/kcov" "${binaries[0]}" 2>&1 | tee "$work/tests.log"; then
+if ! kcov --skip-solibs --include-path="$root/src/" --exclude-path="$root/src/tests/" "$work/kcov" "${binaries[0]}" 2>&1 | tee "$work/tests.log"; then
     echo 'JSC kcov collection failed' >&2
     exit 2
 fi
