@@ -217,6 +217,7 @@ jobs:
         run: |
           set -euo pipefail
           bash tests/ci/zig-jsc-coverage-progress-test.sh
+          bash tests/ci/zig-coverage-cache-lifecycle-test.sh
           node --test tests/ci/zig-coverage-summary-test.mjs tests/ci/zig-coverage-report-test.mjs
           node --test tests/ci/zig-coverage-merge-test.mjs
           node --test tests/ci/zig-coverage-aggregate-test.mjs

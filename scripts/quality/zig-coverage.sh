@@ -22,15 +22,27 @@ fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/jsbay-coverage.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 
+disk_usage() {
+    local phase="$1"
+    local usage
+    if usage="$(df -h "$work" 2>/dev/null | awk 'NR == 2 {printf "total=%s used=%s available=%s", $2, $3, $4}')" && [ -n "$usage" ]; then
+        echo "Disk usage $phase: $usage" >&2
+    else
+        echo "Disk usage $phase: unavailable" >&2
+    fi
+}
+
 cd "$root"
 backend_reports=()
 for backend in quickjs quickjs_ng; do
     cache="$work/$backend-cache"
     log="$work/$backend-build.log"
+    disk_usage "before $backend compile"
     if ! zig build test-compile "-Dbackend=$backend" -Dtest-llvm=true --cache-dir "$cache" > "$log" 2>&1; then
         cat "$log" >&2
         exit 2
     fi
+    disk_usage "after $backend compile"
     binaries=("$cache"/o/*/test)
     if [ "${#binaries[@]}" -ne 1 ] || [ ! -x "${binaries[0]}" ]; then
         echo "Expected exactly one compiled $backend engine test binary" >&2
@@ -44,6 +56,7 @@ for backend in quickjs quickjs_ng; do
         cat "$test_log" >&2
         exit 2
     fi
+    disk_usage "after $backend kcov"
     summary="$work/$backend-tests.json"
     if ! node scripts/quality/zig-coverage-summary.mjs < "$test_log" > "$summary"; then
         cat "$test_log" >&2
@@ -63,6 +76,7 @@ for backend in quickjs quickjs_ng; do
         cat "$test_log" >&2
         exit 2
     fi
+    disk_usage "after $backend summary and report validation"
     backend_reports+=("${reports[0]}")
     if [ "$backend" = quickjs_ng ]; then
         cp "${reports[0]}" "$output/coverage.cobertura.xml"
@@ -71,16 +85,21 @@ for backend in quickjs quickjs_ng; do
         cp "$summary" "$output/quickjs-tests.json"
     fi
     cat "$summary" >&2
+    disk_usage "before $backend compile cache removal"
+    rm -rf -- "$cache"
+    disk_usage "after $backend compile cache removal"
 done
 
 quickjs_dir="$(dirname "${backend_reports[0]}")"
 quickjs_ng_dir="$(dirname "${backend_reports[1]}")"
 cp "${backend_reports[0]}" "$output/quickjs-coverage.cobertura.xml"
 cp "${backend_reports[1]}" "$output/quickjs-ng-coverage.cobertura.xml"
+disk_usage 'before kcov merge'
 if ! kcov --merge "$work/merged" "$quickjs_dir" "$quickjs_ng_dir" > "$work/merge.log" 2>&1; then
     cat "$work/merge.log" >&2
     exit 2
 fi
+disk_usage 'after kcov merge'
 merged_report="$work/merged/kcov-merged/cobertura.xml"
 test -s "$merged_report"
 if ! node scripts/quality/zig-coverage-report.mjs < "$merged_report"; then
