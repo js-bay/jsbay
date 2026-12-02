@@ -7,11 +7,39 @@ OUT="${ANDROID_TEST_OUT:-${TMPDIR:-/tmp}/jsbay-android-host}"
 JDK_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
 GRADLE_LIB="${KOTLIN_GRADLE_LIB:-$(find "$HOME/.gradle/wrapper/dists/gradle-8.7-bin" -path '*/gradle-8.7/lib' -type d | head -1)}"
 test -x "$JDK_HOME/bin/java" && test -n "$GRADLE_LIB"
-if [[ $(uname -s) == Darwin ]]; then
-    source "$ROOT/tests/android-sdk/ubsan-jvm-env.sh"
-    jsbay_configure_jvm_ubsan_options
-    JAVA_HOME="$JDK_HOME" bash "$ROOT/tests/android-sdk/ubsan-jvm-signal-test.sh"
-fi
+HOST_OS="$(uname -s)"
+case "$HOST_OS" in
+    Darwin)
+        source "$ROOT/tests/android-sdk/ubsan-jvm-env.sh"
+        jsbay_configure_jvm_ubsan_options
+        JAVA_HOME="$JDK_HOME" bash "$ROOT/tests/android-sdk/ubsan-jvm-signal-test.sh"
+        JNI_CC="${CC:-cc}"
+        JNI_OS_INCLUDE="$JDK_HOME/include/darwin"
+        JNI_LIB_FILE="$OUT/libjsbay_android.dylib"
+        JNI_LINK_FLAGS=(-lm -fsanitize=undefined)
+        ;;
+    Linux)
+        JNI_CC="${CC:-gcc}"
+        JNI_OS_INCLUDE="$JDK_HOME/include/linux"
+        JNI_LIB_FILE="$OUT/libjsbay_android.so"
+        JNI_LINK_FLAGS=(-lm -pthread -ldl -fsanitize=undefined -fno-sanitize-recover=undefined -Wl,-z,defs)
+        ;;
+    *)
+        echo "Unsupported host OS for Android host JNI test: $HOST_OS" >&2
+        exit 2
+        ;;
+esac
+test -d "$JNI_OS_INCLUDE"
+
+build_jni_lib() {
+    "$JNI_CC" -std=c11 -Wall -Wextra -Werror -fPIC -shared "$@" \
+        -I"$JDK_HOME/include" -I"$JNI_OS_INCLUDE" -I"$ROOT/include" \
+        "$ROOT/sdk/android/jsbay/src/main/cpp/jsbay_android.c" "$CORE" \
+        "${JNI_LINK_FLAGS[@]}" -o "$JNI_LIB_FILE"
+    if [[ "$HOST_OS" == Linux ]] && command -v readelf >/dev/null 2>&1; then
+        readelf -d "$JNI_LIB_FILE" | grep -Eq 'NEEDED.*libubsan'
+    fi
+}
 mkdir -p "$OUT/classes"
 "$JDK_HOME/bin/javac" -encoding UTF-8 -d "$OUT/classes" "$ROOT"/tests/android-sdk/android/os/Handler.java "$ROOT"/tests/android-sdk/android/os/Looper.java "$ROOT"/tests/android-sdk/android/os/HandlerThread.java
 "$JDK_HOME/bin/java" -cp "$GRADLE_LIB/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath "$OUT/classes:$GRADLE_LIB/kotlin-stdlib-1.9.22.jar:$GRADLE_LIB/annotations-24.0.1.jar" -d "$OUT/classes" "$ROOT"/sdk/android/jsbay/src/main/kotlin/io/jsbay/*.kt "$ROOT"/tests/android-sdk/KotlinConsumer.kt
@@ -41,9 +69,9 @@ fi
 echo "PASS: KotlinHookNegative compile rejected (JNI hooks stay internal)"
 "$JDK_HOME/bin/jar" --create --file "$OUT/consumer.jar" -C "$OUT/classes" .
 if [ -n "${JSBAY_ANDROID_TEST_FAIL_STAGE:-}" ]; then
-    cc -std=c11 -Wall -Wextra -Werror -fPIC -shared "-DJSBAY_ANDROID_TEST_FAIL_STAGE=${JSBAY_ANDROID_TEST_FAIL_STAGE}" -I"$JDK_HOME/include" -I"$JDK_HOME/include/darwin" -I"$ROOT/include" "$ROOT/sdk/android/jsbay/src/main/cpp/jsbay_android.c" "$CORE" -lm -fsanitize=undefined -o "$OUT/libjsbay_android.dylib"
+    build_jni_lib "-DJSBAY_ANDROID_TEST_FAIL_STAGE=${JSBAY_ANDROID_TEST_FAIL_STAGE}"
     JAVA_LOG="$OUT/jni-fault-java.log"
-    if ! "$JDK_HOME/bin/java" -Xcheck:jni -Djava.library.path="$OUT" -Djsbay.android.bridgeFault=true -cp "$OUT/classes:$GRADLE_LIB/kotlin-stdlib-1.9.22.jar" io.jsbay.consumer.ConsumerMain >"$JAVA_LOG" 2>&1; then
+    if ! env -u LD_PRELOAD "$JDK_HOME/bin/java" -Xcheck:jni -Djava.library.path="$OUT" -Djsbay.android.bridgeFault=true -cp "$OUT/classes:$GRADLE_LIB/kotlin-stdlib-1.9.22.jar" io.jsbay.consumer.ConsumerMain >"$JAVA_LOG" 2>&1; then
         cat "$JAVA_LOG"
         exit 1
     fi
@@ -53,6 +81,6 @@ if [ -n "${JSBAY_ANDROID_TEST_FAIL_STAGE:-}" ]; then
         exit 1
     fi
 else
-    cc -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$JDK_HOME/include" -I"$JDK_HOME/include/darwin" -I"$ROOT/include" "$ROOT/sdk/android/jsbay/src/main/cpp/jsbay_android.c" "$CORE" -lm -fsanitize=undefined -o "$OUT/libjsbay_android.dylib"
-    "$JDK_HOME/bin/java" -Xcheck:jni -Djava.library.path="$OUT" -cp "$OUT/classes:$GRADLE_LIB/kotlin-stdlib-1.9.22.jar" io.jsbay.consumer.HostLoopMain
+    build_jni_lib
+    env -u LD_PRELOAD "$JDK_HOME/bin/java" -Xcheck:jni -Djava.library.path="$OUT" -cp "$OUT/classes:$GRADLE_LIB/kotlin-stdlib-1.9.22.jar" io.jsbay.consumer.HostLoopMain
 fi
