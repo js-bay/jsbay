@@ -212,19 +212,43 @@ jobs:
       - name: Add Homebrew to PATH
         run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
 
-      - name: Report QuickJS-NG engine coverage
+      - name: Report Zig engine coverage
         timeout-minutes: 20
         run: |
           set -euo pipefail
+          bash tests/ci/zig-coverage-cache-lifecycle-test.sh
           node --test tests/ci/zig-coverage-summary-test.mjs tests/ci/zig-coverage-report-test.mjs
+          node --test tests/ci/zig-coverage-merge-test.mjs
+          node --test tests/ci/zig-inline-test-coverage-test.mjs
+          node --test tests/ci/zig-coverage-badge-test.mjs
           if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
           bash scripts/quality/zig-coverage.sh "$RUNNER_TEMP/jsbay-coverage"
+          echo "$GITHUB_SHA" > "$RUNNER_TEMP/jsbay-coverage/source-commit.txt"
 
       - name: Upload QuickJS-NG engine coverage
         uses: actions/upload-artifact@v6
         with:
           name: quickjs-ng-engine-coverage
-          path: ${{ runner.temp }}/jsbay-coverage/
+          path: |
+            ${{ runner.temp }}/jsbay-coverage/coverage.cobertura.xml
+            ${{ runner.temp }}/jsbay-coverage/coverage-tests.json
+            ${{ runner.temp }}/jsbay-coverage/pawl.coverage.yaml
+          if-no-files-found: error
+
+      - name: Upload merged Zig engine coverage
+        uses: actions/upload-artifact@v6
+        with:
+          name: quickjs-engines-compiled-zig-coverage
+          path: |
+            ${{ runner.temp }}/jsbay-coverage/quickjs-coverage.cobertura.xml
+            ${{ runner.temp }}/jsbay-coverage/quickjs-ng-coverage.cobertura.xml
+            ${{ runner.temp }}/jsbay-coverage/quickjs-engines-coverage.cobertura.xml
+            ${{ runner.temp }}/jsbay-coverage/quickjs-engines-coverage.json
+            ${{ runner.temp }}/jsbay-coverage/pawl.quickjs-engines-coverage.yaml
+            ${{ runner.temp }}/jsbay-coverage/coverage-tests.json
+            ${{ runner.temp }}/jsbay-coverage/quickjs-tests.json
+            ${{ runner.temp }}/jsbay-coverage/quickjs-ng-tests.json
+            ${{ runner.temp }}/jsbay-coverage/source-commit.txt
           if-no-files-found: error
 
       - name: Upload invalid coverage report
@@ -232,7 +256,9 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: invalid-quickjs-ng-engine-coverage
-          path: ${{ runner.temp }}/jsbay-coverage/
+          path: |
+            ${{ runner.temp }}/jsbay-coverage/coverage-invalid.cobertura.xml
+            ${{ runner.temp }}/jsbay-coverage/debug-lines-sample.txt
           if-no-files-found: ignore
 
   linux-engine:
