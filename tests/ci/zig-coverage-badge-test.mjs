@@ -54,7 +54,7 @@ test('publishes a validated coverage value on a data-only branch and advances it
   assert.equal(first.status, 0, first.stderr)
   assert.deepEqual(branchBadge(state.remote), {
     schemaVersion: 1,
-    label: 'QuickJS-NG compiled line coverage',
+    label: 'QuickJS and QuickJS-NG compiled Zig line coverage',
     message: '90.0%',
     color: 'blue',
     sourceSha: state.firstSha,
@@ -160,4 +160,16 @@ test('reads coverage counts from the real root after XML comments are removed', 
   const result = publish(state.checkout, report, state.firstSha)
   assert.equal(result.status, 0, result.stderr)
   assert.equal(branchBadge(state.remote).message, '90.0%')
+})
+
+test('downloads the two-engine merged report from the successful CI run', () => {
+  const workflow = readFileSync(resolve('.github/workflows/coverage-badge.yml'), 'utf8')
+  const ci = readFileSync(resolve('.github/workflows/ci.yml'), 'utf8')
+  assert.match(workflow, /name: quickjs-engines-compiled-zig-coverage/)
+  assert.match(workflow, /quickjs-engines-coverage\.cobertura\.xml/)
+  assert.doesNotMatch(workflow, /quickjs-ng-engine-coverage/)
+  assert.match(ci, /jsbay-coverage\/quickjs-coverage\.cobertura\.xml/)
+  assert.match(ci, /jsbay-coverage\/quickjs-ng-coverage\.cobertura\.xml/)
+  assert.match(ci, /jsbay-coverage\/quickjs-tests\.json/)
+  assert.match(ci, /jsbay-coverage\/quickjs-ng-tests\.json/)
 })

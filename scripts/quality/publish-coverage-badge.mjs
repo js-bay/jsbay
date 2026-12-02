@@ -25,7 +25,7 @@ const linesCovered = Number(attribute('lines-covered'))
 if (!Number.isSafeInteger(linesValid) || !Number.isSafeInteger(linesCovered) || linesValid <= 0 || linesCovered <= 0 || linesCovered > linesValid) throw new Error('Coverage report has invalid line counts')
 
 const percentage = `${(Math.round((linesCovered / linesValid) * 1000) / 10).toFixed(1)}%`
-const badge = `${JSON.stringify({ schemaVersion: 1, label: 'QuickJS-NG compiled line coverage', message: percentage, color: 'blue', sourceSha }, null, 2)}\n`
+const badge = `${JSON.stringify({ schemaVersion: 1, label: 'QuickJS and QuickJS-NG compiled Zig line coverage', message: percentage, color: 'blue', sourceSha }, null, 2)}\n`
 let completed = false
 for (let attempt = 1; attempt <= 3; attempt += 1) {
   git(['fetch', '--no-tags', 'origin', 'main:refs/remotes/origin/main'])

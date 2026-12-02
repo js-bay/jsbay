@@ -124,6 +124,8 @@ test -s "$state/merge-inputs"
 test "$(wc -l < "$state/merge-inputs")" -eq 2
 test -s "$success_output/quickjs-coverage.cobertura.xml"
 test -s "$success_output/quickjs-ng-coverage.cobertura.xml"
+test -s "$success_output/quickjs-tests.json"
+test -s "$success_output/quickjs-ng-tests.json"
 test -s "$success_output/quickjs-engines-coverage.cobertura.xml"
 test -s "$success_output/quickjs-engines-coverage.json"
 

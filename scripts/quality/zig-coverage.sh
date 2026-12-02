@@ -9,7 +9,7 @@ root="$(git rev-parse --show-toplevel)"
 output="$1"
 mkdir -p "$output"
 output="$(cd "$output" && pwd -P)"
-for file in coverage.cobertura.xml coverage-invalid.cobertura.xml coverage-tests.json quickjs-tests.json pawl.coverage.yaml quickjs-coverage.cobertura.xml quickjs-ng-coverage.cobertura.xml quickjs-engines-coverage.cobertura.xml pawl.quickjs-engines-coverage.yaml quickjs-engines-coverage.json zig-coverage-inventory.json; do
+for file in coverage.cobertura.xml coverage-invalid.cobertura.xml coverage-tests.json quickjs-tests.json quickjs-ng-tests.json pawl.coverage.yaml quickjs-coverage.cobertura.xml quickjs-ng-coverage.cobertura.xml quickjs-engines-coverage.cobertura.xml pawl.quickjs-engines-coverage.yaml quickjs-engines-coverage.json; do
     if [ -e "$output/$file" ]; then
         echo "Coverage output already exists: $output/$file" >&2
         exit 2
@@ -81,6 +81,7 @@ for backend in quickjs quickjs_ng; do
     if [ "$backend" = quickjs_ng ]; then
         cp "${reports[0]}" "$output/coverage.cobertura.xml"
         cp "$summary" "$output/coverage-tests.json"
+        cp "$summary" "$output/quickjs-ng-tests.json"
     else
         cp "$summary" "$output/quickjs-tests.json"
     fi

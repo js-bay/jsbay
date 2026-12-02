@@ -1,6 +1,5 @@
 const std = @import("std");
 const zev_build = @import("zev");
-const package_test_suites = @import("tools/build/package_test_suites.zig");
 const build_support = @import("build_support.zig");
 
 const quickjs_root = "vendor/quickjs";
@@ -456,28 +455,104 @@ pub fn build(b: *std.Build) void {
     b.step("test-state-tcas-engine", "Run state_tcas harnesses over ActiveEngine + host dispatch / JS queues").dependOn(&run_state_tcas_engine.step);
 
     if (!stress_tests) {
-        package_test_suites.add(b, test_step, target, optimize, test_filter, .{
-            .zev = zev_dep,
-            .js_event_loop = js_event_loop_dep,
-            .inspector = inspector_dep,
-            .inspector_transport = inspector_transport_dep,
-            .bytecode_cache = bytecode_cache_dep,
-            .commonjs = commonjs_dep,
-            .hyper_box = hyper_box_dep,
-            .cmph = cmph_dep,
-            .simd_utf = simd_utf_dep,
-            .debug_gate = debug_gate_dep,
-        }, .{
-            .zev = zev,
-            .js_event_loop = js_event_loop,
-            .inspector = inspector,
-            .inspector_transport = inspector_transport,
-            .bytecode_cache = bytecode_cache,
-            .hyper_box = hyper_box,
-            .cmph = cmph,
-            .simd_utf = simd_utf,
-            .debug_gate = debug_gate,
+        const package_test_step = b.step("test-packages", "Run local package suites and the state_tcas harness");
+        const zev_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = zev_dep.path("src/tests.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "zev", .module = zev }},
+            }),
+            .filters = if (test_filter) |filter| &.{filter} else &.{},
         });
+        const run_zev_package = b.addRunArtifact(zev_tests);
+        test_step.dependOn(&run_zev_package.step);
+        package_test_step.dependOn(&run_zev_package.step);
+        const js_event_loop_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = js_event_loop_dep.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "js_event_loop", .module = js_event_loop },
+                .{ .name = "zev", .module = zev },
+            },
+        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_js_event_loop_package = b.addRunArtifact(js_event_loop_tests);
+        test_step.dependOn(&run_js_event_loop_package.step);
+        package_test_step.dependOn(&run_js_event_loop_package.step);
+        const inspector_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = inspector_dep.path("src/tests.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "inspector", .module = inspector }},
+            }),
+            .filters = if (test_filter) |filter| &.{filter} else &.{},
+        });
+        const run_inspector_package = b.addRunArtifact(inspector_tests);
+        test_step.dependOn(&run_inspector_package.step);
+        package_test_step.dependOn(&run_inspector_package.step);
+        const transport_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = inspector_transport_dep.path("src/tests.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "inspector_transport", .module = inspector_transport },
+                    .{ .name = "test_client", .module = inspector_transport_dep.module("portable_test_client") },
+                    .{ .name = "portable_socket", .module = inspector_transport_dep.module("portable_socket") },
+                    .{ .name = "zev", .module = zev },
+                },
+            }),
+            .filters = if (test_filter) |filter| &.{filter} else &.{},
+        });
+        const run_transport_package = b.addRunArtifact(transport_tests);
+        test_step.dependOn(&run_transport_package.step);
+        package_test_step.dependOn(&run_transport_package.step);
+        const bytecode_cache_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = bytecode_cache_dep.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "bytecode_cache", .module = bytecode_cache }},
+        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_bytecode_cache_package = b.addRunArtifact(bytecode_cache_tests);
+        test_step.dependOn(&run_bytecode_cache_package.step);
+        package_test_step.dependOn(&run_bytecode_cache_package.step);
+        const commonjs_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = commonjs_dep.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_commonjs_package = b.addRunArtifact(commonjs_tests);
+        test_step.dependOn(&run_commonjs_package.step);
+        package_test_step.dependOn(&run_commonjs_package.step);
+        const hyper_box_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = hyper_box_dep.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "hyper_box", .module = hyper_box }},
+        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_hyper_box_package = b.addRunArtifact(hyper_box_tests);
+        test_step.dependOn(&run_hyper_box_package.step);
+        package_test_step.dependOn(&run_hyper_box_package.step);
+        const cmph_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = cmph_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "cmph", .module = cmph }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_cmph_package = b.addRunArtifact(cmph_tests);
+        test_step.dependOn(&run_cmph_package.step);
+        package_test_step.dependOn(&run_cmph_package.step);
+        const simd_utf_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = simd_utf_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "simd_utf", .module = simd_utf }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_simd_utf_package = b.addRunArtifact(simd_utf_tests);
+        test_step.dependOn(&run_simd_utf_package.step);
+        package_test_step.dependOn(&run_simd_utf_package.step);
+        const debug_gate_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = debug_gate_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug_gate", .module = debug_gate }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_debug_gate_package = b.addRunArtifact(debug_gate_tests);
+        test_step.dependOn(&run_debug_gate_package.step);
+        package_test_step.dependOn(&run_debug_gate_package.step);
 
         // state_tcas: calendar / toy ducks / real Scheduler+Driver (Timer/Notifier) / Safety-Liveness. Independent of ActiveEngine vendors so it can green without QuickJS checkout. Driver.testing pulls zev.Loop; import zev like js_event_loop package tests.
         const state_tcas_harness = b.addTest(.{
