@@ -71,8 +71,9 @@ static void on_exception(JSContext *ctx, int caught, void *opaque) {
     exception_calls++;
 }
 
-static int location_work(void *opaque) {
+static int location_work(void *opaque, uint64_t script_tag) {
     (void)opaque;
+    (void)script_tag;
     return location_work_enabled;
 }
 
