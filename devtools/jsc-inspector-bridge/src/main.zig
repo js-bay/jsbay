@@ -17,15 +17,23 @@ test {
 }
 
 const Options = struct {
+    discovery_timeout_ms: u64 = default_discovery_timeout_ms,
     socket: ?[]const u8 = null,
     application: ?[]const u8 = null,
     target: ?[]const u8 = null,
     port: u16 = 9229,
     probe: bool = false,
+    discover_only: bool = false,
     trace: bool = false,
+    wir_diagnostics: bool = false,
+    strict_target: bool = false,
 };
 
+const default_discovery_timeout_ms: u64 = 10_000;
+const max_discovery_timeout_ms: u64 = 60_000;
+
 pub fn main(init: std.process.Init) !void {
+    const startup_started = zev.monotonicMilliseconds();
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
     // The client, the bridge, and the transport outlive the argument arena. An arena ignores every free it did not just hand out, so a long debug session would grow until the process is killed.
@@ -34,17 +42,49 @@ pub fn main(init: std.process.Init) !void {
         try usage(init);
         return error.Usage;
     };
+    if (!validOptions(options)) {
+        try usage(init);
+        return error.Usage;
+    }
     if (options.socket == null) {
         try usage(init);
         return error.Usage;
     }
 
     wir.trace_enabled = options.trace;
-    var client = try wir.Client.connect(allocator, init.io, options.socket.?);
+    wir.diagnostic_enabled = options.wir_diagnostics;
+    wir.beginDiagnostics(startup_started);
+    wir.diagnosticStartup(.main_entered);
+    wir.diagnosticStartup(.before_relay_connect);
+    var client = wir.Client.connect(allocator, init.io, options.socket.?) catch |err| {
+        wir.diagnosticStartup(.relay_connect_failed);
+        if (options.discover_only) {
+            try print(init, "discovery: error\n", .{});
+            std.process.exit(4);
+        }
+        return err;
+    };
+    wir.diagnosticStartup(.relay_connected);
+    if (options.discover_only) {
+        var target = wir.discoverStrict(client, options.application.?, options.target.?, options.discovery_timeout_ms) catch |err| {
+            const status = discoveryStatus(err);
+            const exit_code = discoveryExitCode(err);
+            client.deinit();
+            try print(init, "discovery: {s}\n", .{status});
+            std.process.exit(exit_code);
+        };
+        target.deinit(allocator);
+        client.deinit();
+        try print(init, "discovery: found\n", .{});
+        std.process.exit(0);
+    }
     defer client.deinit();
 
     // The bridge holds its own copy of the identifiers; this one keeps them alive for the probe path and releases them on the way out.
-    var target = try wir.attach(client, options.application, options.target, 10_000);
+    var target = if (options.strict_target) blk: {
+        if (options.application == null or options.target == null) return error.Usage;
+        break :blk try wir.attachStrict(client, options.application.?, options.target.?, options.discovery_timeout_ms);
+    } else try wir.attach(client, options.application, options.target, options.discovery_timeout_ms);
     defer target.deinit(allocator);
     try print(init, "attached: application={s} page={d} title={s}\n", .{ target.application_name, target.page, target.title });
 
@@ -84,30 +124,110 @@ fn parseOptions(argv: []const []const u8) !Options {
             options.probe = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--discover-only")) {
+            options.discover_only = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--trace")) {
             options.trace = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--wir-diagnostics")) {
+            options.wir_diagnostics = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--strict-target")) {
+            options.strict_target = true;
+            continue;
+        }
         if (index + 1 >= argv.len) return error.InvalidArguments;
         const value = argv[index + 1];
-        if (std.mem.eql(u8, arg, "--socket")) options.socket = value else if (std.mem.eql(u8, arg, "--application")) options.application = value else if (std.mem.eql(u8, arg, "--target")) options.target = value else if (std.mem.eql(u8, arg, "--port")) options.port = try std.fmt.parseInt(u16, value, 10) else return error.InvalidArguments;
+        if (std.mem.eql(u8, arg, "--socket")) options.socket = value else if (std.mem.eql(u8, arg, "--application")) options.application = value else if (std.mem.eql(u8, arg, "--target")) options.target = value else if (std.mem.eql(u8, arg, "--port")) options.port = try std.fmt.parseInt(u16, value, 10) else if (std.mem.eql(u8, arg, "--discovery-timeout-ms")) options.discovery_timeout_ms = try parseDiscoveryTimeout(value) else return error.InvalidArguments;
         index += 1;
     }
     return options;
 }
 
+fn parseDiscoveryTimeout(value: []const u8) !u64 {
+    const timeout_ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidArguments;
+    if (timeout_ms == 0 or timeout_ms > max_discovery_timeout_ms) return error.InvalidArguments;
+    return timeout_ms;
+}
+
+fn validOptions(options: Options) bool {
+    if (!options.discover_only) return true;
+    return options.application != null and options.target != null and !options.probe and !options.trace and !options.strict_target;
+}
+
+fn discoveryStatus(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NoTarget => "no_target",
+        error.AmbiguousTarget => "ambiguous",
+        error.DiscoveryTimeout => "timeout",
+        else => "error",
+    };
+}
+
+fn discoveryExitCode(err: anyerror) u8 {
+    return switch (err) {
+        error.NoTarget => 2,
+        error.AmbiguousTarget => 3,
+        error.DiscoveryTimeout => 5,
+        else => 4,
+    };
+}
+
 fn usage(init: std.process.Init) !void {
     try print(init,
-        \\usage: jsbay-inspector-bridge --socket <path> [--application <name>] [--target <name>] [--port <port>]
+        \\usage: jsbay-inspector-bridge --socket <path> [--application <name>] [--target <name>] [--strict-target] [--discover-only] [--discovery-timeout-ms <ms>] [--port <port>]
         \\
         \\  --socket       webinspectord relay socket (RWI_LISTEN_SOCKET from a booted simulator), or tcp://host:port
         \\  --application  application name shown by the relay; defaults to the first application
         \\  --target       JavaScript target title; defaults to the first JavaScript target
+        \\  --discovery-timeout-ms  discovery deadline in milliseconds; default 10000, maximum 60000
+        \\  --strict-target require --application and --target to match exactly one JavaScript target
+        \\  --discover-only query an exact target without connecting a frontend; prints only a status and exits 0/2/3/4/5
         \\  --port         CDP listener port; 0 selects an ephemeral port
         \\  --probe        attach, enable Runtime, print the relay traffic, then exit
         \\  --trace        dump relay frames on stderr
+        \\  --wir-diagnostics  log WIR selectors, phases, and elapsed time without payloads
         \\
     , .{});
+}
+
+test "discovery-only options require exact selectors and reject payload tracing" {
+    const args = [_][]const u8{ "--discover-only", "--socket", "tcp://127.0.0.1:9380", "--application", "demo", "--target", "runtime" };
+    const parsed = try parseOptions(&args);
+    try std.testing.expect(parsed.discover_only);
+    try std.testing.expect(validOptions(parsed));
+    try std.testing.expect(validOptions(.{ .discover_only = true, .application = "app", .target = "runtime" }));
+    try std.testing.expect(!validOptions(.{ .discover_only = true, .application = "app" }));
+    try std.testing.expect(!validOptions(.{ .discover_only = true, .application = "app", .target = "runtime", .trace = true }));
+    try std.testing.expect(!validOptions(.{ .discover_only = true, .application = "app", .target = "runtime", .probe = true }));
+}
+
+test "discovery timeout option defaults to ten seconds and accepts bounded positive values" {
+    try std.testing.expectEqual(default_discovery_timeout_ms, (Options{}).discovery_timeout_ms);
+    try std.testing.expectEqual(@as(u64, 15_000), try parseDiscoveryTimeout("15000"));
+    try std.testing.expectEqual(max_discovery_timeout_ms, try parseDiscoveryTimeout("60000"));
+    try std.testing.expectError(error.InvalidArguments, parseDiscoveryTimeout("0"));
+    try std.testing.expectError(error.InvalidArguments, parseDiscoveryTimeout("60001"));
+    try std.testing.expectError(error.InvalidArguments, parseDiscoveryTimeout("forever"));
+
+    const args = [_][]const u8{ "--socket", "tcp://127.0.0.1:9380", "--application", "demo", "--target", "runtime", "--strict-target", "--discovery-timeout-ms", "15000" };
+    const options = try parseOptions(&args);
+    try std.testing.expectEqual(@as(u64, 15_000), options.discovery_timeout_ms);
+}
+
+test "discovery-only outcomes distinguish timeout from invalid data" {
+    try std.testing.expectEqualStrings("no_target", discoveryStatus(error.NoTarget));
+    try std.testing.expectEqual(@as(u8, 2), discoveryExitCode(error.NoTarget));
+    try std.testing.expectEqualStrings("ambiguous", discoveryStatus(error.AmbiguousTarget));
+    try std.testing.expectEqual(@as(u8, 3), discoveryExitCode(error.AmbiguousTarget));
+    try std.testing.expectEqualStrings("timeout", discoveryStatus(error.DiscoveryTimeout));
+    try std.testing.expectEqual(@as(u8, 5), discoveryExitCode(error.DiscoveryTimeout));
+    try std.testing.expectEqualStrings("error", discoveryStatus(error.DiscoveryFailed));
+    try std.testing.expectEqual(@as(u8, 4), discoveryExitCode(error.DiscoveryFailed));
 }
 
 fn print(init: std.process.Init, comptime format: []const u8, args: anytype) !void {
