@@ -12,7 +12,11 @@ if ! printf '%s\n' "$version" | grep -qx 'Gradle 8.9'; then
     echo 'Gradle 8.9 is required.' >&2
     exit 2
 fi
-arguments=(--no-daemon --console=plain :jsbay:lintRelease)
+daemon_flag="--no-daemon"
+if [ "${JSBAY_GRADLE_DAEMON:-0}" = "1" ]; then
+    daemon_flag="--daemon"
+fi
+arguments=("$daemon_flag" --console=plain :jsbay:lintRelease)
 if [ -n "${JSBAY_JNI_LIBS:-}" ]; then
     arguments+=("-PjsbayJniLibs=$JSBAY_JNI_LIBS")
 fi

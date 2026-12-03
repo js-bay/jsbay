@@ -1,5 +1,5 @@
 # JS Bay CI — see docs/testing.md#ci for the matrix rationale.
-# PR jobs: linux (governance) / linux-coverage / linux-engine×2 / linux-android / macos / macos-ios (simulator smoke) / windows / node-npm-packages (Windows MSVC/Electron on PR, full matrix on main).
+# PR jobs: linux (governance) / linux-coverage-shard×2 -> linux-coverage / linux-engine×2 / linux-android / macos / macos-ios (simulator smoke) / windows / node-npm-packages (Windows MSVC/Electron on PR, full matrix on main).
 # Modest splits only: isolate coverage tooling, peel iOS, and parallelize Linux backends; keep platform tests aggregated. Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
 name: CI
 
@@ -41,6 +41,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: linux
 
       - name: Cache actionlint binary
         id: cache-actionlint
@@ -199,10 +200,14 @@ jobs:
             dotnet build-server shutdown
           fi
 
-  linux-coverage:
-    name: linux-coverage
+  linux-coverage-shard:
+    name: linux-coverage (${{ matrix.backend }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [quickjs, quickjs_ng]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -216,6 +221,57 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: linux-coverage-${{ matrix.backend }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Add Homebrew to PATH
+        run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+
+      - name: Collect Zig engine coverage shard
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
+          bash scripts/quality/zig-coverage.sh --collect "${{ matrix.backend }}" "$RUNNER_TEMP/jsbay-coverage-shard"
+
+      - name: Upload coverage shard
+        uses: actions/upload-artifact@v6
+        with:
+          name: zig-coverage-shard-${{ matrix.backend }}
+          path: ${{ runner.temp }}/jsbay-coverage-shard
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload invalid coverage report
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: invalid-${{ matrix.backend }}-engine-coverage
+          path: |
+            ${{ runner.temp }}/jsbay-coverage-shard/coverage-invalid.cobertura.xml
+            ${{ runner.temp }}/jsbay-coverage-shard/debug-lines-sample.txt
+          if-no-files-found: ignore
+
+  linux-coverage:
+    name: linux-coverage
+    needs: linux-coverage-shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+
+      - name: Setup Zig toolchain for inline test AST checks
+        uses: ./.github/actions/setup-zig
+        with:
+          version: 0.17.0
+          cache-build: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -230,8 +286,20 @@ jobs:
       - name: Add Homebrew to PATH
         run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
 
-      - name: Report Zig engine coverage
-        timeout-minutes: 20
+      - name: Download QuickJS coverage shard
+        uses: actions/download-artifact@v4
+        with:
+          name: zig-coverage-shard-quickjs
+          path: ${{ runner.temp }}/jsbay-coverage-shards/quickjs
+
+      - name: Download QuickJS-NG coverage shard
+        uses: actions/download-artifact@v4
+        with:
+          name: zig-coverage-shard-quickjs_ng
+          path: ${{ runner.temp }}/jsbay-coverage-shards/quickjs_ng
+
+      - name: Merge and report Zig engine coverage
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           bash tests/ci/zig-coverage-cache-lifecycle-test.sh
@@ -240,7 +308,10 @@ jobs:
           node --test tests/ci/zig-inline-test-coverage-test.mjs
           node --test tests/ci/zig-coverage-badge-test.mjs
           if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
-          bash scripts/quality/zig-coverage.sh "$RUNNER_TEMP/jsbay-coverage"
+          bash scripts/quality/zig-coverage.sh --merge \
+            "$RUNNER_TEMP/jsbay-coverage-shards/quickjs" \
+            "$RUNNER_TEMP/jsbay-coverage-shards/quickjs_ng" \
+            "$RUNNER_TEMP/jsbay-coverage"
           echo "$GITHUB_SHA" > "$RUNNER_TEMP/jsbay-coverage/source-commit.txt"
 
       - name: Upload QuickJS-NG engine coverage
@@ -269,16 +340,6 @@ jobs:
             ${{ runner.temp }}/jsbay-coverage/source-commit.txt
           if-no-files-found: error
 
-      - name: Upload invalid coverage report
-        if: failure()
-        uses: actions/upload-artifact@v6
-        with:
-          name: invalid-quickjs-ng-engine-coverage
-          path: |
-            ${{ runner.temp }}/jsbay-coverage/coverage-invalid.cobertura.xml
-            ${{ runner.temp }}/jsbay-coverage/debug-lines-sample.txt
-          if-no-files-found: ignore
-
   linux-engine:
     name: linux-engine (${{ matrix.backend }})
     runs-on: ubuntu-24.04
@@ -300,6 +361,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: linux-engine-${{ matrix.backend }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -373,6 +435,18 @@ jobs:
           node_root="$(dirname "$(dirname "$(command -v node)")")"
           test -f "$node_root/include/node/node_api.h"
           NODE_BIN=node NODE_INCLUDE="$node_root/include/node" JSBAY_LIBRARY="$PWD/artifacts/typed-consumers/lib/libjsbay.a" TSC="$RUNNER_TEMP/jsbay-typescript/node_modules/typescript/lib/tsc.js" bash tests/node-sdk/run_native_consumer.sh
+
+      - name: Node.js SDK reports debugger hooks without inspector transport
+        if: matrix.backend == 'quickjs_ng'
+        run: |
+          set -euo pipefail
+          core="$PWD/artifacts/node-no-inspector-transport-core"
+          addon="$PWD/artifacts/node-no-inspector-transport-addon"
+          node_root="$(dirname "$(dirname "$(command -v node)")")"
+          zig build -Dbackend=quickjs_ng -Dlibrary-only=true -Doptimize=ReleaseFast -Dinspector-transport=false --prefix "$core" --summary all
+          cmake -S sdk/node -B "$addon" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node"
+          cmake --build "$addon" --config Release
+          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node tests/node-sdk/native_consumer.cjs
 
       - name: Harmony N-API host consumers
         if: matrix.backend == 'quickjs_ng'
@@ -465,6 +539,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: macos
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -493,21 +568,19 @@ jobs:
       - name: Check host tool dependencies
         run: command -v git zig ruby tar zip unzip rg cmake
 
-      - name: Test repository tools
-        run: zig build test-tools --summary all
+      # Full repository-tool and pure-portable package suites run on PR linux and daily extended macos; PR macos keeps Darwin-specific tool tests, host header ABI checks, and OS/sync/socket package suites.
+      - name: Test repository tools (Darwin host suite)
+        run: zig build test-tools -Dtool-tests=darwin --summary all
 
       - name: Check public C and C++ headers
         run: zig build tool -- check-c-abi
 
-      - name: Test independent packages
+      - name: Test Darwin-sensitive independent packages
         run: |
           set -euo pipefail
-          for package in zev js_event_loop inspector inspector_transport bytecode_cache commonjs; do
+          for package in zev js_event_loop inspector_transport; do
             (cd "libs/$package" && zig build test --summary all --test-timeout 60s)
           done
-
-      - name: Test262 runner contract (JSC host)
-        run: JSBAY_TEST262_CONTRACT_SCOPE=jsc bash tests/test262_runner_contract.sh
 
       - name: SDK quality — Apple style and lint
         run: make check CHECKS=apple-style,apple-lint
@@ -528,10 +601,6 @@ jobs:
       - name: Run state_tcas engine harness
         run: zig build test-state-tcas-engine -Dbackend=quickjs_ng --summary all
 
-      - name: Public Zig module consumer (quickjs_ng)
-        working-directory: tests/zig-consumer
-        run: zig build run -Dbackend=quickjs_ng --summary all
-
       - name: Typed public C consumers (quickjs_ng)
         run: |
           set -euo pipefail
@@ -545,22 +614,8 @@ jobs:
           test -f "$node_root/include/node/node_api.h"
           NODE_BIN=node NODE_INCLUDE="$node_root/include/node" JSBAY_LIBRARY="$PWD/artifacts/typed-consumers-qjsng/lib/libjsbay.a" bash tests/node-sdk/run_native_consumer.sh
 
-      - name: Node.js SDK reports debugger hooks without inspector transport
-        run: |
-          set -euo pipefail
-          core="$PWD/artifacts/node-no-inspector-transport-core"
-          addon="$PWD/artifacts/node-no-inspector-transport-addon"
-          node_root="$(dirname "$(dirname "$(command -v node)")")"
-          zig build -Dbackend=quickjs_ng -Dlibrary-only=true -Doptimize=ReleaseFast -Dinspector-transport=false --prefix "$core" --summary all
-          cmake -S sdk/node -B "$addon" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node"
-          cmake --build "$addon" --config Release
-          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node tests/node-sdk/native_consumer.cjs
-
       - name: Swift and Objective-C SDK consumers (quickjs_ng)
         run: bash tests/apple-sdk/run.sh artifacts/typed-consumers-qjsng/lib/libjsbay.a artifacts/apple-sdk-qjsng quickjs_ng macosx
-
-      - name: .NET SDK consumer (quickjs_ng)
-        run: tests/dotnet-sdk/run.sh quickjs_ng
 
       - name: Engine tests (jsc)
         run: zig build test-engine -Dbackend=jsc --summary all
@@ -571,18 +626,22 @@ jobs:
       - name: Inspector-disabled tests (jsc)
         run: zig build test-engine -Dbackend=jsc -Dinspector=false --summary all
 
+      - name: Typed public C consumers (jsc)
+        run: |
+          set -euo pipefail
+          zig build -Dbackend=jsc -Dlibrary-only=true -Doptimize=ReleaseFast --prefix artifacts/typed-consumers-jsc --summary all
+          bash tests/run-value-consumers.sh artifacts/typed-consumers-jsc/lib/libjsbay.a artifacts/typed-consumers-jsc
+
+      # Run after ReleaseFast JSC consumers so test262-host reuses warm JSC archive objects in .zig-cache.
+      - name: Test262 runner contract (JSC host)
+        run: JSBAY_TEST262_CONTRACT_SCOPE=jsc bash tests/test262_runner_contract.sh
+
       - name: Pinned Test262 subset (jsc)
         run: bash tests/test262/run.sh --backend jsc --output artifacts/test262-jsc.json
 
       - name: Public Zig module consumer (jsc)
         working-directory: tests/zig-consumer
         run: zig build run -Dbackend=jsc --summary all
-
-      - name: Typed public C consumers (jsc)
-        run: |
-          set -euo pipefail
-          zig build -Dbackend=jsc -Dlibrary-only=true -Doptimize=ReleaseFast --prefix artifacts/typed-consumers-jsc --summary all
-          bash tests/run-value-consumers.sh artifacts/typed-consumers-jsc/lib/libjsbay.a artifacts/typed-consumers-jsc
 
       - name: Node.js SDK consumers (jsc)
         run: |
@@ -669,6 +728,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: macos-ios
 
       - name: Verify arm64 Xcode environment
         shell: bash
@@ -678,34 +738,69 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-path
 
-      - name: iOS Simulator consumer smoke
+      - name: Select and boot iOS Simulator (async)
         shell: bash
         run: |
           set -euo pipefail
-          # Boot an image-provisioned iPhone before the slice build so first-boot migration overlaps the compile. simctl boot returns before the device is ready; build-apple.sh waits with bootstatus.
-          if udid="$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | .value[] | select(.isAvailable == true) | select(.name | startswith("iPhone"))] | .[0].udid // empty')" && [ -n "$udid" ]; then
-            export JSBAY_IOS_SIM_UDID="$udid"
-            echo "Reusing simulator $udid"
-            xcrun simctl boot "$udid" || true
+          list_start="$(date +%s)"
+          devices_json="$(xcrun simctl list devices available -j)"
+          printf '[apple-timing] simctl-list: %ds\n' "$(( $(date +%s) - list_start ))"
+          udid="$(printf '%s\n' "$devices_json" | jq -r '([.devices | to_entries[] | .value[] | select(.isAvailable == true) | select(.name | startswith("iPhone")) | select(.state == "Booted")] + [.devices | to_entries[] | .value[] | select(.isAvailable == true) | select(.name | startswith("iPhone"))]) | .[0].udid // empty')"
+          if [ -n "$udid" ]; then
+            state="$(printf '%s\n' "$devices_json" | jq -r --arg udid "$udid" '[.devices | to_entries[] | .value[] | select(.udid == $udid)] | .[0].state // empty')"
+            echo "JSBAY_IOS_SIM_UDID=$udid" >> "$GITHUB_ENV"
+            echo "JSBAY_IOS_SIM_BOOT_STARTED=1" >> "$GITHUB_ENV"
+            echo "Reusing simulator $udid (state=$state)"
+            if [ "$state" != "Booted" ]; then
+              # Run cold simulator boot in background so the JSC bridge build and quickjs_ng simulator build overlap it; build-apple.sh waits via bootstatus -b.
+              nohup xcrun simctl boot "$udid" </dev/null >"$RUNNER_TEMP/simctl-boot.log" 2>&1 &
+              boot_pid=$!
+              echo "JSBAY_IOS_SIM_BOOT_PID=$boot_pid" >> "$GITHUB_ENV"
+              echo "Started async simulator boot (pid=$boot_pid)"
+            fi
           fi
-          JSBAY_APPLE_SMOKE=simulator ./build-apple.sh quickjs_ng
-          grep -Fx 'PASS: iOS Simulator consumer smoke' build-apple/consumer-probes/ios-simulator-consumer.status
 
       - name: Build the JSC CDP bridge and its simulator demo
         shell: bash
         run: |
           set -euo pipefail
+          build_start="$(date +%s)"
           zig build safari-demo-build -Dbackend=jsc -Dtarget=aarch64-ios.14.0-simulator "-Dapple-sysroot=$(xcrun --sdk iphonesimulator --show-sdk-path)"
           (cd devtools/jsc-inspector-bridge && zig build && zig build test)
+          printf '[apple-timing] jsc-bridge-and-demo-build: %ds\n' "$(( $(date +%s) - build_start ))"
+
+      - name: iOS Simulator consumer smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          JSBAY_APPLE_SMOKE=simulator ./build-apple.sh quickjs_ng
+          grep -Fx 'PASS: iOS Simulator consumer smoke' build-apple/consumer-probes/ios-simulator-consumer.status
 
       - name: JSC CDP bridge debugger flow
         shell: bash
         run: |
           set -euo pipefail
-          udid="$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | .value[] | select(.isAvailable == true) | select(.name | startswith("iPhone"))] | .[0].udid // empty')"
+          udid="${JSBAY_IOS_SIM_UDID:-}"
+          if [ -z "$udid" ]; then
+            udid="$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | .value[] | select(.isAvailable == true) | select(.name | startswith("iPhone"))] | .[0].udid // empty')"
+          fi
           test -n "$udid"
           xcrun simctl bootstatus "$udid" -b
           JSBAY_IOS_SIM_UDID="$udid" bash tests/apple-sdk/run-jsc-bridge-sim.sh zig-out/bin/jsc-safari-demo --line-breakpoints
+
+      - name: Clean up background simulator boot helper
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [ -n "${JSBAY_IOS_SIM_BOOT_PID:-}" ]; then
+            if kill -0 "$JSBAY_IOS_SIM_BOOT_PID" 2>/dev/null; then
+              kill "$JSBAY_IOS_SIM_BOOT_PID" 2>/dev/null || true
+            fi
+            wait "$JSBAY_IOS_SIM_BOOT_PID" 2>/dev/null || true
+          fi
+          if [ -f "$RUNNER_TEMP/simctl-boot.log" ]; then
+            cat "$RUNNER_TEMP/simctl-boot.log"
+          fi
 
   linux-android:
     name: linux-android
@@ -724,6 +819,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: linux-android
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -747,11 +843,8 @@ jobs:
             echo "ANDROID_TEST_OUT=$RUNNER_TEMP/jsbay-android-host"
           } >> "$GITHUB_ENV"
 
-      - name: Ensure ripgrep
-        run: command -v rg || (sudo apt-get update && sudo apt-get install --yes ripgrep)
-
       - name: Check host tool dependencies
-        run: command -v git zig ruby tar zip unzip rg gcc readelf
+        run: command -v git zig ruby tar zip unzip gcc readelf
 
       - name: Install Android build tools (AAR)
         run: |
@@ -813,6 +906,8 @@ jobs:
           zig build tool -- check-r8 "$r8_out/mapping.txt" "$ANDROID_TEST_OUT/consumer.jar"
 
       - name: Build and inspect Android AAR
+        env:
+          JSBAY_GRADLE_DAEMON: "1"
         run: |
           set -euo pipefail
           if [ ! -x "$RUNNER_TEMP/gradle-8.9/bin/gradle" ]; then
@@ -829,6 +924,13 @@ jobs:
           unzip -Z1 "$aar" | grep '^jni/.*\.so$' | sort > "$actual"
           printf '%s\n' jni/arm64-v8a/libjsbay.so jni/arm64-v8a/libjsbay_android.so jni/x86_64/libjsbay.so jni/x86_64/libjsbay_android.so | sort | diff -u - "$actual"
           unzip -p "$aar" proguard.txt | grep -F -- '-keep class io.jsbay.Native { *; }'
+
+      - name: Stop Gradle daemon before caching
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -x "$RUNNER_TEMP/gradle-8.9/bin/gradle" ]; then
+            "$RUNNER_TEMP/gradle-8.9/bin/gradle" --stop || true
+          fi
 
   node-npm-version:
     name: Resolve Node package CI version
@@ -868,6 +970,7 @@ jobs:
       - uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: windows
       - name: Run engine tests without the POSIX inspector transport
         shell: bash
         run: zig build test-engine -Dbackend=quickjs_ng -Dinspector-transport=false --summary all

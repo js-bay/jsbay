@@ -66,6 +66,7 @@ jobs:
       - uses: ./.github/actions/setup-zig
         with:
           version: 0.17.0
+          cache-scope: npm-main
       - name: Pack engine tarballs and test npm publishing
         id: pack
         env:
@@ -152,6 +153,7 @@ jobs:
         if: ${{ !inputs.verify_published }}
         with:
           version: 0.17.0
+          cache-scope: npm-${{ matrix.backend }}-${{ matrix.platform }}-${{ matrix.arch }}
 
       - uses: ilammy/msvc-dev-cmd@v1
         if: ${{ !inputs.verify_published && matrix.platform == 'win32' }}
