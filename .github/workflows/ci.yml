@@ -1,5 +1,5 @@
 # JS Bay CI — see docs/testing.md#ci for the matrix rationale.
-# PR jobs: linux (governance) / linux-coverage-shard×2 -> linux-coverage / linux-engine×2 / linux-android / macos / macos-ios (simulator smoke) / windows / node-npm-packages (Windows MSVC/Electron on PR, full matrix on main).
+# PR jobs: linux (governance) / linux-coverage-shard×2 -> linux-coverage / linux-engine×2 + linux-engine-extras / linux-android / macos / macos-ios (simulator smoke) / windows / node-npm-packages (Windows MSVC/Electron on PR, full matrix on main).
 # Modest splits only: isolate coverage tooling, peel iOS, and parallelize Linux backends; keep platform tests aggregated. Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
 name: CI
 
@@ -309,11 +309,6 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          bash tests/ci/zig-coverage-cache-lifecycle-test.sh
-          node --test tests/ci/zig-coverage-summary-test.mjs tests/ci/zig-coverage-report-test.mjs
-          node --test tests/ci/zig-coverage-merge-test.mjs
-          node --test tests/ci/zig-inline-test-coverage-test.mjs
-          node --test tests/ci/zig-coverage-badge-test.mjs
           if ! command -v kcov >/dev/null 2>&1; then brew install kcov; fi
           bash scripts/quality/zig-coverage.sh --merge \
             "$RUNNER_TEMP/jsbay-coverage-shards/quickjs" \
@@ -389,23 +384,8 @@ jobs:
       - name: Host CDP transport without HTTP or WebSocket
         run: zig build test-engine -Dbackend=${{ matrix.backend }} -Dinspector-transport=false -Dtest-filter="host transport" --summary all
 
-      - name: Inspector-disabled tests
-        if: matrix.backend == 'quickjs_ng'
-        run: zig build test-engine -Dbackend=quickjs_ng -Dinspector=false --summary all
-
-      - name: QuickJS-NG location dispatch contract
-        if: matrix.backend == 'quickjs_ng'
-        run: zig build test-ng-dispatch -Dbackend=quickjs_ng --summary all
-
-      - name: QuickJS-NG debugger expression cache contract
-        if: matrix.backend == 'quickjs_ng'
-        run: zig build test-ng-debug-eval -Dbackend=quickjs_ng --summary all
-
-      - name: Debugger execution benchmark contract
-        if: matrix.backend == 'quickjs_ng'
-        run: bash tests/debugger_benchmark_contract.sh
-
       - name: Pinned Test262 subset
+        if: matrix.backend == 'quickjs'
         run: bash tests/test262/run.sh --backend ${{ matrix.backend }} --output artifacts/test262-${{ matrix.backend }}.json
 
       - name: Public Zig module consumer
@@ -443,18 +423,6 @@ jobs:
           test -f "$node_root/include/node/node_api.h"
           NODE_BIN=node NODE_INCLUDE="$node_root/include/node" JSBAY_LIBRARY="$PWD/artifacts/typed-consumers/lib/libjsbay.a" TSC="$RUNNER_TEMP/jsbay-typescript/node_modules/typescript/lib/tsc.js" bash tests/node-sdk/run_native_consumer.sh
 
-      - name: Node.js SDK reports debugger hooks without inspector transport
-        if: matrix.backend == 'quickjs_ng'
-        run: |
-          set -euo pipefail
-          core="$PWD/artifacts/node-no-inspector-transport-core"
-          addon="$PWD/artifacts/node-no-inspector-transport-addon"
-          node_root="$(dirname "$(dirname "$(command -v node)")")"
-          zig build -Dbackend=quickjs_ng -Dlibrary-only=true -Doptimize=ReleaseFast -Dinspector-transport=false --prefix "$core" --summary all
-          cmake -S sdk/node -B "$addon" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node"
-          cmake --build "$addon" --config Release
-          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node tests/node-sdk/native_consumer.cjs
-
       - name: Harmony N-API host consumers
         if: matrix.backend == 'quickjs_ng'
         run: |
@@ -466,31 +434,6 @@ jobs:
 
       - name: .NET SDK consumer
         run: tests/dotnet-sdk/run.sh ${{ matrix.backend }}
-
-      - name: QuickJS GC stress
-        if: matrix.backend == 'quickjs_ng'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for test_filter in \
-            'Global and Weak are empty after engine.destroy' \
-            'Rooted: GC stress keeps object live until final unroot' \
-            'finalizer contract: deferred finalizer runs off the finalizer stack and can eval' \
-            'rejection: timer callback rejection is reported before teardown and tracker is clean after ID reuse' \
-            'timers: clearInterval from its own callback'; do
-            if output=$(zig build test-engine -Dbackend=quickjs_ng -Dquickjs-gc-stress=true -Dtest-filter="$test_filter" --summary all 2>&1); then
-              :
-            else
-              status=$?
-              printf '%s\n' "$output"
-              exit "$status"
-            fi
-            printf '%s\n' "$output"
-            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed'; then
-              echo "GC stress filter ran zero tests: $test_filter"
-              exit 1
-            fi
-          done
 
       - name: Build inspector demo
         # `zig build inspector-demo` runs the demo (runnable step). Install artifacts only so CI does not hang on a long-lived server process.
@@ -526,6 +469,94 @@ jobs:
           if command -v dotnet >/dev/null 2>&1; then
             dotnet build-server shutdown
           fi
+
+  linux-engine-extras:
+    name: linux-engine-extras (quickjs_ng)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+
+      - name: Initialize required JavaScript engine sources
+        run: git submodule update --init --depth 1 -- vendor/quickjs vendor/quickjs-ng
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: 0.17.0
+          cache-scope: linux-engine-extras-quickjs_ng
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Check host tool dependencies
+        run: command -v git zig cmake
+
+      - name: Inspector-disabled tests
+        run: zig build test-engine -Dbackend=quickjs_ng -Dinspector=false --summary all
+
+      - name: QuickJS-NG location dispatch contract
+        run: zig build test-ng-dispatch -Dbackend=quickjs_ng --summary all
+
+      - name: QuickJS-NG debugger expression cache contract
+        run: zig build test-ng-debug-eval -Dbackend=quickjs_ng --summary all
+
+      - name: Debugger execution benchmark contract
+        run: bash tests/debugger_benchmark_contract.sh
+
+      - name: Pinned Test262 subset
+        run: bash tests/test262/run.sh --backend quickjs_ng --output artifacts/test262-quickjs_ng.json
+
+      - name: Node.js SDK reports debugger hooks without inspector transport
+        run: |
+          set -euo pipefail
+          core="$PWD/artifacts/node-no-inspector-transport-core"
+          addon="$PWD/artifacts/node-no-inspector-transport-addon"
+          node_root="$(dirname "$(dirname "$(command -v node)")")"
+          zig build -Dbackend=quickjs_ng -Dlibrary-only=true -Doptimize=ReleaseFast -Dinspector-transport=false --prefix "$core" --summary all
+          cmake -S sdk/node -B "$addon" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node"
+          cmake --build "$addon" --config Release
+          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node tests/node-sdk/native_consumer.cjs
+
+      - name: QuickJS GC stress
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test_filter in \
+            'Global and Weak are empty after engine.destroy' \
+            'Rooted: GC stress keeps object live until final unroot' \
+            'finalizer contract: deferred finalizer runs off the finalizer stack and can eval' \
+            'rejection: timer callback rejection is reported before teardown and tracker is clean after ID reuse' \
+            'timers: clearInterval from its own callback'; do
+            if output=$(zig build test-engine -Dbackend=quickjs_ng -Dquickjs-gc-stress=true -Dtest-filter="$test_filter" --summary all 2>&1); then
+              :
+            else
+              status=$?
+              printf '%s\n' "$output"
+              exit "$status"
+            fi
+            printf '%s\n' "$output"
+            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed'; then
+              echo "GC stress filter ran zero tests: $test_filter"
+              exit 1
+            fi
+          done
+
+      - name: Coverage script and AST filter tests
+        run: |
+          set -euo pipefail
+          bash tests/ci/zig-coverage-cache-lifecycle-test.sh
+          node --test \
+            tests/ci/zig-coverage-summary-test.mjs \
+            tests/ci/zig-coverage-report-test.mjs \
+            tests/ci/zig-coverage-merge-test.mjs \
+            tests/ci/zig-inline-test-coverage-test.mjs \
+            tests/ci/zig-coverage-badge-test.mjs
 
   macos:
     name: macos
