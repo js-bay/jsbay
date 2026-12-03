@@ -259,9 +259,16 @@ jobs:
   linux-coverage:
     name: linux-coverage
     needs: linux-coverage-shard
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Verify coverage shards succeeded
+        if: ${{ needs.linux-coverage-shard.result != 'success' }}
+        run: |
+          echo "Coverage shard job ended with result '${{ needs.linux-coverage-shard.result }}'; failing linux-coverage check." >&2
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -753,10 +760,11 @@ jobs:
             echo "Reusing simulator $udid (state=$state)"
             if [ "$state" != "Booted" ]; then
               # Run cold simulator boot in background so the JSC bridge build and quickjs_ng simulator build overlap it; build-apple.sh waits via bootstatus -b.
-              nohup xcrun simctl boot "$udid" </dev/null >"$RUNNER_TEMP/simctl-boot.log" 2>&1 &
-              boot_pid=$!
-              echo "JSBAY_IOS_SIM_BOOT_PID=$boot_pid" >> "$GITHUB_ENV"
-              echo "Started async simulator boot (pid=$boot_pid)"
+              (
+                xcrun simctl boot "$udid" >"$RUNNER_TEMP/simctl-boot.log" 2>&1
+                printf '%s\n' "$?" > "$RUNNER_TEMP/simctl-boot.rc"
+              ) </dev/null >/dev/null 2>&1 &
+              echo "Started async simulator boot"
             fi
           fi
 
@@ -788,15 +796,12 @@ jobs:
           xcrun simctl bootstatus "$udid" -b
           JSBAY_IOS_SIM_UDID="$udid" bash tests/apple-sdk/run-jsc-bridge-sim.sh zig-out/bin/jsc-safari-demo --line-breakpoints
 
-      - name: Clean up background simulator boot helper
+      - name: Report background simulator boot diagnostics
         if: ${{ always() }}
         shell: bash
         run: |
-          if [ -n "${JSBAY_IOS_SIM_BOOT_PID:-}" ]; then
-            if kill -0 "$JSBAY_IOS_SIM_BOOT_PID" 2>/dev/null; then
-              kill "$JSBAY_IOS_SIM_BOOT_PID" 2>/dev/null || true
-            fi
-            wait "$JSBAY_IOS_SIM_BOOT_PID" 2>/dev/null || true
+          if [ -f "$RUNNER_TEMP/simctl-boot.rc" ]; then
+            echo "Async simulator boot exit code: $(cat "$RUNNER_TEMP/simctl-boot.rc")"
           fi
           if [ -f "$RUNNER_TEMP/simctl-boot.log" ]; then
             cat "$RUNNER_TEMP/simctl-boot.log"

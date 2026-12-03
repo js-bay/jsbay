@@ -187,4 +187,13 @@ test -s "$shard_merged/quickjs-ng-tests.json"
 test -s "$shard_merged/quickjs-engines-coverage.cobertura.xml"
 test -s "$shard_merged/quickjs-engines-coverage.json"
 
+dirty_shard="$temporary/dirty-shard"
+mkdir -p "$dirty_shard/quickjs-kcov"
+printf '%s\n' 'keep' > "$dirty_shard/quickjs-kcov/marker.txt"
+if PATH="$fake_bin:$PATH" TMPDIR="$temporary" ZIG="$fake_bin/zig" TEST_STATE_DIR="$state" PAWL="$fake_bin/pawl" REAL_DF="$real_df" bash "$root/scripts/quality/zig-coverage.sh" --collect quickjs "$dirty_shard" > "$temporary/dirty.log" 2>&1; then
+    echo 'Expected --collect to refuse overwriting an existing shard directory' >&2
+    exit 1
+fi
+test "$(cat "$dirty_shard/quickjs-kcov/marker.txt")" = 'keep'
+
 echo 'Zig coverage cache lifecycle checks passed.'

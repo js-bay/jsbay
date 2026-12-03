@@ -42,6 +42,18 @@ check_output_clean() {
     done
 }
 
+check_shard_clean() {
+    local shard_dir="$1"
+    local backend="$2"
+    local entry
+    for entry in "$backend-coverage.cobertura.xml" "$backend-tests.json" "$backend-kcov" coverage-invalid.cobertura.xml debug-lines-sample.txt; do
+        if [ -e "$shard_dir/$entry" ]; then
+            echo "Coverage shard output already exists: $shard_dir/$entry" >&2
+            exit 2
+        fi
+    done
+}
+
 collect_backend_coverage() {
     local backend="$1"
     local shard_dir="$2"
@@ -76,7 +88,7 @@ collect_backend_coverage() {
     fi
     disk_usage "$work_dir" "after $backend kcov"
 
-    local summary="$shard_dir/$backend-tests.json"
+    local summary="$work_dir/$backend-tests.json"
     if ! node "$root/scripts/quality/zig-coverage-summary.mjs" < "$test_log" > "$summary"; then
         cat "$test_log" >&2
         exit 2
@@ -98,8 +110,8 @@ collect_backend_coverage() {
     fi
     disk_usage "$work_dir" "after $backend summary and report validation"
 
+    cp "$summary" "$shard_dir/$backend-tests.json"
     cp "${reports[0]}" "$shard_dir/$backend-coverage.cobertura.xml"
-    rm -rf -- "$shard_dir/$backend-kcov"
     cp -R "$(dirname "${reports[0]}")" "$shard_dir/$backend-kcov"
     cat "$summary" >&2
     disk_usage "$work_dir" "before $backend compile cache removal"
@@ -183,8 +195,13 @@ if [ "$#" -eq 1 ]; then
 elif [ "$#" -eq 3 ] && [ "$1" = "--collect" ]; then
     backend="$2"
     shard_dir="$3"
+    case "$backend" in
+        quickjs|quickjs_ng) ;;
+        *) echo "Unsupported coverage backend: $backend" >&2; exit 2 ;;
+    esac
     mkdir -p "$shard_dir"
     shard_dir="$(cd "$shard_dir" && pwd -P)"
+    check_shard_clean "$shard_dir" "$backend"
     require_kcov43
     work="$(mktemp -d "${TMPDIR:-/tmp}/jsbay-coverage.XXXXXX")"
     trap 'rm -rf -- "$work"' EXIT
