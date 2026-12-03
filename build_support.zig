@@ -31,3 +31,11 @@ pub fn hashQuickJsPatches(hash: *std.crypto.hash.sha2.Sha256) void {
     hash.update(@embedFile("vendor/quickjs-module-rejection.patch"));
     hash.update(@embedFile("vendor/quickjs-utf16.patch"));
 }
+
+pub fn configureToolTestOptions(b: *std.Build, options: *std.Build.Step.Options, executable: std.Build.LazyPath) void {
+    const ToolTestScope = enum { all, darwin };
+    const scope = b.option(ToolTestScope, "tool-tests", "Repository-tool test scope (all or darwin; default all)") orelse .all;
+    options.addOptionPath("executable", executable);
+    options.addOption([]const u8, "zig_executable", b.graph.zig_exe);
+    options.addOption(bool, "darwin_only", scope == .darwin);
+}

@@ -140,12 +140,8 @@ pub fn build(b: *std.Build) void {
     const tool_run = b.addRunArtifact(tool);
     tool_run.addPassthruArgs();
     b.step("tool", "Run a host-native repository tool").dependOn(&tool_run.step);
-    const ToolTestScope = enum { all, darwin };
-    const tool_tests_scope = b.option(ToolTestScope, "tool-tests", "Repository-tool test scope (all or darwin; default all)") orelse .all;
     const tool_test_options = b.addOptions();
-    tool_test_options.addOptionPath("executable", tool.getEmittedBin());
-    tool_test_options.addOption([]const u8, "zig_executable", b.graph.zig_exe);
-    tool_test_options.addOption(bool, "darwin_only", tool_tests_scope == .darwin);
+    build_support.configureToolTestOptions(b, tool_test_options, tool.getEmittedBin());
     const tool_test_module = b.createModule(.{
         .root_source_file = b.path("tools/src/main.zig"),
         .target = b.graph.host,
