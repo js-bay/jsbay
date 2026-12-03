@@ -41,18 +41,36 @@ BUILD_DIR="${BUILD_DIR:-$SCRIPT_DIR/build-apple}"
 XCFW_NAME="JsBay"
 OPTIMIZE="${OPTIMIZE:-ReleaseSafe}"
 
-# Resolve Apple SDK paths (requires Xcode CLT / full Xcode).
-MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
-IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+# Resolve Apple SDK paths (requires Xcode CLT / full Xcode). Simulator smoke only needs the simulator SDK.
 IOS_SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+MACOS_SDK=""
+IOS_SDK=""
+if [ "${JSBAY_APPLE_SMOKE:-}" != simulator ]; then
+    MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+    IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+fi
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 
 COMMON_FLAGS="-Dbackend=$BACKEND -Doptimize=$OPTIMIZE -Dlibrary-only=true -Dapple-package=true"
 
-zig build --build-file "$SCRIPT_DIR/build.zig" install-tool
-ARCHIVE_TOOL=("$SCRIPT_DIR/zig-out/bin/jsbay-tool" apple-archive)
+log_apple_timing() {
+    local label="$1"
+    local started="$2"
+    printf '[apple-timing] %s: %ds\n' "$label" "$(( $(date +%s) - started ))"
+}
+
+if [ -n "${JSBAY_TOOL:-}" ] && [ -x "${JSBAY_TOOL}" ]; then
+    TOOL_BIN="$JSBAY_TOOL"
+else
+    tool_build_start="$(date +%s)"
+    zig build --build-file "$SCRIPT_DIR/build.zig" install-tool
+    log_apple_timing "install-tool" "$tool_build_start"
+    TOOL_BIN="$SCRIPT_DIR/zig-out/bin/jsbay-tool"
+fi
+export JSBAY_TOOL="$TOOL_BIN"
+ARCHIVE_TOOL=("$TOOL_BIN" apple-archive)
 CONSUMER_PROBE="$SCRIPT_DIR/scripts/apple_consumer_probe.c"
 CONSUMER_IOS_MAIN="$SCRIPT_DIR/scripts/apple_consumer_ios_main.m"
 CONSUMER_IOS_PLIST="$SCRIPT_DIR/scripts/apple_consumer_ios_Info.plist"
@@ -293,29 +311,43 @@ link_simulator_smoke() {
                     owned_sim=1
                     break 2
                 fi
-            done < <(zig build tool -- simulator-list devices "$device_types_json" 2>/dev/null || true)
-        done < <(zig build tool -- simulator-list runtimes "$runtimes_json" 2>/dev/null || true)
+            done < <("$JSBAY_TOOL" simulator-list devices "$device_types_json" 2>/dev/null || true)
+        done < <("$JSBAY_TOOL" simulator-list runtimes "$runtimes_json" 2>/dev/null || true)
     fi
     if [ -z "$udid" ]; then
         printf '%s\n' 'FAIL: iOS Simulator runtime unavailable' > "$probe_dir/ios-simulator-consumer.status"
         echo "ERROR: iOS Simulator runtime unavailable; simulator runtime smoke is required" >&2
         return 1
     fi
+    local sdk_build_start
+    sdk_build_start="$(date +%s)"
     if ! bash "$SCRIPT_DIR/tests/apple-sdk/run.sh" "$archive" "$probe_dir" "$BACKEND" iphonesimulator; then
         if [ "$owned_sim" -eq 1 ]; then xcrun simctl delete "$udid" 2>/dev/null || true; fi
         return 1
     fi
+    log_apple_timing "apple-sdk-sim-app" "$sdk_build_start"
     local sim_log="$probe_dir/ios-simulator-consumer.log"
     local app="$probe_dir/JsBayAppleConsumer.app"
     local sim_rc=0
-    xcrun simctl boot "$udid" 2>/dev/null || true
+    local boot_wait_start
+    boot_wait_start="$(date +%s)"
+    if [ "${JSBAY_IOS_SIM_BOOT_STARTED:-0}" != 1 ]; then
+        xcrun simctl boot "$udid" 2>/dev/null || true
+    fi
     xcrun simctl bootstatus "$udid" -b || sim_rc=$?
+    log_apple_timing "simctl-bootstatus" "$boot_wait_start"
     if [ "$sim_rc" -eq 0 ]; then
+        local install_start
+        install_start="$(date +%s)"
         xcrun simctl install "$udid" "$app" || sim_rc=$?
+        log_apple_timing "simctl-install" "$install_start"
     fi
     if [ "$sim_rc" -eq 0 ]; then
+        local launch_start
+        launch_start="$(date +%s)"
         xcrun simctl launch --console-pty "$udid" org.js-bay.appleconsumer >"$sim_log" 2>&1 || \
             xcrun simctl launch --console "$udid" org.js-bay.appleconsumer >"$sim_log" 2>&1 || sim_rc=$?
+        log_apple_timing "simctl-launch" "$launch_start"
     fi
     if [ "$sim_rc" -eq 0 ] && ! grep -q 'JSBAY_APPLE_CONSUMER_PASS' "$sim_log"; then
         sim_rc=1
@@ -352,7 +384,10 @@ simulator_only_smoke() {
     esac
     echo "==> Building for ${sim_label} [$BACKEND] (simulator smoke)"
     cd "$SCRIPT_DIR"
+    local sim_zig_start
+    sim_zig_start="$(date +%s)"
     zig build $COMMON_FLAGS -Dtarget="$sim_target" "-Dapple-sysroot=$IOS_SIM_SDK" --prefix "$BUILD_DIR/zig-prefix"
+    log_apple_timing "simulator-zig-build" "$sim_zig_start"
     # Keep arch in the filename so distribution fixture otool minos rules (*ios-sim-arm64* → 14.0, else 13.0) stay honest.
     if [ "$machine" = x86_64 ]; then
         archive="$BUILD_DIR/libjsbay-ios-sim-x86_64-smoke.a"

@@ -19,7 +19,11 @@ printf '%s\n' "$backend" > "$work/backend"
 aar="$root/sdk/android/jsbay/build/outputs/aar/jsbay-release.aar"
 
 assemble() {
-    "$gradle" --no-daemon --console=plain -p "$root/sdk/android" \
+    local daemon_flag="--no-daemon"
+    if [ "${JSBAY_GRADLE_DAEMON:-0}" = "1" ]; then
+        daemon_flag="--daemon"
+    fi
+    "$gradle" "$daemon_flag" --console=plain -p "$root/sdk/android" \
         -PjsbayJniLibs="$work/jniLibs" "$@" :jsbay:assembleRelease
 }
 

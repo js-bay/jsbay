@@ -141,8 +141,7 @@ pub fn build(b: *std.Build) void {
     tool_run.addPassthruArgs();
     b.step("tool", "Run a host-native repository tool").dependOn(&tool_run.step);
     const tool_test_options = b.addOptions();
-    tool_test_options.addOptionPath("executable", tool.getEmittedBin());
-    tool_test_options.addOption([]const u8, "zig_executable", b.graph.zig_exe);
+    build_support.configureToolTestOptions(b, tool_test_options, tool.getEmittedBin());
     const tool_test_module = b.createModule(.{
         .root_source_file = b.path("tools/src/main.zig"),
         .target = b.graph.host,

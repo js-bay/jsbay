@@ -38,4 +38,4 @@ for class in EventHandler LogHandler SubmissionCallback; do
         exit 1
     fi
 done
-"$JDK_HOME/bin/java" -Xcheck:jni -Djava.library.path="$OUT/base" -cp "$OUT/consumer.jar" io.jsbay.consumer.HostLoopMain
+env -u LD_PRELOAD "$JDK_HOME/bin/java" -Xcheck:jni -Djava.library.path="$OUT/base" -cp "$OUT/consumer.jar" io.jsbay.consumer.HostLoopMain

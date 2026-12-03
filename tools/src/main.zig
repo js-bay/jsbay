@@ -9,20 +9,22 @@ pub const test_tool_path = if (@import("builtin").is_test) @import("tool_options
 const Exit = error{ Usage, InvalidInput, PolicyFailure, ExternalFailure };
 
 test {
-    _ = repository;
-    _ = @import("repository_patches_tests.zig");
-    _ = sdk_abi;
-    _ = @import("contracts.zig");
-    _ = @import("package_contracts.zig");
     _ = @import("apple_archive.zig");
     _ = @import("apple_archive_tests.zig");
     _ = @import("ios_stdlib_tests.zig");
     _ = @import("ios_stdlib.zig");
-    _ = @import("r8_tests.zig");
-    _ = @import("distribution_tests.zig");
-    _ = @import("distribution_runner_tests.zig");
-    _ = @import("android_maven_distribution_tests.zig");
-    _ = @import("maven_artifact.zig");
+    if (!@import("tool_options").darwin_only) {
+        _ = repository;
+        _ = @import("repository_patches_tests.zig");
+        _ = sdk_abi;
+        _ = @import("contracts.zig");
+        _ = @import("package_contracts.zig");
+        _ = @import("r8_tests.zig");
+        _ = @import("distribution_tests.zig");
+        _ = @import("distribution_runner_tests.zig");
+        _ = @import("android_maven_distribution_tests.zig");
+        _ = @import("maven_artifact.zig");
+    }
 }
 
 pub fn main(init: std.process.Init) !void {

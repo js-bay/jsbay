@@ -13,6 +13,10 @@ inputs:
     description: Restore/save the downloaded Zig toolchain
     required: false
     default: "true"
+  cache-scope:
+    description: Cache scope isolating build caches across jobs and backends
+    required: false
+    default: "shared"
 runs:
   using: composite
   steps:
@@ -179,8 +183,11 @@ runs:
           libs/inspector/.zig-cache
           libs/inspector_transport/.zig-cache
           libs/bytecode_cache/.zig-cache
+          libs/commonjs/.zig-cache
           tools/.zig-cache
-        key: zig-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon', 'libs/*/build.zig', 'libs/*/build.zig.zon', 'vendor/*.patch', '.gitmodules') }}
+          tests/zig-consumer/.zig-cache
+          devtools/jsc-inspector-bridge/.zig-cache
+        key: zig-build-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon', 'libs/*/build.zig', 'libs/*/build.zig.zon', 'vendor/*.patch', '.gitmodules') }}
         restore-keys: |
-          zig-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-
+          zig-build-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-
 

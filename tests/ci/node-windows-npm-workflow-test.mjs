@@ -2,6 +2,7 @@ import { packageElectronApp } from '../node-sdk/run-electron-packager.mjs'
 import { createElectronPackagerOptions, electronExecutableName } from '../node-sdk/electron-packager-options.mjs'
 import { cleanupTempDirectory } from '../node-sdk/cleanup-temp-directory.mjs'
 import { extractPackage } from '../node-sdk/extract-npm-package.mjs'
+import { NPM_PLATFORM_MATRIX, selectNpmMatrix } from '../../scripts/ci/select-npm-matrix.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -35,14 +36,24 @@ const backendSource = await readFile(join(root, 'src/backend.zig'), 'utf8')
 const jscPollingConsumer = await readFile(join(root, 'tests/node-sdk/jsc-polling-config-consumer.cjs'), 'utf8')
 const jscWorkerConsumer = await readFile(join(root, 'tests/node-sdk/jsc-worker-first-load-consumer.cjs'), 'utf8')
 
-assert.match(ci, /node-npm-version:[\s\S]*?if: github\.event_name == 'pull_request'/)
 assert.match(ci, /node-npm-version:[\s\S]*?uses: actions\/setup-node@v6[\s\S]*?node-version: '24'/)
-assert.match(ci, /node-npm-packages:[\s\S]*?if: github\.event_name == 'pull_request'[\s\S]*?needs: node-npm-version[\s\S]*?uses: \.\/\.github\/workflows\/npm-packages\.yml[\s\S]*?tag: \$\{\{ needs\.node-npm-version\.outputs\.tag \}\}/)
+assert.doesNotMatch(ci, /node-npm-version:[\s\S]*?if: github\.event_name == 'pull_request'/)
+assert.match(ci, /node-npm-packages:[\s\S]*?needs: node-npm-version[\s\S]*?uses: \.\/\.github\/workflows\/npm-packages\.yml[\s\S]*?tag: \$\{\{ needs\.node-npm-version\.outputs\.tag \}\}[\s\S]*?windows_only: \$\{\{ github\.event_name == 'pull_request' \}\}/)
 assert.match(ci, /node-npm-packages:[\s\S]*?name: Node npm platform matrix \(Windows MSVC and Electron\)/)
+assert.match(ci, /Node\.js SDK consumers \(jsc\)[\s\S]*?JSBAY_NODE_BACKEND=jsc JSBAY_NODE_PLATFORM=darwin JSBAY_NODE_ARCH=arm64 bash tests\/node-sdk\/run_native_consumer\.sh/)
 assert.match(ci, /^  windows:\n    name: windows[\s\S]*?submodules: false[\s\S]*?git submodule update --init vendor\/quickjs vendor\/quickjs-ng/m)
 assert.match(extendedTests, /^  windows:\n    name: windows[\s\S]*?submodules: false[\s\S]*?git submodule update --init vendor\/quickjs vendor\/quickjs-ng\n[\s\S]*?^  windows-arm:\n    name: windows-arm[\s\S]*?submodules: false[\s\S]*?git submodule update --init vendor\/quickjs vendor\/quickjs-ng/m)
-assert.match(npmWorkflow, /platform: win32[\s\S]*?arch: x64[\s\S]*?runner: windows-2025/)
-assert.match(npmWorkflow, /submodules: \$\{\{ !inputs\.verify_published && runner\.os != 'Windows' && 'recursive' \|\| 'false' \}\}[\s\S]*?runner\.os == 'Windows' && matrix\.zig_backend == 'quickjs_ng'[\s\S]*?git submodule update --init vendor\/quickjs vendor\/quickjs-ng/)
+assert.equal(NPM_PLATFORM_MATRIX.length, 11)
+assert.deepEqual(selectNpmMatrix({ windowsOnly: false, verifyPublished: false }).include, NPM_PLATFORM_MATRIX)
+assert.deepEqual(selectNpmMatrix({ windowsOnly: false, verifyPublished: true }).include, NPM_PLATFORM_MATRIX)
+assert.deepEqual(selectNpmMatrix({ windowsOnly: true, verifyPublished: false }).include, [
+  { backend: 'quickjsng', zig_backend: 'quickjs_ng', zig_target: 'x86_64-windows-msvc', platform: 'win32', arch: 'x64', runner: 'windows-2025' },
+])
+assert.throws(() => selectNpmMatrix({ windowsOnly: true, verifyPublished: true }), /windows_only cannot be combined with verify_published/)
+assert.match(npmWorkflow, /select-matrix:[\s\S]*?node scripts\/ci\/select-npm-matrix\.mjs/)
+assert.match(npmWorkflow, /build-platform:[\s\S]*?needs: \[select-matrix, build-main\][\s\S]*?strategy:[\s\S]*?matrix: \$\{\{ fromJSON\(needs\.select-matrix\.outputs\.matrix\) \}\}/)
+assert.match(npmWorkflow, /collect-packages:[\s\S]*?if: \$\{\{ !inputs\.verify_published && !inputs\.windows_only \}\}/)
+assert.match(npmWorkflow, /build-platform:[\s\S]*?submodules: false[\s\S]*?if: \$\{\{ !inputs\.verify_published \}\}[\s\S]*?git submodule update --init --depth 1 -- vendor\/quickjs vendor\/quickjs-ng/)
 assert.equal([...nativeConsumerRunner.matchAll(/run-consumer-with-watchdog\.mjs"\s+30000[^\n]*extended_contract_consumer\.cjs/g)].length, 1, 'the extended contract consumer runs under the external watchdog')
 assert.match(nativeConsumerRunner, /JSBAY_NODE_BACKEND:-\} == jsc && \${JSBAY_NODE_PLATFORM:-\} == darwin && \${JSBAY_NODE_ARCH:-\} == arm64/)
 assert.match(nativeConsumerRunner, /run_jsc_arm64_public_entry_contracts\n/)
@@ -154,6 +165,17 @@ try {
     env: { ...process.env, GITHUB_OUTPUT: output },
   })
   assert.equal(await readFile(output, 'utf8'), `tag=v${version}\n`)
+
+  const matrixOutput = join(temporary, 'matrix-output')
+  execFileSync(process.execPath, [join(root, 'scripts/ci/select-npm-matrix.mjs')], {
+    cwd: root,
+    env: { ...process.env, GITHUB_OUTPUT: matrixOutput, WINDOWS_ONLY: 'true', VERIFY_PUBLISHED: 'false' },
+  })
+  const matrixLine = (await readFile(matrixOutput, 'utf8')).trim()
+  assert.ok(matrixLine.startsWith('matrix='))
+  const parsedMatrix = JSON.parse(matrixLine.slice('matrix='.length))
+  assert.equal(parsedMatrix.include.length, 1)
+  assert.equal(parsedMatrix.include[0].platform, 'win32')
 
   const electronVersion = execFileSync(process.execPath, [join(root, 'tests/node-sdk/electron-packaged-consumer.mjs'), '--print-version'], {
     cwd: root,

@@ -67,7 +67,11 @@ if [ "$PLATFORM" = macosx ]; then
 else
     ZIG_LIB="$(zig env | sed -n 's/.*\.lib_dir = "\([^"]*\)".*/\1/p')"
     OVERLAY="$OUTPUT/zig-ios-stdlib"
-    (cd "$ROOT" && zig build tool -- prepare-ios-stdlib "$ZIG_LIB/std/process.zig" "$OVERLAY")
+    if [ -n "${JSBAY_TOOL:-}" ] && [ -x "${JSBAY_TOOL}" ]; then
+        "$JSBAY_TOOL" prepare-ios-stdlib "$ZIG_LIB/std/process.zig" "$OVERLAY"
+    else
+        (cd "$ROOT" && zig build tool -- prepare-ios-stdlib "$ZIG_LIB/std/process.zig" "$OVERLAY")
+    fi
     zig build-obj --zig-lib-dir "$OVERLAY" -target "$ZIG_TARGET" -O ReleaseSafe \
         "$ROOT/tests/apple-sdk/ios_io_compat.zig" -femit-bin="$OUTPUT/ios-io-compat.o"
     xcrun --sdk "$PLATFORM" swiftc "${SWIFT_FLAGS[@]}" "${BACKEND_FLAGS[@]}" -parse-as-library \
