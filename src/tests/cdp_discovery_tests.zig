@@ -231,6 +231,9 @@ test "cdp discovery: HTTP protocol describes only implemented domains with resol
     }
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         try testing.expect(hasCommand(domainByName(domains, "Debugger").?, "setBreakpointByUrl"));
+        try testing.expect(hasCommand(domainByName(domains, "Debugger").?, "setBreakpoint"));
+        try testing.expect(hasCommand(domainByName(domains, "Debugger").?, "searchInContent"));
+        try testing.expect(hasCommand(domainByName(domains, "Debugger").?, "continueToLocation"));
     }
 
     var types = std.StringHashMap(void).init(alloc);

@@ -17,6 +17,7 @@ pub fn Module(comptime Host: type) type {
         const state_mod = @import("state.zig").Module(Host);
         const sync = Host.sync;
         const transport_mod = @import("transport.zig");
+        const script_commands = @import("debugger_script_commands.zig").Module(Host);
 
         const InspectorState = state_mod.InspectorState;
         const ActiveEngine = backend.ActiveEngine;
@@ -161,6 +162,10 @@ pub fn Module(comptime Host: type) type {
                     return true;
                 }
             }
+            if (script_commands.handles(method)) {
+                script_commands.handle(state, session_id, request_id, method, root);
+                return true;
+            }
             if (std.mem.eql(u8, method, "Debugger.enable")) {
                 if (comptime backend.supportsDebugger(backend.active_backend)) {
                     scheduleEnable(state, session_id, request_id);
@@ -268,12 +273,12 @@ pub fn Module(comptime Host: type) type {
                         return true;
                     }
                 }
-                const start = locationParams(params, "start") orelse {
+                const start = script_commands.locationParams(params, "start") orelse {
                     json_writer.sendInvalidParams(state, session_id, request_id, "start");
                     return true;
                 };
                 const end = if (params.get("end") != null)
-                    locationParams(params, "end") orelse {
+                    script_commands.locationParams(params, "end") orelse {
                         json_writer.sendInvalidParams(state, session_id, request_id, "end");
                         return true;
                     }
@@ -283,7 +288,7 @@ pub fn Module(comptime Host: type) type {
                         return true;
                     };
                     defer debugger_mod.freeScriptInfo(script);
-                    break :blk LocationParams{
+                    break :blk script_commands.LocationParams{
                         .script_id = start.script_id,
                         .line = script.end_line,
                         .column = script.end_column,
@@ -629,9 +634,11 @@ pub fn Module(comptime Host: type) type {
 
         fn requiresExecutionDebuggerHooks(method: []const u8) bool {
             const methods = [_][]const u8{
+                "Debugger.setBreakpoint",
                 "Debugger.setBreakpointByUrl",
                 "Debugger.removeBreakpoint",
                 "Debugger.getPossibleBreakpoints",
+                "Debugger.continueToLocation",
                 "Debugger.resume",
                 "Debugger.stepInto",
                 "Debugger.stepOver",
@@ -896,40 +903,6 @@ pub fn Module(comptime Host: type) type {
             };
         }
 
-        const LocationParams = struct {
-            script_id: u32,
-            line: i32,
-            column: i32,
-        };
-
-        fn locationParams(params: std.json.ObjectMap, name: []const u8) ?LocationParams {
-            const value = params.get(name) orelse return null;
-            if (value != .object) return null;
-            const object = value.object;
-            const raw_script_id = stringField(object, "scriptId") orelse return null;
-            const script_id = std.fmt.parseInt(u32, raw_script_id, 10) catch return null;
-            const raw_line = nonnegativeI32Field(object, "lineNumber") orelse return null;
-            const raw_column = if (object.get("columnNumber") != null)
-                nonnegativeI32Field(object, "columnNumber") orelse return null
-            else
-                0;
-            return .{
-                .script_id = script_id,
-                .line = raw_line,
-                .column = raw_column,
-            };
-        }
-
-        fn nonnegativeI32Field(object: std.json.ObjectMap, name: []const u8) ?i32 {
-            const value = object.get(name) orelse return null;
-            const raw = switch (value) {
-                .integer => |n| n,
-                else => return null,
-            };
-            if (raw < 0 or raw > std.math.maxInt(i32)) return null;
-            return @intCast(raw);
-        }
-
         fn boolField(object: std.json.ObjectMap, name: []const u8) ?bool {
             const value = object.get(name) orelse return null;
             if (value != .bool) return null;
@@ -946,7 +919,6 @@ pub fn Module(comptime Host: type) type {
             }
             return list.toOwnedSlice(std.heap.c_allocator) catch null;
         }
-
         pub const TestCases = if (@import("builtin").is_test) struct {
             pub fn debuggerEnableCannotReopenGateAfterClosingBegins() !void {
                 const testing = std.testing;
