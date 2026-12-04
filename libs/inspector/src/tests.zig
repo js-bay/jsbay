@@ -330,3 +330,23 @@ test "engine runtime destroy gate admits one concurrent owner without allocation
     try std.testing.expectEqual(@as(u32, 1), race.winners.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 1), race.duplicates.load(.seq_cst));
 }
+
+test "json writer: U+2028 and U+2029 are escaped for JavaScript string literals" {
+    const jw = inspector.modules.json_writer(struct {});
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "hello", .expected = "\"hello\"" },
+        .{ .input = "a\nb", .expected = "\"a\\nb\"" },
+        .{ .input = "\u{2028}", .expected = "\"\\u2028\"" },
+        .{ .input = "\u{2029}", .expected = "\"\\u2029\"" },
+        .{ .input = "before\u{2028}after", .expected = "\"before\\u2028after\"" },
+    };
+    for (cases) |case| {
+        var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer aw.deinit();
+        try jw.writeJsonString(&aw.writer, case.input);
+        try std.testing.expectEqualStrings(case.expected, aw.written());
+        try std.testing.expectEqual(@as(?usize, aw.written().len), jw.escapedJsonStringLen(case.input));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "\u{2028}") == null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "\u{2029}") == null);
+    }
+}
