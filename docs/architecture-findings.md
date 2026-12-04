@@ -1,19 +1,19 @@
 # Architecture findings
 
-Multi-engine configurations allow embedding applications to pair different JavaScript runtimes within a single process. The first tag specified in the `-Dbackends` build option designates the primary engine, while subsequent tags configure secondary backends.
+Multi-engine builds let one process use more than one JavaScript runtime. The first backend in `-Dbackends` is primary; later backends are secondary.
 
 ## Dual-engine architectures
 
-Native value ownership remains bounded to the instance's engine backend. When passing borrowed references to host observers or inspector exceptions, the runtime must retain the instance's backend type rather than assuming primary engine representation. Both engine orders must maintain parity across evaluation, rejection observation, and handle release.
+Each instance owns values from its selected backend. When host observers or Inspector exceptions receive borrowed values, preserve that backend's type instead of assuming the primary backend. Test both backend orders for evaluation, rejection observation, and handle release.
 
 ## Script submission semantics
 
-Secondary instances reject asynchronous public script submission through `acceptsPublicSubmission`. Event loop drivers (`jsbay_engine_run_loop` and `jsbay_engine_attach_loop`) are supported on primary instances, while secondary instances execute synchronous direct evaluation. Teardown cancellations follow the unified completion contract.
+Secondary instances reject public asynchronous script submissions through `acceptsPublicSubmission`. Event-loop drivers (`jsbay_engine_run_loop` and `jsbay_engine_attach_loop`) support primary instances; secondary instances use synchronous evaluation. Teardown cancellations follow the shared completion contract.
 
-Submission routines discard success values without evaluating prototype accessors, preserving identical execution semantics between direct evaluation and task dispatch.
+Submission routines discard successful results without reading prototype accessors, so direct evaluation and task dispatch execute scripts the same way.
 
 ## Execution and capability boundaries
 
-- Execution budgets: Evaluation scopes maintain budget checkpoints through task execution boundaries. When nested evaluations or Promise reaction jobs run, checkpoint validation preserves the active execution deadline across engine types.
-- Module evaluation: Secondary instance lookups resolve dedicated event loops and typed context handles. Internal module loading dispatches directly to the instance's engine backend or returns an explicit unsupported status.
-- Capability discovery: Library capabilities describe primary compile-time features, while instance capabilities dynamically reflect live instance backend configurations across heap limits, bytecode formats, and inspector protocols.
+- Execution budgets: Each outer VM entry starts a budget. Nested entries and Promise reactions within that turn share its deadline; a later queued task starts a new budget. JSC requires time-limit polling support to arm a nonzero budget.
+- Module evaluation: When loading a module for a secondary instance, JS Bay finds that instance's event loop and context. It loads the module with the instance's backend or returns an unsupported status.
+- Capability discovery: Library capabilities describe features of the primary backend. Instance capabilities describe the backend selected for that instance, including its heap limits, bytecode formats, and Inspector support.

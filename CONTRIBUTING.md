@@ -35,7 +35,7 @@ If your change touches code under `src/backend/jsc/`, `src/backend/jsc/remote_in
 
 ## 2. Project layout
 
-`src/` root has seven entry points: `root.zig`, `engine.zig`, `backend.zig`, `types.zig`, `c_api.zig`, `internal_tools.zig`, and `test262_host.zig`. Other root-package code belongs to a responsibility directory. See [source layout](docs/architecture.md#source-layout) for the complete rule.
+Root-level `src/` files are public facades or build and test entry points. Other root-package code belongs to a responsibility directory. See [source layout](docs/architecture.md#source-layout) for the directory responsibilities.
 
 ### Adding a new submodule
 
@@ -92,13 +92,7 @@ Use `feat`, `fix`, `refactor`, `test`, `docs`, `ci`, `chore`. The scope is usual
 
 ## 6. CI and acceptance
 
-Pushing to `main` runs the build and test matrix:
-
-- `ubuntu-latest` / QuickJS-NG and QuickJS
-- `macos-latest` / QuickJS-NG and JSC
-- `macos-latest` / inspector e2e
-
-Each backend runs with Inspector enabled and disabled. Review the matrix result before a release.
+CI tests QuickJS-NG and QuickJS on Linux, QuickJS-NG and JSC on macOS, and QuickJS-NG on Windows. Inspector-disabled coverage differs by backend and workflow. See [testing](docs/testing.md#ci) for the current jobs and review their results before a release.
 
 If you touched `vendor/*.patch`, also run `bash tests/qjs-regression/run.sh` (and `--engine quickjs`); see [QuickJS upstream regressions](docs/testing.md#quickjs-upstream-regressions).
 

@@ -4,17 +4,19 @@ JavaScript scheduling on `zev`. Depends on `zev` and the Zig stdlib; no JS engin
 
 ## Driver ↔ zev
 
-`Driver` owns the native `zev.Loop` (clock, wait, timers, notifiers, turns).
+`Driver` owns the native `zev.Loop`, which supplies the clock, waits, timers, notifications, and native callback dispatch.
 
 - dispatch: `dispatchEventsLimited`; optional `dispatch_budget` / `dispatch_time_budget_ms` (`null` = unlimited)
 - `Driver.now` → `Loop.nowMs`
-- tests (`Driver.testing` layers; no parallel `test_now`):
-  - **L0** `runOnce` / `advance` — gated production turn path; only L0 for explore *dispatch* acts. `advance` clamp-pushes the clock (stale-host contract) then runs a turn.
-  - **L1** `setNow` — strict install (`error.ClockRewind` on rewind; same tick OK); `clampNow` — intentional `@max`. Clock-only; explore may use for pure clock acts.
-  - **L2** `dispatchEventsUngated` — clamp-push + `Loop.dispatchEventsLimited`, bypasses suspend / SyncWait / failure / before_turn / stop / turn_active / execution_depth / checkpoint. Escape only; never an explore act. Old `dispatchEvents` is a `@compileError` pointing here or to L0.
-- notify / timer start use zev coalesce; attached hosts get a schedule nudge. `cancel` and public `wake` still signal the waiter
-- blocking `run` / `runFor` wrap `beginRun` / `endRun` so owner wake-skip matches `Loop.run`
-- virtual clock: park for an external wake; do not sleep a virtual delay as wall time
+- test helpers (`Driver.testing`; there is no separate `test_now` clock):
+  - `runOnce` runs one normal scheduler turn, including its checks. Use it in `state_tcas` exploration when an action must dispatch queued native callbacks.
+  - `advance` moves the virtual clock forward to the supplied time, then runs one normal scheduler turn. If the supplied time is older than the current time, the clock stays where it is.
+  - `setNow` sets or advances the virtual clock without running a turn. It accepts the first value, the current value, or a later value, but returns `error.ClockRewind` for an earlier value.
+  - `clampNow` changes only the clock, setting it to the later of its current value and the supplied time. Use it for clock-only actions that may receive stale timestamps.
+  - `dispatchEventsUngated` moves the virtual clock to the later of its current value and the supplied time, then calls `Loop.dispatchEventsLimited` without checking whether scheduling is suspended, a `SyncWait` or earlier failure is active, `before_turn` declines the turn, the stop hook requests a stop, or another turn/task/checkpoint is still running. An older timestamp leaves the clock unchanged and does not return `ClockRewind`. Reserve this helper for tests that need to bypass these checks; do not use it as a `state_tcas` exploration action. `dispatchEvents` is a compile-time error; use `runOnce` or `advance` for normal turns, or choose `dispatchEventsUngated` only when intentionally bypassing those checks.
+- Pending `Notifier` notifications are coalesced by `zev`, so several notifications can produce one callback. When `Notifier.notify()` accepts a notification, it also asks an attached host to schedule a drive callback. Starting a timer does the same. A successful `Timer.cancel()` calls `wake()`, which wakes a blocking driver and schedules an attached host callback unless scheduling is suspended.
+- `run` and `runFor` call `beginRun` / `endRun` so notifications made by the driving thread do not wake that same thread unnecessarily, matching `Loop.run`.
+- With a virtual clock, `run` and `runFor` wait for an external wake instead of sleeping for a virtual timer or timeout delay. After advancing the virtual clock, call `wake` so the driver checks timers and the `runFor` deadline again.
 
 `run` / `runFor` drive on a dedicated thread. `attach` drives on a platform-owned thread. Callers do not pump turns, sample clocks, or compute deadlines.
 
@@ -32,23 +34,23 @@ Platform supplies coalescing async `Host.schedule` and owner-thread `Host.cancel
 
 ## Scheduler
 
-Owns admission, sync/native-wait scopes, non-reentrant microtask checkpoints, and turn order. Each host / native-dispatch / TSFN / JS-timer callback finishes before its microtask checkpoint. Microtasks spawned by microtasks drain before the next queued task.
+The Scheduler chooses queued JavaScript work and controls when microtasks run. It does not start queued work during a synchronous native wait or while another task or microtask checkpoint is active. A host, native-dispatch, TSFN, or timer callback returns before its microtask checkpoint begins; microtasks created by that checkpoint drain before the next queued task.
 
 ## SyncWait / native_sync
 
-A sync native call holds `SyncWait` from the host start callback until result or exception. Other threads may enqueue and complete; this environment does not run JS or microtasks during the wait. `native_sync` delivers bytes on the waiting thread via `zev.Condition` — no JS task needed for the result.
+A synchronous native call holds `SyncWait` from the host start callback until it receives a result or exception. Other threads may enqueue work and complete the call, but the waiting owner thread does not run JavaScript or microtasks. `native_sync` delivers bytes to that thread through `zev.Condition`; the result does not need a JavaScript task.
 
-One owner thread: `start` → use request pointer → `wait` → `finish`. Bytes readable until `finish` (once, after the read). A reduced deadline can turn a completed result into a timeout before `wait` delivers it; after `wait` returns, later deadline changes leave that result alone. Completion, cancel, and instance-wide cancel/deadline changes may run concurrently.
+Use one owner thread for `start`, reading the request, `wait`, and `finish`. Read the bytes before calling `finish`, which must be called once. If the deadline is shortened after completion but before `wait` returns, the call can still time out; deadline changes after `wait` returns do not replace the delivered result. Completion, cancellation, and instance-wide deadline changes may run on other threads.
 
 ## host_wake
 
-Internal bridge for components that need to wake a Driver. Apps use `Driver.run` / `runFor` / `attach` — no wake callbacks, no pumping. `set` / `drop` may run concurrently (including same instance ID); after active callbacks finish, effects for that ID follow slot-mutex reacquire order. Neither from a host-wake callback.
+`host_wake` lets engine components notify a Driver when host work is ready. Application code should use `Driver.run`, `runFor`, or `attach` instead of installing wake callbacks or manually driving dispatch. `set` installs or replaces the callback; `drop` removes it. Both wait for any callback already running for that instance to return, so concurrent changes take effect in the order their callers reacquire the registry lock. Do not call `set` or `drop` from a wake callback.
 
 ## Ownership / turns
 
-Host supplies JS calls, exception handling, job drain. Every scope finishes while its runtime is alive. Scheduler state is owner-thread only; native completion/notification registries have their own sync. Root engine owns runtime admission/destruction and JS values in timer/dispatch adapters. `zev` alone owns the native timer heap.
+The host supplies callbacks to call JavaScript, report exceptions, and drain engine jobs. Finish those callbacks while the runtime is still alive. The owner thread accesses Scheduler state; native completion and notification registries synchronize their own cross-thread access. The root engine controls when work may enter or destroy the runtime and owns values kept by timer and dispatch adapters. `zev` owns the native timer heap.
 
-Each turn: collect native readiness → at most one ready JS task → full microtask checkpoint. Fair rotate among host scripts, native dispatch, TSFN, due timers. FIFO within a source; order across sources unspecified. A future host `nextTick` belongs to the embedder and must enqueue a later task (not a Promise microtask / Node `process.nextTick`). This package does not claim full HTML or Node event-loop compatibility.
+Each turn collects ready native callbacks, runs at most one JavaScript task, then drains its microtasks. Task selection rotates among host scripts, native dispatch, TSFN callbacks, and due timers to keep a continuously ready source from starving the others. FIFO order is preserved within each source; order between sources is unspecified. A host `nextTick` must enqueue a later task, not a Promise microtask or Node `process.nextTick`. This package does not implement the full HTML or Node.js event loop.
 
 JSC runs Promise reactions inside the VM; QuickJS-family exposes an explicit job drain. The engine adapter enforces controllable task/checkpoint boundaries and tests the contract on all three backends.
 
@@ -58,6 +60,6 @@ JSC runs Promise reactions inside the VM; QuickJS-family exposes an explicit job
 zig build test
 ```
 
-Pure scheduling / native-wait / notification contracts live here; real-engine ordering and lifecycle tests are in the root suite. Root `zig build test` also runs this suite and forwards `-Dtest-filter`.
+This package tests scheduling, native waits, and notifications without a JavaScript engine. The root suite tests ordering and lifecycle with real engines. Root `zig build test` also runs this package's tests and forwards `-Dtest-filter`.
 
-Root `state_tcas` harnesses: live `Driver` / ActiveEngine explore uses **act-log + `dfs`/`dfsKeyed`** (no fake BFS / clone). L0/L1 only in explore; L2 `dispatchEventsUngated` is gap-only. See `docs/harness.md` act-log-vs-bfs in the `state_tcas` package and `scripts/check-state-tcas-explore-gates.sh`.
+The root `state_tcas` harness explores live `Driver` and `ActiveEngine` instances by recording actions and running `dfs` or `dfsKeyed`; it does not use a cloned model or breadth-first search. Exploration actions use `runOnce`, `advance`, `setNow`, or `clampNow`, so native callbacks still pass through normal scheduler checks. `dispatchEventsUngated` is reserved for tests of cases those checks prevent. See the `state_tcas` package's `docs/harness.md` and `scripts/check-state-tcas-explore-gates.sh`.

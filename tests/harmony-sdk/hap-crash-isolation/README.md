@@ -1,7 +1,6 @@
 # jsbay CrashIsolation HAP
 
-Device Ability that runs `tests/harmony-sdk/CrashIsolation.ets` (+ Worker) against
-the Harmony SDK HAR on a physical device.
+This HAP runs `tests/harmony-sdk/CrashIsolation.ets` and its Worker against the Harmony SDK HAR on a physical device.
 
 ## Prerequisites
 

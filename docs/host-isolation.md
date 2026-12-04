@@ -8,13 +8,11 @@ or a .NET thread with a `SynchronizationContext`). Synchronous `evaluate` and
 value operations block the owner thread; putting that on the UI/main looper
 causes ANRs / freezes.
 
-`requestInterrupt`, `stopLoop`, and generation-scoped shutdown controls may be called from a control thread. The C ABI also accepts cross-thread script and fence submissions; the language SDK wrappers bind submissions to the engine owner thread. Synchronous evaluation, Value operations (including release), `getMemoryUsage`, and `runGc` remain owner-thread operations. The C ABI `jsbay_engine_destroy` is thread-safe and joins teardown when called off-owner; SDK close/dispose follows each wrapper's owner-thread contract. See [api-contract.md](api-contract.md) for accepted-submission and cancellation semantics.
+`requestInterrupt`, `stopLoop`, and generation-scoped shutdown controls may be called from a control thread. The C API also accepts script and fence submissions from other threads; language SDKs require those submissions on the engine's owner thread. Synchronous evaluation, Value operations (including release), `getMemoryUsage`, and `runGc` must run on the owner thread. C API `jsbay_engine_destroy` is thread-safe and waits for teardown when called from another thread; each SDK's `close` or `dispose` follows its own thread rules. See [api-contract.md](api-contract.md) for what happens when work is accepted or cancelled.
 
-## Soft failure ≠ crash isolation
+## Limits do not isolate native crashes
 
-Execution time limits, memory limits, `requestInterrupt`, and wrong-thread
-checks are **cooperative soft failures**. They surface as `JsBayException` /
-status codes while the process stays alive.
+Execution limits, memory limits, `requestInterrupt`, and wrong-thread checks report errors while keeping the process alive.
 
 They do **not** isolate:
 
@@ -22,7 +20,7 @@ They do **not** isolate:
 - process-wide OOM killer decisions
 - deadlocks inside a host callback that never returns
 
-A time limit and an engine thread share the host process address space. When the host needs the app to survive an engine fault, it needs a supported separate-process boundary and IPC. The public ABI remains a same-process thin layer.
+A time limit and an engine thread share memory with the host process. To keep the app alive after an engine crash, run the engine in a separate process and communicate with it through IPC. The public ABI runs inside the host process; the host must provide that process separation.
 
 Android supports a component `android:process` boundary. A production host must use a dedicated Service, bind over Binder, fail every in-flight request when the Service dies, and construct a fresh engine session before accepting new work.
 
@@ -40,7 +38,7 @@ native-fault containment.
 Same-process JNI/N-API + `libjsbay` still share the host address space: a real
 native abort or segfault inside the engine kills that process.
 
-Containment requires an **out-of-process** boundary. The Linux harness `tests/process-isolation/run.sh` proves only a POSIX parent/child boundary on the host. Android / Apple / Harmony runners under `tests/android-sdk/run-process-isolation-device.sh`, `tests/apple-sdk/run-process-isolation-sim.sh`, and `tests/harmony-sdk/run-process-isolation-device.sh` are platform experiments; they do not by themselves prove a publishable mobile-app boundary:
+Crash containment requires the engine to run in a separate process. The Linux harness `tests/process-isolation/run.sh` checks a POSIX parent and child process on the host. Android, Apple, and Harmony runners under `tests/android-sdk/run-process-isolation-device.sh`, `tests/apple-sdk/run-process-isolation-sim.sh`, and `tests/harmony-sdk/run-process-isolation-device.sh` are platform experiments; by themselves, they do not prove that a published mobile app can isolate crashes:
 
 1. Default `-Dlibrary-only` ReleaseFast build exports **no**
    `jsbay_test_trigger_native_fault` (verified with `nm`).
@@ -48,7 +46,7 @@ Containment requires an **out-of-process** boundary. The Linux harness `tests/pr
    intentional SIGSEGV / panic). Publish scripts never pass this flag.
 3. A parent process spawns a child that links the fault-injection library and triggers the probe; the child dies with the expected signal; the **parent stays alive** and can spawn a healthy evaluate child afterward.
 
-Recommended production shape: Android may use `android:process` with a thin IPC bridge. macOS may use XPC. iOS and unsupported Harmony devices have no equivalent product boundary here. The public product ABI stays same-process; hosts that need survival must own and test the process boundary.
+For production, Android may use `android:process` with a small IPC bridge, and macOS may use XPC. The iOS and Harmony SDKs do not provide an equivalent process boundary on devices without child-process support. The public ABI still runs in the host process, so each host that needs crash isolation must build and test its own process boundary.
 
 
 ## Observability APIs for reporting
@@ -60,8 +58,7 @@ Recommended production shape: Android may use `android:process` with a thin IPC 
 | `jsbay_engine_get_memory_usage` | Allocator snapshot (owner thread) |
 | `jsbay_engine_run_gc` | Forced GC (owner thread) |
 
-Event handlers must not call engine/Value APIs. They may run on the owner thread
-or, for `request_interrupt`, on the control-plane thread.
+Event handlers must not call engine or Value APIs. They may run on the owner thread or, for `request_interrupt`, on the control thread.
 
 See also [runtime-limits.md](runtime-limits.md) and [api-contract.md](api-contract.md).
 
@@ -74,9 +71,9 @@ Ordered teardown on the **owner Worker** (the N-API thread that called `Engine.c
 3. Call `engine.close()` — Harmony `closeEngine` is **synchronous** (`jsbay_engine_destroy` on the owner thread) and detaches the napi env cleanup hook.
 4. **Only then** `ThreadWorker.terminate()`.
 
-Never `postMessage(destroy/close)` and immediately `terminate()` without waiting for native destroy to finish. That host anti-pattern (post destroy then immediately `terminate` while an async engine teardown is still running) races native cleanup against Worker death → orphan engine / TSFN into a dead env / UAF. JsBay uses synchronous `closeEngine` on the owner thread (no detached engine pthread behind the Worker), but abrupt `terminate()` without `engine.close()` still relies on `napi` `envCleanup` as a safety net and is not the recommended host path.
+Do not post a destroy or close message and immediately call `terminate()` before native cleanup finishes. The Worker could exit while cleanup is still running, leaving an engine behind or sending a thread-safe-function (TSFN) callback into a closed N-API environment, which can cause use-after-free errors. JsBay calls `closeEngine` synchronously on the owner thread and does not start a separate engine thread. Abruptly terminating the Worker without `engine.close()` relies on the N-API `envCleanup` hook and is not the recommended path.
 
-If the Worker environment is torn down without an explicit `close()`, the registered env cleanup hook destroys the instance on the env owner thread before TSFN user data is invalidated. Late `runLoopTask` / TSFN wakes with a stale generation must no-op or soft-fail — they must not use freed loop user_data.
+If the Worker exits without an explicit `close()`, its cleanup hook destroys the instance on the owner thread before invalidating TSFN user data. A late `runLoopTask` or TSFN wake with an old generation must stop without touching freed loop data.
 
 Harnesses:
 

@@ -1,21 +1,21 @@
-# Escargot / Hermes spike — open risks
+# Escargot / Hermes experimental backend risks
 
-Current-state risk and capability notes for the Escargot / Hermes dual-backend spike (`-Dbackend=escargot|hermes`). These backends are experimental and not production-ready. See also `docs/capability.md` and `docs/production-gaps.md`.
+This page lists known risks in the experimental Escargot and Hermes backends (`-Dbackend=escargot|hermes`). Neither backend is ready for production. See [capabilities](capability.md) and [remaining work](production-gaps.md).
 
 ## Correctness
 
 | Severity | Finding | Mitigation / note |
 |----------|---------|-------------------|
-| Blocker (pre-mainline) | Escargot Context is thread-affine: cross-thread `hostInstall` / AtomicString / GC can SEGV. Same-thread refuse + `skipEscargotEtHost` hide the crash; they do not fix it. | Document Escargot ET+host as same-thread only; do not read gated pass counts as thick C ABI parity. |
-| Blocker (product semantics) | Public `requestInterrupt` does not guarantee mid-script abort. Escargot has no public interrupt hook. Hermes does not arm sticky `asyncTriggerTimeout` on the user-interrupt path (stop/destroy use `requestStopInterrupt`). Spike returns `false` (`supportsMidScriptUserInterrupt`). | Keep return-value honesty; do not claim mid-script stop. |
-| Major | Hermes sticky `asyncTriggerTimeout` poisons later evals unless host exits call `softRearmHermesStopAfterHost` / drain. | Every new host exit must soft-rearm. |
-| Major | `native_handle` / External finalize is teardown-forced (`pending_finals`), not GC-precise. | Do not claim QJS-parity weak/GC finalizers. |
-| Major | Escargot DestroyDefer (destroy-from-host during direct eval) ABRTs under bdwgc — Skip avoids the crash. | Permanent gap; do not peel UnlessGreen blindly. |
+| Blocker (before production use) | Escargot `Context` is tied to its creating thread. Calling `hostInstall`, AtomicString, or GC from another thread can crash. Same-thread checks and skipping `skipEscargotEtHost` tests avoid the crash; they do not make cross-thread calls safe. | Keep Escargot context and host calls on one thread. Passing tests do not prove full C ABI support. |
+| Blocker (script cancellation) | `requestInterrupt` cannot stop a running script on either backend. Escargot has no public interrupt hook. Hermes does not arm `asyncTriggerTimeout` for user interrupt requests; stop and destroy use `requestStopInterrupt`. The API returns `false` (`supportsMidScriptUserInterrupt`). | Return `false` when the backend cannot interrupt a running script. |
+| Major | Hermes `asyncTriggerTimeout` leaves a sticky timeout AsyncBreak that can affect a later evaluation. An internal host-callback exit helper drains that bit and rearms the watchdog when a stop is pending. | Ensure new internal host-exit paths use the soft-rearm helper; it is not a host-facing API. |
+| Major | `native_handle` and external-object finalizers run during teardown, not promptly when garbage collection finds an object unreachable. | Do not describe these finalizers as matching QuickJS garbage-collection behavior. |
+| Major | Escargot's `DestroyDefer` path (destroying from a host callback during direct evaluation) aborts under bdwgc. Skipping the test avoids the crash but does not fix it. | Keep this test skipped until the destruction path is fixed. |
 | Minor | Hermes transfer polyfill: source `byteLength` may stay non-zero after detach. | Documented quirk. |
 | Minor | Hermes bytecode error stacks may lack filename (SkipZigTest). | Treat as partial. |
 | Minor | No Hermes `ArrayBuffer.resize` (permanent Skips). | Do not fake-resize. |
 
-## API / ABI honesty
+## API and ABI limitations
 
 | Severity | Finding | Mitigation / note |
 |----------|---------|-------------------|
@@ -28,7 +28,7 @@ Current-state risk and capability notes for the Escargot / Hermes dual-backend s
 
 | Severity | Finding | Mitigation / note |
 |----------|---------|-------------------|
-| Blocker (fresh clone) | `vendor/{escargot,hermes}-install` and `icu-prefix` are gitignored; submodules alone cannot run `-Dbackend=escargot\|hermes`. | Use `scripts/rebuild-{icu,escargot,hermes}-install.sh` or CI artifacts. |
+| Blocker (fresh checkout) | The generated `vendor/{escargot,hermes}-install` and `icu-prefix` directories are ignored by Git. The submodules alone are not enough to build either backend. | Run `scripts/rebuild-icu-prefix.sh`, `scripts/rebuild-escargot-install.sh`, and `scripts/rebuild-hermes-install.sh` or use CI artifacts. |
 | Major | Escargot needs THREADING + GNU2 TLS cmake flags; Zig test binary uses `use_lld=false` in one place. | Keep rebuild script authoritative. |
 | Major | Hermes bridge must be `libhermes_bridge.so` sharing EH with hermesvm; Zig link needs `JSBAY_LIBSTDCXX` + `JSBAY_ICU_LIB_DIR` (not libc++). | Document toolchain matrix. |
 | Major | `build.zig.zon` does not publish spike vendor trees; keep install trees out of zon paths. | Do not pollute the default backend. |
@@ -38,22 +38,22 @@ Current-state risk and capability notes for the Escargot / Hermes dual-backend s
 
 | Severity | Finding | Mitigation / note |
 |----------|---------|-------------------|
-| Blocker | Spike tree vs public `jsbay_*` ABI: merge as experimental backends; keep the public ABI name. | No second product brand in-tree. |
-| Major | Capability tables are easy to over-read as a production tag. | Title/docs say non-production / diminishing returns. |
+| Blocker | These backends use the public `jsbay_*` ABI. Keep that ABI name when adding them. | Do not add a separate product name to the source tree. |
+| Major | Readers may mistake a capability table for a production support promise. | Label the backends experimental and link to the remaining gaps. |
 | Major | Escargot is LGPL; Hermes/ICU need LICENSE redistribution with linked artifacts. | Compliance is a merge blocker. |
 | Minor | Brand icons for upstream engines need careful trademark use. | Attribution; caution in marketing. |
 | Minor | No CI job runs escargot/hermes yet. | Add optional/nightly before claiming mainline green covers the spike. |
 
 ## Android
 
-NDK + emulator smoke for QuickJS / Escargot / Hermes can evaluate basic scripts and `check-c-abi`. Full gated suite is not claimed on the emulator. Details: `docs/android-box-status.md`.
+An Android NDK and emulator smoke test can evaluate basic scripts with QuickJS, Escargot, and Hermes, and can run `check-c-abi` on the host. The emulator does not run the full test suite. See [Android build status](android-box-status.md).
 
 ## Top blockers before mainline / production claims
 
-1. Fresh clone cannot reproduce the spike from submodules alone (missing install/ICU + toolchain).
-2. Keep `requestInterrupt` semantics honest (false ≠ mid-script stop).
-3. Escargot cross-thread ET+host remains UB (Skip is not a fix).
+1. A fresh checkout needs generated install directories, ICU, and toolchain setup in addition to the submodules.
+2. `requestInterrupt` returns `false` because these backends cannot interrupt a running script through that API.
+3. Escargot cannot safely use its context and host calls across threads; skipping the test does not fix this.
 4. Escargot LGPL + missing CI.
 5. C ABI heap cap only via `jsbay_engine_create_with_options`, not `jsbay_engine_create`.
 
-Cheap Skip→pass work on this tree is at diminishing returns; remaining gaps are mostly upstream or architectural.
+Most remaining gaps need changes to the upstream engines or to JS Bay's design. Making more skipped tests pass will not address those gaps by itself.

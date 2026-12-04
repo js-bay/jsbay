@@ -1,10 +1,10 @@
 # JsBay Harmony SDK
 
-Create an `Engine` and use its values from one ArkTS Worker. Production hosts should keep the engine off the UI ability thread; the Worker example under `examples/` is the recommended pattern. Owner-thread observability: `getMemoryUsage()`, `runGc()`, and `setEventHandler`. Same-process native faults still terminate the host process — see `docs/host-isolation.md`.
+Create each `Engine` on one ArkTS Worker and call all its `Engine` and `Value` methods there. The Worker example under `examples/` is the recommended production pattern; do not run JavaScript on the UI ability thread. Use `getMemoryUsage()` for a memory snapshot and `runGc()` to request garbage collection, both on the owner Worker.
 
 When consuming the packaged bytecode HAR, set `app.products[].runtimeOS` to `HarmonyOS` and enable `app.buildModeSet[].buildOption.strictMode.useNormalizedOHMUrl` in the consumer app's `build-profile.json5`. Hvigor requires normalized OHM URLs for projects that depend on a bytecode HAR; see [Huawei's HAR build guidance](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-hvigor-build-har/). The fixture at `tests/harmony-sdk/fixture/build-profile.json5` shows the required settings.
 
-Create an `Engine` and use its values from one ArkTS Worker. Close owned values explicitly; callback values are borrowed and only live during that callback. Call `retain()` inside the callback to keep a value after it returns. Create engines with `Engine.create(instanceId)`; the `Engine` and `Value` constructors are private.
+Close owned values explicitly. Callback values are borrowed and remain valid only for the callback; call `retain()` inside the callback before it returns to keep a value afterward. Create engines with `Engine.create(instanceId)`; the `Engine` and `Value` constructors are private.
 
 ## Install from OHPM
 

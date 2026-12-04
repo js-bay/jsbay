@@ -1,15 +1,17 @@
 # simd_utf
 
-SIMD-accelerated Unicode transcoding and validation in Zig.
+SIMD-assisted Unicode transcoding and validation in Zig.
 
-`simd_utf` provides high-throughput UTF-8 and UTF-16 conversions and ASCII validation by leveraging hardware vector registers (`@Vector(16, u8)` on ARM NEON and x86 SSE/AVX).
+`simd_utf` validates UTF-8 and converts between UTF-8 and UTF-16. Its ASCII paths process 16 UTF-8 bytes or 8 UTF-16 code units per vector; other code points use Zig's Unicode routines.
 
 ## Features
 
-- **Vectorized Transcoding**: Translates 16-byte ASCII blocks in a single vector operation, delivering up to 13.3 GB/s throughput.
+- **Vectorized ASCII paths**: Processes 16-byte ASCII blocks with vector operations.
+- **UTF-8 validation**: Checks ASCII blocks with vectors and validates other sequences with Zig's Unicode routines.
+- **UTF-16 ASCII path**: Processes 8 code units per vector operation.
 - **Bi-Directional Support**: Full support for UTF-8 to UTF-16 and UTF-16 to UTF-8 transcoding.
 - **Embedded NUL Preservation**: Safely preserves null bytes (`\x00`) without early termination.
-- **Defensive Surrogate Handling**: Safely replaces unpaired UTF-16 surrogates with Unicode replacement characters (`U+FFFD`).
+- **Unpaired surrogate handling**: Replaces unpaired UTF-16 surrogates with the Unicode replacement character (`U+FFFD`).
 - **Zero Allocations**: Functions operate on caller-supplied destination slices without heap allocation.
 
 ## Usage

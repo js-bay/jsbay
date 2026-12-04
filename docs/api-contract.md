@@ -1,6 +1,6 @@
 # Public API contract
 
-This document defines the shared behavior of the public C headers and the Android, Apple, .NET, Harmony, and Node.js bindings. Function declarations are authoritative for names and fields; this document defines ownership, thread affinity, errors, and backend-independent meaning.
+This contract applies to the public C headers and the Android, Apple, .NET, Harmony, and Node.js bindings. The headers define names and fields; this page explains who owns values, which thread may call each operation, how errors work, and what all backends share.
 
 ## Instances and threads
 
@@ -14,7 +14,7 @@ Language bindings must provide explicit close or dispose operations (prefer the 
 
 `jsbay_engine_version` is process-wide and thread-safe; it does not require an instance or the owner thread. Callers set `struct_size` to at least `sizeof(jsbay_engine_version_info_t)`. On success the `version`, `commit`, and `backend` pointers are library-owned NUL-terminated strings that outlive any instance and must not be freed. `commit` may be empty when the build did not record a revision. `backend` is one of `quickjs_ng`, `quickjs`, or `jsc` (pack primary when built with `-Dbackends=`).
 
-Library identity (no instance): `jsbay_library_backend` and `jsbay_library_capabilities` report the pack primary (`-Dbackends=` first entry, or `-Dbackend=`). Use `jsbay_engine_capabilities` to query the backend and capabilities of a live instance. The call is safe from any thread, holds a control-plane lease while reading, and returns false once teardown admission closes. The caller sets `struct_size` to at least 4 bytes. The function writes only the supplied number of bytes up to the known structure size, zero-fills caller-provided extension bytes, and preserves the input size. Capability bits describe public C entry points available for that instance. Packed secondary instances omit the primary-only explicit bytecode, persistent bytecode cache, CDP source debugger, and Safari inspector bits. `jsbay_available_backends` lists every packed engine in the artifact. Create-time select is `jsbay_engine_create_with_options` (not a live hot-switch of an existing instance).
+Library identity (no instance): `jsbay_library_backend` and `jsbay_library_capabilities` report the primary backend (`-Dbackends=` first entry, or `-Dbackend=`). Use `jsbay_engine_capabilities` to query a live instance. It can be called from any thread and protects its read during teardown; it returns `false` once teardown stops accepting this call. Set `struct_size` to at least 4 bytes. The function copies up to the smaller of `struct_size` and the known structure size, zero-fills any extra space supplied by the caller, and preserves the input size. Capability bits identify public C functions available to that instance. Secondary instances in a packed library do not report primary-only bytecode, persistent bytecode cache, CDP source debugging, or Safari inspection. `jsbay_available_backends` lists every engine included in the library. Choose an instance's backend when calling `jsbay_engine_create_with_options`; an existing instance cannot switch backends.
 
 For a pauseable Debugger embed template, host shutdown order, and version pinning when linking `libjsbay.a`, see [embedding.md](embedding.md).
 

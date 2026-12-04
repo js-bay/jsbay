@@ -1,6 +1,6 @@
 # Escargot / Hermes — capability vs QuickJS
 
-Backends selected with `-Dbackend=escargot` or `-Dbackend=hermes`. ABI is not frozen yet (full engine_thread coverage and QJS native_handle class_id still incomplete; Escargot has rejection tracker; spike native_handle opaque+call+finalize+method this-binding; Hermes host ESM shim). Suite lists below are what `src/tests/all_tests.zig` imports for each backend; out-of-scope suites stay out of the aggregator. Production gap ranking: `docs/production-gaps.md`.
+Select these experimental backends with `-Dbackend=escargot` or `-Dbackend=hermes`. Full engine-thread coverage is incomplete. Both backends have partial `native_handle` support; the QuickJS-specific native-handle class-ID tests are not imported for either backend. Escargot has a rejection tracker; Hermes uses a host-side ESM shim. The tables list suites imported by `src/tests/all_tests.zig`. See [production gaps](production-gaps.md) for remaining work.
 
 Shared tree: both engines live under `src/backend/{escargot,hermes}/`. Build one at a time via `-Dbackend=…` (not a multi-engine pack).
 
@@ -33,7 +33,7 @@ Scope: eval, value/object, Promise (+ host rejection tracker), buffers, timers, 
 | disk bytecode cache | **no** | |
 | native_handle | **partial** | ExtraData opaque + call + finalize (teardown-forced; no GC finalizer — UAF with pending_finals); MethodBox this-binding; no QJS class_id / CallbackStore suite |
 | engine_thread / thick C ABI | **partial** | full suite; hostInstall **same-thread only**; `skipEscargotEtHost` kept (Context thread-affine); DestroyDefer×2 permanent (bdwgc ABRT); mid-script interrupt **permanent** (no EscargotPublic hook) |
-| heap limit / interrupt | **partial** | `runGc` → `Memory::gc`; soft `getMemoryUsage` via `Memory::heapSize`/`totalSize`; **no** mid-script interrupt (permanent); `requestInterrupt` returns true but only sets a bit; `setMemoryLimit`→false (permanent); no create-time heap cap |
+| heap limit / interrupt | **partial** | `runGc` → `Memory::gc`; soft `getMemoryUsage` via `Memory::heapSize`/`totalSize`; no mid-script interrupt; `requestInterrupt` always returns false; `setMemoryLimit`→false; no create-time heap cap |
 | inspector / CDP / debugger | **yes** | Shared transport and native execution hooks; line breakpoints, stepping, source retrieval, and top-frame evaluation |
 | rejection tracker | **yes** | `registerPromiseRejectCallback`; report after microtask drain |
 | buffer copy / transferable | **partial** | native transfer green; C `copyBuffer` imported; DataView OOB-after-resize → INVALID (aligned with QJS) |
@@ -65,7 +65,7 @@ Scope: eval, value/object, Promise, buffers, timers, host_object, `.hbc` bytecod
 | host `throwError` | **yes** | `hermes_throw` + HostFunction `throw jsi::JSError` via `libhermes_bridge.so` (shared libstdc++/libgcc_s with hermesvm; avoids Zig libunwind ABRT) |
 | native_handle | **partial** | NativeState opaque + call + finalize (NativeState dtor + pending_finals claim); MethodBox this-binding (hermes_dup on setMethod); no QJS class_id suite |
 | engine_thread / thick C ABI | **partial** | full suite; hostInstall + destroy-defer + nested + filename + after-stop + stop-interrupt green; bind_sync 5/5 |
-| heap limit / interrupt | **partial** | soft `getMemoryUsage` via `getHeapInfo`; **create-time** `MaxHeapSize` via Zig `EngineConfig.max_heap_size` / `-Dhermes-max-heap` (**not** in `jsbay_engine_create` C ABI); `setMemoryLimit`→false; **user** `requestInterrupt` = bit only (no mid-script); stop/destroy mid-script via `asyncTriggerTimeout` + softRearm/drain |
+| heap limit / interrupt | **partial** | soft `getMemoryUsage` via `getHeapInfo`; create-time `MaxHeapSize` via Zig `EngineConfig.max_heap_size`, `-Dhermes-max-heap`, or `jsbay_engine_create_with_options`; `setMemoryLimit` returns false; `requestInterrupt` returns false; stop/destroy can interrupt a running script via `asyncTriggerTimeout` and then soft-rearm or drain |
 | inspector / CDP / debugger | **yes** | Shared transport with native CDPAgent; engine-owned Runtime and Debugger object handles |
 | rejection tracker | **yes** | `HermesInternal.enablePromiseRejectionTracker` queues candidate IDs and flushes after each microtask drain; synchronous and same-drain catches cancel candidates; ordinary timers retain their scheduled deadlines; module-shim top-level throw via `hermes_report_unhandled_rejection` |
 | buffer copy / transferable | **partial** | transfer polyfill green; C `copyBuffer` imported; exotic-getter green (pristine `%TypedArray%` brand+getters); Hermes `.resize` windows still Skip |
@@ -137,7 +137,7 @@ zig build test-engine -Dbackend=hermes \
 # Or per-instance: engine.create(id, .{ .max_heap_size = 64 * 1024 * 1024 })
 # setMemoryLimit(...) still returns false on Hermes.
 
-# Default backend still QuickJS-NG
+# The default backend is QuickJS
 zig build test-engine
 ```
 
@@ -175,7 +175,7 @@ Supported threading configuration: `ENABLE_THREADING`, `ENABLE_TLS_ACCESS_BY_PTH
 - Hermes: engine_thread contracts including destroy-defer, soft interrupt, bind_sync, exotic TypedArray copy
 - Escargot: THREADING smoke, same-thread host, ESM ModuleLoader, basic buffers
 - Both: `runGc` + soft `getMemoryUsage` (observation-only; not QuickJS malloc layout)
-- Hermes: create-time heap cap via `EngineConfig.max_heap_size` / `-Dhermes-max-heap` / `jsbay_engine_create_with_options.max_heap_size` (not runtime `setMemoryLimit`)
+- Hermes: create-time heap cap via `EngineConfig.max_heap_size` / `-Dhermes-max-heap` / `jsbay_engine_create_with_options` using `jsbay_engine_create_options_t.max_heap_size` (not runtime `setMemoryLimit`)
 - Spike: `requestInterrupt` returns `false` (no mid-script claim)
 
 **Hard gaps (accept or switch engines before a production tag)**

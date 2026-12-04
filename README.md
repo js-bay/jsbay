@@ -35,7 +35,7 @@ zig build -Dbackend=quickjs_ng
 zig build test -Dbackend=quickjs_ng
 ```
 
-Unconfigured `zig build` defaults to QuickJS. The quick start above selects QuickJS-NG explicitly. Supported backend tags are `quickjs_ng`, `quickjs`, and `jsc`. JavaScriptCore requires an Apple target. Experimental Escargot / Hermes spikes also live as submodules (`vendor/escargot`, `vendor/hermes`); see below.
+Unconfigured `zig build` defaults to QuickJS. The quick start above selects QuickJS-NG explicitly. Supported backend tags are `quickjs_ng`, `quickjs`, and `jsc`; JavaScriptCore requires an Apple target.
 
 The public C header is [`include/jsbay.h`](include/jsbay.h). Create and use each engine on one owner thread, release every owned `jsbay_value_t`, and destroy the engine on that same thread. `jsbay_engine_request_interrupt` and `jsbay_engine_stop_loop` are the ordinary cross-thread controls.
 
@@ -72,24 +72,19 @@ The Android, Apple, .NET, Harmony, and Node.js SDKs wrap the same typed C ABI. I
 
 Native operations that finish later can return a Promise through [`include/jsbay_async.h`](include/jsbay_async.h). The host submits copied result data from its completion thread, and the engine settles the Promise on its owner thread. See [native asynchronous calls](docs/native-async.md). The [Node.js SDK](sdk/node) provides `evaluateAsync` and `bindAsync` with direct value conversion and automatic event-loop attachment.
 
-Read [the API contract](docs/api-contract.md) before implementing a binding or callback. It defines value ownership, errors, thread affinity, callbacks, cache behavior, and the asynchronous and synchronous native extensions. [Embedding](docs/embedding.md) gives the lifecycle checklist.
+Read [the API contract](docs/api-contract.md) before implementing a binding or callback. It explains who owns each value, how errors are reported, which thread may call each function, and how callbacks, caches, and native calls work. [Embedding](docs/embedding.md) explains how to create, use, and destroy an engine.
 
 ## Documentation
 
 Start with the [documentation index](docs/readme.md). The most commonly needed guides are [embedding](docs/embedding.md), [runtime limits](docs/runtime-limits.md), [backend selection](docs/embedding.md#backend-selection), and [Inspector setup](docs/inspector.md).
 
-
 ## Experimental backends
 
-`-Dbackend=escargot` and `-Dbackend=hermes` are experimental spikes, not a stable ABI. Sources are git submodules (`vendor/escargot`, `vendor/hermes`); install prefixes stay local and gitignored. Capability tables, pinned SHAs, and build notes: [docs/capability.md](docs/capability.md). Unconfigured builds default to QuickJS (`backend_opt orelse .quickjs`); use `-Dbackend=quickjs_ng` for the QuickJS-NG quick start above.
+`-Dbackend=escargot` and `-Dbackend=hermes` are experimental and do not have a stable ABI. Their sources are submodules in `vendor/escargot` and `vendor/hermes`; install prefixes stay local and are gitignored. See [capabilities and build notes](docs/capability.md).
 
-## Native boundary checks
+## C API and SDK checks
 
-`zig build tool -- check-c-abi [--nm TOOL] [--zig PATH] [ARCHIVE]` checks public C/C++ consumers and, when supplied, the archive's exported symbols. The default uses system C/C++ syntax probes; `--zig` selects Zig's real Clang frontends with strict object compilation into the ignored cache instead. It does not bypass a missing compiler.
-
-The same gate compares 58 Kotlin/C# status, value-kind, submission, shutdown and admission constants against the translated public header, plus five C# sequential native struct declarations against host C sizes, alignment and field offsets. These source checks are not Kotlin/.NET execution or foreign-target marshaling validation. Unsupported declaration shapes require reviewing the narrow checker, not generating SDKs.
-
-The Node and Harmony native consumers both read `tests/fixtures/napi-buffer-boundaries.json`: element widths, visible offsets, empty windows and copy isolation in both directions. Non-empty cases retain the destination while mutating the source before readback, then mutate the destination and check the retained source; empty cases establish window handling, not aliasing evidence. Harmony's Node N-API host harness exercises the real bridge, not the Harmony SDK or device lifecycle. The Buffer case is specific to that Node host; these small vectors do not fabricate oversized allocations to claim overflow coverage.
+See the testing guide for the [C API and SDK checks](docs/testing.md#sdk-abi-source-gate-subset) and [native Buffer consumer tests](docs/testing.md#native-buffer-boundary-consumers), including what they cannot verify.
 
 ## License
 
@@ -97,4 +92,4 @@ JS Bay is licensed under the [MIT License](LICENSE). Bundled artifacts and sourc
 
 ## Independent local packages
 
-The six local libraries are `zev`, `js_event_loop`, `inspector`, `inspector_transport`, `bytecode_cache`, and [`commonjs`](libs/commonjs/readme.md). Each has its own build/test entry point. Run `zig build test-packages --summary all` for the six package suites, or test one from its `libs/<name>` directory. Generic CommonJS loader/registry tests live in `libs/commonjs`; engine-level CJS behavior remains in `src/tests/cjs_tests.zig`. These are repository-local packages; CJS facade APIs remain engine-owned. See [architecture boundaries](docs/architecture.md).
+The repository contains ten local packages: `zev`, `js_event_loop`, `inspector`, `inspector_transport`, `bytecode_cache`, `commonjs`, `hyper_box`, `cmph`, `simd_utf`, and `debug_gate`. `zig build test-packages --summary all` runs their tests; each package can also be tested from its `libs/<name>` directory. Run `zig build test-state-tcas` for the separate `state_tcas` harness. Generic CommonJS loader and registry tests are in `libs/commonjs`; tests that require an engine are in `src/tests/cjs_tests.zig`. The `cmph` and `simd_utf` modules are public; the engine provides the CJS API. See [architecture](docs/architecture.md).

@@ -1,16 +1,12 @@
 # HyperBox
 
-HyperBox is a standalone value representation and generational handle indexing library written in Zig.
+HyperBox is a Zig library for tagged values and generational handle indexing. It is intended for runtimes and FFI bindings that need to store primitive values and track live handles.
 
-It is designed for dynamic language runtimes and FFI bridges that require zero-allocation primitive representation, fast type queries, and safe handle lifecycles.
-
-## Core Responsibilities
-
-HyperBox focuses strictly on value encoding and handle storage:
+## Representation
 
 - **64-bit NaN Boxing (`Value`)**: Encodes doubles, 32-bit signed integers, booleans, null, undefined, empty sentinels, and engine handles into a single 64-bit word using the upper quiet-NaN space (`0xFFF8_0000_0000_0000` to `0xFFFF_FFFF_FFFF_FFFF`).
-- **Small String Optimization (SSO)**: Packs UTF-8 strings up to 6 bytes directly into the 48-bit NaN payload with zero heap allocations, enabling single-instruction register comparisons (`ssoEquals`).
-- **Generational Handle Map (`GenerationalSlotMap`)**: Provides O(1) handle lookups with 16-bit generation counters for ABA defense. Tracks instance handles via intrusive doubly-linked slot lists for allocation-free bulk teardown (`detachFirstForInstance`).
+- **Small String Optimization (SSO)**: Stores UTF-8 strings up to 6 bytes in the 48-bit NaN payload without heap allocation. `ssoEquals` compares packed values.
+- **Generational Handle Map (`GenerationalSlotMap`)**: Provides O(1) handle lookups. Each handle carries a 16-bit generation counter to distinguish successive uses of a slot. Per-instance doubly linked slot lists allow allocation-free bulk teardown (`detachFirstForInstance`).
 - **32-Bit Target Support (`SplitBox32`)**: Provides a 64-bit pair layout that maps directly to 32-bit calling conventions (such as ARM AAPCS) without altering 64-bit semantics.
 
 ## Out of Scope
@@ -24,7 +20,7 @@ HyperBox intentionally excludes application-level concerns:
 ## Memory and Safety Invariants
 
 - **IEEE-754 Safety**: All floating-point doubles, negative zero (`-0.0`), infinities, and subnormals remain distinct from tagged values. Hardware signaling NaNs are canonicalized in the integer domain to prevent CPU traps.
-- **Strict Deallocation Discipline**: `GenerationalSlotMap.remove` and instance teardown never allocate memory and cannot fail.
+- **Allocation-free removal**: `GenerationalSlotMap.remove` and instance teardown never allocate memory and cannot fail.
 - **Zero Allocations for Primitives**: Int32, booleans, floats, null, undefined, and SSO strings up to 6 bytes never touch the heap or take mutex locks.
 
 ## Usage

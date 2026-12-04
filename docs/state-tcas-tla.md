@@ -1,12 +1,12 @@
 # TLA+ specification lock and ITF trace replay
 
-This document details the formal specification locking and counterexample trace replay integrated via `state_tcas.tla`.
+The `state_tcas.tla` integration checks that generated scheduler declarations match the checked-in model, replays positive execution traces against the Scheduler harness, and rejects invalid counterexample traces.
 
 ## Overview
 
-The `state_tcas` v0.3.0 integration provides two formal verification mechanisms:
-1. **Declaration Anti-Drift Locking (`state_tcas.tla.lock`)**: Maintains a single source of truth by locking the TLA+ action/state vocabulary and bounded configuration constants generated from native Zig types against checked-in golden specifications (`src/tests/tla/scheduler_model.tla`).
-2. **ITF Trace Replay (`state_tcas.tla.replayJsonTrace` / `replayJsonTraceWithOptions`)**: Replays execution traces and counterexamples (authored in Apalache Informal Trace Format ADR-015 structure) against the live `js_event_loop.Scheduler` harness (`SchedulerTlaContext`), validating enabling guards (`error.ActionNotEnabled`) and multi-variable state projections (`error.TraceDiverged`).
+The `state_tcas` v0.3.0 integration checks the scheduler in two ways:
+1. **Specification lock (`state_tcas.tla.lock`)**: Checks that action names, state names, and configuration limits generated from Zig types match the checked-in TLA+ model (`src/tests/tla/scheduler_model.tla`).
+2. **Trace replay (`state_tcas.tla.replayJsonTrace` / `replayJsonTraceWithOptions`)**: Replays traces written in Apalache's Informal Trace Format (ITF) against the `js_event_loop.Scheduler` harness (`SchedulerTlaContext`). Replay reports whether an action is allowed (`error.ActionNotEnabled`) and whether the resulting values match the trace (`error.TraceDiverged`).
 
 ## Formal Specifications and Traces
 
