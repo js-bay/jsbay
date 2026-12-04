@@ -33,4 +33,4 @@ Compare records produced on the same host with the same backend, optimization mo
 
 ## Bytecode cache policy
 
-Cache entries are keyed by source, filename, caller version, and build fingerprint. Opted-in named scripts use the cache at any size; warm hits were measured cheaper than re-parsing down to small statement scripts. The implementation has no directory quota or eviction policy; hosts should store entries in an app-private directory and remove obsolete versions according to their own storage policy. Cache read or write failures fall back to source execution. A cached script that throws must not be executed again as a fallback.
+Cache entries are keyed by source, filename, caller version, and build fingerprint. Opted-in named scripts use the cache at any size, including small statement scripts. The implementation has no directory quota or eviction policy; hosts should store entries in an app-private directory and remove obsolete versions according to their own storage policy. Cache read or write failures fall back to source execution. A cached script that throws must not be executed again as a fallback.

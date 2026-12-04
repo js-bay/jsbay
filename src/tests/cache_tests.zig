@@ -342,9 +342,7 @@ test "cache: distinct name keys that share a 32-hex prefix get distinct paths" {
 }
 
 test "cache: exact dot and dotdot versions are rejected" {
-    // artifactPath hyphen-joins version and fingerprint into one filename, so ".."
-    // would become cache/..-build-....bc, not cache/../.... These assertions lock the
-    // engine-level isSafeVersion wrapper after the library rejected exact "." / "..".
+    // artifactPath hyphen-joins version and fingerprint into one filename, so ".." would become cache/..-build-....bc rather than cache/../....; these assertions check the engine-level isSafeVersion wrapper.
     try testing.expect(!cache.isSafeVersion("."));
     try testing.expect(!cache.isSafeVersion(".."));
     try testing.expect(cache.isSafeVersion("v1.2.3"));
