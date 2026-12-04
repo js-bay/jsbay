@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const backend = @import("../backend.zig");
+const build_options = @import("build_options");
 const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
 const inspector = @import("../inspector/root.zig");
@@ -177,6 +178,7 @@ test "cdp: getHeapUsage reports bytes the runtime is using" {
 
 test "cdp: takeHeapSnapshot emits a chunk with object bytes" {
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return;
+    if (comptime !build_options.heap_snapshot) return error.SkipZigTest;
     const alloc = testing.allocator;
     var session = try openSession(alloc, "cdp-heap-snap");
     defer session.deinit();

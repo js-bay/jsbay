@@ -196,7 +196,7 @@ fn expectInvalidParams(payload: []const u8, id: i64) !void {
 // A heap snapshot is useful for leak diagnosis only if it retains application reference edges. Require user property names and the element edge in the CDP chunk, rather than class/name totals or root-only edges.
 const InspectorEnabledTests = if (build_options.inspector) struct {
     test "cdp diagnostics: QuickJS heap snapshot exposes real reference edges without invoking accessors" {
-        if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+        if (comptime !backend.isQuickJsApiBackend(backend.active_backend) or !build_options.heap_snapshot) return error.SkipZigTest;
         const alloc = testing.allocator;
         var session = try openSession(alloc, "diagnostics-heap-edges");
         defer session.deinit();
@@ -279,7 +279,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
 
     // CDP property names are data, not display labels: a fixed-size scratch buffer or C-string treatment aliases keys and loses embedded NUL suffixes. Use long names and require the actual edge names, not substrings.
     test "cdp diagnostics: QuickJS heap snapshot preserves long Unicode and NUL property names" {
-        if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+        if (comptime !backend.isQuickJsApiBackend(backend.active_backend) or !build_options.heap_snapshot) return error.SkipZigTest;
         const alloc = testing.allocator;
         var session = try openSession(alloc, "diagnostics-heap-property-name-precision");
         defer session.deinit();
@@ -316,7 +316,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
     }
 
     test "cdp diagnostics: QuickJS heap snapshot labels node-budget truncation" {
-        if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+        if (comptime !backend.isQuickJsApiBackend(backend.active_backend) or !build_options.heap_snapshot) return error.SkipZigTest;
         const alloc = testing.allocator;
         var session = try openSession(alloc, "diagnostics-heap-truncation");
         defer session.deinit();
@@ -458,7 +458,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
 
     // A completion response without a snapshot chunk makes DevTools load an empty snapshot as success. The allocation hook targets only the chunk envelope so the failure cannot be mistaken for a graph traversal budget limit.
     test "cdp diagnostics: QuickJS heap chunk OOM returns an error without false completion and retry works" {
-        if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+        if (comptime !backend.isQuickJsApiBackend(backend.active_backend) or !build_options.heap_snapshot) return error.SkipZigTest;
         const alloc = testing.allocator;
         var session = try openSession(alloc, "diagnostics-heap-chunk-oom");
         defer session.deinit();
