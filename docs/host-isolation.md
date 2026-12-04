@@ -12,8 +12,7 @@ causes ANRs / freezes.
 
 ## Limits do not isolate native crashes
 
-Execution limits, memory limits, `requestInterrupt`, and wrong-thread checks
-report errors while keeping the process alive.
+Execution limits, memory limits, `requestInterrupt`, and wrong-thread checks report errors while keeping the process alive.
 
 They do **not** isolate:
 
@@ -59,8 +58,7 @@ For production, Android may use `android:process` with a small IPC bridge, and m
 | `jsbay_engine_get_memory_usage` | Allocator snapshot (owner thread) |
 | `jsbay_engine_run_gc` | Forced GC (owner thread) |
 
-Event handlers must not call engine or Value APIs. They may run on the owner thread
-or, for `request_interrupt`, on the control thread.
+Event handlers must not call engine or Value APIs. They may run on the owner thread or, for `request_interrupt`, on the control thread.
 
 See also [runtime-limits.md](runtime-limits.md) and [api-contract.md](api-contract.md).
 
