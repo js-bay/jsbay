@@ -176,6 +176,7 @@ comptime {
         if (build_options.inspector) {
             _ = @import("debug_receiver_tests.zig");
             _ = @import("cdp_reference_tests.zig");
+            _ = @import("cdp_script_breakpoint_tests.zig");
             _ = @import("cdp_properties_tests.zig");
             _ = @import("cdp_console_tests.zig");
             _ = @import("cdp_runtime_enable_race_tests.zig");
