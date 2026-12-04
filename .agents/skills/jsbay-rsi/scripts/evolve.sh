@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+log_has_crash() {
+    # Zig reports ABRT/kills this way even when the process exit code is 1.
+    grep -Eq 'the following test command terminated with signal' "$1"
+}
 classify() {
     local code=$1 log=$2 clean=$3 summary_count pass_count fail_count
     if [[ $clean != true ]]; then printf 'invalid\n'; return; fi
@@ -12,9 +16,9 @@ classify() {
         }
         END { printf "%d %d %d\n", summaries, passed, failed }
     ' "$log")
-    if [[ $summary_count != 1 ]]; then printf 'invalid\n'
-    elif [[ $code == 0 && $pass_count == 1 && $fail_count == 0 ]]; then printf 'missed\n'
-    elif [[ $code == 1 && $pass_count == 0 && $fail_count == 1 ]]; then printf 'detected\n'
+    if [[ $summary_count == 1 && $code == 0 && $pass_count == 1 && $fail_count == 0 ]]; then printf 'missed\n'
+    elif [[ $summary_count == 1 && $code == 1 && $pass_count == 0 && $fail_count == 1 ]]; then printf 'detected\n'
+    elif log_has_crash "$log"; then printf 'crashed\n'
     else printf 'invalid\n'; fi
 }
 next_strategy() {
@@ -22,9 +26,9 @@ next_strategy() {
 }
 choose() {
     local baseline_clean=$1 baseline=$2 candidate_clean=$3 candidate=$4
-    if [[ $baseline_clean != true || $baseline == invalid ]]; then printf 'inconclusive\n'; return; fi
+    if [[ $baseline_clean != true || $baseline == invalid || $baseline == crashed ]]; then printf 'inconclusive\n'; return; fi
     if [[ $candidate_clean != true ]]; then printf 'baseline\n'; return; fi
-    if [[ $candidate == invalid ]]; then printf 'inconclusive\n'; return; fi
+    if [[ $candidate == invalid || $candidate == crashed ]]; then printf 'inconclusive\n'; return; fi
     if [[ $baseline == missed && $candidate == detected ]]; then printf 'candidate\n'; else printf 'baseline\n'; fi
 }
 valid_proposal() {
@@ -94,7 +98,7 @@ select_cases() {
     local old new improved=false regression=false invalid=false
     while (( $# > 0 )); do
         old=$1; new=$2; shift 2
-        [[ $old != invalid && $new != invalid ]] || invalid=true
+        [[ $old != invalid && $new != invalid && $old != crashed && $new != crashed ]] || invalid=true
         [[ $old != detected || $new != missed ]] || regression=true
         [[ $old == missed && $new == detected ]] && improved=true
     done

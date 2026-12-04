@@ -26,6 +26,16 @@ fi
 [[ $(classify 0 "$tmp/empty" true) == invalid ]]
 [[ $(classify 0 "$tmp/zero-and-pass" true) == invalid ]]
 [[ $(classify 1 "$tmp/fail" false) == invalid ]]
+printf '%s\n' '1/14 registry.test.example...expected 0, found 1' 'FAIL (TestExpectedEqual)' 'error: the following test command terminated with signal ABRT:' > "$tmp/abrt"
+[[ $(classify 1 "$tmp/abrt" true) == crashed ]]
+[[ $(classify 1 "$tmp/abrt" false) == invalid ]]
+# A classifiable failure summary still wins over a later crash line.
+printf '%s\n' '13 passed; 0 skipped; 1 failed.' 'error: the following test command terminated with signal ABRT:' > "$tmp/fail-then-abrt"
+[[ $(classify 1 "$tmp/fail-then-abrt" true) == detected ]]
+[[ $(choose true missed true crashed) == inconclusive ]]
+[[ $(choose true crashed true detected) == inconclusive ]]
+[[ $(select_cases missed crashed) == inconclusive ]]
+[[ $(select_cases crashed missed) == inconclusive ]]
 [[ $(choose true missed true detected) == candidate ]]
 [[ $(choose true missed false invalid) == baseline ]]
 [[ $(choose true invalid true detected) == inconclusive ]]
@@ -89,7 +99,6 @@ for ((index=1; index < $#; index++)); do
     fi
 done
 if [[ $1 != test ]]; then printf '0.15.1\n'; exit 0; fi
-if [[ $strategy == smoke ]]; then printf 'All 14 tests passed.\n'; exit 0; fi
 root_error=0
 registry_error=0
 bare_error=0
@@ -97,11 +106,14 @@ grep -Fq 'if (i == 1) return path[0..1];' src/loader.zig || root_error=1
 grep -Fq 'return "";' src/loader.zig && bare_error=1
 grep -Fq 'error.Compile => error.CallFailed,' src/registry.zig && registry_error=1
 detected=0
-if [[ $strategy == loader ]]; then
+if [[ $strategy == smoke ]]; then
+    # Explicit model: public-package dirnameOf("\\a.js") detects the root-separator mutation.
+    if (( root_error )); then detected=1; fi
+elif [[ $strategy == loader ]]; then
     if (( root_error || bare_error )); then detected=1; fi
 else
-    if (( registry_error || bare_error )); then detected=1; fi
-    if [[ ${RACE_MODE:-} == true ]] && (( root_error )); then detected=1; fi
+    # full runs the entire package suite, including loader tests.
+    if (( root_error || registry_error || bare_error )); then detected=1; fi
 fi
 if (( detected )); then printf '13 passed; 0 skipped; 1 failed.\n'; exit 1; else printf 'All 14 tests passed.\n'; fi
 EOF
@@ -112,7 +124,7 @@ if ! PATH="$tmp/bin:$PATH" RSI_WORK_ROOT="$tmp/work" bash "$(dirname "$0")/evolv
     exit 1
 fi
 sed -n '/^\[/,$p' "$tmp/lineage.json" > "$tmp/lineage-array.json"
-jq -e 'length == 2 and (.[0].cases | map(.case) == ["train_root", "train_registry", "train_bare"]) and (.[1].cases | map(.case) == ["train_root", "train_registry", "train_bare"]) and (map(.source_sha256) | unique | length == 1) and .[1].promoted == false and .[1].parent == "loader"' "$tmp/lineage-array.json" > /dev/null
+jq -e 'length == 2 and (.[0].cases | map(.case) == ["train_root", "train_registry", "train_bare"]) and (.[1].cases | map(.case) == ["train_root", "train_registry", "train_bare"]) and (map(.source_sha256) | unique | length == 1) and .[0].promoted == true and .[1].promoted == true and .[1].parent == "loader" and .[1].candidate == "full"' "$tmp/lineage-array.json" > /dev/null
 printf '{"parent":"loader","candidate":"full"}\n' > "$tmp/proposal.json"
 if ! PATH="$tmp/bin:$PATH" RSI_WORK_ROOT="$tmp/work" bash "$(dirname "$0")/evolve.sh" --step loader "$tmp/proposal.json" > "$tmp/step.log"; then
     keep_tmp=true
@@ -120,12 +132,13 @@ if ! PATH="$tmp/bin:$PATH" RSI_WORK_ROOT="$tmp/work" bash "$(dirname "$0")/evolv
     exit 1
 fi
 step_report=$(rg -l '"source_sha256"' "$tmp/work"/jsbay-rsi-step.*/evidence/report.json)
-if ! PATH="$tmp/bin:$PATH" RSI_WORK_ROOT="$tmp/work" bash "$(dirname "$0")/evolve.sh" --resume "$step_report" "$tmp/proposal.json" > "$tmp/resume.log"; then
+jq -e '.selection == "candidate" and .next_parent == "full" and (.cases | length == 3)' "$step_report" > /dev/null
+printf '{"parent":"full","candidate":"smoke"}\n' > "$tmp/resume-proposal.json"
+if ! PATH="$tmp/bin:$PATH" RSI_WORK_ROOT="$tmp/work" bash "$(dirname "$0")/evolve.sh" --resume "$step_report" "$tmp/resume-proposal.json" > "$tmp/resume.log"; then
     keep_tmp=true
     cat "$tmp/resume.log" >&2
     exit 1
 fi
-jq -e '.selection == "baseline" and .next_parent == "loader" and (.cases | length == 3)' "$step_report" > /dev/null
 rg -q '"selection": "baseline"' "$tmp/resume.log"
 
 race_root=$tmp/race-root

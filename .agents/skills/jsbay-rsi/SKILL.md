@@ -49,6 +49,16 @@ For one visible development task, `scripts/make-commonjs-task.sh --output NEW_OU
 
 For a paired text-only diagnosis, `scripts/pair-diagnosis.sh --help` describes how to run separate parent and candidate sessions on the same task input and record their outputs and usage. Its time and token limits are checked after each session; it cannot interrupt a hung CLI or enforce a provider-side token limit. `scripts/score-commonjs-diagnosis.sh --help` describes a narrowly scoped scorer for the trusted CommonJS development task. It accepts only one exact replacement statement and runs a fixed test using a built-in repair, never model-generated code; equivalent fixes receive no credit. `scripts/assemble-pair-results.sh --help` combines the pair and scorer records with the observations verifier. The operator must verify that the task text corresponds to the scored source package; the two distinct hashes alone cannot establish that relationship. These tools do not enforce isolation, verify the authenticity of records, hide the oracle, measure total experiment cost, or establish general improvement.
 
+`scripts/assess-holdout.sh --help` evaluates reserved faults that `evolve.sh` promotion never reads (`holdout_retain`, `holdout_backslash`, `holdout_clear_release`). If a strategy run is classified `crashed` (Zig reports a signal and there is no single classifiable summary), the assessor reruns a case-specific focused test on a fresh copy; a focused `detected` result is recorded as `scored_as=detected` without changing `classify()` or the promotion rule. `test-mock-real-contract.sh` checks that the documented `smoke`/`loader`/`full` model matches real `zig` and `classify()` on the three training mutations; it is not a promotion run.
+
+To record a prewritten text diagnosis without Codex, run `scripts/record-diagnosis.sh --help`. It validates `pair-diagnosis.schema.json`, stores hashes, and may call the trusted CommonJS scorer. It does not invoke a model or execute diagnosis text as code. A scored exact statement is a pipeline check unless the operator separately attests how the diagnosis was produced.
+
+The documented `smoke` model detects the `train_root` mutation when the public-package test includes `dirnameOf("\\a.js")`. That is an explicit model change: keep `strategy-model.sh`, the mock zig in `test-evolve.sh`, and real `zig` in agreement via `test-mock-real-contract.sh`. After a frozen evolve report is written, `scripts/post-promote-assess.sh --report REPORT --output DIR` runs `assess-holdout.sh` with that report's `next_parent`. Holdout results are observational and must not be used to change the promotion decision.
+
+`scripts/assess-bytecode-cache-holdout.sh --help` evaluates one reserved `libs/bytecode_cache` fault (`holdout_dotdot_component`) that the CommonJS evolve corpus cannot see. It is observational and must not feed `evolve.sh` selection. Exact `.` and `..` are rejected as reserved path components; current `artifactPath` hyphen-joins them into a filename and does not emit `cache/../`.
+
+
+
 To create a reproducible task input for the bundled CommonJS example, generate the fixture under `RSI_WORK_ROOT`, then combine its issue and the relevant package source in a stable order. The pair runner allows at most 524288 bytes across the task and both instruction files; this command checks the combined size before invoking it. Token and time ceilings are checked after each run, so choose budgets that cover the intended workload and inspect the recorded usage afterward.
 
 ```sh
@@ -75,4 +85,58 @@ EOF
 total_bytes=$((task_bytes + $(wc -c < "$example_dir/parent-instructions.txt" | tr -d '[:space:]') + $(wc -c < "$example_dir/candidate-instructions.txt" | tr -d '[:space:]')))
 test "$total_bytes" -le 524288
 .agents/skills/jsbay-rsi/scripts/pair-diagnosis.sh --task "$task_input" --parent "$example_dir/parent-instructions.txt" --candidate "$example_dir/candidate-instructions.txt" --model "$MODEL" --max-tokens "$MAX_TOKENS" --max-seconds "$MAX_SECONDS" --output "$example_dir/commonjs-pair"
+```
+
+## Bounded patch experiment (no Codex)
+
+`scripts/patch-experiment.sh` compares an operator-supplied unified diff with a parent tree using a fixed test command. It copies the parent, applies the patch only to the candidate copy with `git apply`, and runs the same test argv in both copies. It does not invoke a model, does not evaluate the patch as a program, and does not execute model-generated shell. The test argv is operator-supplied, restricted to a conservative character set, and must not come from the patch or a model.
+
+Promotion happens only when all of the following hold: the parent suite has a demonstrated test failure; the candidate suite exits 0 with zero test failures; the candidate does not run fewer tests than the parent; and the candidate does not pass fewer tests than the parent already passed. A no-op, a patch that fails to apply, a patch that deletes the failing test, or a patch that fixes one case while regressing another is rejected. An unreadable log or zero executed tests is inconclusive.
+
+This is still a bounded experiment, not general or autonomous RSI. A promotion on one package suite is not evidence that the agent can invent product behavior on its own.
+
+```sh
+export RSI_WORK_ROOT=/path/to/approved/writable/work-directory
+bash .agents/skills/jsbay-rsi/scripts/test-patch-experiment.sh
+bash .agents/skills/jsbay-rsi/scripts/patch-experiment.sh \
+  --parent /abs/parent-tree --patch /abs/fix.patch --output "$RSI_WORK_ROOT/run" \
+  --hypothesis "why this should fix a demonstrated parent failure" \
+  -- zig build test --summary all
+```
+
+`test-patch-experiment.sh` includes a retrospective dry-run of the `artifactPath` name-key truncation fix: the good patch is promoted, and a no-op, a test-deleting patch, and a regressing patch are rejected. An already-fixed parent with no demonstrated failure is also rejected.
+
+## Codex-free failure discovery
+
+`propose.sh` requires the Codex CLI. When that CLI is absent, it cannot be used or faked. `scripts/patch-experiment.sh` can validate an operator-written unified diff, but it cannot be asked whether a parent already has a demonstrated failure without also supplying a patch.
+
+`scripts/discover-failure.sh` fills that gap. It copies a parent package, runs an operator-supplied test command, and records whether the parent has a demonstrated test failure, including failing test names parsed from the suite log. It does not require a patch, does not invoke a model, and does not execute model-generated shell. The test argv uses the same conservative character set as `patch-experiment.sh`. For a package that depends on sibling trees via relative path, make the parent the directory that contains those siblings and point Zig at the package with `--build-file package/build.zig`; Zig 0.17 `zig build` does not accept `-C`.
+
+`scripts/discover-then-patch.sh` runs that discovery step first. A patch is applied and evaluated only when discovery has already recorded a demonstrated parent failure; otherwise the run is rejected with `no_parent_failure` and the patch is not applied. When a failure is recorded and no patch is supplied, the decision is `awaiting_patch`. When both a demonstrated failure and an operator-written unified diff are present, the existing `patch-experiment.sh` promotion gates apply unchanged.
+
+This is still a bounded experiment, not general or autonomous RSI. Discovering a parent failure, or promoting a patch on one package suite, is not evidence that the agent can invent product behavior on its own.
+
+```sh
+export RSI_WORK_ROOT=/path/to/approved/writable/work-directory
+bash .agents/skills/jsbay-rsi/scripts/test-discover-failure.sh
+bash .agents/skills/jsbay-rsi/scripts/discover-failure.sh \
+  --parent /abs/parent-tree --output "$RSI_WORK_ROOT/discover" \
+  -- zig build test --summary all
+bash .agents/skills/jsbay-rsi/scripts/discover-then-patch.sh \
+  --parent /abs/parent-tree --patch /abs/fix.patch --output "$RSI_WORK_ROOT/run" \
+  --hypothesis "why this should fix a demonstrated parent failure" \
+  -- zig build test --summary all
+```
+
+## Codex-free untested-invariant checker
+
+Official package suites can be green while a product function still has untested contract cases. `scripts/check-untested-invariants.sh` copies one parent source file into a work package and runs a fixed, reviewable case list that those official tests do not already cover. It does not invoke a model and does not apply a patch. Suites are `source-map-url` (`source_journal.prepare` source-map comments), `json-escape` (`json_writer.writeJsonString` must emit JavaScript-safe string literals, including U+2028 and U+2029), `transport-json` (inspector_transport discovery JSON must stay valid JSON; raw U+2028/U+2029 are valid JSON), `async-stack-json` (async-stack CDP JSON must escape C0 controls so the fragment parses), `script-end` (`source_journal.prepare` end line/column agrees with classic QuickJS and byte-based `columnOnLine`: only `\n` starts a new line, and `\r` is a column), and `url-regex-alt` (`debugger_gate.regexSearch` treats a `|` as alternation only when it is preceded by an even number of backslashes, matching JavaScript regex).
+
+A demonstrated failure is recorded the same way as `discover-failure.sh`. An operator-written unified diff is still gated with `discover-then-patch.sh`: already-green parents are rejected as `no_parent_failure` and are not applied. This is a bounded checker, not general or autonomous RSI.
+
+```sh
+export RSI_WORK_ROOT=/path/to/approved/writable/work-directory
+bash .agents/skills/jsbay-rsi/scripts/test-check-untested-invariants.sh
+bash .agents/skills/jsbay-rsi/scripts/check-untested-invariants.sh \
+  --parent /abs/jsbay-tree --output "$RSI_WORK_ROOT/invariants"
 ```
