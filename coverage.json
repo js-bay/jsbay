@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "label": "QuickJS and QuickJS-NG compiled Zig line coverage",
-  "message": "89.3%",
+  "message": "89.2%",
   "color": "blue",
-  "sourceSha": "8fac7d0ca8c9121e7ec2d112257e7cba077ec607"
+  "sourceSha": "b41c3d105a29944f53f049e01776664454b90e40"
 }
