@@ -66,8 +66,7 @@ pub fn evalCached(instance_id: i32, source: []const u8, filename: []const u8, ca
 /// Evaluate through a supplied build fingerprint. Production callers use `evalCached`; this variant keeps cache-identity behavior directly testable.
 pub fn evalCachedWithFingerprint(instance_id: i32, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8, fingerprint: []const u8) CachedEvalResult {
     if (!build_options.bytecode_cache) return plainEval(instance_id, source, filename);
-    // Callers already opted this named script into the cache. Warm hits are cheaper than
-    // re-parsing even for small statement scripts; skip only unsafe or disabled roots.
+    // Callers already opted this named script into the cache, so scripts of any size use it; only unsafe or disabled roots fall back to plain evaluation.
     if (!isSafeVersion(version) or !isSafeVersion(fingerprint) or cache_dir.len == 0) return plainEval(instance_id, source, filename);
 
     const gpa = std.heap.c_allocator;

@@ -107,3 +107,25 @@ test "atomic write publishes bytes without a temporary artifact" {
     }
     try std.testing.expectEqual(@as(usize, 1), files);
 }
+
+test "atomic write succeeds when the artifact basename leaves no room for an appended temporary suffix" {
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/bytecode-cache-long-{x}", .{std.mem.readInt(u64, &random, .little)});
+    defer allocator.free(directory);
+    defer std.Io.Dir.cwd().deleteTree(io, directory) catch {};
+    const version = "0123456789abcdef0123456789abcdef0123";
+    const fingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    const key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const path = cache.artifactPath(allocator, directory, version, fingerprint, key, key) orelse return error.ExpectedArtifactPath;
+    defer allocator.free(path);
+    const basename = path[directory.len + 1 ..];
+    try std.testing.expect(basename.len + 32 > 255);
+    try std.testing.expect(basename.len <= 255);
+    cache.writeAtomically(io, allocator, path, "payload");
+    const read = cache.read(io, allocator, path) orelse return error.ExpectedArtifact;
+    defer allocator.free(read);
+    try std.testing.expectEqualStrings("payload", read);
+}

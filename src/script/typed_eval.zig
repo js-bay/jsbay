@@ -279,9 +279,7 @@ test "typed eval: cache preserves live exports and never repeats side effects" {
 }
 
 test "typed eval: exact dot and dotdot versions do not publish a cache artifact" {
-    // cachePath hyphen-joins version into a filename, so ".." would become
-    // <dir>/..-<fingerprint>-....bc, not <dir>/../.... The library already
-    // rejects exact "." / ".." via isSafeVersion; this locks the typed_eval path.
+    // cachePath hyphen-joins version into a filename, so ".." would become <dir>/..-<fingerprint>-....bc rather than <dir>/../....; isSafeVersion rejects exact "." and ".." on the typed_eval path.
     const testing = std.testing;
     const engine = @import("../engine.zig");
     if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend))
