@@ -5,7 +5,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const name_key_bytes = 32;
+/// Hex character length of a SHA-256 source or filename identity.
+/// This used to be 32 (the raw digest size), which truncated `name_key` in `artifactPath`.
+pub const name_key_bytes = 64;
 
 pub fn sha256Hex(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
     var digest: [32]u8 = undefined;
@@ -20,8 +22,11 @@ pub fn sha256Hex(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
 }
 
 /// Version and build fingerprint strings are inserted into a path component.
+/// Exact "." and ".." are reserved path components and are rejected even though
+/// artifactPath currently hyphen-joins them into a single filename.
 pub fn isSafeComponent(value: []const u8) bool {
     if (value.len == 0 or value.len > 64) return false;
+    if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) return false;
     for (value) |byte| {
         const allowed = (byte >= 'a' and byte <= 'z') or
             (byte >= 'A' and byte <= 'Z') or
@@ -42,17 +47,22 @@ pub fn isSha256Hex(value: []const u8) bool {
 }
 
 /// Build `<directory>/<version>-<fingerprint>-<source>-<name>.bc`.
+/// An empty directory is not a cache root: joining it with a slash would produce a
+/// root-absolute `/<version>-...bc` path, so it is rejected the same way as an unsafe component.
 pub fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, version: []const u8, fingerprint: []const u8, source_key: []const u8, name_key: []const u8) ?[]u8 {
+    if (directory.len == 0) return null;
     if (!isSafeComponent(version) or !isSafeComponent(fingerprint) or !isSha256Hex(source_key) or !isSha256Hex(name_key)) return null;
-    const total = directory.len + 1 + version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key_bytes + 3;
+    // Use the validated hex length of each key. `name_key_bytes` used to be 32 (raw digest size),
+    // so two 64-char name keys that shared a 32-hex prefix produced the same path.
+    const total = directory.len + 1 + version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key.len + 3;
     const path = allocator.alloc(u8, total) catch return null;
     var index: usize = 0;
     inline for (.{ directory, "/", version, "-", fingerprint, "-", source_key, "-" }) |part| {
         @memcpy(path[index .. index + part.len], part);
         index += part.len;
     }
-    @memcpy(path[index .. index + name_key_bytes], name_key[0..name_key_bytes]);
-    index += name_key_bytes;
+    @memcpy(path[index .. index + name_key.len], name_key);
+    index += name_key.len;
     @memcpy(path[index .. index + 3], ".bc");
     return path;
 }

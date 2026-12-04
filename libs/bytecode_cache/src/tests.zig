@@ -15,6 +15,47 @@ test "artifact identity separates version and fingerprint" {
 test "unsafe artifact components have no path" {
     const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     try std.testing.expect(cache.artifactPath(std.testing.allocator, "cache", "../outside", "build", key, key) == null);
+    try std.testing.expect(!cache.isSafeComponent("."));
+    try std.testing.expect(!cache.isSafeComponent(".."));
+    try expectNoArtifact(cache.artifactPath(std.testing.allocator, "cache", "..", "build", key, key));
+    try expectNoArtifact(cache.artifactPath(std.testing.allocator, "cache", ".", "build", key, key));
+    try expectNoArtifact(cache.artifactPath(std.testing.allocator, "cache", "v1", "..", key, key));
+    try expectNoArtifact(cache.artifactPath(std.testing.allocator, "cache", "v1", ".", key, key));
+}
+
+test "dotted versions and hidden-looking names are not treated as traversal" {
+    const allocator = std.testing.allocator;
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try std.testing.expect(cache.isSafeComponent("v1.2.3"));
+    try std.testing.expect(cache.isSafeComponent("..hidden"));
+    const dotted = cache.artifactPath(allocator, "cache", "v1.2.3", "build", key, key) orelse return error.OutOfMemory;
+    defer allocator.free(dotted);
+    try std.testing.expect(std.mem.indexOf(u8, dotted, "v1.2.3") != null);
+    const hidden = cache.artifactPath(allocator, "cache", "..hidden", "build", key, key) orelse return error.OutOfMemory;
+    defer allocator.free(hidden);
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "..hidden") != null);
+}
+
+test "artifact path rejects an empty directory instead of a root-absolute file" {
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try expectNoArtifact(cache.artifactPath(std.testing.allocator, "", "v1", "build", key, key));
+}
+
+test "artifact path uses the full name key so distinct names do not collide" {
+    const allocator = std.testing.allocator;
+    const source = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const name_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa11111111111111111111111111111111";
+    const name_b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa22222222222222222222222222222222";
+    try std.testing.expectEqual(@as(usize, 64), name_a.len);
+    try std.testing.expectEqual(@as(usize, 64), name_b.len);
+    const first = cache.artifactPath(allocator, "cache", "v1", "build", source, name_a) orelse return error.OutOfMemory;
+    defer allocator.free(first);
+    const second = cache.artifactPath(allocator, "cache", "v1", "build", source, name_b) orelse return error.OutOfMemory;
+    defer allocator.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expect(std.mem.indexOf(u8, first, name_a) != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, name_b) != null);
+    try std.testing.expect(std.mem.endsWith(u8, first, ".bc"));
 }
 
 test "artifact keys must be full lowercase SHA-256 hex" {

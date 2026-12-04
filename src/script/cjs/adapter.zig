@@ -371,8 +371,8 @@ pub fn evalCachedCjs(
     // JSC/Escargot have no QJS-shaped CJS bytecode replay; Hermes .hbc is a different format (hermesCompileBytecode / hermesRunBytecode). Bypass so stale or engine-native blobs cannot block plain require()/evalAsCjs.
     if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend))
         return plainCjs(instance_id, source, filename);
-    // Small modules are cheaper to parse than to read/deserialize back.
-    if (source.len < 4 * 1024) return plainCjs(instance_id, source, filename);
+    // Callers already opted this named module into the cache. Warm hits are cheaper than
+    // re-parsing even for small modules; skip only unsafe or disabled roots.
     if (!cache.isSafeVersion(version) or cache_dir.len == 0) return plainCjs(instance_id, source, filename);
 
     const gpa = std.heap.c_allocator;

@@ -154,4 +154,6 @@ test "cjs loader: absent resolver and borrowed host output need no release callb
     try std.testing.expectEqualStrings("/", dirnameOf("/a.js"));
     try std.testing.expectEqualStrings("a", dirnameOf("a/b.js"));
     try std.testing.expectEqualStrings(".", dirnameOf("a.js"));
+    try std.testing.expectEqualStrings("dir", dirnameOf("dir\\module"));
+    try std.testing.expectEqualStrings("\\", dirnameOf("\\a.js"));
 }

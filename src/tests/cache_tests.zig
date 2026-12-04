@@ -6,6 +6,7 @@
 //! 3. a runtime exception from a cached run is surfaced unchanged AND the cache file is preserved (must not delete + re-run side effects)
 //!   4. corrupted artifact is deleted and rebuilt once, then recovers to a hit
 //! 5. unsafe `version` (path traversal attempt) falls back to plain eval and never writes outside the cache dir
+//! 6. exact `.` and `..` versions are rejected by isSafeVersion / cachePath (filename contract, not a cache/../ traversal)
 
 const std = @import("std");
 const testing = std.testing;
@@ -185,6 +186,29 @@ fn freeCached(gpa: std.mem.Allocator, res: cache.CachedEvalResult) void {
     }
 }
 
+test "cache: sub-4KiB named script hits on the second evaluate" {
+    if (backend.isJscApiBackend(backend.active_backend)) return error.SkipZigTest;
+
+    const abs = try makeCacheDir(testing.allocator);
+    defer cleanCacheDir(testing.allocator, abs);
+
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            const src = "globalThis.__small__ = 40 + 2;";
+            const c1 = cache.evalCached(id, src, "small.js", g_cache_dir, kVersion);
+            defer freeCached(testing.allocator, c1);
+            try testing.expect(c1.err == null);
+            try testing.expect(!c1.cache_hit);
+
+            const c2 = cache.evalCached(id, src, "small.js", g_cache_dir, kVersion);
+            defer freeCached(testing.allocator, c2);
+            try testing.expect(c2.err == null);
+            try testing.expectEqual(@import("build_options").bytecode_cache and !backend.isSpikeBackend(backend.active_backend), c2.cache_hit);
+            try testing.expectEqual(@as(usize, 1), fileCount(g_cache_dir));
+        }
+    }.run);
+}
+
 test "cache: cold write persists one artifact; warm run hits and matches" {
     if (backend.isJscApiBackend(backend.active_backend)) return error.SkipZigTest;
 
@@ -293,6 +317,67 @@ test "cache: unsafe version falls back to plain eval, never writes outside dir" 
             try testing.expect(!c.cache_hit);
             // Nothing persisted in the (empty) cache dir — no traversal write.
             try testing.expectEqual(@as(usize, 0), fileCount(g_cache_dir));
+        }
+    }.run);
+}
+
+test "cache: empty cache dir has no path" {
+    const gpa = testing.allocator;
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expect(cache.cachePathWithFingerprint(gpa, "", kVersion, "build", key, key) == null);
+}
+
+test "cache: distinct name keys that share a 32-hex prefix get distinct paths" {
+    const gpa = testing.allocator;
+    const source_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const name_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa11111111111111111111111111111111";
+    const name_b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa22222222222222222222222222222222";
+    const first = cache.cachePathWithFingerprint(gpa, "cache-dir", kVersion, "build", source_key, name_a) orelse return error.OutOfMemory;
+    defer gpa.free(first);
+    const second = cache.cachePathWithFingerprint(gpa, "cache-dir", kVersion, "build", source_key, name_b) orelse return error.OutOfMemory;
+    defer gpa.free(second);
+    try testing.expect(!std.mem.eql(u8, first, second));
+    try testing.expect(std.mem.indexOf(u8, first, name_a) != null);
+    try testing.expect(std.mem.indexOf(u8, second, name_b) != null);
+}
+
+test "cache: exact dot and dotdot versions are rejected" {
+    // artifactPath hyphen-joins version and fingerprint into one filename, so ".."
+    // would become cache/..-build-....bc, not cache/../.... These assertions lock the
+    // engine-level isSafeVersion wrapper after the library rejected exact "." / "..".
+    try testing.expect(!cache.isSafeVersion("."));
+    try testing.expect(!cache.isSafeVersion(".."));
+    try testing.expect(cache.isSafeVersion("v1.2.3"));
+    try testing.expect(cache.isSafeVersion("..hidden"));
+
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expect(cache.cachePathWithFingerprint(testing.allocator, "cache-dir", "..", "build", key, key) == null);
+    try testing.expect(cache.cachePathWithFingerprint(testing.allocator, "cache-dir", ".", "build", key, key) == null);
+    try testing.expect(cache.cachePathWithFingerprint(testing.allocator, "cache-dir", "v1", "..", key, key) == null);
+    try testing.expect(cache.cachePathWithFingerprint(testing.allocator, "cache-dir", "v1", ".", key, key) == null);
+    const dotted = cache.cachePathWithFingerprint(testing.allocator, "cache-dir", "v1.2.3", "build", key, key) orelse return error.OutOfMemory;
+    defer testing.allocator.free(dotted);
+    try testing.expect(std.mem.indexOf(u8, dotted, "v1.2.3") != null);
+}
+
+test "cache: exact dot and dotdot versions fall back to plain eval" {
+    if (backend.isJscApiBackend(backend.active_backend)) return error.SkipZigTest;
+
+    const abs = try makeCacheDir(testing.allocator);
+    defer cleanCacheDir(testing.allocator, abs);
+
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            // Assignment is idempotent if both versions fall back to plain eval on one engine.
+            const src = bigScript("globalThis.__dotver__ = 1; ");
+            for ([_][]const u8{ ".", ".." }) |ver| {
+                const c = cache.evalCached(id, &src, "x.js", g_cache_dir, ver);
+                defer freeCached(testing.allocator, c);
+                try testing.expect(c.err == null);
+                try testing.expect(!c.cache_hit);
+                // No artifact is published, including a hyphen-joined "..-*.bc" filename.
+                try testing.expectEqual(@as(usize, 0), fileCount(g_cache_dir));
+            }
         }
     }.run);
 }
