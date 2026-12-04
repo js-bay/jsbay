@@ -322,8 +322,7 @@ test "debugger_gate: script IDs above 255 retain unbound fallback for matching b
 }
 
 test "debugger_gate: urlRegex alternation respects backslash parity before pipe" {
-    // CDP urlRegex follows JavaScript: a '|' is an alternation only when the
-    // number of immediately preceding backslashes is even.
+    // CDP urlRegex follows JavaScript: a '|' is an alternation only when the number of immediately preceding backslashes is even.
     try std.testing.expect(regexSearch("\\|", "|"));
     try std.testing.expect(!regexSearch("\\|", "x"));
     try std.testing.expect(regexSearch("\\\\|", "\\"));
