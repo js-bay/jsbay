@@ -3,6 +3,7 @@
 //! The caller holds Binding's existing mutex for every Journal operation and borrowed Script view. This keeps breakpoint/source reads atomic together. Snapshots own their allocations; notifications are the caller's responsibility after unlocking.
 
 const std = @import("std");
+const source_map_url_mod = @import("source_map_url.zig");
 
 pub const ScriptInfo = struct {
     id: u32,
@@ -52,7 +53,7 @@ pub const PreparedSource = struct {
 /// Scan immutable source before acquiring the caller's mutex, without allocating.
 pub fn prepare(url: []const u8, source: []const u8) PreparedSource {
     const end = scriptEnd(source);
-    return .{ .url = url, .source = source, .source_map_url = sourceMapUrl(source), .end = .{ .line = end.line, .column = end.column } };
+    return .{ .url = url, .source = source, .source_map_url = source_map_url_mod.find(source), .end = .{ .line = end.line, .column = end.column } };
 }
 
 pub const Journal = struct {
@@ -289,15 +290,6 @@ fn scriptEnd(source: []const u8) struct { line: i32, column: i32 } {
     return .{ .line = line, .column = column };
 }
 
-fn sourceMapUrl(source: []const u8) []const u8 {
-    const marker = "sourceMappingURL=";
-    const at = std.mem.lastIndexOf(u8, source, marker) orelse return "";
-    var rest = source[at + marker.len ..];
-    if (std.mem.indexOfScalar(u8, rest, '\n')) |end| rest = rest[0..end];
-    if (std.mem.indexOfScalar(u8, rest, '\r')) |end| rest = rest[0..end];
-    return std.mem.trim(u8, rest, " \t");
-}
-
 fn formatHash(source: []const u8, out: *[16]u8) void {
     var hash: u64 = 0xcbf29ce484222325;
     for (source) |byte| {
@@ -484,4 +476,8 @@ test "source journal: exhausted counters do not register or publish" {
     try std.testing.expectEqual(@as(u32, 0), no_generation.id);
     try std.testing.expectEqual(@as(u32, 1), journal.next_script_id);
     try std.testing.expectEqual(@as(usize, 0), journal.scripts.items.len);
+}
+
+comptime {
+    _ = @import("source_map_url.zig");
 }
