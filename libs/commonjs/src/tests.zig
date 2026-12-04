@@ -18,5 +18,7 @@ test "public package exposes loader identity and registry without a VM" {
     defer resolved.deinit();
     try std.testing.expectEqualStrings("module", resolved.id);
     try std.testing.expectEqualStrings("dir", commonjs.dirnameOf("dir/module"));
+    try std.testing.expectEqualStrings("dir", commonjs.dirnameOf("dir\\module"));
+    try std.testing.expectEqualStrings("\\", commonjs.dirnameOf("\\a.js"));
     try std.testing.expect(@hasDecl(commonjs, "Registry"));
 }

@@ -15,18 +15,18 @@ const backend = @import("../backend.zig");
 
 // ---- In-memory CJS test loader ----
 
-const CjsLoaderCtx = struct {
+pub const CjsLoaderCtx = struct {
     allocator: std.mem.Allocator,
     modules: std.StringHashMap([]const u8),
 
-    fn init(allocator: std.mem.Allocator) CjsLoaderCtx {
+    pub fn init(allocator: std.mem.Allocator) CjsLoaderCtx {
         return .{
             .allocator = allocator,
             .modules = std.StringHashMap([]const u8).init(allocator),
         };
     }
 
-    fn deinit(self: *CjsLoaderCtx) void {
+    pub fn deinit(self: *CjsLoaderCtx) void {
         self.modules.deinit();
     }
 };
@@ -39,7 +39,7 @@ fn cjsLoaderLoad(ud: ?*anyopaque, id: [*:0]const u8, out: *types.ModuleLoadResul
     return true;
 }
 
-const cjs_vtable: types.ModuleLoaderVTable = .{
+pub const cjs_vtable: types.ModuleLoaderVTable = .{
     .resolve = null, // identity — specifier is used verbatim as canonical id
     .load = cjsLoaderLoad,
     .free_resolved = null,
@@ -204,12 +204,10 @@ test "cjs: clearCache forces re-load on next require" {
     try helpers.expectEvalEquals(id, "globalThis.__second__", "second");
 }
 
-// --------------------------------------------------------------------------
-// Cached CommonJS evaluation (compileCommonJS / runCommonJS / evalCachedCjs)
-// --------------------------------------------------------------------------
+// ---- Cached CommonJS evaluation (compileCommonJS / runCommonJS / evalCachedCjs) ----
 
 var g_cjs_cache_dir: []const u8 = "";
-fn makeCjsCacheDir(gpa: std.mem.Allocator) ![]const u8 {
+pub fn makeCjsCacheDir(gpa: std.mem.Allocator) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
     var rand_bytes: [8]u8 = undefined;
     testing.io.random(&rand_bytes);
@@ -221,13 +219,13 @@ fn makeCjsCacheDir(gpa: std.mem.Allocator) ![]const u8 {
     g_cjs_cache_dir = try gpa.dupe(u8, rel);
     return g_cjs_cache_dir;
 }
-fn cleanCjsCacheDir(gpa: std.mem.Allocator, rel_path: []const u8) void {
+pub fn cleanCjsCacheDir(gpa: std.mem.Allocator, rel_path: []const u8) void {
     _ = std.Io.Dir.cwd().deleteTree(testing.io, rel_path) catch {};
     gpa.free(@constCast(rel_path));
     g_cjs_cache_dir = "";
 }
 
-fn cjsCacheFileCount(rel_dir: []const u8) usize {
+pub fn cjsCacheFileCount(rel_dir: []const u8) usize {
     const cwd = std.Io.Dir.cwd();
     var dir = cwd.openDir(testing.io, rel_dir, .{ .iterate = true }) catch return 0;
     defer dir.close(testing.io);
@@ -239,7 +237,7 @@ fn cjsCacheFileCount(rel_dir: []const u8) usize {
     return count;
 }
 
-const kCjsVersion = "test-v1";
+pub const kCjsVersion = "test-v1";
 
 test "cjs: compile+run round-trips a module body and returns module.exports" {
     var ctx = CjsLoaderCtx.init(testing.allocator);
@@ -304,7 +302,7 @@ test "cjs: evalCachedCjs compiles first, caches hit second, misses on change" {
     try testing.expect(cjs.install(id, &loader));
     defer cjs.uninstall(id);
 
-    // Large enough to pass the 4 KiB cache threshold.
+    // Named module body that exercises a cold miss followed by a warm hit.
     var src_buf = std.ArrayList(u8).empty;
     defer src_buf.deinit(testing.allocator);
     try src_buf.appendSlice(testing.allocator, "module.exports = { n: 1");
@@ -437,7 +435,7 @@ test "cjs: runCommonJS transfers a heap decode error and empty bytecode stays a 
     try testing.expect(std.mem.indexOfScalar(u8, invalid.err.?, 0) == null);
 }
 
-fn freeCjsCacheResult(res: cjs.CjsCacheResult) void {
+pub fn freeCjsCacheResult(res: cjs.CjsCacheResult) void {
     if (res.result) |s| std.heap.c_allocator.free(@constCast(s));
     if (res.err_is_heap) {
         if (res.err) |e| std.heap.c_allocator.free(@constCast(e));
