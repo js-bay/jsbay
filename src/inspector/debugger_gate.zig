@@ -21,7 +21,14 @@ pub const Breakpoint = struct {
     condition: []const u8,
 };
 
+fn scriptIdMatches(bp: anytype, script_id: u32) bool {
+    if (!@hasField(@TypeOf(bp), "script_id")) return true;
+    if (bp.script_id == 0) return true;
+    return bp.script_id == script_id;
+}
+
 pub fn scriptMatchesBreakpoint(script: Script, bp: anytype, resolve_fn: anytype) bool {
+    if (!scriptIdMatches(bp, script.id)) return false;
     if (!urlPatternMatch(bp, script.url)) return false;
     if (comptime backend.supportsDebugger(backend.active_backend)) {
         if (script.break_locations_collected and !script.break_locations_truncated) {

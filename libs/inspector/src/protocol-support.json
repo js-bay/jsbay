@@ -10,7 +10,7 @@
   "variants": {
     "quickjs_ng": {
       "Runtime": {"commands": ["awaitPromise", "callFunctionOn", "disable", "discardConsoleEntries", "enable", "evaluate", "getIsolateId", "getHeapUsage", "getProperties", "releaseObject", "releaseObjectGroup"], "events": ["consoleAPICalled", "exceptionRevoked", "exceptionThrown", "executionContextCreated", "executionContextDestroyed", "executionContextsCleared"]},
-      "Debugger": {"commands": ["disable", "enable", "evaluateOnCallFrame", "getPossibleBreakpoints", "getScriptSource", "pause", "removeBreakpoint", "resume", "setAsyncCallStackDepth", "setBlackboxPatterns", "setBreakpointByUrl", "setBreakpointsActive", "setPauseOnExceptions", "setSkipAllPauses", "stepInto", "stepOut", "stepOver"], "events": ["breakpointResolved", "paused", "resumed", "scriptParsed"]},
+      "Debugger": {"commands": ["continueToLocation", "disable", "enable", "evaluateOnCallFrame", "getPossibleBreakpoints", "getScriptSource", "pause", "removeBreakpoint", "resume", "searchInContent", "setAsyncCallStackDepth", "setBlackboxPatterns", "setBreakpoint", "setBreakpointByUrl", "setBreakpointsActive", "setPauseOnExceptions", "setSkipAllPauses", "stepInto", "stepOut", "stepOver"], "events": ["breakpointResolved", "paused", "resumed", "scriptParsed"]},
       "Profiler": {"commands": ["disable", "enable", "setSamplingInterval", "start", "stop"], "events": []},
       "HeapProfiler": {"commands": ["collectGarbage", "takeHeapSnapshot"], "events": ["addHeapSnapshotChunk", "reportHeapSnapshotProgress"]},
       "Performance": {"commands": ["disable", "enable", "getMetrics", "setTimeDomain"], "events": []},
@@ -18,7 +18,7 @@
     },
     "quickjs": {
       "Runtime": {"commands": ["awaitPromise", "callFunctionOn", "disable", "discardConsoleEntries", "enable", "evaluate", "getIsolateId", "getHeapUsage", "getProperties", "releaseObject", "releaseObjectGroup"], "events": ["consoleAPICalled", "exceptionRevoked", "exceptionThrown", "executionContextCreated", "executionContextDestroyed", "executionContextsCleared"]},
-      "Debugger": {"commands": ["disable", "enable", "evaluateOnCallFrame", "getPossibleBreakpoints", "getScriptSource", "pause", "removeBreakpoint", "resume", "setAsyncCallStackDepth", "setBlackboxPatterns", "setBreakpointByUrl", "setBreakpointsActive", "setPauseOnExceptions", "setSkipAllPauses", "stepInto", "stepOut", "stepOver"], "events": ["breakpointResolved", "paused", "resumed", "scriptParsed"]},
+      "Debugger": {"commands": ["continueToLocation", "disable", "enable", "evaluateOnCallFrame", "getPossibleBreakpoints", "getScriptSource", "pause", "removeBreakpoint", "resume", "searchInContent", "setAsyncCallStackDepth", "setBlackboxPatterns", "setBreakpoint", "setBreakpointByUrl", "setBreakpointsActive", "setPauseOnExceptions", "setSkipAllPauses", "stepInto", "stepOut", "stepOver"], "events": ["breakpointResolved", "paused", "resumed", "scriptParsed"]},
       "Profiler": {"commands": ["disable", "enable", "setSamplingInterval", "start", "stop"], "events": []},
       "HeapProfiler": {"commands": ["collectGarbage", "takeHeapSnapshot"], "events": ["addHeapSnapshotChunk", "reportHeapSnapshotProgress"]},
       "Performance": {"commands": ["disable", "enable", "getMetrics", "setTimeDomain"], "events": []},
@@ -32,7 +32,7 @@
     },
     "escargot": {
       "Runtime": {"commands": ["callFunctionOn", "disable", "discardConsoleEntries", "enable", "evaluate", "getIsolateId", "getProperties", "releaseObject", "releaseObjectGroup"], "events": ["consoleAPICalled", "exceptionThrown", "executionContextCreated", "executionContextDestroyed", "executionContextsCleared"]},
-      "Debugger": {"commands": ["disable", "enable", "evaluateOnCallFrame", "getPossibleBreakpoints", "getScriptSource", "pause", "removeBreakpoint", "resume", "setBlackboxPatterns", "setBreakpointByUrl", "setBreakpointsActive", "setSkipAllPauses", "stepInto", "stepOut", "stepOver"], "events": ["breakpointResolved", "paused", "resumed", "scriptParsed"]},
+      "Debugger": {"commands": ["continueToLocation", "disable", "enable", "evaluateOnCallFrame", "getPossibleBreakpoints", "getScriptSource", "pause", "removeBreakpoint", "resume", "searchInContent", "setBlackboxPatterns", "setBreakpoint", "setBreakpointByUrl", "setBreakpointsActive", "setSkipAllPauses", "stepInto", "stepOut", "stepOver"], "events": ["breakpointResolved", "paused", "resumed", "scriptParsed"]},
       "HeapProfiler": {"commands": ["collectGarbage"], "events": []},
       "Performance": {"commands": ["disable", "enable", "getMetrics", "setTimeDomain"], "events": []},
       "Schema": {"commands": ["getDomains"], "events": []}

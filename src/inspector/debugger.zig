@@ -40,6 +40,11 @@ const Breakpoint = struct {
     column: i32 = 0,
     url_is_regex: bool = false,
     condition: []u8 = &.{},
+    /// When non-zero, the breakpoint applies only to this journal script id.
+    /// Zero keeps the URL / urlRegex match used by Debugger.setBreakpointByUrl.
+    script_id: u32 = 0,
+    /// Debugger.continueToLocation installs a breakpoint that is removed on the next pause.
+    one_shot: bool = false,
 };
 
 const Script = source_journal.Script;
@@ -452,6 +457,7 @@ pub fn setBreakpointEx(
         .column = col,
         .url_is_regex = url_is_regex,
         .condition = cond,
+        .script_id = 0,
     }) catch {
         binding.mutex.unlock();
         std.heap.c_allocator.free(copy);
@@ -461,6 +467,31 @@ pub fn setBreakpointEx(
     _ = binding.breakpoint_count.fetchAdd(1, .seq_cst);
     refreshResolvedBreakpointsLocked(binding);
     binding.mutex.unlock();
+    return id;
+}
+
+pub fn setBreakpointForScript(
+    instance_id: i32,
+    script_id: u32,
+    line: i32,
+    column: i32,
+    condition: []const u8,
+) u32 {
+    if (script_id == 0 or line <= 0) return 0;
+    const info = scriptById(instance_id, script_id) orelse return 0;
+    defer freeScriptInfo(info);
+    const id = setBreakpointEx(instance_id, info.url, line, column, false, condition);
+    if (id == 0) return 0;
+    const binding = lookup(instance_id) orelse return id;
+    binding.mutex.lock();
+    defer binding.mutex.unlock();
+    for (binding.breakpoints.items) |*bp| {
+        if (bp.id == id) {
+            bp.script_id = script_id;
+            break;
+        }
+    }
+    refreshResolvedBreakpointsLocked(binding);
     return id;
 }
 
@@ -498,6 +529,23 @@ pub fn removeBreakpoint(instance_id: i32, id: u32) bool {
         return true;
     }
     return false;
+}
+
+pub fn continueToLocation(instance_id: i32, script_id: u32, line: i32, column: i32) bool {
+    if (!isPaused(instance_id)) return false;
+    const id = setBreakpointForScript(instance_id, script_id, line, column, "");
+    if (id == 0) return false;
+    const binding = lookup(instance_id) orelse return false;
+    binding.mutex.lock();
+    for (binding.breakpoints.items) |*bp| {
+        if (bp.id == id) {
+            bp.one_shot = true;
+            break;
+        }
+    }
+    binding.mutex.unlock();
+    resumeExecution(instance_id);
+    return true;
 }
 
 pub fn resumeExecution(instance_id: i32) void {
@@ -649,6 +697,7 @@ pub fn breakpointsOnScript(instance_id: i32, script_id: u32) []BreakLocation {
     const script = found orelse return &.{};
     var list: std.ArrayList(BreakLocation) = .empty;
     for (binding.breakpoints.items) |bp| {
+        if (bp.script_id != 0 and bp.script_id != script.id) continue;
         if (!urlPatternMatch(bp, script.url)) continue;
         const resolved = resolveBreakpoint(script, bp) orelse continue;
         list.append(std.heap.c_allocator, .{
@@ -676,6 +725,7 @@ pub fn locationsForId(instance_id: i32, id: u32) []BreakLocation {
     const bp = found orelse return &.{};
     var list: std.ArrayList(BreakLocation) = .empty;
     for (binding.journal.scripts.items) |script| {
+        if (bp.script_id != 0 and bp.script_id != script.id) continue;
         if (!urlPatternMatch(bp, script.url)) continue;
         const resolved = resolveBreakpoint(script, bp) orelse continue;
         list.append(std.heap.c_allocator, .{
@@ -1156,6 +1206,10 @@ fn breakpointHit(binding: *Binding, url: []const u8, line: i32, column: i32, dep
             const bp = binding.breakpoints.items[index];
             const tagged_script = scriptByTagLocked(binding, script_tag);
             const breakpoint_url = if (tagged_script) |script| script.url else url;
+            if (bp.script_id != 0) {
+                const live_id = if (tagged_script) |script| script.id else 0;
+                if (live_id != bp.script_id) continue;
+            }
             if (!urlPatternMatch(bp, breakpoint_url)) continue;
             if (tagged_script) |script| {
                 const resolved = resolveBreakpoint(script.*, bp) orelse continue;
@@ -1536,6 +1590,22 @@ fn pauseAtTopFrame(binding: *Binding, reason: PauseReason) void {
     enterPause(binding, url_buf[0..url_len], line, column, depth, reason, script_tag, frame_token);
 }
 
+fn clearOneShotBreakpointsLocked(binding: *Binding) void {
+    var index: usize = 0;
+    while (index < binding.breakpoints.items.len) {
+        const bp = binding.breakpoints.items[index];
+        if (!bp.one_shot) {
+            index += 1;
+            continue;
+        }
+        std.heap.c_allocator.free(bp.url);
+        if (bp.condition.len > 0) std.heap.c_allocator.free(bp.condition);
+        _ = binding.breakpoints.swapRemove(index);
+        _ = binding.breakpoint_count.fetchSub(1, .seq_cst);
+    }
+    refreshResolvedBreakpointsLocked(binding);
+}
+
 fn enterPause(
     binding: *Binding,
     url: []const u8,
@@ -1556,6 +1626,7 @@ fn enterPause(
     const n = @min(url.len, binding.paused_url.len);
     if (n > 0) @memcpy(binding.paused_url[0..n], url[0..n]);
     binding.paused_url_len = n;
+    clearOneShotBreakpointsLocked(binding);
     binding.mutex.unlock();
     binding.paused_line.store(line, .seq_cst);
     binding.paused_column.store(column, .seq_cst);

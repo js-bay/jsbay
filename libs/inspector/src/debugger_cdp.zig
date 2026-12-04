@@ -237,6 +237,42 @@ pub fn Module(comptime Host: type) type {
                 json_writer.sendBreakpointResult(state, session_id, request_id, id, locations);
                 return true;
             }
+            if (std.mem.eql(u8, method, "Debugger.setBreakpoint")) {
+                const params = objectParams(root) orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "params");
+                    return true;
+                };
+                const location = locationParams(params, "location") orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "location");
+                    return true;
+                };
+                const condition = stringField(params, "condition") orelse "";
+                if (!prepareDebuggerConfiguration(state, session_id, request_id)) return true;
+                const id = debugger_mod.setBreakpointForScript(
+                    state.instance_id,
+                    location.script_id,
+                    location.line + 1,
+                    location.column,
+                    condition,
+                );
+                if (id == 0) {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "breakpoint");
+                    return true;
+                }
+                const found = debugger_mod.locationsForId(state.instance_id, id);
+                defer std.heap.c_allocator.free(found);
+                const actual: ?json_writer.BreakLocationJson = if (found.len > 0) .{
+                    .script_id = found[0].script_id,
+                    .line = found[0].line,
+                    .column = found[0].column,
+                } else .{
+                    .script_id = location.script_id,
+                    .line = location.line + 1,
+                    .column = location.column,
+                };
+                json_writer.sendSetBreakpointResult(state, session_id, request_id, id, actual);
+                return true;
+            }
             if (std.mem.eql(u8, method, "Debugger.removeBreakpoint")) {
                 const params = objectParams(root) orelse {
                     json_writer.sendInvalidParams(state, session_id, request_id, "params");
@@ -347,6 +383,71 @@ pub fn Module(comptime Host: type) type {
                 };
                 defer debugger_mod.freeScriptInfo(script);
                 json_writer.sendScriptSource(state, session_id, request_id, script.source);
+                return true;
+            }
+            if (std.mem.eql(u8, method, "Debugger.searchInContent")) {
+                const params = objectParams(root) orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "params");
+                    return true;
+                };
+                const raw = stringField(params, "scriptId") orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "scriptId");
+                    return true;
+                };
+                const query = stringField(params, "query") orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "query");
+                    return true;
+                };
+                if (boolField(params, "isRegex") orelse false) {
+                    json_writer.sendError(state, session_id, request_id, -32000, "Debugger.searchInContent regex queries are not supported");
+                    return true;
+                }
+                const case_sensitive = boolField(params, "caseSensitive") orelse false;
+                const id = std.fmt.parseInt(u32, raw, 10) catch 0;
+                const script = debugger_mod.scriptById(state.instance_id, id) orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "scriptId");
+                    return true;
+                };
+                defer debugger_mod.freeScriptInfo(script);
+                const matches = collectSearchMatches(state.allocator, script.source, query, case_sensitive) orelse {
+                    json_writer.sendError(state, session_id, request_id, -32000, "out of memory while searching script content");
+                    return true;
+                };
+                defer state.allocator.free(matches);
+                json_writer.sendSearchInContentResult(state, session_id, request_id, matches);
+                return true;
+            }
+            if (std.mem.eql(u8, method, "Debugger.continueToLocation")) {
+                const params = objectParams(root) orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "params");
+                    return true;
+                };
+                const location = locationParams(params, "location") orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "location");
+                    return true;
+                };
+                if (stringField(params, "targetCallFrames")) |target| {
+                    if (!std.mem.eql(u8, target, "any")) {
+                        json_writer.sendError(state, session_id, request_id, -32000, "Debugger.continueToLocation targetCallFrames current is not supported");
+                        return true;
+                    }
+                }
+                if (!debugger_mod.isPaused(state.instance_id)) {
+                    json_writer.sendError(state, session_id, request_id, -32000, "Can only perform operation while paused");
+                    return true;
+                }
+                if (!prepareDebuggerConfiguration(state, session_id, request_id)) return true;
+                if (!debugger_mod.continueToLocation(
+                    state.instance_id,
+                    location.script_id,
+                    location.line + 1,
+                    location.column,
+                )) {
+                    json_writer.sendError(state, session_id, request_id, -32000, "Cannot continue to specified location");
+                    return true;
+                }
+                json_writer.sendEmptyResult(state, session_id, request_id);
+                sendResumed(state);
                 return true;
             }
             if (std.mem.eql(u8, method, "Debugger.resume")) {
@@ -629,9 +730,11 @@ pub fn Module(comptime Host: type) type {
 
         fn requiresExecutionDebuggerHooks(method: []const u8) bool {
             const methods = [_][]const u8{
+                "Debugger.setBreakpoint",
                 "Debugger.setBreakpointByUrl",
                 "Debugger.removeBreakpoint",
                 "Debugger.getPossibleBreakpoints",
+                "Debugger.continueToLocation",
                 "Debugger.resume",
                 "Debugger.stepInto",
                 "Debugger.stepOver",
@@ -945,6 +1048,56 @@ pub fn Module(comptime Host: type) type {
                 list.append(std.heap.c_allocator, item.string) catch {};
             }
             return list.toOwnedSlice(std.heap.c_allocator) catch null;
+        }
+
+        fn collectSearchMatches(
+            allocator: std.mem.Allocator,
+            source: []const u8,
+            query: []const u8,
+            case_sensitive: bool,
+        ) ?[]json_writer.SearchMatchJson {
+            var list: std.ArrayList(json_writer.SearchMatchJson) = .empty;
+            errdefer list.deinit(allocator);
+            if (source.len == 0) return list.toOwnedSlice(allocator) catch null;
+            var line_number: usize = 0;
+            var start: usize = 0;
+            while (start <= source.len) {
+                const newline = std.mem.indexOfScalarPos(u8, source, start, '\n') orelse source.len;
+                var line = source[start..newline];
+                if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                if (line.len > 0 and lineContains(line, query, case_sensitive)) {
+                    list.append(allocator, .{ .line_number = line_number, .line_content = line }) catch return null;
+                }
+                if (newline == source.len) break;
+                start = newline + 1;
+                line_number += 1;
+                if (start == source.len) {
+                    // Trailing newline produces a final empty line. Empty lines never match, matching V8's empty-string regex guard.
+                    break;
+                }
+            }
+            return list.toOwnedSlice(allocator) catch null;
+        }
+
+        fn lineContains(line: []const u8, query: []const u8, case_sensitive: bool) bool {
+            if (query.len == 0) return line.len > 0;
+            if (query.len > line.len) return false;
+            if (case_sensitive) return std.mem.indexOf(u8, line, query) != null;
+            var i: usize = 0;
+            while (i + query.len <= line.len) : (i += 1) {
+                if (asciiEqualIgnoreCase(line[i .. i + query.len], query)) return true;
+            }
+            return false;
+        }
+
+        fn asciiEqualIgnoreCase(a: []const u8, b: []const u8) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |left, right| {
+                const l = if (left >= 'A' and left <= 'Z') left + 32 else left;
+                const r = if (right >= 'A' and right <= 'Z') right + 32 else right;
+                if (l != r) return false;
+            }
+            return true;
         }
 
         pub const TestCases = if (@import("builtin").is_test) struct {
