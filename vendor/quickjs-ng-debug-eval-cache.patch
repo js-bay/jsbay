@@ -202,3 +202,584 @@ index 14d1672..bec5a93 100644
  
      JS_FreeValue(ctx, ctx->array_proto_values);
      for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -660,6 +660,15 @@
+     JSValue debugger_eval_sloppy_factory;
+     JSValue debugger_eval_strict_factory;
+     JSValue debugger_eval_tdz_factory;
++    /* Compiled debug-eval bodies keyed by expression text and strict/sloppy mode.
++       Avoids reparsing the same condition on every breakpoint check. */
++    struct {
++        char *expr;
++        size_t len;
++        uint8_t mode; /* 0 sloppy, 1 strict */
++        JSValue func;
++    } debugger_eval_expr_cache[4];
++    uint8_t debugger_eval_expr_cache_len;
+ #endif
+ 
+     JSValue global_obj; /* global object */
+@@ -2822,6 +2831,81 @@
+         jsbay_mark_debug_eval_helper(bytecode->cpool[index]);
+ }
+ 
++
++#if JSBAY_INSPECTOR
++static JSValue jsbay_compile_debug_expr(JSContext *ctx, const char *expr, size_t len, int strict)
++{
++    static const char prefix_sloppy[] = "(function(scope){with(scope){return (";
++    static const char prefix_strict[] = "(function(scope){\"use strict\";with(scope){return (";
++    static const char suffix[] = ");}})";
++    const char *prefix = strict ? prefix_strict : prefix_sloppy;
++    size_t prefix_len = strlen(prefix);
++    size_t suffix_len = sizeof(suffix) - 1;
++    char *source;
++    JSValue compiled;
++    JSScriptTagHandler *saved_source_handler;
++
++    if (len > SIZE_MAX - prefix_len - suffix_len - 1)
++        return JS_ThrowOutOfMemory(ctx);
++    source = js_malloc(ctx, prefix_len + len + suffix_len + 1);
++    if (!source)
++        return JS_ThrowOutOfMemory(ctx);
++    memcpy(source, prefix, prefix_len);
++    memcpy(source + prefix_len, expr, len);
++    memcpy(source + prefix_len + len, suffix, suffix_len);
++    source[prefix_len + len + suffix_len] = '\0';
++    saved_source_handler = ctx->rt->script_tag_handler;
++    ctx->rt->script_tag_handler = NULL;
++    compiled = JS_Eval(ctx, source, prefix_len + len + suffix_len, "<debugger>", JS_EVAL_TYPE_GLOBAL);
++    ctx->rt->script_tag_handler = saved_source_handler;
++    js_free(ctx, source);
++    return compiled;
++}
++
++static JSValue jsbay_lookup_debug_expr(JSContext *ctx, const char *expr, size_t len, int strict)
++{
++    uint8_t mode = strict ? 1 : 0;
++    int i;
++    for (i = 0; i < ctx->debugger_eval_expr_cache_len; i++) {
++        if (ctx->debugger_eval_expr_cache[i].mode == mode &&
++            ctx->debugger_eval_expr_cache[i].len == len &&
++            memcmp(ctx->debugger_eval_expr_cache[i].expr, expr, len) == 0) {
++            return JS_DupValue(ctx, ctx->debugger_eval_expr_cache[i].func);
++        }
++    }
++    return JS_UNDEFINED;
++}
++
++static void jsbay_store_debug_expr(JSContext *ctx, const char *expr, size_t len, int strict, JSValueConst func)
++{
++    uint8_t mode = strict ? 1 : 0;
++    char *copy;
++    int slot;
++    if (JS_IsException(func) || !JS_IsFunction(ctx, func))
++        return;
++    copy = js_malloc(ctx, len ? len : 1);
++    if (!copy)
++        return;
++    if (len)
++        memcpy(copy, expr, len);
++    if (ctx->debugger_eval_expr_cache_len < 4) {
++        slot = ctx->debugger_eval_expr_cache_len++;
++    } else {
++        slot = 0;
++        JS_FreeValue(ctx, ctx->debugger_eval_expr_cache[0].func);
++        js_free(ctx, ctx->debugger_eval_expr_cache[0].expr);
++        memmove(&ctx->debugger_eval_expr_cache[0], &ctx->debugger_eval_expr_cache[1], sizeof(ctx->debugger_eval_expr_cache[0]) * 3);
++        ctx->debugger_eval_expr_cache[3].expr = NULL;
++        ctx->debugger_eval_expr_cache[3].func = JS_UNDEFINED;
++        slot = 3;
++    }
++    ctx->debugger_eval_expr_cache[slot].expr = copy;
++    ctx->debugger_eval_expr_cache[slot].len = len;
++    ctx->debugger_eval_expr_cache[slot].mode = mode;
++    ctx->debugger_eval_expr_cache[slot].func = JS_DupValue(ctx, func);
++}
++#endif
++
+ JSValue JS_EvalInDebugFrame(JSContext *ctx, int frame_index, const char *expr, size_t len)
+ {
+     static const char sloppy_factory_source[] = "(function(){with(arguments[0]){return function(){return eval(arguments[0]);};}})";
+@@ -2861,6 +2945,68 @@
+         this_tdz = JS_IsUninitialized(this_value);
+         JS_FreeValue(ctx, this_value);
+     }
++    if (!this_tdz) {
++        int strict = bytecode && bytecode->is_strict_mode;
++        JSValue cached = jsbay_lookup_debug_expr(ctx, expr, len, strict);
++        if (!JS_IsUndefined(cached)) {
++            JSValue scope_this;
++            int has_scope_this = JS_HasProperty(ctx, local, JS_ATOM_this);
++            if (has_scope_this < 0) {
++                JS_FreeValue(ctx, cached);
++                JS_FreeValue(ctx, local);
++                return JS_EXCEPTION;
++            }
++            scope_this = JS_GetPropertyStr(ctx, local, "this");
++            if (JS_IsException(scope_this)) {
++                JS_FreeValue(ctx, cached);
++                JS_FreeValue(ctx, local);
++                return scope_this;
++            }
++            if ((!has_scope_this || JS_IsUninitialized(scope_this)) && !strict) {
++                JS_FreeValue(ctx, scope_this);
++                scope_this = JS_GetGlobalObject(ctx);
++            }
++            result = JS_Call(ctx, cached, scope_this, 1, &local);
++            JS_FreeValue(ctx, scope_this);
++            JS_FreeValue(ctx, cached);
++            JS_FreeValue(ctx, local);
++            return result;
++        }
++        JSValue compiled = jsbay_compile_debug_expr(ctx, expr, len, strict);
++        if (!JS_IsException(compiled) && JS_IsFunction(ctx, compiled)) {
++            jsbay_store_debug_expr(ctx, expr, len, strict, compiled);
++            JSValue scope_this;
++            int has_scope_this = JS_HasProperty(ctx, local, JS_ATOM_this);
++            if (has_scope_this < 0) {
++                JS_FreeValue(ctx, compiled);
++                JS_FreeValue(ctx, local);
++                return JS_EXCEPTION;
++            }
++            scope_this = JS_GetPropertyStr(ctx, local, "this");
++            if (JS_IsException(scope_this)) {
++                JS_FreeValue(ctx, compiled);
++                JS_FreeValue(ctx, local);
++                return scope_this;
++            }
++            if ((!has_scope_this || JS_IsUninitialized(scope_this)) && !strict) {
++                JS_FreeValue(ctx, scope_this);
++                scope_this = JS_GetGlobalObject(ctx);
++            }
++            result = JS_Call(ctx, compiled, scope_this, 1, &local);
++            JS_FreeValue(ctx, scope_this);
++            JS_FreeValue(ctx, compiled);
++            JS_FreeValue(ctx, local);
++            return result;
++        }
++        if (JS_IsException(compiled)) {
++            /* Fall through to the eval-based path for syntax the embedded
++               wrapper cannot compile the same way. Clear the exception. */
++            JSValue pending = JS_GetException(ctx);
++            JS_FreeValue(ctx, pending);
++        } else {
++            JS_FreeValue(ctx, compiled);
++        }
++    }
+     if (this_tdz) {
+         factory = &ctx->debugger_eval_tdz_factory;
+         factory_source = tdz_factory_source;
+@@ -3413,6 +3559,13 @@
+     ctx->debugger_eval_sloppy_factory = JS_UNDEFINED;
+     ctx->debugger_eval_strict_factory = JS_UNDEFINED;
+     ctx->debugger_eval_tdz_factory = JS_UNDEFINED;
++    ctx->debugger_eval_expr_cache_len = 0;
++    for (int i = 0; i < 4; i++) {
++        ctx->debugger_eval_expr_cache[i].expr = NULL;
++        ctx->debugger_eval_expr_cache[i].len = 0;
++        ctx->debugger_eval_expr_cache[i].mode = 0;
++        ctx->debugger_eval_expr_cache[i].func = JS_UNDEFINED;
++    }
+ #endif
+     init_list_head(&ctx->loaded_modules);
+     // TODO(bnoordhuis) use getrandom() etc.
+@@ -3539,6 +3692,8 @@
+     JS_MarkValue(rt, ctx->debugger_eval_sloppy_factory, mark_func);
+     JS_MarkValue(rt, ctx->debugger_eval_strict_factory, mark_func);
+     JS_MarkValue(rt, ctx->debugger_eval_tdz_factory, mark_func);
++    for (int i = 0; i < ctx->debugger_eval_expr_cache_len; i++)
++        JS_MarkValue(rt, ctx->debugger_eval_expr_cache[i].func, mark_func);
+ #endif
+ 
+     JS_MarkValue(rt, ctx->array_proto_values, mark_func);
+@@ -3626,6 +3781,11 @@
+     JS_FreeValue(ctx, ctx->debugger_eval_sloppy_factory);
+     JS_FreeValue(ctx, ctx->debugger_eval_strict_factory);
+     JS_FreeValue(ctx, ctx->debugger_eval_tdz_factory);
++    for (int i = 0; i < ctx->debugger_eval_expr_cache_len; i++) {
++        JS_FreeValue(ctx, ctx->debugger_eval_expr_cache[i].func);
++        js_free(ctx, ctx->debugger_eval_expr_cache[i].expr);
++    }
++    ctx->debugger_eval_expr_cache_len = 0;
+ #endif
+ 
+     JS_FreeValue(ctx, ctx->array_proto_values);
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -453,6 +453,14 @@
+     uint64_t location_next_token;
+     int location_last_depth;
+     int location_force_notify;
++    /* 0: use the cold dispatch table even while a location handler is installed.
++       1: use the debug dispatch table (breakpoints, stepping, pause). */
++    int location_dispatch_hot_wanted;
++    /* 1: stepping, pause request, or exception hold — inspect every function. */
++    int location_force_all;
++    int location_bp_mark_all;
++    int location_bp_line_count;
++    int location_bp_lines[64];
+     int jsbay_location_callback_active;
+     int jsbay_location_repeat;
+     JSExceptionHandler *exception_handler;
+@@ -943,6 +951,8 @@
+     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
+ #if JSBAY_INSPECTOR
+     uint8_t jsbay_debug_eval_helper : 1;
++    /* 1 if this bytecode contains a resolved breakpoint line. */
++    uint8_t jsbay_breakpoint_function : 1;
+ #endif
+     /* XXX: 5 bits available */
+     uint8_t *byte_code_buf; /* (self pointer) */
+@@ -2560,15 +2570,26 @@
+ }
+ 
+ #if JSBAY_INSPECTOR
+-void JS_SetLocationHandler(JSRuntime *rt, JSLocationHandler *cb, void *opaque)
++static void jsbay_apply_location_dispatch(JSRuntime *rt)
+ {
+-    rt->location_handler = cb;
++#if JSBAY_INSPECTOR
++    int hot = rt->location_handler &&
++        __atomic_load_n(&rt->location_dispatch_hot_wanted, __ATOMIC_ACQUIRE);
+ #if DIRECT_DISPATCH
+     if (rt->location_dispatch_cold)
+-        memcpy(rt->location_dispatch, cb ? rt->location_dispatch_hot : rt->location_dispatch_cold, sizeof(rt->location_dispatch));
++        memcpy(rt->location_dispatch, hot ? rt->location_dispatch_hot : rt->location_dispatch_cold, sizeof(rt->location_dispatch));
+ #else
+-    rt->location_opcode_offset = cb ? 256 : 0;
++    rt->location_opcode_offset = hot ? 256 : 0;
+ #endif
++#else
++    (void)rt;
++#endif
++}
++
++void JS_SetLocationHandler(JSRuntime *rt, JSLocationHandler *cb, void *opaque)
++{
++    rt->location_handler = cb;
++    jsbay_apply_location_dispatch(rt);
+     rt->location_opaque = opaque;
+     rt->location_last_line = -1;
+     rt->location_last_column = -1;
+@@ -2600,6 +2621,24 @@
+ void JS_RequestLocationCallback(JSRuntime *rt)
+ {
+     __atomic_store_n(&rt->location_force_notify, 1, __ATOMIC_SEQ_CST);
++#if JSBAY_INSPECTOR
++    __atomic_store_n(&rt->location_force_all, 1, __ATOMIC_SEQ_CST);
++    __atomic_store_n(&rt->location_dispatch_hot_wanted, 1, __ATOMIC_SEQ_CST);
++    jsbay_apply_location_dispatch(rt);
++#endif
++}
++
++void jsbay_qjs_set_location_instrumentation(JSRuntime *rt, int dispatch_hot, int force_all)
++{
++#if JSBAY_INSPECTOR
++    __atomic_store_n(&rt->location_dispatch_hot_wanted, dispatch_hot ? 1 : 0, __ATOMIC_SEQ_CST);
++    __atomic_store_n(&rt->location_force_all, force_all ? 1 : 0, __ATOMIC_SEQ_CST);
++    jsbay_apply_location_dispatch(rt);
++#else
++    (void)rt;
++    (void)dispatch_hot;
++    (void)force_all;
++#endif
+ }
+ 
+ void jsbay_qjs_set_location_work_predicate(JSRuntime *rt, jsbay_qjs_debugger_location_predicate_t *predicate)
+@@ -19455,7 +19494,11 @@
+     if (!rt->location_dispatch_cold) {
+         rt->location_dispatch_cold = dispatch_table;
+         rt->location_dispatch_hot = debug_dispatch_table;
+-        memcpy(rt->location_dispatch, rt->location_handler ? debug_dispatch_table : dispatch_table, sizeof(rt->location_dispatch));
++        {
++            int hot = rt->location_handler &&
++                __atomic_load_n(&rt->location_dispatch_hot_wanted, __ATOMIC_ACQUIRE);
++            memcpy(rt->location_dispatch, hot ? debug_dispatch_table : dispatch_table, sizeof(rt->location_dispatch));
++        }
+     }
+     const void * const *active_table = rt->location_dispatch;
+ #define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *active_table[opcode = *pc++]; });
+@@ -19595,6 +19638,10 @@
+             /* SWITCH consumed only the opcode, not its operands. */
+             rt->debug_pc = pc - 1;
+             if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
++                !__atomic_load_n(&rt->location_force_all, __ATOMIC_ACQUIRE) &&
++                !b->jsbay_breakpoint_function)
++                __extension__ ({ goto *dispatch_table[opcode]; });
++            if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
+                 rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque, b->debugger_script_tag))
+                 __extension__ ({ goto *dispatch_table[opcode]; });
+ #if JSBAY_DISPATCH_PROBE
+@@ -19608,6 +19655,12 @@
+ #include "quickjs-opcode.h"
+             rt->debug_pc = pc - 1;
+             if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
++                !__atomic_load_n(&rt->location_force_all, __ATOMIC_ACQUIRE) &&
++                !b->jsbay_breakpoint_function) {
++                opcode -= 256;
++                goto dispatch_opcode;
++            }
++            if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
+                 rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque, b->debugger_script_tag)) {
+                 opcode -= 256;
+                 goto dispatch_opcode;
+@@ -23984,6 +24037,81 @@
+     return short_opcode_info(opcode).size;
+ }
+ 
++#if JSBAY_INSPECTOR
++static void jsbay_mark_breakpoint_function(JSContext *ctx, JSFunctionBytecode *b)
++{
++    JSRuntime *rt = ctx->rt;
++    int opcode_pc;
++    int i;
++
++    if (__atomic_load_n(&rt->location_bp_mark_all, __ATOMIC_ACQUIRE)) {
++        b->jsbay_breakpoint_function = 1;
++        return;
++    }
++    if (rt->location_bp_line_count <= 0) {
++        b->jsbay_breakpoint_function = 0;
++        return;
++    }
++    for (opcode_pc = 0; opcode_pc < b->byte_code_len;) {
++        int col = 0;
++        int line = find_line_num(ctx, b, (uint32_t)opcode_pc, &col);
++        int opcode_size;
++        if (line >= 1) {
++            for (i = 0; i < rt->location_bp_line_count; i++) {
++                if (rt->location_bp_lines[i] == line) {
++                    b->jsbay_breakpoint_function = 1;
++                    return;
++                }
++            }
++        }
++        opcode_size = js_debug_opcode_size(b->byte_code_buf[opcode_pc]);
++        if (opcode_size <= 0 || opcode_size > b->byte_code_len - opcode_pc)
++            break;
++        opcode_pc += opcode_size;
++    }
++    b->jsbay_breakpoint_function = 0;
++}
++
++static void jsbay_remark_breakpoint_functions(JSRuntime *rt)
++{
++    struct list_head *el;
++    JSContext *ctx = NULL;
++
++    list_for_each(el, &rt->context_list) {
++        ctx = list_entry(el, JSContext, link);
++        break;
++    }
++    if (!ctx)
++        return;
++    list_for_each(el, &rt->gc_obj_list) {
++        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
++        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
++            JSFunctionBytecode *b = (JSFunctionBytecode *)p;
++            jsbay_mark_breakpoint_function(ctx, b);
++        }
++    }
++}
++
++void jsbay_qjs_set_breakpoint_lines(JSRuntime *rt, const int *lines, int count)
++{
++    int i;
++    if (count < 0) {
++        rt->location_bp_mark_all = 1;
++        rt->location_bp_line_count = 0;
++    } else {
++        rt->location_bp_mark_all = 0;
++        if (count > 64) {
++            rt->location_bp_mark_all = 1;
++            count = 0;
++        }
++        rt->location_bp_line_count = count;
++        for (i = 0; i < count; i++)
++            rt->location_bp_lines[i] = lines[i];
++    }
++    jsbay_remark_breakpoint_functions(rt);
++}
++#endif
++
+ static void json_free_token(JSParseState *s, JSToken *token) {
+     // Only free actual allocated values
+     switch(token->val) {
+@@ -38768,6 +38896,9 @@
+     b->realm = JS_DupContext(ctx);
+ 
+     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
++#if JSBAY_INSPECTOR
++    jsbay_mark_breakpoint_function(ctx, b);
++#endif
+ 
+ #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_FINAL
+     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_FINAL))
+@@ -41457,6 +41588,9 @@
+     }
+ 
+     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
++#if JSBAY_INSPECTOR
++    jsbay_mark_breakpoint_function(ctx, b);
++#endif
+ 
+     obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
+ 
+diff --git a/quickjs.h b/quickjs.h
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -1242,6 +1242,8 @@
+                                       const char *filename, const char *source, size_t source_len);
+ /* Force the next bytecode location notification, even on the same line. */
+ JS_EXTERN void JS_RequestLocationCallback(JSRuntime *rt);
++JS_EXTERN void jsbay_qjs_set_location_instrumentation(JSRuntime *rt, int dispatch_hot, int force_all);
++JS_EXTERN void jsbay_qjs_set_breakpoint_lines(JSRuntime *rt, const int *lines, int count);
+ 
+ /* caught != 0 when some live frame has an active try. The callback may block. */
+ typedef void JSExceptionHandler(JSContext *ctx, int caught, void *opaque);
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -953,6 +953,10 @@
+     uint8_t jsbay_debug_eval_helper : 1;
+     /* 1 if this bytecode contains a resolved breakpoint line. */
+     uint8_t jsbay_breakpoint_function : 1;
++    /* Bitmap of bytecode offsets that are resolved breakpoint pcs.
++       NULL means "unknown / notify every opcode" when jsbay_breakpoint_function is set,
++       and "no breakpoint pcs" when it is clear. */
++    uint8_t *jsbay_bp_pc_bits;
+ #endif
+     /* XXX: 5 bits available */
+     uint8_t *byte_code_buf; /* (self pointer) */
+@@ -19445,6 +19449,10 @@
+ }
+ #endif
+ 
++#if JSBAY_INSPECTOR
++static int jsbay_pc_is_breakpoint(JSFunctionBytecode *b, const uint8_t *pc);
++#endif
++
+ /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
+ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                                JSValueConst this_obj, JSValueConst new_target,
+@@ -19642,6 +19650,11 @@
+                 !b->jsbay_breakpoint_function)
+                 __extension__ ({ goto *dispatch_table[opcode]; });
+             if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
++                !__atomic_load_n(&rt->location_force_all, __ATOMIC_ACQUIRE) &&
++                b->jsbay_breakpoint_function &&
++                !jsbay_pc_is_breakpoint(b, pc - 1))
++                __extension__ ({ goto *dispatch_table[opcode]; });
++            if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
+                 rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque, b->debugger_script_tag))
+                 __extension__ ({ goto *dispatch_table[opcode]; });
+ #if JSBAY_DISPATCH_PROBE
+@@ -19661,6 +19674,13 @@
+                 goto dispatch_opcode;
+             }
+             if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
++                !__atomic_load_n(&rt->location_force_all, __ATOMIC_ACQUIRE) &&
++                b->jsbay_breakpoint_function &&
++                !jsbay_pc_is_breakpoint(b, pc - 1)) {
++                opcode -= 256;
++                goto dispatch_opcode;
++            }
++            if (!__atomic_load_n(&rt->location_force_notify, __ATOMIC_ACQUIRE) &&
+                 rt->location_work_predicate && !rt->location_work_predicate(rt->location_opaque, b->debugger_script_tag)) {
+                 opcode -= 256;
+                 goto dispatch_opcode;
+@@ -24038,38 +24058,77 @@
+ }
+ 
+ #if JSBAY_INSPECTOR
++static void jsbay_clear_bp_pc_bits(JSRuntime *rt, JSFunctionBytecode *b)
++{
++    if (b->jsbay_bp_pc_bits) {
++        js_free_rt(rt, b->jsbay_bp_pc_bits);
++        b->jsbay_bp_pc_bits = NULL;
++    }
++}
++
+ static void jsbay_mark_breakpoint_function(JSContext *ctx, JSFunctionBytecode *b)
+ {
+     JSRuntime *rt = ctx->rt;
+     int opcode_pc;
+     int i;
++    int matched = 0;
++    size_t nbytes;
++
++    jsbay_clear_bp_pc_bits(rt, b);
+ 
+     if (__atomic_load_n(&rt->location_bp_mark_all, __ATOMIC_ACQUIRE)) {
+         b->jsbay_breakpoint_function = 1;
+         return;
+     }
+-    if (rt->location_bp_line_count <= 0) {
++    if (rt->location_bp_line_count <= 0 || b->byte_code_len <= 0) {
+         b->jsbay_breakpoint_function = 0;
+         return;
+     }
++    nbytes = ((size_t)b->byte_code_len + 7) / 8;
+     for (opcode_pc = 0; opcode_pc < b->byte_code_len;) {
+         int col = 0;
+         int line = find_line_num(ctx, b, (uint32_t)opcode_pc, &col);
+         int opcode_size;
++        int hit = 0;
+         if (line >= 1) {
+             for (i = 0; i < rt->location_bp_line_count; i++) {
+                 if (rt->location_bp_lines[i] == line) {
++                    hit = 1;
++                    break;
++                }
++            }
++        }
++        if (hit) {
++            if (!b->jsbay_bp_pc_bits) {
++                b->jsbay_bp_pc_bits = js_mallocz_rt(rt, nbytes);
++                if (!b->jsbay_bp_pc_bits) {
++                    /* Allocation failure: keep notifying every opcode. */
+                     b->jsbay_breakpoint_function = 1;
+                     return;
+                 }
+             }
++            b->jsbay_bp_pc_bits[opcode_pc >> 3] |= (uint8_t)(1u << (opcode_pc & 7));
++            matched = 1;
+         }
+         opcode_size = js_debug_opcode_size(b->byte_code_buf[opcode_pc]);
+         if (opcode_size <= 0 || opcode_size > b->byte_code_len - opcode_pc)
+             break;
+         opcode_pc += opcode_size;
+     }
+-    b->jsbay_breakpoint_function = 0;
++    b->jsbay_breakpoint_function = matched ? 1 : 0;
++}
++
++static int jsbay_pc_is_breakpoint(JSFunctionBytecode *b, const uint8_t *pc)
++{
++    uint32_t offset;
++    if (!b->jsbay_bp_pc_bits)
++        return 1; /* unknown: do not skip */
++    if (pc < b->byte_code_buf)
++        return 1;
++    offset = (uint32_t)(pc - b->byte_code_buf);
++    if (offset >= (uint32_t)b->byte_code_len)
++        return 1;
++    return (b->jsbay_bp_pc_bits[offset >> 3] >> (offset & 7)) & 1;
+ }
+ 
+ static void jsbay_remark_breakpoint_functions(JSRuntime *rt)
+@@ -38945,6 +39004,10 @@
+     JS_FreeAtomRT(rt, b->filename);
+     js_free_rt(rt, b->pc2line_buf);
+     js_free_rt(rt, b->source);
++#if JSBAY_INSPECTOR
++    js_free_rt(rt, b->jsbay_bp_pc_bits);
++    b->jsbay_bp_pc_bits = NULL;
++#endif
+ 
+     remove_gc_object(&b->header);
+     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
