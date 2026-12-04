@@ -12,6 +12,31 @@ pub const min_js_budget_bytes: usize = 96 * 1024;
 /// Fallback when a caller supplies no cap or the platform cannot report a current thread boundary. Unknown smaller stacks still require host validation.
 pub const conservative_limit: usize = 1024 * 1024;
 
+
+const LinuxStackBounds = struct {
+    low: usize,
+    top: usize,
+};
+
+threadlocal var linux_stack_bounds: ?LinuxStackBounds = null;
+
+fn queryLinuxStackBounds() ?LinuxStackBounds {
+    const c = struct {
+        extern "c" fn pthread_self() std.c.pthread_t;
+        extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
+        extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
+        extern "c" fn pthread_attr_destroy(*std.c.pthread_attr_t) c_int;
+    };
+    var attr: std.c.pthread_attr_t = undefined;
+    if (c.pthread_getattr_np(c.pthread_self(), &attr) != 0) return null;
+    defer _ = c.pthread_attr_destroy(&attr);
+    var low_ptr: ?*anyopaque = null;
+    var size: usize = 0;
+    if (c.pthread_attr_getstack(&attr, &low_ptr, &size) != 0) return null;
+    const low = @intFromPtr(low_ptr orelse return null);
+    return .{ .low = low, .top = low +| size };
+}
+
 /// Bytes between `sp` and the low end of the current downward-growing native stack. Returns null when the platform does not expose this information.
 pub fn availableBelow(sp: usize) ?usize {
     switch (builtin.os.tag) {
@@ -28,21 +53,19 @@ pub fn availableBelow(sp: usize) ?usize {
             return if (sp >= low and sp <= top) sp - low else null;
         },
         .linux => {
-            const c = struct {
-                extern "c" fn pthread_self() std.c.pthread_t;
-                extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
-                extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
-                extern "c" fn pthread_attr_destroy(*std.c.pthread_attr_t) c_int;
-            };
-            var attr: std.c.pthread_attr_t = undefined;
-            if (c.pthread_getattr_np(c.pthread_self(), &attr) != 0) return null;
-            defer _ = c.pthread_attr_destroy(&attr);
-            var low_ptr: ?*anyopaque = null;
-            var size: usize = 0;
-            if (c.pthread_attr_getstack(&attr, &low_ptr, &size) != 0) return null;
-            const low = @intFromPtr(low_ptr orelse return null);
-            const top = low +| size;
-            return if (sp >= low and sp <= top) sp - low else null;
+            // pthread_getattr_np reads /proc on Linux (~10 µs here). A thread's
+            // stack mapping does not move while the thread is alive, and a
+            // downward-growing main stack only extends the low end. Cache the
+            // bounds per thread and re-query only when `sp` is outside them, so
+            // repeated outermost JS entries do not pay the proc walk. An
+            // underestimate of available space is conservative: it can only
+            // shrink the VM budget.
+            if (linux_stack_bounds) |b| {
+                if (sp >= b.low and sp <= b.top) return sp - b.low;
+            }
+            const bounds = queryLinuxStackBounds() orelse return null;
+            linux_stack_bounds = bounds;
+            return if (sp >= bounds.low and sp <= bounds.top) sp - bounds.low else null;
         },
         .windows => {
             const kernel32 = struct {
