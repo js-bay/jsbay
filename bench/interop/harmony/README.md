@@ -1,20 +1,5 @@
 # Harmony device benchmark entry
 
-`ArkTSInteropBenchmark.ets` is a device-facing entry point. Call
-`runArkTSInteropBenchmark` on the Worker that owns `Engine`, passing a
-monotonic nanosecond clock supplied by the application. It deliberately does
-not write the host JSON schema and must not be labelled as a host result.
+`ArkTSInteropBenchmark.ets` exposes `runArkTSInteropBenchmark` for device runs. Call it on the Worker that owns `Engine` and pass a monotonic clock in nanoseconds. It returns five measurements without writing the host JSON schema; label them as device results, not host results. When storing them, the harness must record the device model, OS, SDK/build version, backend, and clock implementation.
 
-The return value contains the five public-facade workloads. A device harness
-adds device model, OS, SDK/build version, backend, and clock implementation to
-its own result record. The device must use one Engine-owner Worker for the
-whole call. `make benchmark-interop RUNNER=harmony_arkts_check` only checks
-the entry with the configured OpenHarmony SDK compiler; it does not measure a
-device. It requires an internally matching DevEco toolchain supplied through
-`DEVECO_SDK_HOME`, `OHPM`, `HVIGORW`, and `NODE_PATH`, plus an OpenHarmony
-archive in `JSBAY_HARMONY_ARCHIVE`. `HVIGORW` is the matching Hvigor
-entry point (the official executable wrapper or its JavaScript entry). For an API 12 SDK the check uses its temporary
-`5.0.0(12)` target variant by default; set `HARMONY_TARGET_SDK_VERSION` to
-select another installed target. The check builds with a temporary benchmark
-fixture, removes it before the final HAR package, and never treats
-TypeScript-only checking as ArkTS validation.
+`make benchmark-interop RUNNER=harmony_arkts_check` compiles the entry with the configured OpenHarmony SDK; it does not run a device benchmark. It requires a matching DevEco toolchain through `DEVECO_SDK_HOME`, `OHPM`, `HVIGORW`, and `NODE_PATH`, plus an OpenHarmony archive in `JSBAY_HARMONY_ARCHIVE`. `HVIGORW` must select the matching Hvigor wrapper or JavaScript entry. For API 12, the check defaults to the temporary `5.0.0(12)` target variant; set `HARMONY_TARGET_SDK_VERSION` to use another installed target. The check builds a temporary benchmark fixture, removes it before packaging the HAR, and invokes the ArkTS compiler.

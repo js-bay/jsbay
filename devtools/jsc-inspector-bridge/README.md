@@ -7,7 +7,7 @@ The bridge runs outside the inspected process. The target only has to enable the
 ## Status
 
 - iOS Simulator: supported. The bridge reads `RWI_LISTEN_SOCKET` from the booted simulator and attaches over the relay socket.
-- macOS: not supported by this transport. The relay is reached through XPC mach services instead of a socket, and both `com.apple.webinspector` and `com.apple.webinspector.debugger` interrupt connections from processes without the private Web Inspector entitlement. Use Safari Web Inspector on macOS.
+- macOS: this transport is unavailable; see [macOS](#macos) for the relay limitation. Use Safari Web Inspector instead.
 - iOS device: supported through a forwarder. A device exposes the relay as the lockdown service `com.apple.webinspector`, or as `com.apple.webinspector.shim.remote` over remote service discovery, instead of a socket. Open that service and pipe it to a loopback TCP port, then attach with `--socket tcp://host:port`. The inspected application must be running in the foreground on an unlocked device; a locked or backgrounded application still appears in the relay application list but reports no JavaScript target, and the bridge then fails with a discovery error.
 - Only one target per bridge process. The first JavaScript target of the selected application is used.
 - A client is detached when the inspected application exits: the relay reports the disconnect, the bridge closes every CDP session, and the process ends. Reconnect a client after the target has a JavaScript context again.
@@ -102,6 +102,4 @@ These come from the JSC target and its relay protocol rather than from the bridg
 zig build test
 ```
 
-`zig build test` covers the binary plist codec, the relay UUID format, and the bridge state machine. The bridge tests pair a scripted relay with a recording frontend, so session lifecycle, reply routing, injected command ids, and merged scope properties run without a simulator. Tests that need a real target live in `tests/apple-sdk/run-jsc-bridge-sim.sh` and `tests/inspector/e2e.cjs`.
-
-End-to-end checks against a simulator target live in `tests/apple-sdk/run-jsc-bridge-sim.sh` in the repository root. The script starts the demo and the bridge, runs the CDP debugger flow of `tests/inspector/e2e.cjs`, and skips the steps that describe behavior JSC cannot produce.
+`zig build test` covers the binary plist codec, relay UUID format, and bridge state machine using a scripted relay and recording frontend. Simulator end-to-end tests run through `tests/apple-sdk/run-jsc-bridge-sim.sh` and `tests/inspector/e2e.cjs`; the script skips debugger steps that JSC cannot support.

@@ -4,11 +4,11 @@ JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, and J
 
 ## Package boundaries
 
-The root package uses nine repository-local packages: `libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/hyper_box`, `libs/cmph`, and `libs/simd_utf`. The public Zig module exposes the `cmph` and `simd_utf` utilities. The `test-packages` build target runs the local package suites and a separate harness for the external `state_tcas` dependency. `inspector_transport` depends on `inspector`, and `bytecode_cache` and `commonjs` have no JavaScript-engine dependency. The package READMEs describe their generic APIs and standalone usage.
+The root package uses ten repository-local packages: `libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/hyper_box`, `libs/cmph`, `libs/simd_utf`, and `libs/debug_gate`. The public Zig module exposes the `cmph` and `simd_utf` utilities. The `test-packages` build target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency. `inspector_transport` depends on `inspector`, and `bytecode_cache` and `commonjs` have no JavaScript-engine dependency. Package READMEs describe generic APIs and standalone usage where available.
 
 `libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `libs/inspector_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
 
-`libs/commonjs` owns canonical IDs, loading transactions, cyclic partial exports, instance caching and cache-reference release through narrow loader/execution/reference operations. `src/script/cjs/` owns actual VM wrapper execution, per-module require closures, native registration, bytecode policy, admission and teardown timing. It does not pass an engine-wide Host/backend/instance map into the package. See [the standalone contract](../libs/commonjs/readme.md). The package is repository-local, not an external registry release.
+`libs/commonjs` manages canonical IDs, loading transactions, cyclic partial exports, instance caching, and cache-reference release through loader, execution, and reference callbacks. `src/script/cjs/` handles VM wrapper execution, per-module `require` closures, native registration, bytecode policy, admission, and teardown timing. The package has no engine-wide Host, backend, or instance map. See the [standalone contract](../libs/commonjs/readme.md). It is maintained in this repository and is not published separately.
 
 ## Runtime model
 

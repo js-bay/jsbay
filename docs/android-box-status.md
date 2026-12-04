@@ -1,6 +1,6 @@
 # Android Escargot / Hermes support
 
-Current constraints and reproducible verify steps for Escargot and Hermes on Android x86_64 (NDK r27c, AVD `jsbay_api34`). Not a production packaging guide.
+Build constraints and smoke-test steps for Escargot and Hermes on Android x86_64 (NDK r27c, AVD `jsbay_api34`). Production packaging is outside this guide's scope.
 
 ## Toolchain
 

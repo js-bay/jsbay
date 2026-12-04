@@ -1,6 +1,6 @@
 # Upstream known issues (do not patch vendor/)
 
-**Policy:** if a defect lives in QuickJS or QuickJS-NG, document it here and leave `vendor/` alone. Attribute carefully; prefer linking an upstream issue when one exists.
+If a defect comes from QuickJS or QuickJS-NG, record it here and leave `vendor/` unchanged. Link the upstream issue when one exists.
 
 ## NG-1 — OOM path retains one extra atom (`malloc_count` +1)
 

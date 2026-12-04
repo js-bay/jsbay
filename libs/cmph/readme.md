@@ -1,15 +1,6 @@
 # CMPH (Comptime Minimal Perfect Hash)
 
-A zero-allocation, branchless compile-time minimal perfect hash generator in Zig.
-
-Given a static dictionary of string keys at compile time, `cmph` searches for a collision-free seed and bakes a compact O(1) lookup table directly into the binary. At runtime, resolving a string into an index takes integer hashing and a single array lookup without heap allocations.
-
-## Features
-
-- **Zero Collisions**: Guaranteed 1-to-1 mapping for all dictionary keys found at compile time.
-- **Zero Allocations**: Evaluates entirely at compile time; runtime lookups require no dynamic memory.
-- **Branchless Lookup**: Computes hash slot in integer arithmetic without strcmp cascades.
-- **Compact Footprint**: Minimal table sizing fitting comfortably within L1 cache lines.
+`ComptimeMinimalPerfectHash` builds a lookup table for a fixed set of string keys during compilation. `match` hashes an input, checks the candidate key, and returns its index or `null`. The generated lookup does not allocate at runtime.
 
 ## Usage
 

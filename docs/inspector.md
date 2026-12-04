@@ -124,4 +124,4 @@ node scripts/generate-cdp-protocol.mjs --source-root PROTOCOL_JSON_DIRECTORY
 node scripts/generate-cdp-protocol.mjs --source-root PROTOCOL_JSON_DIRECTORY --check
 ```
 
-The input directory must contain `js_protocol.json` and `browser_protocol.json`. `--fetch` retrieves pinned sources explicitly; an offline check requires `--source-root`. Do not keep another handwritten command inventory. Engine CDP integration tests, discovery tests, and Inspector package tests define behavior; passing one backend or protocol test does not prove compatibility with every DevTools frontend.
+The input directory must contain `js_protocol.json` and `browser_protocol.json`. `--fetch` retrieves the pinned sources; offline checks use `--source-root`. Do not maintain a separate handwritten command inventory. Engine integration, discovery, and Inspector package tests define the supported behavior; a frontend may use commands those tests do not exercise.

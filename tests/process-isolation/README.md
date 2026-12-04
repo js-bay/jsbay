@@ -32,7 +32,7 @@ JSBAY_IOS_SIM_UDID=<booted-simulator-udid> \
   bash tests/apple-sdk/run-process-isolation-sim.sh
 ```
 
-Does **not** use `-Dapple-package` (incompatible with fault-injection by design).
+The simulator script omits `-Dapple-package`, which is incompatible with fault injection.
 
 ## Harmony device
 
@@ -61,6 +61,4 @@ bash tests/process-isolation/run-extreme-host.sh
 ./process_isolation_harness --storm-parallel 24
 ```
 
-Publish builds must leave `-Dfault-injection` OFF. Device extreme runners:
-`tests/android-sdk/run-extreme-device.sh`, `tests/apple-sdk/run-extreme-sim.sh`,
-`tests/harmony-sdk/run-extreme-hap.sh`.
+Device extreme runners are `tests/android-sdk/run-extreme-device.sh`, `tests/apple-sdk/run-extreme-sim.sh`, and `tests/harmony-sdk/run-extreme-hap.sh`.
