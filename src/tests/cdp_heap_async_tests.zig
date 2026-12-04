@@ -176,7 +176,7 @@ test "cdp: getHeapUsage reports bytes the runtime is using" {
 }
 
 test "cdp: takeHeapSnapshot emits a chunk with object bytes" {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return;
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return else if (comptime !@import("build_options").heap_snapshot) return error.SkipZigTest;
     const alloc = testing.allocator;
     var session = try openSession(alloc, "cdp-heap-snap");
     defer session.deinit();
