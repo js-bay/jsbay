@@ -566,9 +566,8 @@ fn discoverStrictWithRetryInterval(client: anytype, application_name: []const u8
     diagnostic("_rpc_reportIdentifier:", "sent", diagnostic_started);
     const deadline = zev.monotonicMilliseconds() + timeout_ms;
     const snapshot_started = zev.monotonicMilliseconds();
-    var app_snapshot = (try requestApplicationSnapshotWithRetry(client, deadline, snapshot_started, retry_interval_ms)) orelse return error.DiscoveryTimeout;
-    diagnostic("_rpc_reportConnectedApplicationList:", "received", snapshot_started);
-
+    var saw_complete_snapshot = false;
+    var initial: ?StrictSelection = null;
     var applications: std.ArrayListUnmanaged(ApplicationCandidate) = .empty;
     defer {
         for (applications.items) |candidate| {
@@ -577,12 +576,32 @@ fn discoverStrictWithRetryInterval(client: anytype, application_name: []const u8
         }
         applications.deinit(client.allocator);
     }
+    while (initial == null) {
+        const selection: ?StrictSelection = blk: {
+            var app_snapshot = (try requestApplicationSnapshotWithRetry(client, deadline, snapshot_started, retry_interval_ms)) orelse {
+                return if (saw_complete_snapshot) error.NoTarget else error.DiscoveryTimeout;
+            };
+            defer app_snapshot.deinit(client.allocator);
+            saw_complete_snapshot = true;
+            diagnostic("_rpc_reportConnectedApplicationList:", "received", snapshot_started);
 
-    defer app_snapshot.deinit(client.allocator);
-    try collectApplications(client.allocator, &applications, app_snapshot.info, application_name);
-    if (applications.items.len == 0) return error.NoTarget;
+            for (applications.items) |candidate| {
+                client.allocator.free(candidate.id);
+                client.allocator.free(candidate.name);
+            }
+            applications.clearRetainingCapacity();
 
-    const initial = (try scanStrictTargets(client, applications.items, target_name, deadline)) orelse return error.NoTarget;
+            try collectApplications(client.allocator, &applications, app_snapshot.info, application_name);
+            if (applications.items.len == 0) break :blk null;
+            break :blk try scanStrictTargets(client, applications.items, target_name, deadline);
+        };
+        if (selection) |found| {
+            initial = found;
+        } else if (!waitForDiscoveryRetry(client, deadline, retry_interval_ms)) {
+            return error.NoTarget;
+        }
+    }
+    const first = initial.?;
 
     try requestConnectedApplications(client);
     var refreshed_snapshot = (try waitForApplicationSnapshot(client, deadline)) orelse return error.DiscoveryTimeout;
@@ -590,14 +609,14 @@ fn discoverStrictWithRetryInterval(client: anytype, application_name: []const u8
     if (!try sameApplications(client.allocator, refreshed_snapshot.info, applications.items, application_name)) return error.DiscoveryFailed;
 
     const refreshed = (try scanStrictTargets(client, applications.items, target_name, deadline)) orelse return error.DiscoveryFailed;
-    if (!sameTarget(initial, refreshed)) return error.DiscoveryFailed;
+    if (!sameTarget(first, refreshed)) return error.DiscoveryFailed;
 
     try requestConnectedApplications(client);
     var final_snapshot = (try waitForApplicationSnapshot(client, deadline)) orelse return error.DiscoveryTimeout;
     defer final_snapshot.deinit(client.allocator);
     if (!try sameApplications(client.allocator, final_snapshot.info, applications.items, application_name)) return error.DiscoveryFailed;
 
-    const found = initial;
+    const found = first;
     var application: ?[]u8 = try client.allocator.dupe(u8, found.app.id);
     errdefer if (application) |value| client.allocator.free(value);
     var application_name_copy: ?[]u8 = try client.allocator.dupe(u8, found.app.name);
@@ -788,6 +807,15 @@ fn requestApplicationSnapshotWithRetry(client: anytype, deadline: u64, diagnosti
     }
 }
 
+fn waitForDiscoveryRetry(client: anytype, deadline: u64, retry_interval_ms: u64) bool {
+    if (client.isClosed()) return false;
+    const now = zev.monotonicMilliseconds();
+    if (now >= deadline) return false;
+    const wait_ms = @min(@max(retry_interval_ms, 1), deadline - now);
+    zev.sleepMilliseconds(@intCast(wait_ms));
+    return !client.isClosed() and zev.monotonicMilliseconds() < deadline;
+}
+
 fn processId(identifier: []const u8) u64 {
     if (!std.mem.startsWith(u8, identifier, "PID:")) return 0;
     return std.fmt.parseInt(u64, identifier[4..], 10) catch 0;
@@ -931,7 +959,7 @@ const FakeRelay = struct {
     strict_request_responses: bool = false,
     last_response_sent_count: usize = 0,
     attach_count: usize = 0,
-    sent: [16]FakeSent = undefined,
+    sent: [256]FakeSent = undefined,
     sent_count: usize = 0,
     closed: bool = false,
     simulate_wait: bool = false,
@@ -1113,6 +1141,85 @@ test "strict discovery retries a missing initial snapshot and accepts a later re
     try std.testing.expectEqual(@as(i64, 7), target.page);
 }
 
+test "strict discovery retries an empty application snapshot before returning no target" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const no_apps = try appSnapshot(allocator, &.{});
+    const apps = [_]plist.Entry{try appRecord(allocator, "PID:41", "demo")};
+    const pages = [_]plist.Entry{try jsPage(allocator, "7", "shared")};
+    const snapshot = try appSnapshot(allocator, &apps);
+    const events = [_]FakeEvent{
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = no_apps, .respond_to_selector = "_rpc_getConnectedApplications:" },
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+        .{ .name = "_rpc_applicationSentListing:", .info = try listingInfo(allocator, "PID:41", .{ .dict = &pages }), .respond_to_selector = "_rpc_forwardGetListing:", .respond_to_application = "PID:41" },
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+        .{ .name = "_rpc_applicationSentListing:", .info = try listingInfo(allocator, "PID:41", .{ .dict = &pages }), .respond_to_selector = "_rpc_forwardGetListing:", .respond_to_application = "PID:41" },
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+    };
+    var relay = FakeRelay{ .allocator = std.testing.allocator, .events = &events, .strict_request_responses = true };
+    var target = try attachStrictWithRetryInterval(&relay, "demo", "shared", 100, 1);
+    defer target.deinit(relay.allocator);
+    try std.testing.expectEqualStrings("PID:41", target.application);
+    try std.testing.expectEqual(@as(i64, 7), target.page);
+    try std.testing.expectEqual(@as(usize, 1), relay.attach_count);
+    try std.testing.expectEqual(@as(usize, 4), countSentSelector(&relay, "_rpc_getConnectedApplications:"));
+}
+
+test "strict discovery retries an empty target listing until the target appears" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const apps = [_]plist.Entry{try appRecord(allocator, "PID:41", "demo")};
+    const snapshot = try appSnapshot(allocator, &apps);
+    const empty_listing = try listingInfo(allocator, "PID:41", .{ .dict = &.{} });
+    const pages = [_]plist.Entry{try jsPage(allocator, "7", "shared")};
+    const listing = try listingInfo(allocator, "PID:41", .{ .dict = &pages });
+    const events = [_]FakeEvent{
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+        .{ .name = "_rpc_applicationSentListing:", .info = empty_listing, .respond_to_selector = "_rpc_forwardGetListing:", .respond_to_application = "PID:41" },
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+        .{ .name = "_rpc_applicationSentListing:", .info = listing, .respond_to_selector = "_rpc_forwardGetListing:", .respond_to_application = "PID:41" },
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+        .{ .name = "_rpc_applicationSentListing:", .info = listing, .respond_to_selector = "_rpc_forwardGetListing:", .respond_to_application = "PID:41" },
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+    };
+    var relay = FakeRelay{ .allocator = std.testing.allocator, .events = &events, .strict_request_responses = true };
+    var target = try attachStrictWithRetryInterval(&relay, "demo", "shared", 100, 1);
+    defer target.deinit(relay.allocator);
+    try std.testing.expectEqualStrings("PID:41", target.application);
+    try std.testing.expectEqual(@as(i64, 7), target.page);
+    try std.testing.expectEqual(@as(usize, 1), relay.attach_count);
+    try std.testing.expectEqual(@as(usize, 4), countSentSelector(&relay, "_rpc_getConnectedApplications:"));
+}
+
+test "strict discovery times out without retrying an unanswered listing request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const apps = [_]plist.Entry{try appRecord(allocator, "PID:41", "demo")};
+    const snapshot = try appSnapshot(allocator, &apps);
+    const pages = [_]plist.Entry{try jsPage(allocator, "7", "shared")};
+    const listing = try listingInfo(allocator, "PID:41", .{ .dict = &pages });
+    const events = [_]FakeEvent{
+        .{ .name = "_rpc_reportConnectedApplicationList:", .info = snapshot, .respond_to_selector = "_rpc_getConnectedApplications:" },
+        .{ .name = "_rpc_applicationSentListing:", .info = listing, .asynchronous_after_selector = "_rpc_forwardGetListing:", .respond_to_application = "PID:41", .respond_after_selector_count = 2 },
+    };
+    var relay = FakeRelay{ .allocator = std.testing.allocator, .events = &events, .strict_request_responses = true, .simulate_wait = true };
+    if (attachStrictWithRetryInterval(&relay, "demo", "shared", 30, 5)) |target_value| {
+        var target = target_value;
+        target.deinit(relay.allocator);
+        return error.ExpectedStrictTimeout;
+    } else |err| {
+        try std.testing.expectEqual(error.DiscoveryTimeout, err);
+    }
+    try std.testing.expectEqual(@as(usize, 0), relay.attach_count);
+    try std.testing.expectEqual(@as(usize, 1), countSentSelector(&relay, "_rpc_forwardGetListing:"));
+    for (relay.sent[0..relay.sent_count]) |sent| {
+        try std.testing.expect(!std.mem.eql(u8, sent.selector, "_rpc_forwardSocketSetup:"));
+    }
+}
+
 test "strict discovery stops before querying a closed relay" {
     var relay = FakeRelay{ .allocator = std.testing.allocator, .events = &.{}, .closed = true };
     try expectStrictFailure(&relay, error.DiscoveryTimeout);
@@ -1216,7 +1323,8 @@ fn jsPage(allocator: Allocator, id: []const u8, title: []const u8) !plist.Entry 
 }
 
 fn expectStrictFailure(relay: *FakeRelay, expected: anyerror) !void {
-    if (attachStrictWith(relay, "demo", "shared", 100)) |target_value| {
+    relay.simulate_wait = true;
+    if (attachStrictWithRetryInterval(relay, "demo", "shared", 100, 5)) |target_value| {
         var target = target_value;
         target.deinit(relay.allocator);
         return error.ExpectedStrictFailure;
@@ -1230,6 +1338,7 @@ fn expectStrictFailure(relay: *FakeRelay, expected: anyerror) !void {
 }
 
 fn expectStrictDiscoveryFailure(relay: *FakeRelay, expected: anyerror, timeout_ms: u64) !void {
+    relay.simulate_wait = true;
     if (discoverStrictWithRetryInterval(relay, "demo", "shared", timeout_ms, 5)) |target_value| {
         var target = target_value;
         target.deinit(relay.allocator);
@@ -1335,7 +1444,7 @@ test "strict discovery rejects empty listings and listing timeouts" {
     try expectStrictFailure(&empty_relay, error.NoTarget);
 
     const timeout_events = [_]FakeEvent{.{ .name = "_rpc_reportConnectedApplicationList:", .info = try appSnapshot(allocator, &apps) }};
-    var timeout_relay = FakeRelay{ .allocator = std.testing.allocator, .events = &timeout_events };
+    var timeout_relay = FakeRelay{ .allocator = std.testing.allocator, .events = &timeout_events, .simulate_wait = true };
     try expectStrictFailure(&timeout_relay, error.DiscoveryTimeout);
 }
 
@@ -1373,7 +1482,12 @@ test "strict discovery-only fails closed for no target, ambiguity, malformed dat
     const apps = [_]plist.Entry{try appRecord(allocator, "PID:41", "other")};
     const no_target_events = [_]FakeEvent{.{ .name = "_rpc_reportConnectedApplicationList:", .info = try appSnapshot(allocator, &apps) }};
     var no_target_relay = FakeRelay{ .allocator = std.testing.allocator, .events = &no_target_events };
+    const no_target_started = zev.monotonicMilliseconds();
     try expectStrictDiscoveryFailure(&no_target_relay, error.NoTarget, 20);
+    const no_target_elapsed = zev.monotonicMilliseconds() - no_target_started;
+    try std.testing.expect(no_target_elapsed >= 15);
+    try std.testing.expect(no_target_elapsed < 100);
+    try std.testing.expect(countSentSelector(&no_target_relay, "_rpc_getConnectedApplications:") > 1);
 
     const matching_apps = [_]plist.Entry{try appRecord(allocator, "PID:41", "demo")};
     const duplicate_pages = [_]plist.Entry{ try jsPage(allocator, "1", "shared"), try jsPage(allocator, "2", "shared") };
