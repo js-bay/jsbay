@@ -237,9 +237,13 @@ pub const Bridge = struct {
         kind: MethodKind = .other,
         merge_id: u64 = 0,
         breakpoint_key: ?u64 = null,
+        /// Owned by this pending request so session cleanup cannot invalidate the reply handler's script id.
+        breakpoint_script_id: ?[]u8 = null,
         /// Commands the bridge issues on a client's behalf. Their replies belong to no client.
         internal: bool = false,
     };
+
+    const BreakpointReplayState = enum { pending, resolved };
 
     const UrlBreakpoint = struct {
         key: u64,
@@ -249,7 +253,7 @@ pub const Bridge = struct {
         params_json: []u8,
         canonical_id: ?[]u8 = null,
         aliases: std.ArrayListUnmanaged([]u8) = .empty,
-        scripts: std.StringHashMapUnmanaged(void) = .empty,
+        scripts: std.StringHashMapUnmanaged(BreakpointReplayState) = .empty,
         pending_scripts: std.StringHashMapUnmanaged([]u8) = .empty,
         active: bool = true,
         ready: bool = false,
@@ -359,6 +363,8 @@ pub const Bridge = struct {
             }
         }
         self.merges.deinit(self.allocator);
+        var pending_iterator = self.pending.iterator();
+        while (pending_iterator.next()) |entry| self.freePending(entry.value_ptr.*);
         self.pending.deinit(self.allocator);
         for (self.url_breakpoints.items) |breakpoint| self.freeUrlBreakpoint(breakpoint);
         self.url_breakpoints.deinit(self.allocator);
@@ -590,7 +596,7 @@ pub const Bridge = struct {
             return;
         }
         self.recovery = null;
-        _ = self.pending.remove(recovery.relay_id);
+        self.removePendingLocked(recovery.relay_id);
         var removed = false;
         var detach_sent = false;
         for (self.sessions.items, 0..) |session, index| {
@@ -669,29 +675,21 @@ pub const Bridge = struct {
     /// Drops the requests and merges that a closed session will never collect. Caller holds `mutex`.
     fn dropSessionState(self: *Bridge, id: transport.SessionId) void {
         if (self.recovery) |recovery| if (recovery.session == id) {
-            _ = self.pending.remove(recovery.relay_id);
+            self.removePendingLocked(recovery.relay_id);
             self.recovery = null;
         };
-        var pending_ids: std.ArrayListUnmanaged(u64) = .empty;
-        defer pending_ids.deinit(self.allocator);
         var pending_iterator = self.pending.iterator();
         while (pending_iterator.next()) |entry| {
             if (entry.value_ptr.session != id) continue;
             if (entry.value_ptr.internal and entry.value_ptr.breakpoint_key == null) continue;
-            pending_ids.append(self.allocator, entry.key_ptr.*) catch {};
+            self.removePendingEntryLocked(entry.key_ptr, entry.value_ptr);
         }
-        for (pending_ids.items) |key| _ = self.pending.remove(key);
 
-        var merge_ids: std.ArrayListUnmanaged(u64) = .empty;
-        defer merge_ids.deinit(self.allocator);
         var merge_iterator = self.merges.iterator();
         while (merge_iterator.next()) |entry| {
-            if (entry.value_ptr.session == id) merge_ids.append(self.allocator, entry.key_ptr.*) catch {};
-        }
-        for (merge_ids.items) |key| {
-            if (self.merges.fetchRemove(key)) |removed| {
-                for (removed.value.parts) |slot| if (slot) |owned| self.allocator.free(owned);
-            }
+            if (entry.value_ptr.session != id) continue;
+            for (entry.value_ptr.parts) |slot| if (slot) |owned| self.allocator.free(owned);
+            self.merges.removeByPtr(entry.key_ptr);
         }
         var i: usize = 0;
         while (i < self.url_breakpoints.items.len) {
@@ -842,16 +840,35 @@ pub const Bridge = struct {
         total.* += bytes;
     }
 
-    fn registerBreakpointReplayLocked(self: *Bridge, session: transport.SessionId, key: u64) u64 {
+    fn registerBreakpointReplayLocked(self: *Bridge, session: transport.SessionId, key: u64, script_id: []const u8) u64 {
         const relay_id = self.next_id;
         self.next_id += 1;
+        const owned_script_id = self.allocator.dupe(u8, script_id) catch return 0;
         self.pending.put(self.allocator, relay_id, .{
             .session = session,
             .kind = .breakpoint_replay,
             .breakpoint_key = key,
+            .breakpoint_script_id = owned_script_id,
             .internal = true,
-        }) catch return 0;
+        }) catch {
+            self.allocator.free(owned_script_id);
+            return 0;
+        };
         return relay_id;
+    }
+
+    fn removePendingLocked(self: *Bridge, relay_id: u64) void {
+        const removed = self.pending.fetchRemove(relay_id) orelse return;
+        if (removed.value.breakpoint_script_id) |script_id| self.allocator.free(script_id);
+    }
+
+    fn removePendingEntryLocked(self: *Bridge, key: *u64, pending: *Pending) void {
+        self.freePending(pending.*);
+        self.pending.removeByPtr(key);
+    }
+
+    fn freePending(self: *Bridge, pending: Pending) void {
+        if (pending.breakpoint_script_id) |script_id| self.allocator.free(script_id);
     }
 
     fn findBreakpointLocked(self: *Bridge, key: u64) ?*UrlBreakpoint {
@@ -1099,6 +1116,20 @@ pub const Bridge = struct {
         return false;
     }
 
+    /// A pause at a known breakpoint proves that replay for this exact script took effect, even if its replay reply later reports an error.
+    fn markBreakpointReplayResolved(self: *Bridge, script_id: []const u8, ids: []const std.json.Value) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.url_breakpoints.items) |*breakpoint| {
+            const state = breakpoint.scripts.getPtr(script_id) orelse continue;
+            for (ids) |id| {
+                if (id != .string or !self.breakpointHasAliasLocked(breakpoint, id.string)) continue;
+                state.* = .resolved;
+                break;
+            }
+        }
+    }
+
     fn injectBreakpointRemove(self: *Bridge, session: transport.SessionId, key: u64, breakpoint_id: []const u8, allocator: Allocator) void {
         self.frontend_mutex.lock();
         defer self.frontend_mutex.unlock();
@@ -1166,7 +1197,8 @@ pub const Bridge = struct {
             return;
         }
         breakpoint.pending += 1;
-        const relay_id = self.registerBreakpointReplayLocked(breakpoint.session, key);
+        if (!seen.found_existing) seen.value_ptr.* = .pending;
+        const relay_id = self.registerBreakpointReplayLocked(breakpoint.session, key, seen.key_ptr.*);
         if (relay_id == 0) {
             breakpoint.pending -= 1;
             const removed = breakpoint.scripts.fetchRemove(script_id) orelse unreachable;
@@ -1176,7 +1208,7 @@ pub const Bridge = struct {
             return;
         }
         const params_json = self.allocator.dupe(u8, breakpoint.params_json) catch {
-            _ = self.pending.remove(relay_id);
+            self.removePendingLocked(relay_id);
             breakpoint.pending -= 1;
             self.dropBreakpointIfSettledLocked(key);
             self.mutex.unlock();
@@ -1198,7 +1230,7 @@ pub const Bridge = struct {
 
     fn finishBreakpointReplayFailure(self: *Bridge, key: u64, relay_id: u64) void {
         self.mutex.lock();
-        _ = self.pending.remove(relay_id);
+        self.removePendingLocked(relay_id);
         if (self.findBreakpointLocked(key)) |breakpoint| {
             if (breakpoint.pending > 0) breakpoint.pending -= 1;
             self.dropBreakpointIfSettledLocked(key);
@@ -1298,7 +1330,7 @@ pub const Bridge = struct {
         for (replay_all.items) |script| self.queueBreakpointReplay(key, script.id, script.url, allocator);
     }
 
-    fn handleBreakpointReplayReply(self: *Bridge, key: u64, object: std.json.ObjectMap, allocator: Allocator) void {
+    fn handleBreakpointReplayReply(self: *Bridge, key: u64, script_id: ?[]const u8, object: std.json.ObjectMap, allocator: Allocator) void {
         var remove_id: ?[]u8 = null;
         var resolved_id: ?[]u8 = null;
         var state_failure_session: ?transport.SessionId = null;
@@ -1310,7 +1342,8 @@ pub const Bridge = struct {
             return;
         };
         if (breakpoint.pending > 0) breakpoint.pending -= 1;
-        if (breakpoint.active and object.get("error") != null) {
+        const already_resolved = if (script_id) |id| breakpoint.scripts.get(id) == .resolved else false;
+        if (breakpoint.active and !already_resolved and object.get("error") != null) {
             replay_failure_session = breakpoint.session;
         }
         if (object.get("result")) |result| {
@@ -1318,6 +1351,9 @@ pub const Bridge = struct {
                 if (result.object.get("breakpointId")) |id| {
                     if (id == .string) {
                         replay_succeeded = true;
+                        if (script_id) |resolved_script| {
+                            if (breakpoint.scripts.getPtr(resolved_script)) |state| state.* = .resolved;
+                        }
                         if (!self.addBreakpointAliasLocked(breakpoint, id.string) and !self.breakpointHasAliasLocked(breakpoint, id.string)) state_failure_session = breakpoint.session;
                         if (!breakpoint.active) {
                             remove_id = self.allocator.dupe(u8, id.string) catch null;
@@ -1329,7 +1365,7 @@ pub const Bridge = struct {
                 }
             }
         }
-        if (breakpoint.active and !replay_succeeded and replay_failure_session == null) {
+        if (breakpoint.active and !already_resolved and !replay_succeeded and replay_failure_session == null) {
             replay_failure_session = breakpoint.session;
         }
         const session = breakpoint.session;
@@ -1558,7 +1594,7 @@ pub const Bridge = struct {
             break;
         };
         if (!still_attached) {
-            _ = self.pending.remove(relay_id);
+            self.removePendingLocked(relay_id);
             if (breakpoint_key) |key| self.discardBreakpointLocked(key);
         }
         self.mutex.unlock();
@@ -1676,7 +1712,7 @@ pub const Bridge = struct {
 
     fn finishBreakpointRemoveFailure(self: *Bridge, key: u64, relay_id: u64) void {
         self.mutex.lock();
-        _ = self.pending.remove(relay_id);
+        self.removePendingLocked(relay_id);
         if (self.findBreakpointLocked(key)) |breakpoint| {
             if (breakpoint.remove_pending > 0) breakpoint.remove_pending -= 1;
             breakpoint.cleanup_failed = true;
@@ -1888,6 +1924,7 @@ pub const Bridge = struct {
             logDrop("relay reply for an unknown or already answered id");
             return;
         };
+        defer self.freePending(pending);
         if (pending.kind == .breakpoint_remove) {
             if (pending.breakpoint_key) |key| self.handleBreakpointRemoveReply(key, object);
             return;
@@ -1898,7 +1935,7 @@ pub const Bridge = struct {
         }
         if (pending.kind == .debugger_disable) self.handleDebuggerDisableReply(pending.session, object);
         if (pending.kind == .breakpoint_replay) {
-            if (pending.breakpoint_key) |key| self.handleBreakpointReplayReply(key, object, arena.allocator());
+            if (pending.breakpoint_key) |key| self.handleBreakpointReplayReply(key, pending.breakpoint_script_id, object, arena.allocator());
             return;
         }
         if (pending.internal) return;
@@ -1949,6 +1986,7 @@ pub const Bridge = struct {
             return;
         };
         self.mutex.unlock();
+        self.freePending(pending.value);
         self.replyResult(pending.value.session, .{ .integer = pending.value.client_id }, .empty);
     }
 
@@ -2418,6 +2456,15 @@ fn postProcessEvent(self: *Bridge, allocator: Allocator, object: std.json.Object
     if (params.getPtr("hitBreakpoints")) |hit_value| {
         if (hit_value.* == .array) {
             for (hit_value.array.items) |*breakpoint_id| self.canonicalizeBreakpointId(allocator, breakpoint_id);
+            if (params.get("callFrames")) |frames| {
+                if (frames == .array and frames.array.items.len > 0 and frames.array.items[0] == .object) {
+                    const location = frames.array.items[0].object.get("location") orelse std.json.Value{ .null = {} };
+                    if (location == .object) {
+                        const script_id = location.object.get("scriptId") orelse std.json.Value{ .null = {} };
+                        if (script_id == .string) self.markBreakpointReplayResolved(script_id.string, hit_value.array.items);
+                    }
+                }
+            }
         }
     }
     // CDP has a fixed scope type enumeration; the relay uses its own lexical scope names.

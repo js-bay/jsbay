@@ -260,7 +260,10 @@ pub const Harness = struct {
     bridge: *cdp.Bridge,
 
     pub fn create(allocator: Allocator) !Harness {
-        const durable = std.testing.allocator;
+        return createWithDurable(allocator, std.testing.allocator);
+    }
+
+    pub fn createWithDurable(allocator: Allocator, durable: Allocator) !Harness {
         const relay = try durable.create(FakeRelay);
         errdefer durable.destroy(relay);
         relay.* = .{ .allocator = durable };
@@ -394,6 +397,26 @@ test "closing a session drops its pending requests and merges" {
 
     try std.testing.expectEqual(@as(usize, 0), harness.pendingCount());
     try std.testing.expectEqual(@as(usize, 0), harness.mergeCount());
+}
+
+test "closing a session removes pending requests when allocations are exhausted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var harness = try Harness.createWithDurable(arena.allocator(), failing.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":0}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":1}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.pendingCount());
+
+    failing.fail_index = failing.alloc_index;
+    harness.bridge.closeSession(1);
+
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), harness.pendingCount());
+    failing.fail_index = std.math.maxInt(usize);
 }
 
 test "explicit detach sends the relay close before replying and avoids a duplicate on socket close" {
@@ -824,6 +847,120 @@ test "replayed URL breakpoint ids map to the client id and remove every relay id
     }
     try std.testing.expect(resolved_client_id);
     try std.testing.expect(paused_client_id);
+}
+
+test "a hit proves a pending URL breakpoint replay is already resolved" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":0}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":1}}");
+
+    // WebKit can report the breakpoint pause before its replay reply. Once the
+    // pause identifies the breakpoint, an error for the redundant replay must
+    // not tear down the debugger session.
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"other\",\"data\":{\"breakpointId\":\"bp-client\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":0,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-client\"]}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.evaluateOnCallFrame\",\"params\":{\"callFrameId\":\"frame-1\",\"expression\":\"1+1\"}}");
+    try harness.replyTo(2, "{\"result\":{\"result\":{\"type\":\"number\",\"value\":2}}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.resume\"}");
+    harness.bridge.deliver("{\"method\":\"Debugger.resumed\"}");
+
+    // The relay can answer the script replay after the user already resumed.
+    try harness.replyTo(1, "{\"error\":{\"code\":-32000,\"message\":\"replay rejected after target paused\"}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.frontend.closed.items.len);
+    const commands = try harness.relay.commands(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 4), commands.items.len);
+    try std.testing.expectEqualStrings("Debugger.evaluateOnCallFrame", (try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[2], .{})).value.object.get("method").?.string);
+    try std.testing.expectEqualStrings("Debugger.resume", (try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[3], .{})).value.object.get("method").?.string);
+    harness.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    try harness.replyTo(4, "{\"result\":{}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.frontend.closed.items.len);
+}
+
+test "a hit only satisfies the matching breakpoint replay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":0}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":0,\"condition\":\"other\"}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-one\",\"locations\":[]}}");
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-two\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":1}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"other\",\"data\":{\"breakpointId\":\"bp-one\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":0,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-one\"]}}");
+
+    try harness.replyTo(2, "{\"error\":{\"code\":-32000,\"message\":\"replay rejected after target paused\"}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.frontend.closed.items.len);
+    try std.testing.expectEqual(@as(usize, 4), (try harness.relay.commands(arena.allocator())).items.len);
+    try harness.replyTo(3, "{\"error\":{\"code\":-32000,\"message\":\"second breakpoint rejected\"}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    try std.testing.expectEqualStrings("Debugger.resume", (try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[4], .{})).value.object.get("method").?.string);
+}
+
+test "a pause only resolves a regex replay for its own script" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"urlRegex\":\"late-.*\\\\.js\",\"lineNumber\":0}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-regex\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"one\",\"url\":\"late-one.js\",\"endLine\":1}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"two\",\"url\":\"late-two.js\",\"endLine\":1}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"other\",\"data\":{\"breakpointId\":\"bp-regex\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"one\",\"lineNumber\":0,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-regex\"]}}");
+
+    try harness.replyTo(1, "{\"error\":{\"code\":-32000,\"message\":\"replay rejected for script one after a matching hit\"}}");
+    try std.testing.expectEqual(@as(usize, 3), (try harness.relay.commands(arena.allocator())).items.len);
+    try harness.replyTo(2, "{\"error\":{\"code\":-32000,\"message\":\"script two is not debuggable\"}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    try std.testing.expectEqualStrings("Debugger.resume", (try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[3], .{})).value.object.get("method").?.string);
+    try harness.replyTo(3, "{\"result\":{}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.frontend.closed.items.len);
+}
+
+test "a late replay reply after session close is discarded after state cleanup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":0}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":1}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    const replay = try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[1], .{});
+    const relay_id = replay.value.object.get("id").?.integer;
+
+    harness.bridge.closeSession(1);
+    const late_reply = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"error\":{{\"message\":\"late replay reply\"}}}}", .{relay_id});
+    harness.bridge.deliver(late_reply);
+    try std.testing.expectEqual(@as(usize, 0), harness.frontend.closed.items.len);
+    try std.testing.expectEqual(@as(usize, 1), harness.relay.countOf(.did_close));
+}
+
+test "a pause with an unmapped replay id does not satisfy a breakpoint replay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":0}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":1}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"other\",\"data\":{\"breakpointId\":\"bp-replay-unmapped\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":0,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-replay-unmapped\"]}}");
+    try harness.replyTo(1, "{\"error\":{\"code\":-32000,\"message\":\"replay rejected\"}}");
+
+    const commands = try harness.relay.commands(arena.allocator());
+    try std.testing.expectEqualStrings("Debugger.resume", (try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[2], .{})).value.object.get("method").?.string);
 }
 
 test "duplicate scriptParsed notifications only queue one breakpoint replay" {
