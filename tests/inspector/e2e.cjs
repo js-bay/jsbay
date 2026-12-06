@@ -797,6 +797,75 @@ async function main() {
       'debugger-enable'
     );
 
+    if (opts.nativeDebugger) {
+      await runStep(
+        'a URL breakpoint set before script parsing binds when the script arrives',
+        async () => {
+          const url = 'cdp-late-url-breakpoint.js';
+          let breakpointId;
+          let paused = false;
+          try {
+            disp.sendCommand(180, 'Debugger.setBreakpointByUrl', { url, lineNumber: 1 });
+            const configured = await disp.awaitReply(180, timeoutMs, 'late-url-breakpoint-set');
+            if (configured.error || typeof configured.result?.breakpointId !== 'string') {
+              throw new E2EError('late-url-breakpoint-set', JSON.stringify(configured));
+            }
+            breakpointId = configured.result.breakpointId;
+            if (configured.result.locations?.length !== 0) {
+              throw new E2EError('late-url-breakpoint-initial-locations', JSON.stringify(configured.result.locations));
+            }
+
+            const pauseEvent = disp.awaitEvent(message => message.method === 'Debugger.paused', timeoutMs, 'late-url-breakpoint-pause');
+            const source = [
+              'globalThis.__cdpLateUrlBreakpoint = function() {',
+              '  globalThis.__cdpLateUrlBreakpointValue = 42;',
+              '};',
+              '__cdpLateUrlBreakpoint();',
+              `//# sourceURL=${url}`,
+            ].join('\n');
+            disp.sendCommand(181, 'Runtime.evaluate', { expression: source });
+            const pause = await pauseEvent;
+            paused = true;
+            const frame = pause.params?.callFrames?.[0];
+            if (frame?.url !== url || frame.location?.lineNumber !== 1) {
+              throw new E2EError('late-url-breakpoint-location', JSON.stringify(pause));
+            }
+
+            const resumed = disp.awaitEvent(message => message.method === 'Debugger.resumed', timeoutMs, 'late-url-breakpoint-resumed');
+            disp.sendCommand(182, 'Debugger.resume', {});
+            const resumeReply = await disp.awaitReply(182, timeoutMs, 'late-url-breakpoint-resume-reply');
+            if (resumeReply.error) throw new E2EError('late-url-breakpoint-resume', JSON.stringify(resumeReply));
+            await resumed;
+            paused = false;
+            const evaluation = await disp.awaitReply(181, timeoutMs, 'late-url-breakpoint-evaluation');
+            if (evaluation.error) throw new E2EError('late-url-breakpoint-evaluation', JSON.stringify(evaluation));
+            disp.sendCommand(183, 'Runtime.evaluate', { expression: 'globalThis.__cdpLateUrlBreakpointValue' });
+            const value = await disp.awaitReply(183, timeoutMs, 'late-url-breakpoint-value');
+            if (value.error || value.result?.result?.value !== 42) {
+              throw new E2EError('late-url-breakpoint-value', JSON.stringify(value));
+            }
+            ok('a URL breakpoint registered before script parsing pauses in the later script');
+          } finally {
+            if (paused) {
+              try {
+                disp.sendCommand(184, 'Debugger.resume', {});
+                await disp.awaitReply(184, timeoutMs, 'late-url-breakpoint-cleanup-resume');
+              } catch (_) {
+              }
+            }
+            if (breakpointId) {
+              try {
+                disp.sendCommand(185, 'Debugger.removeBreakpoint', { breakpointId });
+                await disp.awaitReply(185, timeoutMs, 'late-url-breakpoint-cleanup-remove');
+              } catch (_) {
+              }
+            }
+          }
+        },
+        'late-url-breakpoint'
+      );
+    }
+
     if (!opts.nativeDebugger && !opts.lineBreakpoints) {
       await runStep(
         'exception pause preserves the application exception across debugger evaluation',
