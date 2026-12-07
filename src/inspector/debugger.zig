@@ -247,6 +247,7 @@ pub fn attach(instance_id: i32, runtime: *anyopaque) bool {
     if (binding.alive.load(.seq_cst) == 0) binding.break_requested.store(0, .seq_cst);
     binding.alive.store(1, .seq_cst);
     armExecution(binding);
+    syncLocationInstrumentationLocked(binding);
     return true;
 }
 
@@ -383,6 +384,9 @@ pub fn setBreakpointsActive(instance_id: i32, active: bool) void {
 pub fn setSkipAllPauses(instance_id: i32, skip: bool) void {
     const binding = lookup(instance_id) orelse return;
     binding.skip_all_pauses.store(if (skip) 1 else 0, .seq_cst);
+    binding.mutex.lock();
+    syncLocationInstrumentationLocked(binding);
+    binding.mutex.unlock();
 }
 
 pub fn setExceptionPause(instance_id: i32, mode: ExceptionPause) void {
@@ -421,6 +425,7 @@ pub fn requestPause(instance_id: i32) void {
         return;
     }
     binding.break_requested.store(1, .seq_cst);
+    syncLocationInstrumentationLocked(binding);
     if (comptime @import("build_options").inspector and backend.isQuickJsApiBackend(backend.active_backend)) {
         const qjs = @import("../backend.zig").ActiveEngineModule.c_api.qjs;
         if (binding.runtime) |rt| qjs.JS_RequestLocationCallback(@ptrCast(rt));
@@ -936,6 +941,7 @@ fn continueWith(instance_id: i32, mode: StepMode) void {
     binding.skip_seen_same = false;
     binding.skip_saw_deeper = false;
     refreshSteppingOrSkipPendingLocked(binding);
+    syncLocationInstrumentationLocked(binding);
     binding.mutex.unlock();
     binding.pause.store(0, .seq_cst);
 }
@@ -1276,6 +1282,57 @@ fn resolveBreakpoint(script: Script, bp: Breakpoint) ?struct { line: i32, column
     return .{ .line = bp.line, .column = column };
 }
 
+
+fn syncLocationInstrumentationLocked(binding: *Binding) void {
+    if (comptime backend.active_backend != .quickjs_ng) return;
+    if (comptime !@import("build_options").inspector) return;
+    const rt = binding.runtime orelse return;
+    const qjs = backend.ActiveEngineModule.c_api.qjs;
+    const alive = binding.alive.load(.seq_cst) != 0;
+    const skip = binding.skip_all_pauses.load(.seq_cst) != 0;
+    const pause = binding.break_requested.load(.seq_cst) != 0;
+    const step = binding.stepping_or_skip_pending.load(.seq_cst) != 0;
+    const exception_hold = binding.exception_hold.load(.seq_cst) != 0;
+    const bps = binding.breakpoints_active.load(.seq_cst) != 0 and binding.resolved_breakpoint_count.load(.seq_cst) != 0;
+    const hot = alive and !skip and (pause or step or exception_hold or bps);
+    const force_all = alive and !skip and (pause or step or exception_hold);
+    qjs.jsbay_qjs_set_location_instrumentation(@ptrCast(rt), @intFromBool(hot), @intFromBool(force_all));
+}
+
+fn publishBreakpointLinesLocked(binding: *Binding) void {
+    if (comptime backend.active_backend != .quickjs_ng) return;
+    if (comptime !@import("build_options").inspector) return;
+    const rt = binding.runtime orelse return;
+    const qjs = backend.ActiveEngineModule.c_api.qjs;
+    var lines: [64]c_int = undefined;
+    var count: usize = 0;
+    var mark_all = false;
+    if (binding.breakpoints_active.load(.seq_cst) != 0) {
+        for (binding.breakpoints.items) |bp| {
+            var any_resolved = false;
+            for (binding.journal.scripts.items) |script| {
+                if (bp.script_id != 0 and script.id != bp.script_id) continue;
+                if (!urlPatternMatch(bp, script.url)) continue;
+                const resolved = resolveBreakpoint(script, bp) orelse {
+                    if (!script.break_locations_collected or script.break_locations_truncated) mark_all = true;
+                    continue;
+                };
+                any_resolved = true;
+                if (count < lines.len) {
+                    lines[count] = resolved.line;
+                    count += 1;
+                } else mark_all = true;
+            }
+            if (!any_resolved) mark_all = true;
+        }
+    }
+    if (mark_all) {
+        qjs.jsbay_qjs_set_breakpoint_lines(@ptrCast(rt), null, -1);
+    } else {
+        qjs.jsbay_qjs_set_breakpoint_lines(@ptrCast(rt), &lines, @intCast(count));
+    }
+}
+
 fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
     var out_bp_mask: [4]u64 = undefined;
     var out_ret_mask: [4]u64 = undefined;
@@ -1295,6 +1352,8 @@ fn refreshResolvedBreakpointsLocked(binding: *Binding) void {
     }
     binding.has_unbound_fallback.store(if (res.has_unbound_fallback) 1 else 0, .seq_cst);
     binding.resolved_breakpoint_count.store(res.total_resolved, .seq_cst);
+    publishBreakpointLinesLocked(binding);
+    syncLocationInstrumentationLocked(binding);
 }
 
 fn columnOnLine(line_text: []const u8, requested: i32) ?i32 {
@@ -1394,6 +1453,37 @@ fn nativeBreakpointIsEligible(ctx: ?*anyopaque) bool {
     } else return true;
 }
 
+
+/// True when this source location is a resolved breakpoint. Used to skip URL
+/// copies and condition checks on location events that cannot pause while the
+/// debugger is running (no step, no pause request). Conservative: if a
+/// breakpoint cannot be resolved against a script, treat it as a possible hit.
+fn locationMatchesResolvedBreakpoint(binding: *Binding, raw_url: []const u8, line: i32, hook_column: i32, script_tag: u64) bool {
+    binding.mutex.lock();
+    defer binding.mutex.unlock();
+    if (binding.breakpoints_active.load(.seq_cst) == 0) return false;
+    const tagged_script = scriptByTagLocked(binding, script_tag);
+    const breakpoint_url = if (tagged_script) |script| script.url else raw_url;
+    for (binding.breakpoints.items) |bp| {
+        if (bp.script_id != 0) {
+            const live_id = if (tagged_script) |script| script.id else 0;
+            if (live_id != bp.script_id) continue;
+        }
+        if (!urlPatternMatch(bp, breakpoint_url)) continue;
+        if (tagged_script) |script| {
+            const resolved = resolveBreakpoint(script.*, bp) orelse {
+                // Locations unknown: do not skip, the later check may still pause.
+                if (!script.break_locations_collected or script.break_locations_truncated) return true;
+                continue;
+            };
+            if (resolved.line == line and resolved.column == hook_column) return true;
+        } else if (bp.line == line and bp.column == hook_column) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn locationTrampoline(
     ctx: ?*anyopaque,
     filename: [*c]const u8,
@@ -1412,6 +1502,10 @@ fn locationTrampoline(
     if (binding.alive.load(.seq_cst) == 0) return;
     if (!hasPendingLocationWork(binding)) return;
     const raw_url = if (filename == null) "" else std.mem.span(filename);
+    const hook_column_early: i32 = if (comptime backend.isEscargotBackend(backend.active_backend)) 0 else if (column > 0) column - 1 else 0;
+    if (binding.break_requested.load(.seq_cst) == 0 and binding.stepping_or_skip_pending.load(.seq_cst) == 0) {
+        if (!breakpoint_eligible or repeated or !locationMatchesResolvedBreakpoint(binding, raw_url, line, hook_column_early, script_tag)) return;
+    }
     const url = dupeSourceUrl(binding.instance_id, script_tag, raw_url) catch return;
     defer std.heap.c_allocator.free(url);
     // Escargot exposes executable locations at line granularity; preserve native frame columns for CDP presentation but normalize control-flow matching to avoid a same-line `debugger;` re-pause after resume.
