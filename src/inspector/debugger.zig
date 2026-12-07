@@ -9,6 +9,8 @@ const engine = @import("../engine.zig");
 const io = @import("../platform/io.zig");
 const sync = @import("zev");
 const debugger_gate = @import("debugger_gate.zig");
+const script_breakpoint = @import("debugger_script_breakpoint.zig");
+const blackbox_tests = @import("debugger_blackbox_tests.zig");
 
 pub const PauseReason = enum { breakpoint, step, exception, other };
 
@@ -40,12 +42,16 @@ const Breakpoint = struct {
     column: i32 = 0,
     url_is_regex: bool = false,
     condition: []u8 = &.{},
+    /// Non-zero restricts the breakpoint to this journal script id; zero keeps the URL / urlRegex match used by Debugger.setBreakpointByUrl.
+    script_id: u32 = 0,
+    /// Debugger.continueToLocation installs a breakpoint that is removed on the next pause.
+    one_shot: bool = false,
 };
 
 const Script = source_journal.Script;
 const SourceLocation = source_journal.SourceLocation;
 
-const blackbox_cache_capacity: usize = 64;
+pub const blackbox_cache_capacity: usize = 64;
 
 const BlackboxCacheEntry = struct {
     url: []u8,
@@ -53,7 +59,7 @@ const BlackboxCacheEntry = struct {
     matches: bool,
 };
 
-const Binding = struct {
+pub const Binding = struct {
     instance_id: i32,
     runtime: ?*anyopaque,
     source_armed: std.atomic.Value(bool) = .init(false),
@@ -464,12 +470,20 @@ pub fn setBreakpointEx(
     return id;
 }
 
+pub const ScriptBreakpointError = script_breakpoint.Error;
+pub const InstalledScriptBreakpoint = script_breakpoint.Installed;
+
+pub fn setBreakpointForScript(instance_id: i32, script_id: u32, line: i32, column: i32, condition: []const u8) ScriptBreakpointError!InstalledScriptBreakpoint {
+    const binding = lookup(instance_id) orelse return error.DebuggerUnavailable;
+    return script_breakpoint.install(binding, script_id, line, column, condition, false, resolveBreakpoint, refreshResolvedBreakpointsLocked);
+}
+
 pub fn setBlackboxPatterns(instance_id: i32, patterns: []const []const u8) void {
     const binding = lookup(instance_id) orelse return;
     replaceBlackboxPatterns(binding, patterns);
 }
 
-fn replaceBlackboxPatterns(binding: *Binding, patterns: []const []const u8) void {
+pub fn replaceBlackboxPatterns(binding: *Binding, patterns: []const []const u8) void {
     binding.mutex.lock();
     defer binding.mutex.unlock();
     for (binding.blackbox.items) |pat| std.heap.c_allocator.free(pat);
@@ -498,6 +512,13 @@ pub fn removeBreakpoint(instance_id: i32, id: u32) bool {
         return true;
     }
     return false;
+}
+
+pub fn continueToLocation(instance_id: i32, script_id: u32, line: i32, column: i32) ScriptBreakpointError!void {
+    if (!isPaused(instance_id)) return error.NotPaused;
+    const binding = lookup(instance_id) orelse return error.DebuggerUnavailable;
+    _ = try script_breakpoint.install(binding, script_id, line, column, "", true, resolveBreakpoint, refreshResolvedBreakpointsLocked);
+    resumeExecution(instance_id);
 }
 
 pub fn resumeExecution(instance_id: i32) void {
@@ -649,6 +670,7 @@ pub fn breakpointsOnScript(instance_id: i32, script_id: u32) []BreakLocation {
     const script = found orelse return &.{};
     var list: std.ArrayList(BreakLocation) = .empty;
     for (binding.breakpoints.items) |bp| {
+        if (bp.script_id != 0 and bp.script_id != script.id) continue;
         if (!urlPatternMatch(bp, script.url)) continue;
         const resolved = resolveBreakpoint(script, bp) orelse continue;
         list.append(std.heap.c_allocator, .{
@@ -676,6 +698,7 @@ pub fn locationsForId(instance_id: i32, id: u32) []BreakLocation {
     const bp = found orelse return &.{};
     var list: std.ArrayList(BreakLocation) = .empty;
     for (binding.journal.scripts.items) |script| {
+        if (bp.script_id != 0 and bp.script_id != script.id) continue;
         if (!urlPatternMatch(bp, script.url)) continue;
         const resolved = resolveBreakpoint(script, bp) orelse continue;
         list.append(std.heap.c_allocator, .{
@@ -1055,7 +1078,7 @@ fn disarmSource(binding: *Binding) void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) qjs.JS_SetBreakLocationHandler(@ptrCast(rt), null, null);
 }
 
-fn destroyBinding(binding: *Binding) void {
+pub fn destroyBinding(binding: *Binding) void {
     for (binding.breakpoints.items) |bp| {
         std.heap.c_allocator.free(bp.url);
         if (bp.condition.len > 0) std.heap.c_allocator.free(bp.condition);
@@ -1068,76 +1091,6 @@ fn destroyBinding(binding: *Binding) void {
     binding.journal.deinit();
     binding.mutex.deinit();
     std.heap.c_allocator.destroy(binding);
-}
-
-test "debugger: blackbox cache invalidates and evicts without changing matches" {
-    const binding = try std.heap.c_allocator.create(Binding);
-    defer destroyBinding(binding);
-    binding.* = .{ .instance_id = -1, .runtime = null };
-
-    const first = [_][]const u8{"blocked\\.js"};
-    replaceBlackboxPatterns(binding, &first);
-    try std.testing.expect(isBlackboxed(binding, "blocked.js"));
-    try std.testing.expectEqual(@as(usize, 1), binding.blackbox_cache.items.len);
-    try std.testing.expect(isBlackboxed(binding, "blocked.js"));
-    try std.testing.expectEqual(@as(usize, 1), binding.blackbox_cache.items.len);
-
-    const second = [_][]const u8{"other\\.js"};
-    replaceBlackboxPatterns(binding, &second);
-    try std.testing.expect(!isBlackboxed(binding, "blocked.js"));
-    try std.testing.expect(isBlackboxed(binding, "other.js"));
-
-    var number: usize = 0;
-    while (number < blackbox_cache_capacity + 1) : (number += 1) {
-        var name: [32]u8 = undefined;
-        const url = try std.fmt.bufPrint(&name, "item-{d}.js", .{number});
-        try std.testing.expect(!isBlackboxed(binding, url));
-    }
-    try std.testing.expectEqual(blackbox_cache_capacity, binding.blackbox_cache.items.len);
-    try std.testing.expect(isBlackboxed(binding, "other.js"));
-}
-
-test "debugger: blackbox cache keeps no entries for empty patterns" {
-    const binding = try std.heap.c_allocator.create(Binding);
-    defer destroyBinding(binding);
-    binding.* = .{ .instance_id = -4, .runtime = null };
-
-    var number: usize = 0;
-    while (number < blackbox_cache_capacity + 1) : (number += 1) {
-        var name: [32]u8 = undefined;
-        const url = try std.fmt.bufPrint(&name, "empty-{d}.js", .{number});
-        try std.testing.expect(!isBlackboxed(binding, url));
-    }
-    try std.testing.expectEqual(@as(usize, 0), binding.blackbox_cache.items.len);
-}
-
-test "debugger: blackbox cache does not publish an obsolete revision" {
-    const binding = try std.heap.c_allocator.create(Binding);
-    defer destroyBinding(binding);
-    binding.* = .{ .instance_id = -2, .runtime = null };
-
-    const first = [_][]const u8{"old\\.js"};
-    replaceBlackboxPatterns(binding, &first);
-    binding.mutex.lock();
-    const old_revision = binding.blackbox_revision;
-    binding.mutex.unlock();
-
-    const second = [_][]const u8{"new\\.js"};
-    replaceBlackboxPatterns(binding, &second);
-    binding.mutex.lock();
-    defer binding.mutex.unlock();
-    try std.testing.expect(!publishBlackboxResultLocked(binding, "old.js", old_revision, true));
-    try std.testing.expectEqual(@as(usize, 0), binding.blackbox_cache.items.len);
-}
-
-test "debugger: blackbox cache snapshot releases partial OOM allocations" {
-    const patterns = [_][]const u8{ "first\\.js", "second\\.js", "third\\.js" };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(allocator: std.mem.Allocator, input: []const []const u8) !void {
-            var copies = try cloneBlackboxPatterns(allocator, input);
-            defer freeBlackboxPatternCopies(allocator, &copies);
-        }
-    }.run, .{patterns[0..]});
 }
 
 fn shouldPause(binding: *Binding, url: []const u8, line: i32, column: i32, depth: i32, script_tag: u64, frame_token: u64, repeated: bool, breakpoint_eligible: bool) ?PauseReason {
@@ -1156,6 +1109,7 @@ fn breakpointHit(binding: *Binding, url: []const u8, line: i32, column: i32, dep
             const bp = binding.breakpoints.items[index];
             const tagged_script = scriptByTagLocked(binding, script_tag);
             const breakpoint_url = if (tagged_script) |script| script.url else url;
+            if (!script_breakpoint.scriptBoundMatches(bp.script_id, if (tagged_script) |script| script.id else null, script_tag)) continue;
             if (!urlPatternMatch(bp, breakpoint_url)) continue;
             if (tagged_script) |script| {
                 const resolved = resolveBreakpoint(script.*, bp) orelse continue;
@@ -1192,7 +1146,7 @@ fn urlPatternMatch(bp: Breakpoint, url: []const u8) bool {
     return debugger_gate.urlPatternMatch(bp, url);
 }
 
-fn isBlackboxed(binding: *Binding, url: []const u8) bool {
+pub fn isBlackboxed(binding: *Binding, url: []const u8) bool {
     while (true) {
         binding.mutex.lock();
         if (binding.blackbox.items.len == 0) {
@@ -1220,7 +1174,7 @@ fn isBlackboxed(binding: *Binding, url: []const u8) bool {
     }
 }
 
-fn cloneBlackboxPatterns(allocator: std.mem.Allocator, patterns: anytype) !std.ArrayList([]u8) {
+pub fn cloneBlackboxPatterns(allocator: std.mem.Allocator, patterns: anytype) !std.ArrayList([]u8) {
     var copies: std.ArrayList([]u8) = .empty;
     errdefer freeBlackboxPatternCopies(allocator, &copies);
     for (patterns) |pat| {
@@ -1233,7 +1187,7 @@ fn cloneBlackboxPatterns(allocator: std.mem.Allocator, patterns: anytype) !std.A
     return copies;
 }
 
-fn freeBlackboxPatternCopies(allocator: std.mem.Allocator, copies: *std.ArrayList([]u8)) void {
+pub fn freeBlackboxPatternCopies(allocator: std.mem.Allocator, copies: *std.ArrayList([]u8)) void {
     for (copies.items) |pat| allocator.free(pat);
     copies.deinit(allocator);
 }
@@ -1257,7 +1211,7 @@ fn clearBlackboxCacheLocked(binding: *Binding) void {
     binding.blackbox_cache.clearRetainingCapacity();
 }
 
-fn publishBlackboxResultLocked(binding: *Binding, url: []const u8, revision: u64, matches: bool) bool {
+pub fn publishBlackboxResultLocked(binding: *Binding, url: []const u8, revision: u64, matches: bool) bool {
     if (revision != binding.blackbox_revision) return false;
     const copy = std.heap.c_allocator.dupe(u8, url) catch return true;
     if (binding.blackbox_cache.items.len == blackbox_cache_capacity) {
@@ -1556,6 +1510,7 @@ fn enterPause(
     const n = @min(url.len, binding.paused_url.len);
     if (n > 0) @memcpy(binding.paused_url[0..n], url[0..n]);
     binding.paused_url_len = n;
+    script_breakpoint.clearOneShotLocked(binding, refreshResolvedBreakpointsLocked);
     binding.mutex.unlock();
     binding.paused_line.store(line, .seq_cst);
     binding.paused_column.store(column, .seq_cst);
@@ -1577,4 +1532,8 @@ fn enterPause(
         io.sleepMs(1);
     }
     binding.suppress.store(0, .seq_cst);
+}
+
+comptime {
+    _ = blackbox_tests;
 }

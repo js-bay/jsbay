@@ -1506,6 +1506,26 @@
       ],
       "commands": [
         {
+          "name": "continueToLocation",
+          "description": "Continues execution until specific location is reached.",
+          "parameters": [
+            {
+              "name": "location",
+              "description": "Location to continue to.",
+              "$ref": "Location"
+            },
+            {
+              "name": "targetCallFrames",
+              "optional": true,
+              "type": "string",
+              "enum": [
+                "any",
+                "current"
+              ]
+            }
+          ]
+        },
+        {
           "name": "disable",
           "description": "Disables debugger for given page."
         },
@@ -1694,6 +1714,44 @@
           ]
         },
         {
+          "name": "searchInContent",
+          "description": "Searches for given string in script content.",
+          "parameters": [
+            {
+              "name": "scriptId",
+              "description": "Id of the script to search in.",
+              "$ref": "Runtime.ScriptId"
+            },
+            {
+              "name": "query",
+              "description": "String to search for.",
+              "type": "string"
+            },
+            {
+              "name": "caseSensitive",
+              "description": "If true, search is case sensitive.",
+              "optional": true,
+              "type": "boolean"
+            },
+            {
+              "name": "isRegex",
+              "description": "If true, treats string parameter as regex.",
+              "optional": true,
+              "type": "boolean"
+            }
+          ],
+          "returns": [
+            {
+              "name": "result",
+              "description": "List of search matches.",
+              "type": "array",
+              "items": {
+                "$ref": "SearchMatch"
+              }
+            }
+          ]
+        },
+        {
           "name": "setBlackboxPatterns",
           "description": "Replace previous blackbox patterns with passed ones. Forces backend to skip stepping/pausing in\nscripts with url matching one of the patterns. VM will try to leave blackboxed script by\nperforming 'step in' several times, finally resorting to 'step out' if unsuccessful.",
           "experimental": true,
@@ -1711,6 +1769,35 @@
               "description": "If true, also ignore scripts with no source url.",
               "optional": true,
               "type": "boolean"
+            }
+          ]
+        },
+        {
+          "name": "setBreakpoint",
+          "description": "Sets JavaScript breakpoint at a given location.",
+          "parameters": [
+            {
+              "name": "location",
+              "description": "Location to set breakpoint in.",
+              "$ref": "Location"
+            },
+            {
+              "name": "condition",
+              "description": "Expression to use as a breakpoint condition. When specified, debugger will only stop on the\nbreakpoint if this expression evaluates to true.",
+              "optional": true,
+              "type": "string"
+            }
+          ],
+          "returns": [
+            {
+              "name": "breakpointId",
+              "description": "Id of the created breakpoint for further reference.",
+              "$ref": "BreakpointId"
+            },
+            {
+              "name": "actualLocation",
+              "description": "Location this breakpoint resolved into.",
+              "$ref": "Location"
             }
           ]
         },

@@ -411,6 +411,52 @@ pub fn Module(comptime Host: type) type {
             column: i32,
         };
 
+        pub fn sendSetBreakpointResult(
+            state: *InspectorState,
+            session_id: transport_mod.SessionId,
+            request_id: i64,
+            breakpoint_id: u32,
+            actual: ?BreakLocationJson,
+        ) void {
+            var aw: std.Io.Writer.Allocating = .init(state.allocator);
+            defer aw.deinit();
+            const w = &aw.writer;
+            w.print("{{\"id\":{d},\"result\":{{\"breakpointId\":\"{d}\"", .{ request_id, breakpoint_id }) catch return;
+            if (actual) |location| {
+                const line0: i32 = if (location.line > 0) location.line - 1 else 0;
+                w.print(",\"actualLocation\":{{\"scriptId\":\"{d}\",\"lineNumber\":{d},\"columnNumber\":{d}}}", .{
+                    location.script_id, line0, location.column,
+                }) catch return;
+            }
+            w.writeAll("}}") catch return;
+            sendJson(state, session_id, aw.written());
+        }
+
+        pub const SearchMatchJson = struct {
+            line_number: usize,
+            line_content: []const u8,
+        };
+
+        pub fn sendSearchInContentResult(
+            state: *InspectorState,
+            session_id: transport_mod.SessionId,
+            request_id: i64,
+            matches: []const SearchMatchJson,
+        ) void {
+            var aw: std.Io.Writer.Allocating = .init(state.allocator);
+            defer aw.deinit();
+            const w = &aw.writer;
+            w.print("{{\"id\":{d},\"result\":{{\"result\":[", .{request_id}) catch return;
+            for (matches, 0..) |match, i| {
+                if (i != 0) w.writeAll(",") catch return;
+                w.print("{{\"lineNumber\":{d},\"lineContent\":", .{match.line_number}) catch return;
+                writeJsonString(w, match.line_content) catch return;
+                w.writeAll("}") catch return;
+            }
+            w.writeAll("]}}") catch return;
+            sendJson(state, session_id, aw.written());
+        }
+
         pub fn sendBreakpointResult(
             state: *InspectorState,
             session_id: transport_mod.SessionId,

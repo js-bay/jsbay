@@ -17,7 +17,7 @@ const io = @import("../platform/io.zig");
 const helpers = @import("test_helpers.zig");
 const wire = @import("inspector_tests.zig");
 
-const EvalBox = struct {
+pub const EvalBox = struct {
     id: i32,
     script: []const u8,
     filename: []const u8,
@@ -25,7 +25,7 @@ const EvalBox = struct {
     result: []u8 = &.{},
     result_owned: bool = false,
 
-    fn deinit(self: *EvalBox) void {
+    pub fn deinit(self: *EvalBox) void {
         if (self.result_owned) std.heap.c_allocator.free(self.result);
     }
 };
@@ -112,7 +112,7 @@ fn evalMain(box: *EvalBox) void {
     }
 }
 
-const Session = struct {
+pub const Session = struct {
     alloc: std.mem.Allocator,
     id: i32,
     handle: *inspector.Handle,
@@ -123,7 +123,7 @@ const Session = struct {
     eval_thread: ?std.Thread = null,
     joined: bool = true,
 
-    fn deinit(self: *Session) void {
+    pub fn deinit(self: *Session) void {
         // A resume can land on another breakpoint, and a pause can also arrive after this cleanup has already stopped checking. Mark the debugger dead so enterPause returns and join cannot wait there.
         debugger_mod.setBreakpointsActive(self.id, false);
         debugger_mod.setExceptionPause(self.id, .none);
@@ -136,7 +136,7 @@ const Session = struct {
         self.got.deinit(self.alloc);
     }
 
-    fn joinEval(self: *Session) void {
+    pub fn joinEval(self: *Session) void {
         if (self.eval_thread) |thread| {
             if (!self.joined) thread.join();
             self.joined = true;
@@ -144,7 +144,7 @@ const Session = struct {
         }
     }
 
-    fn command(self: *Session, method: []const u8, params: []const u8) !i64 {
+    pub fn command(self: *Session, method: []const u8, params: []const u8) !i64 {
         const id = self.next_id;
         self.next_id += 1;
         const text = if (params.len == 0)
@@ -156,11 +156,11 @@ const Session = struct {
         return id;
     }
 
-    fn wait(self: *Session, needle: []const u8, spins: usize) !bool {
+    pub fn wait(self: *Session, needle: []const u8, spins: usize) !bool {
         return self.waitFrom(0, needle, spins);
     }
 
-    fn waitFrom(self: *Session, start: usize, needle: []const u8, spins: usize) !bool {
+    pub fn waitFrom(self: *Session, start: usize, needle: []const u8, spins: usize) !bool {
         var i: usize = 0;
         while (i < spins) : (i += 1) {
             try wire.readTextFrames(self.alloc, &self.reader, &self.got, 1);
@@ -170,7 +170,7 @@ const Session = struct {
         return false;
     }
 
-    fn waitResponseId(self: *Session, start: usize, id: i64, spins: usize) !bool {
+    pub fn waitResponseId(self: *Session, start: usize, id: i64, spins: usize) !bool {
         var i: usize = 0;
         while (i < spins) : (i += 1) {
             try wire.readTextFrames(self.alloc, &self.reader, &self.got, 1);
@@ -179,20 +179,20 @@ const Session = struct {
         return false;
     }
 
-    fn expect(self: *Session, ok: bool) !void {
+    pub fn expect(self: *Session, ok: bool) !void {
         if (ok) return;
         std.debug.print("cdp bytes:\n{s}\n", .{self.got.items});
         return error.TestUnexpectedResult;
     }
 
-    fn spawn(self: *Session, box: *EvalBox) !void {
+    pub fn spawn(self: *Session, box: *EvalBox) !void {
         self.joinEval();
         self.eval_thread = try std.Thread.spawn(.{}, evalMain, .{box});
         self.joined = false;
     }
 };
 
-fn openSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
+pub fn openSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     const handle = try inspector.start(id, .{ .port = 0, .target_id = target_id });
@@ -211,11 +211,11 @@ fn openSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
     };
 }
 
-fn idMarker(alloc: std.mem.Allocator, id: i64) ![]u8 {
+pub fn idMarker(alloc: std.mem.Allocator, id: i64) ![]u8 {
     return std.fmt.allocPrint(alloc, "\"id\":{d},", .{id});
 }
 
-fn stepProtocolMessage(session: *Session, start: usize, id: ?i64, method: ?[]const u8) !std.json.Parsed(std.json.Value) {
+pub fn stepProtocolMessage(session: *Session, start: usize, id: ?i64, method: ?[]const u8) !std.json.Parsed(std.json.Value) {
     var lines = std.mem.splitScalar(u8, session.got.items[start..], '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -300,7 +300,7 @@ fn fnvHash(source: []const u8, out: *[16]u8) void {
     }
 }
 
-fn enableDebugger(session: *Session) !void {
+pub fn enableDebugger(session: *Session) !void {
     const id = try session.command("Debugger.enable", "");
     const marker = try idMarker(session.alloc, id);
     defer session.alloc.free(marker);
@@ -315,7 +315,7 @@ fn enableDebugger(session: *Session) !void {
     try session.expect(false);
 }
 
-fn setBreakpoint(session: *Session, url: []const u8, line: i32) !void {
+pub fn setBreakpoint(session: *Session, url: []const u8, line: i32) !void {
     const params = try std.fmt.allocPrint(session.alloc, "{{\"url\":\"{s}\",\"lineNumber\":{d}}}", .{ url, line });
     defer session.alloc.free(params);
     const id = try session.command("Debugger.setBreakpointByUrl", params);
@@ -324,14 +324,14 @@ fn setBreakpoint(session: *Session, url: []const u8, line: i32) !void {
     try session.expect(try session.wait(marker, 40));
 }
 
-fn pauseOn(session: *Session, box: *EvalBox) !usize {
+pub fn pauseOn(session: *Session, box: *EvalBox) !usize {
     const mark = session.got.items.len;
     try session.spawn(box);
     try session.expect(try session.waitFrom(mark, "Debugger.paused", 80));
     return mark;
 }
 
-fn resumeSession(session: *Session) !void {
+pub fn resumeSession(session: *Session) !void {
     const mark = session.got.items.len;
     _ = try session.command("Debugger.resume", "");
     try session.expect(try session.waitFrom(mark, "Debugger.resumed", 40));
