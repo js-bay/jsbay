@@ -187,7 +187,14 @@ fn isNoOpMethod(method: []const u8) bool {
 
 fn writeJsonString(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (i + 2 < s.len and s[i] == 0xE2 and s[i + 1] == 0x80 and (s[i + 2] == 0xA8 or s[i + 2] == 0xA9)) {
+            try writer.writeAll(if (s[i + 2] == 0xA8) "\\u2028" else "\\u2029");
+            i += 3;
+            continue;
+        }
+        const c = s[i];
         switch (c) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
@@ -201,6 +208,7 @@ fn writeJsonString(writer: anytype, s: []const u8) !void {
             },
             else => try writer.writeByte(c),
         }
+        i += 1;
     }
     try writer.writeByte('"');
 }

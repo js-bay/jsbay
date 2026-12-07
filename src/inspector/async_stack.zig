@@ -318,6 +318,7 @@ fn writeJsonString(writer: anytype, s: []const u8) !void {
             '\n' => try writer.writeAll("\\n"),
             '\r' => try writer.writeAll("\\r"),
             '\t' => try writer.writeAll("\\t"),
+            0...0x08, 0x0B, 0x0C, 0x0E...0x1F => try writer.writeAll(&.{ '\\', 'u', '0', '0', "0123456789abcdef"[c >> 4], "0123456789abcdef"[c & 0xf] }),
             else => try writer.writeByte(c),
         }
     }
@@ -561,10 +562,6 @@ const InspectorEnabledTests = if (@import("build_options").inspector) struct {
     }
 };
 
-comptime {
-    _ = InspectorEnabledTests;
-}
-
 test "async stack depth contract preserves disabled and nesting behavior" {
     if (comptime !@import("build_options").inspector) {
         const instance_id = 0x7a52;
@@ -628,4 +625,6 @@ const InspectorEnabledTests2 = if (@import("build_options").inspector) struct {
 
 comptime {
     _ = InspectorEnabledTests2;
+    _ = InspectorEnabledTests;
+    _ = @import("async_stack_escape_tests.zig");
 }

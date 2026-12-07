@@ -53,11 +53,21 @@ fn atomMatches(atom: Atom, text: []const u8) bool {
     return atom.any or text[0] == atom.ch;
 }
 
+fn pipeIsEscaped(pattern: []const u8, i: usize) bool {
+    var slashes: usize = 0;
+    var j = i;
+    while (j > 0 and pattern[j - 1] == '\\') {
+        slashes += 1;
+        j -= 1;
+    }
+    return slashes % 2 == 1;
+}
+
 pub fn regexSearch(pattern: []const u8, text: []const u8) bool {
     var start: usize = 0;
     var i: usize = 0;
     while (i <= pattern.len) : (i += 1) {
-        const split = i == pattern.len or (pattern[i] == '|' and (i == 0 or pattern[i - 1] != '\\'));
+        const split = i == pattern.len or (pattern[i] == '|' and !pipeIsEscaped(pattern, i));
         if (!split) continue;
         if (matchAlt(pattern[start..i], text)) return true;
         start = i + 1;
@@ -309,4 +319,17 @@ test "debugger_gate: script IDs above 255 retain unbound fallback for matching b
     try std.testing.expect(res.has_unbound_fallback);
     try std.testing.expectEqual(@as(u32, 1), res.total_resolved);
     try std.testing.expect(scriptHasBreakpoint(res.total_resolved, res.has_unbound_fallback, out_bp_mask, out_ret_mask, 300));
+}
+
+test "debugger_gate: urlRegex alternation respects backslash parity before pipe" {
+    // CDP urlRegex follows JavaScript: a '|' is an alternation only when the number of immediately preceding backslashes is even.
+    try std.testing.expect(regexSearch("\\|", "|"));
+    try std.testing.expect(!regexSearch("\\|", "x"));
+    try std.testing.expect(regexSearch("\\\\|", "\\"));
+    try std.testing.expect(regexSearch("\\\\|", "zzz"));
+    try std.testing.expect(regexSearch("a\\\\|b", "b"));
+    try std.testing.expect(regexSearch("a\\\\|b", "a\\"));
+    try std.testing.expect(!regexSearch("a\\\\|b", "zzz"));
+    try std.testing.expect(regexSearch("\\\\\\|", "\\|"));
+    try std.testing.expect(!regexSearch("\\\\\\|", "|"));
 }
