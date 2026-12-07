@@ -20,8 +20,7 @@ pub fn sha256Hex(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
     return out;
 }
 
-/// Version and build fingerprint strings are inserted into a path component.
-/// Exact "." and ".." are reserved path components, so they are rejected even though `artifactPath` hyphen-joins each component into one filename.
+/// Version and build fingerprint strings are inserted into a path component. Exact "." and ".." are reserved path components, so they are rejected even though `artifactPath` hyphen-joins each component into one filename.
 pub fn isSafeComponent(value: []const u8) bool {
     if (value.len == 0 or value.len > 64) return false;
     if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) return false;
@@ -44,8 +43,7 @@ pub fn isSha256Hex(value: []const u8) bool {
     return true;
 }
 
-/// Build `<directory>/<version>-<fingerprint>-<source>-<name>.bc`.
-/// An empty directory is not a cache root, because joining it with a slash would produce a root-absolute `/<version>-...bc` path, so it is rejected like an unsafe component.
+/// Build `<directory>/<version>-<fingerprint>-<source>-<name>.bc`. An empty directory is not a cache root, because joining it with a slash would produce a root-absolute `/<version>-...bc` path, so it is rejected like an unsafe component.
 pub fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, version: []const u8, fingerprint: []const u8, source_key: []const u8, name_key: []const u8) ?[]u8 {
     if (directory.len == 0) return null;
     if (!isSafeComponent(version) or !isSafeComponent(fingerprint) or !isSha256Hex(source_key) or !isSha256Hex(name_key)) return null;

@@ -203,7 +203,7 @@ test "cache: sub-4KiB named script hits on the second evaluate" {
             const c2 = cache.evalCached(id, src, "small.js", g_cache_dir, kVersion);
             defer freeCached(testing.allocator, c2);
             try testing.expect(c2.err == null);
-            try testing.expectEqual(@import("build_options").bytecode_cache and !backend.isSpikeBackend(backend.active_backend), c2.cache_hit);
+            try testing.expectEqual(@import("build_options").bytecode_cache, c2.cache_hit);
             try testing.expectEqual(@as(usize, 1), fileCount(g_cache_dir));
         }
     }.run);
