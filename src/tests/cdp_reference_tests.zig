@@ -1223,12 +1223,12 @@ fn runReentrantStopDestroy(start_engine_thread: bool, target_id: []const u8) !vo
     if (start_engine_thread) {
         try testing.expect(engine_thread.threadStart(session.id));
         var spins: usize = 0;
-        while (engine_thread.threadId(session.id) == 0 and spins < 10_000) : (spins += 1) std.Thread.yield() catch {};
+        while (engine_thread.threadId(session.id) == 0 and spins < 1_000) : (spins += 1) io.sleepMs(1);
         try testing.expect(engine_thread.threadId(session.id) != 0);
     } else {
         pump_thread = try std.Thread.spawn(.{}, PumpProbe.run, .{&pump});
         var spins: usize = 0;
-        while (pump.thread_id.load(.seq_cst) == 0 and spins < 10_000) : (spins += 1) std.Thread.yield() catch {};
+        while (pump.thread_id.load(.seq_cst) == 0 and spins < 1_000) : (spins += 1) io.sleepMs(1);
         try testing.expect(pump.thread_id.load(.seq_cst) != 0);
     }
 

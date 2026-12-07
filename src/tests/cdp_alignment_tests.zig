@@ -1131,7 +1131,7 @@ test "cdp alignment: HeapProfiler collectGarbage reclaims an unreachable cycle i
 }
 
 test "cdp alignment: heap snapshot progress prepares the frontend loader before chunks" {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) or !@import("build_options").heap_snapshot) return error.SkipZigTest;
     var session = try openSession(testing.allocator, "cdp-alignment-snapshot-progress");
     defer session.deinit();
     const at = try send(&session, "HeapProfiler.takeHeapSnapshot", "{\"reportProgress\":true}", 21);
