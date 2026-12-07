@@ -5,7 +5,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const name_key_bytes = 32;
+/// Hex character length of a SHA-256 source or filename identity; source and filename keys keep all 64 characters.
+pub const name_key_bytes = 64;
 
 pub fn sha256Hex(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
     var digest: [32]u8 = undefined;
@@ -19,9 +20,10 @@ pub fn sha256Hex(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
     return out;
 }
 
-/// Version and build fingerprint strings are inserted into a path component.
+/// Version and build fingerprint strings are inserted into a path component. Exact "." and ".." are reserved path components, so they are rejected even though `artifactPath` hyphen-joins each component into one filename.
 pub fn isSafeComponent(value: []const u8) bool {
     if (value.len == 0 or value.len > 64) return false;
+    if (std.mem.eql(u8, value, ".") or std.mem.eql(u8, value, "..")) return false;
     for (value) |byte| {
         const allowed = (byte >= 'a' and byte <= 'z') or
             (byte >= 'A' and byte <= 'Z') or
@@ -41,18 +43,20 @@ pub fn isSha256Hex(value: []const u8) bool {
     return true;
 }
 
-/// Build `<directory>/<version>-<fingerprint>-<source>-<name>.bc`.
+/// Build `<directory>/<version>-<fingerprint>-<source>-<name>.bc`. An empty directory is not a cache root, because joining it with a slash would produce a root-absolute `/<version>-...bc` path, so it is rejected like an unsafe component.
 pub fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, version: []const u8, fingerprint: []const u8, source_key: []const u8, name_key: []const u8) ?[]u8 {
+    if (directory.len == 0) return null;
     if (!isSafeComponent(version) or !isSafeComponent(fingerprint) or !isSha256Hex(source_key) or !isSha256Hex(name_key)) return null;
-    const total = directory.len + 1 + version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key_bytes + 3;
+    // Both keys contribute their full validated 64-character hex, so distinct filename keys never share an artifact path.
+    const total = directory.len + 1 + version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key.len + 3;
     const path = allocator.alloc(u8, total) catch return null;
     var index: usize = 0;
     inline for (.{ directory, "/", version, "-", fingerprint, "-", source_key, "-" }) |part| {
         @memcpy(path[index .. index + part.len], part);
         index += part.len;
     }
-    @memcpy(path[index .. index + name_key_bytes], name_key[0..name_key_bytes]);
-    index += name_key_bytes;
+    @memcpy(path[index .. index + name_key.len], name_key);
+    index += name_key.len;
     @memcpy(path[index .. index + 3], ".bc");
     return path;
 }
@@ -70,10 +74,12 @@ pub fn writeAtomically(io: std.Io, allocator: std.mem.Allocator, path: []const u
     } else dir.createDirPath(io, path[0..separator]) catch return;
     const suffix = temporarySuffix(io, allocator, path) orelse return;
     defer allocator.free(suffix);
-    const temporary = allocator.alloc(u8, path.len + suffix.len) catch return;
+    // The temporary file is a short sibling of the artifact, so a full-length artifact basename near NAME_MAX never pushes the temporary basename over 255 bytes.
+    const directory_len = separator + 1;
+    const temporary = allocator.alloc(u8, directory_len + suffix.len) catch return;
     defer allocator.free(temporary);
-    @memcpy(temporary[0..path.len], path);
-    @memcpy(temporary[path.len..], suffix);
+    @memcpy(temporary[0..directory_len], path[0..directory_len]);
+    @memcpy(temporary[directory_len..], suffix);
     dir.writeFile(io, .{ .sub_path = temporary, .data = bytes }) catch {
         dir.deleteFile(io, temporary) catch {};
         return;
