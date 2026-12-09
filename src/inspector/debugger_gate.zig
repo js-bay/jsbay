@@ -3,13 +3,8 @@
 //! Provides fast-path predicates to bypass location work for scripts without breakpoints while conservatively preserving breakpoint hits for cold-attached or journal-evicted scripts.
 
 const std = @import("std");
-const debug_gate = @import("debug_gate");
 const backend = @import("../backend.zig");
 const source_journal = @import("source_journal.zig");
-
-pub const ScriptBitMatrix = debug_gate.ScriptBitMatrix;
-pub const AtomicGate = debug_gate.AtomicGate;
-pub const GateFlags = debug_gate.GateFlags;
 
 pub const Script = source_journal.Script;
 pub const Breakpoint = struct {

@@ -1,7 +1,6 @@
-//! Host bridge protocol atoms with compile-time minimal perfect hash dispatch.
+//! Host bridge protocol atoms with compile-time static string map dispatch.
 
 const std = @import("std");
-const cmph = @import("cmph");
 
 /// Standard host bridge atoms recognized in high-frequency event routing.
 pub const BridgeAtom = enum(u4) {
@@ -42,12 +41,28 @@ pub const BRIDGE_ATOM_NAMES = [_][]const u8{
     "init",
 };
 
-pub const BridgeAtomMatcher = cmph.ComptimeMinimalPerfectHash(&BRIDGE_ATOM_NAMES);
+const BridgeAtomMap = std.StaticStringMap(BridgeAtom).initComptime(.{
+    .{ "publish", .publish },
+    .{ "invoke", .invoke },
+    .{ "onMessage", .onMessage },
+    .{ "subscribe", .subscribe },
+    .{ "unsubscribe", .unsubscribe },
+    .{ "addEventListener", .addEventListener },
+    .{ "removeEventListener", .removeEventListener },
+    .{ "dispatchEvent", .dispatchEvent },
+    .{ "postMessage", .postMessage },
+    .{ "ready", .ready },
+    .{ "error", .@"error" },
+    .{ "close", .close },
+    .{ "open", .open },
+    .{ "data", .data },
+    .{ "status", .status },
+    .{ "init", .init },
+});
 
-/// Resolve a bridge event or method name into an enum atom in 2 nanoseconds with zero allocations.
+/// Resolve a bridge event or method name into an enum atom with zero allocations.
 pub inline fn matchBridgeAtom(str: []const u8) ?BridgeAtom {
-    const idx = BridgeAtomMatcher.match(str) orelse return null;
-    return @fromBackingInt(@intCast(@as(u4, @truncate(idx))));
+    return BridgeAtomMap.get(str);
 }
 
 test "bridge_atoms: minimal perfect hash verification across all protocol atoms" {

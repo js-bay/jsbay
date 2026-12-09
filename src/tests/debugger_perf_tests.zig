@@ -10,6 +10,7 @@ const c_api = @import("../c_api.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
 const helpers = @import("test_helpers.zig");
+const cdp_session = @import("cdp_session_helpers.zig");
 const io = @import("../platform/io.zig");
 const wire = @import("inspector_tests.zig");
 
@@ -50,16 +51,7 @@ fn openCapiSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
     };
 }
 
-fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !usize {
-    const before = session.got.items.len;
-    const text = if (params.len == 0)
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })
-    else
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
-    defer session.alloc.free(text);
-    try wire.writeMaskedText(session.stream, text);
-    return before;
-}
+const send = cdp_session.send;
 
 fn pumpResponse(session: *Session, from: usize, id: i64) !void {
     var i: usize = 0;

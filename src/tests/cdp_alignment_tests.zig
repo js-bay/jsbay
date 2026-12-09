@@ -16,6 +16,7 @@ const instance_map = @import("../runtime/instance_map.zig");
 const test_faults = @import("inspector_test_faults.zig");
 const promise = @import("../runtime/promise.zig");
 const helpers = @import("test_helpers.zig");
+const cdp_session = @import("cdp_session_helpers.zig");
 const wire = @import("inspector_tests.zig");
 
 const Session = struct {
@@ -140,16 +141,7 @@ fn openCapiSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
     return .{ .alloc = alloc, .id = id, .handle = handle, .stream = stream, .reader = wire.FrameReader.init(stream), .c_api_owned = true };
 }
 
-fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !usize {
-    const before = session.got.items.len;
-    const text = if (params.len == 0)
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })
-    else
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
-    defer session.alloc.free(text);
-    try wire.writeMaskedText(session.stream, text);
-    return before;
-}
+const send = cdp_session.send;
 
 fn pumpResponse(session: *Session, from: usize, id: i64) ![]const u8 {
     var i: usize = 0;

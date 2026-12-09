@@ -46,3 +46,18 @@ pub fn openSessionWithId(alloc: std.mem.Allocator, id: i32, target_id: []const u
         .reader = wire.FrameReader.init(stream),
     };
 }
+
+pub fn send(session: anytype, method: []const u8, params: []const u8, id: i64) !usize {
+    const before = session.got.items.len;
+    const text = if (params.len == 0)
+        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })
+    else
+        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
+    defer session.alloc.free(text);
+    try wire.writeMaskedText(session.stream, text);
+    return before;
+}
+
+pub fn sendOnly(session: anytype, method: []const u8, params: []const u8, id: i64) !void {
+    _ = try send(session, method, params, id);
+}

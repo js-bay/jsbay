@@ -18,6 +18,7 @@ const wire = @import("inspector_tests.zig");
 
 const Session = cdp_session.Session;
 const openSession = cdp_session.openSession;
+const send = cdp_session.send;
 
 const EvalProbe = struct {
     id: i32,
@@ -34,17 +35,6 @@ const EvalProbe = struct {
         if (self.result.err) |value| if (self.result.err_is_heap) std.heap.c_allocator.free(value);
     }
 };
-
-fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !usize {
-    const before = session.got.items.len;
-    const text = if (params.len == 0)
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })
-    else
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
-    defer session.alloc.free(text);
-    try wire.writeMaskedText(session.stream, text);
-    return before;
-}
 
 fn responseIsSuccess(payload: []const u8, id: i64) bool {
     var marker: [32]u8 = undefined;

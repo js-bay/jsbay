@@ -164,6 +164,7 @@ pub fn build(b: *std.Build) void {
     const shared = b.option(bool, "shared", "Build shared library instead of static") orelse false;
     const apple_sysroot = b.option([]const u8, "apple-sysroot", "Apple SDK sysroot path for cross-compilation");
     const library_only = b.option(bool, "library-only", "Build/install the library without host-only benchmark or demo executables") orelse false;
+    const enable_state_tcas = b.option(bool, "state-tcas", "Include state_tcas model-exploration harnesses and explore gates") orelse !library_only;
     const inspector_enabled = b.option(bool, "inspector", "Include the CDP inspector and source-debugger hooks") orelse true;
     const requested_inspector_transport = b.option(bool, "inspector-transport", "Include the optional HTTP/WebSocket inspector transport") orelse true;
     const inspector_transport_enabled = inspector_enabled and requested_inspector_transport;
@@ -238,8 +239,8 @@ pub fn build(b: *std.Build) void {
     const simd_utf = simd_utf_dep.module("simd_utf");
     const debug_gate_dep = b.dependency("debug_gate", .{ .target = target, .optimize = optimize });
     const debug_gate = debug_gate_dep.module("debug_gate");
-    const state_tcas_dep = b.dependency("state_tcas", .{ .target = target, .optimize = optimize });
-    const state_tcas = state_tcas_dep.module("state_tcas");
+    const state_tcas_dep = if (enable_state_tcas) b.lazyDependency("state_tcas", .{ .target = target, .optimize = optimize }) else null;
+    const state_tcas = if (state_tcas_dep) |dep| dep.module("state_tcas") else null;
 
     // The checked-in gitlinks are copied into the build cache before patching, leaving both the submodule checkout and an imported source snapshot intact. Prepare QuickJS tree if any packed engine needs it (first QJS-family wins for translate-c).
     var qjs_family: ?Backend = null;
@@ -260,6 +261,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(Backend, "backend", backend);
     build_options.addOption(u32, "packed_backend_bits", packed_backend_bits);
     build_options.addOption(bool, "multi_pack", multi_pack);
+    build_options.addOption(bool, "state_tcas", state_tcas != null);
     build_options.addOption(bool, "stress_tests", stress_tests);
     build_options.addOption(bool, "escargot_eval_fault_tests", escargot_eval_fault_tests);
     build_options.addOption(bool, "inspector", inspector_enabled);
@@ -417,7 +419,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
-    test_module.addImport("state_tcas", state_tcas);
+    if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
 
     if (apple_sysroot) |sysroot| {
         test_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sysroot}) });
@@ -445,13 +447,16 @@ pub fn build(b: *std.Build) void {
     }
 
     // state_tcas + ActiveEngine / host dispatch / real JS queues (filters unit test binary).
-    const state_tcas_engine_tests = b.addTest(.{
-        .root_module = test_module,
-        .filters = if (test_filter) |filter| &.{filter} else &.{"state_tcas engine"},
-    });
-    const run_state_tcas_engine = b.addRunArtifact(state_tcas_engine_tests);
-    run_state_tcas_engine.setCwd(b.path("."));
-    b.step("test-state-tcas-engine", "Run state_tcas harnesses over ActiveEngine + host dispatch / JS queues").dependOn(&run_state_tcas_engine.step);
+    const test_state_tcas_engine_step = b.step("test-state-tcas-engine", "Run state_tcas harnesses over ActiveEngine + host dispatch / JS queues");
+    if (state_tcas != null) {
+        const state_tcas_engine_tests = b.addTest(.{
+            .root_module = test_module,
+            .filters = if (test_filter) |filter| &.{filter} else &.{"state_tcas engine"},
+        });
+        const run_state_tcas_engine = b.addRunArtifact(state_tcas_engine_tests);
+        run_state_tcas_engine.setCwd(b.path("."));
+        test_state_tcas_engine_step.dependOn(&run_state_tcas_engine.step);
+    }
 
     if (!stress_tests) {
         const package_test_step = b.step("test-packages", "Run local package suites and the state_tcas harness");
@@ -554,58 +559,39 @@ pub fn build(b: *std.Build) void {
         package_test_step.dependOn(&run_debug_gate_package.step);
 
         // state_tcas: calendar / toy ducks / real Scheduler+Driver (Timer/Notifier) / Safety-Liveness. Independent of ActiveEngine vendors so it can green without QuickJS checkout. Driver.testing pulls zev.Loop; import zev like js_event_loop package tests.
-        const state_tcas_harness = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/tests/state_tcas_harness.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{
-                    .{ .name = "state_tcas", .module = state_tcas },
-                    .{ .name = "js_event_loop", .module = js_event_loop },
-                    .{ .name = "zev", .module = zev },
-                },
-            }),
-            .filters = if (test_filter) |filter| &.{filter} else &.{},
-        });
-        const run_state_tcas_harness = b.addRunArtifact(state_tcas_harness);
-        // Picture lock goldens live under docs/; tests must run from package root.
-        run_state_tcas_harness.setCwd(b.path("."));
-        test_step.dependOn(&run_state_tcas_harness.step);
-        const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas harnesses: calendar / toy+Scheduler+Driver / Safety-Liveness (no ActiveEngine)");
-        test_state_tcas_step.dependOn(&run_state_tcas_harness.step);
-
-        // CI/process: ban L2 Ungated / loop.dispatchEvents* in explore harness files.
-        const gate_check_exe = state_tcas_dep.artifact("explore_gate_check");
-        const check_explore_gates = b.addRunArtifact(gate_check_exe);
-        check_explore_gates.setCwd(b.path("."));
-        const explore_harnesses = [_][]const u8{
-            "src/tests/state_tcas_calendar_harness.zig",             "src/tests/state_tcas_engine_harness.zig",
-            "src/tests/state_tcas_event_loop_harness.zig",           "src/tests/state_tcas_harness.zig",
-            "src/tests/state_tcas_js_event_loop_driver_harness.zig", "src/tests/state_tcas_js_event_loop_harness.zig",
-            "src/tests/state_tcas_scheduler_run_turn_harness.zig",   "src/tests/state_tcas_engine_timer_cancel_harness.zig",
-            "src/tests/state_tcas_monitor_harness.zig",              "src/tests/state_tcas_tla_harness.zig",
-        };
-        for (explore_harnesses) |harness_path| {
-            check_explore_gates.addArgs(&.{
-                "--path",            harness_path,
-                "--forbid",          "Ungated",
-                "--forbid",          "dispatchEventsUngated",
-                "--forbid",          "dispatchEventsLimited",
-                "--forbid",          ".loop.dispatchEvents",
-                "--ignore-comments", "--rule-end",
+        if (state_tcas) |state_tcas_mod| {
+            const state_tcas_harness = b.addTest(.{
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/tests/state_tcas_harness.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "state_tcas", .module = state_tcas_mod },
+                        .{ .name = "js_event_loop", .module = js_event_loop },
+                        .{ .name = "zev", .module = zev },
+                    },
+                }),
+                .filters = if (test_filter) |filter| &.{filter} else &.{},
             });
+            const run_state_tcas_harness = b.addRunArtifact(state_tcas_harness);
+            // Picture lock goldens live under docs/; tests must run from package root.
+            run_state_tcas_harness.setCwd(b.path("."));
+            test_step.dependOn(&run_state_tcas_harness.step);
+            const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas harnesses: calendar / toy+Scheduler+Driver / Safety-Liveness (no ActiveEngine)");
+            test_state_tcas_step.dependOn(&run_state_tcas_harness.step);
+
+            // CI/process: ban L2 Ungated / loop.dispatchEvents* in explore harness files.
+            const gate_check_exe = state_tcas_dep.?.artifact("explore_gate_check");
+            const check_explore_gates = b.addRunArtifact(gate_check_exe);
+            check_explore_gates.setCwd(b.path("."));
+            build_support.addStateTcasExploreGateArgs(check_explore_gates);
+            const check_explore_gates_step = b.step("check-state-tcas-explore-gates", "Ban L2 Ungated / loop.dispatchEvents* in state_tcas explore harnesses");
+            check_explore_gates_step.dependOn(&check_explore_gates.step);
+            test_state_tcas_step.dependOn(&check_explore_gates.step);
+            // Local `zig build test` must not skip explore gates.
+            test_step.dependOn(&check_explore_gates.step);
         }
-        check_explore_gates.addArgs(&.{
-            "--path", "src/tests/state_tcas_engine_harness.zig",               "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
-            "--path", "src/tests/state_tcas_engine_timer_cancel_harness.zig",  "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
-            "--path", "src/tests/state_tcas_js_event_loop_driver_harness.zig", "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
-        });
-        const check_explore_gates_step = b.step("check-state-tcas-explore-gates", "Ban L2 Ungated / loop.dispatchEvents* in state_tcas explore harnesses");
-        check_explore_gates_step.dependOn(&check_explore_gates.step);
-        test_state_tcas_step.dependOn(&check_explore_gates.step);
-        // Local `zig build test` must not skip explore gates.
-        test_step.dependOn(&check_explore_gates.step);
     }
 
     const dispatch_contract_step = b.step("test-ng-dispatch", "Run QuickJS-NG location-dispatch contract");

@@ -18,6 +18,7 @@ const wire = @import("inspector_tests.zig");
 const Session = cdp_session.Session;
 const openSession = cdp_session.openSession;
 const openSessionWithId = cdp_session.openSessionWithId;
+const send = cdp_session.sendOnly;
 
 const ConcurrentEval = struct {
     id: i32,
@@ -30,15 +31,6 @@ const ConcurrentEval = struct {
         if (result.err) |text| std.heap.c_allocator.free(text);
     }
 };
-
-fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !void {
-    const text = if (params.len == 0)
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })
-    else
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
-    defer session.alloc.free(text);
-    try wire.writeMaskedText(session.stream, text);
-}
 
 fn pump(session: *Session, needle: []const u8) !void {
     try pumpFrom(session, session.got.items.len, needle);

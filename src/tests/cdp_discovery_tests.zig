@@ -14,6 +14,7 @@ const wire = @import("inspector_tests.zig");
 
 const Session = cdp_session.Session;
 const openSession = cdp_session.openSession;
+const send = cdp_session.send;
 
 fn writeAll(stream: wire.TestStream, bytes: []const u8) !void {
     var offset: usize = 0;
@@ -37,17 +38,6 @@ fn readHttp(alloc: std.mem.Allocator, stream: wire.TestStream) ![]u8 {
         try out.appendSlice(alloc, buf[0..count]);
     }
     return out.toOwnedSlice(alloc);
-}
-
-fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !usize {
-    const before = session.got.items.len;
-    const request = if (params.len == 0)
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })
-    else
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
-    defer session.alloc.free(request);
-    try wire.writeMaskedText(session.stream, request);
-    return before;
 }
 
 fn pumpResponse(session: *Session, from: usize, id: i64) ![]const u8 {

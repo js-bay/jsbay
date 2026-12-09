@@ -403,11 +403,9 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         }
 
         pub fn packedTagOf(instance_id: i32) ?backend.BackendType {
+            if (comptime !@import("build_options").multi_pack and !@import("builtin").is_test) return null;
             const inst = @import("../runtime/instance_map.zig").getInstance(instance_id) orelse return null;
-            return switch (inst.engine_handles) {
-                .packed_alt => |a| a.tag,
-                .mono => null,
-            };
+            return if (inst.engine_handles == .packed_alt) inst.engine_handles.packed_alt.tag else null;
         }
 
         pub fn packedStore(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, erased: @import("../backend_dispatch.zig").ErasedValue, out: *u64) c_int {
