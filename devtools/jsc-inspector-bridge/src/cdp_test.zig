@@ -69,8 +69,28 @@ const FakeRelay = struct {
     disable_released: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     disconnect: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     send_failed: bool = false,
+    fail_all_sends: bool = false,
     fail_disable: bool = false,
+    fail_direct_set: bool = false,
+    fail_url_set: bool = false,
+    direct_set_failure_hook: ?*const fn (*anyopaque) void = null,
+    direct_set_failure_hook_context: ?*anyopaque = null,
+    url_set_failure_hook: ?*const fn (*anyopaque) void = null,
+    url_set_failure_hook_context: ?*anyopaque = null,
     fail_replay_remove: bool = false,
+    remove_write_count: usize = 0,
+    hold_remove_write: usize = 0,
+    remove_entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    remove_released: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_data_json: ?[]const u8 = null,
+    hold_next_data: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_data_entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_data_released: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_data_timeout_ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    wake_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    wake_clock_to: ?i64 = null,
+    defer_wake_release: bool = false,
+    close_after_next_data: bool = false,
 
     fn record(self: *FakeRelay, kind: Recorded.Kind, json: []const u8) void {
         const copy = self.allocator.dupe(u8, json) catch return;
@@ -106,6 +126,15 @@ const FakeRelay = struct {
     fn sendData(ctx: *anyopaque, target: *const wir.Target, json: []const u8) bool {
         _ = target;
         const self: *FakeRelay = @ptrCast(@alignCast(ctx));
+        if (self.fail_direct_set and std.mem.indexOf(u8, json, "\"method\":\"Debugger.setBreakpoint\"") != null) {
+            if (self.direct_set_failure_hook) |hook| hook(self.direct_set_failure_hook_context.?);
+            return false;
+        }
+        if (self.fail_url_set and std.mem.indexOf(u8, json, "\"method\":\"Debugger.setBreakpointByUrl\"") != null) {
+            if (self.url_set_failure_hook) |hook| hook(self.url_set_failure_hook_context.?);
+            return false;
+        }
+        if (self.fail_all_sends) return false;
         if (self.send_failed and std.mem.indexOf(u8, json, "\"method\":\"Debugger.resume\"") != null) return false;
         if (std.mem.indexOf(u8, json, "\"method\":\"Debugger.disable\"") != null) {
             if (self.hold_disable.load(.acquire)) {
@@ -113,6 +142,16 @@ const FakeRelay = struct {
                 while (!self.disable_released.load(.acquire)) zev.sleepMilliseconds(1);
             }
             if (self.fail_disable) return false;
+        }
+        if (std.mem.indexOf(u8, json, "\"method\":\"Debugger.removeBreakpoint\"") != null) {
+            self.mutex.lock();
+            self.remove_write_count += 1;
+            const should_hold = self.hold_remove_write == self.remove_write_count;
+            self.mutex.unlock();
+            if (should_hold) {
+                self.remove_entered.store(true, .release);
+                while (!self.remove_released.load(.acquire)) zev.sleepMilliseconds(1);
+            }
         }
         if (self.fail_replay_remove and std.mem.indexOf(u8, json, "\"method\":\"Debugger.removeBreakpoint\"") != null and std.mem.indexOf(u8, json, "bp-replay") != null) return false;
         self.record(.data, json);
@@ -125,11 +164,27 @@ const FakeRelay = struct {
     }
 
     fn nextData(ctx: *anyopaque, timeout_ms: u64, allocator: Allocator) anyerror!?[]u8 {
-        _ = timeout_ms;
-        _ = allocator;
         const self: *FakeRelay = @ptrCast(@alignCast(ctx));
+        self.next_data_timeout_ms.store(timeout_ms, .release);
+        if (self.hold_next_data.load(.acquire)) {
+            self.next_data_entered.store(true, .release);
+            while (!self.next_data_released.load(.acquire)) zev.sleepMilliseconds(1);
+        }
         if (self.disconnect.swap(false, .acquire)) return error.TargetDisconnected;
+        if (self.next_data_json) |json| {
+            self.closed = true;
+            return try allocator.dupe(u8, json);
+        }
+        if (self.close_after_next_data) self.closed = true;
         return null;
+    }
+
+    fn wakeNext(ctx: *anyopaque) void {
+        const self: *FakeRelay = @ptrCast(@alignCast(ctx));
+        _ = self.wake_count.fetchAdd(1, .release);
+        if (self.wake_clock_to) |now_ms| cdp.test_monotonic_now_ms = now_ms;
+        self.close_after_next_data = true;
+        if (!self.defer_wake_release) self.next_data_released.store(true, .release);
     }
 
     fn relay(self: *FakeRelay) cdp.Relay {
@@ -139,6 +194,7 @@ const FakeRelay = struct {
             .sendData = sendData,
             .isClosed = isClosed,
             .nextData = nextData,
+            .wakeNext = wakeNext,
         } };
     }
 
@@ -207,9 +263,20 @@ const FakeFrontend = struct {
     capture_allocation_failures: bool = false,
     allocation_failure_message: [256]u8 = undefined,
     allocation_failure_message_len: usize = 0,
+    hold_send_id: ?i64 = null,
+    send_entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    send_released: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn sendText(ctx: *anyopaque, session: transport.SessionId, text: []const u8) bool {
         const self: *FakeFrontend = @ptrCast(@alignCast(ctx));
+        if (self.hold_send_id) |id| {
+            var needle_buffer: [32]u8 = undefined;
+            const needle = std.fmt.bufPrint(&needle_buffer, "\"id\":{d}", .{id}) catch unreachable;
+            if (std.mem.indexOf(u8, text, needle) != null) {
+                self.send_entered.store(true, .release);
+                while (!self.send_released.load(.acquire)) zev.sleepMilliseconds(1);
+            }
+        }
         if (self.fail_paused and std.mem.indexOf(u8, text, "\"method\":\"Debugger.paused\"") != null) {
             self.fail_paused = false;
             return false;
@@ -337,6 +404,18 @@ fn pausedEventJson(sent: []const Outgoing, allocator: Allocator) ?[]const u8 {
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, entry.json, .{}) catch continue;
         const method = parsed.value.object.get("method") orelse continue;
         if (method == .string and std.mem.eql(u8, method.string, "Debugger.paused")) return entry.json;
+    }
+    return null;
+}
+
+fn relayIdForMethod(commands: []const []const u8, allocator: Allocator, expected_method: []const u8) ?u64 {
+    for (commands) |command| {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, command, .{}) catch continue;
+        if (parsed.value != .object) continue;
+        const method = parsed.value.object.get("method") orelse continue;
+        if (method != .string or !std.mem.eql(u8, method.string, expected_method)) continue;
+        const id = parsed.value.object.get("id") orelse continue;
+        if (id == .integer and id.integer >= 0) return @intCast(id.integer);
     }
     return null;
 }
@@ -3580,6 +3659,1174 @@ test "a second remove does not replace the pending request id" {
     try std.testing.expectEqual(@as(usize, 1), second_reply_count);
 }
 
+test "an aggregate breakpoint remove times out once and ignores late alias replies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":4}}");
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-replay\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 4), commands.items.len);
+    const replies_before_timeout = harness.frontend.count();
+
+    harness.bridge.mutex.lock();
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.bridge.mutex.unlock();
+    harness.bridge.checkBreakpointRemoveTimeoutsAt(99);
+    try std.testing.expectEqual(replies_before_timeout, harness.frontend.count());
+    harness.bridge.checkBreakpointRemoveTimeoutsAt(100);
+
+    const timeout_reply = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingTimeoutReply;
+    try std.testing.expect(timeout_reply.object.get("result") == null);
+    try std.testing.expect(std.mem.indexOf(u8, timeout_reply.object.get("error").?.object.get("message").?.string, "Timed out") != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.pendingCount());
+    try std.testing.expectEqual(@as(u32, 0), harness.bridge.url_breakpoints.items[0].remove_pending);
+    try std.testing.expect(harness.bridge.url_breakpoints.items[0].cleanup_failed);
+
+    try harness.replyTo(2, "{\"result\":{}}");
+    try harness.replyTo(3, "{\"result\":{}}");
+    const replies_after_timeout = harness.frontend.count();
+    try std.testing.expectEqual(replies_before_timeout + 1, replies_after_timeout);
+    try std.testing.expect(harness.bridge.url_breakpoints.items[0].cleanup_failed);
+}
+
+test "a timed out aggregate remove and concurrent disable only answer the remove once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    harness.relay.hold_disable.store(true, .release);
+    defer harness.relay.disable_released.store(true, .release);
+
+    const DisableThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.disable\"}");
+        }
+    };
+    const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
+    var waited: usize = 0;
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    try std.testing.expect(harness.relay.disable_entered.load(.acquire));
+
+    harness.bridge.mutex.lock();
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.bridge.mutex.unlock();
+    harness.bridge.checkBreakpointRemoveTimeoutsAt(100);
+    harness.relay.disable_released.store(true, .release);
+    disable_thread.join();
+    const timeout_reply = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingTimeoutReply;
+    try std.testing.expect(timeout_reply.object.get("error") != null);
+    try std.testing.expectEqual(@as(u64, 0), harness.bridge.url_breakpoints.items[0].remove_cancel_generation);
+    const disable_index = 2;
+    try harness.replyTo(disable_index, "{\"result\":{}}");
+    try std.testing.expectEqual(@as(usize, 3), (try harness.frontend.replyIds(arena.allocator())).len);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.url_breakpoints.items.len);
+}
+
+test "a timed out replay with a queued pause starts target recovery" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-replay\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-replay\"]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.bridge.checkBreakpointRemoveTimeoutsAt(100);
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    const commands = try harness.relay.commands(arena.allocator());
+    try std.testing.expectEqualStrings("Debugger.resume", (try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[3], .{})).value.object.get("method").?.string);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    const timeout_reply = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingTimeoutReply;
+    try std.testing.expect(timeout_reply.object.get("error") != null);
+
+    try harness.replyTo(3, "{\"result\":{}}");
+    try std.testing.expectEqual(@as(usize, 1), (try harness.frontend.closedIds(arena.allocator())).len);
+}
+
+test "a timeout between alias removals does not register the remaining aliases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"shared.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"one\",\"url\":\"shared.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"two\",\"url\":\"shared.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"three\",\"url\":\"shared.js\",\"endLine\":4}}");
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-replay-one\",\"locations\":[{\"scriptId\":\"one\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-replay-two\",\"locations\":[{\"scriptId\":\"two\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    try harness.replyTo(3, "{\"result\":{\"breakpointId\":\"bp-replay-three\",\"locations\":[{\"scriptId\":\"three\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.relay.hold_remove_write = 2;
+    defer harness.relay.remove_released.store(true, .release);
+
+    const RemoveThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+        }
+    };
+    const remove_thread = try std.Thread.spawn(.{}, RemoveThread.run, .{RemoveThread{ .bridge = harness.bridge }});
+    var waited: usize = 0;
+    while (!harness.relay.remove_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    try std.testing.expect(harness.relay.remove_entered.load(.acquire));
+
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.bridge.checkBreakpointRemoveTimeoutsAt(100);
+    harness.relay.remove_released.store(true, .release);
+    remove_thread.join();
+
+    const commands = try harness.relay.commands(arena.allocator());
+    var remove_commands: usize = 0;
+    for (commands.items) |command| {
+        if (std.mem.indexOf(u8, command, "\"method\":\"Debugger.removeBreakpoint\"") != null) remove_commands += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), remove_commands);
+    try std.testing.expectEqual(@as(usize, 0), harness.pendingCount());
+    const timeout_reply = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingTimeoutReply;
+    try std.testing.expect(timeout_reply.object.get("error") != null);
+}
+
+test "a confirmed earlier disable settles a remove while a later disable write is pending" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.disable\"}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    harness.relay.hold_disable.store(true, .release);
+    harness.relay.fail_disable = true;
+    defer harness.relay.disable_released.store(true, .release);
+
+    const DisableThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.disable\"}");
+        }
+    };
+    const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
+    var waited: usize = 0;
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    try std.testing.expect(harness.relay.disable_entered.load(.acquire));
+    try harness.replyTo(1, "{\"result\":{}}");
+
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.bridge.checkBreakpointRemoveTimeoutsAt(100);
+    harness.relay.disable_released.store(true, .release);
+    disable_thread.join();
+
+    const remove_reply = (try harness.frontend.replyFor(arena.allocator(), 53)) orelse return error.MissingRemoveReply;
+    try std.testing.expect(remove_reply.object.get("result") != null);
+    try std.testing.expect(remove_reply.object.get("error") == null);
+    const replies = try harness.frontend.replyIds(arena.allocator());
+    var remove_reply_count: usize = 0;
+    for (replies) |id| if (id == .integer and id.integer == 53) {
+        remove_reply_count += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), remove_reply_count);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.url_breakpoints.items.len);
+}
+
+test "a timeout sweep does not expire a transaction started while its earlier reply is being sent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"first.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-first\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-first\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.frontend.hold_send_id = 52;
+    cdp.test_monotonic_now_ms = 100;
+
+    const SweepThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.checkBreakpointRemoveTimeouts();
+        }
+    };
+    const sweep_thread = try std.Thread.spawn(.{}, SweepThread.run, .{SweepThread{ .bridge = harness.bridge }});
+    var sweep_joined = false;
+    defer {
+        harness.frontend.send_released.store(true, .release);
+        if (!sweep_joined) sweep_thread.join();
+    }
+    var waited: usize = 0;
+    while (!harness.frontend.send_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    cdp.test_monotonic_now_ms = 101;
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"second.js\",\"lineNumber\":2}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-second\",\"locations\":[{\"scriptId\":\"9\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-second\"}}");
+    try std.testing.expectEqual(@as(?i64, 101), harness.bridge.url_breakpoints.items[1].remove_started_ms);
+    harness.frontend.send_released.store(true, .release);
+    sweep_thread.join();
+    sweep_joined = true;
+
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 52)) != null);
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 54)) == null);
+    cdp.test_monotonic_now_ms = 201;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+    const second_timeout = (try harness.frontend.replyFor(arena.allocator(), 54)) orelse return error.MissingSecondTimeoutReply;
+    try std.testing.expect(second_timeout.object.get("error") != null);
+}
+
+test "timeout sweep samples monotonic time after acquiring the breakpoint state lock" {
+    const SampleGate = struct {
+        entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        released: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn wait(ctx: *anyopaque, now_ms: i64) void {
+            if (now_ms != 100) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.store(true, .release);
+            while (!self.released.load(.acquire)) zev.sleepMilliseconds(1);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    cdp.test_monotonic_failure = false;
+    defer {
+        cdp.test_monotonic_now_ms = null;
+        cdp.test_monotonic_sample_hook = null;
+        cdp.test_monotonic_sample_context = null;
+    }
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"first.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-first\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"second.js\",\"lineNumber\":2}}");
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-second\",\"locations\":[{\"scriptId\":\"9\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-first\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+
+    var gate = SampleGate{};
+    cdp.test_monotonic_now_ms = 100;
+    cdp.test_monotonic_sample_hook = SampleGate.wait;
+    cdp.test_monotonic_sample_context = &gate;
+    const SweepThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.checkBreakpointRemoveTimeouts();
+        }
+    };
+    const sweep_thread = try std.Thread.spawn(.{}, SweepThread.run, .{SweepThread{ .bridge = harness.bridge }});
+    var sweep_joined = false;
+    defer {
+        gate.released.store(true, .release);
+        if (!sweep_joined) sweep_thread.join();
+    }
+    var waited: usize = 0;
+    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    try std.testing.expect(gate.entered.load(.acquire));
+    cdp.test_monotonic_now_ms = 101;
+
+    const RemoveThread = struct {
+        bridge: *cdp.Bridge,
+        started: *std.atomic.Value(bool),
+        finished: *std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            self.started.store(true, .release);
+            self.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-second\"}}");
+            self.finished.store(true, .release);
+        }
+    };
+    var remove_started = std.atomic.Value(bool).init(false);
+    var remove_finished = std.atomic.Value(bool).init(false);
+    const remove_thread = try std.Thread.spawn(.{}, RemoveThread.run, .{RemoveThread{
+        .bridge = harness.bridge,
+        .started = &remove_started,
+        .finished = &remove_finished,
+    }});
+    var remove_joined = false;
+    defer {
+        gate.released.store(true, .release);
+        if (!remove_joined) remove_thread.join();
+    }
+    waited = 0;
+    while (!remove_started.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    try std.testing.expect(remove_started.load(.acquire));
+    waited = 0;
+    while (!remove_finished.load(.acquire) and waited < 50) : (waited += 1) zev.sleepMilliseconds(1);
+    const completed_before_sweep_unlock = remove_finished.load(.acquire);
+    gate.released.store(true, .release);
+    sweep_thread.join();
+    sweep_joined = true;
+    remove_thread.join();
+    remove_joined = true;
+
+    try std.testing.expect(!completed_before_sweep_unlock);
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 52)) != null);
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 54)) == null);
+    try std.testing.expectEqual(@as(?i64, 101), harness.bridge.url_breakpoints.items[1].remove_started_ms);
+    cdp.test_monotonic_now_ms = 201;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 54)) != null);
+}
+
+test "timing out a queue head rechecks later known breakpoint pauses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"first.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-first\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"first.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-unmapped-first\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"second.js\",\"lineNumber\":2}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-second\",\"locations\":[{\"scriptId\":\"9\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-second\"},\"callFrames\":[{\"callFrameId\":\"frame-2\",\"location\":{\"scriptId\":\"9\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-second\"]}}");
+    try std.testing.expectEqual(@as(usize, 2), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-first\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expect(harness.bridge.recovery == null);
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 52)) != null);
+    var delivered_later_pause = false;
+    harness.frontend.mutex.lock();
+    defer harness.frontend.mutex.unlock();
+    for (harness.frontend.sent.items) |message| {
+        try std.testing.expect(std.mem.indexOf(u8, message.json, "bp-unmapped-first") == null);
+        if (std.mem.indexOf(u8, message.json, "Debugger.paused") != null) {
+            delivered_later_pause = true;
+            try std.testing.expect(std.mem.indexOf(u8, message.json, "bp-second") != null);
+        }
+    }
+    try std.testing.expect(delivered_later_pause);
+}
+
+test "rechecking an unknown deferred pause recovers without exposing its relay id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"first.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-first\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"first.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-unmapped-first\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-unconfirmed-pause\"},\"callFrames\":[{\"callFrameId\":\"frame-2\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-unconfirmed-pause\"]}}");
+    try std.testing.expectEqual(@as(usize, 2), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-first\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    harness.frontend.mutex.lock();
+    defer harness.frontend.mutex.unlock();
+    for (harness.frontend.sent.items) |message| try std.testing.expect(std.mem.indexOf(u8, message.json, "bp-unconfirmed-pause") == null);
+}
+
+test "timed-out replay cleanup preserves a queued native line breakpoint event" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"first.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-first\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"first.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-unmapped-first\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-native\",\"actualLocation\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-native\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    try std.testing.expectEqual(@as(usize, 2), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-first\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expect(harness.bridge.recovery == null);
+    harness.frontend.mutex.lock();
+    defer harness.frontend.mutex.unlock();
+    var preserved_native_resolution = false;
+    for (harness.frontend.sent.items) |message| {
+        try std.testing.expect(std.mem.indexOf(u8, message.json, "bp-unmapped-first") == null);
+        if (std.mem.indexOf(u8, message.json, "bp-native") != null and std.mem.indexOf(u8, message.json, "breakpointResolved") != null) preserved_native_resolution = true;
+    }
+    try std.testing.expect(preserved_native_resolution);
+}
+
+test "a timeout removes only its replay candidate on a shared script" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"shared.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-a\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"shared.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"shared.js\",\"lineNumber\":3}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-b\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-b-replay\",\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-a\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    try harness.replyTo(3, "{\"result\":{\"breakpointId\":\"bp-b-replay\",\"locations\":[{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}]}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    harness.frontend.mutex.lock();
+    defer harness.frontend.mutex.unlock();
+    var delivered_b = false;
+    for (harness.frontend.sent.items) |message| {
+        try std.testing.expect(std.mem.indexOf(u8, message.json, "bp-b-replay") == null);
+        if (std.mem.indexOf(u8, message.json, "Debugger.breakpointResolved") != null and std.mem.indexOf(u8, message.json, "bp-b") != null) delivered_b = true;
+    }
+    try std.testing.expect(delivered_b);
+}
+
+test "a direct set sent after a deferred event cannot hold that earlier event" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-prior-event\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"8\",\"lineNumber\":2}}}");
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-url-replay\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    var found_prior_event = false;
+    for (harness.frontend.sent.items) |message| {
+        if (std.mem.indexOf(u8, message.json, "Debugger.breakpointResolved") != null and std.mem.indexOf(u8, message.json, "bp-prior-event") != null) found_prior_event = true;
+    }
+    try std.testing.expect(found_prior_event);
+    var direct_request_pending = false;
+    var pending_iterator = harness.bridge.pending.iterator();
+    while (pending_iterator.next()) |entry| if (entry.value_ptr.kind == .direct_set_breakpoint) {
+        direct_request_pending = true;
+    };
+    try std.testing.expect(direct_request_pending);
+}
+
+test "disable prevents a late pre-disable direct set reply from restoring its id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"8\",\"lineNumber\":2}}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.disable\"}");
+    try harness.replyTo(1, "{\"result\":{}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-old\",\"actualLocation\":{\"scriptId\":\"8\",\"lineNumber\":2}}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.direct_breakpoint_ids.items.len);
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 51)) != null);
+}
+
+test "direct breakpoint tracking capacity failure does not report set success" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    for (0..1024) |index| {
+        const id = try std.fmt.allocPrint(harness.bridge.allocator, "tracked-{d}", .{index});
+        try harness.bridge.direct_breakpoint_ids.append(harness.bridge.allocator, .{
+            .session = 1,
+            .session_generation = harness.bridge.sessions.items[0].generation,
+            .revision = index + 1,
+            .source_relay_id = index + 1,
+            .id = id,
+        });
+    }
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"8\",\"lineNumber\":2}}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-overflow\",\"actualLocation\":{\"scriptId\":\"8\",\"lineNumber\":2}}}");
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 51)) == null);
+}
+
+const InitialReplayDisableContext = struct {
+    bridge: *cdp.Bridge,
+
+    fn run(context: *anyopaque) void {
+        const self: *InitialReplayDisableContext = @ptrCast(@alignCast(context));
+        self.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.disable\"}");
+        self.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-after-disable-send\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":3,\"columnNumber\":0}}}");
+    }
+};
+
+test "disable during initial-to-replay transition settles the initial candidate" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-before-initial-reply\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    var context = InitialReplayDisableContext{ .bridge = harness.bridge };
+    cdp.test_initial_replay_transition_hook_context = &context;
+    cdp.test_initial_replay_transition_hook = InitialReplayDisableContext.run;
+    defer {
+        cdp.test_initial_replay_transition_hook = null;
+        cdp.test_initial_replay_transition_hook_context = null;
+    }
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    try harness.replyTo(1, "{\"result\":{}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+}
+
+test "initial URL request candidate moves into replay until its alias is confirmed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-initial-alias\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), countBreakpointNotifications(harness.frontend.sent.items, arena.allocator()));
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-initial-alias\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    const event = harness.frontend.sent.items[harness.frontend.sent.items.len - 1].json;
+    try std.testing.expect(std.mem.indexOf(u8, event, "Debugger.breakpointResolved") != null);
+    try std.testing.expect(std.mem.indexOf(u8, event, "bp-client") != null);
+    try std.testing.expect(std.mem.indexOf(u8, event, "bp-initial-alias") == null);
+}
+
+test "a direct known pause on the shared script survives an unrelated replay timeout" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-url\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-native\",\"actualLocation\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-unmapped\",\"location\":{\"scriptId\":\"S\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-native\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-native\"]}}");
+    try std.testing.expectEqual(@as(usize, 2), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-url\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+
+    try std.testing.expect(harness.bridge.recovery == null);
+    try std.testing.expectEqual(@as(usize, 1), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    const paused = pausedEventJson(harness.frontend.sent.items, arena.allocator()) orelse return error.MissingPause;
+    try std.testing.expect(std.mem.indexOf(u8, paused, "bp-native") != null);
+    try std.testing.expect(std.mem.indexOf(u8, paused, "bp-unmapped") == null);
+}
+
+test "a same-script second URL replay can confirm a queued pause after the first times out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-a\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":3}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-b\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-b-replay\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-b-replay\"]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-a\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+    try std.testing.expect(harness.bridge.recovery == null);
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    try harness.replyTo(3, "{\"result\":{\"breakpointId\":\"bp-b-replay\",\"locations\":[{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}]}}");
+    try std.testing.expect(harness.bridge.recovery == null);
+    try std.testing.expectEqual(@as(usize, 1), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+    const paused = pausedEventJson(harness.frontend.sent.items, arena.allocator()) orelse return error.MissingPause;
+    try std.testing.expect(std.mem.indexOf(u8, paused, "bp-b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, paused, "bp-b-replay") == null);
+}
+
+test "same URL key replay candidates settle independently per script" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S1\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S2\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-s1-relay\",\"location\":{\"scriptId\":\"S1\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.breakpointResolved\",\"params\":{\"breakpointId\":\"bp-s2-relay\",\"location\":{\"scriptId\":\"S2\",\"lineNumber\":2,\"columnNumber\":0}}}");
+    try std.testing.expectEqual(@as(usize, 2), harness.bridge.deferred_breakpoint_events.items.len);
+
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-s1-relay\",\"locations\":[{\"scriptId\":\"S1\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countBreakpointNotifications(harness.frontend.sent.items, arena.allocator()));
+    var first_resolved = false;
+    for (harness.frontend.sent.items) |message| {
+        if (std.mem.indexOf(u8, message.json, "Debugger.breakpointResolved") != null and std.mem.indexOf(u8, message.json, "S1") != null and std.mem.indexOf(u8, message.json, "bp-client") != null) first_resolved = true;
+    }
+    try std.testing.expect(first_resolved);
+
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-s2-relay\",\"locations\":[{\"scriptId\":\"S2\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expectEqual(@as(usize, 2), countBreakpointNotifications(harness.frontend.sent.items, arena.allocator()));
+    var second_resolved = false;
+    for (harness.frontend.sent.items) |message| {
+        if (std.mem.indexOf(u8, message.json, "Debugger.breakpointResolved") != null and std.mem.indexOf(u8, message.json, "S2") != null and std.mem.indexOf(u8, message.json, "bp-client") != null) second_resolved = true;
+    }
+    try std.testing.expect(second_resolved);
+}
+
+test "a confirmed direct id remains mapped in a queued pause after removal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-url\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-direct\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-direct\"]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-direct\",\"actualLocation\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    harness.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-direct\"}}");
+    try harness.replyTo(3, "{\"result\":{}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.direct_breakpoint_ids.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":55,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-url\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+
+    try std.testing.expect(harness.bridge.recovery == null);
+    try std.testing.expectEqual(@as(usize, 1), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+    const paused = pausedEventJson(harness.frontend.sent.items, arena.allocator()) orelse return error.MissingPause;
+    try std.testing.expect(std.mem.indexOf(u8, paused, "bp-direct") != null);
+}
+
+test "a direct set send failure clears its pending request and reports an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.relay.fail_direct_set = true;
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+    const reply = (try harness.frontend.replyFor(arena.allocator(), 51)) orelse return error.MissingErrorReply;
+    try std.testing.expect(reply.object.get("error") != null);
+}
+
+test "a late same-id set reply cannot replace a newer post-disable direct breakpoint" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":1}}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.disable\"}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-reused\",\"actualLocation\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-reused\",\"actualLocation\":{\"scriptId\":\"S\",\"lineNumber\":1}}}");
+    try harness.replyTo(1, "{\"result\":{}}");
+
+    const commands = try harness.relay.commands(arena.allocator());
+    const newer_command = try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[2], .{});
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.direct_breakpoint_ids.items.len);
+    try std.testing.expectEqual(@as(u64, @intCast(newer_command.value.object.get("id").?.integer)), harness.bridge.direct_breakpoint_ids.items[0].source_relay_id);
+    try std.testing.expectEqualStrings("bp-reused", harness.bridge.direct_breakpoint_ids.items[0].id);
+}
+
+test "direct request allocation failures do not leave orphan pending entries or report success" {
+    inline for (.{ cdp.TestRequestAllocationFailure.direct_script_id, .pending_insert, .serialized_request }) |failure| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var harness = try Harness.create(arena.allocator());
+        defer harness.deinit();
+        harness.bridge.openSession(1);
+        cdp.test_request_allocation_failure = failure;
+        defer cdp.test_request_allocation_failure = null;
+
+        harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+
+        try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+        const reply = (try harness.frontend.replyFor(arena.allocator(), 51)) orelse return error.MissingErrorReply;
+        try std.testing.expect(reply.object.get("error") != null);
+        const commands = try harness.relay.commands(arena.allocator());
+        try std.testing.expectEqual(@as(usize, 0), commands.items.len);
+    }
+}
+
+test "direct remove id allocation failure preserves the breakpoint and reports an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-direct\",\"actualLocation\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+
+    cdp.test_request_allocation_failure = .direct_remove_id;
+    defer cdp.test_request_allocation_failure = null;
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-direct\"}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.direct_breakpoint_ids.items.len);
+    const reply = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingErrorReply;
+    try std.testing.expect(reply.object.get("error") != null);
+    const commands = try harness.relay.commands(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), commands.items.len);
+}
+
+test "a later same-id direct set cannot legitimize an older unknown pause" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-url\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-reused\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-reused\"]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-reused\",\"actualLocation\":{\"scriptId\":\"S\",\"lineNumber\":2}}}");
+    harness.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-url\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+}
+
+const DirectSetSendFailureEvent = struct {
+    bridge: *cdp.Bridge,
+
+    fn deliver(context: *anyopaque) void {
+        const self: *DirectSetSendFailureEvent = @ptrCast(@alignCast(context));
+        self.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-failed-direct\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-failed-direct\"]}}");
+    }
+};
+
+test "a failed direct set settles the event candidate it owned" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-url\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.request_timeout_ms = 100;
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+
+    var event = DirectSetSendFailureEvent{ .bridge = harness.bridge };
+    harness.relay.fail_direct_set = true;
+    harness.relay.direct_set_failure_hook_context = &event;
+    harness.relay.direct_set_failure_hook = DirectSetSendFailureEvent.deliver;
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-url-replay\",\"locations\":[{\"scriptId\":\"S\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+}
+
+const UrlSetSendFailureEvent = struct {
+    bridge: *cdp.Bridge,
+
+    fn deliver(context: *anyopaque) void {
+        const self: *UrlSetSendFailureEvent = @ptrCast(@alignCast(context));
+        self.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+        self.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-url-send-failed\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-url-send-failed\"]}}");
+    }
+};
+
+test "a failed initial URL set settles its script and pause state" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    var context = UrlSetSendFailureEvent{ .bridge = harness.bridge };
+    harness.relay.fail_url_set = true;
+    harness.relay.url_set_failure_hook_context = &context;
+    harness.relay.url_set_failure_hook = UrlSetSendFailureEvent.deliver;
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.url_breakpoints.items.len);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+    try std.testing.expect(harness.bridge.recovery != null);
+    const reply = (try harness.frontend.replyFor(arena.allocator(), 51)) orelse return error.MissingErrorReply;
+    try std.testing.expect(reply.object.get("error") != null);
+}
+
+test "a direct reply parse allocation failure cannot strand its deferred pause" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-url\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-direct-unparsed\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-direct-unparsed\"]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    cdp.test_request_allocation_failure = .direct_set_reply_parse;
+    defer cdp.test_request_allocation_failure = null;
+    const commands = try harness.relay.commands(arena.allocator());
+    const direct_relay_id = relayIdForMethod(commands.items, arena.allocator(), "Debugger.setBreakpoint") orelse return error.MissingDirectSet;
+    const reply = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"result\":{{\"breakpointId\":\"bp-direct-unparsed\",\"actualLocation\":{{\"scriptId\":\"S\",\"lineNumber\":3}}}}}}", .{direct_relay_id});
+    harness.bridge.deliver(reply);
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 53)) == null);
+}
+
+test "parse OOM for an unrelated relay reply does not recover a pending direct breakpoint session" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    const direct_relay_id = relayIdForMethod(commands.items, arena.allocator(), "Debugger.setBreakpoint") orelse return error.MissingDirectSet;
+
+    cdp.test_request_allocation_failure = .direct_set_reply_parse;
+    defer cdp.test_request_allocation_failure = null;
+    const unrelated = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"result\":{{}}}}", .{direct_relay_id + 100});
+    harness.bridge.deliver(unrelated);
+
+    try std.testing.expect(harness.bridge.recovery == null);
+    try std.testing.expectEqual(@as(usize, 0), harness.frontend.closed.items.len);
+}
+
+test "parse OOM does not treat notifications or another session's pending id as a direct reply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    const direct_relay_id = relayIdForMethod(commands.items, arena.allocator(), "Debugger.setBreakpoint") orelse return error.MissingDirectSet;
+    const notification = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"method\":\"Debugger.scriptParsed\",\"params\":{{}}}}", .{direct_relay_id});
+
+    cdp.test_request_allocation_failure = .direct_set_reply_parse;
+    harness.bridge.deliver(notification);
+    try std.testing.expect(harness.bridge.recovery == null);
+
+    harness.bridge.mutex.lock();
+    harness.bridge.pending.getPtr(direct_relay_id).?.session = 2;
+    harness.bridge.mutex.unlock();
+    const stale_session_reply = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"result\":{{}}}}", .{direct_relay_id});
+    cdp.test_request_allocation_failure = .direct_set_reply_parse;
+    defer cdp.test_request_allocation_failure = null;
+    harness.bridge.deliver(stale_session_reply);
+
+    try std.testing.expect(harness.bridge.recovery == null);
+    try std.testing.expectEqual(@as(usize, 0), harness.frontend.closed.items.len);
+}
+
+test "a direct set reply serialization failure recovers a queued pause" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-url\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-direct\"},\"callFrames\":[{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-direct\"]}}");
+
+    cdp.test_request_allocation_failure = .direct_set_reply;
+    defer cdp.test_request_allocation_failure = null;
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-direct\",\"actualLocation\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expect((try harness.frontend.replyFor(arena.allocator(), 53)) == null);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+}
+
+test "a failed merge registration cleans up the other half and replies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.deliver(paused_with_scopes);
+    cdp.test_request_allocation_failure = .pending_insert;
+    defer cdp.test_request_allocation_failure = null;
+
+    harness.bridge.onMessage(1, "{\"id\":57,\"method\":\"Runtime.getProperties\",\"params\":{\"objectId\":\"local-1\",\"ownProperties\":true}}");
+
+    try std.testing.expectEqual(@as(usize, 0), harness.mergeCount());
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), (try harness.relay.commands(arena.allocator())).items.len);
+    const reply = (try harness.frontend.replyFor(arena.allocator(), 57)) orelse return error.MissingErrorReply;
+    try std.testing.expect(reply.object.get("error") != null);
+}
+
+test "missing monotonic time preserves normal idle relay waits without a removal deadline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = null;
+    cdp.test_monotonic_failure = true;
+    defer cdp.test_monotonic_failure = false;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.relay.hold_next_data.store(true, .release);
+    defer harness.relay.next_data_released.store(true, .release);
+    const PumpThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.pump() catch {};
+        }
+    };
+    const pump_thread = try std.Thread.spawn(.{}, PumpThread.run, .{PumpThread{ .bridge = harness.bridge }});
+    var waited: usize = 0;
+    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    const wait_ms = harness.relay.next_data_timeout_ms.load(.acquire);
+    harness.relay.close_after_next_data = true;
+    harness.relay.next_data_released.store(true, .release);
+    pump_thread.join();
+    try std.testing.expectEqual(@as(u64, 500), wait_ms);
+}
+
+test "timeout recovery preserves ordering for a later pause and replies to every expired remove" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 100;
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"first.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-first\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"first.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-replay\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-replay\"]}}");
+
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"second.js\",\"lineNumber\":2}}");
+    try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-second\",\"locations\":[{\"scriptId\":\"9\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"9\",\"url\":\"second.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-second\"},\"callFrames\":[{\"callFrameId\":\"frame-2\",\"location\":{\"scriptId\":\"9\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-second\"]}}");
+    try std.testing.expectEqual(@as(usize, 2), harness.bridge.deferred_breakpoint_events.items.len);
+
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-first\"}}");
+    harness.bridge.onMessage(1, "{\"id\":54,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-second\"}}");
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.bridge.url_breakpoints.items[1].remove_started_ms = 0;
+    cdp.test_monotonic_now_ms = 100;
+    harness.bridge.checkBreakpointRemoveTimeouts();
+
+    const first_timeout = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingFirstTimeoutReply;
+    const second_timeout = (try harness.frontend.replyFor(arena.allocator(), 54)) orelse return error.MissingSecondTimeoutReply;
+    try std.testing.expect(first_timeout.object.get("error") != null);
+    try std.testing.expect(second_timeout.object.get("error") != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expect(harness.bridge.recovery != null);
+
+    const commands = try harness.relay.commands(arena.allocator());
+    var resume_index: ?usize = null;
+    for (commands.items, 0..) |command, index| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), command, .{});
+        if (std.mem.eql(u8, parsed.value.object.get("method").?.string, "Debugger.resume")) resume_index = index;
+    }
+    try std.testing.expect(resume_index != null);
+    try harness.replyTo(resume_index.?, "{\"result\":{}}");
+    try std.testing.expectEqual(@as(usize, 1), (try harness.frontend.closedIds(arena.allocator())).len);
+}
+
+test "a new removal interrupts an idle relay wait and starts its own deadline promptly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.request_timeout_ms = 1;
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.relay.hold_next_data.store(true, .release);
+    harness.relay.wake_clock_to = 1;
+    defer harness.relay.next_data_released.store(true, .release);
+
+    const PumpThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.pump() catch {};
+        }
+    };
+    const pump_thread = try std.Thread.spawn(.{}, PumpThread.run, .{PumpThread{ .bridge = harness.bridge }});
+    var waited: usize = 0;
+    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    const idle_wait_ms = harness.relay.next_data_timeout_ms.load(.acquire);
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    if (harness.relay.wake_count.load(.acquire) == 0) {
+        cdp.test_monotonic_now_ms = 1;
+        harness.relay.close_after_next_data = true;
+        harness.relay.next_data_released.store(true, .release);
+    }
+    pump_thread.join();
+
+    try std.testing.expectEqual(@as(u64, 500), idle_wait_ms);
+    try std.testing.expectEqual(@as(u64, 1), harness.relay.wake_count.load(.acquire));
+    const timeout_reply = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingTimeoutReply;
+    try std.testing.expect(timeout_reply.object.get("error") != null);
+}
+
+test "pump expires aggregate removal before delivering a late relay reply" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    cdp.test_monotonic_now_ms = 0;
+    defer cdp.test_monotonic_now_ms = null;
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}]}}");
+    harness.bridge.request_timeout_ms = 1;
+    harness.relay.hold_next_data.store(true, .release);
+    harness.relay.defer_wake_release = true;
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    const remove = try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[1], .{});
+    const remove_relay_id = remove.value.object.get("id").?.integer;
+    harness.bridge.url_breakpoints.items[0].remove_started_ms = 0;
+    harness.relay.next_data_json = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"result\":{{}}}}", .{remove_relay_id});
+    defer harness.relay.next_data_released.store(true, .release);
+    try std.testing.expectEqual(@as(?i64, 52), harness.bridge.url_breakpoints.items[0].remove_client_id);
+    try std.testing.expectEqual(@as(?i64, 0), harness.bridge.url_breakpoints.items[0].remove_started_ms);
+
+    const PumpThread = struct {
+        bridge: *cdp.Bridge,
+        fn run(self: @This()) void {
+            self.bridge.pump() catch {};
+        }
+    };
+    const pump_thread = try std.Thread.spawn(.{}, PumpThread.run, .{PumpThread{ .bridge = harness.bridge }});
+    var waited: usize = 0;
+    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    try std.testing.expect(harness.relay.next_data_entered.load(.acquire));
+    const requested_wait_ms = harness.relay.next_data_timeout_ms.load(.acquire);
+    try std.testing.expectEqual(@as(?u64, 1), harness.relay.wake_count.load(.acquire));
+    cdp.test_monotonic_now_ms = 1;
+    harness.relay.next_data_released.store(true, .release);
+    pump_thread.join();
+
+    try std.testing.expectEqual(@as(u64, 1), requested_wait_ms);
+    const reply = (try harness.frontend.replyFor(arena.allocator(), 52)) orelse return error.MissingRemoveReply;
+    try std.testing.expect(reply.object.get("result") == null);
+    try std.testing.expect(std.mem.indexOf(u8, reply.object.get("error").?.object.get("message").?.string, "Timed out") != null);
+}
+
 test "an explicit duplicate replay error is harmless after a hit and primary removal" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3662,4 +4909,281 @@ test "an over-budget initial breakpoint id is freed when alias tracking fails" {
     try std.testing.expectEqual(@as(usize, 2), commands.items.len);
     const recovery = try std.json.parseFromSlice(std.json.Value, arena.allocator(), commands.items[1], .{});
     try std.testing.expectEqualStrings("Debugger.resume", recovery.value.object.get("method").?.string);
+}
+
+const DisableBeforeReservedRemove = struct {
+    bridge: *cdp.Bridge,
+    triggered: bool = false,
+    fn run(context: *anyopaque) void {
+        const self: *DisableBeforeReservedRemove = @ptrCast(@alignCast(context));
+        if (self.triggered) return;
+        self.triggered = true;
+        self.bridge.onMessage(1, "{\"id\":55,\"method\":\"Debugger.disable\"}");
+    }
+};
+
+test "a failed disable cancelling a pending remove still releases reserved alias cleanup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+
+    var hook = DisableBeforeReservedRemove{ .bridge = harness.bridge };
+    cdp.test_before_reserved_remove_hook_context = &hook;
+    cdp.test_before_reserved_remove_hook = DisableBeforeReservedRemove.run;
+    defer {
+        cdp.test_before_reserved_remove_hook = null;
+        cdp.test_before_reserved_remove_hook_context = null;
+    }
+
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-replay-new\",\"locations\":[]}}");
+    const commands = try harness.relay.commands(arena.allocator());
+    var disable_index: ?usize = null;
+    var remove_new_index: ?usize = null;
+    for (commands.items, 0..) |command, index| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), command, .{});
+        const method = parsed.value.object.get("method").?.string;
+        if (std.mem.eql(u8, method, "Debugger.disable")) disable_index = index;
+        if (std.mem.eql(u8, method, "Debugger.removeBreakpoint")) {
+            if (std.mem.eql(u8, parsed.value.object.get("params").?.object.get("breakpointId").?.string, "bp-replay-new")) {
+                remove_new_index = index;
+            }
+        }
+    }
+    try std.testing.expect(disable_index != null);
+    try std.testing.expect(remove_new_index != null);
+    try harness.replyTo(disable_index.?, "{\"error\":{\"code\":-32000,\"message\":\"disable rejected\"}}");
+    try harness.replyTo(remove_new_index.?, "{\"result\":{}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.url_breakpoints.items.len);
+    try std.testing.expectEqual(@as(u32, 0), harness.bridge.url_breakpoints.items[0].remove_pending);
+    try std.testing.expect(harness.bridge.url_breakpoints.items[0].cleanup_failed);
+}
+
+test "a deferred pause with unmapped id triggers recovery when replay fails after removal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-client\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"8\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-ghost\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"8\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-ghost\"]}}");
+    harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
+    try harness.replyTo(2, "{\"result\":{}}");
+    try harness.replyTo(1, "{\"error\":{\"code\":-32000,\"message\":\"replay failed\"}}");
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+}
+
+test "a deferred pause with unmapped id triggers recovery when concurrent direct set fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-url\",\"locations\":[]}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S\",\"lineNumber\":3}}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-direct-ghost\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"S\",\"lineNumber\":3,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-direct-ghost\"]}}");
+
+    try harness.replyTo(1, "{\"result\":{\"breakpointId\":\"bp-url-replay\",\"locations\":[]}}");
+    try harness.replyTo(2, "{\"error\":{\"code\":-32000,\"message\":\"direct set failed\"}}");
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+}
+
+test "a URL breakpoint reply parse OOM recovers its waiting deferred pause" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":51,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"late.js\",\"lineNumber\":2}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S\",\"url\":\"late.js\",\"endLine\":4}}");
+    harness.bridge.deliver("{\"method\":\"Debugger.paused\",\"params\":{\"reason\":\"Breakpoint\",\"data\":{\"breakpointId\":\"bp-url-oom\"},\"callFrames\":[{\"callFrameId\":\"frame-1\",\"location\":{\"scriptId\":\"S\",\"lineNumber\":2,\"columnNumber\":0}}],\"hitBreakpoints\":[\"bp-url-oom\"]}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.deferred_breakpoint_events.items.len);
+
+    const commands = try harness.relay.commands(arena.allocator());
+    const url_relay_id = relayIdForMethod(commands.items, arena.allocator(), "Debugger.setBreakpointByUrl") orelse return error.MissingUrlSet;
+    const reply = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"result\":{{\"breakpointId\":\"bp-url-oom\",\"locations\":[]}}}}", .{url_relay_id});
+    cdp.test_request_allocation_failure = .direct_set_reply_parse;
+    defer cdp.test_request_allocation_failure = null;
+    harness.bridge.deliver(reply);
+
+    try std.testing.expect(harness.bridge.recovery != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.deferred_breakpoint_events.items.len);
+    try std.testing.expectEqual(@as(usize, 0), countPausedEvents(harness.frontend.sent.items, arena.allocator()));
+}
+
+test "Bridge.deinit destroys owned TransportFrontend without leaking" {
+    var script_relay = FakeRelay{ .allocator = std.testing.allocator };
+    defer script_relay.recorded.deinit(std.testing.allocator);
+    var fake_frontend = FakeFrontend{ .allocator = std.testing.allocator };
+    const owner = try std.testing.allocator.create(cdp.TransportFrontend);
+    owner.* = .{ .transport = try transport.Transport.init(std.testing.allocator, 0) };
+    const app = try std.testing.allocator.dupe(u8, "app");
+    defer std.testing.allocator.free(app);
+    const title = try std.testing.allocator.dupe(u8, "target");
+    defer std.testing.allocator.free(title);
+    const bridge = try cdp.Bridge.init(std.testing.allocator, script_relay.relay(), fake_frontend.frontend(), .{
+        .application = app,
+        .application_name = app,
+        .page = 1,
+        .title = title,
+    });
+    bridge.frontend_owner = owner;
+    bridge.deinit();
+}
+
+test "callerSite frees script_id when function_name allocation fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var frame_obj = std.json.ObjectMap{};
+    var loc_obj = std.json.ObjectMap{};
+    try loc_obj.put(std.testing.allocator, "scriptId", .{ .string = "S1" });
+    defer loc_obj.deinit(std.testing.allocator);
+    try loc_obj.put(std.testing.allocator, "lineNumber", .{ .integer = 4 });
+    try frame_obj.put(std.testing.allocator, "location", .{ .object = loc_obj });
+    defer frame_obj.deinit(std.testing.allocator);
+    try frame_obj.put(std.testing.allocator, "functionName", .{ .string = "boom" });
+    try std.testing.expectError(error.OutOfMemory, cdp.callerSite(failing.allocator(), .{ .object = frame_obj }));
+}
+
+test "non-breakpoint relay send failure clears pending state and replies with an error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+    harness.relay.fail_all_sends = true;
+    harness.bridge.onMessage(1, "{\"id\":88,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1+1\"}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+    try std.testing.expect(harness.frontend.sent.items.len > 0);
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), harness.frontend.sent.items[harness.frontend.sent.items.len - 1].json, .{});
+    try std.testing.expectEqual(@as(i64, 88), parsed.value.object.get("id").?.integer);
+    try std.testing.expect(parsed.value.object.get("error") != null);
+}
+
+test "failed relay send on direct Debugger.removeBreakpoint preserves direct_breakpoint_ids" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.deliver("{\"method\":\"Debugger.scriptParsed\",\"params\":{\"scriptId\":\"S1\",\"url\":\"direct.js\",\"endLine\":4}}");
+    harness.bridge.onMessage(1, "{\"id\":10,\"method\":\"Debugger.setBreakpoint\",\"params\":{\"location\":{\"scriptId\":\"S1\",\"lineNumber\":1}}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-direct-keep\",\"actualLocation\":{\"scriptId\":\"S1\",\"lineNumber\":1,\"columnNumber\":0}}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.direct_breakpoint_ids.items.len);
+
+    harness.relay.fail_all_sends = true;
+    harness.bridge.onMessage(1, "{\"id\":11,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-direct-keep\"}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.direct_breakpoint_ids.items.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), harness.frontend.sent.items[harness.frontend.sent.items.len - 1].json, .{});
+    try std.testing.expectEqual(@as(i64, 11), parsed.value.object.get("id").?.integer);
+    try std.testing.expect(parsed.value.object.get("error") != null);
+}
+
+test "removeUrlBreakpoint converts to direct error if url_breakpoints disappeared between register and lock" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":20,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"disappearing.js\",\"lineNumber\":1}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-vanished\",\"locations\":[]}}");
+
+    const HookContext = struct {
+        bridge: *cdp.Bridge,
+        relay: *FakeRelay,
+        fn run(raw: *anyopaque) void {
+            const ctx: *@This() = @ptrCast(@alignCast(raw));
+            ctx.bridge.freeUrlBreakpoint(ctx.bridge.url_breakpoints.orderedRemove(0));
+            ctx.relay.fail_all_sends = true;
+            cdp.test_before_remove_url_breakpoint_hook = null;
+            cdp.test_before_remove_url_breakpoint_hook_context = null;
+        }
+    };
+    var hook_ctx = HookContext{ .bridge = harness.bridge, .relay = harness.relay };
+    cdp.test_before_remove_url_breakpoint_hook_context = &hook_ctx;
+    cdp.test_before_remove_url_breakpoint_hook = HookContext.run;
+    defer {
+        cdp.test_before_remove_url_breakpoint_hook = null;
+        cdp.test_before_remove_url_breakpoint_hook_context = null;
+    }
+
+    harness.bridge.onMessage(1, "{\"id\":21,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-vanished\"}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.pending.count());
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), harness.frontend.sent.items[harness.frontend.sent.items.len - 1].json, .{});
+    try std.testing.expectEqual(@as(i64, 21), parsed.value.object.get("id").?.integer);
+    try std.testing.expect(parsed.value.object.get("error") != null);
+}
+
+test "removeUrlBreakpoint returns conflict when pending entry disappears before lock" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":30,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"race.js\",\"lineNumber\":1}}");
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":\"bp-race\",\"locations\":[]}}");
+    harness.bridge.onMessage(1, "{\"id\":31,\"method\":\"Debugger.disable\",\"params\":{}}");
+    const cmds = try harness.relay.commands(arena.allocator());
+    const disable_relay_id = relayIdForMethod(cmds.items, arena.allocator(), "Debugger.disable").?;
+    harness.bridge.onMessage(1, "{\"id\":32,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-race\"}}");
+    const sent_count_before_second_remove = harness.relay.countOf(.data);
+
+    const HookContext = struct {
+        bridge: *cdp.Bridge,
+        disable_relay_id: u64,
+        fn run(raw: *anyopaque) void {
+            const ctx: *@This() = @ptrCast(@alignCast(raw));
+            var msg_buf: [128]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "{{\"id\":{d},\"result\":{{}}}}", .{ctx.disable_relay_id}) catch unreachable;
+            ctx.bridge.deliver(msg);
+            cdp.test_before_remove_url_breakpoint_hook = null;
+            cdp.test_before_remove_url_breakpoint_hook_context = null;
+        }
+    };
+    var hook_ctx = HookContext{ .bridge = harness.bridge, .disable_relay_id = disable_relay_id };
+    cdp.test_before_remove_url_breakpoint_hook_context = &hook_ctx;
+    cdp.test_before_remove_url_breakpoint_hook = HookContext.run;
+    defer {
+        cdp.test_before_remove_url_breakpoint_hook = null;
+        cdp.test_before_remove_url_breakpoint_hook_context = null;
+    }
+
+    harness.bridge.onMessage(1, "{\"id\":33,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-race\"}}");
+    try std.testing.expectEqual(sent_count_before_second_remove, harness.relay.countOf(.data));
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), harness.frontend.sent.items[harness.frontend.sent.items.len - 1].json, .{});
+    try std.testing.expectEqual(@as(i64, 33), parsed.value.object.get("id").?.integer);
+    try std.testing.expectEqual(@as(i64, -32000), parsed.value.object.get("error").?.object.get("code").?.integer);
+}
+
+test "handleInitialBreakpointReply marks breakpoint inactive when breakpointId is non-string" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var harness = try Harness.create(arena.allocator());
+    defer harness.deinit();
+    harness.bridge.openSession(1);
+
+    harness.bridge.onMessage(1, "{\"id\":40,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"nullid.js\",\"lineNumber\":1}}");
+    try std.testing.expectEqual(@as(usize, 1), harness.bridge.url_breakpoints.items.len);
+    try harness.replyTo(0, "{\"result\":{\"breakpointId\":null,\"locations\":[]}}");
+    try std.testing.expectEqual(@as(usize, 0), harness.bridge.url_breakpoints.items.len);
 }

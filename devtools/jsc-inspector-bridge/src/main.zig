@@ -18,6 +18,7 @@ test {
 
 const Options = struct {
     discovery_timeout_ms: u64 = default_discovery_timeout_ms,
+    request_timeout_ms: u64 = cdp.default_request_timeout_ms,
     socket: ?[]const u8 = null,
     application: ?[]const u8 = null,
     target: ?[]const u8 = null,
@@ -93,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const bridge = try cdp.Bridge.start(allocator, init.io, client, target, options.port);
+    const bridge = try cdp.Bridge.startWithRequestTimeout(allocator, init.io, client, target, options.port, options.request_timeout_ms);
     defer bridge.deinit();
     try print(init, "CDP endpoint: http://127.0.0.1:{d}/json/list\n", .{bridge.boundPort()});
     try bridge.pump();
@@ -142,7 +143,7 @@ fn parseOptions(argv: []const []const u8) !Options {
         }
         if (index + 1 >= argv.len) return error.InvalidArguments;
         const value = argv[index + 1];
-        if (std.mem.eql(u8, arg, "--socket")) options.socket = value else if (std.mem.eql(u8, arg, "--application")) options.application = value else if (std.mem.eql(u8, arg, "--target")) options.target = value else if (std.mem.eql(u8, arg, "--port")) options.port = try std.fmt.parseInt(u16, value, 10) else if (std.mem.eql(u8, arg, "--discovery-timeout-ms")) options.discovery_timeout_ms = try parseDiscoveryTimeout(value) else return error.InvalidArguments;
+        if (std.mem.eql(u8, arg, "--socket")) options.socket = value else if (std.mem.eql(u8, arg, "--application")) options.application = value else if (std.mem.eql(u8, arg, "--target")) options.target = value else if (std.mem.eql(u8, arg, "--port")) options.port = try std.fmt.parseInt(u16, value, 10) else if (std.mem.eql(u8, arg, "--discovery-timeout-ms")) options.discovery_timeout_ms = try parseDiscoveryTimeout(value) else if (std.mem.eql(u8, arg, "--request-timeout-ms")) options.request_timeout_ms = try parseRequestTimeout(value) else return error.InvalidArguments;
         index += 1;
     }
     return options;
@@ -154,7 +155,14 @@ fn parseDiscoveryTimeout(value: []const u8) !u64 {
     return timeout_ms;
 }
 
+fn parseRequestTimeout(value: []const u8) !u64 {
+    const timeout_ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidArguments;
+    if (timeout_ms == 0 or timeout_ms > @as(u64, std.math.maxInt(i64))) return error.InvalidArguments;
+    return timeout_ms;
+}
+
 fn validOptions(options: Options) bool {
+    if (options.strict_target and (options.application == null or options.target == null)) return false;
     if (!options.discover_only) return true;
     return options.application != null and options.target != null and !options.probe and !options.trace and !options.strict_target;
 }
@@ -179,12 +187,13 @@ fn discoveryExitCode(err: anyerror) u8 {
 
 fn usage(init: std.process.Init) !void {
     try print(init,
-        \\usage: jsbay-inspector-bridge --socket <path> [--application <name>] [--target <name>] [--strict-target] [--discover-only] [--discovery-timeout-ms <ms>] [--port <port>]
+        \\usage: jsbay-inspector-bridge --socket <path> [--application <name>] [--target <name>] [--strict-target] [--discover-only] [--discovery-timeout-ms <ms>] [--request-timeout-ms <ms>] [--port <port>]
         \\
         \\  --socket       webinspectord relay socket (RWI_LISTEN_SOCKET from a booted simulator), or tcp://host:port
         \\  --application  application name shown by the relay; defaults to the first application
         \\  --target       JavaScript target title; defaults to the first JavaScript target
         \\  --discovery-timeout-ms  discovery deadline in milliseconds; default 10000, maximum 60000
+        \\  --request-timeout-ms    URL breakpoint removal deadline in milliseconds; default 15000, positive signed 64-bit range
         \\  --strict-target require --application and --target to match exactly one JavaScript target
         \\  --discover-only query an exact target without connecting a frontend; prints only a status and exits 0/2/3/4/5
         \\  --port         CDP listener port; 0 selects an ephemeral port
@@ -204,6 +213,9 @@ test "discovery-only options require exact selectors and reject payload tracing"
     try std.testing.expect(!validOptions(.{ .discover_only = true, .application = "app" }));
     try std.testing.expect(!validOptions(.{ .discover_only = true, .application = "app", .target = "runtime", .trace = true }));
     try std.testing.expect(!validOptions(.{ .discover_only = true, .application = "app", .target = "runtime", .probe = true }));
+    try std.testing.expect(!validOptions(.{ .strict_target = true }));
+    try std.testing.expect(!validOptions(.{ .strict_target = true, .application = "app" }));
+    try std.testing.expect(validOptions(.{ .strict_target = true, .application = "app", .target = "runtime" }));
 }
 
 test "discovery timeout option defaults to ten seconds and accepts bounded positive values" {
@@ -217,6 +229,22 @@ test "discovery timeout option defaults to ten seconds and accepts bounded posit
     const args = [_][]const u8{ "--socket", "tcp://127.0.0.1:9380", "--application", "demo", "--target", "runtime", "--strict-target", "--discovery-timeout-ms", "15000" };
     const options = try parseOptions(&args);
     try std.testing.expectEqual(@as(u64, 15_000), options.discovery_timeout_ms);
+}
+
+test "request timeout defaults to the desktop CDP budget and accepts long positive values" {
+    try std.testing.expectEqual(@as(u64, 15_000), (Options{}).request_timeout_ms);
+    try std.testing.expectEqual(@as(u64, 120_000), try parseRequestTimeout("120000"));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(i64)), try parseRequestTimeout("9223372036854775807"));
+    try std.testing.expectError(error.InvalidArguments, parseRequestTimeout("0"));
+    try std.testing.expectError(error.InvalidArguments, parseRequestTimeout("9223372036854775808"));
+    try std.testing.expectError(error.InvalidArguments, parseRequestTimeout("forever"));
+
+    const args = [_][]const u8{ "--socket", "tcp://127.0.0.1:9380", "--request-timeout-ms", "120000" };
+    const options = try parseOptions(&args);
+    try std.testing.expectEqual(@as(u64, 120_000), options.request_timeout_ms);
+    try std.testing.expectError(error.InvalidArguments, parseOptions(&.{ "--socket", "tcp://127.0.0.1:9380", "--request-timeout-ms", "0" }));
+    try std.testing.expectError(error.InvalidArguments, parseOptions(&.{ "--socket", "tcp://127.0.0.1:9380", "--request-timeout-ms", "9223372036854775808" }));
+    try std.testing.expectError(error.InvalidArguments, parseOptions(&.{ "--socket", "tcp://127.0.0.1:9380", "--request-timeout-ms" }));
 }
 
 test "discovery-only outcomes distinguish timeout from invalid data" {

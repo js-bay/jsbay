@@ -14,6 +14,7 @@ pub const Error = error{
     WriteFailed,
     ReadFailed,
     FrameTooLarge,
+    QueueFull,
     Closed,
     NoTarget,
     DiscoveryTimeout,
@@ -22,6 +23,8 @@ pub const Error = error{
 } || plist.Error || std.Thread.SpawnError;
 
 const max_frame_bytes: usize = 32 * 1024 * 1024;
+const max_queued_messages: usize = 4096;
+const max_queued_bytes: usize = 64 * 1024 * 1024;
 const connected_apps_retry_interval_ms: u64 = 1_000;
 
 /// Enables frame dumps on stderr for transport diagnosis.
@@ -123,6 +126,7 @@ pub const Message = struct {
     name: []const u8,
     info: plist.Value,
     arena: *std.heap.ArenaAllocator,
+    payload_bytes: usize = 0,
 
     pub fn deinit(self: *Message, allocator: Allocator) void {
         self.arena.deinit();
@@ -153,6 +157,9 @@ pub const Client = struct {
     queue_mutex: zev.Mutex = .{},
     queue_changed: zev.Condition = .init,
     queue: std.ArrayListUnmanaged(Message) = .empty,
+    queued_bytes: usize = 0,
+    wake_generation: u64 = 0,
+    observed_wake_generation: u64 = 0,
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reader: ?std.Thread = null,
 
@@ -232,10 +239,26 @@ pub const Client = struct {
         defer self.queue_mutex.unlock();
         while (self.queue.items.len == 0) {
             if (self.closed.load(.acquire)) return null;
+            if (self.wake_generation != self.observed_wake_generation) {
+                self.observed_wake_generation = self.wake_generation;
+                return null;
+            }
             const result = self.queue_changed.waitTimeout(&self.queue_mutex, timeout_ms);
             if (result == .timed_out) return null;
         }
-        return self.queue.orderedRemove(0);
+        self.observed_wake_generation = self.wake_generation;
+        const message = self.queue.orderedRemove(0);
+        self.queued_bytes -|= message.payload_bytes;
+        return message;
+    }
+
+    /// Interrupts a pending `next` wait so the bridge can recalculate its earliest request deadline.
+    pub fn wakeNext(self: *Client) void {
+        self.queue_mutex.lock();
+        self.wake_generation +%= 1;
+        if (self.wake_generation == 0) self.wake_generation = 1;
+        self.queue_changed.broadcast();
+        self.queue_mutex.unlock();
     }
 
     /// Returns true once the relay socket closed or the owner shut the client down.
@@ -322,7 +345,9 @@ pub const Client = struct {
         self.queue_mutex.lock();
         defer self.queue_mutex.unlock();
         if (self.closed.load(.acquire)) return error.Closed;
-        try self.queue.append(self.allocator, .{ .name = name, .info = info, .arena = arena });
+        if (self.queue.items.len >= max_queued_messages or payload.len > max_queued_bytes -| self.queued_bytes) return error.QueueFull;
+        try self.queue.append(self.allocator, .{ .name = name, .info = info, .arena = arena, .payload_bytes = payload.len });
+        self.queued_bytes += payload.len;
         self.queue_changed.signal();
     }
 
@@ -355,6 +380,7 @@ pub const Client = struct {
         defer self.queue_mutex.unlock();
         for (self.queue.items) |*message| message.deinit(self.allocator);
         self.queue.clearRetainingCapacity();
+        self.queued_bytes = 0;
     }
 };
 
@@ -516,9 +542,13 @@ fn attachWith(client: anytype, application_name: ?[]const u8, target_name: ?[]co
         const candidate_deadline = @min(deadline, zev.monotonicMilliseconds() + 1500);
         const found = (try waitForPage(client, candidate.id, target_name, candidate_deadline)) orelse continue;
         errdefer client.allocator.free(found.title);
+        const target_application = try client.allocator.dupe(u8, candidate.id);
+        errdefer client.allocator.free(target_application);
+        const target_application_name = try client.allocator.dupe(u8, candidate.name);
+        errdefer client.allocator.free(target_application_name);
         const target = Target{
-            .application = try client.allocator.dupe(u8, candidate.id),
-            .application_name = try client.allocator.dupe(u8, candidate.name),
+            .application = target_application,
+            .application_name = target_application_name,
             .page = found.page,
             .title = found.title,
         };
@@ -1624,6 +1654,65 @@ test "uuid4 has the expected shape" {
     try std.testing.expectEqual(@as(u8, '-'), id[18]);
     try std.testing.expectEqual(@as(u8, '-'), id[23]);
     try std.testing.expectEqual(@as(u8, '4'), id[14]);
+}
+
+test "wakeNext is not lost when it races with a newly starting next call" {
+    var client = Client{
+        .allocator = std.testing.allocator,
+        .fd = -1,
+        .connection_id = &.{},
+        .sender_id = &.{},
+    };
+    defer client.queue_changed.deinit();
+    defer client.queue_mutex.deinit();
+
+    const NextThread = struct {
+        client: *Client,
+        started: *std.atomic.Value(bool),
+        returned: *std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            self.started.store(true, .release);
+            const message = self.client.next(null) catch unreachable;
+            self.returned.store(message == null, .release);
+        }
+    };
+    const WakeThread = struct {
+        client: *Client,
+        started: *std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            self.started.store(true, .release);
+            self.client.wakeNext();
+        }
+    };
+
+    var next_started = std.atomic.Value(bool).init(false);
+    var next_returned = std.atomic.Value(bool).init(false);
+    var wake_started = std.atomic.Value(bool).init(false);
+    client.queue_mutex.lock();
+    const next_thread = std.Thread.spawn(.{}, NextThread.run, .{NextThread{
+        .client = &client,
+        .started = &next_started,
+        .returned = &next_returned,
+    }}) catch |err| {
+        client.queue_mutex.unlock();
+        return err;
+    };
+    const wake_thread = std.Thread.spawn(.{}, WakeThread.run, .{WakeThread{
+        .client = &client,
+        .started = &wake_started,
+    }}) catch |err| {
+        client.queue_mutex.unlock();
+        client.wakeNext();
+        next_thread.join();
+        return err;
+    };
+    var waited: usize = 0;
+    while ((!next_started.load(.acquire) or !wake_started.load(.acquire)) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    client.queue_mutex.unlock();
+    next_thread.join();
+    wake_thread.join();
+
+    try std.testing.expect(next_returned.load(.acquire));
 }
 
 test "WIR diagnostics contain only selector phase and monotonic duration" {

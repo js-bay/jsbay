@@ -176,6 +176,7 @@ const Parser = struct {
             },
             0xA => {
                 const count = try self.length(low, &cursor);
+                try self.ensureCollectionBytes(cursor, count, 1);
                 const items = try self.allocator.alloc(Value, count);
                 errdefer self.allocator.free(items);
                 for (items) |*item| item.* = try self.object(try self.ref(&cursor), depth + 1);
@@ -184,6 +185,7 @@ const Parser = struct {
             0xB, 0xC => return error.InvalidPlist,
             0xD => {
                 const count = try self.length(low, &cursor);
+                try self.ensureCollectionBytes(cursor, count, 2);
                 const keys = try self.allocator.alloc([]const u8, count);
                 defer self.allocator.free(keys);
                 const entries = try self.allocator.alloc(Entry, count);
@@ -215,6 +217,13 @@ const Parser = struct {
 
     fn ref(self: Parser, cursor: *usize) Error!u64 {
         return readUInt(try self.take(cursor, self.ref_size));
+    }
+
+    fn ensureCollectionBytes(self: Parser, cursor: usize, count: usize, refs_per_item: usize) Error!void {
+        if (cursor > self.bytes.len) return error.Truncated;
+        const remaining = self.bytes.len - cursor;
+        const per_item = std.math.mul(usize, self.ref_size, refs_per_item) catch return error.Truncated;
+        if (per_item == 0 or count > remaining / per_item) return error.Truncated;
     }
 
     fn take(self: Parser, cursor: *usize, count: usize) Error![]const u8 {
@@ -625,4 +634,18 @@ test "round trip long strings and data" {
     const decoded = try parse(allocator, bytes);
     try std.testing.expectEqualStrings(long, decoded.getString("long").?);
     try std.testing.expectEqualStrings(payload, decoded.get("payload").?.data);
+}
+
+test "truncated plist container rejects huge declared counts before allocating" {
+    // Minimal bplist00 with root object (index 0) at offset 8 = truncated 0xAF 0x13 <u64 max count> array.
+    const crafted = [_]u8{
+        'b',  'p',  'l',  'i',  's',  't',  '0',  '0',
+        0xaf, 0x13, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x12,
+    };
+    try std.testing.expectError(error.Truncated, parse(std.testing.allocator, &crafted));
 }
