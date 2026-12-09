@@ -4,6 +4,7 @@ const repository = @import("repository.zig");
 const ios_stdlib = @import("ios_stdlib.zig");
 const apple_archive = @import("apple_archive.zig");
 const sdk_abi = @import("sdk_abi.zig");
+const abi_baseline = @import("abi_baseline.zig");
 pub const test_tool_path = if (@import("builtin").is_test) @import("tool_options").executable else "";
 
 const Exit = error{ Usage, InvalidInput, PolicyFailure, ExternalFailure };
@@ -24,6 +25,7 @@ test {
         _ = @import("distribution_runner_tests.zig");
         _ = @import("android_maven_distribution_tests.zig");
         _ = @import("maven_artifact.zig");
+        _ = abi_baseline;
     }
 }
 
@@ -49,13 +51,15 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage() !void {
-    std.debug.print("usage: jsbay-tool <apple-archive|check-c-abi|write-android-exports-map|check-r8|prepare-ios-stdlib> ...\n", .{});
+    std.debug.print("usage: jsbay-tool <apple-archive|check-c-abi|check-abi-baseline|check-c-allocator|write-android-exports-map|check-r8|prepare-ios-stdlib> ...\n", .{});
     return error.Usage;
 }
 
 fn dispatch(command: []const u8, args: []const []const u8, environ: *const std.process.Environ.Map) !u8 {
     if (std.mem.eql(u8, command, "check-r8")) return checkR8(args);
     if (std.mem.eql(u8, command, "check-c-abi")) return checkCAbi(args, environ);
+    if (std.mem.eql(u8, command, "check-abi-baseline")) return checkAbiBaseline(args);
+    if (std.mem.eql(u8, command, "check-c-allocator")) return checkCAllocatorCommand(args);
     if (std.mem.eql(u8, command, "write-android-exports-map")) return writeAndroidExportsMap(args);
     _ = usage() catch {};
     return error.Usage;
@@ -171,6 +175,12 @@ fn checkCAbi(args: []const []const u8, environ: *const std.process.Environ.Map) 
     const cxx: []const u8 = if (builtin.os.tag == .windows) "c++" else "/usr/bin/c++";
     // Explicit host compiler selection; Zig supplies genuine Clang C/C++ frontends. Compile into the ignored cache rather than syntax-only: Zig's driver injects -c, which conflicts with -fsyntax-only under -Werror. This checks code generation too, with the same strict warning flags.
     try sdk_abi.check(std.heap.page_allocator, threaded.io());
+    var header_symbols = try headerSymbols(std.heap.page_allocator);
+    defer header_symbols.deinit();
+    try abi_baseline.checkBaselineHeaders(&header_symbols);
+    if (std.Io.Dir.cwd().access(threaded.io(), "src/root.zig", .{})) |_| {
+        try abi_baseline.checkRootExports(std.heap.page_allocator, threaded.io());
+    } else |_| {}
     const consumers = [_][]const u8{ "tests/c_consumer.c", "tests/bytecode_consumer.c", "tests/native_sync_consumer.c", "tests/async_promise_consumer.c", "tests/host_wake_consumer.c" };
     var compiler_env = std.process.Environ.Map.init(std.heap.page_allocator);
     defer compiler_env.deinit();
@@ -226,6 +236,25 @@ fn checkCAbi(args: []const []const u8, environ: *const std.process.Environ.Map) 
         std.debug.print("unexpected C ABI symbol: {s}\n", .{symbol});
     }
     return if (failed) error.PolicyFailure else 0;
+}
+
+fn checkAbiBaseline(args: []const []const u8) !u8 {
+    if (args.len != 0) return error.Usage;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    var symbols = try headerSymbols(std.heap.page_allocator);
+    defer symbols.deinit();
+    try abi_baseline.checkBaselineHeaders(&symbols);
+    try abi_baseline.checkRootExports(std.heap.page_allocator, threaded.io());
+    return 0;
+}
+
+fn checkCAllocatorCommand(args: []const []const u8) !u8 {
+    if (args.len != 0) return error.Usage;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    try abi_baseline.checkAllocatorRatchet(std.heap.page_allocator, threaded.io());
+    return 0;
 }
 
 fn isHex(value: []const u8) bool {
