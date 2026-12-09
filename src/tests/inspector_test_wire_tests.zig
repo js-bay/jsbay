@@ -117,9 +117,14 @@ fn writeDelayedBodyAndClose(stream: wire.TestStream) void {
 test "inspector HTTP EOF reader preserves a response split across socket timeouts" {
     const pair = try openSocketPair(true);
     defer pair.client.close();
-    errdefer pair.server.close();
-    try pair.server.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
-    const writer = try std.Thread.spawn(.{}, writeDelayedBodyAndClose, .{pair.server});
+    pair.server.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n") catch |err| {
+        pair.server.close();
+        return err;
+    };
+    const writer = std.Thread.spawn(.{}, writeDelayedBodyAndClose, .{pair.server}) catch |err| {
+        pair.server.close();
+        return err;
+    };
     defer writer.join();
 
     var out: std.ArrayList(u8) = .empty;
@@ -137,8 +142,10 @@ fn writeLateBodyAndClose(stream: wire.TestStream) void {
 test "inspector HTTP EOF reader enforces a deadline without a receive timeout" {
     const pair = try openSocketPair(false);
     defer pair.client.close();
-    errdefer pair.server.close();
-    const writer = try std.Thread.spawn(.{}, writeLateBodyAndClose, .{pair.server});
+    const writer = std.Thread.spawn(.{}, writeLateBodyAndClose, .{pair.server}) catch |err| {
+        pair.server.close();
+        return err;
+    };
     defer writer.join();
 
     var out: std.ArrayList(u8) = .empty;

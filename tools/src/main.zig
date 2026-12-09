@@ -26,6 +26,7 @@ test {
         _ = @import("android_maven_distribution_tests.zig");
         _ = @import("maven_artifact.zig");
         _ = abi_baseline;
+        _ = @import("abi_baseline_tests.zig");
     }
 }
 

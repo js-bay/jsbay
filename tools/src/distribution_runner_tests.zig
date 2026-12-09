@@ -71,7 +71,13 @@ test "test_pack_desktop_lib_stages_notices_and_requires_github_output" {
     try support.write(io, try support.join(a, work, &.{ "tests", "ci", "pack-desktop-lib.sh" }), try support.read(a, io, cwd, &.{ "tests", "ci", "pack-desktop-lib.sh" }));
     try support.write(io, gh_output, "");
 
-    var missing_out = try sdk.run(a, io, &.{ "env", try std.fmt.allocPrint(a, "RUNNER_TEMP={s}", .{runner_temp}), "bash", "tests/ci/pack-desktop-lib.sh", "0.1.4", "linux-x86_64", "quickjs_ng", "deadbeef" }, work);
+    var missing_temp = try sdk.run(a, io, &.{ "env", "-u", "RUNNER_TEMP", try std.fmt.allocPrint(a, "GITHUB_OUTPUT={s}", .{gh_output}), "bash", "tests/ci/pack-desktop-lib.sh", "0.1.4", "linux-x86_64", "quickjs_ng", "deadbeef" }, work);
+    defer missing_temp.deinit();
+    try testing.expect(!missing_temp.succeeded());
+    try testing.expectEqualStrings("", try support.read(a, io, fixture, &.{"github-output.txt"}));
+    try testing.expectError(error.FileNotFound, Dir.cwd().access(io, try support.join(a, work, &.{"jsbay-0.1.4-linux-x86_64-quickjs_ng.tar.gz"}), .{}));
+
+    var missing_out = try sdk.run(a, io, &.{ "env", "-u", "GITHUB_OUTPUT", try std.fmt.allocPrint(a, "RUNNER_TEMP={s}", .{runner_temp}), "bash", "tests/ci/pack-desktop-lib.sh", "0.1.4", "linux-x86_64", "quickjs_ng", "deadbeef" }, work);
     defer missing_out.deinit();
     try testing.expect(!missing_out.succeeded());
     try testing.expectError(error.FileNotFound, Dir.cwd().access(io, try support.join(a, work, &.{"jsbay-0.1.4-linux-x86_64-quickjs_ng.tar.gz"}), .{}));
