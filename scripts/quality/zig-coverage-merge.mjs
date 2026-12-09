@@ -19,7 +19,7 @@ function parseReport(xml, name) {
   for (const [, rawAttributes, body] of classes) {
     const filename = attributes(rawAttributes).filename ?? ''
     const parts = filename.split('/')
-    if (!/^[a-zA-Z0-9_./-]+\.(?:zig|c|m)$/.test(filename) || filename.startsWith('/') || parts.some(part => !part || part === '.' || part === '..' || part === 'tests')) {
+    if (!/^[a-zA-Z0-9_./-]+\.(?:zig|c|m|inc)$/.test(filename) || filename.startsWith('/') || parts.some(part => !part || part === '.' || part === '..' || part === 'tests')) {
       throw new Error(`${name} report contains a path outside the Zig source scope: ${filename}`)
     }
     if (lines.has(`${filename}:class`)) throw new Error(`${name} report contains duplicate source classes: ${filename}`)
