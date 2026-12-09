@@ -96,24 +96,33 @@ pub fn main(init: std.process.Init) !void {
 
     const bridge = try cdp.Bridge.startWithRequestTimeout(allocator, init.io, client, target, options.port, options.request_timeout_ms);
     defer bridge.deinit();
+    defer client.close();
     try print(init, "CDP endpoint: http://127.0.0.1:{d}/json/list\n", .{bridge.boundPort()});
     try bridge.pump();
 }
 
-fn probe(init: std.process.Init, allocator: std.mem.Allocator, client: *wir.Client, target: *const wir.Target) !void {
+fn probe(init: std.process.Init, allocator: std.mem.Allocator, client: anytype, target: *const wir.Target) !void {
+    return probeWithPrinter(init, allocator, client, target);
+}
+
+fn probeWithPrinter(init: ?std.process.Init, allocator: std.mem.Allocator, client: anytype, target: *const wir.Target) !void {
     try client.sendSocketData(target, "{\"id\":1,\"method\":\"Runtime.enable\"}");
-    const deadline = zev.monotonicMilliseconds() + 5_000;
-    while (zev.monotonicMilliseconds() < deadline) {
-        var message = (try client.next(500)) orelse continue;
+    const deadline = std.math.add(u64, zev.monotonicMilliseconds(), 5_000) catch std.math.maxInt(u64);
+    while (true) {
+        const now = zev.monotonicMilliseconds();
+        if (now >= deadline) return error.ProbeTimeout;
+        var message = (try client.next(@min(@as(u64, 500), deadline - now))) orelse {
+            if (client.isClosed()) return error.Closed;
+            continue;
+        };
         defer message.deinit(allocator);
         const data = switch (message.info.get("WIRMessageDataKey") orelse continue) {
             .data => |bytes| bytes,
             else => continue,
         };
-        try print(init, "relay data: {s}\n", .{data});
+        if (init) |process_init| try print(process_init, "relay data: {s}\n", .{data});
         if (cdp.isReplyTo(allocator, data, 1)) return;
     }
-    return error.ProbeTimeout;
 }
 
 fn parseOptions(argv: []const []const u8) !Options {
@@ -256,6 +265,34 @@ test "discovery-only outcomes distinguish timeout from invalid data" {
     try std.testing.expectEqual(@as(u8, 5), discoveryExitCode(error.DiscoveryTimeout));
     try std.testing.expectEqualStrings("error", discoveryStatus(error.DiscoveryFailed));
     try std.testing.expectEqual(@as(u8, 4), discoveryExitCode(error.DiscoveryFailed));
+}
+
+test "probe fails fast with Closed when relay disconnects before reply" {
+    const FakeProbeClient = struct {
+        closed: bool = false,
+        next_calls: usize = 0,
+        pub fn sendSocketData(self: *@This(), _: *const wir.Target, _: []const u8) wir.Error!void {
+            self.closed = true;
+        }
+        pub fn next(self: *@This(), _: ?u64) wir.Error!?wir.Message {
+            self.next_calls += 1;
+            return null;
+        }
+        pub fn isClosed(self: *const @This()) bool {
+            return self.closed;
+        }
+    };
+    var client = FakeProbeClient{};
+    const target = wir.Target{
+        .application = @constCast("PID:1"),
+        .application_name = @constCast("demo"),
+        .page = 1,
+        .title = @constCast("JSContext"),
+    };
+    const started = zev.monotonicMilliseconds();
+    try std.testing.expectError(error.Closed, probeWithPrinter(null, std.testing.allocator, &client, &target));
+    try std.testing.expectEqual(@as(usize, 1), client.next_calls);
+    try std.testing.expect(zev.monotonicMilliseconds() - started < 500);
 }
 
 fn print(init: std.process.Init, comptime format: []const u8, args: anytype) !void {
