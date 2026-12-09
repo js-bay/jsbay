@@ -2,7 +2,7 @@
 
 const c = @import("c_api.zig");
 
-fn nativeIsDataView(val: c.qjs.JSValue) bool {
+fn nativeIsDataView(_: ?*c.qjs.JSContext, val: c.qjs.JSValue) bool {
     return c.JS_IsDataView(val);
 }
 

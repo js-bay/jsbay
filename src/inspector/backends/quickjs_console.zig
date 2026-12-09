@@ -17,7 +17,7 @@ pub fn create(comptime c: type) type {
                 var raw_frames: [console_stack_frame_cap]qjs.JSDebugFrameInfo = undefined;
                 var copied: [console_stack_frame_cap]console_tap.CallFrame = undefined;
                 @import("../../tests/debug_cold_probe.zig").noteDebugStackCopy();
-                const frame_count: usize = @intCast(qjs.JS_CopyDebugStack(ctx, &raw_frames, raw_frames.len));
+                const frame_count: usize = @intCast(qjs.JS_CopyDebugStack(ctx, &raw_frames, raw_frames.len, null));
                 for (raw_frames[0..frame_count], 0..) |*frame, i| {
                     copied[i] = .{
                         .function_name = std.mem.span(@as([*:0]const u8, @ptrCast(&frame.name))),

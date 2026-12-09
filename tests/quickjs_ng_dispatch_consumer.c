@@ -36,10 +36,12 @@ static void eval_nested(JSContext *ctx) {
 }
 
 static void location(JSContext *ctx, const char *filename, int line, int column, int depth,
-                     uint64_t script_tag, void *opaque) {
+                     uint64_t script_tag, uint64_t frame_token, int repeated, void *opaque) {
     (void)column;
     (void)depth;
     (void)script_tag;
+    (void)frame_token;
+    (void)repeated;
     (void)opaque;
     if (strcmp(filename, "outer.js") != 0)
         return;
@@ -53,13 +55,16 @@ static void location(JSContext *ctx, const char *filename, int line, int column,
 }
 
 static void quiet_location(JSContext *ctx, const char *filename, int line, int column,
-                           int depth, uint64_t script_tag, void *opaque) {
+                           int depth, uint64_t script_tag, uint64_t frame_token, int repeated,
+                           void *opaque) {
     (void)ctx;
     (void)filename;
     (void)line;
     (void)column;
     (void)depth;
     (void)script_tag;
+    (void)frame_token;
+    (void)repeated;
     (void)opaque;
     quiet_location_calls++;
 }

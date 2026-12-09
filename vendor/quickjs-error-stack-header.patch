@@ -1,6 +1,8 @@
+diff --git a/quickjs.c b/quickjs.c
+index 7ef48e2..1fc9cae 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -7642,9 +7642,56 @@
+@@ -7678,9 +7678,56 @@ static const char *get_prop_string(JSContext *ctx, JSValueConst obj, JSAtom prop
  
  #define JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL (1 << 0)
  
@@ -58,7 +60,7 @@
                              const char *filename, int line_num, int col_num,
                              int backtrace_flags)
  {
-@@ -7659,6 +7706,7 @@
+@@ -7695,6 +7742,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_obj,
          return; /* protection in the out of memory case */
      
      js_dbuf_init(ctx, &dbuf);
@@ -66,7 +68,7 @@
      if (filename) {
          dbuf_printf(&dbuf, "    at %s", filename);
          if (line_num != -1)
-@@ -7719,10 +7767,21 @@
+@@ -7755,12 +7803,23 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_obj,
      if (dbuf_error(&dbuf))
          str = JS_NULL;
      else
@@ -75,8 +77,8 @@
      dbuf_free(&dbuf);
      JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, str,
                             JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-+}
-+
+ }
+ 
 +/* Stack formatting can allocate and replace the pending exception. */
 +static void build_backtrace(JSContext *ctx, JSValueConst error_obj,
 +                            const char *filename, int line_num, int col_num,
@@ -86,12 +88,16 @@
 +    jsbay_build_backtrace_body(ctx, retained, filename, line_num, col_num,
 +                              backtrace_flags);
 +    JS_FreeValue(ctx, retained);
- }
- 
++}
++
  /* Note: it is important that no exception is returned by this function */
+ static BOOL is_backtrace_needed(JSContext *ctx, JSValueConst obj)
+ {
+diff --git a/tests/test_builtin.js b/tests/test_builtin.js
+index c20d740..3289912 100644
 --- a/tests/test_builtin.js
 +++ b/tests/test_builtin.js
-@@ -549,7 +549,8 @@
+@@ -549,7 +549,8 @@ function check_error_pos(e, expected_error, line_num, col_num, level)
      level |= 0;
      expected_pos = ":" + line_num + ":" + col_num;
      tab = e.stack.split("\n");

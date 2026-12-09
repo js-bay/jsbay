@@ -77,12 +77,13 @@ fn evaluateQuickJs(ctx: ActiveEngine.Context, source: []const u8, filename: []co
     const source_z = gpa.dupeSentinel(u8, source, 0) catch return .{ .out_of_memory = true };
     defer gpa.free(source_z);
     if (path) |file| {
-        var source_url: [*c]u8 = null;
-        const compiled = if (comptime source_url_cache_envelope)
-            qjs.jsbay_qjs_eval_with_source_url(ctx, source_z.ptr, source_z.len, filename_z.ptr, qjs.JS_EVAL_TYPE_GLOBAL | module.QJS_EVAL_FLAG_COMPILE_ONLY, &source_url)
-        else
-            qjs.JS_Eval(ctx, source_z.ptr, source_z.len, filename_z.ptr, qjs.JS_EVAL_TYPE_GLOBAL | module.QJS_EVAL_FLAG_COMPILE_ONLY);
-        defer if (source_url != null) qjs.js_free(ctx, source_url);
+        if (comptime source_url_cache_envelope) qjs.jsbay_qjs_set_capture_compiled_source_url(ctx, 1);
+        defer if (comptime source_url_cache_envelope) qjs.jsbay_qjs_set_capture_compiled_source_url(ctx, 0);
+        const compiled = qjs.JS_Eval(ctx, source_z.ptr, source_z.len, filename_z.ptr, qjs.JS_EVAL_TYPE_GLOBAL | module.QJS_EVAL_FLAG_COMPILE_ONLY);
+        const source_url: [*c]u8 = if (comptime source_url_cache_envelope) qjs.jsbay_qjs_take_compiled_source_url(ctx) else null;
+        defer if (comptime source_url_cache_envelope) {
+            if (source_url != null) qjs.js_free(ctx, source_url);
+        };
         if (c.jsIsException(compiled)) return quickJsResult(ctx, compiled, false);
         var size: usize = 0;
         const bytes = qjs.JS_WriteObject(ctx, &size, compiled, 1);

@@ -11,7 +11,7 @@ for mode in direct switch; do
     if [ "$mode" = switch ]; then extra=-DEMSCRIPTEN; fi
     "${CC:-cc}" -O2 -DJSBAY_INSPECTOR=1 -DJSBAY_DISPATCH_PROBE=1 \
         -DJSBAY_TEST_INCLUDE_QUICKJS_C=1 \
-        -DJSBAY_HEAP_SNAPSHOT=0 $extra -I"$src" \
+        -DJSBAY_HEAP_SNAPSHOT=0 $extra -I"$src" -I"$root/src/backend/quickjs_common" \
         "$src/dtoa.c" "$src/libregexp.c" "$src/libunicode.c" \
         "$root/tests/quickjs_ng_dispatch_consumer.c" -lm -o "$out/$mode"
     "$out/$mode"

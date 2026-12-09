@@ -1,0 +1,240 @@
+diff --git i/cutils.h w/cutils.h
+index 094a8f1..62bf9a6 100644
+--- i/cutils.h
++++ w/cutils.h
+@@ -25,6 +25,7 @@
+ #ifndef CUTILS_H
+ #define CUTILS_H
+ 
++#include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <inttypes.h>
+diff --git i/quickjs.c w/quickjs.c
+index 84f35f5..36fa26f 100644
+--- i/quickjs.c
++++ w/quickjs.c
+@@ -1956,9 +1956,14 @@ static inline int js_resize_array(JSContext *ctx, void **parray, int elem_size,
+         return 0;
+ }
+ 
++static void *js_dbuf_realloc_rt(void *opaque, void *ptr, size_t size)
++{
++    return js_realloc_rt(opaque, ptr, size);
++}
++
+ static inline void js_dbuf_init(JSContext *ctx, DynBuf *s)
+ {
+-    dbuf_init2(s, ctx->rt, (DynBufReallocFunc *)js_realloc_rt);
++    dbuf_init2(s, ctx->rt, js_dbuf_realloc_rt);
+ }
+ 
+ static void *js_realloc_bytecode_rt(void *opaque, void *ptr, size_t size)
+@@ -2470,6 +2475,10 @@ void JS_FreeRuntime(JSRuntime *rt)
+     /* don't remove the weak objects to avoid create new jobs with
+        FinalizationRegistry */
+     JS_RunGCInternal(rt, FALSE);
++    /* Keep the runtime-finalizer hook used by the embedding layer. */
++    extern void jsbay_qjs_JS_RunRuntimeFinalizers(JSRuntime *rt);
++    jsbay_qjs_JS_RunRuntimeFinalizers(rt);
++
+ 
+ #ifdef DUMP_LEAKS
+     /* leaking objects */
+@@ -4029,6 +4038,31 @@ static JSValue js_new_string16_len(JSContext *ctx, const uint16_t *buf, int len)
+     return JS_MKPTR(JS_TAG_STRING, str);
+ }
+ 
++JSValue jsbay_qjs_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
++{
++    if (len > JS_STRING_LEN_MAX)
++        return JS_ThrowRangeError(ctx, "invalid string length");
++    if (len == 0)
++        return js_new_string8_len(ctx, "", 0);
++    return js_new_string16_len(ctx, buf, (int)len);
++}
++
++int jsbay_qjs_CopyStringUTF16(JSValueConst val, uint16_t *out, size_t capacity, size_t *out_len)
++{
++    JSString *str;
++    size_t i;
++
++    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING || !out_len)
++        return -1;
++    str = JS_VALUE_GET_STRING(val);
++    *out_len = str->len;
++    if (capacity < str->len)
++        return 1;
++    for (i = 0; i < str->len; i++)
++        out[i] = str->is_wide_char ? str->u.str16[i] : str->u.str8[i];
++    return 0;
++}
++
+ static JSValue js_new_string_char(JSContext *ctx, uint16_t c)
+ {
+     if (c < 0x100) {
+@@ -7744,6 +7778,42 @@ JSValue JS_NewError(JSContext *ctx)
+     return JS_NewObjectClass(ctx, JS_CLASS_ERROR);
+ }
+ 
++JSClassID jsbay_qjs_class_id(int kind)
++{
++    _Static_assert(JS_TYPED_ARRAY_COUNT == JSBAY_QJS_TYPED_ARRAY_COUNT, "typed array count mismatch");
++    _Static_assert(JS_CLASS_UINT8C_ARRAY + JS_TYPED_ARRAY_FLOAT16 == JS_CLASS_FLOAT16_ARRAY, "float16 enum mismatch");
++    _Static_assert(JS_CLASS_UINT8C_ARRAY + JS_TYPED_ARRAY_FLOAT64 == JS_CLASS_FLOAT64_ARRAY, "float64 enum mismatch");
++    switch (kind) {
++    case JSBAY_QJS_CLASS_ARRAY: return JS_CLASS_ARRAY;
++    case JSBAY_QJS_CLASS_ARRAY_BUFFER: return JS_CLASS_ARRAY_BUFFER;
++    case JSBAY_QJS_CLASS_DATAVIEW: return JS_CLASS_DATAVIEW;
++    case JSBAY_QJS_CLASS_DATE: return JS_CLASS_DATE;
++    case JSBAY_QJS_CLASS_PROXY: return JS_CLASS_PROXY;
++    default:
++        if (kind >= JSBAY_QJS_CLASS_TYPED_ARRAY_BASE &&
++            kind < JSBAY_QJS_CLASS_TYPED_ARRAY_BASE + JSBAY_QJS_TYPED_ARRAY_COUNT)
++            return (JSClassID)(JS_CLASS_UINT8C_ARRAY +
++                               (kind - JSBAY_QJS_CLASS_TYPED_ARRAY_BASE));
++        return 0;
++    }
++}
++
++JSValue jsbay_qjs_new_native_error(JSContext *ctx, int error_num)
++{
++    JSValue obj;
++    _Static_assert(JSBAY_QJS_ERROR_RANGE == JS_RANGE_ERROR, "range enum mismatch");
++    _Static_assert(JSBAY_QJS_ERROR_REFERENCE == JS_REFERENCE_ERROR, "ref enum mismatch");
++    _Static_assert(JSBAY_QJS_ERROR_SYNTAX == JS_SYNTAX_ERROR, "syntax enum mismatch");
++    _Static_assert(JSBAY_QJS_ERROR_TYPE == JS_TYPE_ERROR, "type enum mismatch");
++    if (!ctx || error_num < 0 || error_num >= JS_NATIVE_ERROR_COUNT)
++        return JS_EXCEPTION;
++    obj = JS_NewObjectProtoClass(ctx, ctx->native_error_proto[error_num],
++                                 JS_CLASS_ERROR);
++    if (!JS_IsException(obj) && !ctx->rt->in_out_of_memory)
++        build_backtrace(ctx, obj, NULL, 0, 0, 0);
++    return obj;
++}
++
+ static JSValue JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num,
+                               const char *fmt, va_list ap, BOOL add_backtrace)
+ {
+@@ -32030,6 +32100,7 @@ static int exec_module_list_cmp(const void *p1, const void *p2, void *opaque)
+ static int js_execute_async_module(JSContext *ctx, JSModuleDef *m);
+ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
+                                   JSValue *pvalue);
++static void js_promise_set_handled(JSContext *ctx, JSValueConst promise);
+ #ifdef DUMP_MODULE_EXEC
+ static void js_dump_module(JSContext *ctx, const char *str, JSModuleDef *m)
+ {
+@@ -32190,6 +32261,7 @@ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
+             JS_FreeValue(ctx, promise);
+         } else if (state == JS_PROMISE_REJECTED) {
+             *pvalue = JS_PromiseResult(ctx, promise);
++            js_promise_set_handled(ctx, promise);
+             JS_FreeValue(ctx, promise);
+             return -1;
+         } else {
+@@ -56444,6 +56516,20 @@ JSValue JS_PromiseResult(JSContext *ctx, JSValue promise)
+     return JS_DupValue(ctx, s->promise_result);
+ }
+ 
++static void js_promise_set_handled(JSContext *ctx, JSValueConst promise)
++{
++    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
++    if (!s)
++        return;
++    if (s->promise_state == JS_PROMISE_REJECTED && !s->is_handled &&
++        ctx->rt->host_promise_rejection_tracker) {
++        ctx->rt->host_promise_rejection_tracker(ctx, promise, s->promise_result,
++                                               TRUE,
++                                               ctx->rt->host_promise_rejection_tracker_opaque);
++    }
++    s->is_handled = TRUE;
++}
++
+ static int js_create_resolving_functions(JSContext *ctx, JSValue *args,
+                                          JSValueConst promise);
+ 
+@@ -57652,6 +57738,34 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
+     return result_promise;
+ }
+ 
++/* Attach native observers without consulting promise.constructor or
++   Symbol.species. The returned intrinsic Promise exists only to satisfy the
++   reaction machinery and is immediately released by the embedding caller. */
++JSValue JS_BayPromiseThen(JSContext *ctx, JSValueConst promise,
++                          JSValueConst on_fulfilled,
++                          JSValueConst on_rejected)
++{
++    JSValue result_promise, resolving_funcs[2];
++    JSValueConst handlers[2];
++    int ret, i;
++
++    if (!JS_GetOpaque2(ctx, promise, JS_CLASS_PROMISE))
++        return JS_EXCEPTION;
++    result_promise = JS_NewPromiseCapability(ctx, resolving_funcs);
++    if (JS_IsException(result_promise))
++        return result_promise;
++    handlers[0] = on_fulfilled;
++    handlers[1] = on_rejected;
++    ret = perform_promise_then(ctx, promise, handlers, resolving_funcs);
++    for (i = 0; i < 2; i++)
++        JS_FreeValue(ctx, resolving_funcs[i]);
++    if (ret) {
++        JS_FreeValue(ctx, result_promise);
++        return JS_EXCEPTION;
++    }
++    return result_promise;
++}
++
+ static JSValue js_promise_catch(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+ {
+@@ -60676,6 +60790,11 @@ static JSValue js_array_buffer_transfer(JSContext *ctx,
+         abuf->data = NULL;
+         abuf->byte_length = 0;
+         abuf->detached = TRUE;
++        /* The store was either handed to the new buffer together with
++           free_func/opaque, or already released above; the finalizer of
++           the detached source must not release it a second time. */
++        abuf->free_func = NULL;
++        abuf->opaque = NULL;
+         js_array_buffer_update_typed_arrays(abuf);
+     }
+     return res;
+diff --git i/quickjs.h w/quickjs.h
+index 32a54fb..55f4679 100644
+--- i/quickjs.h
++++ w/quickjs.h
+@@ -688,6 +688,23 @@ JSValue JS_GetException(JSContext *ctx);
+ JS_BOOL JS_HasException(JSContext *ctx);
+ JS_BOOL JS_IsError(JSContext *ctx, JSValueConst val);
+ JSValue JS_NewError(JSContext *ctx);
++enum {
++    JSBAY_QJS_CLASS_ARRAY = 0,
++    JSBAY_QJS_CLASS_ARRAY_BUFFER = 1,
++    JSBAY_QJS_CLASS_DATAVIEW = 2,
++    JSBAY_QJS_CLASS_DATE = 3,
++    JSBAY_QJS_CLASS_PROXY = 4,
++    JSBAY_QJS_CLASS_TYPED_ARRAY_BASE = 16,
++    JSBAY_QJS_TYPED_ARRAY_COUNT = 12,
++};
++enum {
++    JSBAY_QJS_ERROR_RANGE = 1,
++    JSBAY_QJS_ERROR_REFERENCE = 2,
++    JSBAY_QJS_ERROR_SYNTAX = 3,
++    JSBAY_QJS_ERROR_TYPE = 4,
++};
++JSClassID jsbay_qjs_class_id(int kind);
++JSValue jsbay_qjs_new_native_error(JSContext *ctx, int error_num);
+ JSValue __js_printf_like(2, 3) JS_ThrowSyntaxError(JSContext *ctx, const char *fmt, ...);
+ JSValue __js_printf_like(2, 3) JS_ThrowTypeError(JSContext *ctx, const char *fmt, ...);
+ JSValue __js_printf_like(2, 3) JS_ThrowReferenceError(JSContext *ctx, const char *fmt, ...);
+@@ -948,6 +965,9 @@ typedef enum JSPromiseStateEnum {
+ } JSPromiseStateEnum;
+ 
+ JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs);
++JSValue JS_BayPromiseThen(JSContext *ctx, JSValueConst promise,
++                          JSValueConst on_fulfilled,
++                          JSValueConst on_rejected);
+ JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValue promise);
+ JSValue JS_PromiseResult(JSContext *ctx, JSValue promise);
+ 

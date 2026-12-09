@@ -30,3 +30,27 @@ test "class ids stay distinct when two runtimes first use different classes" {
     _ = c_api.JS_NewClassID(rt_a, &second);
     try testing.expectEqual(@as(c_int, 0), c.JS_NewClass(rt_a, second, &def_second));
 }
+
+test "quickjs: runtime finalizer re-registration during teardown runs before freeRuntime" {
+    const backend = @import("../backend.zig");
+    if (comptime backend.active_backend != .quickjs) return error.SkipZigTest;
+    const rt = c.JS_NewRuntime() orelse return error.RuntimeCreationFailed;
+    const State = struct {
+        calls: usize = 0,
+        add_ok: bool = false,
+        fn inner(_: ?*c.JSRuntime, opaque_ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(opaque_ptr.?));
+            self.calls += 1;
+        }
+        fn outer(runtime: ?*c.JSRuntime, opaque_ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(opaque_ptr.?));
+            self.calls += 1;
+            self.add_ok = c.JS_AddRuntimeFinalizer(runtime, &inner, opaque_ptr) == 0;
+        }
+    };
+    var state: State = .{};
+    try testing.expectEqual(@as(c_int, 0), c.JS_AddRuntimeFinalizer(rt, &State.outer, &state));
+    c.JS_FreeRuntime(rt);
+    try testing.expect(state.add_ok);
+    try testing.expectEqual(@as(usize, 2), state.calls);
+}
