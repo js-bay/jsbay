@@ -48,13 +48,23 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # L1 — desktop static libraries (one job per runner image)
+  # L1 — desktop static libraries (matrix over platform architecture)
   # ---------------------------------------------------------------------------
   build-libs-linux:
-    name: L1 linux-x86_64
+    name: L1 ${{ matrix.arch }}
     if: ${{ !inputs.verify_only && !inputs.recovery_run_id }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-linux-gnu
+          - arch: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-linux-gnu
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -76,274 +86,54 @@ jobs:
           label="$(zig build tool -- release-version "$VERSION_INPUT" "$GITHUB_REF" "$GITHUB_RUN_ID")"
           echo "label=$label" >> "$GITHUB_OUTPUT"
 
-      - name: Build library quickjs_ng (linux-x86_64)
+      - name: Build library quickjs_ng (${{ matrix.arch }})
         shell: bash
         run: |
           set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs_ng \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "false" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=x86_64-linux-gnu" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=x86_64-linux-gnu"
-          fi
+          zig build \
+            -Dbackend=quickjs_ng \
+            -Doptimize=ReleaseFast \
+            -Dlibrary-only=true \
+            "-Dtarget=${{ matrix.target }}" \
+            --summary all
 
-      - name: Pack artifact quickjs_ng (linux-x86_64)
+      - name: Pack artifact quickjs_ng (${{ matrix.arch }})
         id: pack_qjsng
         shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-linux-x86_64-quickjs_ng"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs_ng" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+        run: bash tests/ci/pack-desktop-lib.sh "${{ steps.ver.outputs.label }}" "${{ matrix.arch }}" "quickjs_ng" "${{ github.sha }}"
 
-      - name: Run consumers from desktop archive (quickjs_ng / linux-x86_64)
+      - name: Run consumers from desktop archive (quickjs_ng / ${{ matrix.arch }})
         shell: bash
         run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjsng.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs_ng"
 
-      - name: Upload build artifact (quickjs_ng / linux-x86_64)
+      - name: Upload build artifact (quickjs_ng / ${{ matrix.arch }})
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pack_qjsng.outputs.name }}
           path: ${{ steps.pack_qjsng.outputs.archive }}
           if-no-files-found: error
 
-      - name: Build library quickjs (linux-x86_64)
+      - name: Build library quickjs (${{ matrix.arch }})
         shell: bash
         run: |
           set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "false" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=x86_64-linux-gnu" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=x86_64-linux-gnu"
-          fi
+          zig build \
+            -Dbackend=quickjs \
+            -Doptimize=ReleaseFast \
+            -Dlibrary-only=true \
+            "-Dtarget=${{ matrix.target }}" \
+            --summary all
 
-      - name: Pack artifact quickjs (linux-x86_64)
+      - name: Pack artifact quickjs (${{ matrix.arch }})
         id: pack_qjs
         shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-linux-x86_64-quickjs"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+        run: bash tests/ci/pack-desktop-lib.sh "${{ steps.ver.outputs.label }}" "${{ matrix.arch }}" "quickjs" "${{ github.sha }}"
 
-      - name: Run consumers from desktop archive (quickjs / linux-x86_64)
+      - name: Run consumers from desktop archive (quickjs / ${{ matrix.arch }})
         shell: bash
         run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjs.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs"
 
-      - name: Upload build artifact (quickjs / linux-x86_64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ steps.pack_qjs.outputs.name }}
-          path: ${{ steps.pack_qjs.outputs.archive }}
-          if-no-files-found: error
-
-  build-libs-linux-arm:
-    name: L1 linux-aarch64
-    if: ${{ !inputs.verify_only && !inputs.recovery_run_id }}
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-        with:
-          version: 0.17.0
-
-      - name: Resolve version label
-        id: ver
-        shell: bash
-        env:
-          VERSION_INPUT: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          label="$(zig build tool -- release-version "$VERSION_INPUT" "$GITHUB_REF" "$GITHUB_RUN_ID")"
-          echo "label=$label" >> "$GITHUB_OUTPUT"
-
-      - name: Build library quickjs_ng (linux-aarch64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs_ng \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "false" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=aarch64-linux-gnu" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=aarch64-linux-gnu"
-          fi
-
-      - name: Pack artifact quickjs_ng (linux-aarch64)
-        id: pack_qjsng
-        shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-linux-aarch64-quickjs_ng"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs_ng" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-
-      - name: Run consumers from desktop archive (quickjs_ng / linux-aarch64)
-        shell: bash
-        run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjsng.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs_ng"
-
-      - name: Upload build artifact (quickjs_ng / linux-aarch64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ steps.pack_qjsng.outputs.name }}
-          path: ${{ steps.pack_qjsng.outputs.archive }}
-          if-no-files-found: error
-
-      - name: Build library quickjs (linux-aarch64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "false" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=aarch64-linux-gnu" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=aarch64-linux-gnu"
-          fi
-
-      - name: Pack artifact quickjs (linux-aarch64)
-        id: pack_qjs
-        shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-linux-aarch64-quickjs"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-
-      - name: Run consumers from desktop archive (quickjs / linux-aarch64)
-        shell: bash
-        run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjs.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs"
-
-      - name: Upload build artifact (quickjs / linux-aarch64)
+      - name: Upload build artifact (quickjs / ${{ matrix.arch }})
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pack_qjs.outputs.name }}
@@ -351,10 +141,20 @@ jobs:
           if-no-files-found: error
 
   build-libs-macos:
-    name: L1 macos-aarch64
+    name: L1 ${{ matrix.arch }}
     if: ${{ !inputs.verify_only && !inputs.recovery_run_id }}
-    runs-on: macos-26
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: macos-aarch64
+            runner: macos-26
+            target: aarch64-macos.11.0
+          - arch: macos-x86_64
+            runner: macos-26-intel
+            target: x86_64-macos.11.0
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -376,398 +176,90 @@ jobs:
           label="$(zig build tool -- release-version "$VERSION_INPUT" "$GITHUB_REF" "$GITHUB_RUN_ID")"
           echo "label=$label" >> "$GITHUB_OUTPUT"
 
-      - name: Build library quickjs_ng (macos-aarch64)
+      - name: Build library quickjs_ng (${{ matrix.arch }})
         shell: bash
         run: |
           set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs_ng \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "true" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=aarch64-macos.11.0" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=aarch64-macos.11.0"
-          fi
+          sysroot="$(xcrun --sdk macosx --show-sdk-path)"
+          test -d "$sysroot"
+          zig build \
+            -Dbackend=quickjs_ng \
+            -Doptimize=ReleaseFast \
+            -Dlibrary-only=true \
+            "-Dtarget=${{ matrix.target }}" \
+            "-Dapple-sysroot=$sysroot" \
+            --summary all
 
-      - name: Pack artifact quickjs_ng (macos-aarch64)
+      - name: Pack artifact quickjs_ng (${{ matrix.arch }})
         id: pack_qjsng
         shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-macos-aarch64-quickjs_ng"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs_ng" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+        run: bash tests/ci/pack-desktop-lib.sh "${{ steps.ver.outputs.label }}" "${{ matrix.arch }}" "quickjs_ng" "${{ github.sha }}"
 
-      - name: Run consumers from desktop archive (quickjs_ng / macos-aarch64)
+      - name: Run consumers from desktop archive (quickjs_ng / ${{ matrix.arch }})
         shell: bash
         run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjsng.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs_ng"
 
-      - name: Upload build artifact (quickjs_ng / macos-aarch64)
+      - name: Upload build artifact (quickjs_ng / ${{ matrix.arch }})
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pack_qjsng.outputs.name }}
           path: ${{ steps.pack_qjsng.outputs.archive }}
           if-no-files-found: error
 
-      - name: Build library quickjs (macos-aarch64)
+      - name: Build library quickjs (${{ matrix.arch }})
         shell: bash
         run: |
           set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "true" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=aarch64-macos.11.0" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=aarch64-macos.11.0"
-          fi
+          sysroot="$(xcrun --sdk macosx --show-sdk-path)"
+          test -d "$sysroot"
+          zig build \
+            -Dbackend=quickjs \
+            -Doptimize=ReleaseFast \
+            -Dlibrary-only=true \
+            "-Dtarget=${{ matrix.target }}" \
+            "-Dapple-sysroot=$sysroot" \
+            --summary all
 
-      - name: Pack artifact quickjs (macos-aarch64)
+      - name: Pack artifact quickjs (${{ matrix.arch }})
         id: pack_qjs
         shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-macos-aarch64-quickjs"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+        run: bash tests/ci/pack-desktop-lib.sh "${{ steps.ver.outputs.label }}" "${{ matrix.arch }}" "quickjs" "${{ github.sha }}"
 
-      - name: Run consumers from desktop archive (quickjs / macos-aarch64)
+      - name: Run consumers from desktop archive (quickjs / ${{ matrix.arch }})
         shell: bash
         run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjs.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs"
 
-      - name: Upload build artifact (quickjs / macos-aarch64)
+      - name: Upload build artifact (quickjs / ${{ matrix.arch }})
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pack_qjs.outputs.name }}
           path: ${{ steps.pack_qjs.outputs.archive }}
           if-no-files-found: error
 
-      - name: Build library jsc (macos-aarch64)
+      - name: Build library jsc (${{ matrix.arch }})
         shell: bash
         run: |
           set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=jsc \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "true" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=aarch64-macos.11.0" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=aarch64-macos.11.0"
-          fi
+          sysroot="$(xcrun --sdk macosx --show-sdk-path)"
+          test -d "$sysroot"
+          zig build \
+            -Dbackend=jsc \
+            -Doptimize=ReleaseFast \
+            -Dlibrary-only=true \
+            "-Dtarget=${{ matrix.target }}" \
+            "-Dapple-sysroot=$sysroot" \
+            --summary all
 
-      - name: Pack artifact jsc (macos-aarch64)
+      - name: Pack artifact jsc (${{ matrix.arch }})
         id: pack_jsc
         shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-macos-aarch64-jsc"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "jsc" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
+        run: bash tests/ci/pack-desktop-lib.sh "${{ steps.ver.outputs.label }}" "${{ matrix.arch }}" "jsc" "${{ github.sha }}"
 
-      - name: Run consumers from desktop archive (jsc / macos-aarch64)
+      - name: Run consumers from desktop archive (jsc / ${{ matrix.arch }})
         shell: bash
         run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_jsc.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "jsc"
 
-      - name: Upload build artifact (jsc / macos-aarch64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ steps.pack_jsc.outputs.name }}
-          path: ${{ steps.pack_jsc.outputs.archive }}
-          if-no-files-found: error
-
-  build-libs-macos-intel:
-    name: L1 macos-x86_64
-    if: ${{ !inputs.verify_only && !inputs.recovery_run_id }}
-    runs-on: macos-26-intel
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-        with:
-          version: 0.17.0
-
-      - name: Resolve version label
-        id: ver
-        shell: bash
-        env:
-          VERSION_INPUT: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          label="$(zig build tool -- release-version "$VERSION_INPUT" "$GITHUB_REF" "$GITHUB_RUN_ID")"
-          echo "label=$label" >> "$GITHUB_OUTPUT"
-
-      - name: Build library quickjs_ng (macos-x86_64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs_ng \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "true" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=x86_64-macos.11.0" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=x86_64-macos.11.0"
-          fi
-
-      - name: Pack artifact quickjs_ng (macos-x86_64)
-        id: pack_qjsng
-        shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-macos-x86_64-quickjs_ng"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs_ng" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-
-      - name: Run consumers from desktop archive (quickjs_ng / macos-x86_64)
-        shell: bash
-        run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjsng.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs_ng"
-
-      - name: Upload build artifact (quickjs_ng / macos-x86_64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ steps.pack_qjsng.outputs.name }}
-          path: ${{ steps.pack_qjsng.outputs.archive }}
-          if-no-files-found: error
-
-      - name: Build library quickjs (macos-x86_64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=quickjs \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "true" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=x86_64-macos.11.0" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=x86_64-macos.11.0"
-          fi
-
-      - name: Pack artifact quickjs (macos-x86_64)
-        id: pack_qjs
-        shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-macos-x86_64-quickjs"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "quickjs" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-
-      - name: Run consumers from desktop archive (quickjs / macos-x86_64)
-        shell: bash
-        run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_qjs.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "quickjs"
-
-      - name: Upload build artifact (quickjs / macos-x86_64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ steps.pack_qjs.outputs.name }}
-          path: ${{ steps.pack_qjs.outputs.archive }}
-          if-no-files-found: error
-
-      - name: Build library jsc (macos-x86_64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          build_library() {
-            zig build \
-              -Dbackend=jsc \
-              -Doptimize=ReleaseFast \
-              -Dlibrary-only=true \
-              "$@" \
-              --summary all
-          }
-          if [ "true" = true ]; then
-            sysroot="$(xcrun --sdk macosx --show-sdk-path)"
-            test -d "$sysroot"
-            build_library "-Dtarget=x86_64-macos.11.0" "-Dapple-sysroot=$sysroot"
-          else
-            build_library "-Dtarget=x86_64-macos.11.0"
-          fi
-
-      - name: Pack artifact jsc (macos-x86_64)
-        id: pack_jsc
-        shell: bash
-        run: |
-          set -euo pipefail
-          ver="${{ steps.ver.outputs.label }}"
-          name="jsbay-${ver}-macos-x86_64-jsc"
-          stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage/lib" "$stage/include"
-          if [ -f zig-out/lib/libjsbay.a ]; then
-            cp zig-out/lib/libjsbay.a "$stage/lib/"
-          elif [ -f zig-out/lib/jsbay.lib ]; then
-            cp zig-out/lib/jsbay.lib "$stage/lib/"
-          else
-            echo "No libjsbay.a / jsbay.lib under zig-out/lib:"
-            ls -la zig-out/lib || true
-            exit 1
-          fi
-          cp include/jsbay*.h include/module.modulemap "$stage/include/"
-          cp zig-out/include/jsbay.h "$stage/include/jsbay.h" 2>/dev/null || true
-          cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
-          printf '%s\n' "$ver" > "$stage/VERSION"
-          printf '%s\n' "${{ github.sha }}" > "$stage/COMMIT"
-          printf '%s\n' "jsc" > "$stage/backend"
-          archive="$name.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
-          tar -tzf "$archive" | grep -Fx "$name/LICENSE"
-          tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-
-      - name: Run consumers from desktop archive (jsc / macos-x86_64)
-        shell: bash
-        run: bash tests/ci/release-desktop-consumer.sh "${{ steps.pack_jsc.outputs.archive }}" "${{ steps.ver.outputs.label }}" "${{ github.sha }}" "jsc"
-
-      - name: Upload build artifact (jsc / macos-x86_64)
+      - name: Upload build artifact (jsc / ${{ matrix.arch }})
         uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.pack_jsc.outputs.name }}
@@ -1277,14 +769,12 @@ jobs:
   # ---------------------------------------------------------------------------
   assemble-release-assets:
     name: Assemble checked release assets
-    needs: [build-libs-linux, build-libs-linux-arm, build-libs-macos, build-libs-macos-intel, build-apple, build-android, harmony-release-consumer]
+    needs: [build-libs-linux, build-libs-macos, build-apple, build-android, harmony-release-consumer]
     # Build-only runs may skip either L2 tier; release publication validates that both were selected and succeeded.
     if: >-
       ${{ always() && !inputs.verify_only &&
           needs.build-libs-linux.result == 'success' &&
-          needs.build-libs-linux-arm.result == 'success' &&
           needs.build-libs-macos.result == 'success' &&
-          needs.build-libs-macos-intel.result == 'success' &&
           ((needs.harmony-release-consumer.result == 'success') ||
            (!inputs.verify_only && inputs.recovery_run_id != '' && needs.harmony-release-consumer.result == 'skipped')) &&
           ((inputs.build_apple && needs.build-apple.result == 'success') ||

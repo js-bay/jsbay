@@ -316,7 +316,7 @@ test "test_release_exports_a_history_free_source_snapshot" {
     try contains(release, "ohpm prepublish \"$har\"");
     try contains(release, "ohpm install \"$har\"");
     try contains(release, "assembleHap --no-daemon");
-    try contains(release, "needs: [build-libs-linux, build-libs-linux-arm, build-libs-macos, build-libs-macos-intel, build-apple, build-android, harmony-release-consumer]");
+    try contains(release, "needs: [build-libs-linux, build-libs-macos, build-apple, build-android, harmony-release-consumer]");
     try contains(release, "pattern: harmony-release-*");
     try contains(release, "har=\"$output/jsbay-$version-harmony-$QUICKJS_BACKEND-arm64-v8a.har\"");
     try testing.expect((std.mem.indexOf(u8, release, "cp \"${{ steps.source.outputs.archive }}\" release-assets/") orelse return error.MissingSourceCopy) < (std.mem.indexOf(u8, release, ": > SHA256SUMS") orelse return error.MissingChecksums));
@@ -471,8 +471,8 @@ test "test_release_l1_matrix_pins_all_targets" {
     const io = testing.io;
     const cwd = try root(a, io);
     const release = try read(a, io, cwd, &.{ ".github", "workflows", "release.yml" });
-    for ([_][]const u8{ "x86_64-linux-gnu", "aarch64-linux-gnu", "aarch64-macos.11.0", "x86_64-macos.11.0" }) |target| try contains(release, try std.fmt.allocPrint(a, "-Dtarget={s}", .{target}));
-    for ([_][]const u8{ "Build library quickjs (macos-aarch64)", "Build library quickjs (macos-x86_64)", "./build-apple.sh quickjs", "backend: [quickjs_ng, quickjs]" }) |needle| try contains(release, needle);
+    for ([_][]const u8{ "x86_64-linux-gnu", "aarch64-linux-gnu", "aarch64-macos.11.0", "x86_64-macos.11.0" }) |target| try contains(release, try std.fmt.allocPrint(a, "target: {s}", .{target}));
+    for ([_][]const u8{ "\"-Dtarget=${{ matrix.target }}\"", "arch: macos-aarch64", "arch: macos-x86_64", "Build library quickjs (${{ matrix.arch }})", "./build-apple.sh quickjs", "backend: [quickjs_ng, quickjs]" }) |needle| try contains(release, needle);
 }
 
 test "test_dispatch_publishes_only_after_explicit_opt_in" {
