@@ -692,12 +692,12 @@ const InspectorEnabledTests4 = if (@import("build_options").inspector) struct {
 
         const port = inspector.boundPort(handle);
         const stream = try connect(port);
+        defer stream.close();
         try stream.writeAll("GET /json/list HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
 
         var resp: std.ArrayList(u8) = .empty;
         defer resp.deinit(alloc);
         try readUntilEof(alloc, stream, &resp);
-        stream.close();
 
         try testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 200 OK"));
         try testing.expect(std.mem.indexOf(u8, resp.items, "\"id\":\"target-abcdef\"") != null);

@@ -723,6 +723,9 @@ jobs:
       - name: Build inspector demo (quickjs_ng)
         run: zig build -Dbackend=quickjs_ng --summary all
 
+      - name: Compile benchmarks (quickjs_ng)
+        run: zig build bench-compile --summary all
+
       - name: Build idle wake consumer
         run: |
           set -euo pipefail

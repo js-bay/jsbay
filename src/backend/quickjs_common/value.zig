@@ -76,6 +76,7 @@ pub fn create(
         pub fn isArray(ctx: Context, val: Value) bool {
             _ = ctx;
             if (is_array_native_bool) return qjs.JS_IsArray(val);
+            // The patched embedding predicate checks only the object's native class. It neither resolves Proxy targets nor creates a pending exception.
             return qjs.JS_IsArrayObject(val) != 0;
         }
 

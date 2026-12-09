@@ -136,6 +136,17 @@ pub const baseline_root_exports = [_][]const u8{
     "c_api",
 };
 
+const baseline_c_api_types = [_][]const u8{
+    "Utf8",                 "Utf16",           "Utf16Buffer",       "Bytes",
+    "EvalOptions",          "VersionInfo",     "BackendC",          "CapabilityFlags",
+    "EngineCapabilitiesC",  "MemoryUsageC",    "Callback",          "Finalize",
+    "NativeSyncStart",      "LoopTask",        "LoopSchedule",      "LoopCancel",
+    "LogHandler",           "bridge_atoms",    "ResourceLimitsC",   "ResourceUsageC",
+    "ResourceGlobalUsageC", "AdmissionClassC", "InstanceSnapshotC", "SyncPayloadKindC",
+    "EngineCreateOptionsC", "NativeTask",      "postTask",          "TsfnHandle",
+    "acquire",              "call",            "release",
+};
+
 const AllocatorLimit = struct {
     path: []const u8,
     max: usize,
@@ -263,25 +274,36 @@ pub fn checkBaselineHeaders(symbols: *const std.StringHashMap(void)) !void {
     if (failed) return error.PolicyFailure;
 }
 
-pub fn checkRootExportsSource(allocator: std.mem.Allocator, source: []const u8) !void {
+fn collectPubDecls(allocator: std.mem.Allocator, source: []const u8, top_level_only: bool) !std.StringHashMap(void) {
     var present = std.StringHashMap(void).init(allocator);
-    defer present.deinit();
+    errdefer present.deinit();
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const line = if (top_level_only)
+            std.mem.trimEnd(u8, raw_line, "\r")
+        else
+            std.mem.trim(u8, raw_line, " \t\r");
         if (!std.mem.startsWith(u8, line, "pub ")) continue;
-        const rest = if (std.mem.startsWith(u8, line, "pub const "))
-            line["pub const ".len..]
-        else if (std.mem.startsWith(u8, line, "pub fn "))
-            line["pub fn ".len..]
-        else if (std.mem.startsWith(u8, line, "pub var "))
-            line["pub var ".len..]
+        var rest = line["pub ".len..];
+        if (std.mem.startsWith(u8, rest, "inline ")) rest = rest["inline ".len..];
+        rest = if (std.mem.startsWith(u8, rest, "const "))
+            rest["const ".len..]
+        else if (std.mem.startsWith(u8, rest, "fn "))
+            rest["fn ".len..]
+        else if (std.mem.startsWith(u8, rest, "var "))
+            rest["var ".len..]
         else
             continue;
         var end: usize = 0;
         while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) : (end += 1) {}
         if (end > 0) try present.put(rest[0..end], {});
     }
+    return present;
+}
+
+pub fn checkRootExportsSource(allocator: std.mem.Allocator, source: []const u8) !void {
+    var present = try collectPubDecls(allocator, source, true);
+    defer present.deinit();
     var failed = false;
     for (baseline_root_exports) |name| {
         if (!present.contains(name)) {
@@ -292,28 +314,104 @@ pub fn checkRootExportsSource(allocator: std.mem.Allocator, source: []const u8) 
     if (failed) return error.PolicyFailure;
 }
 
+fn isHeaderOnlyBaselineSymbol(sym: []const u8) bool {
+    for ([_][]const u8{
+        "jsbay_async_cancel",
+        "jsbay_async_complete",
+        "jsbay_engine_cancel",
+        "jsbay_engine_with_value_scope",
+        "jsbay_promise_create",
+        "jsbay_promise_settle",
+        "jsbay_value_call_0",
+        "jsbay_value_call_1",
+        "jsbay_value_call_2",
+        "jsbay_value_call_3",
+        "jsbay_value_call_4",
+        "jsbay_value_new_sso_string",
+        "jsbay_value_to_sso_utf8",
+    }) |excluded| if (std.mem.eql(u8, sym, excluded)) return true;
+    return false;
+}
+
+pub fn checkNestedExportsSource(allocator: std.mem.Allocator, root_source: []const u8, bridge_source: []const u8) !void {
+    var root_decls = try collectPubDecls(allocator, root_source, false);
+    defer root_decls.deinit();
+    var bridge_decls = try collectPubDecls(allocator, bridge_source, false);
+    defer bridge_decls.deinit();
+    var failed = false;
+    for (baseline_c_symbols) |sym| if (!isHeaderOnlyBaselineSymbol(sym) and !root_decls.contains(sym)) {
+        failed = true;
+        std.debug.print("missing v0.1.4 nested c_api export: {s}\n", .{sym});
+    };
+    for (baseline_c_api_types) |sym| if (!root_decls.contains(sym)) {
+        failed = true;
+        std.debug.print("missing v0.1.4 nested c_api type: {s}\n", .{sym});
+    };
+    for ([_][]const u8{ "BridgeAtom", "BRIDGE_ATOM_NAMES", "BridgeAtomMatcher", "matchBridgeAtom" }) |sym| {
+        if (!bridge_decls.contains(sym)) {
+            failed = true;
+            std.debug.print("missing v0.1.4 bridge_atoms export: {s}\n", .{sym});
+        }
+    }
+    if (failed) return error.PolicyFailure;
+}
+
 pub fn checkRootExports(allocator: std.mem.Allocator, io: std.Io) !void {
     const source = try Dir.cwd().readFileAlloc(io, "src/root.zig", allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(source);
     try checkRootExportsSource(allocator, source);
+    const bridge = try Dir.cwd().readFileAlloc(io, "src/abi/bridge_atoms.zig", allocator, .limited(1024 * 1024));
+    defer allocator.free(bridge);
+    try checkNestedExportsSource(allocator, source, bridge);
+}
+
+fn codeSliceBeforeComment(line: []const u8) []const u8 {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (std.mem.startsWith(u8, trimmed, "\\\\")) return line;
+    var i: usize = 0;
+    var in_string = false;
+    while (i < line.len) : (i += 1) {
+        if (in_string) {
+            if (line[i] == '\\' and i + 1 < line.len) {
+                i += 1;
+            } else if (line[i] == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (line[i] == '"') {
+            in_string = true;
+        } else if (line[i] == '/' and i + 1 < line.len and line[i + 1] == '/') {
+            return line[0..i];
+        }
+    }
+    return line;
 }
 
 pub fn countNonCommentCAllocator(source: []const u8) usize {
     var count: usize = 0;
-    const needle = "c_allocator";
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
-        const code = if (std.mem.indexOf(u8, line, "//")) |comment| line[0..comment] else line;
-        var pos: usize = 0;
-        while (std.mem.indexOfPos(u8, code, pos, needle)) |at| {
-            const before_ok = at == 0 or !(std.ascii.isAlphanumeric(code[at - 1]) or code[at - 1] == '_');
-            const after_idx = at + needle.len;
-            const after_ok = after_idx == code.len or !(std.ascii.isAlphanumeric(code[after_idx]) or code[after_idx] == '_');
-            if (before_ok and after_ok) count += 1;
-            pos = after_idx;
+        const code = codeSliceBeforeComment(line);
+        for ([_][]const u8{ "c_allocator", "raw_c_allocator" }) |needle| {
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, code, pos, needle)) |at| {
+                const before_ok = at == 0 or !(std.ascii.isAlphanumeric(code[at - 1]) or code[at - 1] == '_');
+                const after_idx = at + needle.len;
+                const after_ok = after_idx == code.len or !(std.ascii.isAlphanumeric(code[after_idx]) or code[after_idx] == '_');
+                if (before_ok and after_ok) count += 1;
+                pos = after_idx;
+            }
         }
     }
     return count;
+}
+
+fn isTestSourceFileName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "tests.zig") or
+        std.mem.eql(u8, name, "test.zig") or
+        std.mem.endsWith(u8, name, "_test.zig") or
+        std.mem.endsWith(u8, name, "_tests.zig");
 }
 
 pub fn checkAllocatorFileCount(rel_path: []const u8, count: usize) !void {
@@ -349,7 +447,7 @@ fn scanAllocatorDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const 
             },
             .file => {
                 if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
-                if (std.mem.indexOf(u8, entry.name, "test") != null) continue;
+                if (isTestSourceFileName(entry.name)) continue;
                 if (std.mem.eql(u8, child, "src/c_api.zig")) continue;
                 const source = try Dir.cwd().readFileAlloc(io, child, allocator, .limited(8 * 1024 * 1024));
                 defer allocator.free(source);
@@ -381,6 +479,10 @@ test "v0.1.4 baseline checks reject dropped symbol, dropped root export, and new
     try testing.expectError(error.PolicyFailure, checkBaselineHeaders(&symbols));
 
     try testing.expectError(error.PolicyFailure, checkRootExportsSource(testing.allocator, "pub const types = @import(\"types.zig\");\n"));
+    try testing.expectError(error.PolicyFailure, checkNestedExportsSource(testing.allocator, "pub const c_api = struct {};\n", "pub const BridgeAtom = enum(u4) {};\n"));
     try testing.expectError(error.PolicyFailure, checkAllocatorFileCount("src/runtime/new_module.zig", 1));
     try testing.expectError(error.PolicyFailure, checkAllocatorFileCount("src/engine.zig", 999));
+    try testing.expectEqual(@as(usize, 2), countNonCommentCAllocator("const url = \"https://x\"; _ = std.heap.c_allocator; _ = std.heap.raw_c_allocator; // c_allocator\n"));
+    try testing.expect(!isTestSourceFileName("attestation.zig"));
+    try testing.expect(isTestSourceFileName("foo_tests.zig"));
 }

@@ -164,7 +164,7 @@ pub fn build(b: *std.Build) void {
     const shared = b.option(bool, "shared", "Build shared library instead of static") orelse false;
     const apple_sysroot = b.option([]const u8, "apple-sysroot", "Apple SDK sysroot path for cross-compilation");
     const library_only = b.option(bool, "library-only", "Build/install the library without host-only benchmark or demo executables") orelse false;
-    const enable_state_tcas = b.option(bool, "state-tcas", "Include state_tcas model-exploration harnesses and explore gates") orelse !library_only;
+    const enable_state_tcas = b.option(bool, "state-tcas", "Include state_tcas model-exploration harnesses and explore gates") orelse (!library_only and b.isRoot());
     const inspector_enabled = b.option(bool, "inspector", "Include the CDP inspector and source-debugger hooks") orelse true;
     const requested_inspector_transport = b.option(bool, "inspector-transport", "Include the optional HTTP/WebSocket inspector transport") orelse true;
     const inspector_transport_enabled = inspector_enabled and requested_inspector_transport;
@@ -456,6 +456,8 @@ pub fn build(b: *std.Build) void {
         const run_state_tcas_engine = b.addRunArtifact(state_tcas_engine_tests);
         run_state_tcas_engine.setCwd(b.path("."));
         test_state_tcas_engine_step.dependOn(&run_state_tcas_engine.step);
+    } else {
+        test_state_tcas_engine_step.dependOn(&b.addFail("state_tcas is disabled; pass -Dstate-tcas=true (with -Dlibrary-only=false)").step);
     }
 
     if (!stress_tests) {
@@ -559,6 +561,8 @@ pub fn build(b: *std.Build) void {
         package_test_step.dependOn(&run_debug_gate_package.step);
 
         // state_tcas: calendar / toy ducks / real Scheduler+Driver (Timer/Notifier) / Safety-Liveness. Independent of ActiveEngine vendors so it can green without QuickJS checkout. Driver.testing pulls zev.Loop; import zev like js_event_loop package tests.
+        const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas harnesses: calendar / toy+Scheduler+Driver / Safety-Liveness (no ActiveEngine)");
+        const check_explore_gates_step = b.step("check-state-tcas-explore-gates", "Ban L2 Ungated / loop.dispatchEvents* in state_tcas explore harnesses");
         if (state_tcas) |state_tcas_mod| {
             const state_tcas_harness = b.addTest(.{
                 .root_module = b.createModule(.{
@@ -578,7 +582,6 @@ pub fn build(b: *std.Build) void {
             // Picture lock goldens live under docs/; tests must run from package root.
             run_state_tcas_harness.setCwd(b.path("."));
             test_step.dependOn(&run_state_tcas_harness.step);
-            const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas harnesses: calendar / toy+Scheduler+Driver / Safety-Liveness (no ActiveEngine)");
             test_state_tcas_step.dependOn(&run_state_tcas_harness.step);
 
             // CI/process: ban L2 Ungated / loop.dispatchEvents* in explore harness files.
@@ -586,11 +589,14 @@ pub fn build(b: *std.Build) void {
             const check_explore_gates = b.addRunArtifact(gate_check_exe);
             check_explore_gates.setCwd(b.path("."));
             build_support.addStateTcasExploreGateArgs(check_explore_gates);
-            const check_explore_gates_step = b.step("check-state-tcas-explore-gates", "Ban L2 Ungated / loop.dispatchEvents* in state_tcas explore harnesses");
             check_explore_gates_step.dependOn(&check_explore_gates.step);
             test_state_tcas_step.dependOn(&check_explore_gates.step);
             // Local `zig build test` must not skip explore gates.
             test_step.dependOn(&check_explore_gates.step);
+        } else {
+            const fail_step = b.addFail("state_tcas is disabled; pass -Dstate-tcas=true (with -Dlibrary-only=false)");
+            test_state_tcas_step.dependOn(&fail_step.step);
+            check_explore_gates_step.dependOn(&fail_step.step);
         }
     }
 
@@ -746,6 +752,10 @@ pub fn build(b: *std.Build) void {
     forwardRunArgs(b, run_ms_bench);
     const ms_bench_step = b.step("bench-roi", "Run mechanical sympathy architecture benchmarks");
     ms_bench_step.dependOn(&run_ms_bench.step);
+
+    const bench_compile_step = b.step("bench-compile", "Compile benchmark executables without installing them");
+    bench_compile_step.dependOn(&bench_exe.step);
+    bench_compile_step.dependOn(&ms_bench_exe.step);
 
     // --- Inspector demo ---
     // Standalone runnable that starts an engine + CDP inspector and drives the event loop. Used for manual Chrome DevTools testing and as the target of `tests/inspector/e2e.cjs`.

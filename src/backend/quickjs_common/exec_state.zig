@@ -15,16 +15,24 @@ pub fn create(
 
     return struct {
         /// Per-runtime JS execution state.
+        ///
+        /// `owner` is the synchronization point: 0 when idle, else the thread currently inside. It is claimed atomically so two threads racing on the outermost entry cannot both start executing. `depth` counts nested entries by the owner so the owner is released only at the outermost leave. Both are only touched by the owner.
+        ///
+        /// `anchor_sp`/`anchor_thread` remember the HIGHEST native frame address the limit was anchored at, per thread. The stack grows down, so a later entry that is deeper (lower address) must NOT re-anchor: doing so would set `stack_top` to that deeper pointer and hand the in-progress recursion a fresh full budget, letting it overflow the native stack instead of raising `RangeError`. This holds even for JS entry points that are not wrapped here (getters, `toString`/`toJSON`, other hosts' raw `JS_Eval`): the anchor can only ever move up.
         pub const ExecState = struct {
             depth: u32 = 0,
             job_drain_depth: u32 = 0,
             owner: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
             anchor_thread: ?std.Thread.Id = null,
             anchor_sp: usize = 0,
+            /// True after [syncStackTopForJs] has absorbed Zig frames for the current [anchor_sp]. Prevents repeated `JS_UpdateStackTop` on depth==1 re-entry after `leaveJs` (unwrapped host getter recursion) from chasing the native stack into a segfault.
             synced_for_anchor: bool = false,
             configured_stack_size: usize = 0,
         };
 
+        /// Runtime -> [ExecState]. Keyed by the runtime pointer rather than parked in the runtime opaque slot: the opaque slot is a host-visible field and reading a pointer we did not write would be an unsafe dereference, and a host that uses the slot for its own data must not be disturbed. The registry keeps the engine's state completely private.
+        ///
+        /// Every access is under [install_mutex], which therefore also provides the happens-before edge publishing an initialized [ExecState] to other threads.
         const StateMap = std.AutoHashMapUnmanaged(*qjs.JSRuntime, *ExecState);
 
         var install_mutex: sync.Mutex = .{};
@@ -37,6 +45,10 @@ pub fn create(
         pub var debug_state_frees: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
         /// Fetch (or lazily install) the runtime's [ExecState].
+        ///
+        /// Runtimes created through `newRuntime` already have one installed. Runtimes created directly with `JS_NewRuntime` by an embedder or test (the native-handle suites do this) get one installed on first entry so they do not share a single thread-local depth across distinct runtimes. A runtime finalizer frees the state when the runtime is destroyed, however it is destroyed.
+        ///
+        /// CONTRACT: registering the finalizer calls the runtime's allocator while [install_mutex] is held. A custom `JS_NewRuntime2` allocator must therefore not re-enter the engine (on this or any other runtime); the default allocator does not.
         pub fn execState(rt: ?*qjs.JSRuntime) ?*ExecState {
             const runtime = rt orelse return null;
             install_mutex.lock();
@@ -67,6 +79,7 @@ pub fn create(
             state_map = .{};
         }
 
+        /// Drops the runtime's [ExecState]. Registered on the runtime so it runs whether the runtime is freed through `freeRuntime` or a raw `JS_FreeRuntime` by an embedder. Destroying a runtime is required to be serialized with any use of it, so taking [install_mutex] here cannot race an in-flight entry.
         fn runtimeFinalizer(rt: ?*qjs.JSRuntime, arg: ?*anyopaque) callconv(.c) void {
             install_mutex.lock();
             defer install_mutex.unlock();
@@ -77,11 +90,21 @@ pub fn create(
             releaseIdleMap();
         }
 
-        /// Error text surfaced when an instance is entered from a different thread while an execution is already in progress.
+        /// Error text surfaced when an instance is entered from a different thread while an execution is already in progress. Static (never heap-owned) so a caller can attach it to an `EvalResult` with `err_is_heap = false`.
         pub const cross_thread_reentry_msg =
             "js-bay: re-entered from a different thread while an execution is in progress";
 
-        /// Anchor QuickJS's JS-stack limit to this thread's native stack and mark entry into JS. Returns false if executing on another thread. Pair every successful call with [leaveJs].
+        /// Anchor QuickJS's JS-stack limit to *this* thread's native stack and mark entry into JS. Returns false (and enters nothing) if the runtime is already executing on a *different* thread.
+        ///
+        /// `JS_SetMaxStackSize` calibrates `stack_limit` against the creating thread's stack pointer and quickjs.c calls `JS_UpdateStackTop` only once, at runtime creation, so an instance evaluated from another thread trips `js_check_stack_overflow` on its first call regardless of recursion depth. Re-anchoring here lets the runtime run on this thread.
+        ///
+        /// The anchor moves only UP the stack (see [ExecState]): it is (re)computed when the owning thread first enters, when the thread changes, or when the current frame is at or above the highest frame seen on this thread so far -- never when the current frame is deeper. A nested entry (same thread) is therefore always deeper and never re-anchors, so no entry point can widen the budget, whether or not it is wrapped.
+        ///
+        /// A nested entry from a *different* thread (or a race on the outermost entry) is refused: ownership is claimed atomically and lost callers get false. This is DIAGNOSTIC ONLY -- callers must still serialize access to an instance, because a caller may touch the runtime before or after calling here (e.g. preparing call arguments), which this cannot guard. A refused caller MUST NOT touch `ctx`.
+        ///
+        /// HOST CONTRACT: the first entry into a runtime installs per-runtime state under a process-wide lock, and registering the runtime finalizer calls the runtime's allocator while that lock is held. A custom `JS_NewRuntime2` allocator must therefore NOT re-enter the engine (on this or any other runtime, including destroying one). The default allocator never does.
+        ///
+        /// Pair every successful call with [leaveJs].
         pub fn enterJs(ctx: ?*qjs.JSContext) bool {
             if (ctx == null) return true;
             const rt = qjs.JS_GetRuntime(ctx);

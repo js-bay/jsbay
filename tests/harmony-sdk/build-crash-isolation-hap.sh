@@ -22,8 +22,7 @@ test -x "$HVIGORW" || fail "HVIGORW missing: $HVIGORW"
 test -x "$OHPM" || fail "OHPM missing: $OHPM"
 test -d "$OHOS_SYSROOT" || fail "OHOS_SYSROOT missing: $OHOS_SYSROOT"
 
-cp "$ROOT/tests/harmony-sdk/CrashIsolation.ets" "$HAP_ROOT/entry/src/main/ets/pages/CrashIsolation.ets"
-cp "$ROOT/tests/harmony-sdk/CrashIsolationWorker.ets" "$HAP_ROOT/entry/src/main/ets/workers/CrashIsolationWorker.ets"
+bash "$ROOT/tests/harmony-sdk/stage-crash-isolation-sources.sh" "$HAP_ROOT"
 
 if [ "${SKIP_ZIG_CORE:-0}" != 1 ] || [ ! -f "$CORE_PREFIX/lib/libjsbay.a" ]; then
   echo "== zig build aarch64-linux-ohos library-only (NO fault-injection) =="

@@ -21,7 +21,7 @@ Copy `local.properties.example` → `local.properties` and point `sdk.dir` at yo
 DevEco SDK. Configure signing in DevEco (Project Structure → Signing Configs);
 never commit cert/keystore paths or passwords into `build-profile.json5`.
 
-The authoritative `CrashIsolation.ets` and `CrashIsolationWorker.ets` files live under `tests/harmony-sdk/`. Running `build-crash-isolation-hap.sh` copies them into `entry/src/main/ets/{pages,workers}/`. Run that script (or copy those two files manually) before opening this HAP directly in DevEco Studio.
+The authoritative `CrashIsolation.ets` and `CrashIsolationWorker.ets` files live under `tests/harmony-sdk/`. Running `build-crash-isolation-hap.sh` (or `bash tests/harmony-sdk/stage-crash-isolation-sources.sh` standalone) creates the target directories and copies them into `entry/src/main/ets/{pages,workers}/` before opening this HAP in DevEco Studio.
 
 ## Build / run
 

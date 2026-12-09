@@ -7,8 +7,11 @@ arch="${2:?usage: pack-desktop-lib.sh <version> <arch> <backend> <sha>}"
 backend="${3:?usage: pack-desktop-lib.sh <version> <arch> <backend> <sha>}"
 sha="${4:?usage: pack-desktop-lib.sh <version> <arch> <backend> <sha>}"
 
+runner_temp="${RUNNER_TEMP:?RUNNER_TEMP is required}"
+github_output="${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
+
 name="jsbay-${ver}-${arch}-${backend}"
-stage="${RUNNER_TEMP:?RUNNER_TEMP is required}/$name"
+stage="$runner_temp/$name"
 mkdir -p "$stage/lib" "$stage/include"
 
 if [ -f zig-out/lib/libjsbay.a ]; then
@@ -29,9 +32,9 @@ printf '%s\n' "$sha" > "$stage/COMMIT"
 printf '%s\n' "$backend" > "$stage/backend"
 
 archive="$name.tar.gz"
-tar -C "$RUNNER_TEMP" -czf "$archive" "$name"
+tar -C "$runner_temp" -czf "$archive" "$name"
 tar -tzf "$archive" | grep -Fx "$name/LICENSE"
 tar -tzf "$archive" | grep -Fx "$name/THIRD_PARTY_NOTICES.md"
 
-echo "archive=$archive" >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
-echo "name=$name" >> "$GITHUB_OUTPUT"
+echo "archive=$archive" >> "$github_output"
+echo "name=$name" >> "$github_output"
