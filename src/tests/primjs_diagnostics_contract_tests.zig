@@ -11,36 +11,11 @@ const inspector = @import("../inspector/root.zig");
 const c_api = @import("../c_api.zig");
 const build_options = @import("build_options");
 const helpers = @import("test_helpers.zig");
+const cdp_session = @import("cdp_session_helpers.zig");
 const wire = @import("inspector_tests.zig");
 
-const Session = struct {
-    alloc: std.mem.Allocator,
-    id: i32,
-    handle: *inspector.Handle,
-    stream: wire.TestStream,
-    reader: wire.FrameReader,
-    got: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *Session) void {
-        self.got.deinit(self.alloc);
-        self.reader.deinit(self.alloc);
-        self.stream.close();
-        inspector.stop(self.handle);
-        engine.destroy(self.id);
-    }
-};
-
-fn openSession(alloc: std.mem.Allocator, target: []const u8) !Session {
-    const id = helpers.nextInstanceId();
-    try testing.expect(engine.create(id, .{}));
-    const handle = try inspector.start(id, .{ .port = 0, .target_id = target });
-    errdefer engine.destroy(id);
-    errdefer inspector.stop(handle);
-    const stream = try wire.connect(inspector.boundPort(handle));
-    errdefer stream.close();
-    try wire.doWsHandshake(alloc, stream, target);
-    return .{ .alloc = alloc, .id = id, .handle = handle, .stream = stream, .reader = wire.FrameReader.init(stream) };
-}
+const Session = cdp_session.Session;
+const openSession = cdp_session.openSession;
 fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !void {
     const text = if (params.len == 0)
         try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })

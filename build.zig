@@ -727,8 +727,6 @@ pub fn build(b: *std.Build) void {
         .root_module = bench_module,
     });
 
-    b.installArtifact(bench_exe);
-
     const run_bench = b.addRunArtifact(bench_exe);
     forwardRunArgs(b, run_bench);
     const bench_step = b.step("bench", "Run js-bay benchmarks");
@@ -758,7 +756,6 @@ pub fn build(b: *std.Build) void {
         .name = "bench-roi",
         .root_module = ms_bench_module,
     });
-    b.installArtifact(ms_bench_exe);
     const run_ms_bench = b.addRunArtifact(ms_bench_exe);
     forwardRunArgs(b, run_ms_bench);
     const ms_bench_step = b.step("bench-roi", "Run mechanical sympathy architecture benchmarks");

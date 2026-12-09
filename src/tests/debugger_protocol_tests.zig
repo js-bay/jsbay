@@ -13,24 +13,11 @@ const debugger_mod = @import("../inspector/debugger.zig");
 const inspector = @import("../inspector/root.zig");
 const inspector_state = @import("../inspector/root.zig").state;
 const helpers = @import("test_helpers.zig");
+const cdp_session = @import("cdp_session_helpers.zig");
 const wire = @import("inspector_tests.zig");
 
-const Session = struct {
-    alloc: std.mem.Allocator,
-    id: i32,
-    handle: *inspector.Handle,
-    stream: wire.TestStream,
-    reader: wire.FrameReader,
-    got: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *Session) void {
-        self.got.deinit(self.alloc);
-        self.reader.deinit(self.alloc);
-        self.stream.close();
-        inspector.stop(self.handle);
-        engine.destroy(self.id);
-    }
-};
+const Session = cdp_session.Session;
+const openSession = cdp_session.openSession;
 
 const EvalProbe = struct {
     id: i32,
@@ -48,23 +35,6 @@ const EvalProbe = struct {
     }
 };
 
-fn openSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
-    const id = helpers.nextInstanceId();
-    try testing.expect(engine.create(id, .{}));
-    const handle = try inspector.start(id, .{ .port = 0, .target_id = target_id });
-    errdefer engine.destroy(id);
-    errdefer inspector.stop(handle);
-    const stream = try wire.connect(inspector.boundPort(handle));
-    errdefer stream.close();
-    try wire.doWsHandshake(alloc, stream, target_id);
-    return .{
-        .alloc = alloc,
-        .id = id,
-        .handle = handle,
-        .stream = stream,
-        .reader = wire.FrameReader.init(stream),
-    };
-}
 fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !usize {
     const before = session.got.items.len;
     const text = if (params.len == 0)
