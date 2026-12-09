@@ -257,24 +257,9 @@ pub fn build(b: *std.Build) void {
     } else null;
 
     // Build options module passed to source code
-    const build_options = b.addOptions();
-    build_options.addOption(Backend, "backend", backend);
-    build_options.addOption(u32, "packed_backend_bits", packed_backend_bits);
-    build_options.addOption(bool, "multi_pack", multi_pack);
-    build_options.addOption(bool, "state_tcas", state_tcas != null);
-    build_options.addOption(bool, "stress_tests", stress_tests);
-    build_options.addOption(bool, "escargot_eval_fault_tests", escargot_eval_fault_tests);
-    build_options.addOption(bool, "inspector", inspector_enabled);
-    build_options.addOption(bool, "inspector_transport", inspector_transport_enabled);
-    build_options.addOption(bool, "heap_snapshot", heap_snapshot);
-    build_options.addOption(bool, "bytecode_cache", bytecode_cache_enabled);
-    build_options.addOption(bool, "fault_injection", fault_injection);
-    build_options.addOption(u64, "hermes_max_heap", hermes_max_heap);
-    build_options.addOption([]const u8, "bytecode_fingerprint", bytecodeFingerprint(b, target.result, backend, optimize, quickjs_gc_stress, inspector_enabled, heap_snapshot));
-    build_options.addOption([]const u8, "package_version", packageVersionFromZon());
+    const fingerprint = bytecodeFingerprint(b, target.result, backend, optimize, quickjs_gc_stress, inspector_enabled, heap_snapshot);
     const git_commit = b.option([]const u8, "git-commit", "Git commit recorded by jsbay_engine_version (empty when unknown)") orelse resolveGitCommit(b);
-    build_options.addOption([]const u8, "git_commit", git_commit);
-    build_options.addOption([]const u8, "backend_name", @tagName(backend));
+    const build_options = createBuildOptions(b, backend, packed_backend_bits, multi_pack, state_tcas != null, stress_tests, escargot_eval_fault_tests, inspector_enabled, inspector_transport_enabled, heap_snapshot, bytecode_cache_enabled, fault_injection, hermes_max_heap, fingerprint, git_commit, false);
 
     // Translate quickjs.h once and import it as "qjs".
     const qjs_mod = if (qjs_root) |root| blk: {
@@ -613,11 +598,7 @@ pub fn build(b: *std.Build) void {
 
     const debug_eval_contract_step = b.step("test-ng-debug-eval", "Run QuickJS-NG debugger expression cache contract");
     if (backend == .quickjs_ng and packed_backends.len == 1 and inspector_enabled and inspector_transport_enabled) {
-        // Instrument a private source copy for this contract; installed libraries use the unmodified patched tree.
-        const instrument = b.addRunArtifact(tool);
-        instrument.addArg("instrument-debug-eval");
-        instrument.addDirectoryArg(qjs_root.?);
-        const instrumented_root = instrument.addOutputDirectoryArg("debug-eval-source");
+        const contract_build_options = createBuildOptions(b, backend, packed_backend_bits, multi_pack, state_tcas != null, stress_tests, escargot_eval_fault_tests, inspector_enabled, inspector_transport_enabled, heap_snapshot, bytecode_cache_enabled, fault_injection, hermes_max_heap, fingerprint, git_commit, true);
         const contract_module = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,
@@ -625,9 +606,9 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .pic = true,
         });
-        wireImports(contract_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+        wireImports(contract_module, contract_build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
         addPlatformCompatSources(b, contract_module);
-        addBackendSources(b, contract_module, packed_backends, false, os, instrumented_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+        addBackendSources(b, contract_module, packed_backends, false, os, qjs_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
         contract_module.linkSystemLibrary("m", .{});
         const contract_library = b.addLibrary(.{ .name = "jsbay_debug_eval_contract", .root_module = contract_module, .linkage = .static });
         const consumer_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true });
@@ -927,22 +908,10 @@ fn preparePatchedQuickJsNg(b: *std.Build, tool: *std.Build.Step.Compile) std.Bui
     run.addArg("patch-quickjs-ng");
     run.addDirectoryArg(b.path(quickjs_ng_root));
     const out = run.addOutputDirectoryArg("patched-quickjs-ng");
-    run.addFileArg(b.path("vendor/quickjs-ng-debugger.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-debugger-pause.patch"));
+    run.addFileArg(b.path("vendor/quickjs-ng-heap-walk.patch"));
     run.addFileArg(b.path("vendor/quickjs-ng-dataview-native.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-optional-inspector.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-heap-labels.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-break-locations.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-script-tags.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-inspector-off.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-location-precision.patch"));
     run.addFileArg(b.path("vendor/quickjs-ng-error-stack-header.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-source-url.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-catch-regions.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-debug-receiver.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-debug-step.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ng-debug-eval-cache.patch"));
-    run.addFileArg(b.path("vendor/quickjs-debug-exception-state.patch"));
+    run.addFileArg(b.path("vendor/quickjs-ng-debugger.patch"));
     return out;
 }
 
@@ -952,23 +921,11 @@ fn preparePatchedQuickJs(b: *std.Build, tool: *std.Build.Step.Compile) std.Build
     run.addArg("patch-quickjs");
     run.addDirectoryArg(b.path(quickjs_root));
     const out = run.addOutputDirectoryArg("patched-quickjs");
-    run.addFileArg(b.path("vendor/quickjs-finalizer.patch"));
-    run.addFileArg(b.path("vendor/quickjs-heap.patch"));
-    run.addFileArg(b.path("vendor/quickjs-async-stack.patch"));
-    run.addFileArg(b.path("vendor/quickjs-ubsan.patch"));
-    run.addFileArg(b.path("vendor/quickjs-array-identity.patch"));
+    run.addFileArg(b.path("vendor/quickjs-compat.patch"));
+    run.addFileArg(b.path("vendor/quickjs-heap-walk.patch"));
     run.addFileArg(b.path("vendor/quickjs-dataview-native.patch"));
-    run.addFileArg(b.path("vendor/quickjs-heap-labels.patch"));
-    run.addFileArg(b.path("vendor/quickjs-promise-then.patch"));
-    run.addFileArg(b.path("vendor/quickjs-inspector-off.patch"));
-    run.addFileArg(b.path("vendor/quickjs-transfer-neuter.patch"));
-    run.addFileArg(b.path("vendor/quickjs-script-tags.patch"));
     run.addFileArg(b.path("vendor/quickjs-error-stack-header.patch"));
     run.addFileArg(b.path("vendor/quickjs-debugger.patch"));
-    run.addFileArg(b.path("vendor/quickjs-debug-receiver.patch"));
-    run.addFileArg(b.path("vendor/quickjs-debug-step.patch"));
-    run.addFileArg(b.path("vendor/quickjs-debug-exception-state.patch"));
-    build_support.addQuickJsPatches(b, run);
     return out;
 }
 
@@ -1140,6 +1097,7 @@ fn addQuickJsCSources(
         });
     }
     m.addIncludePath(qjs_root);
+    m.addIncludePath(b.path("src/backend/quickjs_common"));
 }
 
 fn addPlatformCompatSources(b: *std.Build, m: *std.Build.Module) void {
@@ -1188,28 +1146,18 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
     hash.update(@embedFile("build.zig"));
     hash.update(@embedFile("tools/src/repository.zig"));
     hash.update(@embedFile("src/backend/quickjs_common/qjs_wrapper.c"));
+    hash.update(@embedFile("src/backend/quickjs_common/jsbay_qjs_heap.inc"));
+    hash.update(@embedFile("src/backend/quickjs_common/jsbay_qjs_debug.inc"));
     hash.update(@embedFile("src/script/cjs_wrapper.zig"));
     hash.update(@embedFile("src/script/typed_eval.zig"));
     switch (backend) {
         .quickjs => {
             hashQuickJsSources(&hash, "vendor/quickjs", false);
-            hash.update(@embedFile("vendor/quickjs-finalizer.patch"));
-            hash.update(@embedFile("vendor/quickjs-heap.patch"));
-            hash.update(@embedFile("vendor/quickjs-async-stack.patch"));
-            hash.update(@embedFile("vendor/quickjs-script-tags.patch"));
-            hash.update(@embedFile("vendor/quickjs-ubsan.patch"));
-            hash.update(@embedFile("vendor/quickjs-array-identity.patch"));
+            hash.update(@embedFile("vendor/quickjs-compat.patch"));
+            hash.update(@embedFile("vendor/quickjs-heap-walk.patch"));
             hash.update(@embedFile("vendor/quickjs-dataview-native.patch"));
-            hash.update(@embedFile("vendor/quickjs-heap-labels.patch"));
-            hash.update(@embedFile("vendor/quickjs-promise-then.patch"));
-            hash.update(@embedFile("vendor/quickjs-inspector-off.patch"));
-            hash.update(@embedFile("vendor/quickjs-transfer-neuter.patch"));
             hash.update(@embedFile("vendor/quickjs-error-stack-header.patch"));
             hash.update(@embedFile("vendor/quickjs-debugger.patch"));
-            hash.update(@embedFile("vendor/quickjs-debug-receiver.patch"));
-            hash.update(@embedFile("vendor/quickjs-debug-step.patch"));
-            hash.update(@embedFile("vendor/quickjs-debug-exception-state.patch"));
-            build_support.hashQuickJsPatches(&hash);
             hash.update(@embedFile("src/backend/quickjs/quickjs_shim.h"));
             hash.update(@embedFile("src/backend/quickjs/qjs_wrapper_quickjs.c"));
             hash.update(@embedFile("src/backend/quickjs/bytecode.zig"));
@@ -1217,22 +1165,10 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
         },
         .quickjs_ng => {
             hashQuickJsSources(&hash, "vendor/quickjs-ng", true);
-            hash.update(@embedFile("vendor/quickjs-ng-debugger.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-debugger-pause.patch"));
+            hash.update(@embedFile("vendor/quickjs-ng-heap-walk.patch"));
             hash.update(@embedFile("vendor/quickjs-ng-dataview-native.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-optional-inspector.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-heap-labels.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-break-locations.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-script-tags.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-inspector-off.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-location-precision.patch"));
             hash.update(@embedFile("vendor/quickjs-ng-error-stack-header.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-source-url.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-catch-regions.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-debug-receiver.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-debug-step.patch"));
-            hash.update(@embedFile("vendor/quickjs-ng-debug-eval-cache.patch"));
-            hash.update(@embedFile("vendor/quickjs-debug-exception-state.patch"));
+            hash.update(@embedFile("vendor/quickjs-ng-debugger.patch"));
             hash.update(@embedFile("src/backend/quickjs_ng/qjs_wrapper_ng.c"));
             hash.update(@embedFile("src/backend/quickjs_ng/bytecode.zig"));
             hash.update(@embedFile("src/backend/quickjs_common/bytecode.zig"));
@@ -1296,4 +1232,43 @@ fn wireImports(module: *std.Build.Module, options: *std.Build.Step.Options, zev:
     module.addImport("simd_utf", simd_utf);
     module.addImport("debug_gate", debug_gate);
     if (qjs) |mod| module.addImport("qjs", mod);
+}
+
+fn createBuildOptions(
+    b: *std.Build,
+    backend: Backend,
+    packed_backend_bits: u32,
+    multi_pack: bool,
+    state_tcas_enabled: bool,
+    stress_tests: bool,
+    escargot_eval_fault_tests: bool,
+    inspector_enabled: bool,
+    inspector_transport_enabled: bool,
+    heap_snapshot: bool,
+    bytecode_cache_enabled: bool,
+    fault_injection: bool,
+    hermes_max_heap: u64,
+    fingerprint: []const u8,
+    git_commit: []const u8,
+    debug_eval_contract_probe: bool,
+) *std.Build.Step.Options {
+    const opts = b.addOptions();
+    opts.addOption(Backend, "backend", backend);
+    opts.addOption(u32, "packed_backend_bits", packed_backend_bits);
+    opts.addOption(bool, "multi_pack", multi_pack);
+    opts.addOption(bool, "state_tcas", state_tcas_enabled);
+    opts.addOption(bool, "stress_tests", stress_tests);
+    opts.addOption(bool, "escargot_eval_fault_tests", escargot_eval_fault_tests);
+    opts.addOption(bool, "inspector", inspector_enabled);
+    opts.addOption(bool, "inspector_transport", inspector_transport_enabled);
+    opts.addOption(bool, "heap_snapshot", heap_snapshot);
+    opts.addOption(bool, "bytecode_cache", bytecode_cache_enabled);
+    opts.addOption(bool, "fault_injection", fault_injection);
+    opts.addOption(u64, "hermes_max_heap", hermes_max_heap);
+    opts.addOption([]const u8, "bytecode_fingerprint", fingerprint);
+    opts.addOption([]const u8, "package_version", packageVersionFromZon());
+    opts.addOption([]const u8, "git_commit", git_commit);
+    opts.addOption([]const u8, "backend_name", @tagName(backend));
+    opts.addOption(bool, "debug_eval_contract_probe", debug_eval_contract_probe);
+    return opts;
 }

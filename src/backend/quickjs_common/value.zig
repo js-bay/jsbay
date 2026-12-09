@@ -73,12 +73,16 @@ pub fn create(
             return c.jsbay_qjs_JS_IsObject(val) != 0;
         }
 
-        pub fn isArray(ctx: Context, val: Value) bool {
-            _ = ctx;
-            if (is_array_native_bool) return qjs.JS_IsArray(val);
-            // The patched embedding predicate checks only the object's native class. It neither resolves Proxy targets nor creates a pending exception.
-            return qjs.JS_IsArrayObject(val) != 0;
-        }
+        pub const isArray = if (is_array_native_bool) struct {
+            fn call(_: Context, val: Value) bool {
+                return qjs.JS_IsArray(val);
+            }
+        }.call else struct {
+            fn call(ctx: Context, val: Value) bool {
+                // Check only the object's native class ID cached in the C wrapper. It neither resolves Proxy targets nor creates a pending exception.
+                return c.jsbay_qjs_JS_IsArrayObject(ctx, val) != 0;
+            }
+        }.call;
 
         // ---- Type extraction ----
 

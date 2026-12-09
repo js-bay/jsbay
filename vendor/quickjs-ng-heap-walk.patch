@@ -1,0 +1,40 @@
+diff --git a/quickjs.c b/quickjs.c
+index 6ca030b..ca7b6f8 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -7576,6 +7576,8 @@ static void compute_value_size(JSValue val, JSMemoryUsage_helper *hp)
+     }
+ }
+ 
++#include "jsbay_qjs_heap.inc"
++
+ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
+ {
+     struct list_head *el, *el1;
+diff --git a/quickjs.h b/quickjs.h
+index b5e5576..f93efd0 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -606,6 +606,22 @@ typedef struct JSMemoryUsage {
+ JS_EXTERN void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s);
+ JS_EXTERN void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt);
+ 
++/* Visit each live JS object. `name` is only valid until the visitor returns. */
++typedef void JSHeapGraphNodeVisitor(void *opaque, const void *object,
++                                    const char *name, size_t name_len,
++                                    int class_id, uint64_t size);
++typedef void JSHeapGraphEdgeVisitor(void *opaque, const void *from,
++                                    const void *to, int type, const char *name,
++                                    size_t name_len, uint32_t index);
++enum {
++    JS_HEAP_EDGE_PROPERTY = 1,
++    JS_HEAP_EDGE_ELEMENT = 2,
++    JS_HEAP_EDGE_PROTOTYPE = 3,
++    JS_HEAP_EDGE_INTERNAL = 4,
++};
++JS_EXTERN void JS_WalkHeapGraph(JSRuntime *rt, JSHeapGraphNodeVisitor *visit_node,
++                                JSHeapGraphEdgeVisitor *visit_edge, void *opaque);
++
+ /* atom support */
+ #define JS_ATOM_NULL 0
+ 

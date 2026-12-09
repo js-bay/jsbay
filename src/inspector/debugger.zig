@@ -11,6 +11,7 @@ const sync = @import("zev");
 const debugger_gate = @import("debugger_gate.zig");
 const script_breakpoint = @import("debugger_script_breakpoint.zig");
 const blackbox_tests = @import("debugger_blackbox_tests.zig");
+const debugger_eval = @import("debugger_eval.zig");
 
 pub const PauseReason = enum { breakpoint, step, exception, other };
 
@@ -114,6 +115,10 @@ pub const Binding = struct {
     blackbox: std.ArrayList([]u8) = .empty,
     blackbox_revision: u64 = 0,
     blackbox_cache: std.ArrayList(BlackboxCacheEntry) = .empty,
+    eval_sloppy_factory: ?backend.ActiveEngine.Value = null,
+    eval_strict_factory: ?backend.ActiveEngine.Value = null,
+    eval_tdz_factory: ?backend.ActiveEngine.Value = null,
+    eval_factory_ctx: ?backend.ActiveEngine.Context = null,
 };
 
 pub const DebugFrame = struct {
@@ -204,7 +209,7 @@ test "debugger: suppressed evaluation preserves the pending exception pause" {
     binding.exception_hold.store(1, .seq_cst);
     binding.suppress.store(1, .seq_cst);
     try std.testing.expectEqual(@as(c_int, 0), locationWorkPredicate(&binding, 0));
-    locationTrampoline(null, null, 1, 1, 0, 0, &binding);
+    handleLocation(null, null, 1, 1, 0, 0, 0, false, &binding);
     try std.testing.expectEqual(@as(u8, 1), binding.exception_hold.load(.seq_cst));
 }
 
@@ -261,6 +266,7 @@ pub fn attachSourceCollector(instance_id: i32, runtime: *anyopaque) bool {
         existing.mutex.lock();
         defer existing.mutex.unlock();
         if (existing.abandoned) return false;
+        if (existing.runtime != null and existing.runtime.? != runtime) debugger_eval.freeEvalFactoriesIfCached(existing);
         existing.runtime = runtime;
         existing.has_pre_collector_bytecode.store(1, .seq_cst);
         existing.source_collection_owned.store(true, .seq_cst);
@@ -755,6 +761,12 @@ fn locationInRange(line0: i32, column0: i32, start_line0: i32, start_column0: i3
 
 /// Innermost frame first. Line is 1-based and column is 0-based. Caller frees each name and url, then the slice. Engine thread only, while paused.
 pub fn copyDebugStack(instance_id: i32) []DebugFrame {
+    return copyDebugStackInternal(instance_id, null, null);
+}
+
+fn copyDebugStackInternal(instance_id: i32, out_total_depth: ?*i32, out_frame_token: ?*u64) []DebugFrame {
+    if (out_total_depth) |p| p.* = 0;
+    if (out_frame_token) |p| p.* = 0;
     if (comptime !@import("build_options").inspector) return &.{};
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
         const parsed = @import("../backend/jsc/backtrace.zig").copyStack(instance_id);
@@ -776,7 +788,25 @@ pub fn copyDebugStack(instance_id: i32) []DebugFrame {
     const c_api = backend.ActiveEngineModule.c_api;
     const NativeFrame = if (comptime backend.isEscargotBackend(backend.active_backend)) c_api.DebugFrame else c_api.qjs.JSDebugFrameInfo;
     var raw: [64]NativeFrame = undefined;
-    const n = if (comptime backend.isEscargotBackend(backend.active_backend)) c_api.escargot_debugger_copy_stack(ctx, &raw, raw.len) else c_api.qjs.JS_CopyDebugStack(ctx, &raw, raw.len);
+    var total_depth: c_int = 0;
+    const n = if (comptime backend.isEscargotBackend(backend.active_backend))
+        c_api.escargot_debugger_copy_stack(ctx, &raw, raw.len)
+    else
+        c_api.qjs.JS_CopyDebugStack(ctx, &raw, raw.len, &total_depth);
+    if (out_total_depth) |p| p.* = if (comptime backend.isEscargotBackend(backend.active_backend)) c_api.escargot_debugger_depth(ctx) else total_depth;
+    if (out_frame_token) |p| {
+        if (comptime backend.isEscargotBackend(backend.active_backend)) {
+            p.* = nativeFrameToken(@ptrCast(ctx));
+        } else if (n > 0) {
+            const copy_count: usize = @intCast(n);
+            for (raw[0..copy_count]) |frame| {
+                if (frame.frame_token != 0) {
+                    p.* = frame.frame_token;
+                    break;
+                }
+            }
+        }
+    }
     if (n <= 0) return &.{};
     const count: usize = @intCast(n);
     const out = std.heap.c_allocator.alloc(DebugFrame, count) catch return &.{};
@@ -819,7 +849,7 @@ pub fn writeDebugStack(instance_id: i32, out: []StackFrameBuf) usize {
     const NativeFrame = if (comptime backend.isEscargotBackend(backend.active_backend)) c_api.DebugFrame else c_api.qjs.JSDebugFrameInfo;
     var raw: [16]NativeFrame = undefined;
     const max_n: usize = @min(out.len, raw.len);
-    const n = if (comptime backend.isEscargotBackend(backend.active_backend)) c_api.escargot_debugger_copy_stack(ctx, &raw, @intCast(max_n)) else c_api.qjs.JS_CopyDebugStack(ctx, &raw, @intCast(max_n));
+    const n = if (comptime backend.isEscargotBackend(backend.active_backend)) c_api.escargot_debugger_copy_stack(ctx, &raw, @intCast(max_n)) else c_api.qjs.JS_CopyDebugStack(ctx, &raw, @intCast(max_n), null);
     if (n <= 0) return 0;
     const count: usize = @min(@as(usize, @intCast(n)), max_n);
     for (raw[0..count], out[0..count]) |frame, *dst| {
@@ -838,88 +868,12 @@ pub fn writeDebugStack(instance_id: i32, out: []StackFrameBuf) usize {
     return count;
 }
 
-/// The receiver of a paused frame, when it is an object. Caller frees it. Engine thread only, while paused.
-pub fn copyDebugThis(instance_id: i32, frame_index: i32) ?backend.ActiveEngine.Value {
-    if (comptime !@import("build_options").inspector) return null;
-    if (comptime backend.isEscargotBackend(backend.active_backend)) {
-        const ctx = engine.getContext(instance_id) orelse return null;
-        return backend.ActiveEngineModule.c_api.escargot_debugger_this(ctx, frame_index);
-    }
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return null;
-    const ctx = engine.getContext(instance_id) orelse return null;
-    const c_api = @import("../backend.zig").ActiveEngineModule.c_api;
-    const qjs = c_api.qjs;
-    const local = qjs.JS_CopyDebugScope(ctx, frame_index, 0);
-    if (local.tag == @import("../backend.zig").ActiveEngineModule.qjs.JS_TAG_EXCEPTION) return null;
-    defer backend.ActiveEngine.freeValue(ctx, local);
-    const this_val = qjs.JS_GetPropertyStr(ctx, local, "this");
-    if (c_api.jsIsException(this_val) or c_api.jsIsUndefined(this_val) or c_api.jsbay_qjs_JS_IsObject(this_val) == 0) {
-        backend.ActiveEngine.freeValue(ctx, this_val);
-        return null;
-    }
-    return this_val;
-}
-
-pub fn copyDebugScope(instance_id: i32, frame_index: i32, scope: u8) ?backend.ActiveEngine.Value {
-    if (comptime !@import("build_options").inspector) return null;
-    if (comptime backend.isEscargotBackend(backend.active_backend)) {
-        const ctx = engine.getContext(instance_id) orelse return null;
-        return backend.ActiveEngineModule.c_api.escargot_debugger_scope(ctx, frame_index, scope);
-    }
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return null;
-    const ctx = engine.getContext(instance_id) orelse return null;
-    const qjs = @import("../backend.zig").ActiveEngineModule.c_api.qjs;
-    const value = qjs.JS_CopyDebugScope(ctx, frame_index, scope);
-    if (value.tag == @import("../backend.zig").ActiveEngineModule.qjs.JS_TAG_EXCEPTION) return null;
-    return value;
-}
-
-pub const FrameEval = struct {
-    ok: bool,
-    text: []u8,
-};
-
-pub const FrameValue = struct {
-    value: ?backend.ActiveEngine.Value = null,
-    exception: ?backend.ActiveEngine.Value = null,
-};
-
-/// Preserves primitive types and retained object identity for a paused-frame expression. The caller releases either returned engine value on the owner thread.
-pub fn evalDebugFrameValue(instance_id: i32, frame_index: i32, expr: []const u8) FrameValue {
-    if (comptime !@import("build_options").inspector or !backend.supportsDebugger(backend.active_backend)) return .{};
-    const ctx = engine.getContext(instance_id) orelse return .{};
-    const c_api = backend.ActiveEngineModule.c_api;
-    if (comptime backend.isEscargotBackend(backend.active_backend)) {
-        var exception: c_api.Value = null;
-        const result = c_api.escargot_debugger_eval_frame(ctx, frame_index, expr.ptr, expr.len, &exception);
-        if (exception) |thrown| return .{ .exception = thrown };
-        if (result) |value| return .{ .value = value };
-        return .{};
-    }
-    const qjs = c_api.qjs;
-    const value = qjs.JS_EvalInDebugFrame(ctx, frame_index, expr.ptr, expr.len);
-    if (value.tag == qjs.JS_TAG_EXCEPTION) return .{ .exception = qjs.JS_GetException(ctx) };
-    return .{ .value = value };
-}
-
-/// Evaluate `expr` in a paused frame. Caller frees `text`. Engine thread only.
-pub fn evalDebugFrame(instance_id: i32, frame_index: i32, expr: []const u8) FrameEval {
-    if (comptime !@import("build_options").inspector) return .{ .ok = false, .text = &.{} };
-    const ctx = engine.getContext(instance_id) orelse return .{ .ok = false, .text = &.{} };
-    const ActiveEngine = backend.ActiveEngine;
-    const result = evalDebugFrameValue(instance_id, frame_index, expr);
-    if (result.exception) |thrown| {
-        const text = ActiveEngine.valueToString(ctx, thrown) orelse
-            std.heap.c_allocator.dupe(u8, "exception") catch &.{};
-        ActiveEngine.freeValue(ctx, thrown);
-        return .{ .ok = false, .text = @constCast(text) };
-    }
-    const value = result.value orelse return .{ .ok = false, .text = &.{} };
-    const text = ActiveEngine.valueToString(ctx, value) orelse
-        std.heap.c_allocator.dupe(u8, "") catch &.{};
-    ActiveEngine.freeValue(ctx, value);
-    return .{ .ok = true, .text = @constCast(text) };
-}
+pub const FrameEval = debugger_eval.FrameEval;
+pub const FrameValue = debugger_eval.FrameValue;
+pub const copyDebugThis = debugger_eval.copyDebugThis;
+pub const copyDebugScope = debugger_eval.copyDebugScope;
+pub const evalDebugFrameValue = debugger_eval.evalDebugFrameValue;
+pub const evalDebugFrame = debugger_eval.evalDebugFrame;
 
 fn continueWith(instance_id: i32, mode: StepMode) void {
     const binding = lookup(instance_id) orelse return;
@@ -975,7 +929,7 @@ fn consumeSkip(binding: *Binding, url: []const u8, line: i32, column: i32, depth
     return false;
 }
 
-fn lookup(instance_id: i32) ?*Binding {
+pub fn lookup(instance_id: i32) ?*Binding {
     table_mutex.lock();
     defer table_mutex.unlock();
     const map = table orelse return null;
@@ -1031,7 +985,7 @@ fn armExecution(binding: *Binding) void {
     const rt = binding.runtime orelse return;
     const qjs = @import("../backend.zig").ActiveEngineModule.c_api.qjs;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        qjs.JS_SetLocationHandler(@ptrCast(rt), @ptrCast(&locationTrampoline), binding);
+        qjs.JS_SetLocationHandler(@ptrCast(rt), @ptrCast(&qjsLocationTrampoline), binding);
         qjs.JS_SetExceptionHandler(@ptrCast(rt), @ptrCast(&exceptionTrampoline), binding);
         qjs.jsbay_qjs_set_location_work_predicate(@ptrCast(rt), &locationWorkPredicate);
         qjs.jsbay_qjs_set_exception_work_predicate(@ptrCast(rt), @ptrCast(&exceptionWorkPredicate));
@@ -1041,7 +995,7 @@ fn armExecution(binding: *Binding) void {
     binding.execution_armed.store(true, .seq_cst);
 }
 
-fn disarmExecution(binding: *Binding) void {
+pub fn disarmExecution(binding: *Binding) void {
     if (comptime !@import("build_options").inspector) return;
     if (comptime backend.isEscargotBackend(backend.active_backend)) {
         if (!binding.execution_armed.swap(false, .seq_cst)) return;
@@ -1050,6 +1004,7 @@ fn disarmExecution(binding: *Binding) void {
         return;
     }
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return;
+    debugger_eval.freeEvalFactoriesIfCached(binding);
     if (!binding.execution_armed.swap(false, .seq_cst)) return;
     const rt = binding.runtime orelse return;
     const qjs = @import("../backend.zig").ActiveEngineModule.c_api.qjs;
@@ -1079,6 +1034,7 @@ fn disarmSource(binding: *Binding) void {
 }
 
 pub fn destroyBinding(binding: *Binding) void {
+    debugger_eval.freeEvalFactoriesIfCached(binding);
     for (binding.breakpoints.items) |bp| {
         std.heap.c_allocator.free(bp.url);
         if (bp.condition.len > 0) std.heap.c_allocator.free(bp.condition);
@@ -1371,8 +1327,6 @@ fn nativeFrameToken(ctx: ?*anyopaque) u64 {
     const pointer = ctx orelse return 0;
     if (comptime backend.isEscargotBackend(backend.active_backend)) {
         return backend.ActiveEngineModule.c_api.escargot_debugger_frame_token(@ptrCast(@alignCast(pointer)));
-    } else if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        return backend.ActiveEngineModule.c_api.qjs.JS_GetDebugFrameToken(@ptrCast(@alignCast(pointer)));
     } else return 0;
 }
 
@@ -1381,8 +1335,6 @@ fn nativeLocationIsRepeat(ctx: ?*anyopaque) bool {
     const pointer = ctx orelse return false;
     if (comptime backend.isEscargotBackend(backend.active_backend)) {
         return backend.ActiveEngineModule.c_api.escargot_debugger_location_is_repeat(@ptrCast(@alignCast(pointer)));
-    } else if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        return backend.ActiveEngineModule.c_api.qjs.JS_IsDebugLocationRepeat(@ptrCast(@alignCast(pointer))) != 0;
     } else return false;
 }
 
@@ -1394,6 +1346,20 @@ fn nativeBreakpointIsEligible(ctx: ?*anyopaque) bool {
     } else return true;
 }
 
+fn qjsLocationTrampoline(
+    ctx: ?*anyopaque,
+    filename: [*c]const u8,
+    line: c_int,
+    column: c_int,
+    depth: c_int,
+    script_tag: u64,
+    frame_token: u64,
+    repeated: c_int,
+    opaque_ptr: ?*anyopaque,
+) callconv(.c) void {
+    handleLocation(ctx, filename, line, column, depth, script_tag, frame_token, repeated != 0, opaque_ptr);
+}
+
 fn locationTrampoline(
     ctx: ?*anyopaque,
     filename: [*c]const u8,
@@ -1403,7 +1369,20 @@ fn locationTrampoline(
     script_tag: u64,
     opaque_ptr: ?*anyopaque,
 ) callconv(.c) void {
-    const repeated = nativeLocationIsRepeat(ctx);
+    handleLocation(ctx, filename, line, column, depth, script_tag, nativeFrameToken(ctx), nativeLocationIsRepeat(ctx), opaque_ptr);
+}
+
+fn handleLocation(
+    ctx: ?*anyopaque,
+    filename: [*c]const u8,
+    line: c_int,
+    column: c_int,
+    depth: c_int,
+    script_tag: u64,
+    frame_token: u64,
+    repeated: bool,
+    opaque_ptr: ?*anyopaque,
+) void {
     const breakpoint_eligible = nativeBreakpointIsEligible(ctx);
     const binding: *Binding = @ptrCast(@alignCast(opaque_ptr orelse return));
     if (binding.skip_all_pauses.load(.seq_cst) != 0) return;
@@ -1416,7 +1395,6 @@ fn locationTrampoline(
     defer std.heap.c_allocator.free(url);
     // Escargot exposes executable locations at line granularity; preserve native frame columns for CDP presentation but normalize control-flow matching to avoid a same-line `debugger;` re-pause after resume.
     const hook_column: i32 = if (comptime backend.isEscargotBackend(backend.active_backend)) 0 else if (column > 0) column - 1 else 0;
-    const frame_token = nativeFrameToken(ctx);
     const explicit_pause = binding.break_requested.load(.seq_cst) != 0;
     if (!explicit_pause and consumeSkip(binding, url, line, hook_column, depth, script_tag, frame_token, repeated)) return;
     if (!explicit_pause and isBlackboxed(binding, url)) return;
@@ -1459,27 +1437,20 @@ fn escargotDebuggerTrampoline(_: ?*anyopaque, opaque_ptr: ?*anyopaque) callconv(
 }
 
 fn pauseAtTopFrame(binding: *Binding, reason: PauseReason) void {
-    const stack = copyDebugStack(binding.instance_id);
+    var depth: i32 = 0;
+    var frame_token: u64 = 0;
+    const stack = copyDebugStackInternal(binding.instance_id, &depth, &frame_token);
     var url_buf: [512]u8 = undefined;
     var url_len: usize = 0;
     var line: i32 = 0;
     var column: i32 = 0;
-    var depth: i32 = 0;
     var script_tag: u64 = 0;
-    var frame_token: u64 = 0;
     if (stack.len > 0) {
         const frame = stack[0];
         url_len = @min(frame.url.len, url_buf.len);
         if (url_len > 0) @memcpy(url_buf[0..url_len], frame.url[0..url_len]);
         line = frame.line;
         column = frame.column;
-        if (engine.getContext(binding.instance_id)) |ctx| {
-            depth = if (comptime backend.isEscargotBackend(backend.active_backend))
-                backend.ActiveEngineModule.c_api.escargot_debugger_depth(ctx)
-            else
-                backend.ActiveEngineModule.c_api.qjs.JS_GetDebugStackDepth(ctx);
-            frame_token = nativeFrameToken(@ptrCast(ctx));
-        }
         script_tag = frame.script_tag;
         for (stack) |item| {
             if (item.name.len > 0) std.heap.c_allocator.free(item.name);
@@ -1536,4 +1507,5 @@ fn enterPause(
 
 comptime {
     _ = blackbox_tests;
+    _ = debugger_eval;
 }

@@ -55,6 +55,7 @@ pub fn JS_NewArrayBuffer(
 }
 pub extern fn JS_NewArrayBufferCopy(ctx: ?*qjs.JSContext, buf: [*c]const u8, len: usize) qjs.JSValue;
 pub extern fn JS_GetArrayBuffer(ctx: ?*qjs.JSContext, psize: *usize, obj: qjs.JSValue) [*c]u8;
+pub extern fn jsbay_qjs_JS_IsArrayObject(ctx: ?*qjs.JSContext, obj: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsArrayBuffer(ctx: ?*qjs.JSContext, obj: qjs.JSValue) c_int;
 pub fn JS_IsArrayBuffer(ctx: ?*qjs.JSContext, obj: qjs.JSValue) bool {
     return jsbay_qjs_JS_IsArrayBuffer(ctx, obj) != 0;
@@ -82,7 +83,7 @@ pub extern fn JS_GetDataViewBuffer(
     pbyte_offset: ?*usize,
     pbyte_length: ?*usize,
 ) qjs.JSValue;
-pub extern fn JS_IsDataView(obj: qjs.JSValue) c_int;
+pub extern fn jsbay_qjs_JS_IsDataView(ctx: ?*qjs.JSContext, obj: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_GetTypedArrayType(ctx: ?*qjs.JSContext, obj: qjs.JSValue) c_int;
 pub fn JS_GetTypedArrayType(ctx: ?*qjs.JSContext, obj: qjs.JSValue) c_int {
     return jsbay_qjs_JS_GetTypedArrayType(ctx, obj);
