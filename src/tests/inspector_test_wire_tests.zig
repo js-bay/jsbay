@@ -107,3 +107,39 @@ test "inspector HTTP header reader bounds total time while data keeps arriving" 
     if (headers) |value| testing.allocator.free(value);
     try testing.expect(read_error != null and read_error.? == error.HttpHeadersTimeout);
 }
+
+fn writeDelayedBodyAndClose(stream: wire.TestStream) void {
+    io.sleepMs(150);
+    stream.writeAll("{\"ok\":true}") catch {};
+    stream.close();
+}
+
+test "inspector HTTP EOF reader preserves a response split across socket timeouts" {
+    const pair = try openSocketPair(true);
+    defer pair.client.close();
+    try pair.server.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+    const writer = try std.Thread.spawn(.{}, writeDelayedBodyAndClose, .{pair.server});
+    defer writer.join();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try wire.readUntilEof(testing.allocator, pair.client, &out);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}", out.items);
+}
+
+fn writeLateBodyAndClose(stream: wire.TestStream) void {
+    io.sleepMs(300);
+    stream.writeAll("{\"ok\":true}") catch {};
+    stream.close();
+}
+
+test "inspector HTTP EOF reader enforces a deadline without a receive timeout" {
+    const pair = try openSocketPair(false);
+    defer pair.client.close();
+    const writer = try std.Thread.spawn(.{}, writeLateBodyAndClose, .{pair.server});
+    defer writer.join();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectError(error.HttpResponseTimeout, wire.readUntilEofWithTimeout(testing.allocator, pair.client, &out, 100));
+}

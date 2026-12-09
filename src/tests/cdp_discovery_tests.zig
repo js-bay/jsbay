@@ -31,12 +31,7 @@ fn writeAll(stream: wire.TestStream, bytes: []const u8) !void {
 fn readHttp(alloc: std.mem.Allocator, stream: wire.TestStream) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const count = stream.read(&buf) catch 0;
-        if (count == 0) break;
-        try out.appendSlice(alloc, buf[0..count]);
-    }
+    try wire.readUntilEof(alloc, stream, &out);
     return out.toOwnedSlice(alloc);
 }
 

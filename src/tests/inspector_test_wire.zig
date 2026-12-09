@@ -54,9 +54,22 @@ pub fn connect(port: u16) !TestStream {
 }
 
 pub fn readUntilEof(alloc: std.mem.Allocator, stream: TestStream, out: *std.ArrayList(u8)) !void {
+    return readUntilEofWithTimeout(alloc, stream, out, 5_000);
+}
+
+pub fn readUntilEofWithTimeout(alloc: std.mem.Allocator, stream: TestStream, out: *std.ArrayList(u8), timeout_ms: u64) !void {
+    const deadline = io.monotonicMilliseconds() + @as(i64, @intCast(timeout_ms));
     var buf: [4096]u8 = undefined;
     while (true) {
-        const n = stream.read(&buf) catch 0;
+        const remaining = deadline - io.monotonicMilliseconds();
+        if (remaining <= 0) return error.HttpResponseTimeout;
+        // Poll up to the caller's deadline so SO_RCVTIMEO WouldBlock splits do not masquerade as EOF.
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, @intCast(@min(remaining, std.math.maxInt(i32)))) == 0) return error.HttpResponseTimeout;
+        const n = stream.read(&buf) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return err,
+        };
         if (n == 0) return;
         try out.appendSlice(alloc, buf[0..n]);
     }
