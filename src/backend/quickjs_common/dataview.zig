@@ -3,7 +3,7 @@
 //! DataView identity and window metadata come from the patched native C API.
 
 /// Each native API namespace gets its own types, callbacks, and mutable storage. Engine-bound collaborators remain explicit arguments.
-pub fn create(comptime c: type, comptime nativeIsDataView: fn (c.qjs.JSValue) bool) type {
+pub fn create(comptime c: type, comptime nativeIsDataView: fn (?*c.qjs.JSContext, c.qjs.JSValue) bool) type {
     return struct {
         const qjs = c.qjs;
 
@@ -20,8 +20,8 @@ pub fn create(comptime c: type, comptime nativeIsDataView: fn (c.qjs.JSValue) bo
         }
 
         /// True when `val` has QuickJS's native DataView class.
-        pub fn qjsIsDataView(_: ?*qjs.JSContext, val: qjs.JSValue) bool {
-            return nativeIsDataView(val);
+        pub fn qjsIsDataView(ctx: ?*qjs.JSContext, val: qjs.JSValue) bool {
+            return nativeIsDataView(ctx, val);
         }
 
         /// Extract native DataView metadata. The returned slice covers the full backing ArrayBuffer.

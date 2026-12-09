@@ -1,0 +1,45 @@
+diff --git a/quickjs.c b/quickjs.c
+index ed6742a..249dac9 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -7364,6 +7364,8 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
+         s->js_func_size + s->js_func_code_size + s->js_func_pc2line_size;
+ }
+ 
++#include "jsbay_qjs_heap.inc"
++
+ void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt)
+ {
+     fprintf(fp, "QuickJS memory usage -- " CONFIG_VERSION " version, %d-bit, malloc limit: %"PRId64"\n\n",
+diff --git a/quickjs.h b/quickjs.h
+index f32fd59..37d5fa5 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -50,6 +50,18 @@ extern "C" {
+ typedef struct JSRuntime JSRuntime;
+ typedef struct JSContext JSContext;
+ typedef struct JSClass JSClass;
++typedef void JSHeapGraphNodeVisitor(void *opaque, const void *object,
++                                    const char *name, size_t name_len,
++                                    int class_id, uint64_t size);
++typedef void JSHeapGraphEdgeVisitor(void *opaque, const void *from,
++                                    const void *to, int type, const char *name,
++                                    size_t name_len, uint32_t index);
++enum {
++    JS_HEAP_EDGE_PROPERTY = 1,
++    JS_HEAP_EDGE_ELEMENT = 2,
++    JS_HEAP_EDGE_PROTOTYPE = 3,
++    JS_HEAP_EDGE_INTERNAL = 4,
++};
+ typedef uint32_t JSClassID;
+ typedef uint32_t JSAtom;
+ 
+@@ -464,6 +476,8 @@ typedef struct JSMemoryUsage {
+ 
+ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s);
+ void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt);
++void JS_WalkHeapGraph(JSRuntime *rt, JSHeapGraphNodeVisitor *visit_node,
++                      JSHeapGraphEdgeVisitor *visit_edge, void *opaque);
+ 
+ /* atom support */
+ #define JS_ATOM_NULL 0

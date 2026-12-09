@@ -1,11 +1,11 @@
 diff --git a/quickjs.c b/quickjs.c
+index f992ad5..ad94491 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8183,7 +8183,54 @@
- /* only taken into account if filename is provided */
+@@ -8186,6 +8186,53 @@ static bool can_store_error_stack(JSValueConst obj)
  #define JS_BACKTRACE_FLAG_SINGLE_LEVEL     (1 << 1)
  #define JS_BACKTRACE_FLAG_FILTER_FUNC      (1 << 2)
-+
+ 
 +static void jsbay_append_error_stack_header(JSContext *ctx, DynBuf *dbuf,
 +                                      JSValueConst error_obj)
 +{
@@ -52,11 +52,11 @@ diff --git a/quickjs.c b/quickjs.c
 +    }
 +    JS_FreeCString(ctx, message);
 +}
- 
++
  /* if filename != NULL, an additional level is added with the filename
     and line number information (used for parse error). */
  static void build_backtrace(JSContext *ctx, JSValueConst error_val,
-@@ -8247,6 +8287,7 @@
+@@ -8249,6 +8296,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
              js_new_callsite_data2(ctx, &csd[i++], filename, line_num, col_num);
      } else {
          js_dbuf_init(ctx, &dbuf);

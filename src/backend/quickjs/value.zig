@@ -72,9 +72,8 @@ pub fn isObjectVal(_: Context, val: Value) bool {
 }
 
 pub fn isArray(ctx: Context, val: Value) bool {
-    _ = ctx;
-    // The patched embedding predicate checks only the object's native class. It neither resolves Proxy targets nor creates a pending exception.
-    return qjs.JS_IsArrayObject(val) != 0;
+    // Check only the object's native class ID cached in the C wrapper. It neither resolves Proxy targets nor creates a pending exception.
+    return c.jsbay_qjs_JS_IsArrayObject(ctx, val) != 0;
 }
 
 // ---- Type extraction ----

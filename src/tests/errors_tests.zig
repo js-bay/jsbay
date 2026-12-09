@@ -427,3 +427,51 @@ test "errors: formatted exception does not repeat a generated stack header" {
         }
     }.run);
 }
+
+test "errors: newError ignores overridden global TypeError" {
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            const ctx = engine.getContext(id) orelse return error.NoContext;
+            try helpers.evalOk(id, "globalThis.TypeError = function() { throw new Error('tampered'); };");
+            const err = errors.newError(id, .type_error, "clean") orelse return error.NewErrorFailed;
+            defer ActiveEngine.freeValue(ctx, err);
+            const info = errors.inspectError(testing.allocator, id, err) orelse return error.InspectReturnedNull;
+            defer errors.freeJsErrorInfo(testing.allocator, info);
+            try testing.expectEqual(errors.JsErrorKind.type_error, info.kind);
+            try testing.expectEqualStrings("TypeError", info.name);
+            try testing.expectEqualStrings("clean", info.message);
+        }
+    }.run);
+}
+
+test "errors: QuickJS JS_New*Error does not trigger debugger exception hook" {
+    if (comptime !@import("build_options").inspector or backend.active_backend != .quickjs) return error.SkipZigTest;
+    const c_api = backend.ActiveEngineModule.c_api;
+    const qjs = c_api.qjs;
+    const rt = ActiveEngine.newRuntime() orelse return error.OutOfMemory;
+    defer ActiveEngine.freeRuntime(rt);
+    const ctx = ActiveEngine.newContext(rt) orelse return error.OutOfMemory;
+    defer ActiveEngine.freeContext(ctx);
+
+    const Counter = struct {
+        var hits: usize = 0;
+        fn onException(_: ?*qjs.JSContext, _: c_int, _: ?*anyopaque) callconv(.c) void {
+            hits += 1;
+        }
+    };
+    Counter.hits = 0;
+    qjs.JS_SetExceptionHandler(rt, &Counter.onException, null);
+    defer qjs.JS_SetExceptionHandler(rt, null, null);
+
+    inline for (.{
+        qjs.JS_NewTypeError(ctx, "%s", ""),
+        qjs.JS_NewRangeError(ctx, "%s", ""),
+        qjs.JS_NewReferenceError(ctx, "%s", ""),
+        qjs.JS_NewSyntaxError(ctx, "%s", ""),
+    }) |err_val| {
+        try testing.expect(!c_api.jsIsException(err_val));
+        c_api.jsbay_qjs_JS_FreeValue(ctx, err_val);
+    }
+    try testing.expectEqual(@as(usize, 0), Counter.hits);
+}

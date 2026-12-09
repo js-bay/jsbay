@@ -2,41 +2,28 @@ const std = @import("std");
 const repository = @import("repository.zig");
 const Dir = std.Io.Dir;
 
-test "debugger compilation instrumentation rejects missing or ambiguous sites" {
-    const needle = "helper = JS_Eval(ctx, factory_source, factory_source_len, \"<debugger>\", JS_EVAL_TYPE_GLOBAL);";
-    try std.testing.expectError(error.InvalidDebugEvalSource, repository.debugEvalInstrumented(std.testing.allocator, ""));
-    try std.testing.expectError(error.InvalidDebugEvalSource, repository.debugEvalInstrumented(std.testing.allocator, needle ++ needle));
-}
-
 test "patch engine argument count matches the backend patch list" {
-    var quickjs_args: [20][]const u8 = undefined;
+    var quickjs_args: [7][]const u8 = undefined;
     @memset(&quickjs_args, "patch");
     quickjs_args[0] = "source";
     quickjs_args[1] = "destination";
     try repository.validatePatchEngineArgs(&quickjs_args, false);
-    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_args[0..19], false));
+    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_args[0..6], false));
 
-    var quickjs_ng_args: [18][]const u8 = undefined;
+    var quickjs_ng_args: [6][]const u8 = undefined;
     @memset(&quickjs_ng_args, "patch");
     try repository.validatePatchEngineArgs(&quickjs_ng_args, true);
-    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_ng_args[0..17], true));
+    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_ng_args[0..5], true));
     try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(&quickjs_args, true));
 }
 
 test "upstream regression patch lists satisfy the patch command" {
     const source = try Dir.cwd().readFileAlloc(std.testing.io, "build.zig", std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(source);
-    const support = try Dir.cwd().readFileAlloc(std.testing.io, "build_support.zig", std.testing.allocator, .unlimited);
-    defer std.testing.allocator.free(support);
     inline for (.{ .{ "fn preparePatchedQuickJs(", false }, .{ "fn preparePatchedQuickJsNg(", true } }) |entry| {
         const start = std.mem.indexOf(u8, source, entry[0]) orelse return error.MissingPatchList;
         const end = std.mem.indexOfPos(u8, source, start, "\n}") orelse return error.MissingPatchList;
-        var count = std.mem.count(u8, source[start..end], ".patch\"");
-        if (std.mem.indexOf(u8, source[start..end], "build_support.addQuickJsPatches(") != null) {
-            const helper_start = std.mem.indexOf(u8, support, "fn addQuickJsPatches(") orelse return error.MissingPatchList;
-            const helper_end = std.mem.indexOfPos(u8, support, helper_start, "\n}") orelse return error.MissingPatchList;
-            count += std.mem.count(u8, support[helper_start..helper_end], ".patch\"");
-        }
+        const count = std.mem.count(u8, source[start..end], ".patch\"");
         const args = try std.testing.allocator.alloc([]const u8, count + 2);
         defer std.testing.allocator.free(args);
         @memset(args, "argument");

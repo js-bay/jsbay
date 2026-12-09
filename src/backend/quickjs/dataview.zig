@@ -2,8 +2,8 @@
 
 const c = @import("c_api.zig");
 
-fn nativeIsDataView(val: c.qjs.JSValue) bool {
-    return c.JS_IsDataView(val) != 0;
+fn nativeIsDataView(ctx: ?*c.qjs.JSContext, val: c.qjs.JSValue) bool {
+    return c.jsbay_qjs_JS_IsDataView(ctx, val) != 0;
 }
 
 const shared = @import("../quickjs_common/dataview.zig").create(c, nativeIsDataView);

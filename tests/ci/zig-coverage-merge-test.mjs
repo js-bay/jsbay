@@ -37,6 +37,22 @@ test('omits known C engine files from the Zig-only merged denominator', () => {
   assert.doesNotMatch(result.report, /engine\.c/)
 })
 
+test('omits included C fragment files from the Zig-only merged denominator', () => {
+  const quickjs = report(file('backend/quickjs_ng/console.zig', [[1, 1]]) + file('backend/quickjs_common/jsbay_qjs_debug.inc', [[4, 1]]), 2, 2)
+  const quickjsNg = report(file('backend/quickjs_ng/console.zig', [[1, 0]]) + file('backend/quickjs_common/jsbay_qjs_debug.inc', [[4, 1], [5, 0]]), 1, 3)
+  const merged = report(file('backend/quickjs_ng/console.zig', [[1, 1]]) + file('backend/quickjs_common/jsbay_qjs_debug.inc', [[4, 1], [5, 0]]), 2, 3)
+
+  const result = validateMergedCoverage(quickjs, quickjsNg, merged)
+  assert.deepEqual({ backends: result.backends, merged: result.merged }, {
+    backends: {
+      quickjs: { linesCovered: 1, linesValid: 1 },
+      quickjs_ng: { linesCovered: 0, linesValid: 1 },
+    },
+    merged: { linesCovered: 1, linesValid: 1 },
+  })
+  assert.doesNotMatch(result.report, /jsbay_qjs_debug\.inc/)
+})
+
 test('rejects a merged report that loses a backend-only source line', () => {
   const quickjs = report(file('backend/quickjs_ng/console.zig', [[1, 1]]), 1, 1)
   const quickjsNg = report(file('backend/quickjs_ng/console.zig', [[1, 1], [2, 0]]), 1, 2)

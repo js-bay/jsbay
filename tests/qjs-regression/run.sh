@@ -74,17 +74,9 @@ else
 fi
 [ -f "$src/quickjs.c" ] || { echo "engine source missing (submodule not checked out?): $src" >&2; exit 66; }
 
-patch_paths=$(awk -v fn="fn $zig_fn(" -v support="$root/build_support.zig" '
+patch_paths=$(awk -v fn="fn $zig_fn(" '
     index($0, fn) {on=1}
     on && /^}/ {exit}
-    on && /build_support[.]addQuickJsPatches\(/ {
-        while ((getline line < support) > 0) {
-            if (index(line, "fn addQuickJsPatches(")) helper=1
-            if (helper && line ~ /^}/) break
-            if (helper) print line
-        }
-        close(support)
-    }
     on {print}
 ' "$root/build.zig" |
     grep -o 'vendor/[A-Za-z0-9_.-]*\.patch' || true)
@@ -113,6 +105,7 @@ cc=${CC:-cc}
 inspector_flag=1; [ "$inspector" = on ] || inspector_flag=0
 cflags=(-std=gnu11 -O2 -w -fwrapv -D_GNU_SOURCE
     "-DJSBAY_INSPECTOR=$inspector_flag" "-DJSBAY_HEAP_SNAPSHOT=$inspector_flag")
+[ "$patched" = 0 ] || cflags+=("-I$root/src/backend/quickjs_common")
 [ "$gc_stress" = 0 ] || cflags+=(-DFORCE_GC_AT_MALLOC=1)
 ldlibs=(-lm -lpthread)
 [ "$(uname -s)" != Linux ] || ldlibs+=(-ldl)
@@ -128,7 +121,7 @@ else
     cflags+=("-DCONFIG_VERSION=\"$version\"")
     if "$cc" compat/test-closefrom.c -o /dev/null 2>/dev/null; then cflags+=(-DHAVE_CLOSEFROM); fi
     libsrc=(quickjs.c dtoa.c libregexp.c libunicode.c cutils.c quickjs-libc.c)
-    # quickjs-finalizer.patch calls one hook that JS Bay's C wrapper defines (it runs finalizers added through JS_AddRuntimeFinalizer). The qjs CLI adds none, so an empty hook matches what the wrapper does for it.
+    # quickjs-compat.patch calls one hook that JS Bay's C wrapper defines (it runs finalizers added through JS_AddRuntimeFinalizer). The qjs CLI adds none, so an empty hook matches what the wrapper does for it.
     printf 'typedef struct JSRuntime JSRuntime;\nvoid jsbay_qjs_JS_RunRuntimeFinalizers(JSRuntime *rt) { (void)rt; }\n' >finalizer_hook.c
     libsrc+=(finalizer_hook.c)
     "$cc" "${cflags[@]}" -DCONFIG_CC=\"cc\" -DCONFIG_PREFIX=\"/usr/local\" -I. \

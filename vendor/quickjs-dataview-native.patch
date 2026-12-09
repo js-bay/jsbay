@@ -1,21 +1,8 @@
-diff --git a/quickjs.h b/quickjs.h
---- a/quickjs.h
-+++ b/quickjs.h
-@@ -937,4 +937,10 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
-                                size_t *pbyte_offset,
-                                size_t *pbyte_length,
-                                size_t *pbytes_per_element);
-+/* Return a retained DataView backing ArrayBuffer plus its native window.
-+   JS_UNDEFINED means that obj is not an attached, in-bounds DataView. */
-+JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
-+                             size_t *pbyte_offset,
-+                             size_t *pbyte_length);
-+int JS_IsDataView(JSValueConst val);
- typedef struct {
 diff --git a/quickjs.c b/quickjs.c
+index 249dac9..7ef48e2 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -61095,7 +61095,9 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
+@@ -61070,7 +61070,9 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
      if (pbyte_offset)
          *pbyte_offset = ta->offset;
      if (pbyte_length)
@@ -26,20 +13,7 @@ diff --git a/quickjs.c b/quickjs.c
      if (pbytes_per_element) {
          *pbytes_per_element = 1 << typed_array_size_log2(p->class_id);
      }
-@@ -61102,6 +61102,12 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
-     return JS_DupValue(ctx, JS_MKPTR(JS_TAG_OBJECT, ta->buffer));
- }
- 
-+int JS_IsDataView(JSValueConst val)
-+{
-+    return JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT &&
-+           JS_VALUE_GET_OBJ(val)->class_id == JS_CLASS_DATAVIEW;
-+}
-+
- static JSValue js_typed_array_get_toStringTag(JSContext *ctx,
-                                               JSValueConst this_val)
- {
-@@ -63808,5 +63815,33 @@ static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
+@@ -63784,6 +63786,35 @@ static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
      return p;
  }
  
@@ -56,7 +30,8 @@ diff --git a/quickjs.c b/quickjs.c
 +    if (pbyte_length)
 +        *pbyte_length = 0;
 +
-+    if (!JS_IsDataView(obj))
++    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
++        JS_VALUE_GET_OBJ(obj)->class_id != JS_CLASS_DATAVIEW)
 +        return JS_UNDEFINED;
 +    p = JS_VALUE_GET_OBJ(obj);
 +    if (dataview_is_oob(p))
@@ -73,3 +48,20 @@ diff --git a/quickjs.c b/quickjs.c
 +
  static JSValue js_dataview_get_buffer(JSContext *ctx, JSValueConst this_val)
  {
+     JSObject *p;
+diff --git a/quickjs.h b/quickjs.h
+index 37d5fa5..2c58071 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -946,6 +946,11 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
+                                size_t *pbyte_offset,
+                                size_t *pbyte_length,
+                                size_t *pbytes_per_element);
++/* Return a retained DataView backing ArrayBuffer plus its native window.
++   JS_UNDEFINED means that obj is not an attached, in-bounds DataView. */
++JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
++                             size_t *pbyte_offset,
++                             size_t *pbyte_length);
+ typedef struct {
+     void *(*sab_alloc)(void *opaque, size_t size);
+     void (*sab_free)(void *opaque, void *ptr);

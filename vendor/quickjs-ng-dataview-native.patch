@@ -1,21 +1,8 @@
-diff --git a/quickjs.h b/quickjs.h
---- a/quickjs.h
-+++ b/quickjs.h
-@@ -1127,4 +1127,10 @@ JS_EXTERN JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
-                                          size_t *pbyte_offset,
-                                          size_t *pbyte_length,
-                                          size_t *pbytes_per_element);
-+/* Return a retained DataView backing ArrayBuffer plus its native window.
-+   JS_UNDEFINED means that obj is not an attached, in-bounds DataView. */
-+JS_EXTERN JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
-+                                       size_t *pbyte_offset,
-+                                       size_t *pbyte_length);
-+
- JS_EXTERN JSValue JS_NewUint8Array(JSContext *ctx, uint8_t *buf, size_t len,
 diff --git a/quickjs.c b/quickjs.c
+index ca7b6f8..f992ad5 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -59968,7 +59968,9 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
+@@ -59970,7 +59970,9 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
      if (pbyte_offset)
          *pbyte_offset = ta->offset;
      if (pbyte_length)
@@ -26,7 +13,7 @@ diff --git a/quickjs.c b/quickjs.c
      if (pbytes_per_element) {
          *pbytes_per_element = 1 << typed_array_size_log2(p->class_id);
      }
-@@ -62414,5 +62414,34 @@ static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
+@@ -62062,6 +62064,35 @@ static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)
      return p;
  }
  
@@ -61,3 +48,21 @@ diff --git a/quickjs.c b/quickjs.c
 +
  static JSValue js_dataview_get_buffer(JSContext *ctx, JSValueConst this_val)
  {
+     JSObject *p;
+diff --git a/quickjs.h b/quickjs.h
+index f93efd0..2d9f825 100644
+--- a/quickjs.h
++++ b/quickjs.h
+@@ -1138,6 +1138,12 @@ JS_EXTERN JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
+                                          size_t *pbyte_offset,
+                                          size_t *pbyte_length,
+                                          size_t *pbytes_per_element);
++/* Return a retained DataView backing ArrayBuffer plus its native window.
++   JS_UNDEFINED means that obj is not an attached, in-bounds DataView. */
++JS_EXTERN JSValue JS_GetDataViewBuffer(JSContext *ctx, JSValueConst obj,
++                                       size_t *pbyte_offset,
++                                       size_t *pbyte_length);
++
+ JS_EXTERN JSValue JS_NewUint8Array(JSContext *ctx, uint8_t *buf, size_t len,
+                                    JSReallocArrayBufferDataFunc *realloc_func,
+                                    void *opaque, bool is_shared);

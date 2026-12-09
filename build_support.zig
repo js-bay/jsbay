@@ -22,16 +22,6 @@ pub fn linkMathLibrary(module: *std.Build.Module, os: std.Target.Os.Tag) void {
     module.linkSystemLibrary("m", .{});
 }
 
-pub fn addQuickJsPatches(build: *std.Build, run: *std.Build.Step.Run) void {
-    run.addFileArg(build.path("vendor/quickjs-module-rejection.patch"));
-    run.addFileArg(build.path("vendor/quickjs-utf16.patch"));
-}
-
-pub fn hashQuickJsPatches(hash: *std.crypto.hash.sha2.Sha256) void {
-    hash.update(@embedFile("vendor/quickjs-module-rejection.patch"));
-    hash.update(@embedFile("vendor/quickjs-utf16.patch"));
-}
-
 pub fn configureToolTestOptions(b: *std.Build, options: *std.Build.Step.Options, executable: std.Build.LazyPath) void {
     const ToolTestScope = enum { all, darwin };
     const scope = b.option(ToolTestScope, "tool-tests", "Repository-tool test scope (all or darwin; default all)") orelse .all;
