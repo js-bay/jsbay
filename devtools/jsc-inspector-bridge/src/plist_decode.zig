@@ -126,11 +126,17 @@ const Parser = struct {
                 const raw = try self.take(cursor, 8);
                 return .{ .date = @bitCast(std.mem.readInt(u64, raw[0..8], .big)) };
             },
-            0x4 => .{ .data = try self.take(cursor, try self.length(low, cursor)) },
+            0x4 => {
+                const copy = try self.allocator.dupe(u8, try self.take(cursor, try self.length(low, cursor)));
+                try self.trackBytes(copy);
+                return .{ .data = copy };
+            },
             0x5 => {
                 const raw = try self.take(cursor, try self.length(low, cursor));
                 if (!isAscii(raw)) return error.InvalidPlist;
-                return .{ .string = raw };
+                const copy = try self.allocator.dupe(u8, raw);
+                try self.trackBytes(copy);
+                return .{ .string = copy };
             },
             0x6 => {
                 const units = try self.length(low, cursor);

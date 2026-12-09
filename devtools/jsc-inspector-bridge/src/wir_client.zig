@@ -258,7 +258,7 @@ pub const Client = struct {
         }
     }
 
-    fn readerMain(self: *Client) void {
+    pub fn readerMain(self: *Client) void {
         while (!self.closed.load(.acquire)) {
             const payload = self.readFrame() catch |err| {
                 if (!self.closed.load(.acquire)) {

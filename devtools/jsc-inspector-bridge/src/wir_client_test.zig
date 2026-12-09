@@ -225,3 +225,73 @@ test "writeAll returns WriteFailed instead of looping forever on blocking socket
     try std.testing.expectError(error.WriteFailed, client.writeAll(payload));
     try std.testing.expect(zev.monotonicMilliseconds() - started < 2_000);
 }
+
+test "client next preserves parsed selector and nested strings after reader frees frame buffer" {
+    const server_raw = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    if (server_raw < 0) return error.SkipZigTest;
+    const server_fd: std.posix.fd_t = @intCast(server_raw);
+    defer _ = std.posix.system.close(server_fd);
+
+    var addr = std.mem.zeroes(std.posix.sockaddr.in);
+    addr.family = std.posix.AF.INET;
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    addr.port = 0;
+    try std.testing.expect(std.posix.system.bind(server_fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) == 0);
+    try std.testing.expect(std.posix.system.listen(server_fd, 1) == 0);
+
+    var bound_addr = std.mem.zeroes(std.posix.sockaddr.in);
+    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expect(std.posix.system.getsockname(server_fd, @ptrCast(&bound_addr), &bound_len) == 0);
+
+    const client_raw = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(client_raw >= 0);
+    const client_fd: std.posix.fd_t = @intCast(client_raw);
+    var client_owned = false;
+    errdefer if (!client_owned) {
+        _ = std.posix.system.close(client_fd);
+    };
+    try std.testing.expect(std.posix.system.connect(client_fd, @ptrCast(&bound_addr), @sizeOf(std.posix.sockaddr.in)) == 0);
+
+    const accepted_raw = std.posix.system.accept(server_fd, null, null);
+    try std.testing.expect(accepted_raw >= 0);
+    const accepted_fd: std.posix.fd_t = @intCast(accepted_raw);
+    defer _ = std.posix.system.close(accepted_fd);
+
+    const frame_payload = try plist.encode(std.testing.allocator, .{ .dict = &.{
+        .{ .key = "__selector", .value = .{ .string = "_rpc_reportConnectedApplicationList:" } },
+        .{ .key = "__argument", .value = .{ .dict = &.{
+            .{ .key = "WIRApplicationDictionaryKey", .value = .{ .dict = &.{
+                .{ .key = "PID:1", .value = .{ .dict = &.{
+                    .{ .key = "WIRApplicationNameKey", .value = .{ .string = "jsc-safari-demo" } },
+                } } },
+            } } },
+        } } },
+    } });
+    defer std.testing.allocator.free(frame_payload);
+    var header: [4]u8 = undefined;
+    std.mem.writeInt(u32, &header, @intCast(frame_payload.len), .big);
+    _ = std.c.send(accepted_fd, &header, 4, 0);
+    _ = std.c.send(accepted_fd, frame_payload.ptr, frame_payload.len, 0);
+
+    const client = try std.testing.allocator.create(client_mod.Client);
+    errdefer std.testing.allocator.destroy(client);
+    const conn_id = try std.testing.allocator.dupe(u8, "conn");
+    errdefer std.testing.allocator.free(conn_id);
+    const send_id = try std.testing.allocator.dupe(u8, "send");
+    errdefer std.testing.allocator.free(send_id);
+    client.* = .{
+        .allocator = std.testing.allocator,
+        .fd = client_fd,
+        .connection_id = conn_id,
+        .sender_id = send_id,
+    };
+    client_owned = true;
+    defer client.deinit();
+    client.reader = try std.Thread.spawn(.{}, client_mod.Client.readerMain, .{client});
+
+    var msg = (try client.next(1_000)).?;
+    defer msg.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("_rpc_reportConnectedApplicationList:", msg.name);
+    const apps = msg.info.get("WIRApplicationDictionaryKey").?;
+    try std.testing.expectEqualStrings("jsc-safari-demo", apps.get("PID:1").?.getString("WIRApplicationNameKey").?);
+}

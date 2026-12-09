@@ -197,6 +197,25 @@ test "decoder rejects non-ASCII 0x5 strings, oversized UIDs, header offsets, and
     try std.testing.expectError(error.InvalidPlist, parse(allocator, partial.items));
 }
 
+fn freeTree(allocator: std.mem.Allocator, value: Value) void {
+    switch (value) {
+        .string => |text| allocator.free(text),
+        .data => |bytes| allocator.free(bytes),
+        .array => |items| {
+            for (items) |item| freeTree(allocator, item);
+            allocator.free(items);
+        },
+        .dict => |entries| {
+            for (entries) |entry| {
+                allocator.free(entry.key);
+                freeTree(allocator, entry.value);
+            }
+            allocator.free(entries);
+        },
+        else => {},
+    }
+}
+
 test "decoder handles OOM across deeply nested arrays and dicts without double-free" {
     const leaf = Value{ .dict = &.{
         .{ .key = "k1", .value = .{ .array = &.{ .{ .integer = 1 }, .{ .string = "a" } } } },
@@ -211,14 +230,15 @@ test "decoder handles OOM across deeply nested arrays and dicts without double-f
     const raw = try encode(std.testing.allocator, .{ .array = &dicts });
     defer std.testing.allocator.free(raw);
 
-    var count_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer count_arena.deinit();
-    var counter = std.testing.FailingAllocator.init(count_arena.allocator(), .{ .fail_index = std.math.maxInt(usize) });
-    _ = try parse(counter.allocator(), raw);
-
-    for (0..counter.alloc_index) |fail_index| {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        try std.testing.expectError(error.OutOfMemory, parse(failing.allocator(), raw));
+        if (parse(failing.allocator(), raw)) |val| {
+            freeTree(failing.allocator(), val);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
     }
 }
 
@@ -226,4 +246,19 @@ test "bytesNeeded uses 8-byte offsets above 4 GiB" {
     const encoder = @import("plist_encode.zig");
     try std.testing.expectEqual(@as(u8, 4), encoder.bytesNeeded(0xFFFF_FFFF));
     try std.testing.expectEqual(@as(u8, 8), encoder.bytesNeeded(@as(usize, 0x1_0000_0000)));
+}
+
+test "parse duplicates 0x4 data and 0x5 ascii strings independently of input buffer lifetime" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const encoded = try encode(std.testing.allocator, .{ .dict = &.{
+        .{ .key = "selector", .value = .{ .string = "_rpc_reportConnectedApplicationList:" } },
+        .{ .key = "icon", .value = .{ .data = "PNGDATA" } },
+    } });
+    const parsed = try parse(arena.allocator(), encoded);
+    @memset(encoded, 0);
+    std.testing.allocator.free(encoded);
+
+    try std.testing.expectEqualStrings("_rpc_reportConnectedApplicationList:", parsed.getString("selector").?);
+    try std.testing.expectEqualStrings("PNGDATA", parsed.get("icon").?.data);
 }
