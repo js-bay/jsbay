@@ -29,3 +29,28 @@ pub fn configureToolTestOptions(b: *std.Build, options: *std.Build.Step.Options,
     options.addOption([]const u8, "zig_executable", b.graph.zig_exe);
     options.addOption(bool, "darwin_only", scope == .darwin);
 }
+
+pub fn addStateTcasExploreGateArgs(check_explore_gates: *std.Build.Step.Run) void {
+    const explore_harnesses = [_][]const u8{
+        "src/tests/state_tcas_calendar_harness.zig",             "src/tests/state_tcas_engine_harness.zig",
+        "src/tests/state_tcas_event_loop_harness.zig",           "src/tests/state_tcas_harness.zig",
+        "src/tests/state_tcas_js_event_loop_driver_harness.zig", "src/tests/state_tcas_js_event_loop_harness.zig",
+        "src/tests/state_tcas_scheduler_run_turn_harness.zig",   "src/tests/state_tcas_engine_timer_cancel_harness.zig",
+        "src/tests/state_tcas_monitor_harness.zig",              "src/tests/state_tcas_tla_harness.zig",
+    };
+    for (explore_harnesses) |harness_path| {
+        check_explore_gates.addArgs(&.{
+            "--path",            harness_path,
+            "--forbid",          "Ungated",
+            "--forbid",          "dispatchEventsUngated",
+            "--forbid",          "dispatchEventsLimited",
+            "--forbid",          ".loop.dispatchEvents",
+            "--ignore-comments", "--rule-end",
+        });
+    }
+    check_explore_gates.addArgs(&.{
+        "--path", "src/tests/state_tcas_engine_harness.zig",               "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
+        "--path", "src/tests/state_tcas_engine_timer_cancel_harness.zig",  "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
+        "--path", "src/tests/state_tcas_js_event_loop_driver_harness.zig", "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
+    });
+}

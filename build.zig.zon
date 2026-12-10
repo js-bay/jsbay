@@ -17,6 +17,7 @@
         .state_tcas = .{
             .url = "git+https://github.com/lbb00/state_tcas.git#v0.3.1",
             .hash = "state_tcas-0.3.1-4jw0KOc_BwDoNgKW5lFxvB6MrNbAzuu-llwW9K6VyGcN",
+            .lazy = true,
         },
     },
     .paths = .{

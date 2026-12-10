@@ -2213,27 +2213,46 @@ fn apiNewSimple(instance_id_raw: c_int, out_value: *u64, comptime make: anytype)
 
 const packedNewFromResult = value_operation.packedNewFromResult;
 
-pub export fn jsbay_value_undefined(instance_id: c_int, out_value: *u64) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewUndefined(ready.tag, ready.ctx_addr);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
+fn apiNewPackedValue(instance_id_raw: c_int, out_value: *u64, comptime dispatch_call: anytype, args: anytype) c_int {
+    const id: i32 = @intCast(instance_id_raw);
+    const ready = switch (packedInstanceReady(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer packed_js.deinit();
+    const result = @call(.auto, dispatch_call, .{ ready.tag, ready.ctx_addr } ++ args);
+    if (!drainPackedJobs(&packed_js)) {
+        discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
+        return API_INSTANCE_NOT_FOUND;
     }
-    return apiNewSimple(instance_id, out_value, struct {
+    return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
+}
+
+fn apiNewConstant(instance_id_raw: c_int, out_value: *u64, comptime dispatch_fn: anytype, comptime make: anytype) c_int {
+    out_value.* = 0;
+    const id: i32 = @intCast(instance_id_raw);
+    if (packedTagOf(id) != null) return apiNewPackedValue(instance_id_raw, out_value, dispatch_fn, .{});
+    return apiNewSimple(instance_id_raw, out_value, make);
+}
+
+fn apiNewScalar(instance_id_raw: c_int, input: anytype, out_value: *u64, comptime dispatch_fn: anytype, comptime make: anytype) c_int {
+    out_value.* = 0;
+    const id: i32 = @intCast(instance_id_raw);
+    if (packedTagOf(id) != null) return apiNewPackedValue(instance_id_raw, out_value, dispatch_fn, .{input});
+    var op = switch (beginApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    return apiStore(id, make(op.ctx, input), out_value);
+}
+
+pub export fn jsbay_value_undefined(instance_id: c_int, out_value: *u64) c_int {
+    return apiNewConstant(instance_id, out_value, @import("backend_dispatch.zig").valueNewUndefined, struct {
         fn make(_: ActiveEngine.Context) ActiveEngine.Value {
             return ActiveEngine.undefinedValue();
         }
@@ -2241,26 +2260,7 @@ pub export fn jsbay_value_undefined(instance_id: c_int, out_value: *u64) c_int {
 }
 
 pub export fn jsbay_value_null(instance_id: c_int, out_value: *u64) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewNull(ready.tag, ready.ctx_addr);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-    }
-    return apiNewSimple(instance_id, out_value, struct {
+    return apiNewConstant(instance_id, out_value, @import("backend_dispatch.zig").valueNewNull, struct {
         fn make(_: ActiveEngine.Context) ActiveEngine.Value {
             return ActiveEngine.nullValue();
         }
@@ -2268,59 +2268,11 @@ pub export fn jsbay_value_null(instance_id: c_int, out_value: *u64) c_int {
 }
 
 pub export fn jsbay_value_new_bool(instance_id: c_int, input: bool, out_value: *u64) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewBool(ready.tag, ready.ctx_addr, input);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-    }
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    return apiStore(id, ActiveEngine.newBoolVal(op.ctx, input), out_value);
+    return apiNewScalar(instance_id, input, out_value, @import("backend_dispatch.zig").valueNewBool, ActiveEngine.newBoolVal);
 }
 
 pub export fn jsbay_value_new_number(instance_id: c_int, input: f64, out_value: *u64) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewNumber(ready.tag, ready.ctx_addr, input);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-    }
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    return apiStore(id, ActiveEngine.newFloat64Val(op.ctx, input), out_value);
+    return apiNewScalar(instance_id, input, out_value, @import("backend_dispatch.zig").valueNewNumber, ActiveEngine.newFloat64Val);
 }
 
 pub export fn jsbay_value_new_string(instance_id: c_int, input: Utf8, out_value: *u64) c_int {

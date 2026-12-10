@@ -9,36 +9,12 @@ const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
 const inspector = @import("../inspector/root.zig");
 const helpers = @import("test_helpers.zig");
+const cdp_session = @import("cdp_session_helpers.zig");
 const wire = @import("inspector_tests.zig");
 
-const Session = struct {
-    alloc: std.mem.Allocator,
-    id: i32,
-    handle: *inspector.Handle,
-    stream: wire.TestStream,
-    reader: wire.FrameReader,
-    got: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *Session) void {
-        self.got.deinit(self.alloc);
-        self.reader.deinit(self.alloc);
-        self.stream.close();
-        inspector.stop(self.handle);
-        engine.destroy(self.id);
-    }
-};
-
-fn openSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
-    const id = helpers.nextInstanceId();
-    try testing.expect(engine.create(id, .{}));
-    const handle = try inspector.start(id, .{ .port = 0, .target_id = target_id });
-    errdefer engine.destroy(id);
-    errdefer inspector.stop(handle);
-    const stream = try wire.connect(inspector.boundPort(handle));
-    errdefer stream.close();
-    try wire.doWsHandshake(alloc, stream, target_id);
-    return .{ .alloc = alloc, .id = id, .handle = handle, .stream = stream, .reader = wire.FrameReader.init(stream) };
-}
+const Session = cdp_session.Session;
+const openSession = cdp_session.openSession;
+const send = cdp_session.send;
 
 fn writeAll(stream: wire.TestStream, bytes: []const u8) !void {
     var offset: usize = 0;
@@ -55,24 +31,8 @@ fn writeAll(stream: wire.TestStream, bytes: []const u8) !void {
 fn readHttp(alloc: std.mem.Allocator, stream: wire.TestStream) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const count = stream.read(&buf) catch 0;
-        if (count == 0) break;
-        try out.appendSlice(alloc, buf[0..count]);
-    }
+    try wire.readUntilEof(alloc, stream, &out);
     return out.toOwnedSlice(alloc);
-}
-
-fn send(session: *Session, method: []const u8, params: []const u8, id: i64) !usize {
-    const before = session.got.items.len;
-    const request = if (params.len == 0)
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\"}}", .{ id, method })
-    else
-        try std.fmt.allocPrint(session.alloc, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, method, params });
-    defer session.alloc.free(request);
-    try wire.writeMaskedText(session.stream, request);
-    return before;
 }
 
 fn pumpResponse(session: *Session, from: usize, id: i64) ![]const u8 {

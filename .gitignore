@@ -54,3 +54,5 @@ vendor/icu-android-prefix-x86_64/
 vendor/icu-host-build-for-android/
 vendor/icu-src/
 build-harmony/
+/tests/harmony-sdk/hap-crash-isolation/entry/src/main/ets/pages/CrashIsolation.ets
+/tests/harmony-sdk/hap-crash-isolation/entry/src/main/ets/workers/CrashIsolationWorker.ets

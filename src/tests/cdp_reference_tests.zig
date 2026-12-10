@@ -1,6 +1,6 @@
 //! CDP scenarios retargeted at our WebSocket inspector from public debugger suites. Upstream runners cannot be executed here (in-process inspector harnesses or `node --inspect`). Each test describes the scenario it follows.
 //!
-//! Not ported, because this inspector does not implement them yet: conditional breakpoints, `urlRegex`, blackboxing, async call stacks, wasm stepping, and heap snapshots.
+//! Not ported, because this inspector does not implement it yet: wasm stepping. Conditional breakpoints, `urlRegex`, blackboxing, async call stacks, and heap snapshots are implemented and covered by this file and companion inspector suites.
 
 const std = @import("std");
 const testing = std.testing;

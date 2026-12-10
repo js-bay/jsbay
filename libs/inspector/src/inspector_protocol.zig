@@ -185,7 +185,8 @@ fn isNoOpMethod(method: []const u8) bool {
 // Reply builders — we hand-write the JSON via std.fmt / writeJsonString. std.json.stringify on anonymous structs would cover most cases, but the Runtime.evaluate response has a shape that varies by result type (fields present/absent, value typed rather than quoted) which is awkward to express with a single anon-struct literal. Hand-writing is ~the same length and avoids duplicating code paths for each variant.
 // ---------------------------------------------------------------------------
 
-fn writeJsonString(writer: anytype, s: []const u8) !void {
+// Append a JSON-escaped string (double-quoted) to the writer. U+2028 and U+2029 are emitted as unicode escapes so the result is also valid inside JavaScript string literals.
+pub fn writeJsonString(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
     var i: usize = 0;
     while (i < s.len) {

@@ -114,11 +114,29 @@ for (const [baseName, heapSupport] of Object.entries(manifest.withoutHeapSnapsho
   variants.set(`${baseName}_no_heap`, selected);
 }
 
+const sharedProtocolFiles = new Map([
+  ['quickjs_ng', 'quickjs'],
+  ['quickjs_ng_no_heap', 'quickjs_no_heap'],
+]);
+
 let failed = false;
 const generatedDomains = new Map();
+const generatedProtocols = new Map();
 for (const [variantName, selected] of variants) {
   const generated = protocolFor(variantName, selected);
   generatedDomains.set(variantName, Object.keys(selected));
+  generatedProtocols.set(variantName, generated);
+}
+
+for (const [variantName, generated] of generatedProtocols) {
+  const canonicalVariant = sharedProtocolFiles.get(variantName);
+  if (canonicalVariant) {
+    if (generated !== generatedProtocols.get(canonicalVariant)) {
+      console.error(`${variantName} diverged from ${canonicalVariant}; cannot share protocol JSON file`);
+      failed = true;
+    }
+    continue;
+  }
   const outPath = resolve(outputDir, `protocol-${variantName.replaceAll('_', '-')}.json`);
   if (check) {
     const existing = await readFile(outPath, 'utf8').catch(() => null);
