@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/jsbay-rsi/agent-observations.schema.json",
+  "title": "Agent task observations",
+  "description": "Contains claimed per-task execution measurements from trusted collection. The verifier does not execute candidates, authenticate records, detect duplicate JSON object keys, establish task isolation, or measure agent startup and candidate-generation cost.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "agent", "tasks"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "agent": {"enum": ["parent", "candidate"]},
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "metric", "tokens", "seconds"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "status": {"const": "complete"},
+          "metric": {"type": "number"},
+          "tokens": {"type": "integer", "minimum": 0},
+          "seconds": {"type": "number", "minimum": 0}
+        }
+      }
+    }
+  }
+}
