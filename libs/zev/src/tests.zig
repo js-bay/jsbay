@@ -7,6 +7,7 @@ comptime {
     _ = @import("notification_clock_tests.zig");
     _ = @import("notification_drain_tests.zig");
     _ = @import("sync_tests.zig");
+    _ = @import("fuzz_tests.zig");
 }
 
 test "stop applies only to the current run" {
