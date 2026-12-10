@@ -361,3 +361,22 @@ pub fn isPinned(instance_id: i32, value: ActiveEngine.Value) bool {
     const count = pin_counts.get(key) orelse return false;
     return count > 0;
 }
+
+/// Drop all pin entries recorded for `instance_id` during engine teardown so recycled instance IDs and heap addresses cannot inherit stale pin counts.
+pub fn dropInstance(instance_id: i32) void {
+    pin_mutex.lock();
+    defer pin_mutex.unlock();
+    while (true) {
+        var victim: ?PinKey = null;
+        var it = pin_counts.keyIterator();
+        while (it.next()) |key| {
+            if (key.instance_id == instance_id) {
+                victim = key.*;
+                break;
+            }
+        }
+        if (victim) |k| {
+            _ = pin_counts.fetchRemove(k);
+        } else break;
+    }
+}

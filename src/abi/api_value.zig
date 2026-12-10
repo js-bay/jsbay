@@ -4,6 +4,7 @@ const std = @import("std");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
+const sso_api = @import("sso_api.zig");
 const OwnedValue = @import("../value/root.zig").OwnedValue;
 const hyper_box = @import("hyper_box");
 
@@ -229,8 +230,9 @@ pub fn takeOwnedOrSynthesize(instance_id: i32, value: u64) ?Entry {
     if (val.isInt32()) return .{ .instance_id = instance_id, .value = ActiveEngine.newInt32Val(ptrs.ctx, val.asInt32()) };
     if (val.isDouble()) return .{ .instance_id = instance_id, .value = ActiveEngine.newFloat64Val(ptrs.ctx, val.asFloat()) };
     if (val.isSso()) {
-        const sso_buf = val.asSsoBytes();
-        return .{ .instance_id = instance_id, .value = ActiveEngine.newStringVal(ptrs.ctx, sso_buf.slice()) };
+        var sso_buf: [6]u8 = undefined;
+        const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return null;
+        return .{ .instance_id = instance_id, .value = ActiveEngine.newStringVal(ptrs.ctx, slice) };
     }
     return null;
 }

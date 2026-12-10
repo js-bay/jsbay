@@ -206,21 +206,24 @@ pub fn Module(comptime Host: type) type {
                     json_writer.sendInvalidParams(state, session_id, request_id, "url");
                     return true;
                 };
-                const line0 = intField(params, "lineNumber") orelse {
+                const line0 = script_commands.nonnegativeI32Field(params, "lineNumber") orelse {
                     json_writer.sendInvalidParams(state, session_id, request_id, "lineNumber");
                     return true;
                 };
-                const column0: i32 = @intCast(intField(params, "columnNumber") orelse 0);
+                const line1 = script_commands.oneBasedLine(line0) orelse {
+                    json_writer.sendInvalidParams(state, session_id, request_id, "lineNumber");
+                    return true;
+                };
+                const column0: i32 = if (params.get("columnNumber") != null)
+                    script_commands.nonnegativeI32Field(params, "columnNumber") orelse {
+                        json_writer.sendInvalidParams(state, session_id, request_id, "columnNumber");
+                        return true;
+                    }
+                else
+                    0;
                 const condition = stringField(params, "condition") orelse "";
                 if (!prepareDebuggerConfiguration(state, session_id, request_id)) return true;
-                const id = debugger_mod.setBreakpointEx(
-                    state.instance_id,
-                    pattern,
-                    @intCast(line0 + 1),
-                    column0,
-                    url == null,
-                    condition,
-                );
+                const id = debugger_mod.setBreakpointEx(state.instance_id, pattern, line1, column0, url == null, condition);
                 if (id == 0) {
                     json_writer.sendInvalidParams(state, session_id, request_id, "breakpoint");
                     return true;
@@ -881,32 +884,17 @@ pub fn Module(comptime Host: type) type {
             json_writer.sendJson(box.state, box.session_id, aw.written());
         }
 
-        fn objectParams(root: std.json.Value) ?std.json.ObjectMap {
-            if (root != .object) return null;
-            const params = root.object.get("params") orelse return null;
-            if (params != .object) return null;
-            return params.object;
-        }
-
-        fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
-            const value = object.get(name) orelse return null;
-            if (value != .string) return null;
-            return value.string;
-        }
+        const objectParams = script_commands.objectParams;
+        const stringField = script_commands.stringField;
+        const boolField = script_commands.boolField;
 
         fn intField(object: std.json.ObjectMap, name: []const u8) ?i64 {
             const value = object.get(name) orelse return null;
             return switch (value) {
                 .integer => |n| n,
-                .float => |n| @intFromFloat(n),
+                .float => |n| if (std.math.isFinite(n) and @floor(n) == n and n >= -9007199254740992.0 and n <= 9007199254740992.0) @intFromFloat(n) else null,
                 else => null,
             };
-        }
-
-        fn boolField(object: std.json.ObjectMap, name: []const u8) ?bool {
-            const value = object.get(name) orelse return null;
-            if (value != .bool) return null;
-            return value.bool;
         }
 
         fn stringArrayField(object: std.json.ObjectMap, name: []const u8) ?[]const []const u8 {

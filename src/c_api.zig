@@ -3073,11 +3073,9 @@ pub export fn jsbay_value_to_utf8(value: u64, out_bytes: *Bytes, out_exception: 
     out_exception.* = 0;
     const val = value_mod.HyperValue{ .raw = value };
     if (val.isSso()) {
-        const len = val.ssoLength();
-        if (len > 6) return API_STALE_VALUE;
         var sso_buf: [6]u8 = undefined;
-        const copied = val.copySso(&sso_buf);
-        const duped = std.heap.c_allocator.dupe(u8, sso_buf[0..copied]) catch return API_OUT_OF_MEMORY;
+        const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return API_STALE_VALUE;
+        const duped = std.heap.c_allocator.dupe(u8, slice) catch return API_OUT_OF_MEMORY;
         out_bytes.* = .{ .data = duped.ptr, .len = duped.len };
         return API_OK;
     }

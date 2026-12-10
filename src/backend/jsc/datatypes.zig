@@ -34,7 +34,7 @@ pub fn jscToDateMs(ctx: jsc.JSContextRef, val: jsc.JSValueRef) ?i64 {
     if (exc2 != null or res == null) return null;
     var exc3: jsc.JSValueRef = null;
     const d = jsc.JSValueToNumber(ctx, res, &exc3);
-    if (exc3 != null or !std.math.isFinite(d)) return null;
+    if (exc3 != null or !std.math.isFinite(d) or d < -9007199254740992.0 or d > 9007199254740992.0) return null;
     return @intFromFloat(d);
 }
 
@@ -543,8 +543,8 @@ pub fn jscSetForEach(
     }
 }
 
-pub fn jscMapSize(ctx: jsc.JSContextRef, val: jsc.JSValueRef) ?usize {
-    if (!jscIsMap(ctx, val)) return null;
+fn jscCollectionSize(ctx: jsc.JSContextRef, val: jsc.JSValueRef, is_collection: bool) ?usize {
+    if (!is_collection) return null;
     const obj: jsc.JSObjectRef = @constCast(val);
     const name = jsc.JSStringCreateWithUTF8CString("size");
     defer jsc.JSStringRelease(name);
@@ -553,24 +553,17 @@ pub fn jscMapSize(ctx: jsc.JSContextRef, val: jsc.JSValueRef) ?usize {
     if (exc != null or prop == null) return null;
     var exc2: jsc.JSValueRef = null;
     const d = jsc.JSValueToNumber(ctx, prop, &exc2);
-    if (exc2 != null) return null;
-    if (!std.math.isFinite(d) or d < 0) return null;
+    const max_exact = @as(f64, @floatFromInt(@min(std.math.maxInt(usize), 9007199254740991)));
+    if (exc2 != null or !std.math.isFinite(d) or d < 0 or d > max_exact) return null;
     return @intFromFloat(d);
 }
 
+pub fn jscMapSize(ctx: jsc.JSContextRef, val: jsc.JSValueRef) ?usize {
+    return jscCollectionSize(ctx, val, jscIsMap(ctx, val));
+}
+
 pub fn jscSetSize(ctx: jsc.JSContextRef, val: jsc.JSValueRef) ?usize {
-    if (!jscIsSet(ctx, val)) return null;
-    const obj: jsc.JSObjectRef = @constCast(val);
-    const name = jsc.JSStringCreateWithUTF8CString("size");
-    defer jsc.JSStringRelease(name);
-    var exc: jsc.JSValueRef = null;
-    const prop = jsc.JSObjectGetProperty(ctx, obj, name, &exc);
-    if (exc != null or prop == null) return null;
-    var exc2: jsc.JSValueRef = null;
-    const d = jsc.JSValueToNumber(ctx, prop, &exc2);
-    if (exc2 != null) return null;
-    if (!std.math.isFinite(d) or d < 0) return null;
-    return @intFromFloat(d);
+    return jscCollectionSize(ctx, val, jscIsSet(ctx, val));
 }
 
 pub fn jscNewMap(ctx: jsc.JSContextRef) jsc.JSValueRef {

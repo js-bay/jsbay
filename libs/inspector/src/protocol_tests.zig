@@ -362,3 +362,17 @@ test "buildExecutionContextCreated parses back with uniqueId=target_id" {
     try testing.expectEqual(@as(i64, 7), objectField(ctx, "id").?.integer);
     try testing.expectEqualStrings("target-42", objectField(ctx, "uniqueId").?.string);
 }
+
+test "handleMessage drops out-of-range or fractional float request ids and accepts integral floats" {
+    const alloc = testing.allocator;
+    var cap = Capture.init(alloc);
+    defer cap.deinit();
+
+    proto.handleMessage(alloc, defaultServices("tgt"), cap.sink(), "{\"id\":1e30,\"method\":\"Runtime.enable\"}");
+    proto.handleMessage(alloc, defaultServices("tgt"), cap.sink(), "{\"id\":1.5,\"method\":\"Runtime.enable\"}");
+    try testing.expectEqual(@as(usize, 0), cap.replies.items.len);
+    try testing.expectEqual(@as(usize, 0), cap.events.items.len);
+
+    proto.handleMessage(alloc, defaultServices("tgt"), cap.sink(), "{\"id\":1.0,\"method\":\"Runtime.enable\"}");
+    try testing.expectEqual(@as(usize, 1), cap.replies.items.len);
+}
