@@ -12,6 +12,7 @@ const InspectorTestApi = struct {
 
 comptime {
     _ = @import("protocol_tests.zig");
+    _ = @import("fuzz_tests.zig");
 }
 
 const Probe = struct {

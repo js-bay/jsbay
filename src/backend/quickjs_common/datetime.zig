@@ -30,7 +30,7 @@ pub fn create(comptime c: type) type {
             defer c.jsbay_qjs_JS_FreeValue(ctx, r);
             var d: f64 = 0;
             if (qjs.JS_ToFloat64(ctx, &d, r) != 0) return null;
-            if (!std.math.isFinite(d)) return null;
+            if (!std.math.isFinite(d) or d < -9007199254740992.0 or d > 9007199254740992.0) return null;
             return @intFromFloat(d);
         }
 

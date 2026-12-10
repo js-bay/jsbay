@@ -77,7 +77,8 @@ pub fn handleMessage(
         const id_val = root.get("id") orelse break :blk null;
         break :blk switch (id_val) {
             .integer => |i| i,
-            .float => |f| @intFromFloat(f),
+            // Reject NaN, Infinity, fractional values, and exponents beyond exact f64 integers before @intFromFloat.
+            .float => |f| if (std.math.isFinite(f) and @floor(f) == f and f >= -9007199254740992.0 and f <= 9007199254740992.0) @intFromFloat(f) else null,
             else => null,
         };
     };

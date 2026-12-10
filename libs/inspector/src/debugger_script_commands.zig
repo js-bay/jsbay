@@ -41,29 +41,33 @@ pub fn Module(comptime Host: type) type {
             }
         }
 
-        fn objectParams(root: std.json.Value) ?std.json.ObjectMap {
+        pub fn objectParams(root: std.json.Value) ?std.json.ObjectMap {
             if (root != .object) return null;
             const params = root.object.get("params") orelse return null;
             if (params != .object) return null;
             return params.object;
         }
 
-        fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+        pub fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
             const value = object.get(name) orelse return null;
             if (value != .string) return null;
             return value.string;
         }
 
-        fn boolField(object: std.json.ObjectMap, name: []const u8) ?bool {
+        pub fn boolField(object: std.json.ObjectMap, name: []const u8) ?bool {
             const value = object.get(name) orelse return null;
             if (value != .bool) return null;
             return value.bool;
         }
 
-        fn nonnegativeI32Field(object: std.json.ObjectMap, name: []const u8) ?i32 {
+        pub fn nonnegativeI32Field(object: std.json.ObjectMap, name: []const u8) ?i32 {
             const value = object.get(name) orelse return null;
-            const raw = switch (value) {
+            const raw: i64 = switch (value) {
                 .integer => |n| n,
+                .float => |f| if (std.math.isFinite(f) and @floor(f) == f and f >= 0.0 and f <= @as(f64, @floatFromInt(std.math.maxInt(i32))))
+                    @intFromFloat(f)
+                else
+                    return null,
                 else => return null,
             };
             if (raw < 0 or raw > std.math.maxInt(i32)) return null;
@@ -85,7 +89,7 @@ pub fn Module(comptime Host: type) type {
         }
 
         /// Converts a zero-based CDP line to the one-based line used by the debugger, rejecting values whose successor does not fit in i32.
-        fn oneBasedLine(line0: i32) ?i32 {
+        pub fn oneBasedLine(line0: i32) ?i32 {
             return std.math.add(i32, line0, 1) catch null;
         }
 

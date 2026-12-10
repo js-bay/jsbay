@@ -71,7 +71,9 @@ pub fn Operations(comptime Utf16: type, comptime Utf16Buffer: type, comptime ops
             if (val.isSso()) {
                 if (val.ssoLength() > 6) return API_STALE_VALUE;
                 var buffer: [6]u8 = undefined;
-                const units = utf8ToOwnedUtf16(allocator, buffer[0..val.copySso(&buffer)]) orelse return API_OUT_OF_MEMORY;
+                const slice = buffer[0..val.copySso(&buffer)];
+                if (!std.unicode.utf8ValidateSlice(slice)) return API_STALE_VALUE;
+                const units = utf8ToOwnedUtf16(allocator, slice) orelse return API_OUT_OF_MEMORY;
                 out_text.* = .{ .data = units.ptr, .len = units.len };
                 return API_OK;
             }

@@ -351,12 +351,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // Apple sysroot for cross-compilation (iOS, iOS Simulator, cross-macOS)
-    if (apple_sysroot) |sysroot| {
-        const sysroot_include = b.fmt("{s}/usr/include", .{sysroot});
-        lib_module.addSystemIncludePath(.{ .cwd_relative = sysroot_include });
-        lib_module.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sysroot}) });
-        lib_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sysroot}) });
-    }
+    build_support.applyAppleSysroot(b, lib_module, apple_sysroot);
 
     addPlatformCompatSources(b, lib_module);
     addBackendSources(b, lib_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
@@ -406,11 +401,7 @@ pub fn build(b: *std.Build) void {
     wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
     if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
 
-    if (apple_sysroot) |sysroot| {
-        test_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sysroot}) });
-        test_module.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sysroot}) });
-        test_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sysroot}) });
-    }
+    build_support.applyAppleSysroot(b, test_module, apple_sysroot);
     addPlatformCompatSources(b, test_module);
     addBackendSources(b, test_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
 
@@ -473,19 +464,7 @@ pub fn build(b: *std.Build) void {
         const run_js_event_loop_package = b.addRunArtifact(js_event_loop_tests);
         test_step.dependOn(&run_js_event_loop_package.step);
         package_test_step.dependOn(&run_js_event_loop_package.step);
-        const inspector_tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = inspector_dep.path("src/tests.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{.{ .name = "inspector", .module = inspector }},
-            }),
-            .filters = if (test_filter) |filter| &.{filter} else &.{},
-        });
-        const run_inspector_package = b.addRunArtifact(inspector_tests);
-        test_step.dependOn(&run_inspector_package.step);
-        package_test_step.dependOn(&run_inspector_package.step);
+        const inspector_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, inspector_dep, "inspector", inspector, target, optimize, true, test_filter);
         const transport_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = inspector_transport_dep.path("src/tests.zig"),
@@ -504,46 +483,58 @@ pub fn build(b: *std.Build) void {
         const run_transport_package = b.addRunArtifact(transport_tests);
         test_step.dependOn(&run_transport_package.step);
         package_test_step.dependOn(&run_transport_package.step);
-        const bytecode_cache_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = bytecode_cache_dep.path("src/tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{.{ .name = "bytecode_cache", .module = bytecode_cache }},
-        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
-        const run_bytecode_cache_package = b.addRunArtifact(bytecode_cache_tests);
-        test_step.dependOn(&run_bytecode_cache_package.step);
-        package_test_step.dependOn(&run_bytecode_cache_package.step);
-        const commonjs_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = commonjs_dep.path("src/tests.zig"),
-            .target = target,
-            .optimize = optimize,
-        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const bytecode_cache_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, bytecode_cache_dep, "bytecode_cache", bytecode_cache, target, optimize, true, test_filter);
+        const commonjs_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = commonjs_dep.path("src/tests.zig"), .target = target, .optimize = optimize }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_commonjs_package = b.addRunArtifact(commonjs_tests);
         test_step.dependOn(&run_commonjs_package.step);
         package_test_step.dependOn(&run_commonjs_package.step);
-        const hyper_box_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = hyper_box_dep.path("src/tests.zig"),
+        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, hyper_box_dep, "hyper_box", hyper_box, target, optimize, true, test_filter);
+        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, cmph_dep, "cmph", cmph, target, optimize, false, test_filter);
+        const simd_utf_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, simd_utf_dep, "simd_utf", simd_utf, target, optimize, false, test_filter);
+        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, debug_gate_dep, "debug_gate", debug_gate, target, optimize, false, test_filter);
+        const fuzz_engine_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "hyper_box", .module = hyper_box }},
-        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
-        const run_hyper_box_package = b.addRunArtifact(hyper_box_tests);
-        test_step.dependOn(&run_hyper_box_package.step);
-        package_test_step.dependOn(&run_hyper_box_package.step);
-        const cmph_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = cmph_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "cmph", .module = cmph }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
-        const run_cmph_package = b.addRunArtifact(cmph_tests);
-        test_step.dependOn(&run_cmph_package.step);
-        package_test_step.dependOn(&run_cmph_package.step);
-        const simd_utf_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = simd_utf_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "simd_utf", .module = simd_utf }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
-        const run_simd_utf_package = b.addRunArtifact(simd_utf_tests);
-        test_step.dependOn(&run_simd_utf_package.step);
-        package_test_step.dependOn(&run_simd_utf_package.step);
-        const debug_gate_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = debug_gate_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "debug_gate", .module = debug_gate }} }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
-        const run_debug_gate_package = b.addRunArtifact(debug_gate_tests);
-        test_step.dependOn(&run_debug_gate_package.step);
-        package_test_step.dependOn(&run_debug_gate_package.step);
+        });
+        wireImports(fuzz_engine_mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+        if (state_tcas) |state_tcas_mod| fuzz_engine_mod.addImport("state_tcas", state_tcas_mod);
+        build_support.applyAppleSysroot(b, fuzz_engine_mod, apple_sysroot);
+        fuzz_engine_mod.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
+        fuzz_engine_mod.addCMacro("JSBAY_HEAP_SNAPSHOT", if (heap_snapshot) "1" else "0");
+
+        var has_fuzz_c_objs = target.result.abi.isAndroid() or target.result.abi == .ohos or target.result.abi == .ohoseabi;
+        for (packed_backends) |tag| switch (tag) {
+            .quickjs, .quickjs_ng => has_fuzz_c_objs = true,
+            .jsc => if (os == .macos or os == .ios) {
+                has_fuzz_c_objs = true;
+            },
+            else => {},
+        };
+        const fuzz_c_mod: ?*std.Build.Module = if (has_fuzz_c_objs) blk: {
+            const m = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .fuzz = false });
+            build_support.applyAppleSysroot(b, m, apple_sysroot);
+            addPlatformCompatSources(b, m);
+            m.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
+            m.addCMacro("JSBAY_HEAP_SNAPSHOT", if (heap_snapshot) "1" else "0");
+            break :blk m;
+        } else null;
+        for (packed_backends) |tag| switch (tag) {
+            .quickjs, .quickjs_ng => addOneBackendSources(b, fuzz_c_mod.?, tag, quickjs_gc_stress, os, qjs_root, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
+            .jsc => {
+                if (os == .macos or os == .ios) {
+                    addOneBackendSources(b, fuzz_c_mod.?, tag, quickjs_gc_stress, os, qjs_root, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
+                    fuzz_engine_mod.linkFramework("JavaScriptCore", .{});
+                    fuzz_engine_mod.linkFramework("Foundation", .{});
+                } else {
+                    fuzz_engine_mod.linkSystemLibrary("JavaScriptCore", .{});
+                }
+            },
+            else => addOneBackendSources(b, fuzz_engine_mod, tag, quickjs_gc_stress, os, qjs_root, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
+        };
+        if (fuzz_c_mod) |m| fuzz_engine_mod.linkLibrary(b.addLibrary(.{ .name = "jsbay_fuzz_c", .root_module = m, .linkage = .static }));
+        build_support.addFuzzSteps(b, fuzz_engine_mod, unit_tests.use_llvm, unit_tests.zig_lib_dir, test_filter, &.{ zev_tests, js_event_loop_tests, simd_utf_tests, bytecode_cache_tests, commonjs_tests, inspector_tests, transport_tests });
 
         // state_tcas: calendar / toy ducks / real Scheduler+Driver (Timer/Notifier) / Safety-Liveness. Independent of ActiveEngine vendors so it can green without QuickJS checkout. Driver.testing pulls zev.Loop; import zev like js_event_loop package tests.
         const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas harnesses: calendar / toy+Scheduler+Driver / Safety-Liveness (no ActiveEngine)");
@@ -838,11 +829,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
-        if (apple_sysroot) |sysroot| {
-            safari_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sysroot}) });
-            safari_module.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sysroot}) });
-            safari_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sysroot}) });
-        }
+        build_support.applyAppleSysroot(b, safari_module, apple_sysroot);
         safari_module.addImport("jsbay_tools", internal_tools_module);
         wireImports(safari_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, null);
         addBackendSources(b, safari_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);

@@ -1,6 +1,10 @@
 const std = @import("std");
 const cache = @import("bytecode_cache");
 
+comptime {
+    _ = @import("fuzz_tests.zig");
+}
+
 test "artifact identity separates version and fingerprint" {
     const allocator = std.testing.allocator;
     const source = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -128,4 +132,17 @@ test "atomic write succeeds when the artifact basename leaves no room for an app
     const read = cache.read(io, allocator, path) orelse return error.ExpectedArtifact;
     defer allocator.free(read);
     try std.testing.expectEqualStrings("payload", read);
+}
+
+test "component length and sha256 digest boundaries are enforced" {
+    const safe_64: [64]u8 = @splat('a');
+    const safe_65: [65]u8 = @splat('a');
+    const hex_63: [63]u8 = @splat('0');
+    const hex_64: [64]u8 = @splat('0');
+    const hex_65: [65]u8 = @splat('0');
+    try std.testing.expect(cache.isSafeComponent(&safe_64));
+    try std.testing.expect(!cache.isSafeComponent(&safe_65));
+    try std.testing.expect(!cache.isSha256Hex(&hex_63));
+    try std.testing.expect(cache.isSha256Hex(&hex_64));
+    try std.testing.expect(!cache.isSha256Hex(&hex_65));
 }

@@ -5,6 +5,7 @@ const engine = @import("../engine.zig");
 const engine_thread = @import("../runtime/engine_thread.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const api_value = @import("api_value.zig");
+const sso_api = @import("sso_api.zig");
 const packed_api_value = @import("packed_api_value.zig");
 const api_backend = @import("api_backend.zig");
 const typed_bytecode = @import("../script/typed_bytecode.zig");
@@ -196,8 +197,9 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             if (val.isBool()) return .{ .ok = ActiveEngine.newBoolVal(op.ctx, val.asBool()) };
             if (val.isInt32()) return .{ .ok = ActiveEngine.newInt32Val(op.ctx, val.asInt32()) };
             if (val.isSso()) {
-                const sso_buf = val.asSsoBytes();
-                return switch (api_backend.newString(op.ctx, sso_buf.slice())) {
+                var sso_buf: [6]u8 = undefined;
+                const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return .{ .status = API_STALE_VALUE };
+                return switch (api_backend.newString(op.ctx, slice)) {
                     .ok => |str_val| .{ .ok = str_val },
                     else => .{ .status = API_OUT_OF_MEMORY },
                 };

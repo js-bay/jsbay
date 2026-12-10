@@ -14,6 +14,7 @@ const RawListener = @import("raw_listener.zig").RawListener;
 const outbound = @import("outbound.zig");
 const OutboundKind = outbound.OutboundKind;
 const Outbound = outbound.Outbound;
+pub const wire_parse = @import("wire_parse.zig");
 
 fn inActiveCallback(t: *Transport) bool {
     return active_frames.inCallback(t);
@@ -723,52 +724,21 @@ fn handleConnection(t: *Transport, conn: RawSocket) !void {
         if (std.mem.indexOf(u8, buf[0..used], "\r\n\r\n") != null) break;
     }
     const req = buf[0..used];
-
-    // Parse the request line.
-    const line_end = std.mem.indexOf(u8, req, "\r\n") orelse {
-        writeBadRequest(stream, &t.shutdown);
-        return;
-    };
-    const req_line = req[0..line_end];
-    // "GET /path HTTP/1.1"
-    var it = std.mem.splitScalar(u8, req_line, ' ');
-    const method = it.next() orelse {
-        writeBadRequest(stream, &t.shutdown);
-        return;
-    };
-    const path = it.next() orelse {
-        writeBadRequest(stream, &t.shutdown);
-        return;
-    };
-    if (!std.mem.eql(u8, method, "GET")) {
-        writeNotFound(stream, &t.shutdown);
-        return;
+    const parsed_req = wire_parse.parseHttpRequest(req);
+    switch (parsed_req.status) {
+        .bad_request => {
+            writeBadRequest(stream, &t.shutdown);
+            return;
+        },
+        .method_not_get => {
+            writeNotFound(stream, &t.shutdown);
+            return;
+        },
+        .ok => {},
     }
-
-    // Scan headers.
-    const headers_start = line_end + 2;
-    const headers_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse {
-        writeBadRequest(stream, &t.shutdown);
-        return;
-    };
-    const headers_slice = if (headers_start <= headers_end) req[headers_start..headers_end] else "";
-
-    var ws_key: ?[]const u8 = null;
-    var upgrade_ws = false;
-    {
-        var hit = std.mem.splitSequence(u8, headers_slice, "\r\n");
-        while (hit.next()) |hline| {
-            if (hline.len == 0) continue;
-            const colon = std.mem.indexOfScalar(u8, hline, ':') orelse continue;
-            const name = std.mem.trim(u8, hline[0..colon], " \t");
-            const val = std.mem.trim(u8, hline[colon + 1 ..], " \t");
-            if (std.ascii.eqlIgnoreCase(name, "Upgrade") and std.ascii.eqlIgnoreCase(val, "websocket")) {
-                upgrade_ws = true;
-            } else if (std.ascii.eqlIgnoreCase(name, "Sec-WebSocket-Key")) {
-                ws_key = val;
-            }
-        }
-    }
+    const path = parsed_req.path;
+    const ws_key = parsed_req.ws_key;
+    const upgrade_ws = parsed_req.upgrade_ws;
 
     if (upgrade_ws) {
         // Path must match configured target id (leading '/').
@@ -1146,44 +1116,38 @@ fn readLoop(sess: *Session) !bool {
     var small: [4096]u8 = undefined;
 
     while (!t.shutdown.load(.seq_cst) and !sess.closed.load(.seq_cst)) {
-        // Frame header: at minimum 2 bytes.
-        var hdr: [2]u8 = undefined;
-        try readExact(sess, &hdr);
-        const b0 = hdr[0];
-        const b1 = hdr[1];
-        const fin = (b0 & 0x80) != 0;
-        const opcode: u4 = @truncate(b0 & 0x0F);
-        const masked = (b1 & 0x80) != 0;
-        var payload_len: u64 = b1 & 0x7F;
-
-        if (payload_len == 126) {
-            var ext: [2]u8 = undefined;
-            try readExact(sess, &ext);
-            payload_len = std.mem.readInt(u16, &ext, .big);
-        } else if (payload_len == 127) {
-            var ext: [8]u8 = undefined;
-            try readExact(sess, &ext);
-            payload_len = std.mem.readInt(u64, &ext, .big);
+        var hdr_buf: [14]u8 = undefined;
+        try readExact(sess, hdr_buf[0..2]);
+        var hdr_len: usize = 2;
+        const len_tag = hdr_buf[1] & 0x7F;
+        if (len_tag == 126) {
+            try readExact(sess, hdr_buf[2..4]);
+            hdr_len = 4;
+        } else if (len_tag == 127) {
+            try readExact(sess, hdr_buf[2..10]);
+            hdr_len = 10;
         }
-
-        if (payload_len > t.max_message_bytes or payload_len > std.math.maxInt(usize)) {
-            sess.enqueueClose(1009);
-            return true;
+        switch (wire_parse.parseClientFrameHeader(hdr_buf[0..hdr_len], t.max_message_bytes)) {
+            .close => |code| {
+                sess.enqueueClose(@backingInt(code));
+                return true;
+            },
+            .incomplete => {},
+            .ok => unreachable,
         }
-
-        // Control frames (opcodes 0x8..0xF) must not be fragmented and payload <= 125 bytes (RFC 6455 §5.5).
-        if (opcode >= 0x8 and (!fin or payload_len > 125)) {
-            sess.enqueueClose(1002);
-            return true;
-        }
-
-        // All client→server frames MUST be masked per RFC 6455.
-        if (!masked) {
-            sess.enqueueClose(1002);
-            return true;
-        }
-        var mask_key: [4]u8 = undefined;
-        try readExact(sess, &mask_key);
+        try readExact(sess, hdr_buf[hdr_len .. hdr_len + 4]);
+        const frame = switch (wire_parse.parseClientFrameHeader(hdr_buf[0 .. hdr_len + 4], t.max_message_bytes)) {
+            .ok => |f| f,
+            .close => |code| {
+                sess.enqueueClose(@backingInt(code));
+                return true;
+            },
+            .incomplete => unreachable,
+        };
+        const fin = frame.fin;
+        const opcode = frame.opcode;
+        const payload_len: u64 = frame.payload_len;
+        const mask_key = frame.mask_key;
 
         // Read payload.
         var payload: []u8 = undefined;

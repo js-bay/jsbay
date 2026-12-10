@@ -3,6 +3,10 @@
 const std = @import("std");
 const simd_utf = @import("simd_utf");
 
+comptime {
+    _ = @import("fuzz_tests.zig");
+}
+
 test "simd_utf: isAscii detects pure ASCII across alignment boundaries" {
     try std.testing.expect(simd_utf.isAscii(""));
     try std.testing.expect(simd_utf.isAscii("hello world"));
@@ -55,4 +59,11 @@ test "simd_utf: transcodeUtf8ToUtf16 rejects undersized destination" {
     const src = "Short payload";
     var tiny_buf: [4]u16 = undefined;
     try std.testing.expectError(error.NoSpaceLeft, simd_utf.transcodeUtf8ToUtf16(&tiny_buf, src));
+}
+
+test "simd_utf: transcodeUtf16ToUtf8 decodes high-low surrogates including 0xDFFF in vector loop" {
+    const src = [_]u16{ 0xD800, 0xDFFF, 'a', 'b', 'c', 'd', 'e', 'f', 'g' };
+    var utf8_buf: [32]u8 = undefined;
+    const len = try simd_utf.transcodeUtf16ToUtf8(&utf8_buf, &src);
+    try std.testing.expectEqualStrings("\u{103FF}abcdefg", utf8_buf[0..len]);
 }

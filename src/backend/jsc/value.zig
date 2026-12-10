@@ -311,9 +311,9 @@ pub fn toInt32(ctx: Context, val: Value) ?i32 {
     if (common.isSentinel(val)) return 0;
     var exc: jsc.JSValueRef = null;
     const d = jsc.JSValueToNumber(@ptrCast(ctx), val, &exc);
-    if (exc != null) return null;
-    if (!std.math.isFinite(d)) return null;
-    return @intFromFloat(d);
+    if (exc != null or !std.math.isFinite(d)) return null;
+    const rem = @rem(@trunc(d), 4294967296.0);
+    return @bitCast(@as(u32, @intFromFloat(if (rem < 0.0) rem + 4294967296.0 else rem)));
 }
 
 pub fn toFloat64(ctx: Context, val: Value) ?f64 {
@@ -433,7 +433,7 @@ pub fn getLength(ctx: Context, obj: Value) ?u32 {
     var exc2: jsc.JSValueRef = null;
     const d = jsc.JSValueToNumber(ctx_ref, len_val, &exc2);
     if (exc2 != null) return null;
-    if (!std.math.isFinite(d) or d < 0) return null;
+    if (!std.math.isFinite(d) or d < 0 or d > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return null;
     return @intFromFloat(d);
 }
 

@@ -833,6 +833,7 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     timers.cancelAll(instance);
     @import("abi/api_bind.zig").dropInstance(instance_id);
     @import("abi/api_value.zig").dropInstance(instance_id);
+    @import("value/buffers.zig").dropInstance(instance_id);
     @import("abi/packed_api_value.zig").dropInstance(instance_id);
     @import("runtime/tsfn.zig").releaseAllForInstance(instance_id);
     @import("script/cjs.zig").uninstall(instance_id);
@@ -886,11 +887,7 @@ pub fn getRuntime(instance_id: i32) ?ActiveEngine.Runtime {
 fn runOneAsync(instance_id: i32) bool {
     const ptrs = instance_map.getPtrs(instance_id) orelse return false;
     var queued = @import("runtime/js_scheduler.zig").beginQueuedTask(instance_id) orelse return false;
-    const PendingScript = struct {
-        script: [:0]const u8,
-        resources: *@import("runtime/resource_limits.zig").Budget,
-        allocator: std.mem.Allocator,
-    };
+    const PendingScript = struct { script: [:0]const u8, resources: *@import("runtime/resource_limits.zig").Budget, allocator: std.mem.Allocator };
     const task = instance_map.withInstanceReturn(instance_id, struct {
         pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?PendingScript {
             inst.task_mutex.lock();
