@@ -27,6 +27,10 @@ Options:
 - `--socket <path>`: relay socket. Required for the simulator path. `tcp://host:port` attaches through a forwarder that exposes the relay on a TCP port.
 - `--application <name>`: application name reported by the relay. Defaults to the newest process that reports a JavaScript target.
 - `--target <title>`: JavaScript target title. Defaults to the first target.
+- `--discovery-timeout-ms <ms>`: total target-discovery deadline for both strict and regular attach; defaults to `10000`, accepts `1` through `60000`.
+- `--request-timeout-ms <ms>`: deadline for confirming aggregate URL breakpoint removal; defaults to `15000`, matching the desktop CDP request timeout, and accepts any positive value representable as a signed 64-bit millisecond duration. The desktop and bridge use the same budget, so scheduling determines which side reports the timeout first.
+- `--strict-target`: require both `--application` and `--target`; attach only when exactly one JavaScript target matches.
+- `--discover-only`: require both selectors, run strict discovery, and exit without registering a frontend or enabling `Runtime`. It prints only `discovery: found`, `discovery: no_target`, `discovery: ambiguous`, `discovery: error`, or `discovery: timeout`; exit codes are 0, 2, 3, 4, and 5 respectively. Payload tracing and `--probe` are rejected in this mode.
 - `--port <port>`: CDP port. `0` selects an ephemeral port.
 - `--probe`: attach, enable `Runtime`, print the relay traffic, and exit.
 - `--trace`: dump relay frames on stderr.
@@ -74,9 +78,13 @@ The bridge adds state that CDP clients require but the relay omits:
 - `Debugger.setBreakpointsActive` is sent after `Debugger.enable`, because JSC does not pause at a resolved breakpoint until the debugger activates breakpoints.
 - `Debugger.setPauseOnDebuggerStatements` is sent after `Debugger.enable`, because JSC only stops at a `debugger` statement once a frontend arms that switch. CDP has no equivalent command.
 - `Runtime.executionContextCreated` with one synthetic context after `Runtime.enable`. JSC has a single context and never announces it, and CDP clients wait for the announcement before they evaluate. `contextId` and `uniqueContextId` are dropped from forwarded requests, and evaluation results carry that context id.
-- A column offset on a breakpoint is dropped when the script spans more than one line, so the breakpoint resolves to the statement on the requested line instead of a later statement. A single-line script keeps the offset, where it is the only way to name a statement, and `Debugger.continueToLocation` keeps it because zeroing the column would move the target behind the position execution resumes from.
+- Breakpoint commands keep the column the client requested, including column zero. The relay resolves that location to a JavaScript statement; two locations that resolve to the same statement may collapse into one breakpoint.
 - A step out that returns to the end of the outermost statement reports the statement that made the call, matching other CDP engines.
 - A `Debugger.resumed` notification also answers the oldest outstanding resume, step, or continue command, because the relay reports the notification and does not always answer the command itself. A relay reply that arrives afterwards is dropped as already answered.
+- A URL breakpoint set before its script is parsed initially returns no locations. When the matching script arrives, the bridge sends the same breakpoint request again and keeps the first breakpoint id for the CDP client. It translates later relay ids in pause and resolution events, and removes each relay id when the client removes the breakpoint.
+- Aggregate URL breakpoint removal returns an explicit CDP error if the relay does not confirm every instance before `--request-timeout-ms`. The bridge discards the timed-out relay request ids so late replies cannot answer twice; because the target may still have a breakpoint, its state remains unavailable for retry until a confirmed `Debugger.disable` or session disconnect.
+- URL breakpoint state and deferred breakpoint events share a 4 MiB estimated retained-state budget. If the budget is exceeded, the bridge rejects a new breakpoint or requests `Debugger.resume`. If the relay accepts that request, the bridge waits up to five seconds for a reply or `Debugger.resumed`. The detached reason reports whether the relay confirmed the request; missing confirmation means the target may remain paused, and a relay reply does not independently prove that execution resumed.
+- Script URL and id metadata has a separate 4 MiB estimated retained-state budget in addition to its 1024-entry cap. When metadata is evicted to stay within either limit, an old `Debugger.getScriptSource` request can receive `Unknown scriptId` after its id tombstone is evicted.
 
 ## macOS
 
@@ -89,12 +97,9 @@ These come from the JSC target and its relay protocol rather than from the bridg
 - A step out that leaves a JavaScript callback which a native frame called resumes execution instead of pausing in the calling JavaScript frame. The relay reports `Debugger.resumed` and then no further pause, so there is no frame to report and the client waits until execution stops for another reason.
 - `Debugger.pause` arms a pause for the next JavaScript statement. A target that is not running JavaScript, for example one whose only work happens in native code, reports no pause until script executes again.
 - Breakpoints are statement granular, so two breakpoints that resolve to the same statement collapse into one and the relay rejects the second as an existing location.
-- A URL breakpoint registered before the script it names has been parsed does not bind to that script: `Debugger.setBreakpointByUrl` reports no locations and the breakpoint never fires. A frontend that sets breakpoints before scripts load has to set them again after `Debugger.scriptParsed`.
 - Console API calls are not visible. JSC reports console output to the console client the host application installs, and the relay receives nothing, so CDP frontends show no `Runtime.consoleAPICalled` events. Breakpoints, stepping, and evaluation are unaffected. A host that reports its console messages to the Web Inspector console client makes them available to the relay.
 - Block-scoped bindings are reported in a separate `block` scope. Frontends that merge block bindings into the frame's local scope show fewer names in the local scope.
-- A breakpoint offset inside a multi-line expression resolves to the start of the statement that contains it.
-- Script metadata keeps the most recent 1024 scripts of a target that parses more than that, so an older script reports no URL and keeps no breakpoint column offset, like a script parsed before the bridge attached. A source request for such a script still reaches the relay, which decides whether it still holds the source.
-- A `urlRegex` breakpoint keeps the client's column offset for every script the pattern matches, whether single-line or not, because the bridge does not evaluate the pattern against recorded script URLs.
+- Script metadata keeps the most recent 1024 scripts of a target that parses more than that, so an older script reports no URL, like a script parsed before the bridge attached. A source request for such a script still reaches the relay, which decides whether it still holds the source.
 
 ## Tests
 

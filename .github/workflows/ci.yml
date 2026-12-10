@@ -828,7 +828,7 @@ jobs:
           fi
           test -n "$udid"
           xcrun simctl bootstatus "$udid" -b
-          JSBAY_IOS_SIM_UDID="$udid" bash tests/apple-sdk/run-jsc-bridge-sim.sh zig-out/bin/jsc-safari-demo --line-breakpoints
+          JSBAY_IOS_SIM_UDID="$udid" bash tests/apple-sdk/run-jsc-bridge-sim.sh zig-out/bin/jsc-safari-demo
 
       - name: Report background simulator boot diagnostics
         if: ${{ always() }}
