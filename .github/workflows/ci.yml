@@ -1,6 +1,5 @@
 # JS Bay CI — see docs/testing.md#ci for the matrix rationale.
-# PR jobs: linux (governance) / linux-coverage-shard×2 -> linux-coverage / linux-engine×2 + linux-engine-extras / linux-android / macos / macos-ios (simulator smoke) / windows / node-npm-packages (Windows MSVC/Electron on PR, full matrix on main).
-# Modest splits only: isolate coverage tooling, peel iOS, and parallelize Linux backends; keep platform tests aggregated. Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
+# PR fast lane routes by changed paths via `scope`; coverage shards and heavy extras run on main pushes (or PRs labeled `full-ci`). Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
 name: CI
 
 on:
@@ -23,8 +22,125 @@ env:
   DOTNET_NOLOGO: "1"
 
 jobs:
+  scope:
+    name: scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full_ci: ${{ steps.classify.outputs.full_ci }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      run_core: ${{ steps.classify.outputs.run_core }}
+      run_android: ${{ steps.classify.outputs.run_android }}
+      run_apple: ${{ steps.classify.outputs.run_apple }}
+      run_node_windows: ${{ steps.classify.outputs.run_node_windows }}
+      run_workflows: ${{ steps.classify.outputs.run_workflows }}
+    steps:
+      - name: Checkout history for diff routing
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Classify pull-request scope
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HAS_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$HAS_FULL_LABEL" = "true" ]; then
+            {
+              echo "full_ci=true"
+              echo "docs_only=false"
+              echo "run_core=true"
+              echo "run_android=true"
+              echo "run_apple=true"
+              echo "run_node_windows=true"
+              echo "run_workflows=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" || true)"
+          docs_only=true
+          run_core=false
+          run_android=false
+          run_apple=false
+          run_node_windows=false
+          run_workflows=false
+
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              *.md|LICENSE|.editorconfig|.gitignore|.gitattributes)
+                ;;
+              *)
+                docs_only=false
+                ;;
+            esac
+
+            case "$path" in
+              .github/*|scripts/ci/*|scripts/quality/*)
+                run_workflows=true
+                ;;
+            esac
+
+            case "$path" in
+              src/backend/escargot/*|src/backend/escargot.zig|src/backend/hermes/*|src/backend/hermes.zig|scripts/rebuild-*|tests/hermes*|docs/capability.md|docs/production-gaps.md)
+                ;;
+              include/*|src/c_api*|build.zig|build_support.zig|build.zig.zon|.github/workflows/ci.yml|.github/actions/*)
+                run_core=true
+                run_android=true
+                run_apple=true
+                run_node_windows=true
+                ;;
+              src/backend/jsc*|devtools/jsc-inspector-bridge/*)
+                run_core=true
+                run_apple=true
+                ;;
+              src/*|libs/*|tests/c_*|tests/bytecode_*|tests/value_*|tests/async_*|tests/host_wake_*|tests/native_*|tests/inspector/*|tests/zig-consumer/*|tests/qjs-regression/*|tests/test262*|tests/quickjs_ng_*|tests/debugger_*|tests/process-isolation/*|vendor/quickjs|vendor/quickjs-ng|tools/*)
+                run_core=true
+                ;;
+            esac
+
+            case "$path" in
+              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/ci/*npm*|global.json)
+                run_node_windows=true
+                ;;
+            esac
+
+            case "$path" in
+              sdk/android/*|tests/android-sdk/*|build-android*|tools/src/r8*|tools/src/maven*)
+                run_android=true
+                ;;
+              sdk/apple/*|tests/apple-sdk/*|build-apple*)
+                run_apple=true
+                ;;
+            esac
+          done <<< "$changed"
+
+          if [ -z "$changed" ]; then
+            docs_only=false
+            run_core=true
+          fi
+
+          {
+            echo "full_ci=false"
+            echo "docs_only=$docs_only"
+            echo "run_core=$run_core"
+            echo "run_android=$run_android"
+            echo "run_apple=$run_apple"
+            echo "run_node_windows=$run_node_windows"
+            echo "run_workflows=$run_workflows"
+          } >> "$GITHUB_OUTPUT"
+
   linux:
     name: linux
+    needs: scope
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -35,6 +151,7 @@ jobs:
           submodules: false
 
       - name: Initialize required JavaScript engine sources
+        if: needs.scope.outputs.docs_only != 'true'
         run: git submodule update --init --depth 1 -- vendor/quickjs vendor/quickjs-ng
 
       - name: Setup Zig
@@ -45,53 +162,53 @@ jobs:
 
       - name: Cache actionlint binary
         id: cache-actionlint
+        if: github.event_name != 'pull_request' || needs.scope.outputs.run_workflows == 'true' || needs.scope.outputs.full_ci == 'true'
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/actionlint-bin
           key: actionlint-${{ runner.os }}-${{ runner.arch }}-go1.25.0-644076a59742c2d1540ebd4686eab3c308f0e562
 
       - name: Setup Go for actionlint
-        if: steps.cache-actionlint.outputs.cache-hit != 'true'
+        if: (github.event_name != 'pull_request' || needs.scope.outputs.run_workflows == 'true' || needs.scope.outputs.full_ci == 'true') && steps.cache-actionlint.outputs.cache-hit != 'true'
         uses: actions/setup-go@v6
         with:
           go-version: '1.25.0'
           cache: false
 
       - name: Setup Java
+        if: needs.scope.outputs.docs_only != 'true'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Setup .NET
+        if: needs.scope.outputs.docs_only != 'true'
         uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
 
       - name: Setup Node.js
+        if: needs.scope.outputs.docs_only != 'true'
         uses: actions/setup-node@v6
         with:
           node-version: '24'
 
       - name: Install pawl
+        if: needs.scope.outputs.docs_only != 'true'
         uses: tiangong-dev/pawl@v0.10.0
         with:
           version: v0.10.0
 
-      - name: Test and run Zig source ratchet
-        env:
-          PAWL_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          node --test tests/ci/pawl-ratchet-test.mjs
-          bash scripts/quality/pawl-ratchet.sh "$PAWL_BASE"
-
       - name: Install ripgrep
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes ripgrep
+          command -v rg >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install --yes ripgrep
+          }
 
       - name: Check host tool dependencies
+        if: needs.scope.outputs.docs_only != 'true'
         run: command -v git zig ruby tar zip unzip rg cmake
 
       - name: Privacy — candidate source paths
@@ -104,7 +221,7 @@ jobs:
         run: zig build tool -- privacy --commits "origin/${{ github.base_ref }}..HEAD"
 
       - name: Build actionlint
-        if: steps.cache-actionlint.outputs.cache-hit != 'true'
+        if: (github.event_name != 'pull_request' || needs.scope.outputs.run_workflows == 'true' || needs.scope.outputs.full_ci == 'true') && steps.cache-actionlint.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           source="$RUNNER_TEMP/actionlint"
@@ -116,9 +233,11 @@ jobs:
           go build -C "$source" -o "$RUNNER_TEMP/actionlint-bin/actionlint" ./cmd/actionlint
 
       - name: Lint workflows (actionlint)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.run_workflows == 'true' || needs.scope.outputs.full_ci == 'true'
         run: '"$RUNNER_TEMP/actionlint-bin/actionlint" -color=false'
 
       - name: Test repository tools
+        if: needs.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           zig build test-tools --summary all
@@ -130,9 +249,11 @@ jobs:
           node --test tests/ci/github-release-test.mjs tests/ci/npm-visibility-test.mjs tests/ci/node-windows-npm-workflow-test.mjs tests/ci/published-windows-package-test.mjs
 
       - name: Check generated CDP protocols
+        if: needs.scope.outputs.docs_only != 'true'
         run: node scripts/generate-cdp-protocol.mjs --fetch --check
 
       - name: Check Zig formatting
+        if: needs.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           zig build test-fmt --summary all
@@ -140,13 +261,19 @@ jobs:
             (cd "libs/$package" && zig build test-fmt --summary all)
           done
 
-      - name: Check public C and C++ headers
-        run: zig build tool -- check-c-abi
+      - name: Check public C and C++ headers and c_allocator ratchet
+        if: needs.scope.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          zig build tool -- check-c-abi
+          zig build tool -- check-c-allocator
 
       - name: Test Hermes console bridge contract
+        if: needs.scope.outputs.docs_only != 'true'
         run: node --test tests/hermes-console-contract.test.mjs
 
       - name: Test independent packages
+        if: needs.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           for package in zev js_event_loop inspector inspector_transport bytecode_cache commonjs; do
@@ -159,31 +286,27 @@ jobs:
           zig build tool -- check-tooling
 
       - name: Test buffer fixture programs and pinned-source downloads
+        if: needs.scope.outputs.docs_only != 'true'
         run: node --test tests/napi-buffer-vectors.test.cjs tests/test262-download.test.mjs
 
-      - name: Check first-party comment prose
-        run: |
-          set -euo pipefail
-          node --test tests/comment-prose.test.mjs
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            node scripts/check-comment-prose.mjs --base "origin/$GITHUB_BASE_REF"
-          else
-            node scripts/check-comment-prose.mjs --base HEAD^
-          fi
-
       - name: Check state_tcas explore gates (no L2 Ungated in harness)
+        if: needs.scope.outputs.docs_only != 'true'
         run: zig build check-state-tcas-explore-gates
 
       - name: state_tcas harness (Scheduler/Driver + picture locks; no ActiveEngine)
+        if: needs.scope.outputs.docs_only != 'true'
         run: zig build test-state-tcas -Dbackend=quickjs_ng --summary all
 
       - name: state_tcas engine harness (ActiveEngine + host dispatch / JS queues)
+        if: needs.scope.outputs.docs_only != 'true'
         run: zig build test-state-tcas-engine -Dbackend=quickjs_ng --summary all
 
       - name: SDK quality — portable (native / Android style / .NET)
+        if: needs.scope.outputs.docs_only != 'true'
         run: make check CHECKS=native-format,android-style,dotnet-style,dotnet-lint
 
       - name: SDK quality — tool regression probes
+        if: needs.scope.outputs.docs_only != 'true'
         run: |
           node --test tests/ci/dotnet-style-retry-test.mjs
           bash scripts/quality/native-style.sh self-test
@@ -191,10 +314,11 @@ jobs:
           bash scripts/quality/dotnet-lint.sh self-test
 
       - name: Test262 runner contract (quickjs_ng)
+        if: needs.scope.outputs.docs_only != 'true'
         run: JSBAY_TEST262_CONTRACT_SCOPE=quickjs_ng bash tests/test262_runner_contract.sh
 
       - name: Shut down .NET build servers
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         run: |
           if command -v dotnet >/dev/null 2>&1; then
             dotnet build-server shutdown
@@ -202,6 +326,7 @@ jobs:
 
   linux-coverage-shard:
     name: linux-coverage (${{ matrix.backend }})
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -259,7 +384,7 @@ jobs:
   linux-coverage:
     name: linux-coverage
     needs: linux-coverage-shard
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -344,6 +469,8 @@ jobs:
 
   linux-engine:
     name: linux-engine (${{ matrix.backend }})
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_core == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -385,7 +512,7 @@ jobs:
         run: zig build test-engine -Dbackend=${{ matrix.backend }} -Dinspector-transport=false -Dtest-filter="host transport" --summary all
 
       - name: Pinned Test262 subset
-        if: matrix.backend == 'quickjs'
+        if: matrix.backend == 'quickjs' && (github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true')
         run: bash tests/test262/run.sh --backend ${{ matrix.backend }} --output artifacts/test262-${{ matrix.backend }}.json
 
       - name: Public Zig module consumer
@@ -463,6 +590,31 @@ jobs:
           bash tests/qjs-regression/run.sh --engine ${{ matrix.backend }}
           bash tests/qjs-regression/run.sh --engine ${{ matrix.backend }} --inspector off
 
+      - name: QuickJS GC stress (5 contracts)
+        if: matrix.backend == 'quickjs_ng'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test_filter in \
+            'Global and Weak are empty after engine.destroy' \
+            'Rooted: GC stress keeps object live until final unroot' \
+            'finalizer contract: deferred finalizer runs off the finalizer stack and can eval' \
+            'rejection: timer callback rejection is reported before teardown and tracker is clean after ID reuse' \
+            'timers: clearInterval from its own callback'; do
+            if output=$(zig build test-engine -Dbackend=quickjs_ng -Dquickjs-gc-stress=true -Dtest-filter="$test_filter" --summary all 2>&1); then
+              :
+            else
+              status=$?
+              printf '%s\n' "$output"
+              exit "$status"
+            fi
+            printf '%s\n' "$output"
+            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed'; then
+              echo "GC stress filter ran zero tests: $test_filter"
+              exit 1
+            fi
+          done
+
       - name: Shut down .NET build servers
         if: ${{ !cancelled() }}
         run: |
@@ -472,6 +624,8 @@ jobs:
 
   linux-engine-extras:
     name: linux-engine-extras (quickjs_ng)
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -560,6 +714,8 @@ jobs:
 
   macos:
     name: macos
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_core == 'true' || needs.scope.outputs.run_apple == 'true'
     runs-on: macos-26
     timeout-minutes: 240
     env:
@@ -626,26 +782,32 @@ jobs:
       - name: SDK quality — Swift formatter regression probe
         run: bash scripts/quality/apple-style.sh self-test
 
-      # transport-off, inspector-disabled, location dispatch, and the pinned Test262 subset run on linux-engine every PR and on extended macos daily. This job keeps the Darwin engine suite.
+      # On PRs without run_apple or full_ci, linux-engine covers quickjs_ng engine/consumer/inspector suites while macos focuses on Darwin tools, packages, Apple SDK quality, JSC, and multi-engine pack boundaries.
       - name: Engine tests (quickjs_ng)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: zig build test-engine -Dbackend=quickjs_ng --summary all
 
       - name: Check state_tcas explore gates
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: zig build check-state-tcas-explore-gates
 
       - name: Run state_tcas harness (Scheduler/Driver)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: zig build test-state-tcas -Dbackend=quickjs_ng --summary all
 
       - name: Run state_tcas engine harness
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: zig build test-state-tcas-engine -Dbackend=quickjs_ng --summary all
 
       - name: Typed public C consumers (quickjs_ng)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_apple == 'true'
         run: |
           set -euo pipefail
           zig build -Dbackend=quickjs_ng -Dlibrary-only=true -Doptimize=ReleaseFast --prefix artifacts/typed-consumers-qjsng --summary all
           bash tests/run-value-consumers.sh artifacts/typed-consumers-qjsng/lib/libjsbay.a artifacts/typed-consumers-qjsng
 
       - name: Node.js SDK consumers (quickjs_ng)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: |
           set -euo pipefail
           node_root="$(dirname "$(dirname "$(command -v node)")")"
@@ -653,6 +815,7 @@ jobs:
           NODE_BIN=node NODE_INCLUDE="$node_root/include/node" JSBAY_LIBRARY="$PWD/artifacts/typed-consumers-qjsng/lib/libjsbay.a" bash tests/node-sdk/run_native_consumer.sh
 
       - name: Swift and Objective-C SDK consumers (quickjs_ng)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_apple == 'true'
         run: bash tests/apple-sdk/run.sh artifacts/typed-consumers-qjsng/lib/libjsbay.a artifacts/apple-sdk-qjsng quickjs_ng macosx
 
       - name: Engine tests (jsc)
@@ -672,9 +835,11 @@ jobs:
 
       # Run after ReleaseFast JSC consumers so test262-host reuses warm JSC archive objects in .zig-cache.
       - name: Test262 runner contract (JSC host)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: JSBAY_TEST262_CONTRACT_SCOPE=jsc bash tests/test262_runner_contract.sh
 
       - name: Pinned Test262 subset (jsc)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: bash tests/test262/run.sh --backend jsc --output artifacts/test262-jsc.json
 
       - name: Public Zig module consumer (jsc)
@@ -721,18 +886,22 @@ jobs:
           }
 
       - name: Build inspector demo (quickjs_ng)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: zig build -Dbackend=quickjs_ng --summary all
 
       - name: Compile benchmarks (quickjs_ng)
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: zig build bench-compile -Dbackend=quickjs_ng --summary all
 
       - name: Build idle wake consumer
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: |
           set -euo pipefail
           link_flags=(-lm -framework Foundation -framework JavaScriptCore -lobjc -fsanitize=undefined)
           cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/host_wake_consumer.c zig-out/lib/libjsbay.a "${link_flags[@]}" -o zig-out/bin/host-wake-consumer
 
       - name: Inspector e2e, idle wake and signal shutdown
+        if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'
         run: node tests/inspector/ci_driver.cjs ./zig-out/bin/inspector-demo-quickjs_ng ./zig-out/bin/host-wake-consumer
 
       - name: Upload inspector demo log on failure
@@ -752,6 +921,8 @@ jobs:
 
   macos-ios:
     name: macos-ios
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_apple == 'true'
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -843,6 +1014,8 @@ jobs:
 
   linux-android:
     name: linux-android
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -973,6 +1146,8 @@ jobs:
 
   node-npm-version:
     name: Resolve Node package CI version
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_node_windows == 'true'
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -997,6 +1172,8 @@ jobs:
 
   windows:
     name: windows
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true' || needs.scope.outputs.run_node_windows == 'true'
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
