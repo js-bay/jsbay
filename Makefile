@@ -2,7 +2,7 @@ PAWL ?= pawl
 CHECKS ?=
 PLATFORMS ?=
 
-.PHONY: check format benchmark-interop harmony-har-local
+.PHONY: check format benchmark-interop bench-diff harmony-har-local
 
 # Each pawl dimension runs a hard check; no generated baseline is needed.
 check:
@@ -18,6 +18,10 @@ test262:
 # Runs a public C-ABI benchmark by default.  RUNNER selects an SDK runner. The runner writes its build products under a temporary directory, never zig-out.
 benchmark-interop:
 	@bash bench/interop/run.sh $(RUNNER)
+
+# Compares ReleaseFast zig build bench medians between BASE (default main) and HEAD on the same host.
+bench-diff:
+	@bash scripts/bench-diff.sh $(if $(BASE),--base "$(BASE)") $(if $(BACKEND),--backend "$(BACKEND)") $(if $(SAMPLES),--samples "$(SAMPLES)") $(if $(FILTER),--filter "$(FILTER)") $(if $(THRESHOLD),--threshold "$(THRESHOLD)") $(if $(BASELINE),--baseline "$(BASELINE)") $(if $(filter 1 true yes TRUE YES,$(WARN_ONLY)),--warn-only)
 
 # Builds both OpenHarmony backends with the official local ArkTS toolchain. OUT must be fresh and outside this checkout.
 harmony-har-local:

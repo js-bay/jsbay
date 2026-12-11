@@ -23,6 +23,26 @@ Measured runners are `c_abi`, `csharp`, `jvm_kotlin`, `jvm_java`, `swift`, `objc
 
 Each measured runner evaluates code, calls a host callback, converts JSON text, copies a 4 KiB buffer, and creates/evaluates/destroys an engine. A failed operation, invalid result, or unavailable required tool fails the command instead of emitting a partial record. JVM output is not an Android measurement, and the Node-hosted Harmony runner is not an ArkTS device measurement.
 
+Set `SAMPLES` (default `1`) to collect multiple interop runs and take the per-operation median `elapsed_ns` and derived `ns_per_op` while still emitting a single JSON record:
+
+```sh
+SAMPLES=3 make benchmark-interop RUNNER=c_abi BACKEND=quickjs_ng
+```
+
+## Same-host A/B benchmark regression check
+
+To compare internal engine workloads (`zig build bench -- --json`) between a base revision and the current working tree on the same machine, run `make bench-diff` or `scripts/bench-diff.sh`:
+
+```sh
+make bench-diff BASE=main BACKEND=quickjs_ng SAMPLES=3 THRESHOLD=15
+make bench-diff BASE=main FILTER=eval_ WARN_ONLY=1
+bash scripts/bench-diff.sh --base main --samples 3 --baseline bench/baselines/apple-m4-quickjs_ng-releasefast.json
+```
+
+`scripts/bench-diff.sh` checks out `BASE` in a temporary git worktree, builds and runs `zig build bench -Doptimize=ReleaseFast -- --json` for `SAMPLES` rounds on `BASE` and `HEAD`, takes each workload's median `ns_per_op`, and prints `workload | base median ns/op | head median ns/op | delta% | status`. Any non-skipped workload whose median slows down by more than `THRESHOLD` percent is marked `REGRESSION` and causes a non-zero exit unless `--warn-only` (or `WARN_ONLY=1`) is set.
+
+Reference hardware baselines live under `bench/baselines/*.json`. When `--baseline <file>` is passed or a matching file exists in `bench/baselines/`, `scripts/bench-diff.sh` matches `cpu_model`, `backend`, and `optimize` against the current host configuration and skips numeric baseline assertions with a clear message if the fingerprint does not match.
+
 For engine-internal investigation, use `zig build bench -Dbackend=quickjs_ng -Doptimize=ReleaseFast`. It does not include C ABI or SDK conversion costs. To compare inspector build configurations, use `bash bench/measure-diagnostics.sh OUTPUT_DIRECTORY quickjs_ng`; it preserves commands, artifacts, and exit codes in `OUTPUT_DIRECTORY`.
 
 To measure debugger execution states with the QuickJS-NG backend, use `bash bench/measure-debugger.sh NEW_OUTPUT_DIRECTORY quickjs_ng` on a POSIX host with Node.js 24 or newer, Zig, and a C compiler. The output directory must not exist. The contract test also requires `jq`. The command takes five samples per state, starts the same inspector listener, and compiles the same script for every state. `cold` has no CDP client, `enabled` sends `Debugger.enable`, `unmatched` installs one resolved but unexecuted breakpoint, and `conditional` installs an executed breakpoint whose condition increments a global counter then returns `false`. `report.json` contains raw samples, medians, source and artifact fingerprints, compiler metadata, and condition-hit evidence; command logs are stored in `work/*.log`. It measures a precompiled function call on the engine owner thread; it does not time `Runtime.evaluate`.
