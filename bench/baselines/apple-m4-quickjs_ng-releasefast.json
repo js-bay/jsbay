@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "suite": "js-bay-bench",
+  "backend": "quickjs_ng",
+  "optimize": "ReleaseFast",
+  "os": "Darwin",
+  "arch": "arm64",
+  "cpu_model": "Apple M4",
+  "samples": 3,
+  "workloads": [
+    {
+      "name": "eval_throughput",
+      "ns_per_op": 1468.58,
+      "ops_per_sec": 680928.52
+    },
+    {
+      "name": "eval_complex",
+      "ns_per_op": 6873.93,
+      "ops_per_sec": 145477.09
+    },
+    {
+      "name": "native_fn_call",
+      "ns_per_op": 28.10,
+      "ops_per_sec": 35590460.20
+    },
+    {
+      "name": "js_fn_call",
+      "ns_per_op": 40.46,
+      "ops_per_sec": 24715441.77
+    },
+    {
+      "name": "string_roundtrip",
+      "ns_per_op": 39.21,
+      "ops_per_sec": 25506081.21
+    },
+    {
+      "name": "console_log",
+      "ns_per_op": 139.72,
+      "ops_per_sec": 7157013.52
+    },
+    {
+      "name": "json_parse_stringify",
+      "ns_per_op": 2002.79,
+      "ops_per_sec": 499303.75
+    },
+    {
+      "name": "typedarray_roundtrip",
+      "ns_per_op": 127.39,
+      "ops_per_sec": 7849710.62
+    },
+    {
+      "name": "promise_resolve",
+      "ns_per_op": 3793.42,
+      "ops_per_sec": 263614.62
+    }
+  ]
+}
