@@ -222,6 +222,12 @@ pub fn create(comptime c: type, comptime exception: type) type {
             }
         }
 
+        fn floatToSize(d: f64) ?usize {
+            const max_exact = @as(f64, @floatFromInt(@min(std.math.maxInt(usize), 9007199254740991)));
+            if (!std.math.isFinite(d) or d < 0 or d > max_exact) return null;
+            return @intFromFloat(d);
+        }
+
         /// Read `map.size` as a usize. Returns null if `val` is not a Map.
         pub fn qjsMapSize(ctx: ?*qjs.JSContext, val: qjs.JSValue) ?usize {
             if (!qjsIsMap(ctx, val)) return null;
@@ -230,8 +236,7 @@ pub fn create(comptime c: type, comptime exception: type) type {
             if (c.jsIsException(prop)) return null;
             var d: f64 = 0;
             if (qjs.JS_ToFloat64(ctx, &d, prop) != 0) return null;
-            if (!std.math.isFinite(d) or d < 0) return null;
-            return @intFromFloat(d);
+            return floatToSize(d);
         }
 
         /// Read `set.size` as a usize. Returns null if `val` is not a Set.
@@ -242,8 +247,7 @@ pub fn create(comptime c: type, comptime exception: type) type {
             if (c.jsIsException(prop)) return null;
             var d: f64 = 0;
             if (qjs.JS_ToFloat64(ctx, &d, prop) != 0) return null;
-            if (!std.math.isFinite(d) or d < 0) return null;
-            return @intFromFloat(d);
+            return floatToSize(d);
         }
 
         /// Construct an empty `new Map()`. Returns JS_EXCEPTION on failure.

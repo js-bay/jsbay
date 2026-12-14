@@ -387,3 +387,23 @@ test "debugger protocol: NG distinguishes two executable columns on one line" {
     eval_thread.join();
     try testing.expect(probe.result.err == null);
 }
+
+test "Debugger.setBreakpointByUrl rejects out-of-range lineNumber and columnNumber without trapping" {
+    if (comptime !backend.supportsDebugger(backend.active_backend)) return;
+    var session = try openSession(testing.allocator, "bp-bounds");
+    defer session.deinit();
+
+    const enable_at = try send(&session, "Debugger.enable", "", 7701);
+    try testing.expect(responseIsSuccess(try pumpResponse(&session, enable_at, 7701), 7701));
+
+    inline for (.{
+        .{ "{\"url\":\"bp-bounds.js\",\"lineNumber\":2147483647}", 7702 },
+        .{ "{\"url\":\"bp-bounds.js\",\"lineNumber\":-1}", 7703 },
+        .{ "{\"url\":\"bp-bounds.js\",\"lineNumber\":0,\"columnNumber\":99999999999}", 7704 },
+        .{ "{\"url\":\"bp-bounds.js\",\"lineNumber\":0,\"columnNumber\":-5}", 7705 },
+    }) |case| {
+        const at = try send(&session, "Debugger.setBreakpointByUrl", case[0], case[1]);
+        const resp = try pumpResponse(&session, at, case[1]);
+        try testing.expect(std.mem.indexOf(u8, resp, "\"error\"") != null);
+    }
+}

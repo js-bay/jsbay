@@ -13,11 +13,14 @@ EOF
 
 root="$(git rev-parse --show-toplevel)"
 
-require_kcov43() {
-    if [ "$(kcov --version)" != 'kcov 43' ]; then
-        echo 'kcov 43 is required for comparable coverage reports' >&2
-        exit 2
-    fi
+require_kcov() {
+    case "$(kcov --version)" in
+        'kcov 43'|'kcov 44') ;;
+        *)
+            echo 'kcov 43 or 44 is required for comparable coverage reports' >&2
+            exit 2
+            ;;
+    esac
 }
 
 disk_usage() {
@@ -186,7 +189,7 @@ if [ "$#" -eq 1 ]; then
     mkdir -p "$output"
     output="$(cd "$output" && pwd -P)"
     check_output_clean "$output"
-    require_kcov43
+    require_kcov
     work="$(mktemp -d "${TMPDIR:-/tmp}/jsbay-coverage.XXXXXX")"
     trap 'rm -rf -- "$work"' EXIT
     collect_backend_coverage quickjs "$work/shards/quickjs" "$work" "$output"
@@ -202,7 +205,7 @@ elif [ "$#" -eq 3 ] && [ "$1" = "--collect" ]; then
     mkdir -p "$shard_dir"
     shard_dir="$(cd "$shard_dir" && pwd -P)"
     check_shard_clean "$shard_dir" "$backend"
-    require_kcov43
+    require_kcov
     work="$(mktemp -d "${TMPDIR:-/tmp}/jsbay-coverage.XXXXXX")"
     trap 'rm -rf -- "$work"' EXIT
     collect_backend_coverage "$backend" "$shard_dir" "$work" "$shard_dir"
@@ -213,7 +216,7 @@ elif [ "$#" -eq 4 ] && [ "$1" = "--merge" ]; then
     mkdir -p "$output"
     output="$(cd "$output" && pwd -P)"
     check_output_clean "$output"
-    require_kcov43
+    require_kcov
     work="$(mktemp -d "${TMPDIR:-/tmp}/jsbay-coverage.XXXXXX")"
     trap 'rm -rf -- "$work"' EXIT
     merge_backend_coverages "$quickjs_shard" "$ng_shard" "$output" "$work"

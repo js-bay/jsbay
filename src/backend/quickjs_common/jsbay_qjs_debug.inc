@@ -181,10 +181,19 @@ typedef struct {
     int has_next;
 } JSBayBreakLocationCursor;
 
+static int jsbay_checked_i32_add(int a, int b, int *out)
+{
+    int64_t sum = (int64_t)a + (int64_t)b;
+    if (sum < INT32_MIN || sum > INT32_MAX)
+        return -1;
+    *out = (int)sum;
+    return 0;
+}
+
 static int jsbay_break_location_cursor_next(JSBayBreakLocationCursor *cursor)
 {
     uint32_t val;
-    int ret, v;
+    int ret, v, next_val;
     unsigned int op;
 
     if (cursor->p >= cursor->p_end) {
@@ -199,22 +208,24 @@ static int jsbay_break_location_cursor_next(JSBayBreakLocationCursor *cursor)
         cursor->p += ret;
         cursor->next_pc = cursor->pc + (int)val;
         ret = get_sleb128(&v, cursor->p, cursor->p_end);
-        if (ret < 0)
+        if (ret < 0 || jsbay_checked_i32_add(cursor->line, v, &next_val) < 0)
             return -1;
         cursor->p += ret;
-        cursor->next_line = cursor->line + v;
+        cursor->next_line = next_val;
     } else {
         op -= PC2LINE_OP_FIRST;
         if (op / PC2LINE_RANGE > (unsigned int)(INT32_MAX - cursor->pc))
             return -1;
         cursor->next_pc = cursor->pc + (int)(op / PC2LINE_RANGE);
-        cursor->next_line = cursor->line + (int)(op % PC2LINE_RANGE) + PC2LINE_BASE;
+        if (jsbay_checked_i32_add(cursor->line, (int)(op % PC2LINE_RANGE) + PC2LINE_BASE, &next_val) < 0)
+            return -1;
+        cursor->next_line = next_val;
     }
     ret = get_sleb128(&v, cursor->p, cursor->p_end);
-    if (ret < 0)
+    if (ret < 0 || jsbay_checked_i32_add(cursor->column, v, &next_val) < 0)
         return -1;
     cursor->p += ret;
-    cursor->next_column = cursor->column + v;
+    cursor->next_column = next_val;
     cursor->has_next = 1;
     return 0;
 }
@@ -238,12 +249,12 @@ static int jsbay_break_location_cursor_init(JSBayBreakLocationCursor *cursor, JS
     cursor->p = bytecode->debug.pc2line_buf;
     cursor->p_end = cursor->p + bytecode->debug.pc2line_len;
     ret = get_leb128(&val, cursor->p, cursor->p_end);
-    if (ret < 0)
+    if (ret < 0 || val >= (uint32_t)INT32_MAX)
         return -1;
     cursor->p += ret;
     cursor->line = (int)val + 1;
     ret = get_leb128(&val, cursor->p, cursor->p_end);
-    if (ret < 0)
+    if (ret < 0 || val >= (uint32_t)INT32_MAX)
         return -1;
     cursor->p += ret;
     cursor->column = (int)val + 1;

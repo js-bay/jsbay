@@ -204,4 +204,5 @@ test "native sync: request IDs exhaust without wrapping or reuse" {
 comptime {
     _ = @import("regression_tests.zig");
     _ = @import("driver_tests.zig");
+    _ = @import("dst_tests.zig");
 }

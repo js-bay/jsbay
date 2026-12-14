@@ -54,3 +54,66 @@ pub fn addStateTcasExploreGateArgs(check_explore_gates: *std.Build.Step.Run) voi
         "--path", "src/tests/state_tcas_js_event_loop_driver_harness.zig", "--forbid", "explore.bfs(", "--ignore-comments", "--rule-end",
     });
 }
+
+pub fn applyAppleSysroot(b: *std.Build, mod: *std.Build.Module, apple_sysroot: ?[]const u8) void {
+    const sysroot = apple_sysroot orelse return;
+    mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sysroot}) });
+    mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sysroot}) });
+    mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sysroot}) });
+}
+
+pub fn addSimplePackageTest(
+    b: *std.Build,
+    test_step: *std.Build.Step,
+    package_test_step: *std.Build.Step,
+    dep: *std.Build.Dependency,
+    mod_name: []const u8,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    link_libc: bool,
+    test_filter: ?[]const u8,
+) *std.Build.Step.Compile {
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = dep.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = link_libc,
+            .imports = &.{.{ .name = mod_name, .module = mod }},
+        }),
+        .filters = if (test_filter) |filter| &.{filter} else &.{},
+    });
+    const run = b.addRunArtifact(tests);
+    test_step.dependOn(&run.step);
+    package_test_step.dependOn(&run.step);
+    return tests;
+}
+
+pub fn addFuzzSteps(
+    b: *std.Build,
+    test_module: *std.Build.Module,
+    use_llvm: ?bool,
+    zig_lib_dir: ?std.Build.LazyPath,
+    test_filter: ?[]const u8,
+    package_fuzz_targets: []const *std.Build.Step.Compile,
+) void {
+    const fuzz_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{"fuzz "};
+    const engine_fuzz = b.addTest(.{
+        .root_module = test_module,
+        .use_llvm = use_llvm,
+        .filters = fuzz_filters,
+        .zig_lib_dir = zig_lib_dir,
+    });
+    const run_engine_fuzz = b.addRunArtifact(engine_fuzz);
+    b.step("fuzz", "Run engine fuzz tests (pass --fuzz=N for coverage-guided fuzzing)").dependOn(&run_engine_fuzz.step);
+
+    const fuzz_packages = b.step("fuzz-packages", "Run pure-Zig package fuzz tests (pass --fuzz=N for coverage-guided fuzzing)");
+    for (package_fuzz_targets) |pkg_test| {
+        const fuzz_bin = b.addTest(.{
+            .root_module = pkg_test.root_module,
+            .filters = fuzz_filters,
+        });
+        fuzz_packages.dependOn(&b.addRunArtifact(fuzz_bin).step);
+    }
+}

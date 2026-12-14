@@ -2,11 +2,14 @@ PAWL ?= pawl
 CHECKS ?=
 PLATFORMS ?=
 
-.PHONY: check format benchmark-interop bench-diff harmony-har-local
+.PHONY: check format fast benchmark-interop bench-diff harmony-har-local
 
 # Each pawl dimension runs a hard check; no generated baseline is needed.
 check:
 	@$(PAWL) measure $(if $(CHECKS),--only "$(CHECKS)")
+
+fast:
+	@bash scripts/quality/fast-check.sh $(if $(BASE),--base "$(BASE)") $(if $(FULL),--full)
 
 format:
 	bash scripts/quality/format.sh $(PLATFORMS)
