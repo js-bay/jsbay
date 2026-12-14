@@ -99,26 +99,31 @@ jobs:
                 run_apple=true
                 run_node_windows=true
                 ;;
-              src/backend/jsc*|devtools/jsc-inspector-bridge/*)
+              src/backend/jsc*|devtools/jsc-inspector-bridge/*|tests/apple_sync_module_consumer.m)
                 run_core=true
                 run_apple=true
                 ;;
-              src/*|libs/*|sdk/harmony/*|sdk/node/*|tests/harmony-sdk/*|tests/node-sdk/*|tests/c_*|tests/bytecode_*|tests/value_*|tests/async_*|tests/host_wake_*|tests/native_*|tests/inspector/*|tests/zig-consumer/*|tests/qjs-regression/*|tests/test262*|tests/quickjs_ng_*|tests/debugger_*|tests/process-isolation/*|vendor/quickjs*|tools/*)
+              tests/android-sdk/*|tests/apple-sdk/*|tests/ci/*|tests/objc_benchmark_failure_contract.sh)
+                ;;
+              src/*|libs/*|sdk/harmony/*|sdk/node/*|sdk/dotnet/*|tests/*|vendor/quickjs*|tools/*)
                 run_core=true
                 ;;
             esac
 
             case "$path" in
-              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
+              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/c_consumer.c|tests/zig-consumer/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
                 run_node_windows=true
                 ;;
             esac
 
             case "$path" in
-              sdk/android/*|tests/android-sdk/*|build-android*|tools/src/r8*|tools/src/maven*)
+              sdk/android/*|tests/android-sdk/*|tests/ci/android-smoke-builder-test.sh|build-android*|tools/src/r8*|tools/src/maven*)
                 run_android=true
                 ;;
-              sdk/apple/*|tests/apple-sdk/*|build-apple*)
+            esac
+
+            case "$path" in
+              sdk/apple/*|tests/apple-sdk/*|tests/apple_sync_module_consumer.m|tests/objc_benchmark_failure_contract.sh|tests/android-sdk/ubsan-jvm-signal-test.sh|build-apple*)
                 run_apple=true
                 ;;
             esac
@@ -152,7 +157,6 @@ jobs:
           submodules: false
 
       - name: Initialize required JavaScript engine sources
-        if: needs.scope.outputs.docs_only != 'true'
         run: git submodule update --init --depth 1 -- vendor/quickjs vendor/quickjs-ng
 
       - name: Setup Zig
