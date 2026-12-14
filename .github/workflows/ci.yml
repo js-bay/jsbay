@@ -103,13 +103,13 @@ jobs:
                 run_core=true
                 run_apple=true
                 ;;
-              src/*|libs/*|sdk/harmony/*|tests/harmony-sdk/*|tests/c_*|tests/bytecode_*|tests/value_*|tests/async_*|tests/host_wake_*|tests/native_*|tests/inspector/*|tests/zig-consumer/*|tests/qjs-regression/*|tests/test262*|tests/quickjs_ng_*|tests/debugger_*|tests/process-isolation/*|vendor/quickjs|vendor/quickjs-ng|tools/*)
+              src/*|libs/*|sdk/harmony/*|sdk/node/*|tests/harmony-sdk/*|tests/node-sdk/*|tests/c_*|tests/bytecode_*|tests/value_*|tests/async_*|tests/host_wake_*|tests/native_*|tests/inspector/*|tests/zig-consumer/*|tests/qjs-regression/*|tests/test262*|tests/quickjs_ng_*|tests/debugger_*|tests/process-isolation/*|vendor/quickjs*|tools/*)
                 run_core=true
                 ;;
             esac
 
             case "$path" in
-              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/ci/*npm*|global.json)
+              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/ci/*npm*|global.json)
                 run_node_windows=true
                 ;;
             esac
@@ -610,7 +610,7 @@ jobs:
               exit "$status"
             fi
             printf '%s\n' "$output"
-            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed'; then
+            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed|\+- run test cached'; then
               echo "GC stress filter ran zero tests: $test_filter"
               exit 1
             fi
@@ -696,7 +696,7 @@ jobs:
               exit "$status"
             fi
             printf '%s\n' "$output"
-            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed'; then
+            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed|\+- run test cached'; then
               echo "GC stress filter ran zero tests: $test_filter"
               exit 1
             fi

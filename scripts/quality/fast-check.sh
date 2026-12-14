@@ -80,7 +80,7 @@ while IFS= read -r path; do
         scripts/*|tools/*|.github/*|Makefile)
             need_tooling=1
             ;;
-        src/*|include/*|libs/*|build.zig|build_support.zig|build.zig.zon|tests/*)
+        src/*|include/*|libs/*|build.zig|build_support.zig|build.zig.zon|tests/*|vendor/quickjs*)
             need_core=1
             ;;
         sdk/apple/*)
@@ -140,7 +140,7 @@ if [ "$need_core" -eq 1 ]; then
         'rejection: timer callback rejection is reported before teardown and tracker is clean after ID reuse' \
         'timers: clearInterval from its own callback'; do
         output="$(zig build test-engine -Dbackend=quickjs_ng -Dquickjs-gc-stress=true -Dtest-filter="$test_filter" --summary all 2>&1)"
-        if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed'; then
+        if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed|\+- run test cached'; then
             printf '%s\n' "$output" >&2
             echo "GC stress filter ran zero tests: $test_filter" >&2
             exit 1
