@@ -76,7 +76,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$backend" in
-  quickjs_ng|quickjs|jsc|escargot|hermes) ;;
+  quickjs_ng|quickjs|jsc) ;;
+  escargot|hermes)
+    echo "unsupported backend for bench-diff (requires a revision-matched native install prefix): $backend" >&2
+    exit 64
+    ;;
   *) echo "unsupported backend: $backend" >&2; exit 64 ;;
 esac
 
@@ -148,14 +152,9 @@ init_submodule_dir() {
   [ -n "$expected_rev" ] || return 0
 
   local source_dir="$root/$sub"
-  local current_rev=''
-  if [ -d "$source_dir" ]; then
-    current_rev=$(git -C "$source_dir" rev-parse HEAD 2>/dev/null || true)
-  fi
-
-  if [ -n "$current_rev" ] && [ "$current_rev" = "$expected_rev" ]; then
+  if [ -d "$source_dir" ] && git -C "$source_dir" cat-file -e "${expected_rev}^{commit}" 2>/dev/null; then
     mkdir -p "$target_tree/$sub"
-    tar -C "$source_dir" --exclude=.git -cf - . | tar -C "$target_tree/$sub" -xf -
+    git -C "$source_dir" archive --format=tar "$expected_rev" | tar -C "$target_tree/$sub" -xf -
     return 0
   fi
 

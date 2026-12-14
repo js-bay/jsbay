@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -285,6 +285,107 @@ test('bench-diff.sh rejects invalid arguments and supports --help', () => {
   const badSamples = spawnSync('bash', [benchDiffScript, '--samples', '0'], { encoding: 'utf8' });
   assert.equal(badSamples.status, 64);
 
+  for (const unsupported of ['escargot', 'hermes']) {
+    const unsupportedRun = spawnSync('bash', [benchDiffScript, '--backend', unsupported], { encoding: 'utf8' });
+    assert.equal(unsupportedRun.status, 64);
+    assert.match(unsupportedRun.stderr, /unsupported backend/);
+  }
+
   const badCompare = spawnSync(process.execPath, [compareScript], { encoding: 'utf8' });
   assert.equal(badCompare.status, 2);
+});
+
+test('bench-diff.sh populates base worktree from committed submodule tree even with dirty local edits', () => {
+  withTempDir(dir => {
+    const subOrigin = join(dir, 'quickjs-origin');
+    const mainRepo = join(dir, 'main-repo');
+    const fakeBin = join(dir, 'bin');
+    const captureFile = join(dir, 'captured.txt');
+
+    mkdirSync(subOrigin, { recursive: true });
+    mkdirSync(join(mainRepo, 'scripts'), { recursive: true });
+    mkdirSync(join(mainRepo, 'bench', 'baselines'), { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+
+    const runGit = (cwd, args) => {
+      const res = spawnSync('git', ['-C', cwd, ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Bench Test',
+          GIT_AUTHOR_EMAIL: 'bench@example.invalid',
+          GIT_COMMITTER_NAME: 'Bench Test',
+          GIT_COMMITTER_EMAIL: 'bench@example.invalid',
+        },
+      });
+      assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+      return res.stdout.trim();
+    };
+
+    runGit(subOrigin, ['init', '-b', 'main']);
+    writeFileSync(join(subOrigin, 'engine.txt'), 'committed-base\n');
+    runGit(subOrigin, ['add', 'engine.txt']);
+    runGit(subOrigin, ['commit', '-m', 'init submodule']);
+
+    runGit(mainRepo, ['init', '-b', 'main']);
+    writeFileSync(join(mainRepo, 'scripts', 'bench-diff.sh'), readFileSync(benchDiffScript, 'utf8'));
+    writeFileSync(join(mainRepo, 'scripts', 'bench-diff-compare.mjs'), readFileSync(compareScript, 'utf8'));
+    runGit(mainRepo, ['add', 'scripts/bench-diff.sh', 'scripts/bench-diff-compare.mjs']);
+    runGit(mainRepo, ['commit', '-m', 'add bench-diff scripts']);
+
+    const addSub = spawnSync('git', ['-C', mainRepo, '-c', 'protocol.file.allow=always', 'submodule', 'add', subOrigin, 'vendor/quickjs'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Bench Test',
+        GIT_AUTHOR_EMAIL: 'bench@example.invalid',
+        GIT_COMMITTER_NAME: 'Bench Test',
+        GIT_COMMITTER_EMAIL: 'bench@example.invalid',
+      },
+    });
+    assert.equal(addSub.status, 0, addSub.stderr);
+    runGit(mainRepo, ['commit', '-m', 'pin quickjs submodule']);
+
+    // Dirty the submodule working tree at the same pinned commit; base worktree must stay clean.
+    writeFileSync(join(mainRepo, 'vendor', 'quickjs', 'engine.txt'), 'dirty-head\n');
+    writeFileSync(join(mainRepo, 'vendor', 'quickjs', 'untracked.txt'), 'local-only\n');
+
+    const fakeZig = join(fakeBin, 'zig');
+    writeFileSync(
+      fakeZig,
+      `#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = "--help" ]; then
+    exit 0
+  fi
+done
+state=$(cat vendor/quickjs/engine.txt)
+untracked=no
+if [ -e vendor/quickjs/untracked.txt ]; then untracked=yes; fi
+printf '%s|%s|%s\\n' "$(pwd -P)" "$state" "$untracked" >> ${JSON.stringify(captureFile)}
+if [ "$state" = "dirty-head" ]; then
+  printf '{"name":"eval_throughput","backend":"quickjs_ng","iters":1000,"elapsed_ns":100000,"ops_per_sec":10000000,"ns_per_op":100}\\n'
+else
+  printf '{"name":"eval_throughput","backend":"quickjs_ng","iters":1000,"elapsed_ns":100000,"ops_per_sec":10000000,"ns_per_op":100}\\n'
+fi
+`,
+    );
+    chmodSync(fakeZig, 0o755);
+
+    const run = spawnSync(
+      'bash',
+      [join(mainRepo, 'scripts', 'bench-diff.sh'), '--base', 'main', '--samples', '1', '--no-auto-baseline'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, ZIG: fakeZig, TMPDIR: dir },
+      },
+    );
+    assert.equal(run.status, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
+
+    const lines = readFileSync(captureFile, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /\|committed-base\|no$/);
+    assert.match(lines[1], /\|dirty-head\|yes$/);
+  });
 });
