@@ -82,6 +82,8 @@ comptime {
     _ = @import("atoms_tests.zig");
     _ = @import("errors_tests.zig");
     _ = @import("bytecode_tests.zig");
+    _ = @import("fuzz_tests.zig");
+    _ = @import("boundary_regressions_tests.zig");
     // Disk cache: Hermes .hbc + fingerprint store; Escargot has no bytecode blob — keep gated.
     if (build_options.bytecode_cache and (!spike or backend.isHermesBackend(backend.active_backend))) {
         _ = @import("cache_tests.zig");

@@ -3,6 +3,7 @@ const commonjs = @import("root.zig");
 comptime {
     _ = @import("loader.zig");
     _ = @import("registry.zig");
+    _ = @import("fuzz_tests.zig");
 }
 
 test "public package exposes loader identity and registry without a VM" {

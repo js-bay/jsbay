@@ -261,7 +261,7 @@ pub const NativeArgs = struct {
         const prop = ActiveEngine.getPropertyVal(self._ctx, val, "size") orelse return null;
         defer ActiveEngine.freeValue(self._ctx, prop);
         const d = ActiveEngine.toFloat64(self._ctx, prop) orelse return null;
-        if (!std.math.isFinite(d) or d < 0) return null;
+        if (!std.math.isFinite(d) or d < 0 or d > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return null;
         return @intFromFloat(d);
     }
 
