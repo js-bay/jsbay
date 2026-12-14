@@ -5,11 +5,19 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 runner=${1:-${RUNNER:-c_abi}}
 backend=${BACKEND:-quickjs_ng}
+samples=${SAMPLES:-1}
 case "$runner" in
   c_abi|csharp|jvm_kotlin|jvm_java|swift|objc|harmony_host_napi|harmony_arkts_check|harmony_typescript_check) ;;
   *) echo "unsupported benchmark runner: $runner" >&2; exit 64 ;;
 esac
 case "$backend" in quickjs|quickjs_ng|jsc) ;; *) echo "unsupported backend: $backend" >&2; exit 64 ;; esac
+case "$samples" in
+  ''|*[!0-9]*) echo "SAMPLES must be a positive integer: $samples" >&2; exit 64 ;;
+esac
+if [ "$samples" -lt 1 ]; then
+  echo "SAMPLES must be at least 1: $samples" >&2
+  exit 64
+fi
 command -v jq >/dev/null
 
 one_line() {
@@ -37,7 +45,7 @@ case "$runner" in
   c_abi)
     zig build --prefix "$prefix" -Dlibrary-only=true -Dshared=false "-Dbackend=$backend" -Doptimize=ReleaseFast >&2
     cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I"$root/include" "$root/bench/interop/c_abi.c" "$prefix/lib/libjsbay.a" "${link_flags[@]}" -o "$work/c-abi" >&2
-    measurements=$("$work/c-abi")
+    measure_cmd=("$work/c-abi")
     language=c_abi; runtime=native-c
     runtime_toolchain=''
     source_roots=("$root/bench/interop/c_abi.c" "$root/include/jsbay.h")
@@ -52,13 +60,13 @@ case "$runner" in
     export DYLD_LIBRARY_PATH="$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
     "$dotnet_bin" build "$root/bench/interop/csharp/InteropBench.csproj" --configuration Release --output "$work/csharp" \
       -p:BaseIntermediateOutputPath="$work/csharp-obj/" >&2
-    measurements=$("$dotnet_bin" "$work/csharp/InteropBench.dll")
+    measure_cmd=("$dotnet_bin" "$work/csharp/InteropBench.dll")
     language=csharp; runtime=.NET
     runtime_toolchain=".NET $(one_line "$("$dotnet_bin" --version)")"
     source_roots=("$root/bench/interop/csharp" "$root/sdk/dotnet/JsBay" "$root/include/jsbay.h")
     ;;
   jvm_kotlin|jvm_java)
-    measurements=$(bash "$root/bench/interop/run-jvm.sh" "$runner" "$backend")
+    measure_cmd=(bash "$root/bench/interop/run-jvm.sh" "$runner" "$backend")
     language=$runner
     if [ "$runner" = jvm_kotlin ]; then runtime='JVM Kotlin'; else runtime='JVM Java'; fi
     jvm_home=${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}
@@ -70,19 +78,19 @@ case "$runner" in
     source_roots=("$root/bench/interop/jvm" "$root/bench/interop/run-jvm.sh" "$root/sdk/android/jsbay/src/main" "$root/tests/android-sdk/android/os" "$root/include/jsbay.h")
     ;;
   swift)
-    measurements=$(bash "$root/bench/interop/run-apple.sh" swift "$backend")
+    measure_cmd=(bash "$root/bench/interop/run-apple.sh" swift "$backend")
     language=swift; runtime=Swift
     runtime_toolchain="$(one_line "$(xcrun --sdk macosx swiftc --version)")"
     source_roots=("$root/bench/interop/apple/SwiftInteropBench.swift" "$root/bench/interop/run-apple.sh" "$root/sdk/apple/Sources/JsBaySDK" "$root/include/jsbay.h")
     ;;
   objc)
-    measurements=$(bash "$root/bench/interop/run-apple.sh" objc "$backend")
+    measure_cmd=(bash "$root/bench/interop/run-apple.sh" objc "$backend")
     language=objective-c; runtime=Objective-C
     runtime_toolchain="$(one_line "$(xcrun --sdk macosx clang --version)")"
     source_roots=("$root/bench/interop/apple/ObjectiveCInteropBench.m" "$root/bench/interop/run-apple.sh" "$root/sdk/apple/Sources/JsBayObjC" "$root/include/jsbay.h")
     ;;
   harmony_host_napi)
-    measurements=$(bash "$root/bench/interop/run-harmony.sh" harmony_host_napi "$backend")
+    measure_cmd=(bash "$root/bench/interop/run-harmony.sh" harmony_host_napi "$backend")
     language=harmony_host_napi; runtime='OpenHarmony N-API host'
     harmony_node=${NODE_BIN:-node}
     harmony_tsc=$(resolve_harmony_tsc)
@@ -95,12 +103,25 @@ case "$runner" in
     ;;
 esac
 
-case "$measurements" in *$'\n'*) echo "benchmark runner emitted more than one output line" >&2; exit 65 ;; esac
-read -r eval callback text_json buffer lifecycle <<<"$measurements"
-for measurement in "$eval" "$callback" "$text_json" "$buffer" "$lifecycle"; do
-  case "$measurement" in ''|*[!0-9]*) echo "benchmark runner emitted malformed measurements" >&2; exit 65 ;; esac
-  [ "$measurement" -gt 0 ] || { echo "benchmark runner emitted non-positive measurement" >&2; exit 65; }
+: >"$work/samples.txt"
+sample=1
+while [ "$sample" -le "$samples" ]; do
+  measurements=$("${measure_cmd[@]}")
+  case "$measurements" in *$'\n'*) echo "benchmark runner emitted more than one output line" >&2; exit 65 ;; esac
+  read -r sample_eval sample_callback sample_text_json sample_buffer sample_lifecycle <<<"$measurements"
+  for measurement in "$sample_eval" "$sample_callback" "$sample_text_json" "$sample_buffer" "$sample_lifecycle"; do
+    case "$measurement" in ''|*[!0-9]*) echo "benchmark runner emitted malformed measurements" >&2; exit 65 ;; esac
+    [ "$measurement" -gt 0 ] || { echo "benchmark runner emitted non-positive measurement" >&2; exit 65; }
+  done
+  printf '%s %s %s %s %s\n' "$sample_eval" "$sample_callback" "$sample_text_json" "$sample_buffer" "$sample_lifecycle" >>"$work/samples.txt"
+  sample=$((sample + 1))
 done
+
+if [ "$samples" -eq 1 ]; then
+  read -r eval callback text_json buffer lifecycle <"$work/samples.txt"
+else
+  read -r eval callback text_json buffer lifecycle <<<"$(jq -R 'split(" ") | map(tonumber)' "$work/samples.txt" | jq -crs 'def median: sort | if (length % 2) == 1 then .[(length - 1) / 2] else (.[length / 2 - 1] + .[length / 2]) / 2 end; [(map(.[0]) | median), (map(.[1]) | median), (map(.[2]) | median), (map(.[3]) | median), (map(.[4]) | median)] | map(tostring) | join(" ")')"
+fi
 
 source_hash=$({
   printf '%s\n' build.zig build.zig.zon bench/interop/run.sh
@@ -125,5 +146,5 @@ cc_version=$(cc --version 2>/dev/null || true); cc_version=${cc_version%%$'\n'*}
 toolchain="zig $(zig version); C compiler $cc_version${runtime_toolchain:+; $runtime_toolchain}"
 jq -cn \
   --arg backend "$backend" --arg runner "$runner" --arg language "$language" --arg runtime "$runtime" --arg engine "$source_hash" --arg os "$os" --arg arch "$arch" --arg cpu "$cpu" --arg toolchain "$toolchain" \
-  --argjson eval "$eval" --argjson callback "$callback" --argjson text_json "$text_json" --argjson buffer "$buffer" --argjson lifecycle "$lifecycle" \
-  '{schema_version:1,suite:"js-bay-public-interop",language:$language,runner_kind:$runner,runtime:$runtime,backend:$backend,optimize:"ReleaseFast",engine_version:$engine,sdk_version:$engine,os:$os,arch:$arch,cpu_model:$cpu,device:"host",toolchain:$toolchain,warmup_iterations:100,measured_iterations:1000,payload_bytes:4096,operations:[{name:"eval_compute",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$eval,operations:1000,ns_per_op:($eval/1000)},{name:"host_callback",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$callback,operations:1000,ns_per_op:($callback/1000)},{name:"text_json",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$text_json,operations:1000,ns_per_op:($text_json/1000)},{name:"buffer_copy",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$buffer,operations:1000,ns_per_op:($buffer/1000)},{name:"lifecycle",status:"ok",warmup_iterations:100,measured_iterations:100,elapsed_ns:$lifecycle,operations:100,ns_per_op:($lifecycle/100),notes:"Lifecycle uses 100 measured create/evaluate/destroy iterations."}]}'
+  --argjson samples "$samples" --argjson eval "$eval" --argjson callback "$callback" --argjson text_json "$text_json" --argjson buffer "$buffer" --argjson lifecycle "$lifecycle" \
+  '{schema_version:1,suite:"js-bay-public-interop",language:$language,runner_kind:$runner,runtime:$runtime,backend:$backend,optimize:"ReleaseFast",engine_version:$engine,sdk_version:$engine,os:$os,arch:$arch,cpu_model:$cpu,device:"host",toolchain:$toolchain,warmup_iterations:100,measured_iterations:1000,payload_bytes:4096,operations:[{name:"eval_compute",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$eval,operations:1000,ns_per_op:($eval/1000)},{name:"host_callback",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$callback,operations:1000,ns_per_op:($callback/1000)},{name:"text_json",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$text_json,operations:1000,ns_per_op:($text_json/1000)},{name:"buffer_copy",status:"ok",warmup_iterations:100,measured_iterations:1000,elapsed_ns:$buffer,operations:1000,ns_per_op:($buffer/1000)},{name:"lifecycle",status:"ok",warmup_iterations:100,measured_iterations:100,elapsed_ns:$lifecycle,operations:100,ns_per_op:($lifecycle/100),notes:"Lifecycle uses 100 measured create/evaluate/destroy iterations."}]} + (if $samples > 1 then {samples:$samples} else {} end)'
