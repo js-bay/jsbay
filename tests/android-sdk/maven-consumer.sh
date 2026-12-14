@@ -106,6 +106,7 @@ import org.gradle.authentication.http.BasicAuthentication
 pluginManagement {
     repositories {
         google()
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -133,6 +134,7 @@ dependencyResolutionManagement {
             }
         }
         google()
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
         mavenCentral()
     }
 }

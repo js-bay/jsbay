@@ -88,7 +88,11 @@ function removeKcovBranchPlaceholders(xml) {
     const attrs = attributes(rawAttributes)
     for (const [key, value] of Object.entries(attrs)) {
       if (!branchAttributes.has(key)) continue
-      if (key === 'branches-valid' || value !== '1.0') {
+      const isZeroPlaceholder =
+        (key === 'branches-valid' && value === '0') ||
+        (key === 'branches-covered' && (value === '0' || value === '1.0')) ||
+        ((key === 'branch-rate' || key === 'branches-rate') && value === '1.0')
+      if (!isZeroPlaceholder) {
         throw new Error(`Cobertura contains branch data that cannot be filtered: ${name} ${key}=${value}`)
       }
     }
