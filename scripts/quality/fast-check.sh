@@ -139,7 +139,7 @@ if [ "$need_core" -eq 1 ]; then
         'finalizer contract: deferred finalizer runs off the finalizer stack and can eval' \
         'rejection: timer callback rejection is reported before teardown and tracker is clean after ID reuse' \
         'timers: clearInterval from its own callback'; do
-        output="$(zig build test-engine -Dbackend=quickjs_ng -Dquickjs-gc-stress=true -Dtest-filter="$test_filter" --summary none 2>&1)"
+        output="$(zig build test-engine -Dbackend=quickjs_ng -Dquickjs-gc-stress=true -Dtest-filter="$test_filter" --summary all 2>&1)"
         if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed'; then
             printf '%s\n' "$output" >&2
             echo "GC stress filter ran zero tests: $test_filter" >&2

@@ -25,14 +25,23 @@ test('fails closed when Cobertura contains method-level totals that cannot be re
 })
 
 test('removes kcov placeholder branch attributes without presenting them as branch coverage', () => {
-  const placeholders = xml
+  const placeholdersV43 = xml
     .replace('<coverage ', '<coverage branch-rate="1.0" branches-covered="1.0" branches-rate="1.0" ')
     .replace('<package ', '<package branch-rate="1.0" ')
     .replace('<class ', '<class branch-rate="1.0" ')
-  const result = filterCoberturaInlineTests(placeholders, new Map([
+  const resultV43 = filterCoberturaInlineTests(placeholdersV43, new Map([
     ['bytecode_cache/src/root.zig', new Set([3])],
   ]))
-  assert.doesNotMatch(result, /branch-rate|branches-covered|branches-rate|branches-valid/)
+  assert.doesNotMatch(resultV43, /branch-rate|branches-covered|branches-rate|branches-valid/)
+
+  const placeholdersV44 = xml
+    .replace('<coverage ', '<coverage branch-rate="1.0" branches-covered="0" branches-valid="0" ')
+    .replace('<package ', '<package branch-rate="1.0" ')
+    .replace('<class ', '<class branch-rate="1.0" ')
+  const resultV44 = filterCoberturaInlineTests(placeholdersV44, new Map([
+    ['bytecode_cache/src/root.zig', new Set([3])],
+  ]))
+  assert.doesNotMatch(resultV44, /branch-rate|branches-covered|branches-rate|branches-valid/)
 })
 
 test('fails closed when Cobertura reports real branch data', () => {

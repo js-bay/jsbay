@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -102,7 +103,7 @@ jobs:
                 run_core=true
                 run_apple=true
                 ;;
-              src/*|libs/*|tests/c_*|tests/bytecode_*|tests/value_*|tests/async_*|tests/host_wake_*|tests/native_*|tests/inspector/*|tests/zig-consumer/*|tests/qjs-regression/*|tests/test262*|tests/quickjs_ng_*|tests/debugger_*|tests/process-isolation/*|vendor/quickjs|vendor/quickjs-ng|tools/*)
+              src/*|libs/*|sdk/harmony/*|tests/harmony-sdk/*|tests/c_*|tests/bytecode_*|tests/value_*|tests/async_*|tests/host_wake_*|tests/native_*|tests/inspector/*|tests/zig-consumer/*|tests/qjs-regression/*|tests/test262*|tests/quickjs_ng_*|tests/debugger_*|tests/process-isolation/*|vendor/quickjs|vendor/quickjs-ng|tools/*)
                 run_core=true
                 ;;
             esac
@@ -1078,7 +1079,7 @@ jobs:
             ${{ runner.temp }}/gradle-8.7
             ${{ runner.temp }}/gradle-8.9
             ~/.gradle/caches
-          key: android-gradle-8.7-8.9-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('sdk/android/gradle.properties', 'sdk/android/build.gradle.kts', 'sdk/android/jsbay/build.gradle.kts') }}
+          key: android-gradle-8.7-8.9-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('sdk/android/settings.gradle.kts', 'sdk/android/build.gradle.kts', 'sdk/android/jsbay/build.gradle.kts') }}
           restore-keys: |
             android-gradle-8.7-8.9-${{ runner.os }}-${{ runner.arch }}-
 
