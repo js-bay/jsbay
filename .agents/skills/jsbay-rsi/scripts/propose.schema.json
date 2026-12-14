@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bounded workflow instruction proposal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "candidate_instructions",
+    "hypothesis",
+    "prediction"
+  ],
+  "properties": {
+    "candidate_instructions": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hypothesis": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prediction": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}
