@@ -109,7 +109,7 @@ jobs:
             esac
 
             case "$path" in
-              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/ci/*npm*|global.json)
+              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
                 run_node_windows=true
                 ;;
             esac
@@ -248,6 +248,7 @@ jobs:
           bash tests/ci/dotnet-windows-target-test.sh
           bash tests/android-sdk/maven-consumer-auth-test.sh
           node --test tests/ci/github-release-test.mjs tests/ci/npm-visibility-test.mjs tests/ci/node-windows-npm-workflow-test.mjs tests/ci/published-windows-package-test.mjs
+          node tests/node-sdk/npm_publish_test.mjs
 
       - name: Check generated CDP protocols
         if: needs.scope.outputs.docs_only != 'true'
