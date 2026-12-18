@@ -1,0 +1,121 @@
+//! Runtime and context lifecycle, evaluation, and GC/heap helpers for the OpenHarmony JSVM backend.
+
+const std = @import("std");
+const types = @import("../../types.zig");
+const c_api = @import("c_api.zig");
+
+pub const Runtime = ?*c_api.Runtime;
+pub const Context = ?*c_api.Context;
+
+pub fn allocCStruct(comptime T: type) ?*T {
+    comptime {
+        if (@alignOf(T) > @alignOf(std.c.max_align_t)) {
+            @compileError("struct alignment exceeds malloc guarantee");
+        }
+    }
+    const raw = std.c.malloc(@sizeOf(T)) orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+pub fn destroyCStruct(comptime T: type, ptr: *T) void {
+    std.c.free(@ptrCast(ptr));
+}
+
+pub fn allocCSlice(comptime Elem: type, count: usize) ?[]Elem {
+    comptime {
+        if (@alignOf(Elem) > @alignOf(std.c.max_align_t)) {
+            @compileError("element alignment exceeds malloc guarantee");
+        }
+    }
+    if (count == 0) return &.{};
+    const bytes = std.math.mul(usize, @sizeOf(Elem), count) catch return null;
+    const raw = std.c.malloc(bytes) orelse return null;
+    const typed: [*]Elem = @ptrCast(@alignCast(raw));
+    return typed[0..count];
+}
+
+pub fn freeCSlice(comptime Elem: type, slice: []const Elem) void {
+    if (slice.len == 0) return;
+    std.c.free(@ptrCast(@constCast(slice.ptr)));
+}
+
+pub fn dupeCBytes(bytes: []const u8) ?[]u8 {
+    if (bytes.len == 0) return "";
+    const raw = std.c.malloc(bytes.len) orelse return null;
+    const dst: [*]u8 = @ptrCast(raw);
+    @memcpy(dst[0..bytes.len], bytes);
+    return dst[0..bytes.len];
+}
+
+/// Adopt a NUL-terminated malloc buffer returned from jsvm_bridge.c into a Zig slice whose ownership follows standard heap-free rules. Zero-length allocations are freed immediately and replaced with an empty literal because Allocator.free treats zero-length slices as no-ops.
+pub fn takeOwnedMallocBytes(ptr_opt: ?[*]u8, len: usize) ?[]u8 {
+    const p = ptr_opt orelse return null;
+    if (len == 0) {
+        c_api.jsvm_free_bytes(@ptrCast(p));
+        return "";
+    }
+    return p[0..len];
+}
+
+pub fn newRuntime() Runtime {
+    return newRuntimeWithMaxHeap(0);
+}
+
+pub fn newRuntimeWithMaxHeap(max_heap_bytes: usize) Runtime {
+    return c_api.jsvm_runtime_new(@intCast(max_heap_bytes));
+}
+
+pub fn setMaxStackSize(_: Runtime, _: usize) void {}
+
+pub fn newContext(rt: Runtime) Context {
+    return c_api.jsvm_context_new(rt);
+}
+
+pub fn freeContext(ctx: Context) void {
+    c_api.jsvm_context_free(ctx);
+}
+
+pub fn freeRuntime(rt: Runtime) void {
+    c_api.jsvm_runtime_free(rt);
+}
+
+pub fn runGc(rt: Runtime) void {
+    c_api.jsvm_runtime_gc(rt);
+}
+
+pub fn heapStats(rt: Runtime) ?struct { used: u64, total: u64 } {
+    if (rt == null) return null;
+    var used: u64 = 0;
+    var total: u64 = 0;
+    c_api.jsvm_runtime_heap_stats(rt, &used, &total);
+    return .{ .used = used, .total = total };
+}
+
+fn evalImpl(ctx: Context, source: []const u8, filename: []const u8, stringify_result: bool) types.EvalResult {
+    if (ctx == null) return .{ .result = null, .err = "Out of memory", .err_is_heap = false };
+    const src_ptr: [*]const u8 = if (source.len > 0) source.ptr else @as([*]const u8, @ptrCast(""));
+    const fname_ptr: [*]const u8 = if (filename.len > 0) filename.ptr else @as([*]const u8, @ptrCast(""));
+    const r = c_api.jsvm_eval(ctx, src_ptr, source.len, fname_ptr, filename.len, stringify_result);
+    if (r.err != null) {
+        if (r.result) |res| c_api.jsvm_free_bytes(@ptrCast(res));
+        if (r.err_len == 0) {
+            c_api.jsvm_free_bytes(@ptrCast(r.err));
+            return .{ .result = null, .err = "JavaScript error", .err_is_heap = false };
+        }
+        return .{ .result = null, .err = r.err.?[0..r.err_len], .err_is_heap = true };
+    }
+    const result = takeOwnedMallocBytes(r.result, r.result_len);
+    return .{ .result = result, .err = null, .err_is_heap = false };
+}
+
+pub fn eval(ctx: Context, source: []const u8, filename: []const u8) types.EvalResult {
+    return evalImpl(ctx, source, filename, true);
+}
+
+pub fn evalDiscardingResult(ctx: Context, source: []const u8, filename: []const u8) types.EvalResult {
+    return evalImpl(ctx, source, filename, false);
+}
+
+pub fn processPendingJobs(ctx: Context) void {
+    c_api.jsvm_process_pending_jobs(ctx);
+}

@@ -1350,7 +1350,7 @@ test "c_api: get_memory_usage and run_gc are owner-thread observability hooks" {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => try testing.expect(usage.obj_count > 0 or usage.malloc_size > 0),
         .jsc => {},
-        .escargot, .hermes => {},
+        .escargot, .hermes, .jsvm => {},
     }
 }
 
@@ -1387,6 +1387,7 @@ test "c_api: library_backend and capabilities match compile-time backend" {
         .jsc => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.jsc)), tag),
         .escargot => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.escargot)), tag),
         .hermes => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.hermes)), tag),
+        .jsvm => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.jsvm)), tag),
     }
 
     try std.testing.expect(!c_api.jsbay_library_capabilities(null));
@@ -1399,8 +1400,8 @@ test "c_api: library_backend and capabilities match compile-time backend" {
     try std.testing.expectEqual(backend.libraryCapabilityFlags(), caps.flags);
 
     const F = c_api.CapabilityFlags;
-    // Interrupt/deadline exist for QJS/JSC mid-script cancel; Escargot/Hermes refuse requestInterrupt so the bit stays clear.
-    if (backend.isSpikeBackend(backend.active_backend)) {
+    // Interrupt/deadline exist for QJS/JSC mid-script cancel; Escargot/Hermes/JSVM refuse requestInterrupt so the bit stays clear.
+    if (backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         try std.testing.expect((caps.flags & F.interrupt_deadline) == 0);
     } else {
         try std.testing.expect((caps.flags & F.interrupt_deadline) != 0);

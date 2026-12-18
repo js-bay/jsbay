@@ -107,6 +107,13 @@ pub const Deferred = struct {
                 c.hermes_promise_note_settled(ctx, self.promise, st, value);
             }
         }
+        if (comptime backend.active_backend == .jsvm) {
+            if (call_ok) {
+                const c = @import("../backend/jsvm/c_api.zig");
+                const st: c_int = if (slot == &self.resolve_fn) 1 else 2;
+                c.jsvm_promise_note_settled(ctx, self.promise, st, value);
+            }
+        }
 
         // Drain microtask queue so .then / .catch callbacks run synchronously.
         ActiveEngine.processPendingJobs(ctx);
@@ -136,6 +143,12 @@ pub const Deferred = struct {
             if (ctxFor(self.instance_id)) |ctx| {
                 const c = @import("../backend/hermes/c_api.zig");
                 c.hermes_promise_forget(ctx, self.promise);
+            }
+        }
+        if (comptime backend.active_backend == .jsvm) {
+            if (ctxFor(self.instance_id)) |ctx| {
+                const c = @import("../backend/jsvm/c_api.zig");
+                c.jsvm_promise_forget(ctx, self.promise);
             }
         }
         self.promise_keep.reset();
@@ -180,6 +193,7 @@ pub fn state(instance_id: i32, value: Local) ?PromiseState {
         .jsc => return jscPromiseState(value),
         .escargot => return escargotPromiseState(ctx, value),
         .hermes => return hermesPromiseState(ctx, value),
+        .jsvm => return jsvmPromiseState(ctx, value),
     }
 }
 
@@ -193,6 +207,7 @@ pub fn result(instance_id: i32, value: Local) ?Local {
         .jsc => return jscPromiseResult(ctx, value),
         .escargot => return escargotPromiseResult(ctx, value),
         .hermes => return hermesPromiseResult(ctx, value),
+        .jsvm => return jsvmPromiseResult(ctx, value),
     }
 }
 
@@ -230,6 +245,11 @@ pub fn setRejectionTracker(instance_id: i32, tracker: ?RejectionTracker, userdat
             const c = @import("../backend/hermes/c_api.zig");
             return c.hermes_set_rejection_tracker(ctx, instance_id, tracker, userdata);
         },
+        .jsvm => {
+            const ctx = ctxFor(instance_id) orelse return false;
+            const c = @import("../backend/jsvm/c_api.zig");
+            return c.jsvm_set_rejection_tracker(ctx, instance_id, tracker, userdata);
+        },
     }
 }
 
@@ -240,7 +260,7 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
         },
-        .jsc, .escargot, .hermes => return .unsupported,
+        .jsc, .escargot, .hermes, .jsvm => return .unsupported,
     }
 }
 
@@ -259,6 +279,7 @@ fn backendCreate(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
         .jsc => return jscCreate(instance_id, ctx),
         .escargot => return escargotCreate(instance_id, ctx),
         .hermes => return hermesCreate(instance_id, ctx),
+        .jsvm => return jsvmCreate(instance_id, ctx),
     }
 }
 
@@ -273,6 +294,10 @@ fn backendIsPromise(ctx: ActiveEngine.Context, value: Local) bool {
         .hermes => {
             const c = @import("../backend/hermes/c_api.zig");
             return c.hermes_is_promise(ctx, value);
+        },
+        .jsvm => {
+            const c = @import("../backend/jsvm/c_api.zig");
+            return c.jsvm_is_promise(ctx, value);
         },
     }
 }
@@ -537,4 +562,48 @@ fn hermesPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     const st = c.hermes_promise_state(ctx, value);
     if (st != 1 and st != 2) return null;
     return c.hermes_promise_result(ctx, value);
+}
+
+fn jsvmCreate(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
+    const c = @import("../backend/jsvm/c_api.zig");
+    var promise: c.Value = null;
+    var resolve: c.Value = null;
+    var reject: c.Value = null;
+    if (!c.jsvm_promise_create(ctx, &promise, &resolve, &reject)) return null;
+    var resolve_g = GlobalLocal.init(instance_id, resolve);
+    var reject_g = GlobalLocal.init(instance_id, reject);
+    var promise_keep = GlobalLocal.init(instance_id, promise);
+    ActiveEngine.freeValue(ctx, resolve);
+    ActiveEngine.freeValue(ctx, reject);
+    ActiveEngine.freeValue(ctx, promise);
+    if (resolve_g.isEmpty() or reject_g.isEmpty() or promise_keep.isEmpty()) {
+        resolve_g.reset();
+        reject_g.reset();
+        promise_keep.reset();
+        return null;
+    }
+    return Deferred{
+        .instance_id = instance_id,
+        .promise = promise,
+        .promise_keep = promise_keep,
+        .resolve_fn = resolve_g,
+        .reject_fn = reject_g,
+    };
+}
+
+fn jsvmPromiseState(ctx: ActiveEngine.Context, value: Local) ?PromiseState {
+    const c = @import("../backend/jsvm/c_api.zig");
+    return switch (c.jsvm_promise_state(ctx, value)) {
+        0 => .pending,
+        1 => .fulfilled,
+        2 => .rejected,
+        else => null,
+    };
+}
+
+fn jsvmPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
+    const c = @import("../backend/jsvm/c_api.zig");
+    const st = c.jsvm_promise_state(ctx, value);
+    if (st != 1 and st != 2) return null;
+    return c.jsvm_promise_result(ctx, value);
 }

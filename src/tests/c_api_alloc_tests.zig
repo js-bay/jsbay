@@ -71,7 +71,7 @@ test "c_api: instance capabilities follow the selected packed backend" {
         try testing.expectEqual(interrupt, (caps.flags & F.interrupt_deadline) != 0);
         try testing.expectEqual(primary and quickjs, (caps.flags & F.explicit_bytecode) != 0);
         try testing.expectEqual(primary and quickjs and build_options.bytecode_cache, (caps.flags & F.persistent_bytecode_cache) != 0);
-        try testing.expectEqual(primary and (backend.supportsDebugger(selected) or backend.isHermesBackend(selected)) and build_options.inspector, (caps.flags & F.cdp_source_debugger) != 0);
+        try testing.expectEqual(primary and (backend.supportsDebugger(selected) or backend.isHermesBackend(selected) or backend.isJsvmBackend(selected)) and build_options.inspector, (caps.flags & F.cdp_source_debugger) != 0);
         try testing.expectEqual(primary and selected == .jsc, (caps.flags & F.safari_web_inspector) != 0);
 
         const memory_limit_supported = c_api.jsbay_engine_set_memory_limit(id, 1024);
