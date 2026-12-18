@@ -1162,11 +1162,27 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
                    error:(NSError **)error {
     if (![self requireOpen:error])
         return nil;
-    NSData *sourceData, *filenameData, *directoryData, *versionData;
-    jsbay_utf8_t sourceUTF8, filenameUTF8, directoryUTF8, versionUTF8;
-    if (!JSBayUTF8(source, &sourceData, &sourceUTF8, error) ||
-        !JSBayUTF8(filename, &filenameData, &filenameUTF8, error))
+    NSData *sourceData;
+    jsbay_utf8_t sourceText;
+    if (!JSBayUTF8(source, &sourceData, &sourceText, error))
         return nil;
+    return [self evaluateUTF8Data:sourceData filename:filename cache:cache error:error];
+}
+- (JSBayValue *)evaluateUTF8Data:(NSData *)source
+                        filename:(NSString *)filename
+                           cache:(JSBayCacheOptions *)cache
+                           error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+    NSData *filenameData, *directoryData, *versionData;
+    jsbay_utf8_t sourceUTF8 = {sourceData.bytes, sourceData.length};
+    jsbay_utf8_t filenameUTF8, directoryUTF8, versionUTF8;
+    if (!sourceData || !JSBayUTF8(filename, &filenameData, &filenameUTF8, error)) {
+        if (!sourceData && error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return nil;
+    }
     uint64_t value = 0, exception = 0;
     BOOL hit = NO;
     jsbay_engine_evaluate_options_t options, *optionPtr = NULL;
@@ -1584,11 +1600,27 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
              error:(NSError **)error {
     if (![self requireOpenCrossThread:error])
         return NO;
-    NSData *sourceData, *filenameData;
-    jsbay_utf8_t sourceText, filenameText;
-    if (!JSBayUTF8(source, &sourceData, &sourceText, error) ||
-        !JSBayUTF8(filename, &filenameData, &filenameText, error))
+    NSData *sourceData;
+    jsbay_utf8_t sourceText;
+    if (!JSBayUTF8(source, &sourceData, &sourceText, error))
         return NO;
+    return [self postScriptUTF8Data:sourceData filename:filename completion:completion error:error];
+}
+- (BOOL)postScriptUTF8Data:(NSData *)source
+                  filename:(NSString *)filename
+                completion:(JSBaySubmissionCompletion)completion
+                     error:(NSError **)error {
+    if (![self requireOpenCrossThread:error])
+        return NO;
+    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+    NSData *filenameData;
+    jsbay_utf8_t sourceText = {sourceData.bytes, sourceData.length};
+    jsbay_utf8_t filenameText;
+    if (!sourceData || !JSBayUTF8(filename, &filenameData, &filenameText, error)) {
+        if (!sourceData && error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
     void *user =
         completion ? (void *)CFBridgingRetain([[JSBaySubmissionBinding alloc] init]) : NULL;
     if (completion)

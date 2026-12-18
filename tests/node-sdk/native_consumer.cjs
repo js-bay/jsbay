@@ -17,6 +17,51 @@ async function main() {
     finally { noTransportEngine.close() }
   }
   const engine = addon.Engine.create({ instanceId: 4111 })
+  for (const source of [Buffer.from('40+2'), new Uint8Array([255, 52, 48, 43, 50, 255]).subarray(1, 5), new DataView(new Uint8Array([255, 52, 48, 43, 50, 255]).buffer, 1, 4), new Uint8Array([52, 48, 43, 50]).buffer]) {
+    assert.equal(engine.evaluate(source), 42)
+    const value = engine.evaluateValue(source)
+    try { assert.equal(value.toNumber(), 42) } finally { value.close() }
+    assert.equal(await engine.evaluateAsync(source), 42)
+  }
+  for (const source of [new Uint8Array(0), new ArrayBuffer(0), new DataView(new ArrayBuffer(0))]) {
+    assert.equal(engine.evaluate(source), undefined)
+  }
+  for (const source of [Buffer.from([255]), Buffer.from([0xe2, 0x82])]) {
+    assert.throws(() => engine.evaluate(source))
+    assert.throws(() => engine.evaluateValue(source))
+    await assert.rejects(engine.evaluateAsync(source))
+    await assert.rejects(engine.postScript(source))
+  }
+  assert.throws(() => engine.evaluate(Buffer.from('40+2\0@')))
+  for (const Type of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]) {
+    const padded = new Uint8Array(24).fill(255)
+    padded.set(Buffer.from('40+2    '), 8)
+    const source = new Type(padded.buffer, 8, 8 / Type.BYTES_PER_ELEMENT)
+    assert.equal(engine.evaluate(source), 42, Type.name)
+  }
+  const shared = new Uint8Array(new SharedArrayBuffer(6))
+  shared.set([255, 52, 48, 43, 50, 255])
+  for (const source of [shared.subarray(1, 5), Buffer.from(shared.buffer, 1, 4), new DataView(shared.buffer, 1, 4)]) {
+    assert.equal(engine.evaluate(source), 42, 'shared view source')
+    const value = engine.value(source)
+    try { assert.deepEqual(new Uint8Array(value.copyBuffer()), new Uint8Array([52, 48, 43, 50])) } finally { value.close() }
+  }
+  const resizable = new ArrayBuffer(8, { maxByteLength: 16 })
+  const outOfBounds = new Uint8Array(resizable, 4, 4)
+  const outOfBoundsData = new DataView(resizable, 4, 4)
+  resizable.resize(2)
+  for (const source of [outOfBounds, outOfBoundsData]) {
+    assert.throws(() => engine.evaluate(source))
+    assert.throws(() => engine.postScript(source))
+  }
+  const detached = new ArrayBuffer(4)
+  const detachedView = new Uint8Array(detached)
+  structuredClone(detached, { transfer: [detached] })
+  for (const source of [detached, detachedView, {}, null]) {
+    assert.throws(() => engine.evaluate(source))
+    assert.throws(() => engine.postScript(source))
+  }
+
   try {
     engine.setExecutionTimeLimit(0)
     engine.setExecutionBudget(0)
