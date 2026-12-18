@@ -24,6 +24,10 @@ class Engine
         private val generation: Long
 
         @Volatile private var closed = false
+
+        @Volatile private var loopFailed = false
+
+        @Volatile private var turnStateFlags = 0
         private var loopBinding: Long = 0
         private val lifecycleLock = Any()
         private val callbackScopes = ArrayDeque<CallbackScope>()
@@ -33,12 +37,17 @@ class Engine
             val limits = options.limits
             val logHandler = options.logHandler
             val eventHandler = options.eventHandler
-            val created =
-                when {
-                    logHandler != null || eventHandler != null ->
-                        Native.createWithHandlers(id, logHandler, eventHandler)
-                    limits != null ->
-                        Native.createWithLimits(
+            if (logHandler != null || eventHandler != null) {
+                if (!Native.createWithHandlers(id, logHandler, eventHandler)) {
+                    throw JsBayException(Status.INVALID_ARGUMENT)
+                }
+                generation = Native.snapshotEngine(id)?.getOrNull(1)
+                    ?: run {
+                        Native.destroy(id)
+                        throw JsBayException(Status.INSTANCE_NOT_FOUND)
+                    }
+                if (limits != null) {
+                    if (!Native.setResourceLimits(
                             id,
                             limits.maxTimers,
                             limits.maxTsfnHandles,
@@ -46,30 +55,31 @@ class Engine
                             limits.maxPendingBytes,
                             limits.maxPendingTasks,
                         )
-                    else -> Native.create(id)
+                    ) {
+                        Native.destroy(id)
+                        throw JsBayException(Status.INVALID_ARGUMENT)
+                    }
                 }
-            if (!created) throw JsBayException(Status.INVALID_ARGUMENT)
-            generation = Native.snapshotEngine(id)?.getOrNull(1)
-                ?: run {
-                    Native.destroy(id)
-                    throw JsBayException(Status.INSTANCE_NOT_FOUND)
-                }
-            // Handlers path uses plain create under the hood; apply limits afterward when both are set.
-            if ((logHandler != null || eventHandler != null) && limits != null) {
-                if (!Native.setResourceLimits(
-                        id,
-                        limits.maxTimers,
-                        limits.maxTsfnHandles,
-                        limits.maxPendingCalls,
-                        limits.maxPendingBytes,
-                        limits.maxPendingTasks,
-                    )
-                ) {
-                    Native.destroy(id)
-                    throw JsBayException(Status.INVALID_ARGUMENT)
-                }
+            } else {
+                val createdGen =
+                    if (limits != null) {
+                        Native.createEx(
+                            id,
+                            limits.maxTimers,
+                            limits.maxTsfnHandles,
+                            limits.maxPendingCalls,
+                            limits.maxPendingBytes,
+                            limits.maxPendingTasks,
+                            true,
+                            options.synchronous,
+                        )
+                    } else {
+                        Native.createEx(id, 0L, 0L, 0L, 0L, 0L, false, options.synchronous)
+                    }
+                if (createdGen == 0L) throw JsBayException(Status.INVALID_ARGUMENT)
+                generation = createdGen
             }
-            if (LoopDriver.hasCurrentLooper()) {
+            if (!options.synchronous && LoopDriver.hasCurrentLooper()) {
                 if (LoopDriver.isCurrentMainLooper() && !options.allowMainLooperAttach) {
                     Native.destroy(id)
                     throw JsBayException(Status.INVALID_ARGUMENT)
@@ -89,7 +99,22 @@ class Engine
             }
             if (closed) throw JsBayException(Status.INSTANCE_NOT_FOUND)
             val loopStatus = Status.of(Native.loopStatus(id))
-            if (loopStatus != Status.OK) throw JsBayException(loopStatus)
+            if (loopStatus != Status.OK) {
+                if (loopStatus == Status.LOOP_FAILED) {
+                    loopFailed = true
+                    turnStateFlags = turnStateFlags or 2
+                }
+                throw JsBayException(loopStatus)
+            }
+        }
+
+        internal fun checkTurnOwner() {
+            val state = turnStateFlags
+            if ((state and 1) != 0) throw JsBayException(Status.INSTANCE_NOT_FOUND)
+            if (Thread.currentThread() !== owner) {
+                throw JsBayException(Status.WRONG_THREAD)
+            }
+            if ((state and 2) != 0) throw JsBayException(Status.LOOP_FAILED)
         }
 
         internal fun isClosed(): Boolean = closed
@@ -205,6 +230,35 @@ class Engine
             currentNativeEngine.set(this)
             try {
                 return wrap(Native.bind(id, text(name), callback))
+            } finally {
+                currentNativeEngine.remove()
+            }
+        }
+
+        fun bindLocal(
+            name: String,
+            callback: LocalCallback,
+        ): Value {
+            checkOwner()
+            currentNativeEngine.set(this)
+            try {
+                return wrap(Native.bindLocal(id, text(name), callback))
+            } finally {
+                currentNativeEngine.remove()
+            }
+        }
+
+        fun createKey(name: String): PropertyKey {
+            checkOwner()
+            return PropertyKey(this, Native.keyCreate(this, id, text(name)))
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        fun <T> withTurn(callback: TurnCallback<T>): T {
+            checkOwner()
+            currentNativeEngine.set(this)
+            try {
+                return Native.withTurn(id, this, callback) as T
             } finally {
                 currentNativeEngine.remove()
             }
@@ -488,7 +542,10 @@ class Engine
                 }
                 loopBinding = 0
             }
-            synchronized(lifecycleLock) { closed = true }
+            synchronized(lifecycleLock) {
+                closed = true
+                turnStateFlags = turnStateFlags or 1
+            }
             Native.destroy(id)
         }
 
@@ -588,6 +645,23 @@ class Engine
             @JvmName("currentForNative")
             internal fun currentForNative(): Engine =
                 currentNativeEngine.get() ?: throw JsBayException(Status.INVALID_ARGUMENT)
+
+            @JvmStatic @JvmSynthetic
+            @JvmName("dispatchLocalForNative")
+            internal fun dispatchLocalForNative(
+                engine: Engine,
+                callback: LocalCallback,
+                rawScope: Long,
+                self: Long,
+                args: LongArray,
+            ): Long {
+                val scope = TurnScope(engine, rawScope)
+                try {
+                    return callback.invoke(scope, self, args)
+                } finally {
+                    scope.invalidate()
+                }
+            }
 
             @JvmStatic @JvmSynthetic
             @JvmName("raiseForNative")

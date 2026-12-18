@@ -26,18 +26,17 @@ pub fn create(comptime c: type, comptime nativeIsDataView: fn (?*c.qjs.JSContext
 
         /// Extract native DataView metadata. The returned slice covers the full backing ArrayBuffer.
         pub fn qjsDataViewInfo(ctx: ?*qjs.JSContext, val: qjs.JSValue) ?QjsDataViewInfo {
+            _ = ctx;
+            var ab_ptr: ?[*]u8 = null;
+            var ab_len: usize = 0;
             var off: usize = 0;
             var len: usize = 0;
-            const buffer = c.JS_GetDataViewBuffer(ctx, val, &off, &len);
-            defer c.jsbay_qjs_JS_FreeValue(ctx, buffer);
-            if (c.jsIsUndefined(buffer)) return null;
-
-            var size: usize = 0;
-            const base = c.JS_GetArrayBuffer(ctx, &size, buffer);
-            if (base == null) return null;
-            if (off > size or len > size - off) return null;
-
-            return .{ .bytes = base[0..size], .byte_offset = off, .byte_length = len };
+            if (c.jsbay_qjs_dv_info(val, &ab_ptr, &ab_len, &off, &len) != c.QJS_BUF_LIVE) return null;
+            const bytes = if (ab_len == 0) @as([*]u8, @ptrFromInt(@alignOf(u8)))[0..0] else blk: {
+                const base = ab_ptr orelse return null;
+                break :blk base[0..ab_len];
+            };
+            return .{ .bytes = bytes, .byte_offset = off, .byte_length = len };
         }
 
         /// Construct `new DataView(ab, byte_offset, byte_length)`. Returns JS_EXCEPTION on failure (e.g. the buffer is smaller than requested).

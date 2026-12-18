@@ -68,7 +68,7 @@ test "runtime boundary: sealed primary values reject call getter and JSON withou
 
     var side_effects: usize = 0;
     const Probe = struct {
-        fn callback(_: i32, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn callback(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const count: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
             count.* += 1;
             out_exception.* = 0;
@@ -78,7 +78,7 @@ test "runtime boundary: sealed primary values reject call getter and JSON withou
     };
     var binding: u64 = 0;
     var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_engine_bind(id, utf8("boundaryMark"), Probe.callback, @ptrCast(&side_effects), null, &binding, &exception));
+    try testing.expectEqual(ok, c_api.jsbay_engine_bind_local(id, utf8("boundaryMark"), Probe.callback, @ptrCast(&side_effects), null, &binding, &exception));
     defer _ = c_api.jsbay_value_release(binding);
 
     const function = try evaluate(id, "(() => { boundaryMark(); return 1; })");
@@ -87,22 +87,21 @@ test "runtime boundary: sealed primary values reject call getter and JSON withou
     defer _ = c_api.jsbay_value_release(object);
     try seal(id);
 
+    const noopTurn = struct {
+        fn run(_: u64, _: ?*anyopaque) callconv(.c) c_int {
+            return ok;
+        }
+    }.run;
+    try testing.expectEqual(instance_not_found, c_api.jsbay_engine_with_turn(id, noopTurn, null));
+    try testing.expectEqual(@as(usize, 0), side_effects);
+
     var value: u64 = 0;
-    const call_status = c_api.jsbay_value_call(function, function, null, 0, &value, &exception);
-    try testing.expectEqual(@as(usize, 0), side_effects);
-    try testing.expectEqual(instance_not_found, call_status);
-
-    try testing.expectEqual(instance_not_found, c_api.jsbay_value_get(object, utf8("blocked"), &value, &exception));
+    try testing.expectEqual(instance_not_found, c_api.jsbay_engine_evaluate(id, utf8("boundaryMark()"), utf8("sealed.js"), null, &value, &exception));
     try testing.expectEqual(@as(u64, 0), value);
-    try testing.expectEqual(@as(usize, 0), side_effects);
-
-    var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-    try testing.expectEqual(instance_not_found, c_api.jsbay_value_to_json(object, &bytes, &exception));
-    try testing.expect(bytes.data == null);
     try testing.expectEqual(@as(usize, 0), side_effects);
 }
 
-test "runtime boundary: sealed packed values reject executable operations" {
+test "runtime boundary: sealed packed values reject evaluation and scope entry" {
     var backends: [4]c_api.BackendC = undefined;
     const backend_count = c_api.jsbay_available_backends(&backends, backends.len);
     const primary = c_api.jsbay_library_backend();
@@ -115,21 +114,12 @@ test "runtime boundary: sealed packed values reject executable operations" {
         try testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
         defer c_api.jsbay_engine_destroy(id);
 
-        const function = try evaluate(id, "(() => { throw new Error('call entered'); })");
-        defer _ = c_api.jsbay_value_release(function);
-        const object = try evaluate(id, "({ get blocked() { throw new Error('get entered'); }, toJSON() { throw new Error('json entered'); } })");
-        defer _ = c_api.jsbay_value_release(object);
         try seal(id);
 
         var value: u64 = 0;
         var exception: u64 = 0;
-        try testing.expectEqual(instance_not_found, c_api.jsbay_value_call(function, function, null, 0, &value, &exception));
+        try testing.expectEqual(instance_not_found, c_api.jsbay_engine_evaluate(id, utf8("(() => { throw new Error('entered'); })()"), utf8("sealed-packed.js"), null, &value, &exception));
         try testing.expectEqual(@as(u64, 0), value);
-        try testing.expectEqual(instance_not_found, c_api.jsbay_value_get(object, utf8("blocked"), &value, &exception));
-        try testing.expectEqual(@as(u64, 0), value);
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        try testing.expectEqual(instance_not_found, c_api.jsbay_value_to_json(object, &bytes, &exception));
-        try testing.expect(bytes.data == null);
     }
     if (!exercised) return error.SkipZigTest;
 }
@@ -216,19 +206,20 @@ test "runtime boundary: API checkpoint retains the outer execution deadline" {
         deadlines: [2]u64 = .{ 0, 0 },
         calls: usize = 0,
 
-        fn callback(_: i32, user_data: ?*anyopaque, this_value: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn callback(_: u64, user_data: ?*anyopaque, this_value: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
             self.deadlines[self.calls] = runtime_control.effectiveExecutionDeadlineMillis(self.instance_id) orelse 0;
             self.calls += 1;
             if (self.calls == 1) _ = c_api.jsbay_engine_set_execution_budget(self.instance_id, 100_000);
             out_exception.* = 0;
-            return c_api.jsbay_value_retain(this_value, out_value);
+            out_value.* = this_value;
+            return ok;
         }
     };
     var probe = Probe{ .instance_id = id };
     var binding: u64 = 0;
     var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_engine_bind(id, utf8("captureDeadline"), Probe.callback, @ptrCast(&probe), null, &binding, &exception));
+    try testing.expectEqual(ok, c_api.jsbay_engine_bind_local(id, utf8("captureDeadline"), Probe.callback, @ptrCast(&probe), null, &binding, &exception));
     defer _ = c_api.jsbay_value_release(binding);
 
     const result = try evaluate(id, "captureDeadline(); Promise.resolve().then(captureDeadline);");
@@ -250,19 +241,20 @@ test "runtime boundary: queued checkpoint retains the outer execution deadline" 
         deadlines: [2]u64 = .{ 0, 0 },
         calls: usize = 0,
 
-        fn callback(_: i32, user_data: ?*anyopaque, this_value: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn callback(_: u64, user_data: ?*anyopaque, this_value: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
             self.deadlines[self.calls] = runtime_control.effectiveExecutionDeadlineMillis(self.instance_id) orelse 0;
             self.calls += 1;
             if (self.calls == 1) _ = c_api.jsbay_engine_set_execution_budget(self.instance_id, 100_000);
             out_exception.* = 0;
-            return c_api.jsbay_value_retain(this_value, out_value);
+            out_value.* = this_value;
+            return ok;
         }
     };
     var probe = Probe{ .instance_id = id };
     var binding: u64 = 0;
     var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_engine_bind(id, utf8("captureQueuedDeadline"), Probe.callback, @ptrCast(&probe), null, &binding, &exception));
+    try testing.expectEqual(ok, c_api.jsbay_engine_bind_local(id, utf8("captureQueuedDeadline"), Probe.callback, @ptrCast(&probe), null, &binding, &exception));
     defer _ = c_api.jsbay_value_release(binding);
 
     try testing.expect(submission.postScript(id, token.generation, "captureQueuedDeadline(); Promise.resolve().then(captureQueuedDeadline);", "runtime-boundary-queued.js", null, null));
@@ -289,11 +281,25 @@ test "runtime boundary: QuickJS checkpoint does not renew an expired evaluation 
 
         const normal = try evaluate(id, "globalThis.__budget_checkpoint_seen=0; queueMicrotask(()=>{globalThis.__budget_checkpoint_seen=1}); 7");
         defer _ = c_api.jsbay_value_release(normal);
-        const normal_seen = try evaluate(id, "globalThis.__budget_checkpoint_seen");
-        defer _ = c_api.jsbay_value_release(normal_seen);
-        var number: f64 = -1;
-        try testing.expectEqual(ok, c_api.jsbay_value_to_number(normal_seen, &number));
-        try testing.expectEqual(@as(f64, 1), number);
+        const evalNumber = struct {
+            fn call(eng_id: i32, src: []const u8) !f64 {
+                const Ctx = struct {
+                    src: []const u8,
+                    num: f64 = -1,
+                    fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                        const s: *@This() = @ptrCast(@alignCast(raw.?));
+                        var v: u64 = 0;
+                        var e: u64 = 0;
+                        if (c_api.jsbay_local_evaluate(scope, utf8(s.src), utf8("runtime-boundary.js"), null, &v, &e) != ok) return 2;
+                        return c_api.jsbay_local_to_number(scope, v, &s.num);
+                    }
+                };
+                var c = Ctx{ .src = src };
+                try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(eng_id, Ctx.run, &c));
+                return c.num;
+            }
+        }.call;
+        try testing.expectEqual(@as(f64, 1), try evalNumber(id, "globalThis.__budget_checkpoint_seen"));
 
         try testing.expect(c_api.jsbay_engine_set_execution_budget(id, 30));
         const expire_source = "globalThis.__budget_checkpoint_seen=0; queueMicrotask(()=>{globalThis.__budget_checkpoint_seen=1}); while(true){}";
@@ -303,11 +309,7 @@ test "runtime boundary: QuickJS checkpoint does not renew an expired evaluation 
         try testing.expectEqual(@as(c_int, 1), status);
         try testing.expect(result == 0 and exception != 0);
         _ = c_api.jsbay_value_release(exception);
-        const after_expiration = try evaluate(id, "globalThis.__budget_checkpoint_seen");
-        defer _ = c_api.jsbay_value_release(after_expiration);
-        number = -1;
-        try testing.expectEqual(ok, c_api.jsbay_value_to_number(after_expiration, &number));
-        try testing.expectEqual(@as(f64, 0), number);
+        try testing.expectEqual(@as(f64, 0), try evalNumber(id, "globalThis.__budget_checkpoint_seen"));
     }
     if (!exercised) return error.SkipZigTest;
 }

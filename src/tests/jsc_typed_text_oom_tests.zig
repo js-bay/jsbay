@@ -20,63 +20,133 @@ test "JSC typed text conversion OOM does not read or write the empty key" {
         common.failNextTypedStringForTesting();
         try testing.expect(backend.ActiveEngine.newStringVal(ctx, "x") == null);
 
-        var object: u64 = 0;
-        var marker: u64 = 0;
-        var value: u64 = 0;
-        var exception: u64 = 0;
-        try testing.expectEqual(api_ok, c_api.jsbay_value_new_object(id, &object));
-        defer _ = c_api.jsbay_value_release(object);
-        try testing.expectEqual(api_ok, c_api.jsbay_value_new_number(id, 7, &marker));
-        defer _ = c_api.jsbay_value_release(marker);
-        try testing.expectEqual(api_ok, c_api.jsbay_value_set(object, .{ .data = "", .len = 0 }, marker, &exception));
+        const TurnBody = struct {
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var object: u64 = 0;
+                const marker: u64 = 0xFFF8000000000007;
+                var value: u64 = 0;
+                var exception: u64 = 0;
+                if (c_api.jsbay_local_new_object(scope, &object) != api_ok or
+                    c_api.jsbay_local_set(scope, object, .{ .data = "", .len = 0 }, marker, &exception) != api_ok)
+                {
+                    s.err = error.TestUnexpectedResult;
+                    return api_ok;
+                }
 
-        common.failNextTypedStringForTesting();
-        try testing.expect(common.jsStringFromSlice("x") == null);
+                common.failNextTypedStringForTesting();
+                if (common.jsStringFromSlice("x") != null) {
+                    s.err = error.TestUnexpectedResult;
+                    return api_ok;
+                }
 
-        common.failNextTypedStringForTesting();
-        try testing.expectEqual(api_out_of_memory, c_api.jsbay_value_get(object, .{ .data = "x", .len = 1 }, &value, &exception));
-        try testing.expectEqual(@as(u64, 0), value);
-        try testing.expectEqual(@as(u64, 0), exception);
+                common.failNextTypedStringForTesting();
+                testing.expectEqual(api_out_of_memory, c_api.jsbay_local_get(scope, object, .{ .data = "x", .len = 1 }, &value, &exception)) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expectEqual(@as(u64, 0), value) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expectEqual(@as(u64, 0), exception) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
 
-        {
-            try testing.expectEqual(api_ok, c_api.jsbay_value_get(object, .{ .data = "", .len = 0 }, &value, &exception));
-            defer _ = c_api.jsbay_value_release(value);
-            var number: f64 = 0;
-            try testing.expectEqual(api_ok, c_api.jsbay_value_to_number(value, &number));
-            try testing.expectEqual(@as(f64, 7), number);
-        }
-        value = 0;
+                {
+                    testing.expectEqual(api_ok, c_api.jsbay_local_get(scope, object, .{ .data = "", .len = 0 }, &value, &exception)) catch |e| {
+                        s.err = e;
+                        return api_ok;
+                    };
+                    var number: f64 = 0;
+                    testing.expectEqual(api_ok, c_api.jsbay_local_to_number(scope, value, &number)) catch |e| {
+                        s.err = e;
+                        return api_ok;
+                    };
+                    testing.expectEqual(@as(f64, 7), number) catch |e| {
+                        s.err = e;
+                        return api_ok;
+                    };
+                }
+                value = 0;
 
-        common.failNextTypedStringForTesting();
-        try testing.expectEqual(api_out_of_memory, c_api.jsbay_value_set(object, .{ .data = "x", .len = 1 }, marker, &exception));
-        try testing.expectEqual(@as(u64, 0), exception);
+                common.failNextTypedStringForTesting();
+                testing.expectEqual(api_out_of_memory, c_api.jsbay_local_set(scope, object, .{ .data = "x", .len = 1 }, marker, &exception)) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expectEqual(@as(u64, 0), exception) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
 
-        {
-            try testing.expectEqual(api_ok, c_api.jsbay_value_get(object, .{ .data = "", .len = 0 }, &value, &exception));
-            defer _ = c_api.jsbay_value_release(value);
-            var number: f64 = 0;
-            try testing.expectEqual(api_ok, c_api.jsbay_value_to_number(value, &number));
-            try testing.expectEqual(@as(f64, 7), number);
-        }
-        value = 0;
+                {
+                    testing.expectEqual(api_ok, c_api.jsbay_local_get(scope, object, .{ .data = "", .len = 0 }, &value, &exception)) catch |e| {
+                        s.err = e;
+                        return api_ok;
+                    };
+                    var number: f64 = 0;
+                    testing.expectEqual(api_ok, c_api.jsbay_local_to_number(scope, value, &number)) catch |e| {
+                        s.err = e;
+                        return api_ok;
+                    };
+                    testing.expectEqual(@as(f64, 7), number) catch |e| {
+                        s.err = e;
+                        return api_ok;
+                    };
+                }
+                value = 0;
 
-        common.failNextTypedStringForTesting();
-        try testing.expectEqual(api_out_of_memory, c_api.jsbay_value_new_json(id, .{ .data = "{}", .len = 2 }, &value, &exception));
-        try testing.expectEqual(@as(u64, 0), value);
-        try testing.expectEqual(@as(u64, 0), exception);
+                common.failNextTypedStringForTesting();
+                testing.expectEqual(api_out_of_memory, c_api.jsbay_local_new_json(scope, .{ .data = "{}", .len = 2 }, &value, &exception)) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expectEqual(@as(u64, 0), value) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expectEqual(@as(u64, 0), exception) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
 
-        common.failNextTypedStringForTesting();
-        try testing.expectEqual(api_out_of_memory, c_api.jsbay_value_new_error(id, .{ .data = "x", .len = 1 }, &value));
-        try testing.expectEqual(@as(u64, 0), value);
+                common.failNextTypedStringForTesting();
+                testing.expectEqual(api_out_of_memory, c_api.jsbay_local_new_error(scope, .{ .data = "x", .len = 1 }, &value)) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expectEqual(@as(u64, 0), value) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
 
-        common.failNextTypedStringForTesting();
-        try testing.expectEqual(api_out_of_memory, c_api.jsbay_value_new_string(id, .{ .data = "x", .len = 1 }, &value));
-        try testing.expectEqual(@as(u64, 0), value);
+                common.failNextTypedStringForTesting();
+                testing.expectEqual(api_out_of_memory, c_api.jsbay_local_new_string(scope, .{ .data = "xxxxxxx", .len = 7 }, &value)) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expectEqual(@as(u64, 0), value) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
 
-        try testing.expectEqual(api_ok, c_api.jsbay_value_new_string(id, .{ .data = "", .len = 0 }, &value));
-        try testing.expect(value != 0);
-        try testing.expectEqual(api_ok, c_api.jsbay_value_release(value));
-        value = 0;
+                testing.expectEqual(api_ok, c_api.jsbay_local_new_string(scope, .{ .data = "", .len = 0 }, &value)) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                testing.expect(value != 0) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                return api_ok;
+            }
+        };
+        var body = TurnBody{};
+        try testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(id, TurnBody.run, &body));
+        if (body.err) |e| return e;
 
         const empty = common.jsStringFromSlice("") orelse return error.MissingEmptyString;
         defer common.jsc.JSStringRelease(empty);

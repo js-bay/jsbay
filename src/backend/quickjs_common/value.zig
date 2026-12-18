@@ -31,12 +31,26 @@ pub fn create(
             return c.JS_NULL;
         }
 
-        pub fn dupValue(ctx: Context, val: Value) Value {
+        pub inline fn hasRefCount(val: Value) bool {
+            if (comptime @hasField(Value, "tag")) {
+                return val.tag < 0;
+            }
+            return true;
+        }
+
+        pub inline fn dupValue(ctx: Context, val: Value) Value {
+            if (!hasRefCount(val)) return val;
             return c.jsbay_qjs_JS_DupValue(ctx, val);
         }
 
-        pub fn freeValue(ctx: Context, val: Value) void {
+        pub inline fn freeValue(ctx: Context, val: Value) void {
+            if (!hasRefCount(val)) return;
             c.jsbay_qjs_JS_FreeValue(ctx, val);
+        }
+
+        pub inline fn tryFreeNonFinal(val: Value) bool {
+            if (!hasRefCount(val)) return true;
+            return c.jsbay_qjs_try_release_non_final(val) != 0;
         }
 
         pub fn isFunction(ctx: Context, val: Value) bool {
@@ -45,31 +59,36 @@ pub fn create(
 
         // ---- Type predicates ----
 
-        pub fn isUndefined(_: Context, val: Value) bool {
+        pub inline fn isUndefined(_: Context, val: Value) bool {
             return val.tag == qjs.JS_TAG_UNDEFINED;
         }
 
-        pub fn isNull(_: Context, val: Value) bool {
+        pub inline fn isNull(_: Context, val: Value) bool {
             return val.tag == qjs.JS_TAG_NULL;
         }
 
-        pub fn isBool(_: Context, val: Value) bool {
+        pub inline fn isBool(_: Context, val: Value) bool {
+            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_BOOL;
             return c.jsbay_qjs_JS_IsBool(val) != 0;
         }
 
-        pub fn isNumber(_: Context, val: Value) bool {
+        pub inline fn isNumber(_: Context, val: Value) bool {
+            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_INT or val.tag == qjs.JS_TAG_FLOAT64;
             return c.jsbay_qjs_JS_IsNumber(val) != 0;
         }
 
-        pub fn isString(_: Context, val: Value) bool {
+        pub inline fn isString(_: Context, val: Value) bool {
+            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_STRING or val.tag == qjs.JS_TAG_STRING_ROPE;
             return c.jsbay_qjs_JS_IsString(val) != 0;
         }
 
-        pub fn isSymbol(_: Context, val: Value) bool {
+        pub inline fn isSymbol(_: Context, val: Value) bool {
+            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_SYMBOL;
             return c.jsbay_qjs_JS_IsSymbol(val) != 0;
         }
 
-        pub fn isObjectVal(_: Context, val: Value) bool {
+        pub inline fn isObjectVal(_: Context, val: Value) bool {
+            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_OBJECT;
             return c.jsbay_qjs_JS_IsObject(val) != 0;
         }
 
@@ -106,15 +125,33 @@ pub fn create(
 
         // ---- Value creation ----
 
-        pub fn newBoolVal(ctx: Context, val: bool) Value {
+        pub inline fn newBoolVal(ctx: Context, val: bool) Value {
+            if (comptime @hasField(Value, "tag")) {
+                const raw: i32 = @intFromBool(val);
+                const u: qjs.JSValueUnion = if (comptime @hasField(qjs.JSValueUnion, "int32"))
+                    .{ .int32 = raw }
+                else
+                    .{ .uint64 = @as(u32, @bitCast(raw)) };
+                return .{ .u = u, .tag = qjs.JS_TAG_BOOL };
+            }
             return c.jsbay_qjs_JS_NewBool(ctx, if (val) 1 else 0);
         }
 
-        pub fn newInt32Val(ctx: Context, val: i32) Value {
+        pub inline fn newInt32Val(ctx: Context, val: i32) Value {
+            if (comptime @hasField(Value, "tag")) {
+                const u: qjs.JSValueUnion = if (comptime @hasField(qjs.JSValueUnion, "int32"))
+                    .{ .int32 = val }
+                else
+                    .{ .uint64 = @as(u32, @bitCast(val)) };
+                return .{ .u = u, .tag = qjs.JS_TAG_INT };
+            }
             return c.jsbay_qjs_JS_NewInt32(ctx, val);
         }
 
-        pub fn newFloat64Val(ctx: Context, val: f64) Value {
+        pub inline fn newFloat64Val(ctx: Context, val: f64) Value {
+            if (comptime @hasField(Value, "tag") and @hasField(qjs.JSValueUnion, "int32")) {
+                return .{ .u = .{ .float64 = val }, .tag = qjs.JS_TAG_FLOAT64 };
+            }
             return c.jsbay_qjs_JS_NewFloat64(ctx, val);
         }
 
@@ -242,34 +279,30 @@ pub fn create(
             return c.JS_GetTypedArrayType(ctx, val) >= 0;
         }
 
-        /// Return the byte slice of an ArrayBuffer (not a TypedArray). Returns null if the value is not an ArrayBuffer. The pointer is valid until the ArrayBuffer is detached or freed.
+        /// Return the byte slice of an ArrayBuffer (not a TypedArray). Returns null if the value is not an ArrayBuffer or is detached. The pointer is valid until the ArrayBuffer is detached or freed.
         pub fn getArrayBufferSliceVal(ctx: Context, val: Value) ?[]u8 {
-            if (!c.JS_IsArrayBuffer(ctx, val)) return null;
+            _ = ctx;
+            var ptr: ?[*]u8 = null;
             var size: usize = 0;
-            const ptr = c.JS_GetArrayBuffer(ctx, &size, val);
-            if (ptr == null) return null;
-            if (size == 0) return ptr[0..0];
-            return ptr[0..size];
+            if (c.jsbay_qjs_ab_slice(val, &ptr, &size) != c.QJS_BUF_LIVE) return null;
+            if (size == 0) return @as([*]u8, @ptrFromInt(@alignOf(u8)))[0..0];
+            const base = ptr orelse return null;
+            return base[0..size];
         }
 
-        /// For a TypedArray, return the underlying bytes (byte_offset..byte_length) into its backing ArrayBuffer as a slice. Returns null if not a TypedArray.
+        /// For a TypedArray, return the underlying bytes (byte_offset..byte_length) into its backing ArrayBuffer as a slice. Returns null if not a TypedArray or if detached/out-of-bounds.
         pub fn getTypedArrayBytesVal(ctx: Context, val: Value) ?struct { bytes: []u8, element_size: usize, kind: c_int } {
-            const kind = c.JS_GetTypedArrayType(ctx, val);
-            if (kind < 0) return null;
-            var offset: usize = 0;
-            var byte_len: usize = 0;
-            var bpe: usize = 0;
-            const ab = c.JS_GetTypedArrayBuffer(ctx, val, &offset, &byte_len, &bpe);
-            if (c.jsIsException(ab)) {
-                c.jsbay_qjs_JS_FreeValue(ctx, ab);
-                return null;
-            }
-            defer c.jsbay_qjs_JS_FreeValue(ctx, ab);
+            _ = ctx;
+            var ptr: ?[*]u8 = null;
             var size: usize = 0;
-            const base = c.JS_GetArrayBuffer(ctx, &size, ab);
-            if (base == null) return null;
-            if (offset + byte_len > size) return null;
-            return .{ .bytes = base[offset .. offset + byte_len], .element_size = bpe, .kind = kind };
+            var bpe: usize = 0;
+            var kind: c_int = -1;
+            if (c.jsbay_qjs_ta_slice(val, &ptr, &size, &bpe, &kind) != c.QJS_BUF_LIVE) return null;
+            const bytes = if (size == 0) @as([*]u8, @ptrFromInt(@alignOf(u8)))[0..0] else blk: {
+                const base = ptr orelse return null;
+                break :blk base[0..size];
+            };
+            return .{ .bytes = bytes, .element_size = bpe, .kind = kind };
         }
 
         /// Create a new ArrayBuffer by copying `data` into JS-owned memory.

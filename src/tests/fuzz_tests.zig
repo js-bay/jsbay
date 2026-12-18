@@ -133,10 +133,22 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                     _ = c_api.jsbay_value_release(handles[slot]);
                     live[slot] = false;
                 }
-                var val: u64 = 0;
-                const st = c_api.jsbay_value_new_array_buffer_no_copy(id, mem.ptr, mem.len, BufferTracker.dealloc, &state.tracker, &val);
-                if (st == 0 and val != 0) {
-                    handles[slot] = val;
+                const NoCopyCtx = struct {
+                    mem: []u8,
+                    tracker: *BufferTracker,
+                    out_val: u64 = 0,
+                    fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                        const ctx: *@This() = @ptrCast(@alignCast(raw orelse return 2));
+                        var loc: u64 = 0;
+                        const st = c_api.jsbay_local_new_array_buffer_no_copy(scope, ctx.mem.ptr, ctx.mem.len, BufferTracker.dealloc, ctx.tracker, &loc);
+                        if (st != 0) return st;
+                        return c_api.jsbay_scope_escape(scope, loc, &ctx.out_val);
+                    }
+                };
+                var nctx = NoCopyCtx{ .mem = mem, .tracker = &state.tracker };
+                const st = c_api.jsbay_engine_with_turn(id, NoCopyCtx.run, &nctx);
+                if (st == 0 and nctx.out_val != 0) {
+                    handles[slot] = nctx.out_val;
                     live[slot] = true;
                 }
             },
@@ -149,8 +161,7 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                     handles[dst] = retained;
                     live[dst] = true;
                 } else if (!live[slot] and handles[slot] != 0) {
-                    var kind: c_int = 0;
-                    _ = c_api.jsbay_value_type(handles[slot], &kind);
+                    try testing.expect(st != 0);
                 }
             },
             3 => {
@@ -160,19 +171,28 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                     live[slot] = false;
                 }
             },
-            4 => {
-                var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-                var exc: u64 = 0;
-                const st = c_api.jsbay_value_to_utf8(handles[slot], &bytes, &exc);
-                if (st == 0) c_api.jsbay_free_bytes(bytes);
-                if (exc != 0) _ = c_api.jsbay_value_release(exc);
-            },
-            5 => {
-                var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
-                var exc: u64 = 0;
-                const st = c_api.jsbay_value_to_utf16(handles[slot], &u16_buf, &exc);
-                if (st == 0) c_api.jsbay_free_utf16(u16_buf);
-                if (exc != 0) _ = c_api.jsbay_value_release(exc);
+            4, 5 => {
+                const TextCtx = struct {
+                    handle: u64,
+                    utf16: bool,
+                    fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                        const ctx: *@This() = @ptrCast(@alignCast(raw orelse return 2));
+                        var loc: u64 = 0;
+                        if (c_api.jsbay_local_import(scope, ctx.handle, &loc) != 0) return 0;
+                        var lex: u64 = 0;
+                        if (ctx.utf16) {
+                            var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
+                            if (c_api.jsbay_local_to_utf16(scope, loc, &u16_buf, &lex) == 0) c_api.jsbay_free_utf16(u16_buf);
+                        } else {
+                            var u8_buf: [64]u8 = undefined;
+                            var u8_len: usize = 0;
+                            _ = c_api.jsbay_local_to_utf8_into(scope, loc, &u8_buf, u8_buf.len, &u8_len, &lex);
+                        }
+                        return 0;
+                    }
+                };
+                var tctx = TextCtx{ .handle = handles[slot], .utf16 = (op == 5) };
+                _ = c_api.jsbay_engine_with_turn(id, TextCtx.run, &tctx);
             },
             6 => _ = c_api.jsbay_engine_run_gc(id),
             else => unreachable,

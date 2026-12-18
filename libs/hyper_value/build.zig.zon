@@ -1,8 +1,8 @@
 .{
-    .name = .hyper_box,
+    .name = .hyper_value,
     .version = "0.1.0",
     .minimum_zig_version = "0.17.0",
-    .fingerprint = 0xe168ce186868d6c2,
+    .fingerprint = 0xbe1ed1c03778515a,
     .dependencies = .{},
     .paths = .{ "LICENSE", "readme.md", "build.zig", "build.zig.zon", "src" },
 }

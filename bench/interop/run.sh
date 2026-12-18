@@ -40,7 +40,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/jsbay-interop.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 prefix="$work/prefix"
 link_flags=(-lm)
-if [ "$backend" = jsc ]; then link_flags+=(-framework JavaScriptCore); fi
+if [ "$backend" = jsc ]; then link_flags+=(-framework Foundation -framework JavaScriptCore); fi
 case "$runner" in
   c_abi)
     zig build --prefix "$prefix" -Dlibrary-only=true -Dshared=false "-Dbackend=$backend" -Doptimize=ReleaseFast >&2

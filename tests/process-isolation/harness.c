@@ -33,12 +33,26 @@ static void fail(const char *name, const char *detail) {
     printf("FAIL: %s — %s\n", name, detail);
 }
 
+struct healthy_num_ctx {
+    jsbay_value_t value;
+    double number;
+    jsbay_status_t status;
+};
+
+static jsbay_status_t healthy_read_number_cb(jsbay_scope_t scope, void *user_data) {
+    struct healthy_num_ctx *ctx = (struct healthy_num_ctx *)user_data;
+    jsbay_local_t local = 0;
+    ctx->status = jsbay_local_import(scope, ctx->value, &local);
+    if (ctx->status == JSBAY_OK) ctx->status = jsbay_local_to_number(scope, local, &ctx->number);
+    return JSBAY_OK;
+}
+
 static int run_healthy_engine(void) {
     const int id = 7701;
     jsbay_value_t value = 0;
     jsbay_value_t exception = 0;
     jsbay_status_t st;
-    double number = 0.0;
+    struct healthy_num_ctx nctx = {0, 0.0, JSBAY_OK};
 
     if (!jsbay_engine_create(id, NULL, NULL)) {
         fprintf(stderr, "healthy: create failed\n");
@@ -52,7 +66,9 @@ static int run_healthy_engine(void) {
         jsbay_engine_destroy(id);
         return 3;
     }
-    if (jsbay_value_to_number(value, &number) != JSBAY_OK || number != 4.0) {
+    nctx.value = value;
+    st = jsbay_engine_with_turn(id, healthy_read_number_cb, &nctx);
+    if (st != JSBAY_OK || nctx.status != JSBAY_OK || nctx.number != 4.0) {
         fprintf(stderr, "healthy: bad number\n");
         jsbay_value_release(value);
         jsbay_engine_destroy(id);

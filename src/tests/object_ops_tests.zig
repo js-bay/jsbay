@@ -69,33 +69,92 @@ const Fixture = struct {
     }
 
     fn number(self: *Fixture, input: f64) !u64 {
-        var value: u64 = poison;
-        try testing.expectEqual(ok, c_api.jsbay_value_new_number(self.id, input, &value));
-        return self.keep(value);
+        const Ctx = struct {
+            input: f64,
+            out: u64 = poison,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                const hyper_value = @import("hyper_value");
+                return c_api.jsbay_local_retain(scope, hyper_value.Value.fromFloat(s.input).raw, &s.out);
+            }
+        };
+        var ctx = Ctx{ .input = input };
+        try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        return self.keep(ctx.out);
     }
 
     fn string(self: *Fixture, input: []const u8) !u64 {
-        var value: u64 = poison;
-        try testing.expectEqual(ok, c_api.jsbay_value_new_string(self.id, utf8(input), &value));
-        return self.keep(value);
+        const Ctx = struct {
+            input: []const u8,
+            out: u64 = poison,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                const st = c_api.jsbay_local_new_string(scope, utf8(s.input), &lv);
+                if (st != ok) return st;
+                return c_api.jsbay_local_retain(scope, lv, &s.out);
+            }
+        };
+        var ctx = Ctx{ .input = input };
+        try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        return self.keep(ctx.out);
     }
 
     fn get(self: *Fixture, object: u64, key: []const u8) !u64 {
-        var value: u64 = poison;
-        var exception: u64 = poison;
-        try testing.expectEqual(ok, c_api.jsbay_value_get(object, utf8(key), &value, &exception));
-        try testing.expectEqual(@as(u64, 0), exception);
-        return self.keep(value);
+        const Ctx = struct {
+            object: u64,
+            key: []const u8,
+            out: u64 = poison,
+            exc: u64 = poison,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lo: u64 = 0;
+                if (c_api.jsbay_local_import(scope, s.object, &lo) != ok) return 2;
+                var lv: u64 = 0;
+                var le: u64 = 0;
+                const st = c_api.jsbay_local_get(scope, lo, utf8(s.key), &lv, &le);
+                s.exc = 0;
+                if (le != 0) _ = c_api.jsbay_local_retain(scope, le, &s.exc);
+                if (st != ok) return st;
+                return c_api.jsbay_local_retain(scope, lv, &s.out);
+            }
+        };
+        var ctx = Ctx{ .object = object, .key = key };
+        try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        try testing.expectEqual(@as(u64, 0), ctx.exc);
+        return self.keep(ctx.out);
     }
 
-    fn text(_: *Fixture, handle: u64) ![]u8 {
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        var exception: u64 = poison;
-        try testing.expectEqual(ok, c_api.jsbay_value_to_utf8(handle, &bytes, &exception));
-        try testing.expectEqual(@as(u64, 0), exception);
-        defer c_api.jsbay_free_bytes(bytes);
-        const data = bytes.data orelse return testing.allocator.alloc(u8, 0);
-        return testing.allocator.dupe(u8, data[0..bytes.len]);
+    fn text(self: *Fixture, handle: u64) ![]u8 {
+        const Ctx = struct {
+            handle: u64,
+            out: []u8 = &.{},
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                if (c_api.jsbay_local_import(scope, s.handle, &lv) != ok) {
+                    s.err = error.TestUnexpectedResult;
+                    return ok;
+                }
+                var buf: [4096]u8 = undefined;
+                var out_len: usize = 0;
+                var le: u64 = poison;
+                if (c_api.jsbay_local_to_utf8_into(scope, lv, &buf, buf.len, &out_len, &le) != ok or le != 0) {
+                    s.err = error.TestUnexpectedResult;
+                    return ok;
+                }
+                s.out = testing.allocator.dupe(u8, buf[0..out_len]) catch |e| {
+                    s.err = e;
+                    return ok;
+                };
+                return ok;
+            }
+        };
+        var ctx = Ctx{ .handle = handle };
+        try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        if (ctx.err) |e| return e;
+        return ctx.out;
     }
 
     fn expectText(self: *Fixture, handle: u64, expected: []const u8) !void {
@@ -104,18 +163,73 @@ const Fixture = struct {
         try testing.expectEqualStrings(expected, actual);
     }
 
-    fn expectJson(_: *Fixture, handle: u64, expected: []const u8) !void {
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        var exception: u64 = poison;
-        try testing.expectEqual(ok, c_api.jsbay_value_to_json(handle, &bytes, &exception));
-        defer c_api.jsbay_free_bytes(bytes);
-        try testing.expectEqualStrings(expected, (bytes.data orelse return error.MissingJson)[0..bytes.len]);
+    fn expectJson(self: *Fixture, handle: u64, expected: []const u8) !void {
+        const Ctx = struct {
+            handle: u64,
+            expected: []const u8,
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                if (c_api.jsbay_local_import(scope, s.handle, &lv) != ok) {
+                    s.err = error.TestUnexpectedResult;
+                    return ok;
+                }
+                var buf: [16384]u8 = undefined;
+                var out_len: usize = 0;
+                var le: u64 = poison;
+                if (c_api.jsbay_local_to_json_into(scope, lv, &buf, buf.len, &out_len, &le) != ok or le != 0) {
+                    s.err = error.TestUnexpectedResult;
+                    return ok;
+                }
+                testing.expectEqualStrings(s.expected, buf[0..out_len]) catch |e| {
+                    s.err = e;
+                };
+                return ok;
+            }
+        };
+        var ctx = Ctx{ .handle = handle, .expected = expected };
+        try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        if (ctx.err) |e| return e;
     }
 
-    fn construct(_: *Fixture, function: u64, args: []const u64, out_value: *u64, out_exception: *u64) c_int {
-        out_value.* = poison;
-        out_exception.* = poison;
-        return c_api.jsbay_value_construct(function, if (args.len == 0) null else args.ptr, args.len, out_value, out_exception);
+    fn construct(self: *Fixture, function: u64, args: []const u64, out_value: *u64, out_exception: *u64) c_int {
+        out_value.* = 0;
+        out_exception.* = 0;
+        const Ctx = struct {
+            function: u64,
+            args: []const u64,
+            out_value: *u64,
+            out_exception: *u64,
+            op_status: c_int = 0,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lfn: u64 = 0;
+                const fn_st = c_api.jsbay_local_import(scope, s.function, &lfn);
+                if (fn_st != ok) {
+                    s.op_status = fn_st;
+                    return ok;
+                }
+                var largs: [16]u64 = undefined;
+                for (s.args, 0..) |a, idx| {
+                    const a_st = c_api.jsbay_local_import(scope, a, &largs[idx]);
+                    if (a_st != ok) {
+                        s.op_status = a_st;
+                        return ok;
+                    }
+                }
+                var lv: u64 = poison;
+                var le: u64 = poison;
+                s.op_status = c_api.jsbay_local_construct(scope, lfn, if (s.args.len == 0) null else &largs, s.args.len, &lv, &le);
+                if (lv != 0) _ = c_api.jsbay_local_retain(scope, lv, s.out_value);
+                if (le != 0) _ = c_api.jsbay_local_retain(scope, le, s.out_exception);
+                return ok;
+            }
+        };
+        var ctx = Ctx{ .function = function, .args = args, .out_value = out_value, .out_exception = out_exception };
+        const turn_st = c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx);
+        if (turn_st != ok) return turn_st;
+        return ctx.op_status;
     }
 
     /// `new function(...args)` that must succeed; the instance is fixture-owned.
@@ -140,10 +254,34 @@ const Fixture = struct {
         try testing.expectEqualStrings("TypeError", name);
     }
 
-    fn has(_: *Fixture, object: u64, key: []const u8, out_has: *bool, out_exception: *u64) c_int {
-        out_has.* = true;
-        out_exception.* = poison;
-        return c_api.jsbay_value_has(object, utf8(key), out_has, out_exception);
+    fn has(self: *Fixture, object: u64, key: []const u8, out_has: *bool, out_exception: *u64) c_int {
+        out_has.* = false;
+        out_exception.* = 0;
+        const Ctx = struct {
+            object: u64,
+            key: []const u8,
+            out_has: *bool,
+            out_exception: *u64,
+            op_status: c_int = 0,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lo: u64 = 0;
+                const imp_st = c_api.jsbay_local_import(scope, s.object, &lo);
+                if (imp_st != ok) {
+                    s.op_status = imp_st;
+                    return ok;
+                }
+                var le: u64 = poison;
+                s.out_has.* = true;
+                s.op_status = c_api.jsbay_local_has(scope, lo, utf8(s.key), s.out_has, &le);
+                if (le != 0) _ = c_api.jsbay_local_retain(scope, le, s.out_exception);
+                return ok;
+            }
+        };
+        var ctx = Ctx{ .object = object, .key = key, .out_has = out_has, .out_exception = out_exception };
+        const turn_st = c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx);
+        if (turn_st != ok) return turn_st;
+        return ctx.op_status;
     }
 
     fn expectHas(self: *Fixture, object: u64, key: []const u8, expected: bool) !void {
@@ -154,10 +292,34 @@ const Fixture = struct {
         try testing.expectEqual(@as(u64, 0), exception);
     }
 
-    fn delete(_: *Fixture, object: u64, key: []const u8, out_deleted: *bool, out_exception: *u64) c_int {
-        out_deleted.* = true;
-        out_exception.* = poison;
-        return c_api.jsbay_value_delete(object, utf8(key), out_deleted, out_exception);
+    fn delete(self: *Fixture, object: u64, key: []const u8, out_deleted: *bool, out_exception: *u64) c_int {
+        out_deleted.* = false;
+        out_exception.* = 0;
+        const Ctx = struct {
+            object: u64,
+            key: []const u8,
+            out_deleted: *bool,
+            out_exception: *u64,
+            op_status: c_int = 0,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lo: u64 = 0;
+                const imp_st = c_api.jsbay_local_import(scope, s.object, &lo);
+                if (imp_st != ok) {
+                    s.op_status = imp_st;
+                    return ok;
+                }
+                var le: u64 = poison;
+                s.out_deleted.* = true;
+                s.op_status = c_api.jsbay_local_delete(scope, lo, utf8(s.key), s.out_deleted, &le);
+                if (le != 0) _ = c_api.jsbay_local_retain(scope, le, s.out_exception);
+                return ok;
+            }
+        };
+        var ctx = Ctx{ .object = object, .key = key, .out_deleted = out_deleted, .out_exception = out_exception };
+        const turn_st = c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx);
+        if (turn_st != ok) return turn_st;
+        return ctx.op_status;
     }
 
     fn expectDeleted(self: *Fixture, object: u64, key: []const u8, expected: bool) !void {
@@ -168,10 +330,34 @@ const Fixture = struct {
         try testing.expectEqual(@as(u64, 0), exception);
     }
 
-    fn keys(_: *Fixture, object: u64, out_array: *u64, out_exception: *u64) c_int {
-        out_array.* = poison;
-        out_exception.* = poison;
-        return c_api.jsbay_value_keys(object, out_array, out_exception);
+    fn keys(self: *Fixture, object: u64, out_array: *u64, out_exception: *u64) c_int {
+        out_array.* = 0;
+        out_exception.* = 0;
+        const Ctx = struct {
+            object: u64,
+            out_array: *u64,
+            out_exception: *u64,
+            op_status: c_int = 0,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lo: u64 = 0;
+                const imp_st = c_api.jsbay_local_import(scope, s.object, &lo);
+                if (imp_st != ok) {
+                    s.op_status = imp_st;
+                    return ok;
+                }
+                var lv: u64 = poison;
+                var le: u64 = poison;
+                s.op_status = c_api.jsbay_local_keys(scope, lo, &lv, &le);
+                if (lv != 0) _ = c_api.jsbay_local_retain(scope, lv, s.out_array);
+                if (le != 0) _ = c_api.jsbay_local_retain(scope, le, s.out_exception);
+                return ok;
+            }
+        };
+        var ctx = Ctx{ .object = object, .out_array = out_array, .out_exception = out_exception };
+        const turn_st = c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx);
+        if (turn_st != ok) return turn_st;
+        return ctx.op_status;
     }
 
     fn expectKeys(self: *Fixture, object: u64, expected_json: []const u8) !void {
@@ -183,10 +369,40 @@ const Fixture = struct {
         try self.expectJson(array, expected_json);
     }
 
-    fn instanceOf(_: *Fixture, value: u64, constructor: u64, out_result: *bool, out_exception: *u64) c_int {
-        out_result.* = true;
-        out_exception.* = poison;
-        return c_api.jsbay_value_instance_of(value, constructor, out_result, out_exception);
+    fn instanceOf(self: *Fixture, value: u64, constructor: u64, out_result: *bool, out_exception: *u64) c_int {
+        out_result.* = false;
+        out_exception.* = 0;
+        const Ctx = struct {
+            value: u64,
+            constructor: u64,
+            out_result: *bool,
+            out_exception: *u64,
+            op_status: c_int = 0,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                const v_st = c_api.jsbay_local_import(scope, s.value, &lv);
+                if (v_st != ok) {
+                    s.op_status = v_st;
+                    return ok;
+                }
+                var lc: u64 = 0;
+                const c_st = c_api.jsbay_local_import(scope, s.constructor, &lc);
+                if (c_st != ok) {
+                    s.op_status = c_st;
+                    return ok;
+                }
+                var le: u64 = poison;
+                s.out_result.* = true;
+                s.op_status = c_api.jsbay_local_instance_of(scope, lv, lc, s.out_result, &le);
+                if (le != 0) _ = c_api.jsbay_local_retain(scope, le, s.out_exception);
+                return ok;
+            }
+        };
+        var ctx = Ctx{ .value = value, .constructor = constructor, .out_result = out_result, .out_exception = out_exception };
+        const turn_st = c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx);
+        if (turn_st != ok) return turn_st;
+        return ctx.op_status;
     }
 
     fn expectInstanceOf(self: *Fixture, value: u64, constructor: u64, expected: bool) !void {
@@ -199,10 +415,11 @@ const Fixture = struct {
 };
 
 /// Native callback that destroys its own instance while the engine call that invoked it is still running.
-fn destroyInstanceCallback(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+fn destroyInstanceCallback(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    const id_ptr: *const i32 = @ptrCast(@alignCast(user_data.?));
     out_value.* = 0;
     out_exception.* = 0;
-    c_api.jsbay_engine_destroy(instance_id);
+    c_api.jsbay_engine_destroy(id_ptr.*);
     return invalid_argument;
 }
 
@@ -210,13 +427,12 @@ fn destroyInstanceCallback(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _
 fn destroyHookTarget(f: *Fixture, source: []const u8) !u64 {
     var function: u64 = poison;
     var exception: u64 = poison;
-    try testing.expectEqual(ok, c_api.jsbay_engine_bind(f.id, utf8("destroyNow"), destroyInstanceCallback, null, null, &function, &exception));
+    try testing.expectEqual(ok, c_api.jsbay_engine_bind_local(f.id, utf8("destroyNow"), destroyInstanceCallback, @ptrCast(&f.id), null, &function, &exception));
     _ = try f.keep(function);
     return f.eval(source);
 }
 
 test "object ops: construct reports a missing instance when a constructor destroys it" {
-    // Spike: jsbay_engine_bind trampoline via makeNativeFunction (api_bind.spikeInstall).
     var f = try Fixture.init();
     defer f.deinit();
     const target = try destroyHookTarget(&f, "(function F() { destroyNow(); })");
@@ -225,7 +441,7 @@ test "object ops: construct reports a missing instance when a constructor destro
     try testing.expectEqual(instance_not_found, f.construct(target, &.{}, &value, &exception));
     try testing.expectEqual(@as(u64, 0), value);
     try testing.expectEqual(@as(u64, 0), exception);
-    try testing.expectEqual(stale_value, f.construct(target, &.{}, &value, &exception));
+    try testing.expectEqual(instance_not_found, f.construct(target, &.{}, &value, &exception));
 }
 
 test "object ops: has reports a missing instance when a Proxy trap destroys it" {
@@ -348,10 +564,25 @@ test "object ops: construct supports builtin constructors" {
     const date = try f.constructOk(Date, &.{epoch_day});
     try f.expectInstanceOf(date, Date, true);
     const to_iso = try f.get(date, "toISOString");
-    var iso: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_call(to_iso, date, null, 0, &iso, &exception));
-    try f.expectText(try f.keep(iso), "1970-01-02T00:00:00.000Z");
+    const CallIso = struct {
+        date: u64,
+        to_iso: u64,
+        iso: u64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var ld: u64 = 0;
+            var lf: u64 = 0;
+            var li: u64 = 0;
+            var le: u64 = 0;
+            if (c_api.jsbay_local_import(scope, s.date, &ld) != ok or
+                c_api.jsbay_local_import(scope, s.to_iso, &lf) != ok or
+                c_api.jsbay_local_call_0(scope, lf, ld, &li, &le) != ok or le != 0) return 2;
+            return c_api.jsbay_local_retain(scope, li, &s.iso);
+        }
+    };
+    var ci = CallIso{ .date = date, .to_iso = to_iso };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(f.id, CallIso.run, &ci));
+    try f.expectText(try f.keep(ci.iso), "1970-01-02T00:00:00.000Z");
 }
 
 test "object ops: construct reports non-constructors and constructor throws as exceptions" {
@@ -384,9 +615,7 @@ test "object ops: construct reports non-constructors and constructor throws as e
     try testing.expectEqual(thrown, f.construct(throws_number, &.{}, &value, &exception));
     try testing.expectEqual(@as(u64, 0), value);
     _ = try f.keep(exception);
-    var as_number: f64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_to_number(exception, &as_number));
-    try testing.expectEqual(@as(f64, 42), as_number);
+    try f.expectText(exception, "42");
 
     const throws_object = try f.eval("(function () { throw { code: 'E' }; })");
     try testing.expectEqual(thrown, f.construct(throws_object, &.{}, &value, &exception));
@@ -418,20 +647,60 @@ test "object ops: construct validates arguments and handles" {
     var f = try Fixture.init();
     defer f.deinit();
     const A = try f.eval("(class A {})");
-    var value: u64 = poison;
-    var exception: u64 = poison;
-    try testing.expectEqual(invalid_argument, c_api.jsbay_value_construct(A, null, 1, &value, &exception));
-    try testing.expectEqual(@as(u64, 0), value);
-    try testing.expectEqual(@as(u64, 0), exception);
+    const CheckArgs = struct {
+        A: u64,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var lA: u64 = 0;
+            if (c_api.jsbay_local_import(scope, s.A, &lA) != ok) {
+                s.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            var value: u64 = poison;
+            var exception: u64 = poison;
+            testing.expectEqual(invalid_argument, c_api.jsbay_local_construct(scope, lA, null, 1, &value, &exception)) catch |e| {
+                s.err = e;
+                return ok;
+            };
+            testing.expectEqual(@as(u64, 0), value) catch |e| {
+                s.err = e;
+                return ok;
+            };
+            testing.expectEqual(@as(u64, 0), exception) catch |e| {
+                s.err = e;
+                return ok;
+            };
 
-    const stale: u64 = 0x7fff_ffff_ffff;
-    try testing.expectEqual(stale_value, f.construct(stale, &.{}, &value, &exception));
-    try testing.expectEqual(@as(u64, 0), value);
-    try testing.expectEqual(@as(u64, 0), exception);
+            const stale: u64 = 0xFFFE_0700_0000_0000;
+            testing.expectEqual(stale_value, c_api.jsbay_local_construct(scope, stale, null, 0, &value, &exception)) catch |e| {
+                s.err = e;
+                return ok;
+            };
+            testing.expectEqual(@as(u64, 0), value) catch |e| {
+                s.err = e;
+                return ok;
+            };
+            testing.expectEqual(@as(u64, 0), exception) catch |e| {
+                s.err = e;
+                return ok;
+            };
 
-    const bogus_args = [_]u64{stale};
-    try testing.expectEqual(stale_value, f.construct(A, &bogus_args, &value, &exception));
-    try testing.expectEqual(@as(u64, 0), value);
+            const bogus_args = [_]u64{stale};
+            testing.expectEqual(stale_value, c_api.jsbay_local_construct(scope, lA, &bogus_args, 1, &value, &exception)) catch |e| {
+                s.err = e;
+                return ok;
+            };
+            testing.expectEqual(@as(u64, 0), value) catch |e| {
+                s.err = e;
+                return ok;
+            };
+            return ok;
+        }
+    };
+    var ca = CheckArgs{ .A = A };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(f.id, CheckArgs.run, &ca));
+    if (ca.err) |e| return e;
 }
 
 test "object ops: has sees own and inherited properties but not missing ones" {
@@ -495,13 +764,28 @@ test "object ops: has and delete reject invalid keys" {
     }
     try f.expectHas(object, "a", true);
 
+    const BadKey = struct {
+        object: u64,
+        st: c_int = 0,
+        flag: bool = true,
+        exception: u64 = poison,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var lo: u64 = 0;
+            if (c_api.jsbay_local_import(scope, s.object, &lo) != ok) return 2;
+            s.st = c_api.jsbay_local_has(scope, lo, .{ .data = null, .len = 1 }, &s.flag, &s.exception);
+            return ok;
+        }
+    };
+    var bk = BadKey{ .object = object };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(f.id, BadKey.run, &bk));
+    try testing.expectEqual(invalid_argument, bk.st);
+    try testing.expect(!bk.flag);
     var flag = true;
     var exception: u64 = poison;
-    try testing.expectEqual(invalid_argument, c_api.jsbay_value_has(object, .{ .data = null, .len = 1 }, &flag, &exception));
-    try testing.expect(!flag);
     // An empty key is valid and names the "" property.
     try f.expectHas(object, "", false);
-    try testing.expectEqual(stale_value, f.has(0x7fff_ffff_ffff, "a", &flag, &exception));
+    try testing.expectEqual(stale_value, f.has(0xFFFE_0700_0000_0000, "a", &flag, &exception));
     try testing.expect(!flag and exception == 0);
 }
 
@@ -601,7 +885,7 @@ test "object ops: keys follows ToObject for primitives and propagates trap excep
     _ = try f.keep(exception);
     try f.expectText(exception, "keys-trap");
 
-    try testing.expectEqual(stale_value, f.keys(0x7fff_ffff_ffff, &array, &exception));
+    try testing.expectEqual(stale_value, f.keys(0xFFFE_0700_0000_0000, &array, &exception));
     try testing.expect(array == 0 and exception == 0);
 }
 
@@ -690,43 +974,70 @@ test "object ops: instance_of throws for non-callable constructors and hasInstan
     _ = try f.keep(exception);
     try f.expectText(exception, "has-instance");
 
-    try testing.expectEqual(stale_value, f.instanceOf(0x7fff_ffff_ffff, value, &result, &exception));
+    try testing.expectEqual(stale_value, f.instanceOf(0xFFFE_0700_0000_0000, value, &result, &exception));
     try testing.expect(!result and exception == 0);
-    try testing.expectEqual(stale_value, f.instanceOf(value, 0x7fff_ffff_ffff, &result, &exception));
+    try testing.expectEqual(stale_value, f.instanceOf(value, 0xFFFE_0700_0000_0000, &result, &exception));
     try testing.expect(!result and exception == 0);
 }
 
-test "object ops: instance_of with jsbay_value_undefined sentinel constructor TypeErrors" {
+test "object ops: instance_of with undefined sentinel constructor TypeErrors" {
     var f = try Fixture.init();
     defer f.deinit();
-    var undef: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_undefined(f.id, &undef));
-    _ = try f.keep(undef);
-    var result = true;
-    var exception: u64 = 0;
     const value = try f.eval("({})");
-    try testing.expectEqual(thrown, f.instanceOf(value, undef, &result, &exception));
-    try testing.expect(!result);
-    try f.expectThrownTypeError(exception);
+    const Check = struct {
+        value: u64,
+        st: c_int = 0,
+        result: bool = true,
+        exc: u64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, s.value, &lv) != ok) return 2;
+            var le: u64 = 0;
+            s.st = c_api.jsbay_local_instance_of(scope, lv, 0xFFFA000000000000, &s.result, &le);
+            if (le != 0) _ = c_api.jsbay_local_retain(scope, le, &s.exc);
+            return ok;
+        }
+    };
+    var chk = Check{ .value = value };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(f.id, Check.run, &chk));
+    try testing.expectEqual(thrown, chk.st);
+    try testing.expect(!chk.result);
+    try f.expectThrownTypeError(chk.exc);
 }
 
-test "object ops: instance_of with jsbay_value_undefined left operand still runs hasInstance" {
+test "object ops: instance_of with undefined left operand still runs hasInstance" {
     var f = try Fixture.init();
     defer f.deinit();
-    var undef: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_undefined(f.id, &undef));
-    _ = try f.keep(undef);
     const custom = try f.eval("({ [Symbol.hasInstance](v) { return v === undefined; } })");
-    try f.expectInstanceOf(undef, custom, true);
     const reject = try f.eval("({ [Symbol.hasInstance](v) { return v === 1; } })");
-    try f.expectInstanceOf(undef, reject, false);
+    const Check = struct {
+        custom: u64,
+        reject: u64,
+        r1: bool = false,
+        r2: bool = true,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var lc: u64 = 0;
+            var lr: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_import(scope, s.custom, &lc) != ok or
+                c_api.jsbay_local_import(scope, s.reject, &lr) != ok) return 2;
+            if (c_api.jsbay_local_instance_of(scope, 0xFFFA000000000000, lc, &s.r1, &exc) != ok or exc != 0) return 2;
+            if (c_api.jsbay_local_instance_of(scope, 0xFFFA000000000000, lr, &s.r2, &exc) != ok or exc != 0) return 2;
+            return ok;
+        }
+    };
+    var chk = Check{ .custom = custom, .reject = reject };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(f.id, Check.run, &chk));
+    try testing.expect(chk.r1);
+    try testing.expect(!chk.r2);
 }
 
-fn throwUndefinedCallback(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+fn throwUndefinedCallback(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_value.* = 0;
-    out_exception.* = 0;
-    // Owned undefined sentinel must survive the trampoline as JS undefined, not a string Error.
-    _ = c_api.jsbay_value_undefined(instance_id, out_exception);
+    // Undefined local sentinel must survive the trampoline as JS undefined, not a string Error.
+    out_exception.* = 0xFFFA000000000000;
     return thrown;
 }
 
@@ -735,7 +1046,7 @@ test "object ops: native callback can throw the undefined sentinel" {
     defer f.deinit();
     var function: u64 = poison;
     var exception: u64 = poison;
-    try testing.expectEqual(ok, c_api.jsbay_engine_bind(f.id, utf8("throwUndef"), throwUndefinedCallback, null, null, &function, &exception));
+    try testing.expectEqual(ok, c_api.jsbay_engine_bind_local(f.id, utf8("throwUndef"), throwUndefinedCallback, null, null, &function, &exception));
     _ = try f.keep(function);
     _ = try f.eval(
         \\let caught = 'none';
@@ -757,24 +1068,49 @@ test "object ops: to_json and new_json ignore a script that replaces JSON" {
     try f.expectJson(value, "{\"a\":[1,2],\"s\":\"x\"}");
 
     const text = "{\"q\":[true,null,3]}";
-    var parsed: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_new_json(f.id, utf8(text), &parsed, &exception));
-    _ = try f.keep(parsed);
-    try testing.expectEqual(@as(u64, 0), exception);
-    _ = try f.eval("globalThis.__parsed = undefined");
-    // Publish via evaluate after setProperty would be heavier; reuse expectJson round-trip through get.
-    var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-    try testing.expectEqual(ok, c_api.jsbay_value_to_json(parsed, &bytes, &exception));
-    defer c_api.jsbay_free_bytes(bytes);
-    try testing.expectEqualStrings("{\"q\":[true,null,3]}", bytes.data.?[0..bytes.len]);
+    const JsonCheck = struct {
+        text: []const u8,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var parsed: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_new_json(scope, utf8(s.text), &parsed, &exc) != ok or exc != 0) {
+                s.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            var buf: [64]u8 = undefined;
+            var out_len: usize = 0;
+            if (c_api.jsbay_local_to_json_into(scope, parsed, &buf, buf.len, &out_len, &exc) != ok or exc != 0) {
+                s.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            testing.expectEqualStrings(s.text, buf[0..out_len]) catch |e| {
+                s.err = e;
+            };
+            return ok;
+        }
+    };
+    var jc = JsonCheck{ .text = text };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(f.id, JsonCheck.run, &jc));
+    if (jc.err) |e| return e;
 }
 
 test "object ops: handles are released and operations reject released handles" {
     var f = try Fixture.init();
     defer f.deinit();
-    var object: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_new_object(f.id, &object));
+    const MakeObj = struct {
+        obj: u64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var lo: u64 = 0;
+            if (c_api.jsbay_local_new_object(scope, &lo) != ok) return 2;
+            return c_api.jsbay_local_retain(scope, lo, &s.obj);
+        }
+    };
+    var mo = MakeObj{};
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(f.id, MakeObj.run, &mo));
+    const object = mo.obj;
     var array: u64 = 0;
     var exception: u64 = 0;
     try testing.expectEqual(ok, f.keys(object, &array, &exception));

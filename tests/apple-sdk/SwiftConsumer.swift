@@ -800,6 +800,43 @@ struct SwiftConsumer {
       fatalError("P0 ResolveBytes mismatch")
     }
     print("PASS: Apple P0 keep-alive (suspend/admission/sync-bytes)")
+
+    var escapedTurn: TurnScope?
+    let localAdd = try engine.bindLocal("swiftLocalAdd") { turn, _, args in
+      let a = try args.count > 0 ? (TurnScope.asNumber(args[0]) ?? turn.toNumber(args[0])) : 0
+      let b = try args.count > 1 ? (TurnScope.asNumber(args[1]) ?? turn.toNumber(args[1])) : 0
+      return TurnScope.number(a + b)
+    }
+    defer { try? localAdd.close() }
+    let keyScore = try engine.createKey("score")
+    defer { try? keyScore.close() }
+    var retainedLocalObj: Value?
+    try engine.withTurn { turn in
+      escapedTurn = turn
+      let mark = try turn.mark()
+      let obj = try turn.newObject()
+      let val = try turn.evaluate("swiftLocalAdd(19, 23)", filename: "swift-turn.js")
+      try turn.set(obj, key: keyScore, to: val)
+      let read = try turn.get(obj, key: keyScore)
+      guard TurnScope.asNumber(read) == 42 else { fatalError("TurnScope number mismatch") }
+      retainedLocalObj = try turn.retain(obj)
+      try turn.rewind(mark)
+    }
+    if let staleTurn = escapedTurn {
+      do {
+        _ = try staleTurn.newObject()
+        fatalError("expired TurnScope accepted allocation")
+      } catch let err as JsBayError {
+        guard case .status(let code) = err, code == JsBayStatus.staleValue else {
+          fatalError("unexpected stale TurnScope error: \(err)")
+        }
+      }
+    }
+    defer { try? retainedLocalObj?.close() }
+    guard try retainedLocalObj?.get("score").number() == 42 else {
+      fatalError("retained object lost after turn rewind")
+    }
+    print("PASS: Swift TurnScope/PropertyKey/bindLocal")
   }
 
 }

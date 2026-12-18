@@ -235,13 +235,22 @@ test "error observer: timer throw keeps the original object" {
     try testing.expectEqual(@as(u32, 1), log.count);
     try testing.expectEqual(types.ErrorKind.async_uncaught, log.kind);
     try testing.expectEqual(@as(u64, 0), log.promise);
-    var marker: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_get(log.value, .{ .data = "marker".ptr, .len = "marker".len }, &marker, &exception));
-    defer _ = c_api.jsbay_value_release(marker);
-    var number: f64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_number(marker, &number));
-    try testing.expectEqual(@as(f64, 73), number);
+    const ReadMarker = struct {
+        val: u64,
+        number: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var local_val: u64 = 0;
+            var marker: u64 = 0;
+            var exception: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.val, &local_val) != 0) return 2;
+            if (c_api.jsbay_local_get(scope, local_val, .{ .data = "marker".ptr, .len = "marker".len }, &marker, &exception) != 0) return 2;
+            return c_api.jsbay_local_to_number(scope, marker, &self.number);
+        }
+    };
+    var rm = ReadMarker{ .val = log.value };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, ReadMarker.run, &rm));
+    try testing.expectEqual(@as(f64, 73), rm.number);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(log.value));
 }
 
@@ -262,13 +271,22 @@ test "error observer: queueMicrotask throw keeps the original object" {
     try testing.expectEqual(@as(u32, 1), log.count);
     try testing.expectEqual(types.ErrorKind.async_uncaught, log.kind);
     try testing.expectEqual(@as(u64, 0), log.promise);
-    var marker: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_get(log.value, .{ .data = "marker".ptr, .len = "marker".len }, &marker, &exception));
-    defer _ = c_api.jsbay_value_release(marker);
-    var number: f64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_number(marker, &number));
-    try testing.expectEqual(@as(f64, 91), number);
+    const ReadMarker2 = struct {
+        val: u64,
+        number: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var local_val: u64 = 0;
+            var marker: u64 = 0;
+            var exception: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.val, &local_val) != 0) return 2;
+            if (c_api.jsbay_local_get(scope, local_val, .{ .data = "marker".ptr, .len = "marker".len }, &marker, &exception) != 0) return 2;
+            return c_api.jsbay_local_to_number(scope, marker, &self.number);
+        }
+    };
+    var rm2 = ReadMarker2{ .val = log.value };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, ReadMarker2.run, &rm2));
+    try testing.expectEqual(@as(f64, 91), rm2.number);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(log.value));
 }
 

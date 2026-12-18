@@ -1,4 +1,5 @@
 const engine = @import("../engine.zig");
+const engine_thread = @import("../runtime/engine_thread.zig");
 const builtin = @import("builtin");
 const host_wake = @import("js_event_loop").host_wake;
 const instance_map = @import("../runtime/instance_map.zig");
@@ -34,6 +35,7 @@ pub fn run(
     const cb = callback orelse return invalid_argument;
     if (host_wake.isNotifying()) return invalid_argument;
     const id: i32 = @intCast(instance_id);
+    if (engine_thread.isBufferBorrowActive(id)) return invalid_argument;
     if (instance_map.generationOf(id) != generation) return instance_not_found;
     if (Operations.packedTagOf(id) != null) {
         runBeforePackedAdmissionHookForTesting();
@@ -44,7 +46,7 @@ pub fn run(
         defer op.deinit();
         if (@import("../runtime/instance_map.zig").generationOf(id) != generation)
             return instance_not_found;
-        cb(user_data);
+        Operations.runWithPackedScope(&op, cb, user_data);
         return ok_status;
     }
     var op = switch (Operations.beginGenerationScopeOp(id, generation)) {
@@ -53,11 +55,12 @@ pub fn run(
     };
     defer op.deinit();
     if (op.generation != generation) return instance_not_found;
-    cb(user_data);
+    Operations.runWithApiScope(&op, cb, user_data);
     return ok_status;
 }
 
 pub export fn jsbay_engine_destroy_generation(instance_id: c_int, generation: u64) void {
-    if (host_wake.isNotifying()) return;
-    engine.destroyGeneration(@intCast(instance_id), generation);
+    const id: i32 = @intCast(instance_id);
+    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return;
+    engine.destroyGeneration(id, generation);
 }

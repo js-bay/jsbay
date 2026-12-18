@@ -4,6 +4,8 @@
 -keep class io.jsbay.EventHandler { *; }
 -keep class io.jsbay.LogHandler { *; }
 -keep class io.jsbay.LoopDriver { *; }
+-keep class io.jsbay.TurnScope { *; }
+-keep class io.jsbay.LocalCallback { *; }
 -keep class io.jsbay.Value { *; }
 -keep class io.jsbay.Callback { *; }
 -keep class io.jsbay.CallbackScope { *; }

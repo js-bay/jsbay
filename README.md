@@ -37,7 +37,7 @@ zig build test -Dbackend=quickjs_ng
 
 Unconfigured `zig build` defaults to QuickJS. The quick start above selects QuickJS-NG explicitly. Supported backend tags are `quickjs_ng`, `quickjs`, and `jsc`; JavaScriptCore requires an Apple target.
 
-The public C header is [`include/jsbay.h`](include/jsbay.h). Create and use each engine on one owner thread, release every owned `jsbay_value_t`, and destroy the engine on that same thread. `jsbay_engine_request_interrupt` and `jsbay_engine_stop_loop` are the ordinary cross-thread controls.
+The public C header is [`include/jsbay.h`](include/jsbay.h). Create and use each engine on one owner thread, prefer `jsbay_engine_with_turn` or `jsbay_engine_with_local_scope` for scoped local values and host calls, release every owned `jsbay_value_t`, and destroy the engine on that same thread. `jsbay_engine_request_interrupt` and `jsbay_engine_stop_loop` are the ordinary cross-thread controls.
 
 ```c
 #include "jsbay.h"
@@ -92,4 +92,4 @@ JS Bay is licensed under the [MIT License](LICENSE). Bundled artifacts and sourc
 
 ## Independent local packages
 
-The repository contains ten local packages: `zev`, `js_event_loop`, `inspector`, `inspector_transport`, `bytecode_cache`, `commonjs`, `hyper_box`, `cmph`, `simd_utf`, and `debug_gate`. `zig build test-packages --summary all` runs their tests; each package can also be tested from its `libs/<name>` directory. Run `zig build test-state-tcas` for the separate `state_tcas` harness. Generic CommonJS loader and registry tests are in `libs/commonjs`; tests that require an engine are in `src/tests/cjs_tests.zig`. The `cmph` and `simd_utf` modules are public; the engine provides the CJS API. See [architecture](docs/architecture.md).
+The repository contains eleven local packages: `zev`, `js_event_loop`, `inspector`, `inspector_transport`, `bytecode_cache`, `commonjs`, `hyper_value`, `cmph`, `simd_utf`, `debug_gate`, and `paged_slab`. `zig build test-packages --summary all` runs their tests; each package can also be tested from its `libs/<name>` directory. Run `zig build test-state-tcas` for the separate `state_tcas` harness. Generic CommonJS loader and registry tests are in `libs/commonjs`; tests that require an engine are in `src/tests/cjs_tests.zig`. The `cmph` and `simd_utf` modules are public; the engine provides the CJS API. See [architecture](docs/architecture.md).

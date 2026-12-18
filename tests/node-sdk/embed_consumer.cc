@@ -63,6 +63,27 @@ void generationDestroyCallback(void *opaque) {
     jsbay_engine_destroy_generation(race->id, race->generation);
 }
 
+struct EmbedReadNum { jsbay_value_t val; double out; jsbay_status_t st; };
+jsbay_status_t readEmbedNumCb(jsbay_scope_t scope, void *ud) {
+    auto *c = static_cast<EmbedReadNum *>(ud);
+    jsbay_local_t local = 0;
+    c->st = jsbay_local_import(scope, c->val, &local);
+    if (c->st == JSBAY_OK) c->st = jsbay_local_to_number(scope, local, &c->out);
+    return JSBAY_OK;
+}
+struct EmbedReadBool { jsbay_value_t val; bool out; jsbay_status_t st; };
+jsbay_status_t readEmbedBoolCb(jsbay_scope_t scope, void *ud) {
+    auto *c = static_cast<EmbedReadBool *>(ud);
+    jsbay_local_t local = 0;
+    c->st = jsbay_local_import(scope, c->val, &local);
+    if (c->st == JSBAY_OK) c->st = jsbay_local_to_bool(scope, local, &c->out);
+    return JSBAY_OK;
+}
+jsbay_status_t createReplacementNumCb(jsbay_scope_t scope, void *ud) {
+    auto *out = static_cast<jsbay_value_t *>(ud);
+    return jsbay_local_retain(scope, JSBAY_LOCAL_F64(42), out);
+}
+
 void destroyAndReplaceGeneration(GenerationDestroyRace *race) {
     while (!race->callback_entered.load())
         std::this_thread::yield();
@@ -80,7 +101,8 @@ void destroyAndReplaceGeneration(GenerationDestroyRace *race) {
         return;
     }
     replacement_generation = snapshot.generation;
-    if (jsbay_value_new_number(race->id, 42, &replacement_value) == JSBAY_OK)
+    if (jsbay_engine_with_turn(race->id, createReplacementNumCb, &replacement_value) == JSBAY_OK &&
+        replacement_value)
         race->replacement_created.store(true);
     else {
         jsbay_engine_destroy(race->id);
@@ -238,7 +260,8 @@ napi_value destroyAndReplace(napi_env env, napi_callback_info info) {
         return nullptr;
     }
     replacement_id = id;
-    if (jsbay_value_new_number(id, 42, &replacement_value) != JSBAY_OK) {
+    if (jsbay_engine_with_turn(id, createReplacementNumCb, &replacement_value) != JSBAY_OK ||
+        !replacement_value) {
         jsbay_engine_destroy(id);
         replacement_id = 0;
         napi_throw_error(env, nullptr, "could not create a replacement-generation value");
@@ -291,9 +314,13 @@ napi_value raceDestroyAndReplace(napi_env env, napi_callback_info info) {
     return result;
 }
 napi_value replacementValueIsAlive(napi_env env, napi_callback_info) {
-    double number = 0;
+    EmbedReadNum num{replacement_value, 0, JSBAY_STALE_VALUE};
     const jsbay_status_t status =
-        replacement_value ? jsbay_value_to_number(replacement_value, &number) : JSBAY_STALE_VALUE;
+        replacement_value
+            ? (jsbay_engine_with_turn(replacement_id, readEmbedNumCb, &num) == JSBAY_OK ? num.st
+                                                                                       : JSBAY_STALE_VALUE)
+            : JSBAY_STALE_VALUE;
+    const double number = num.out;
     const char source[] = "typeof globalThis.replacementProbe === 'undefined'";
     const char filename[] = "replacement-check.js";
     jsbay_value_t probe = 0, exception = 0;
@@ -302,8 +329,12 @@ napi_value replacementValueIsAlive(napi_env env, napi_callback_info) {
         {reinterpret_cast<const uint8_t *>(filename), sizeof(filename) - 1}, nullptr, &probe,
         &exception);
     bool probe_is_untouched = false;
-    if (probe_status == JSBAY_OK)
-        (void)jsbay_value_to_bool(probe, &probe_is_untouched);
+    if (probe_status == JSBAY_OK && probe) {
+        EmbedReadBool b{probe, false, JSBAY_OK};
+        if (jsbay_engine_with_turn(replacement_id, readEmbedBoolCb, &b) == JSBAY_OK &&
+            b.st == JSBAY_OK)
+            probe_is_untouched = b.out;
+    }
     if (probe)
         (void)jsbay_value_release(probe);
     if (exception)

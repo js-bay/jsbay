@@ -9,9 +9,9 @@ const sync = @import("zev");
 const backend = @import("../backend.zig");
 const dispatch = @import("../backend_dispatch.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const hyper_box = @import("hyper_box");
+const hyper_value = @import("hyper_value");
 
-pub const handle_tag: u64 = hyper_box.TAG_HEAP_OBJ;
+pub const handle_tag: u64 = hyper_value.TAG_HEAP_OBJ;
 
 pub const Entry = struct {
     instance_id: i32,
@@ -31,11 +31,11 @@ var values = std.AutoHashMap(u64, Entry).init(std.heap.c_allocator);
 var next_handle: u64 = 1;
 
 pub fn isPackedHandle(handle: u64) bool {
-    return (handle & hyper_box.TAG_MASK) == handle_tag;
+    return (handle & hyper_value.TAG_MASK) == handle_tag;
 }
 
 fn encode(raw: u64) u64 {
-    return handle_tag | (raw & hyper_box.PAYLOAD_MASK);
+    return handle_tag | (raw & hyper_value.PAYLOAD_MASK);
 }
 
 pub fn instanceFor(handle: u64) ?i32 {

@@ -48,14 +48,35 @@ test "error observer: interrupted object rejections survive recovery" {
     try helpers.evalOk(id, "void 0;");
     try testing.expectEqual(@as(u32, 3), log.count);
     for (log.values, [_][]const u8{ "one", "two", "three" }) |value, expected| {
-        var message: u64 = 0;
-        var exception: u64 = 0;
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_get(value, .{ .data = "message", .len = "message".len }, &message, &exception));
-        defer _ = c_api.jsbay_value_release(message);
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_utf8(message, &bytes, &exception));
-        defer c_api.jsbay_free_bytes(bytes);
-        const actual = if (bytes.data) |data| data[0..bytes.len] else "";
-        try testing.expectEqualStrings(expected, actual);
+        const Check = struct {
+            value: u64,
+            expected: []const u8,
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                var local_val: u64 = 0;
+                var message: u64 = 0;
+                var exception: u64 = 0;
+                if (c_api.jsbay_local_import(scope, self.value, &local_val) != 0 or
+                    c_api.jsbay_local_get(scope, local_val, .{ .data = "message", .len = "message".len }, &message, &exception) != 0)
+                {
+                    self.err = error.TestUnexpectedResult;
+                    return 0;
+                }
+                var buf: [64]u8 = undefined;
+                var out_len: usize = 0;
+                if (c_api.jsbay_local_to_utf8_into(scope, message, &buf, buf.len, &out_len, &exception) != 0) {
+                    self.err = error.TestUnexpectedResult;
+                    return 0;
+                }
+                testing.expectEqualStrings(self.expected, buf[0..out_len]) catch |e| {
+                    self.err = e;
+                };
+                return 0;
+            }
+        };
+        var check = Check{ .value = value, .expected = expected };
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Check.run, &check));
+        if (check.err) |e| return e;
     }
 }

@@ -243,6 +243,20 @@ pub fn evalPackedDiscardingResult(tag: Backend, handles: Handles, script: []cons
     return .{ .result = null, .err = "unknown backend", .err_is_heap = false };
 }
 
+pub fn hasPendingCheckpointWorkPacked(tag: Backend, handles: Handles) bool {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
+        if (cand == tag) {
+            if (comptime multi_pack.isPacked(cand)) {
+                const E = backend.Engine(cand);
+                const ctx = restorePtr(E.Context, handles.ctx_addr);
+                return E.hasPendingCheckpointWork(ctx);
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
 pub fn processPendingJobsPacked(tag: Backend, handles: Handles) void {
     inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
         if (cand == tag) {

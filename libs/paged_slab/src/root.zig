@@ -1,0 +1,1068 @@
+//! Generic 64-slot SoA paged generational slab directory with lock-free cross-thread metadata stamps.
+//!
+//! Each route key owns an isolated Shard backed by stable 64-slot SoA pages. Static page and route tables store atomic slot stamps, route states, epochs, and caller-defined RouteMeta words so concurrent readers validate coordinates and route metadata without dereferencing freed shard or page memory.
+
+const std = @import("std");
+const sync = @import("zev");
+
+pub const SLOTS_PER_PAGE: usize = 64;
+
+pub const DirectoryConfig = struct {
+    Key: type = i32,
+    max_pages: usize = 8192,
+    max_routes: usize = 8192,
+    direct_route_cap: usize = 4096,
+    gen_bits: u6 = 25,
+};
+
+pub const ReserveError = error{
+    HandleExhausted,
+    OutOfMemory,
+};
+
+pub const CommitError = error{
+    RegistryUnavailable,
+    InvalidReservation,
+};
+
+pub const SlotState = enum(u3) {
+    free = 0,
+    reserved = 1,
+    live = 2,
+    revoked = 3,
+    reclaiming = 4,
+    retired = 5,
+};
+
+const RouteState = enum(u8) {
+    free = 0,
+    open = 1,
+    closing = 2,
+};
+
+pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: DirectoryConfig) type {
+    comptime {
+        if (Config.max_pages == 0 or Config.max_pages > 16384) {
+            @compileError("paged_slab Config.max_pages must fit in 14 bits");
+        }
+        if (Config.max_routes == 0 or Config.max_routes >= std.math.maxInt(u16)) {
+            @compileError("paged_slab Config.max_routes must fit below u16 sentinel");
+        }
+        if (Config.gen_bits < 2 or Config.gen_bits > 26) {
+            @compileError("paged_slab Config.gen_bits must be between 2 and 26");
+        }
+        if (@sizeOf(RouteMeta) > 64) {
+            @compileError("paged_slab RouteMeta must fit within 64 bytes");
+        }
+    }
+
+    const GEN_BITS: comptime_int = Config.gen_bits;
+    const GenType = @Int(.unsigned, GEN_BITS);
+    const MAX_GENERATION: GenType = std.math.maxInt(GenType);
+    const GEN_MASK: u32 = (@as(u32, 1) << GEN_BITS) - 1;
+    const SENTINEL_FREE: u32 = std.math.maxInt(u32);
+    const KEY_WORDS: usize = if (@sizeOf(Config.Key) == 0) 0 else (@sizeOf(Config.Key) + @sizeOf(u64) - 1) / @sizeOf(u64);
+    const META_WORDS: usize = if (@sizeOf(RouteMeta) == 0) 0 else (@sizeOf(RouteMeta) + @sizeOf(u64) - 1) / @sizeOf(u64);
+
+    if (@sizeOf(Config.Key) > 64) {
+        @compileError("paged_slab Config.Key must fit within 64 bytes");
+    }
+
+    return struct {
+        pub const Key = Config.Key;
+        pub const Meta = RouteMeta;
+        pub const Gen = GenType;
+        pub const MAX_GEN: Gen = MAX_GENERATION;
+
+        pub const SlotRef = struct {
+            page_id: u16,
+            offset: u6,
+            generation: Gen,
+            tag: bool = false,
+        };
+
+        pub const ResolvedMeta = struct {
+            key: Key,
+            meta: RouteMeta,
+            route_id: u16,
+            page_id: u16,
+            offset: u6,
+            generation: Gen,
+            tag: bool,
+        };
+
+        pub const Pin = struct {
+            shard: *Shard,
+            page: *Page,
+            page_id: u16,
+            offset: u6,
+            value: T,
+            tag: bool,
+        };
+
+        pub const ReclaimedItem = struct {
+            value: T,
+            tag: bool,
+        };
+
+        pub const RevokeResult = union(enum) {
+            not_found,
+            deferred,
+            reclaim: ReclaimedItem,
+        };
+
+        pub const LookupResult = struct {
+            page: *Page,
+            offset: u6,
+            value: T,
+            tag: bool,
+        };
+
+        pub const FoundSlot = struct {
+            shard: *Shard,
+            page: *Page,
+            page_id: u16,
+            offset: u6,
+            key: Key,
+            meta: RouteMeta,
+        };
+
+        const Reservation = struct {
+            page_id: u16,
+            offset: u6,
+            generation: Gen,
+        };
+
+        /// 64-slot structure-of-arrays page owned by a single Shard.
+        pub const Page = struct {
+            payloads: [SLOTS_PER_PAGE]T,
+            pins: [SLOTS_PER_PAGE]u32,
+            next_free: [SLOTS_PER_PAGE]u32,
+            states: [SLOTS_PER_PAGE]SlotState,
+            generations: [SLOTS_PER_PAGE]Gen,
+            tag_mask: u64,
+            reserved_mask: u64,
+            page_id: u16,
+            next_in_shard: ?*Page,
+
+            pub inline fn hasTag(self: *const Page, offset: u6) bool {
+                return ((self.tag_mask >> offset) & 1) != 0;
+            }
+
+            inline fn setTag(self: *Page, offset: u6, tag: bool) void {
+                const bit = @as(u64, 1) << offset;
+                if (tag) self.tag_mask |= bit else self.tag_mask &= ~bit;
+            }
+
+            pub inline fn isReservedSlot(self: *const Page, offset: u6) bool {
+                return ((self.reserved_mask >> offset) & 1) != 0;
+            }
+
+            inline fn setReserved(self: *Page, offset: u6, reserved: bool) void {
+                const bit = @as(u64, 1) << offset;
+                if (reserved) self.reserved_mask |= bit else self.reserved_mask &= ~bit;
+            }
+        };
+
+        /// Lock-free per-page stamp table in static storage; never freed.
+        pub const PageMeta = struct {
+            route_plus_one: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+            stamps: [SLOTS_PER_PAGE]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0)),
+        };
+
+        /// Lock-free per-route ownership and epoch metadata in static storage; never freed.
+        pub const RouteSlot = struct {
+            state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(RouteState.free)),
+            epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+            shard_ptr: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            key_words: [KEY_WORDS]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
+            meta_words: [META_WORDS]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
+        };
+
+        var initialized: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+        var dir_mutex: sync.Mutex = .{};
+        var dir_allocator: ?std.mem.Allocator = null;
+
+        var page_ptrs: [Config.max_pages]?*Page = @splat(null);
+        var page_metas: [Config.max_pages]PageMeta = @splat(.{});
+        var route_metas: [Config.max_routes]RouteSlot = @splat(.{});
+
+        var direct_routes_plus_one: [Config.direct_route_cap]std.atomic.Value(u16) =
+            @splat(std.atomic.Value(u16).init(0));
+        var overflow_routes: std.AutoHashMapUnmanaged(Key, u16) = .{};
+
+        var free_page_ids: [Config.max_pages]u16 = @splat(0);
+        var free_page_count: usize = 0;
+        var next_fresh_page_id: usize = 0;
+        var max_touched_page_id: u16 = 0;
+
+        var free_route_ids: [Config.max_routes]u16 = @splat(0);
+        var free_route_count: usize = 0;
+        var next_fresh_route_id: usize = 0;
+        var max_touched_route_id: u16 = 0;
+
+        inline fn packStamp(state: SlotState, tag: bool, generation: Gen) u32 {
+            return (@as(u32, @backingInt(state)) << 29) |
+                (@as(u32, @intFromBool(tag)) << 28) |
+                (@as(u32, generation) & GEN_MASK);
+        }
+
+        inline fn stampState(stamp: u32) SlotState {
+            const raw: u3 = @truncate(stamp >> 29);
+            return switch (raw) {
+                0 => .free,
+                1 => .reserved,
+                2 => .live,
+                3 => .revoked,
+                4 => .reclaiming,
+                5 => .retired,
+                else => .free,
+            };
+        }
+
+        fn storeAtomicWords(comptime ValueType: type, comptime WORDS: usize, slots: *[WORDS]std.atomic.Value(u64), val: ValueType) void {
+            if (comptime WORDS == 0) return;
+            var raw_words: [WORDS]u64 = @splat(0);
+            const dst_bytes: [*]u8 = @ptrCast(&raw_words);
+            const src_bytes: [*]const u8 = @ptrCast(&val);
+            @memcpy(dst_bytes[0..@sizeOf(ValueType)], src_bytes[0..@sizeOf(ValueType)]);
+            for (slots, raw_words) |*slot, word| {
+                slot.store(word, .release);
+            }
+        }
+
+        fn loadAtomicWords(comptime ValueType: type, comptime WORDS: usize, slots: *const [WORDS]std.atomic.Value(u64)) ValueType {
+            if (comptime WORDS == 0) return std.mem.zeroes(ValueType);
+            var raw_words: [WORDS]u64 = undefined;
+            for (&raw_words, slots.*) |*dst, slot| {
+                dst.* = slot.load(.acquire);
+            }
+            var out: ValueType = undefined;
+            const dst_bytes: [*]u8 = @ptrCast(&out);
+            const src_bytes: [*]const u8 = @ptrCast(&raw_words);
+            @memcpy(dst_bytes[0..@sizeOf(ValueType)], src_bytes[0..@sizeOf(ValueType)]);
+            return out;
+        }
+
+        inline fn storeRouteKey(rm: *RouteSlot, key: Key) void {
+            storeAtomicWords(Key, KEY_WORDS, &rm.key_words, key);
+        }
+
+        inline fn loadRouteKey(rm: *const RouteSlot) Key {
+            return loadAtomicWords(Key, KEY_WORDS, &rm.key_words);
+        }
+
+        inline fn storeMeta(rm: *RouteSlot, meta: RouteMeta) void {
+            storeAtomicWords(RouteMeta, META_WORDS, &rm.meta_words, meta);
+        }
+
+        inline fn loadMeta(rm: *const RouteSlot) RouteMeta {
+            return loadAtomicWords(RouteMeta, META_WORDS, &rm.meta_words);
+        }
+
+        fn keyIsDirect(key: Key) ?usize {
+            if (comptime Config.direct_route_cap == 0) return null;
+            if (comptime @typeInfo(Key) != .int) return null;
+            if (key < 0) return null;
+            const idx: u128 = @intCast(key);
+            if (idx >= Config.direct_route_cap) return null;
+            return @intCast(idx);
+        }
+
+        inline fn packSlotIdx(page_id: u16, offset: u6) u32 {
+            return (@as(u32, page_id) << 6) | @as(u32, offset);
+        }
+
+        inline fn unpackPageId(packed_idx: u32) u16 {
+            return @intCast(packed_idx >> 6);
+        }
+
+        inline fn unpackOffset(packed_idx: u32) u6 {
+            return @intCast(packed_idx & 0x3F);
+        }
+
+        pub const Shard = struct {
+            allocator: std.mem.Allocator,
+            key: Key,
+            route_id: u16,
+            pages_head: ?*Page = null,
+            free_head: u32 = SENTINEL_FREE,
+            free_tail: u32 = SENTINEL_FREE,
+            live_count: usize = 0,
+
+            fn popFreeSlot(self: *Shard) ?Reservation {
+                if (self.free_head == SENTINEL_FREE) return null;
+                const head_packed = self.free_head;
+                const page_id = unpackPageId(head_packed);
+                const offset = unpackOffset(head_packed);
+                const page = page_ptrs[page_id] orelse return null;
+                const next = page.next_free[offset];
+                self.free_head = next;
+                if (next == SENTINEL_FREE) self.free_tail = SENTINEL_FREE;
+                page.next_free[offset] = SENTINEL_FREE;
+                return .{
+                    .page_id = page_id,
+                    .offset = offset,
+                    .generation = page.generations[offset],
+                };
+            }
+
+            pub fn pushFreeSlotTail(self: *Shard, page_id: u16, offset: u6) void {
+                const page = page_ptrs[page_id] orelse return;
+                page.next_free[offset] = SENTINEL_FREE;
+                const packed_idx = packSlotIdx(page_id, offset);
+                if (self.free_tail != SENTINEL_FREE) {
+                    const tail_page = page_ptrs[unpackPageId(self.free_tail)].?;
+                    tail_page.next_free[unpackOffset(self.free_tail)] = packed_idx;
+                    self.free_tail = packed_idx;
+                } else {
+                    self.free_head = packed_idx;
+                    self.free_tail = packed_idx;
+                }
+            }
+
+            fn allocPage(self: *Shard) ReserveError!void {
+                const page = self.allocator.create(Page) catch return error.OutOfMemory;
+                errdefer self.allocator.destroy(page);
+
+                dir_mutex.lock();
+                const page_id = acquirePageIdLocked() catch |err| {
+                    dir_mutex.unlock();
+                    return err;
+                };
+                if (page_id > max_touched_page_id) max_touched_page_id = page_id;
+
+                page.* = .{
+                    .payloads = undefined,
+                    .pins = @splat(0),
+                    .next_free = @splat(SENTINEL_FREE),
+                    .states = @splat(.free),
+                    .generations = @splat(1),
+                    .tag_mask = 0,
+                    .reserved_mask = 0,
+                    .page_id = page_id,
+                    .next_in_shard = self.pages_head,
+                };
+                page_ptrs[page_id] = page;
+                self.pages_head = page;
+
+                const meta = &page_metas[page_id];
+                var i: usize = 0;
+                while (i < SLOTS_PER_PAGE) : (i += 1) {
+                    const prev_stamp = meta.stamps[i].load(.monotonic);
+                    if (stampState(prev_stamp) == .retired) {
+                        page.states[i] = .retired;
+                        page.generations[i] = MAX_GEN;
+                        continue;
+                    }
+                    const prev_gen: Gen = @truncate(prev_stamp & GEN_MASK);
+                    const init_gen: Gen = if (prev_gen == 0) 1 else prev_gen;
+                    page.states[i] = .free;
+                    page.generations[i] = init_gen;
+                    meta.stamps[i].store(packStamp(.free, false, init_gen), .monotonic);
+                }
+                meta.route_plus_one.store(@as(u32, self.route_id) + 1, .release);
+                dir_mutex.unlock();
+
+                i = 0;
+                while (i < SLOTS_PER_PAGE) : (i += 1) {
+                    if (page.states[i] == .free) {
+                        self.pushFreeSlotTail(page_id, @intCast(i));
+                    }
+                }
+            }
+
+            fn acquireSlot(self: *Shard) ReserveError!Reservation {
+                if (self.popFreeSlot()) |slot| return slot;
+                try self.allocPage();
+                return self.popFreeSlot() orelse error.HandleExhausted;
+            }
+
+            pub fn allocLive(self: *Shard, value: T, tag: bool) ReserveError!SlotRef {
+                const slot = try self.acquireSlot();
+                const page = page_ptrs[slot.page_id].?;
+                page.payloads[slot.offset] = value;
+                page.pins[slot.offset] = 0;
+                page.states[slot.offset] = .live;
+                page.setTag(slot.offset, tag);
+                page.setReserved(slot.offset, false);
+                self.live_count += 1;
+
+                const stamp = packStamp(.live, tag, slot.generation);
+                page_metas[slot.page_id].stamps[slot.offset].store(stamp, .release);
+                return .{
+                    .page_id = slot.page_id,
+                    .offset = slot.offset,
+                    .generation = slot.generation,
+                    .tag = tag,
+                };
+            }
+
+            fn reserveSlot(self: *Shard) ReserveError!SlotRef {
+                const slot = try self.acquireSlot();
+                const page = page_ptrs[slot.page_id].?;
+                page.payloads[slot.offset] = undefined;
+                page.pins[slot.offset] = 0;
+                page.states[slot.offset] = .reserved;
+                page.setTag(slot.offset, false);
+                page.setReserved(slot.offset, true);
+
+                page_metas[slot.page_id].stamps[slot.offset].store(
+                    packStamp(.reserved, false, slot.generation),
+                    .release,
+                );
+                return .{
+                    .page_id = slot.page_id,
+                    .offset = slot.offset,
+                    .generation = slot.generation,
+                    .tag = false,
+                };
+            }
+
+            pub fn lookupLive(self: *const Shard, ref: SlotRef) ?LookupResult {
+                if (ref.page_id >= Config.max_pages) return null;
+                if (page_metas[ref.page_id].route_plus_one.load(.acquire) != @as(u32, self.route_id) + 1) return null;
+                const page = page_ptrs[ref.page_id] orelse return null;
+                if (page.states[ref.offset] != .live) return null;
+                if (page.hasTag(ref.offset) != ref.tag) return null;
+                if (page.generations[ref.offset] != ref.generation) return null;
+                return .{
+                    .page = page,
+                    .offset = ref.offset,
+                    .value = page.payloads[ref.offset],
+                    .tag = ref.tag,
+                };
+            }
+
+            pub fn pinLive(self: *Shard, ref: SlotRef) ?Pin {
+                const found = self.lookupLive(ref) orelse return null;
+                if (found.page.pins[found.offset] == std.math.maxInt(u32)) return null;
+                found.page.pins[found.offset] += 1;
+                return .{
+                    .shard = self,
+                    .page = found.page,
+                    .page_id = ref.page_id,
+                    .offset = found.offset,
+                    .value = found.value,
+                    .tag = found.tag,
+                };
+            }
+
+            pub fn finishReclaim(self: *Shard, page_id: u16, offset: u6) void {
+                if (page_id >= Config.max_pages) return;
+                const page = page_ptrs[page_id] orelse return;
+                if (page.states[offset] != .reclaiming) return;
+
+                page.payloads[offset] = undefined;
+                page.pins[offset] = 0;
+                page.setTag(offset, false);
+                page.setReserved(offset, false);
+
+                const gen = page.generations[offset];
+                if (gen >= MAX_GEN) {
+                    page.states[offset] = .retired;
+                    page_metas[page_id].stamps[offset].store(packStamp(.retired, false, MAX_GEN), .release);
+                    return;
+                }
+
+                const next_gen: Gen = gen + 1;
+                page.generations[offset] = next_gen;
+                page.states[offset] = .free;
+                page_metas[page_id].stamps[offset].store(packStamp(.free, false, next_gen), .release);
+                self.pushFreeSlotTail(page_id, offset);
+            }
+
+            pub fn beginRevoke(self: *Shard, ref: SlotRef) RevokeResult {
+                const found = self.lookupLive(ref) orelse return .not_found;
+                const page = found.page;
+                const offset = found.offset;
+                const payload = page.payloads[offset];
+                page.states[offset] = .revoked;
+                if (self.live_count > 0) self.live_count -= 1;
+
+                if (page.pins[offset] > 0) {
+                    page_metas[ref.page_id].stamps[offset].store(
+                        packStamp(.revoked, ref.tag, page.generations[offset]),
+                        .release,
+                    );
+                    return .deferred;
+                }
+
+                page.states[offset] = .reclaiming;
+                page_metas[ref.page_id].stamps[offset].store(
+                    packStamp(.reclaiming, false, page.generations[offset]),
+                    .release,
+                );
+                return .{ .reclaim = .{ .value = payload, .tag = ref.tag } };
+            }
+
+            pub fn abortReclaim(self: *Shard, ref: SlotRef, item: ReclaimedItem) void {
+                if (ref.page_id >= Config.max_pages) return;
+                const page = page_ptrs[ref.page_id] orelse return;
+                if (page.states[ref.offset] != .reclaiming or page.generations[ref.offset] != ref.generation) return;
+                page.payloads[ref.offset] = item.value;
+                page.pins[ref.offset] = 0;
+                page.states[ref.offset] = .live;
+                page.setTag(ref.offset, item.tag);
+                self.live_count += 1;
+                page_metas[ref.page_id].stamps[ref.offset].store(
+                    packStamp(.live, item.tag, ref.generation),
+                    .release,
+                );
+            }
+
+            pub fn unpinShouldReclaim(pin: Pin) ?ReclaimedItem {
+                const page = pin.page;
+                std.debug.assert(page.pins[pin.offset] > 0);
+                page.pins[pin.offset] -= 1;
+                if (page.pins[pin.offset] == 0 and page.states[pin.offset] == .revoked) {
+                    const value = page.payloads[pin.offset];
+                    const tag = page.hasTag(pin.offset);
+                    page.states[pin.offset] = .reclaiming;
+                    page_metas[pin.page_id].stamps[pin.offset].store(
+                        packStamp(.reclaiming, false, page.generations[pin.offset]),
+                        .release,
+                    );
+                    return .{ .value = value, .tag = tag };
+                }
+                return null;
+            }
+        };
+
+        fn acquirePageIdLocked() ReserveError!u16 {
+            if (free_page_count > 0) {
+                free_page_count -= 1;
+                return free_page_ids[free_page_count];
+            }
+            if (next_fresh_page_id >= Config.max_pages) return error.HandleExhausted;
+            const id: u16 = @intCast(next_fresh_page_id);
+            next_fresh_page_id += 1;
+            return id;
+        }
+
+        fn releasePageIdLocked(page_id: u16) void {
+            if (free_page_count < Config.max_pages) {
+                free_page_ids[free_page_count] = page_id;
+                free_page_count += 1;
+            }
+        }
+
+        fn acquireRouteIdLocked() ?u16 {
+            if (free_route_count > 0) {
+                free_route_count -= 1;
+                return free_route_ids[free_route_count];
+            }
+            if (next_fresh_route_id >= Config.max_routes) return null;
+            const id: u16 = @intCast(next_fresh_route_id);
+            next_fresh_route_id += 1;
+            return id;
+        }
+
+        fn releaseRouteIdLocked(route_id: u16) void {
+            if (free_route_count < Config.max_routes) {
+                free_route_ids[free_route_count] = route_id;
+                free_route_count += 1;
+            }
+        }
+
+        fn routeIdForKeyLocked(key: Key) ?u16 {
+            if (comptime Config.direct_route_cap > 0) {
+                if (keyIsDirect(key)) |idx| {
+                    const raw = direct_routes_plus_one[idx].load(.acquire);
+                    if (raw == 0) return null;
+                    return raw - 1;
+                }
+            }
+            return overflow_routes.get(key);
+        }
+
+        fn resetStaticTablesLocked() void {
+            var r: usize = 0;
+            const route_bound = @min(Config.max_routes, @as(usize, max_touched_route_id) + 1);
+            while (r < route_bound) : (r += 1) {
+                const rm = &route_metas[r];
+                const addr = rm.shard_ptr.load(.monotonic);
+                if (addr != 0) {
+                    const shard: *Shard = @ptrFromInt(addr);
+                    var page = shard.pages_head;
+                    while (page) |cur| {
+                        const next = cur.next_in_shard;
+                        page_ptrs[cur.page_id] = null;
+                        shard.allocator.destroy(cur);
+                        page = next;
+                    }
+                    shard.allocator.destroy(shard);
+                }
+                rm.* = .{};
+            }
+
+            var p: usize = 0;
+            const page_bound = @min(Config.max_pages, @as(usize, max_touched_page_id) + 1);
+            while (p < page_bound) : (p += 1) {
+                page_metas[p] = .{};
+                page_ptrs[p] = null;
+            }
+
+            if (Config.direct_route_cap > 0) {
+                for (&direct_routes_plus_one) |*slot| slot.store(0, .monotonic);
+            }
+            free_page_count = 0;
+            next_fresh_page_id = 0;
+            max_touched_page_id = 0;
+            free_route_count = 0;
+            next_fresh_route_id = 0;
+            max_touched_route_id = 0;
+        }
+
+        pub fn ensureInitialized(allocator: std.mem.Allocator) bool {
+            if (initialized.load(.acquire)) return true;
+            dir_mutex.lock();
+            defer dir_mutex.unlock();
+            if (initialized.load(.monotonic)) return true;
+            dir_allocator = allocator;
+            overflow_routes = .{};
+            initialized.store(true, .release);
+            return true;
+        }
+
+        pub fn init(allocator: std.mem.Allocator) void {
+            dir_mutex.lock();
+            defer dir_mutex.unlock();
+            resetStaticTablesLocked();
+            if (dir_allocator) |old_alloc| overflow_routes.deinit(old_alloc);
+            dir_allocator = allocator;
+            overflow_routes = .{};
+            initialized.store(true, .release);
+        }
+
+        pub fn deinit() void {
+            dir_mutex.lock();
+            defer dir_mutex.unlock();
+            initialized.store(false, .release);
+            resetStaticTablesLocked();
+            if (dir_allocator) |old_alloc| overflow_routes.deinit(old_alloc);
+            overflow_routes = .{};
+            dir_allocator = null;
+        }
+
+        pub fn isInitialized() bool {
+            return initialized.load(.acquire);
+        }
+
+        pub fn createShard(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) ?*Shard {
+            return createShardImpl(allocator, key, meta) catch null;
+        }
+
+        fn createShardImpl(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) error{ NotInitialized, DuplicateKey, OutOfMemory, HandleExhausted }!*Shard {
+            _ = ensureInitialized(allocator);
+
+            const shard = try allocator.create(Shard);
+            errdefer allocator.destroy(shard);
+
+            dir_mutex.lock();
+            defer dir_mutex.unlock();
+
+            if (!initialized.load(.monotonic)) return error.NotInitialized;
+            if (routeIdForKeyLocked(key) != null) return error.DuplicateKey;
+            const route_id = acquireRouteIdLocked() orelse return error.HandleExhausted;
+            errdefer releaseRouteIdLocked(route_id);
+            if (route_id > max_touched_route_id) max_touched_route_id = route_id;
+
+            shard.* = .{
+                .allocator = allocator,
+                .key = key,
+                .route_id = route_id,
+            };
+
+            if (comptime Config.direct_route_cap > 0) {
+                if (keyIsDirect(key)) |idx| {
+                    direct_routes_plus_one[idx].store(route_id + 1, .seq_cst);
+                } else {
+                    const map_alloc = dir_allocator orelse allocator;
+                    try overflow_routes.put(map_alloc, key, route_id);
+                }
+            } else {
+                const map_alloc = dir_allocator orelse allocator;
+                try overflow_routes.put(map_alloc, key, route_id);
+            }
+
+            const rm = &route_metas[route_id];
+            const epoch = rm.epoch.load(.monotonic);
+            rm.epoch.store(epoch + 1, .seq_cst);
+            storeRouteKey(rm, key);
+            storeMeta(rm, meta);
+            rm.shard_ptr.store(@intFromPtr(shard), .release);
+            rm.state.store(@backingInt(RouteState.open), .release);
+            rm.epoch.store(epoch + 2, .seq_cst);
+            return shard;
+        }
+
+        pub fn detachShard(key: Key, explicit_shard: ?*Shard) ?*Shard {
+            dir_mutex.lock();
+            defer dir_mutex.unlock();
+
+            if (!initialized.load(.monotonic)) return null;
+            var detached_route: ?u16 = null;
+            if (explicit_shard) |s| {
+                detached_route = s.route_id;
+                if (comptime Config.direct_route_cap > 0) {
+                    if (keyIsDirect(key)) |idx| {
+                        const raw = direct_routes_plus_one[idx].load(.monotonic);
+                        if (raw == s.route_id + 1) direct_routes_plus_one[idx].store(0, .seq_cst);
+                    } else {
+                        _ = overflow_routes.remove(key);
+                    }
+                } else {
+                    _ = overflow_routes.remove(key);
+                }
+            } else {
+                if (comptime Config.direct_route_cap > 0) {
+                    if (keyIsDirect(key)) |idx| {
+                        const raw = direct_routes_plus_one[idx].load(.monotonic);
+                        if (raw != 0) {
+                            detached_route = raw - 1;
+                            direct_routes_plus_one[idx].store(0, .seq_cst);
+                        }
+                    } else if (overflow_routes.fetchRemove(key)) |kv| {
+                        detached_route = kv.value;
+                    }
+                } else if (overflow_routes.fetchRemove(key)) |kv| {
+                    detached_route = kv.value;
+                }
+            }
+
+            const route_id = detached_route orelse return explicit_shard;
+            const rm = &route_metas[route_id];
+            const epoch = rm.epoch.load(.monotonic);
+            rm.epoch.store(epoch + 1, .seq_cst);
+            rm.state.store(@backingInt(RouteState.closing), .seq_cst);
+            const addr = rm.shard_ptr.load(.monotonic);
+            rm.shard_ptr.store(0, .seq_cst);
+            if (addr != 0) return @ptrFromInt(addr);
+            return explicit_shard;
+        }
+
+        pub fn retireDetachedShard(
+            shard: ?*Shard,
+            route_only_id: ?u16,
+            destroy_ctx: anytype,
+            comptime destroyFn: anytype,
+        ) void {
+            if (shard == null) {
+                if (route_only_id) |route_id| {
+                    dir_mutex.lock();
+                    const rm = &route_metas[route_id];
+                    rm.state.store(@backingInt(RouteState.free), .seq_cst);
+                    rm.epoch.store(rm.epoch.load(.monotonic) + 1, .seq_cst);
+                    releaseRouteIdLocked(route_id);
+                    dir_mutex.unlock();
+                }
+                return;
+            }
+            const s = shard.?;
+            const route_id = s.route_id;
+
+            var cur_page = s.pages_head;
+            while (cur_page) |page| {
+                const meta = &page_metas[page.page_id];
+                var i: usize = 0;
+                while (i < SLOTS_PER_PAGE) : (i += 1) {
+                    const prev_state = page.states[i];
+                    if (prev_state == .retired) {
+                        meta.stamps[i].store(packStamp(.retired, false, MAX_GEN), .release);
+                        continue;
+                    }
+                    const gen = page.generations[i];
+                    const next_stamp: u32 = switch (prev_state) {
+                        .free => packStamp(.free, false, gen),
+                        .reserved, .live, .revoked, .reclaiming => if (gen >= MAX_GEN) blk: {
+                            page.states[i] = .retired;
+                            break :blk packStamp(.retired, false, MAX_GEN);
+                        } else packStamp(.free, false, gen + 1),
+                        .retired => packStamp(.retired, false, MAX_GEN),
+                    };
+                    const live_or_revoked = (prev_state == .live or prev_state == .revoked);
+                    const tag = page.hasTag(@intCast(i));
+                    const payload = page.payloads[i];
+                    page.states[i] = .reclaiming;
+                    meta.stamps[i].store(next_stamp, .release);
+                    if (live_or_revoked) {
+                        destroyFn(destroy_ctx, payload, tag);
+                    }
+                }
+                cur_page = page.next_in_shard;
+            }
+
+            dir_mutex.lock();
+            cur_page = s.pages_head;
+            while (cur_page) |page| {
+                var has_usable = false;
+                var i: usize = 0;
+                while (i < SLOTS_PER_PAGE) : (i += 1) {
+                    if (stampState(page_metas[page.page_id].stamps[i].load(.monotonic)) != .retired) {
+                        has_usable = true;
+                        break;
+                    }
+                }
+                page_metas[page.page_id].route_plus_one.store(0, .seq_cst);
+                page_ptrs[page.page_id] = null;
+                if (has_usable) releasePageIdLocked(page.page_id);
+                cur_page = page.next_in_shard;
+            }
+            const rm = &route_metas[route_id];
+            rm.state.store(@backingInt(RouteState.free), .seq_cst);
+            rm.epoch.store(rm.epoch.load(.monotonic) + 1, .seq_cst);
+            releaseRouteIdLocked(route_id);
+            dir_mutex.unlock();
+
+            var free_page = s.pages_head;
+            while (free_page) |page| {
+                const next = page.next_in_shard;
+                s.allocator.destroy(page);
+                free_page = next;
+            }
+            s.allocator.destroy(s);
+        }
+
+        pub fn resolveMetadata(ref: SlotRef) ?ResolvedMeta {
+            if (!initialized.load(.acquire)) return null;
+            if (ref.page_id >= Config.max_pages) return null;
+
+            const pm = &page_metas[ref.page_id];
+            const wanted = packStamp(.live, ref.tag, ref.generation);
+            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+
+            const route_raw = pm.route_plus_one.load(.acquire);
+            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return null;
+            const route_id: u16 = @intCast(route_raw - 1);
+
+            const rm = &route_metas[route_id];
+            const epoch_before = rm.epoch.load(.acquire);
+            if ((epoch_before & 1) != 0) return null;
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            const key = loadRouteKey(rm);
+            const meta = loadMeta(rm);
+
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            if (rm.epoch.load(.acquire) != epoch_before) return null;
+            if (pm.route_plus_one.load(.acquire) != route_raw) return null;
+            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+
+            return .{
+                .key = key,
+                .meta = meta,
+                .route_id = route_id,
+                .page_id = ref.page_id,
+                .offset = ref.offset,
+                .generation = ref.generation,
+                .tag = ref.tag,
+            };
+        }
+
+        /// Resolve only the owning route key for a live SlotRef without copying RouteMeta words.
+        pub inline fn keyForLiveRef(ref: SlotRef) ?Key {
+            if (!initialized.load(.acquire)) return null;
+            if (ref.page_id >= Config.max_pages) return null;
+
+            const pm = &page_metas[ref.page_id];
+            const wanted = packStamp(.live, ref.tag, ref.generation);
+            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+
+            const route_raw = pm.route_plus_one.load(.acquire);
+            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return null;
+            const rm = &route_metas[route_raw - 1];
+            const epoch_before = rm.epoch.load(.acquire);
+            if ((epoch_before & 1) != 0) return null;
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            const key = loadRouteKey(rm);
+
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            if (rm.epoch.load(.acquire) != epoch_before) return null;
+            if (pm.route_plus_one.load(.acquire) != route_raw) return null;
+            return key;
+        }
+
+        pub fn routeMeta(key: Key) ?RouteMeta {
+            if (!initialized.load(.acquire)) return null;
+            const route_id: u16 = blk: {
+                if (comptime Config.direct_route_cap > 0) {
+                    if (keyIsDirect(key)) |idx| {
+                        const raw = direct_routes_plus_one[idx].load(.acquire);
+                        if (raw == 0 or raw - 1 >= Config.max_routes) return null;
+                        break :blk raw - 1;
+                    }
+                }
+                dir_mutex.lock();
+                defer dir_mutex.unlock();
+                if (!initialized.load(.monotonic)) return null;
+                break :blk overflow_routes.get(key) orelse return null;
+            };
+            const rm = &route_metas[route_id];
+            const epoch_before = rm.epoch.load(.acquire);
+            if ((epoch_before & 1) != 0) return null;
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            if (!std.meta.eql(loadRouteKey(rm), key)) return null;
+            const meta = loadMeta(rm);
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            if (rm.epoch.load(.acquire) != epoch_before) return null;
+            return meta;
+        }
+
+        pub fn shardForKey(key: Key) ?*Shard {
+            if (!initialized.load(.acquire)) return null;
+            if (comptime Config.direct_route_cap > 0) {
+                if (keyIsDirect(key)) |idx| {
+                    const raw = direct_routes_plus_one[idx].load(.acquire);
+                    if (raw == 0 or raw - 1 >= Config.max_routes) return null;
+                    const rm = &route_metas[raw - 1];
+                    if (rm.state.load(.acquire) != @backingInt(RouteState.open) or !std.meta.eql(loadRouteKey(rm), key)) return null;
+                    const addr = rm.shard_ptr.load(.acquire);
+                    return if (addr == 0) null else @ptrFromInt(addr);
+                }
+            }
+            dir_mutex.lock();
+            defer dir_mutex.unlock();
+            if (!initialized.load(.monotonic)) return null;
+            const route_id = routeIdForKeyLocked(key) orelse return null;
+            const rm = &route_metas[route_id];
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            const addr = rm.shard_ptr.load(.acquire);
+            return if (addr == 0) null else @ptrFromInt(addr);
+        }
+
+        /// Resolve a slot ref and its owning shard, page, and route metadata in one lock-free pass.
+        pub fn shardForRef(ref: SlotRef) ?FoundSlot {
+            if (!initialized.load(.acquire)) return null;
+            if (ref.page_id >= Config.max_pages) return null;
+
+            const pm = &page_metas[ref.page_id];
+            const wanted = packStamp(.live, ref.tag, ref.generation);
+            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+
+            const route_raw = pm.route_plus_one.load(.acquire);
+            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return null;
+            const rm = &route_metas[route_raw - 1];
+            const epoch_before = rm.epoch.load(.acquire);
+            if ((epoch_before & 1) != 0) return null;
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            const key = loadRouteKey(rm);
+            const meta = loadMeta(rm);
+            const addr = rm.shard_ptr.load(.acquire);
+            if (addr == 0) return null;
+
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            if (rm.epoch.load(.acquire) != epoch_before) return null;
+            if (pm.route_plus_one.load(.acquire) != route_raw) return null;
+            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+
+            const page = page_ptrs[ref.page_id] orelse return null;
+            if (page.states[ref.offset] != .live or page.hasTag(ref.offset) != ref.tag or page.generations[ref.offset] != ref.generation) {
+                return null;
+            }
+            return .{
+                .shard = @ptrFromInt(addr),
+                .page = page,
+                .page_id = ref.page_id,
+                .offset = ref.offset,
+                .key = key,
+                .meta = meta,
+            };
+        }
+
+        pub fn reserveSlotForKey(key: Key) ReserveError!SlotRef {
+            const shard = shardForKey(key) orelse return error.HandleExhausted;
+            return shard.reserveSlot();
+        }
+
+        pub fn commitReservedSlot(ref: SlotRef, value: T) CommitError!void {
+            if (!initialized.load(.acquire)) return error.RegistryUnavailable;
+            if (ref.tag) return error.InvalidReservation;
+            const page = if (ref.page_id < Config.max_pages) (page_ptrs[ref.page_id] orelse return error.InvalidReservation) else return error.InvalidReservation;
+            if (page.states[ref.offset] != .reserved or page.generations[ref.offset] != ref.generation) {
+                return error.InvalidReservation;
+            }
+            const route_raw = page_metas[ref.page_id].route_plus_one.load(.acquire);
+            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return error.InvalidReservation;
+            const rm = &route_metas[route_raw - 1];
+            const addr = rm.shard_ptr.load(.acquire);
+            if (addr == 0) return error.InvalidReservation;
+            const shard: *Shard = @ptrFromInt(addr);
+
+            page.payloads[ref.offset] = value;
+            page.pins[ref.offset] = 0;
+            page.states[ref.offset] = .live;
+            page.setTag(ref.offset, false);
+            page.setReserved(ref.offset, false);
+            shard.live_count += 1;
+
+            page_metas[ref.page_id].stamps[ref.offset].store(
+                packStamp(.live, false, ref.generation),
+                .release,
+            );
+        }
+
+        pub fn cancelReservedSlot(ref: SlotRef) void {
+            if (!initialized.load(.acquire)) return;
+            if (ref.tag) return;
+            if (ref.page_id >= Config.max_pages) return;
+            const page = page_ptrs[ref.page_id] orelse return;
+            if (page.states[ref.offset] != .reserved or page.generations[ref.offset] != ref.generation) return;
+
+            const route_raw = page_metas[ref.page_id].route_plus_one.load(.acquire);
+            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return;
+            const rm = &route_metas[route_raw - 1];
+            const addr = rm.shard_ptr.load(.acquire);
+            if (addr == 0) return;
+            const shard: *Shard = @ptrFromInt(addr);
+
+            page.states[ref.offset] = .reclaiming;
+            shard.finishReclaim(ref.page_id, ref.offset);
+        }
+
+        pub fn isReservedSlot(ref: SlotRef) bool {
+            if (!initialized.load(.acquire)) return false;
+            if (ref.tag or ref.page_id >= Config.max_pages) return false;
+            return page_metas[ref.page_id].stamps[ref.offset].load(.acquire) ==
+                packStamp(.reserved, false, ref.generation);
+        }
+
+        pub inline fn fromOpaque(ptr: ?*anyopaque) ?*Shard {
+            const raw = ptr orelse return null;
+            return @ptrCast(@alignCast(raw));
+        }
+
+        pub inline fn pagePtr(page_id: u16) ?*Page {
+            if (page_id >= Config.max_pages) return null;
+            return page_ptrs[page_id];
+        }
+
+        pub fn markRevokedAndStamp(page: *Page, offset: u6, gen: Gen, tag: bool) void {
+            page.states[offset] = .revoked;
+            page_metas[page.page_id].stamps[offset].store(packStamp(.revoked, tag, gen), .release);
+        }
+
+        pub fn restoreLiveAndDecrementPinForTesting(page: *Page, offset: u6) void {
+            page.states[offset] = .live;
+            if (page.pins[offset] > 0) page.pins[offset] -= 1;
+            page_metas[page.page_id].stamps[offset].store(
+                packStamp(.live, page.hasTag(offset), page.generations[offset]),
+                .release,
+            );
+        }
+
+        pub fn setSlotGenerationForTesting(ref: SlotRef, new_gen: Gen) ?SlotRef {
+            const found = shardForRef(ref) orelse return null;
+            found.page.generations[found.offset] = new_gen;
+            page_metas[ref.page_id].stamps[found.offset].store(
+                packStamp(.live, ref.tag, new_gen),
+                .release,
+            );
+            return .{
+                .page_id = ref.page_id,
+                .offset = ref.offset,
+                .generation = new_gen,
+                .tag = ref.tag,
+            };
+        }
+    };
+}

@@ -13,7 +13,7 @@ const NestedEval = struct {
     target_id: i32,
     calls: u32 = 0,
 
-    fn callback(instance_id: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn callback(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *NestedEval = @ptrCast(@alignCast(userdata orelse unreachable));
         self.calls += 1;
         const result = engine.evalScript(self.target_id, "Promise.reject(new Error('nested-rejection-marker'));", "nested-rejection.js");
@@ -24,7 +24,8 @@ const NestedEval = struct {
             return 4;
         }
         out_exception.* = 0;
-        return c_api.jsbay_value_undefined(instance_id, out_value);
+        out_value.* = 0xFFFA000000000000;
+        return 0;
     }
 };
 
@@ -64,7 +65,7 @@ test "rejection: nested drain reports the inner instance" {
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "nestedEvaluate";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(outer_id, .{ .data = name.ptr, .len = name.len }, NestedEval.callback, &nested, null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(outer_id, .{ .data = name.ptr, .len = name.len }, NestedEval.callback, &nested, null, &function, &exception));
     defer _ = c_api.jsbay_value_release(function);
 
     try helpers.evalOk(outer_id, "Promise.resolve().then(function () { nestedEvaluate(); });");

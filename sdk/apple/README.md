@@ -51,43 +51,21 @@ try answer.close()
 try engine.close()
 ```
 
-`Value` owns a native handle. Call `close()` on the owning thread when it is no
-longer needed. `deinit` deliberately never calls into the engine, because ARC
-may run it on an arbitrary thread. Values passed to a native callback are
-borrowed for that callback only; call `retain()` before retaining one beyond
-the callback. A callback may return any owned `Value`; the SDK gives the core a
-separate retained reference, so the returned Swift wrapper remains usable.
+`Value` owns a persistent native handle. Call `close()` on the owning thread when it is no longer needed. `deinit` deliberately never calls into the engine, because ARC may run it on an arbitrary thread. Values passed to a `bind` callback are borrowed for that callback only; call `retain()` before retaining one beyond the callback. A callback may return any owned `Value`; the SDK gives the core a separate retained reference, so the returned Swift wrapper remains usable.
 
-JavaScript exceptions are thrown as `JsException` and retain the live thrown
-`Value`; JavaScript can throw values other than `Error`. Other Swift errors
-from a native callback become a JavaScript `Error` with the error description.
-Every `JsBayError` exposes `statusCode`, with public `JsBayStatus` constants
-that match the C ABI. This includes SDK preconditions: a closed Engine reports
-`instanceNotFound`, a wrong thread reports `wrongThread`, and closed, foreign,
-or expired Values report `staleValue`.
+For high-frequency multi-operation batches or zero-boxing callbacks, use `engine.withTurn { scope in ... }`, `engine.createKey(_:)`, and `engine.bindLocal(_:_:)` (Objective-C: `-[JSBayEngine withTurn:error:]`, `-[JSBayEngine createKey:error:]`, `-[JSBayEngine bindLocal:callback:error:]`, `JSBayTurnScope`, and `JSBayPropertyKey`). Inside a `TurnScope`, `UInt64` local values represent inline primitives (`TurnScope.undefined`, `null`, `bool(_:)`, `int32(_:)`, `number(_:)`, `asNumber(_:)`) or frame-scoped GC handles that expire automatically at scope exit or `rewind(_:)`. Use `mark()` and `rewind(_:)` inside loops, `escape(_:)` to promote a local to an enclosing scope, `importValue(_:)` to bring a persistent `Value` into the scope, and `retain(_:)` to promote a local handle into an owned `Value`. Pre-interned `PropertyKey` handles speed up repeated `get`, `set`, `has`, and `delete` calls; close them explicitly on the owner thread when no longer needed. `TurnScope.copyBuffer(_:)` copies bytes while keeping JavaScriptCore `ArrayBuffer` transferability intact, whereas `TurnScope.withBufferBytes(_:_:)` borrows backing bytes without copying (forbidding engine re-entry, JS allocation, GC, `rewind`, or `close` inside the closure, and permanently pinning JavaScriptCore `ArrayBuffer` instances so later `ArrayBuffer.prototype.transfer` calls copy instead of detaching).
+
+JavaScript exceptions are thrown as `JsException` and retain the live thrown `Value`; JavaScript can throw values other than `Error`. Other Swift errors from a native callback become a JavaScript `Error` with the error description. Every `JsBayError` exposes `statusCode`, with public `JsBayStatus` constants that match the C ABI. This includes SDK preconditions: a closed Engine reports `instanceNotFound`, a wrong thread reports `wrongThread`, and closed, foreign, or expired Values report `staleValue`.
 
 Use `try error.details()` to copy message, stack text, and available source location without closing the thrown value. The snapshot is `Sendable` and remains usable after the value is closed. `try error.detailsAndClose()` returns the same snapshot and closes the value; `try error.describeDetailedAndClose()` returns both message and stack, adding the message before the stack unless its first line already contains the message. It returns the message when the stack is empty and the stack when the message is empty. The SDK reads `fileName`/`sourceURL`, `lineNumber`/`line`, and `columnNumber`/`column`; it does not infer locations by parsing stack text. A JavaScript getter that throws while reading metadata leaves that detail empty, while owner-thread and stale-value failures remain errors.
 
-When an exception only needs display text, `try error.describeAndClose()` reads
-and consumes its original value. It preserves embedded NUL and Unicode. If a
-custom `toString` throws, it closes both values and returns `"JavaScript
-exception"`. It still throws for wrong-thread, borrowed, and stale values so a
-caller never mistakes a lifecycle failure for exception text. Objective-C has
-the equivalent `JSBayDescribeAndCloseException(error, &error)` helper; it keeps
-the original `NSError` and `JSBayExceptionValueKey` entry point available.
+When an exception only needs display text, `try error.describeAndClose()` reads and consumes its original value. It preserves embedded NUL and Unicode. If a custom `toString` throws, it closes both values and returns `"JavaScript exception"`. It still throws for wrong-thread, borrowed, and stale values so a caller never mistakes a lifecycle failure for exception text. Objective-C has the equivalent `JSBayDescribeAndCloseException(error, &error)` helper; it keeps the original `NSError` and `JSBayExceptionValueKey` entry point available.
 
-`Engine.CacheOptions` is optional. It records whether a call used a warm cache
-in `didHit`; a cache read/write failure still evaluates the source once.
+`Engine.CacheOptions` is optional. It records whether a call used a warm cache in `didHit`; a cache read/write failure still evaluates the source once.
 
-Objective-C hosts select the engine's `JsBay...ObjC` product and import its matching module shown above. The public umbrella header is `JSBayObjC.h` (not `jsbay.h`; the ObjC umbrella uses a distinct filename so case-insensitive disks do not collide with the C ABI header). Its `JSBayEngine` and `JSBayValue` expose the same synchronous owner-thread model and explicit `close:` ownership. A native block returns a `JSBayValue` or sets an `NSError`; to throw a live JavaScript value, put it in the error's `JSBayExceptionValueKey`. Errors produced by JavaScript use that same key, so callers can inspect the original thrown value rather than a stringified copy. `NSError.code` uses the same status table. Engine and owned Value `close` are idempotent; closing a borrowed callback Value is rejected as `INVALID_ARGUMENT`, and the wrapper is `STALE_VALUE` after its callback returns.
+Objective-C hosts select the engine's `JsBay...ObjC` product and import its matching module shown above. The public umbrella header is `JSBayObjC.h` (not `jsbay.h`; the ObjC umbrella uses a distinct filename so case-insensitive disks do not collide with the C ABI header). Its `JSBayEngine`, `JSBayValue`, `JSBayTurnScope`, and `JSBayPropertyKey` expose the same synchronous owner-thread model and explicit `close:` ownership. A native block returns a `JSBayValue` (or `uint64_t` local for `JSBayLocalCallback`) or sets an `NSError`; to throw a live JavaScript value, put it in the error's `JSBayExceptionValueKey`. Errors produced by JavaScript use that same key, so callers can inspect the original thrown value rather than a stringified copy. `NSError.code` uses the same status table. Engine, `JSBayPropertyKey`, and owned `JSBayValue` `close` are idempotent; closing a borrowed callback Value is rejected as `INVALID_ARGUMENT`, and the wrapper is `STALE_VALUE` after its callback returns.
 
-Every SDK text input must be well-formed Unicode. Swift `String` already has
-that invariant. Objective-C validates each `NSString` before it crosses the C
-ABI and returns `JSBayErrorInvalidArgument` for an unpaired UTF-16 surrogate;
-it never converts that input to an empty string or replaces it. This applies
-to source, filenames, cache options, property keys, binding names, strings,
-error messages, and JSON. JavaScript text returned from the engine is always
-well-formed UTF-8; an unpaired JavaScript surrogate is represented as U+FFFD.
+Every SDK text input must be well-formed Unicode. Swift `String` already has that invariant. Objective-C validates each `NSString` before it crosses the C ABI and returns `JSBayErrorInvalidArgument` for an unpaired UTF-16 surrogate; it never converts that input to an empty string or replaces it. This applies to source, filenames, cache options, property keys, binding names, strings, error messages, and JSON. JavaScript text returned from the engine is always well-formed UTF-8; an unpaired JavaScript surrogate is represented as U+FFFD.
 
 The package's macOS slice supports arm64 only; x86_64 macOS consumers are not supported. The XCFramework device slice supports iOS 13. The arm64 Simulator slice starts at iOS 14 because that is the minimum runtime emitted by the Apple toolchain; the x86_64 Simulator slice remains iOS 13. The packaging gate reads every Mach-O member's actual deployment version before publishing the framework.
 

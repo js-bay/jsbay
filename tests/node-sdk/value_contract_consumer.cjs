@@ -188,6 +188,64 @@ try {
   first.close()
   assert.throws(() => closedByEngine.type(), error => error && [5, 4].includes(error.status))
   closedByEngine.close()
+
+  // Verify 2nd-gen TurnScope, PropertyKey, u32 SMI slots, mark/rewind, and bindLocal.
+  const turnEngine = addon.Engine.create()
+  handles.push(turnEngine)
+  const kX = turnEngine.createKey('x')
+  const kY = turnEngine.createKey('y')
+  const kOk = turnEngine.createKey('ok')
+  const kSum = turnEngine.createKey('sum')
+  turnEngine.evaluate('globalThis.addTouch = function(e) { return e.x + e.y + (e.ok ? 1 : 0); }; void 0')
+  turnEngine.bindLocal('localInc', (scope, _self, nSlot) => {
+    const val = scope.toNumber(nSlot)
+    return scope.number(val + 10)
+  })
+  let escapedScope = null
+  let escapedSlot = -1
+  let retainedFromTurn = null
+  const turnSum = turnEngine.withTurn(scope => {
+    escapedScope = scope
+    const g = scope.global()
+    const obj = scope.newObject()
+    escapedSlot = obj
+    scope.setKeyNumber(obj, kX, 12.5)
+    scope.setKeyNumber(obj, kY, 7.5)
+    scope.setKeyBool(obj, kOk, true)
+    scope.setKeyString(obj, kSum, 'sum')
+    assert.equal(scope.toString(scope.getKey(obj, kSum)), 'sum')
+    const mark = scope.mark()
+    const tmp = scope.newObject()
+    assert.ok(tmp > 0)
+    scope.rewind(mark)
+    assert.throws(() => scope.getKey(tmp, kX), error => error && error.status === 5)
+    const reused = scope.newObject()
+    assert.notEqual(reused, tmp)
+    assert.throws(() => scope.getKey(tmp, kX), error => error && error.status === 5)
+    const kAddTouch = turnEngine.createKey('addTouch')
+    const callKeySum = scope.callKey(g, kAddTouch, obj)
+    assert.equal(scope.toNumber(callKeySum), 21)
+    const addTouch = scope.get(g, 'addTouch')
+    const sumSlot = scope.call1(addTouch, g, obj)
+    const incFn = scope.get(g, 'localInc')
+    const incSlot = scope.call1(incFn, scope.undefined, sumSlot)
+    retainedFromTurn = scope.retainValue(obj)
+    return scope.toNumber(incSlot)
+  })
+  assert.equal(turnSum, 31)
+  assert.equal(retainedFromTurn.get('x').toNumber(), 12.5)
+  retainedFromTurn.close()
+  assert.throws(() => escapedScope.global(), error => error && error.status === 5)
+  turnEngine.withTurn(scope => {
+    assert.throws(() => scope.getKey(escapedSlot, kX), error => error && error.status === 5)
+  })
+  turnEngine.releaseKey(kX)
+  turnEngine.withTurn(scope => {
+    const o = scope.newObject()
+    assert.throws(() => scope.getKey(o, kX), error => error && error.status === 5)
+  })
+  turnEngine.close()
+  assert.throws(() => escapedScope.global(), error => error && [4, 5].includes(error.status))
 } finally {
   for (const handle of handles)
     handle.close()

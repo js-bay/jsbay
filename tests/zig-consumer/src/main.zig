@@ -26,12 +26,26 @@ fn runQuickJs() !void {
 const StopProbe = struct {
     calls: usize = 0,
 
-    fn stop(instance_id: i32, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn stop(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *StopProbe = @ptrCast(@alignCast(user_data orelse return 1));
         self.calls += 1;
-        out_value.* = 0;
+        out_value.* = 0xFFFA_0000_0000_0000;
         out_exception.* = 0;
-        _ = jsbay.c_api.jsbay_engine_stop_loop(instance_id);
+        _ = jsbay.c_api.jsbay_engine_stop_loop(987_654);
+        return 0;
+    }
+};
+
+const NumCheck = struct {
+    value: u64,
+    out: f64 = 0,
+    status: c_int = 0,
+
+    fn run(scope: u64, ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *NumCheck = @ptrCast(@alignCast(ud orelse return 1));
+        var local: u64 = 0;
+        self.status = jsbay.c_api.jsbay_local_import(scope, self.value, &local);
+        if (self.status == 0) self.status = jsbay.c_api.jsbay_local_to_number(scope, local, &self.out);
         return 0;
     }
 };
@@ -47,14 +61,14 @@ fn runEngine() !void {
     const filename = jsbay.c_api.Utf8{ .data = "<external-consumer>", .len = "<external-consumer>".len };
     if (jsbay.c_api.jsbay_engine_evaluate(id, source, filename, null, &value, &exception) != 0) return error.EngineEvalFailed;
     defer _ = jsbay.c_api.jsbay_value_release(value);
-    var number: f64 = 0;
-    if (jsbay.c_api.jsbay_value_to_number(value, &number) != 0 or number != 42) return error.WrongEngineAnswer;
+    var check = NumCheck{ .value = value };
+    if (jsbay.c_api.jsbay_engine_with_turn(id, NumCheck.run, &check) != 0 or check.status != 0 or check.out != 42) return error.WrongEngineAnswer;
 
     var probe: StopProbe = .{};
     var function: u64 = 0;
     var bind_exception: u64 = 0;
     const name = jsbay.c_api.Utf8{ .data = "__stopExternalConsumerLoop", .len = "__stopExternalConsumerLoop".len };
-    if (jsbay.c_api.jsbay_engine_bind(id, name, StopProbe.stop, &probe, null, &function, &bind_exception) != 0) return error.EngineBindFailed;
+    if (jsbay.c_api.jsbay_engine_bind_local(id, name, StopProbe.stop, &probe, null, &function, &bind_exception) != 0) return error.EngineBindFailed;
     defer _ = jsbay.c_api.jsbay_value_release(function);
     defer {
         if (bind_exception != 0) _ = jsbay.c_api.jsbay_value_release(bind_exception);

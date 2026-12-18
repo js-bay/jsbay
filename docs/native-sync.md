@@ -8,7 +8,7 @@ The library copies completion bytes once into the request. Value creation remain
 
 | Kind | `JSBAY_OK` | `JSBAY_EXCEPTION` |
 | --- | --- | --- |
-| `JSBAY_SYNC_PAYLOAD_UTF8_STRING` (primary) | string (no parse) | UTF-8 message via `jsbay_value_new_error` |
+| `JSBAY_SYNC_PAYLOAD_UTF8_STRING` (primary) | string (no parse) | UTF-8 message Error value |
 | `JSBAY_SYNC_PAYLOAD_BYTES` (primary) | ArrayBuffer (opaque octets; may adopt) | Octets treated as UTF-8 error message via `new_error` |
 | `JSBAY_SYNC_PAYLOAD_JSON` (explicit opt-in) | Parse JSON → return value | Parse JSON → throw value (invalid JSON → exception) |
 

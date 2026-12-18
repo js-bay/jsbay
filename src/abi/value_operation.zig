@@ -10,14 +10,15 @@ const packed_api_value = @import("packed_api_value.zig");
 const api_backend = @import("api_backend.zig");
 const typed_bytecode = @import("../script/typed_bytecode.zig");
 const host_wake = @import("js_event_loop").host_wake;
-const hyper_box = @import("hyper_box");
-const HyperValue = hyper_box.Value;
+const hyper_value = @import("hyper_value");
+const HyperValue = hyper_value.Value;
 const ActiveEngine = backend.ActiveEngine;
 const packed_value_bytes = @import("packed_value_bytes.zig");
 const packed_readiness = @import("packed_readiness.zig");
 const packed_generation_scope = @import("packed_generation_scope.zig");
 const admission = @import("value_operation_admission.zig");
 const finish_bool = @import("value_operation_finish.zig");
+const turn_directory = @import("../runtime/turn_directory.zig");
 
 pub const setBeforeOwnerCheckHookForTesting = admission.setBeforeOwnerCheckHookForTesting;
 pub const setBeforeBackendEnterHookForTesting = admission.setBeforeBackendEnterHookForTesting;
@@ -51,7 +52,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             id: i32,
             generation: u64,
             ctx: ActiveEngine.Context,
+            inst: ?*instance_map.EngineInstance = null,
+            shard: ?*api_value.ValueShard = null,
             lease: engine_thread.EvalLease,
+            owns_lease: bool = true,
             entered_js: bool,
             allocator: std.mem.Allocator,
             execution: ?@import("../runtime/js_scheduler.zig").Execution = null,
@@ -59,6 +63,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             pub fn deinit(self: *ApiOp) void {
                 if (self.execution) |*execution| @import("../runtime/js_scheduler.zig").checkpointAfterExecution(execution, self.ctx);
                 self.execution = null;
+                if (!self.owns_lease) return;
                 // Raw typed operations below use backend C APIs directly.  Keep the QuickJS stack anchor around the entire admission lease, including re-entrant getter/toString/native-callback execution.
                 if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
                     if (self.entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(self.ctx);
@@ -66,6 +71,348 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 engine.finishEvalEntry(self.id, self.lease);
             }
         };
+
+        const AccessFrame = struct {
+            previous: ?*AccessFrame,
+            id: i32,
+            generation: u64,
+            inst: *instance_map.EngineInstance,
+            thread_state: *engine_thread.InstanceThreadState,
+            ctx: ActiveEngine.Context,
+            is_packed: bool,
+            packed_tag: backend.BackendType,
+            packed_ctx_addr: usize,
+            allocator: std.mem.Allocator,
+        };
+
+        threadlocal var active_access_frame: ?*AccessFrame = null;
+
+        fn findFastFrame(id: i32) ?*AccessFrame {
+            var cur = active_access_frame;
+            while (cur) |frame| : (cur = frame.previous) {
+                if (frame.id == id) return frame;
+            }
+            return null;
+        }
+
+        pub fn runWithApiScope(
+            op: *const ApiOp,
+            callback: *const fn (?*anyopaque) callconv(.c) void,
+            user_data: ?*anyopaque,
+        ) void {
+            const inst = op.inst;
+            const thread_state = engine_thread.leaseStatePtr(op.lease);
+            if (inst == null or thread_state == null) {
+                callback(user_data);
+                return;
+            }
+            var frame = AccessFrame{
+                .previous = active_access_frame,
+                .id = op.id,
+                .generation = op.generation,
+                .inst = inst.?,
+                .thread_state = thread_state.?,
+                .ctx = op.ctx,
+                .is_packed = false,
+                .packed_tag = backend.active_backend,
+                .packed_ctx_addr = 0,
+                .allocator = op.allocator,
+            };
+            active_access_frame = &frame;
+            defer active_access_frame = frame.previous;
+            callback(user_data);
+        }
+
+        pub fn runWithLocalScope(
+            op: *const ApiOp,
+            callback: @import("local_scope.zig").LocalScopeCallback,
+            user_data: ?*anyopaque,
+        ) c_int {
+            return runLocalOrTurn(op, false, callback, user_data);
+        }
+
+        pub inline fn hasAdmissionTestHooks() bool {
+            return admission.hasActiveHooksForTesting();
+        }
+
+        pub fn tryRunFastTurn(
+            id: i32,
+            callback: @import("local_scope.zig").LocalScopeCallback,
+            user_data: ?*anyopaque,
+        ) ?c_int {
+            return tryRunFastScopeOrTurn(id, true, callback, user_data);
+        }
+
+        pub fn tryRunFastScopeOrTurn(
+            id: i32,
+            comptime as_turn: bool,
+            callback: @import("local_scope.zig").LocalScopeCallback,
+            user_data: ?*anyopaque,
+        ) ?c_int {
+            if (findFastFrame(id)) |frame| {
+                if (frame.is_packed) return API_UNSUPPORTED;
+                if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+                if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
+                if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
+                if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
+                if (comptime @import("build_options").inspector) {
+                    if (@import("../inspector/root.zig").state.hasPendingAsyncDepthReconciliation()) {
+                        @import("../inspector/root.zig").debugger_cdp.reconcilePendingAsyncDepthOnOwner(id);
+                    }
+                }
+                return if (as_turn)
+                    @import("local_scope.zig").runWithTurnFrame(frame.inst, frame.thread_state, frame.ctx, frame.allocator, callback, user_data)
+                else
+                    @import("local_scope.zig").runWithScopeFrame(frame.inst, frame.thread_state, frame.ctx, frame.allocator, callback, user_data);
+            }
+
+            const Action = struct {
+                callback: @import("local_scope.zig").LocalScopeCallback,
+                user_data: ?*anyopaque,
+                pub inline fn call(self: @This(), inst: *instance_map.EngineInstance, state: *engine_thread.InstanceThreadState, ctx: ActiveEngine.Context) c_int {
+                    return if (as_turn)
+                        @import("local_scope.zig").runAdmittedOuterTurn(inst, state, ctx, inst.allocator, self.callback, self.user_data)
+                    else
+                        @import("local_scope.zig").runWithScopeFrame(inst, state, ctx, inst.allocator, self.callback, self.user_data);
+                }
+            };
+            return runUnderFastTurnLease(id, true, as_turn, Action{ .callback = callback, .user_data = user_data });
+        }
+
+        pub fn tryRunFastValueRetainRef(id: i32, ref: api_value.HandleRef, out_value: *u64) ?c_int {
+            out_value.* = 0;
+            if (findFastFrame(id)) |frame| {
+                if (frame.is_packed) return null;
+                if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+                if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
+                if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
+                if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
+                const shard = api_value.shardFromOpaque(frame.inst.value_shard) orelse api_value.shardForInstance(id) orelse return null;
+                out_value.* = api_value.retainRefInShard(shard, frame.ctx, ref.ref) orelse return API_OUT_OF_MEMORY;
+                return API_OK;
+            }
+            const Action = struct {
+                id: i32,
+                ref: api_value.HandleRef,
+                out_value: *u64,
+                pub inline fn call(self: @This(), inst: *instance_map.EngineInstance, _: *engine_thread.InstanceThreadState, ctx: ActiveEngine.Context) c_int {
+                    const shard = api_value.shardFromOpaque(inst.value_shard) orelse api_value.shardForInstance(self.id) orelse return API_STALE_VALUE;
+                    self.out_value.* = api_value.retainRefInShard(shard, ctx, self.ref.ref) orelse return API_OUT_OF_MEMORY;
+                    return API_OK;
+                }
+            };
+            return runUnderFastTurnLease(id, false, false, Action{ .id = id, .ref = ref, .out_value = out_value });
+        }
+
+        pub fn tryRunFastValueReleaseRef(id: i32, ref: api_value.HandleRef) ?c_int {
+            if (ref.tag) return API_STALE_VALUE;
+            if (findFastFrame(id)) |frame| {
+                if (frame.is_packed) return null;
+                if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+                if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
+                if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
+                if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
+                const shard = api_value.shardFromOpaque(frame.inst.value_shard) orelse api_value.shardForInstance(id) orelse return null;
+                return if (api_value.releaseRefInShard(shard, frame.ctx, ref.ref)) API_OK else API_STALE_VALUE;
+            }
+            if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+            const tid = engine_thread.currentThreadIdFast();
+            const lease = turn_directory.acquireFastTurn(id, tid) orelse return null;
+            const shard = api_value.shardFromOpaque(lease.inst.value_shard) orelse api_value.shardForInstance(id) orelse {
+                lease.release();
+                return null;
+            };
+            switch (api_value.beginRevokeRef(shard, ref.ref)) {
+                .not_found => {
+                    lease.release();
+                    return API_STALE_VALUE;
+                },
+                .deferred => {
+                    lease.release();
+                    return API_OK;
+                },
+                .reclaim => |item| {
+                    if (item.value != .backend) {
+                        api_value.finishReclaimRef(shard, ref.ref);
+                        lease.release();
+                        return API_OK;
+                    }
+                    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                        if (ActiveEngine.tryFreeNonFinal(item.value.backend)) {
+                            api_value.finishReclaimRef(shard, ref.ref);
+                            lease.release();
+                            return API_OK;
+                        }
+                    }
+                    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
+                        ActiveEngine.freeValue(lease.ctx, item.value.backend);
+                        api_value.finishReclaimRef(shard, ref.ref);
+                        lease.release();
+                        return API_OK;
+                    }
+                    var eval_node: engine_thread.FastEvalNode = undefined;
+                    const outermost_eval = engine_thread.pushFastEval(&eval_node, id);
+                    const qjs_state = lease.qjs_exec_state orelse {
+                        api_value.abortReclaimRef(shard, ref.ref, item);
+                        engine_thread.popFastEval(&eval_node);
+                        lease.release();
+                        return null;
+                    };
+                    if (!backend.ActiveEngineModule.lifecycle.enterJsWithStateOpaqueTid(@ptrCast(lease.ctx), qjs_state, tid)) {
+                        api_value.abortReclaimRef(shard, ref.ref, item);
+                        engine_thread.popFastEval(&eval_node);
+                        lease.release();
+                        return API_WRONG_THREAD;
+                    }
+                    ActiveEngine.freeValue(lease.ctx, item.value.backend);
+                    api_value.finishReclaimRef(shard, ref.ref);
+                    backend.ActiveEngineModule.lifecycle.leaveJsWithStateOpaque(lease.qjs_exec_state.?);
+                    engine_thread.popFastEval(&eval_node);
+                    const destroy_gen: ?u64 = if (outermost_eval and lease.state.deferred_eval_destroy.load(.acquire) and lease.state.deferred_eval_destroy.swap(false, .seq_cst)) lease.generation else null;
+                    lease.release();
+                    if (destroy_gen) |gen| {
+                        engine.finishDeferredEvalDestroyForGeneration(id, gen);
+                    }
+                    return API_OK;
+                },
+            }
+        }
+
+        inline fn runUnderFastTurnLease(id: i32, comptime push_access_frame: bool, comptime enter_vm_exec: bool, action: anytype) ?c_int {
+            if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+            const tid = engine_thread.currentThreadIdFast();
+            const lease = turn_directory.acquireFastTurn(id, tid) orelse return null;
+
+            if (comptime @import("build_options").inspector) {
+                if (@import("../inspector/root.zig").state.hasPendingAsyncDepthReconciliation()) {
+                    @import("../inspector/root.zig").debugger_cdp.reconcilePendingAsyncDepthOnOwner(id);
+                }
+            }
+
+            var eval_node: engine_thread.FastEvalNode = undefined;
+            const outermost_eval = if (enter_vm_exec) engine_thread.pushFastEval(&eval_node, id) else false;
+
+            if (enter_vm_exec and comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                const qjs_state = lease.qjs_exec_state orelse {
+                    engine_thread.popFastEval(&eval_node);
+                    lease.release();
+                    return null;
+                };
+                if (!backend.ActiveEngineModule.lifecycle.enterJsWithStateOpaqueTid(@ptrCast(lease.ctx), qjs_state, tid)) {
+                    engine_thread.popFastEval(&eval_node);
+                    lease.release();
+                    return API_WRONG_THREAD;
+                }
+            }
+
+            var frame: AccessFrame = undefined;
+            if (push_access_frame) {
+                frame = .{
+                    .previous = active_access_frame,
+                    .id = id,
+                    .generation = lease.generation,
+                    .inst = lease.inst,
+                    .thread_state = lease.state,
+                    .ctx = lease.ctx,
+                    .is_packed = false,
+                    .packed_tag = backend.active_backend,
+                    .packed_ctx_addr = 0,
+                    .allocator = lease.inst.allocator,
+                };
+                active_access_frame = &frame;
+            }
+
+            const status = action.call(lease.inst, lease.state, lease.ctx);
+
+            if (push_access_frame) {
+                active_access_frame = frame.previous;
+            }
+            if (enter_vm_exec and comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                backend.ActiveEngineModule.lifecycle.leaveJsWithStateOpaque(lease.qjs_exec_state.?);
+            }
+            if (enter_vm_exec) {
+                engine_thread.popFastEval(&eval_node);
+            }
+            const destroy_gen: ?u64 = if (enter_vm_exec and outermost_eval and lease.state.deferred_eval_destroy.load(.acquire) and lease.state.deferred_eval_destroy.swap(false, .seq_cst)) lease.generation else null;
+            lease.release();
+            if (destroy_gen) |gen| {
+                engine.finishDeferredEvalDestroyForGeneration(id, gen);
+            }
+            return status;
+        }
+
+        pub fn runWithTurn(
+            op: *const ApiOp,
+            callback: @import("local_scope.zig").LocalScopeCallback,
+            user_data: ?*anyopaque,
+        ) c_int {
+            return runLocalOrTurn(op, true, callback, user_data);
+        }
+
+        fn runLocalOrTurn(
+            op: *const ApiOp,
+            as_turn: bool,
+            callback: @import("local_scope.zig").LocalScopeCallback,
+            user_data: ?*anyopaque,
+        ) c_int {
+            const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
+            if (findFastFrame(op.id)) |existing| {
+                if (existing.is_packed) return API_UNSUPPORTED;
+                return if (as_turn)
+                    @import("local_scope.zig").runWithTurnFrame(inst, existing.thread_state, op.ctx, op.allocator, callback, user_data)
+                else
+                    @import("local_scope.zig").runWithScopeFrame(inst, existing.thread_state, op.ctx, op.allocator, callback, user_data);
+            }
+            const thread_state = engine_thread.leaseStatePtr(op.lease) orelse
+                engine_thread.threadStateForFastPath(op.id) orelse
+                return API_INSTANCE_NOT_FOUND;
+            var frame = AccessFrame{
+                .previous = active_access_frame,
+                .id = op.id,
+                .generation = op.generation,
+                .inst = inst,
+                .thread_state = thread_state,
+                .ctx = op.ctx,
+                .is_packed = false,
+                .packed_tag = backend.active_backend,
+                .packed_ctx_addr = 0,
+                .allocator = op.allocator,
+            };
+            active_access_frame = &frame;
+            defer active_access_frame = frame.previous;
+            return if (as_turn)
+                @import("local_scope.zig").runWithTurnFrame(inst, thread_state, op.ctx, op.allocator, callback, user_data)
+            else
+                @import("local_scope.zig").runWithScopeFrame(inst, thread_state, op.ctx, op.allocator, callback, user_data);
+        }
+
+        pub fn runWithPackedScope(
+            op: *const PackedJsOp,
+            callback: *const fn (?*anyopaque) callconv(.c) void,
+            user_data: ?*anyopaque,
+        ) void {
+            const inst = op.inst;
+            const thread_state = engine_thread.leaseStatePtr(op.lease);
+            if (inst == null or thread_state == null) {
+                callback(user_data);
+                return;
+            }
+            var frame = AccessFrame{
+                .previous = active_access_frame,
+                .id = op.id,
+                .generation = op.generation,
+                .inst = inst.?,
+                .thread_state = thread_state.?,
+                .ctx = undefined,
+                .is_packed = true,
+                .packed_tag = op.tag,
+                .packed_ctx_addr = op.ctx_addr,
+                .allocator = op.allocator,
+            };
+            active_access_frame = &frame;
+            defer active_access_frame = frame.previous;
+            callback(user_data);
+        }
 
         pub const ApiOpResult = union(enum) { ok: ApiOp, status: c_int };
 
@@ -78,7 +425,49 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         }
 
         fn beginApiOpModeWithLoopCheck(id: i32, require_execution: bool, check_loop_error: bool, expected_generation: ?u64) ApiOpResult {
-            if (host_wake.isNotifying()) return .{ .status = API_INVALID_ARGUMENT };
+            if (findFastFrame(id)) |frame| {
+                if (frame.is_packed) return .{ .status = API_INSTANCE_NOT_FOUND };
+                if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return .{ .status = API_INVALID_ARGUMENT };
+                if (frame.inst.isTeardownPendingAtomic()) return .{ .status = API_INSTANCE_NOT_FOUND };
+                if (expected_generation) |expected| {
+                    if (frame.generation != expected) return .{ .status = API_INSTANCE_NOT_FOUND };
+                }
+                if (check_loop_error and frame.inst.loop.hasFailedFast()) return .{ .status = API_LOOP_FAILED };
+                if (engine_thread.canUseFastFrame(frame.thread_state)) {
+                    if (comptime @import("build_options").inspector) {
+                        if (@import("../inspector/root.zig").state.hasPendingAsyncDepthReconciliation()) {
+                            @import("../inspector/root.zig").debugger_cdp.reconcilePendingAsyncDepthOnOwner(id);
+                        }
+                    }
+                    if (!require_execution) {
+                        return .{ .ok = .{
+                            .id = id,
+                            .generation = frame.generation,
+                            .ctx = frame.ctx,
+                            .inst = frame.inst,
+                            .shard = api_value.shardFromOpaque(frame.inst.value_shard),
+                            .lease = .{},
+                            .owns_lease = false,
+                            .entered_js = false,
+                            .allocator = frame.allocator,
+                        } };
+                    }
+                    const execution = @import("../runtime/js_scheduler.zig").beginExecutionFast(frame.inst) orelse return .{ .status = API_INSTANCE_NOT_FOUND };
+                    return .{ .ok = .{
+                        .id = id,
+                        .generation = frame.generation,
+                        .ctx = frame.ctx,
+                        .inst = frame.inst,
+                        .shard = api_value.shardFromOpaque(frame.inst.value_shard),
+                        .lease = .{},
+                        .owns_lease = false,
+                        .entered_js = false,
+                        .allocator = frame.allocator,
+                        .execution = execution,
+                    } };
+                }
+            }
+            if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return .{ .status = API_INVALID_ARGUMENT };
             if (@import("../runtime/instance_map.zig").isTeardownPending(id)) return .{ .status = API_INSTANCE_NOT_FOUND };
             admission.runBeforeOwnerCheckHookForTesting();
             if (!api_value.isOwner(id)) return .{ .status = admission.ownerAdmissionFailureStatus(id, API_WRONG_THREAD, API_INSTANCE_NOT_FOUND) };
@@ -113,7 +502,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                     return .{ .status = API_INSTANCE_NOT_FOUND };
                 }
             }
-            if (check_loop_error and inst.loop.lastError() != null) {
+            if (check_loop_error and inst.loop.hasFailedFast()) {
                 engine.finishEvalEntry(id, lease);
                 return .{ .status = API_LOOP_FAILED };
             }
@@ -134,13 +523,27 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 engine.finishEvalEntry(id, lease);
                 return .{ .status = API_INSTANCE_NOT_FOUND };
             }
-            if (!require_execution) return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .lease = lease, .entered_js = entered_js, .allocator = inst.allocator } };
+            maybePublishFastTurn(inst, lease, ctx);
+            if (!require_execution) return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .inst = inst, .shard = api_value.shardFromOpaque(inst.value_shard), .lease = lease, .entered_js = entered_js, .allocator = inst.allocator } };
             const execution = @import("../runtime/js_scheduler.zig").beginExecution(id) orelse {
                 if (comptime backend.isQuickJsApiBackend(backend.active_backend)) if (entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(ctx);
                 engine.finishEvalEntry(id, lease);
                 return .{ .status = API_INSTANCE_NOT_FOUND };
             };
-            return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .lease = lease, .entered_js = entered_js, .allocator = inst.allocator, .execution = execution } };
+            return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .inst = inst, .shard = api_value.shardFromOpaque(inst.value_shard), .lease = lease, .entered_js = entered_js, .allocator = inst.allocator, .execution = execution } };
+        }
+
+        fn maybePublishFastTurn(inst: *instance_map.EngineInstance, lease: engine_thread.EvalLease, ctx: ActiveEngine.Context) void {
+            if (!lease.outermost) return;
+            const state = engine_thread.leaseStatePtr(lease) orelse return;
+            if (state.started.load(.acquire)) return;
+            if (inst.isTeardownPendingAtomic() or !inst.isPrimaryBackend()) return;
+            const owner_tid = api_value.ownerThreadId(inst.instance_id) orelse return;
+            const qjs_exec: ?*anyopaque = if (comptime backend.isQuickJsApiBackend(backend.active_backend)) blk: {
+                const rt = inst.monoRuntime() orelse return;
+                break :blk backend.ActiveEngineModule.lifecycle.execStateOpaque(rt) orelse return;
+            } else null;
+            turn_directory.noteFastReady(inst.instance_id, inst, state, ctx, qjs_exec, owner_tid);
         }
 
         pub fn beginApiOp(id: i32) ApiOpResult {
@@ -157,40 +560,76 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             return .{ .ok = ptrs.ctx };
         }
 
+        pub const PinnedValue = struct {
+            value: ActiveEngine.Value,
+            slot_pin: ?api_value.SlotPin = null,
+            owns_backend: bool = false,
+
+            pub fn deinit(self: PinnedValue, ctx: ActiveEngine.Context) void {
+                if (self.slot_pin) |pin| {
+                    pin.unpin(ctx);
+                } else if (self.owns_backend) {
+                    ActiveEngine.freeValue(ctx, self.value);
+                }
+            }
+        };
+
         pub const ValueOp = struct {
             op: ApiOp,
+            slot_pin: api_value.SlotPin,
             value: ActiveEngine.Value,
 
             pub fn deinit(self: *ValueOp) void {
-                ActiveEngine.freeValue(self.op.ctx, self.value);
+                self.slot_pin.unpin(self.op.ctx);
                 self.op.deinit();
             }
         };
 
         pub fn beginValueOp(handle: u64) union(enum) { ok: ValueOp, status: c_int } {
-            const entry = api_value.get(handle) orelse return .{ .status = API_STALE_VALUE };
-            var op = switch (beginApiOp(entry.instance_id)) {
+            const meta = api_value.resolveMetadata(handle) orelse return .{ .status = API_STALE_VALUE };
+            var op = switch (beginApiOp(meta.instance_id)) {
                 .status => |status| return .{ .status = status },
                 .ok => |value| value,
             };
-            // Re-read while admitted, then pin a backend reference. A getter/toString can re-enter the C ABI and release the public handle being operated on.
-            const live = api_value.get(handle) orelse {
+            // Re-validate after admission, then pin the slot in place so re-entrant getters or releases defer freeValue until unpin.
+            const shard = op.shard orelse api_value.shardForInstance(op.id) orelse {
                 op.deinit();
                 return .{ .status = API_STALE_VALUE };
             };
-            if (live.instance_id != op.id) {
+            const pin = api_value.pinInShard(shard, op.ctx, handle) orelse {
                 op.deinit();
                 return .{ .status = API_STALE_VALUE };
-            }
-            return .{ .ok = .{ .op = op, .value = ActiveEngine.dupValue(op.ctx, live.value) } };
+            };
+            return .{ .ok = .{ .op = op, .slot_pin = pin, .value = pin.value } };
         }
 
-        pub fn pinValue(op: ApiOp, handle: u64) union(enum) { ok: ActiveEngine.Value, status: c_int } {
+        pub fn pinValue(op: ApiOp, handle: u64) union(enum) { ok: PinnedValue, status: c_int } {
             const val = HyperValue{ .raw = handle };
             if (val.isHandle()) {
-                const entry = api_value.get(handle) orelse return .{ .status = API_STALE_VALUE };
-                if (entry.instance_id != op.id) return .{ .status = API_STALE_VALUE };
-                return .{ .ok = ActiveEngine.dupValue(op.ctx, entry.value) };
+                const shard = op.shard orelse api_value.shardForInstance(op.id) orelse return .{ .status = API_STALE_VALUE };
+                const pin = api_value.pinInShard(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
+                return .{ .ok = .{ .value = pin.value, .slot_pin = pin } };
+            }
+            if (val.isUndefined()) return .{ .ok = .{ .value = ActiveEngine.undefinedValue(), .owns_backend = true } };
+            if (val.isNull()) return .{ .ok = .{ .value = ActiveEngine.nullValue(), .owns_backend = true } };
+            if (val.isBool()) return .{ .ok = .{ .value = ActiveEngine.newBoolVal(op.ctx, val.asBool()), .owns_backend = true } };
+            if (val.isInt32()) return .{ .ok = .{ .value = ActiveEngine.newInt32Val(op.ctx, val.asInt32()), .owns_backend = true } };
+            if (val.isSso()) {
+                const sso_buf = val.asSsoBytes();
+                return switch (api_backend.newString(op.ctx, sso_buf.slice())) {
+                    .ok => |str_val| .{ .ok = .{ .value = str_val, .owns_backend = true } },
+                    else => .{ .status = API_OUT_OF_MEMORY },
+                };
+            }
+            return .{ .status = API_STALE_VALUE };
+        }
+
+        pub fn duplicateForConsume(op: ApiOp, handle: u64) union(enum) { ok: ActiveEngine.Value, status: c_int } {
+            const val = HyperValue{ .raw = handle };
+            if (val.isHandle()) {
+                const shard = op.shard orelse api_value.shardForInstance(op.id) orelse return .{ .status = API_STALE_VALUE };
+                const dup = api_value.dupInShard(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
+                return .{ .ok = dup };
             }
             if (val.isUndefined()) return .{ .ok = ActiveEngine.undefinedValue() };
             if (val.isNull()) return .{ .ok = ActiveEngine.nullValue() };
@@ -207,9 +646,54 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             return .{ .status = API_STALE_VALUE };
         }
 
+        pub fn apiStoreScalarOp(op: *const ApiOp, scalar: api_value.SlotValue, out: *u64) c_int {
+            out.* = 0;
+            if (op.inst) |inst| {
+                if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
+                if (op.shard orelse api_value.shardFromOpaque(inst.value_shard)) |shard| {
+                    out.* = api_value.putScalarOnShard(shard, scalar) orelse return API_OUT_OF_MEMORY;
+                    return API_OK;
+                }
+            }
+            const shard = api_value.shardForInstance(op.id) orelse return API_INSTANCE_NOT_FOUND;
+            out.* = api_value.putScalarOnShard(shard, scalar) orelse return API_OUT_OF_MEMORY;
+            return API_OK;
+        }
+
+        pub fn apiStoreOp(op: *const ApiOp, value: ActiveEngine.Value, out: *u64) c_int {
+            out.* = 0;
+            if (op.inst) |inst| {
+                if (inst.isTeardownPendingAtomic()) {
+                    ActiveEngine.freeValue(op.ctx, value);
+                    return API_INSTANCE_NOT_FOUND;
+                }
+                if (op.shard orelse api_value.shardFromOpaque(inst.value_shard)) |shard| {
+                    out.* = api_value.putOwnedOnShard(shard, value) orelse {
+                        ActiveEngine.freeValue(op.ctx, value);
+                        return API_OUT_OF_MEMORY;
+                    };
+                    return API_OK;
+                }
+            }
+            return apiStore(op.id, value, out);
+        }
+
         pub fn apiStore(instance_id: i32, value: ActiveEngine.Value, out: *u64) c_int {
             out.* = 0;
             // A getter/native callback may request destroy while raw backend work is re-entered. Never publish a value that is invalid as soon as this C call returns; retain the backend ownership only long enough to release it.
+            if (findFastFrame(instance_id)) |frame| {
+                if (frame.inst.isTeardownPendingAtomic()) {
+                    ActiveEngine.freeValue(frame.ctx, value);
+                    return API_INSTANCE_NOT_FOUND;
+                }
+                if (api_value.shardFromOpaque(frame.inst.value_shard)) |shard| {
+                    out.* = api_value.putOwnedOnShard(shard, value) orelse {
+                        ActiveEngine.freeValue(frame.ctx, value);
+                        return API_OUT_OF_MEMORY;
+                    };
+                    return API_OK;
+                }
+            }
             if (@import("../runtime/instance_map.zig").isTeardownPending(instance_id)) {
                 if (@import("../runtime/instance_map.zig").getPtrs(instance_id)) |ptrs| ActiveEngine.freeValue(ptrs.ctx, value);
                 return API_INSTANCE_NOT_FOUND;
@@ -222,12 +706,12 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         }
 
         pub fn drainApiJobs(op: *ApiOp) bool {
-            const map = @import("../runtime/instance_map.zig");
+            const closing = if (op.inst) |inst| inst.isTeardownPendingAtomic() else @import("../runtime/instance_map.zig").isTeardownPending(op.id);
             if (op.execution) |*execution| {
-                if (!map.isTeardownPending(op.id)) @import("../runtime/js_scheduler.zig").checkpointAfterExecution(execution, op.ctx) else execution.end();
+                if (!closing) @import("../runtime/js_scheduler.zig").checkpointAfterExecution(execution, op.ctx) else execution.end();
                 op.execution = null;
             }
-            return !map.isTeardownPending(op.id);
+            return if (op.inst) |inst| !inst.isTeardownPendingAtomic() else !@import("../runtime/instance_map.zig").isTeardownPending(op.id);
         }
 
         pub fn discardBackendResult(ctx: ActiveEngine.Context, result: api_backend.Result) void {
@@ -266,9 +750,12 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         pub const PackedJsOp = struct {
             id: i32,
+            generation: u64 = 0,
             tag: backend.BackendType,
             ctx_addr: usize,
+            inst: ?*instance_map.EngineInstance = null,
             lease: engine_thread.EvalLease,
+            owns_lease: bool = true,
             entered_js: bool,
             allocator: std.mem.Allocator,
             execution: ?@import("../runtime/js_scheduler.zig").Execution = null,
@@ -276,6 +763,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             pub fn deinit(self: *PackedJsOp) void {
                 if (self.execution) |*execution| @import("../runtime/js_scheduler.zig").checkpointInstanceAfterExecution(execution);
                 self.execution = null;
+                if (!self.owns_lease) return;
                 if (self.entered_js) @import("../backend_dispatch.zig").leaveJsPacked(self.tag, self.ctx_addr);
                 engine.finishEvalEntry(self.id, self.lease);
             }
@@ -288,6 +776,41 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         }
 
         fn beginPackedJsOpModeWithLoopCheck(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, require_execution: bool, check_loop_error: bool) PackedJsOpResult {
+            if (findFastFrame(instance_id)) |frame| {
+                if (frame.is_packed and frame.packed_tag == tag and frame.packed_ctx_addr == ctx_addr) {
+                    if (host_wake.isNotifying()) return .{ .status = API_INVALID_ARGUMENT };
+                    if (frame.inst.isTeardownPendingAtomic()) return .{ .status = API_INSTANCE_NOT_FOUND };
+                    if (check_loop_error and frame.inst.loop.hasFailedFast()) return .{ .status = API_LOOP_FAILED };
+                    if (engine_thread.canUseFastFrame(frame.thread_state)) {
+                        if (!require_execution) {
+                            return .{ .ok = .{
+                                .id = instance_id,
+                                .generation = frame.generation,
+                                .tag = tag,
+                                .ctx_addr = ctx_addr,
+                                .inst = frame.inst,
+                                .lease = .{},
+                                .owns_lease = false,
+                                .entered_js = false,
+                                .allocator = frame.allocator,
+                            } };
+                        }
+                        const execution = @import("../runtime/js_scheduler.zig").beginExecutionFast(frame.inst) orelse return .{ .status = API_INSTANCE_NOT_FOUND };
+                        return .{ .ok = .{
+                            .id = instance_id,
+                            .generation = frame.generation,
+                            .tag = tag,
+                            .ctx_addr = ctx_addr,
+                            .inst = frame.inst,
+                            .lease = .{},
+                            .owns_lease = false,
+                            .entered_js = false,
+                            .allocator = frame.allocator,
+                            .execution = execution,
+                        } };
+                    }
+                }
+            }
             if (host_wake.isNotifying()) return .{ .status = API_INVALID_ARGUMENT };
             if (@import("../runtime/instance_map.zig").isTeardownPending(instance_id)) return .{ .status = API_INSTANCE_NOT_FOUND };
             if (!api_value.isOwner(instance_id)) return .{ .status = if (@import("../runtime/instance_map.zig").getPtrs(instance_id) == null) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD };
@@ -300,7 +823,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 engine.finishEvalEntry(instance_id, lease);
                 return .{ .status = API_INSTANCE_NOT_FOUND };
             };
-            if (check_loop_error and inst.loop.lastError() != null) {
+            if (check_loop_error and inst.loop.hasFailedFast()) {
                 engine.finishEvalEntry(instance_id, lease);
                 return .{ .status = API_LOOP_FAILED };
             }
@@ -308,7 +831,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 engine.finishEvalEntry(instance_id, lease);
                 return .{ .status = API_WRONG_THREAD };
             }
-            if (!require_execution) return .{ .ok = .{ .id = instance_id, .tag = tag, .ctx_addr = ctx_addr, .lease = lease, .entered_js = true, .allocator = inst.allocator } };
+            if (!require_execution) return .{ .ok = .{ .id = instance_id, .generation = inst.generation, .tag = tag, .ctx_addr = ctx_addr, .inst = inst, .lease = lease, .entered_js = true, .allocator = inst.allocator } };
             const execution = @import("../runtime/js_scheduler.zig").beginExecution(instance_id) orelse {
                 @import("../backend_dispatch.zig").leaveJsPacked(tag, ctx_addr);
                 engine.finishEvalEntry(instance_id, lease);
@@ -316,8 +839,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             };
             return .{ .ok = .{
                 .id = instance_id,
+                .generation = inst.generation,
                 .tag = tag,
                 .ctx_addr = ctx_addr,
+                .inst = inst,
                 .lease = lease,
                 .entered_js = true,
                 .allocator = inst.allocator,
@@ -406,8 +931,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         pub fn packedTagOf(instance_id: i32) ?backend.BackendType {
             if (comptime !@import("build_options").multi_pack and !@import("builtin").is_test) return null;
-            const inst = @import("../runtime/instance_map.zig").getInstance(instance_id) orelse return null;
-            return if (inst.engine_handles == .packed_alt) inst.engine_handles.packed_alt.tag else null;
+            if (findFastFrame(instance_id)) |frame| {
+                return if (frame.is_packed) frame.packed_tag else null;
+            }
+            return @import("../runtime/instance_map.zig").backendTagOf(instance_id);
         }
 
         pub fn packedStore(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, erased: @import("../backend_dispatch.zig").ErasedValue, out: *u64) c_int {

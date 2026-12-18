@@ -21,6 +21,9 @@ pub const HermesBackend = struct {
     pub const runGc = lifecycle.runGc;
     pub const eval = lifecycle.eval;
     pub const evalDiscardingResult = lifecycle.evalDiscardingResult;
+    pub fn hasPendingCheckpointWork(_: Context) bool {
+        return true;
+    }
     pub const processPendingJobs = lifecycle.processPendingJobs;
 
     pub fn setContextOpaque(ctx: Context, ptr: ?*anyopaque) void {

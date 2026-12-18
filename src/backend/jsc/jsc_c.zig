@@ -45,6 +45,7 @@ pub extern fn JSContextGetGroup(ctx: JSContextRef) JSContextGroupRef;
 pub const JSChar = u16;
 pub extern fn JSStringCreateWithCharacters(chars: [*c]const JSChar, numChars: usize) JSStringRef;
 pub extern fn JSStringCreateWithUTF8CString(string: [*c]const u8) JSStringRef;
+pub extern fn JSStringRetain(string: JSStringRef) JSStringRef;
 pub extern fn JSStringRelease(string: JSStringRef) void;
 pub extern fn JSStringGetLength(string: JSStringRef) usize;
 pub extern fn JSStringGetCharactersPtr(string: JSStringRef) [*c]const JSChar;
@@ -54,7 +55,16 @@ pub extern fn JSStringGetUTF8CString(string: JSStringRef, buffer: [*c]u8, buffer
 // ---- Values (JSValueRef.h) ----
 
 pub const JSType = c_uint;
+pub const kJSTypeUndefined: JSType = 0;
+pub const kJSTypeNull: JSType = 1;
+pub const kJSTypeBoolean: JSType = 2;
+pub const kJSTypeNumber: JSType = 3;
+pub const kJSTypeString: JSType = 4;
+pub const kJSTypeObject: JSType = 5;
+pub const kJSTypeSymbol: JSType = 6;
+pub const kJSTypeBigInt: JSType = 7;
 
+pub extern fn JSValueGetType(ctx: JSContextRef, value: JSValueRef) JSType;
 pub extern fn JSValueIsUndefined(ctx: JSContextRef, value: JSValueRef) bool;
 pub extern fn JSValueIsNull(ctx: JSContextRef, value: JSValueRef) bool;
 pub extern fn JSValueIsBoolean(ctx: JSContextRef, value: JSValueRef) bool;
@@ -161,6 +171,7 @@ pub extern fn JSObjectMakeDeferredPromise(ctx: JSContextRef, resolve: [*c]JSObje
 
 pub extern fn JSObjectSetPrototype(ctx: JSContextRef, object: JSObjectRef, value: JSValueRef) void;
 pub extern fn JSObjectHasProperty(ctx: JSContextRef, object: JSObjectRef, propertyName: JSStringRef) bool;
+pub extern fn JSObjectHasPropertyForKey(ctx: JSContextRef, object: JSObjectRef, propertyKey: JSValueRef, exception: [*c]JSValueRef) bool;
 pub extern fn JSObjectGetProperty(ctx: JSContextRef, object: JSObjectRef, propertyName: JSStringRef, exception: [*c]JSValueRef) JSValueRef;
 pub extern fn JSObjectSetProperty(ctx: JSContextRef, object: JSObjectRef, propertyName: JSStringRef, value: JSValueRef, attributes: JSPropertyAttributes, exception: [*c]JSValueRef) void;
 pub extern fn JSObjectDeleteProperty(ctx: JSContextRef, object: JSObjectRef, propertyName: JSStringRef, exception: [*c]JSValueRef) bool;

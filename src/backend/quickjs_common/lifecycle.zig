@@ -26,6 +26,7 @@ pub fn create(
             pub const nullValue = value_mixin.nullValue;
             pub const dupValue = value_mixin.dupValue;
             pub const freeValue = value_mixin.freeValue;
+            pub const tryFreeNonFinal = value_mixin.tryFreeNonFinal;
             pub const isFunction = value_mixin.isFunction;
             pub const isUndefined = value_mixin.isUndefined;
             pub const isNull = value_mixin.isNull;
@@ -194,6 +195,17 @@ pub fn create(
             }
 
             // ---- Pending jobs ----
+
+            pub fn hasPendingCheckpointWork(ctx: Context) bool {
+                if (ctx == null) return false;
+                const rt = qjs.JS_GetRuntime(ctx);
+                const job_pending = qjs.JS_IsJobPending(rt);
+                if (if (@TypeOf(job_pending) == bool) job_pending else job_pending != 0) return true;
+                if (exception.hasAnyQueuedRejections()) return true;
+                if (@import("../../runtime/engine_thread.zig").hasPendingDeferredDrain()) return true;
+                const pending = qjs.JS_HasException(ctx);
+                return if (@TypeOf(pending) == bool) pending else pending != 0;
+            }
 
             pub fn processPendingJobs(ctx: Context) void {
                 exec.processPendingJobsImpl(ctx);

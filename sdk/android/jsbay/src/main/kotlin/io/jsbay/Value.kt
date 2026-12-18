@@ -42,33 +42,33 @@ class Value internal constructor(
     fun retain(): Value = engine.wrap(Native.retain(live()), false)
 
     fun kind(): ValueKind {
-        val kind = Native.type(engine, live())
+        val kind = Native.type(engine, engine.id, live())
         return ValueKind.entries[kind]
     }
 
     fun type(): ValueKind = kind()
 
-    fun string(): String = Native.toUtf8(engine, live())
+    fun string(): String = Native.toUtf8(engine, engine.id, live())
 
     fun asString(): String = string()
 
-    fun number(): Double = Native.number(engine, live())
+    fun number(): Double = Native.number(engine, engine.id, live())
 
-    fun bool(): Boolean = Native.bool(engine, live())
+    fun bool(): Boolean = Native.bool(engine, engine.id, live())
 
-    fun json(): String = Native.toJson(engine, live())
+    fun json(): String = Native.toJson(engine, engine.id, live())
 
-    fun get(key: String): Value = engine.wrap(Native.get(live(), engine.text(key)))
+    fun get(key: String): Value = engine.wrap(Native.get(engine.id, live(), engine.text(key)))
 
     fun set(
         key: String,
         value: Value,
     ) {
         engine.same(value)
-        Native.set(engine, live(), engine.text(key), value.live())
+        Native.set(engine, engine.id, live(), engine.text(key), value.live())
     }
 
-    fun bytes(): ByteArray = Native.copyBuffer(engine, live())
+    fun bytes(): ByteArray = Native.copyBuffer(engine, engine.id, live())
 
     @JvmOverloads fun call(
         thisValue: Value? = null,
@@ -80,7 +80,7 @@ class Value internal constructor(
         try {
             engine.same(receiver)
             args.forEach(engine::same)
-            return engine.wrap(Native.call(function, receiver.live(), args.map { it.live() }.toLongArray()))
+            return engine.wrap(Native.call(engine.id, function, receiver.live(), args.map { it.live() }.toLongArray()))
         } finally {
             if (thisValue == null) {
                 receiver.close()
@@ -91,19 +91,19 @@ class Value internal constructor(
     @JvmOverloads fun construct(args: List<Value> = emptyList()): Value {
         val function = live()
         args.forEach(engine::same)
-        return engine.wrap(Native.construct(function, args.map { it.live() }.toLongArray()))
+        return engine.wrap(Native.construct(engine.id, function, args.map { it.live() }.toLongArray()))
     }
 
-    fun has(key: String): Boolean = engine.flag(Native.has(live(), engine.text(key)))
+    fun has(key: String): Boolean = engine.flag(Native.has(engine.id, live(), engine.text(key)))
 
-    fun delete(key: String): Boolean = engine.flag(Native.delete(live(), engine.text(key)))
+    fun delete(key: String): Boolean = engine.flag(Native.delete(engine.id, live(), engine.text(key)))
 
-    fun keys(): Value = engine.wrap(Native.keys(live()))
+    fun keys(): Value = engine.wrap(Native.keys(engine.id, live()))
 
     fun instanceOf(constructor: Value): Boolean {
         val value = live()
         engine.same(constructor)
-        return engine.flag(Native.instanceOf(value, constructor.live()))
+        return engine.flag(Native.instanceOf(engine.id, value, constructor.live()))
     }
 
     override fun close() {

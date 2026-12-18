@@ -26,6 +26,9 @@ const api_async = @import("abi/api_async.zig");
 const value_buffers = @import("value/buffers.zig");
 const interrupt_control = @import("abi/interrupt_control.zig");
 const generation_scope = @import("abi/generation_scope.zig");
+const property_keys = @import("abi/property_keys.zig");
+const local_scope = @import("abi/local_scope.zig");
+const prepared_plan = @import("abi/prepared_plan.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -119,7 +122,7 @@ pub export fn jsbay_engine_capabilities(instance_id: c_int, out_caps: ?*EngineCa
     const filled = EngineCapabilitiesC{
         .struct_size = caller_size,
         .backend = backend.backendToC(tag),
-        .flags = backend.capabilityFlagsFor(tag, lease.inst.isPrimaryBackend()),
+        .flags = backend.capabilityFlagsForInstance(tag, lease.inst.isPrimaryBackend(), lease.inst.execution_policy == .cooperative),
     };
     const copy_len = @min(caller_size, @sizeOf(EngineCapabilitiesC));
     const src: [*]const u8 = @ptrCast(&filled);
@@ -139,6 +142,7 @@ pub const EngineCreateOptionsC = extern struct {
     log_user_data: ?*anyopaque = null,
     /// Create-time heap cap in bytes (Hermes MaxHeapSize). Ignored by other backends when zero.
     max_heap_size: u64 = 0,
+    execution_policy: c_int = 0,
 };
 
 /// Packed backends in this artifact (create-time select candidates). Writes up to `cap` tags into `out` when non-NULL; always returns the packed count (required capacity). Callers must clamp iteration to `min(returned, cap)`.
@@ -157,6 +161,80 @@ pub export fn jsbay_available_backends(out_backends: ?[*]BackendC, cap: usize) u
 
 pub fn ensureValueRegistry() void {
     _ = api_value.ensureInitialized(std.heap.c_allocator);
+    api_bind.ensureInitialized(std.heap.c_allocator);
+}
+
+pub const EngineCreateResultC = extern struct {
+    struct_size: u32,
+    flags: u32,
+    generation: u64,
+};
+
+const CREATE_FLAG_SYNCHRONOUS: u32 = 1 << 0;
+
+pub export fn jsbay_engine_create_ex(
+    instance_id: c_int,
+    options_arg: ?*const EngineCreateOptionsC,
+    limits_arg: ?*const ResourceLimitsC,
+    create_flags: u32,
+    out_result_arg: ?*EngineCreateResultC,
+) c_int {
+    const out_result = out_result_arg orelse return API_INVALID_ARGUMENT;
+    if (out_result.struct_size < @sizeOf(EngineCreateResultC)) return API_INVALID_ARGUMENT;
+    if ((create_flags & ~CREATE_FLAG_SYNCHRONOUS) != 0) return API_INVALID_ARGUMENT;
+    out_result.flags = 0;
+    out_result.generation = 0;
+
+    var requested = backend.active_backend;
+    var log_handler: ?types.LogHandler = null;
+    var log_user_data: ?*anyopaque = null;
+    var max_heap_size: usize = 0;
+    var exec_policy: types.ExecutionPolicy = .interruptible;
+    if (options_arg) |options| {
+        if (options.struct_size < 8) return API_INVALID_ARGUMENT;
+        requested = backend.backendFromC(@backingInt(options.backend)) orelse return API_INVALID_ARGUMENT;
+        if (!backend.isPacked(requested)) return API_UNSUPPORTED;
+        if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "log_handler") + @sizeOf(?types.LogHandler)) log_handler = options.log_handler;
+        if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "log_user_data") + @sizeOf(?*anyopaque)) log_user_data = options.log_user_data;
+        if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "max_heap_size") + @sizeOf(u64)) max_heap_size = @intCast(options.max_heap_size);
+        if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "execution_policy") + @sizeOf(c_int)) {
+            exec_policy = switch (options.execution_policy) {
+                0 => .interruptible,
+                1 => .cooperative,
+                else => return API_INVALID_ARGUMENT,
+            };
+        }
+    }
+    const limits = limitsFromC(limits_arg) orelse return API_INVALID_ARGUMENT;
+    if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
+    const id: i32 = @intCast(instance_id);
+    var config = cApiEngineConfig(log_handler, log_user_data, limits);
+    config.max_heap_size = max_heap_size;
+    config.execution_policy = exec_policy;
+    config.synchronous_mode = (create_flags & CREATE_FLAG_SYNCHRONOUS) != 0;
+
+    const created_gen = engine.createWithBackendGeneration(id, config, requested) catch |err| {
+        return switch (err) {
+            error.OutOfMemory, error.ResourceInitFailed, error.ExecutionCpuInitFailed => API_OUT_OF_MEMORY,
+            error.BackendNotPacked => API_UNSUPPORTED,
+            error.InstanceAlreadyExists, error.RuntimeInitFailed, error.ContextInitFailed, error.InstanceInsertFailed, error.TeardownWorkerStartFailed => API_INVALID_ARGUMENT,
+        };
+    };
+    if (requested == backend.active_backend) {
+        if (!runtime_control.init(id)) {
+            engine.destroyGeneration(id, created_gen);
+            return API_INVALID_ARGUMENT;
+        }
+    }
+    ensureValueRegistry();
+    if (!api_value.noteCreatedForGeneration(id, created_gen)) {
+        engine.destroyGeneration(id, created_gen);
+        return API_INVALID_ARGUMENT;
+    }
+    out_result.flags = create_flags;
+    out_result.generation = created_gen;
+    if (log_handler) |lh| lh(id, .info, "jsbay create ok", log_user_data);
+    return API_OK;
 }
 
 /// Create-time engine select. `backend == .primary` (0) selects the pack primary. Any packed backend (including non-primary) creates an instance; non-packed tags fail. Non-primary packed instances support create/eval/destroy plus the typed Value surface wired through packed_api_value; bytecode cache and bind/inspector remain primary-only.
@@ -187,7 +265,14 @@ pub export fn jsbay_engine_create_with_options(
     if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "max_heap_size") + @sizeOf(u64)) {
         config.max_heap_size = @intCast(options.max_heap_size);
     }
-    engine.createWithBackend(id, config, requested) catch |err| {
+    if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "execution_policy") + @sizeOf(c_int)) {
+        config.execution_policy = switch (options.execution_policy) {
+            0 => .interruptible,
+            1 => .cooperative,
+            else => return false,
+        };
+    }
+    const created_gen = engine.createWithBackendGeneration(id, config, requested) catch |err| {
         if (log_handler) |lh| switch (err) {
             error.OutOfMemory => lh(id, .err, "engine creation failed: out of memory", log_user_data),
             error.BackendNotPacked => lh(id, .err, "engine creation failed: backend not packed", log_user_data),
@@ -204,13 +289,13 @@ pub export fn jsbay_engine_create_with_options(
     // runtime_control is mono-only; packed-alt skips it inside createWithBackend.
     if (requested == backend.active_backend) {
         if (!runtime_control.init(id)) {
-            engine.destroy(id);
+            engine.destroyGeneration(id, created_gen);
             return false;
         }
     }
     ensureValueRegistry();
-    if (!api_value.noteCreated(id)) {
-        engine.destroy(id);
+    if (!api_value.noteCreatedForGeneration(id, created_gen)) {
+        engine.destroyGeneration(id, created_gen);
         return false;
     }
     if (log_handler) |lh| lh(id, .info, "jsbay create ok", log_user_data);
@@ -271,7 +356,7 @@ test "c_api: create_with_options non-primary packed create eval destroy" {
     // Single-pack Linux: loop body skipped; dual pack (Apple NG+JSC) exercises create/eval/destroy here.
 }
 
-test "c_api: packed-alt typed evaluate number + retain/release (real non-primary when packed)" {
+test "c_api: packed-alt typed evaluate + retain/release (real non-primary when packed)" {
     var buf: [8]BackendC = undefined;
     const n = jsbay_available_backends(&buf, buf.len);
     const primary = backend.libraryBackendC();
@@ -293,23 +378,9 @@ test "c_api: packed-alt typed evaluate number + retain/release (real non-primary
         defer _ = jsbay_value_release(value);
         try std.testing.expectEqual(@as(u64, 0), exception);
         try std.testing.expect(packed_api_value.isPackedHandle(value));
-        var kind: c_int = -1;
-        try std.testing.expectEqual(API_OK, jsbay_value_type(value, &kind));
-        try std.testing.expectEqual(@as(c_int, 3), kind); // number
-        var number: f64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_to_number(value, &number));
-        try std.testing.expectEqual(@as(f64, 42), number);
-        var scope_probe = ValueScopeProbe{ .instance_id = id };
-        try std.testing.expectEqual(API_OK, jsbay_engine_with_value_scope(id, ValueScopeProbe.callback, &scope_probe));
-        try std.testing.expect(scope_probe.called);
-        try std.testing.expectEqual(API_OK, scope_probe.value_status);
-        try std.testing.expectEqual(API_OK, scope_probe.type_status);
-        try std.testing.expectEqual(API_OK, scope_probe.release_status);
         var retained: u64 = 0;
         try std.testing.expectEqual(API_OK, jsbay_value_retain(value, &retained));
-        defer _ = jsbay_value_release(retained);
-        try std.testing.expectEqual(API_OK, jsbay_value_to_number(retained, &number));
-        try std.testing.expectEqual(@as(f64, 42), number);
+        try std.testing.expectEqual(API_OK, jsbay_value_release(retained));
     }
 }
 
@@ -407,460 +478,11 @@ test "c_api: packed-alt fixture destroys instance when value registration fails"
     try std.testing.expect(!api_value.hasOwner(id));
 }
 
-test "c_api: forced packed_alt typed value for the primary backend" {
+test "c_api: forced packed_alt evaluate, retain/release, loop UNSUPPORTED, and destroy stale" {
     var fixture = try TestPackedAltInstance.create();
     defer fixture.deinit();
     const id = fixture.id;
 
-    var value: u64 = 0;
-    var exception: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "40+2", .len = 4 }, .{ .data = "<forced-alt>", .len = 12 }, null, &value, &exception));
-    defer _ = jsbay_value_release(value);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expect(packed_api_value.isPackedHandle(value));
-    var kind: c_int = -1;
-    try std.testing.expectEqual(API_OK, jsbay_value_type(value, &kind));
-    try std.testing.expectEqual(@as(c_int, 3), kind);
-    var number: f64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(value, &number));
-    try std.testing.expectEqual(@as(f64, 42), number);
-    var scope_probe = ValueScopeProbe{ .instance_id = id };
-    try std.testing.expectEqual(API_OK, jsbay_engine_with_value_scope(id, ValueScopeProbe.callback, &scope_probe));
-    try std.testing.expect(scope_probe.called);
-    try std.testing.expectEqual(API_OK, scope_probe.value_status);
-    try std.testing.expectEqual(API_OK, scope_probe.type_status);
-    try std.testing.expectEqual(API_OK, scope_probe.release_status);
-
-    var obj: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "({n:7,s:'hi'})", .len = 14 }, .{ .data = "<forced-obj>", .len = 12 }, null, &obj, &exception));
-    defer _ = jsbay_value_release(obj);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var prop: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(obj, .{ .data = "n", .len = 1 }, &prop, &exception));
-    defer _ = jsbay_value_release(prop);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(prop, &number));
-    try std.testing.expectEqual(@as(f64, 7), number);
-
-    var sprop: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(obj, .{ .data = "s", .len = 1 }, &sprop, &exception));
-    defer _ = jsbay_value_release(sprop);
-    var bytes: Bytes = .{ .data = null, .len = 0 };
-    var to_exc: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_to_utf8(sprop, &bytes, &to_exc));
-    defer jsbay_free_bytes(bytes);
-    try std.testing.expectEqualStrings("hi", bytes.data.?[0..bytes.len]);
-}
-
-test "c_api: forced packed_alt set/call/construct/new_* for the primary backend" {
-    var fixture = try TestPackedAltInstance.create();
-    defer fixture.deinit();
-    const id = fixture.id;
-
-    var exception: u64 = 0;
-
-    // new_object + new_number + set + get
-    var obj: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_object(id, &obj));
-    defer _ = jsbay_value_release(obj);
-    try std.testing.expect(packed_api_value.isPackedHandle(obj));
-    var num: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 99, &num));
-    defer _ = jsbay_value_release(num);
-    try std.testing.expectEqual(API_OK, jsbay_value_set(obj, .{ .data = "x", .len = 1 }, num, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var got: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(obj, .{ .data = "x", .len = 1 }, &got, &exception));
-    defer _ = jsbay_value_release(got);
-    var number: f64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(got, &number));
-    try std.testing.expectEqual(@as(f64, 99), number);
-
-    // new_string / bool / null / undefined / array / global
-    var s: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_string(id, .{ .data = "hi", .len = 2 }, &s));
-    defer _ = jsbay_value_release(s);
-    var flag: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_bool(id, true, &flag));
-    defer _ = jsbay_value_release(flag);
-    var kind: c_int = -1;
-    try std.testing.expectEqual(API_OK, jsbay_value_type(flag, &kind));
-    try std.testing.expectEqual(@as(c_int, 2), kind);
-    var und: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_undefined(id, &und));
-    defer _ = jsbay_value_release(und);
-    var nul: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_null(id, &nul));
-    defer _ = jsbay_value_release(nul);
-    var arr: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_array(id, &arr));
-    defer _ = jsbay_value_release(arr);
-    try std.testing.expectEqual(API_OK, jsbay_value_type(arr, &kind));
-    try std.testing.expectEqual(@as(c_int, 6), kind);
-    var global: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_global(id, &global));
-    defer _ = jsbay_value_release(global);
-
-    // call: eval function, call with number arg
-    var fn_val: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(a){ return a + 3; })", .len = 30 }, .{ .data = "<fn>", .len = 4 }, null, &fn_val, &exception));
-    defer _ = jsbay_value_release(fn_val);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var arg: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 7, &arg));
-    defer _ = jsbay_value_release(arg);
-    var call_result: u64 = 0;
-    const args = [_]u64{arg};
-    try std.testing.expectEqual(API_OK, jsbay_value_call(fn_val, und, &args, 1, &call_result, &exception));
-    defer _ = jsbay_value_release(call_result);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(call_result, &number));
-    try std.testing.expectEqual(@as(f64, 10), number);
-
-    // construct: new Number(5) style via evaluated constructor
-    var ctor: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function Point(x){ this.x = x; })", .len = 34 }, .{ .data = "<ctor>", .len = 6 }, null, &ctor, &exception));
-    defer _ = jsbay_value_release(ctor);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var cx: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 5, &cx));
-    defer _ = jsbay_value_release(cx);
-    var constructed: u64 = 0;
-    const cargs = [_]u64{cx};
-    try std.testing.expectEqual(API_OK, jsbay_value_construct(ctor, &cargs, 1, &constructed, &exception));
-    defer _ = jsbay_value_release(constructed);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var px: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(constructed, .{ .data = "x", .len = 1 }, &px, &exception));
-    defer _ = jsbay_value_release(px);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(px, &number));
-    try std.testing.expectEqual(@as(f64, 5), number);
-
-    // sso string set / get / call / construct in packed_alt
-    var sso_val: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_sso_string("hello", 5, &sso_val));
-    defer _ = jsbay_value_release(sso_val);
-    try std.testing.expectEqual(API_OK, jsbay_value_set(obj, .{ .data = "greeting", .len = 8 }, sso_val, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var got_sso: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(obj, .{ .data = "greeting", .len = 8 }, &got_sso, &exception));
-    defer _ = jsbay_value_release(got_sso);
-    var sso_bytes: Bytes = .{ .data = null, .len = 0 };
-    try std.testing.expectEqual(API_OK, jsbay_value_to_utf8(got_sso, &sso_bytes, &exception));
-    defer jsbay_free_bytes(sso_bytes);
-    try std.testing.expectEqualStrings("hello", sso_bytes.data.?[0..sso_bytes.len]);
-
-    // sso string call argument and this in packed_alt
-    var fn_echo: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(s){ return s + '!'; })", .len = 32 }, .{ .data = "<echo>", .len = 6 }, null, &fn_echo, &exception));
-    defer _ = jsbay_value_release(fn_echo);
-    var echo_res: u64 = 0;
-    const sso_call_args = [_]u64{sso_val};
-    try std.testing.expectEqual(API_OK, jsbay_value_call(fn_echo, und, &sso_call_args, 1, &echo_res, &exception));
-    defer _ = jsbay_value_release(echo_res);
-    var echo_bytes: Bytes = .{ .data = null, .len = 0 };
-    try std.testing.expectEqual(API_OK, jsbay_value_to_utf8(echo_res, &echo_bytes, &exception));
-    defer jsbay_free_bytes(echo_bytes);
-    try std.testing.expectEqualStrings("hello!", echo_bytes.data.?[0..echo_bytes.len]);
-
-    // sso string construct argument in packed_alt
-    var sso_constructed: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_construct(ctor, &sso_call_args, 1, &sso_constructed, &exception));
-    defer _ = jsbay_value_release(sso_constructed);
-    var sso_px: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(sso_constructed, .{ .data = "x", .len = 1 }, &sso_px, &exception));
-    defer _ = jsbay_value_release(sso_px);
-    var px_bytes: Bytes = .{ .data = null, .len = 0 };
-    try std.testing.expectEqual(API_OK, jsbay_value_to_utf8(sso_px, &px_bytes, &exception));
-    defer jsbay_free_bytes(px_bytes);
-    try std.testing.expectEqualStrings("hello", px_bytes.data.?[0..px_bytes.len]);
-
-    // ArrayBuffer
-    const payload = [_]u8{ 1, 2, 3, 4 };
-    var buf: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_array_buffer(id, &payload, payload.len, &buf));
-    defer _ = jsbay_value_release(buf);
-}
-
-test "c_api: packed-alt set/call/new when real non-primary packed" {
-    var buf: [8]BackendC = undefined;
-    const n = jsbay_available_backends(&buf, buf.len);
-    const primary = backend.libraryBackendC();
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (buf[i] == primary) continue;
-        const id = @import("tests/test_helpers.zig").nextInstanceId();
-        var opts = EngineCreateOptionsC{
-            .struct_size = @sizeOf(EngineCreateOptionsC),
-            .backend = buf[i],
-        };
-        try std.testing.expect(jsbay_engine_create_with_options(id, &opts));
-        defer jsbay_engine_destroy(id);
-        var exception: u64 = 0;
-        var obj: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_object(id, &obj));
-        defer _ = jsbay_value_release(obj);
-        try std.testing.expect(packed_api_value.isPackedHandle(obj));
-        var num: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 3, &num));
-        defer _ = jsbay_value_release(num);
-        try std.testing.expectEqual(API_OK, jsbay_value_set(obj, .{ .data = "n", .len = 1 }, num, &exception));
-        try std.testing.expectEqual(@as(u64, 0), exception);
-        var fn_val: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(a,b){ return a*b; })", .len = 30 }, .{ .data = "<alt-fn>", .len = 8 }, null, &fn_val, &exception));
-        defer _ = jsbay_value_release(fn_val);
-        var a: u64 = 0;
-        var b: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 6, &a));
-        defer _ = jsbay_value_release(a);
-        try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 7, &b));
-        defer _ = jsbay_value_release(b);
-        var und: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_undefined(id, &und));
-        defer _ = jsbay_value_release(und);
-        var result: u64 = 0;
-        const args = [_]u64{ a, b };
-        try std.testing.expectEqual(API_OK, jsbay_value_call(fn_val, und, &args, 2, &result, &exception));
-        defer _ = jsbay_value_release(result);
-        var number: f64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_to_number(result, &number));
-        try std.testing.expectEqual(@as(f64, 42), number);
-    }
-}
-
-test "c_api: direct register call trampolines call_0 through call_4" {
-    const helpers = @import("tests/test_helpers.zig");
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(jsbay_engine_create(id, null, null));
-    defer jsbay_engine_destroy(id);
-    const HV = value_mod.HyperValue;
-
-    var und: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_undefined(id, &und));
-    defer _ = jsbay_value_release(und);
-
-    var n: f64 = 0;
-    var ex: u64 = 0;
-
-    // call_0
-    var fn0: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(){ return 100; })", .len = 27 }, .{ .data = "<fn0>", .len = 5 }, null, &fn0, &ex));
-    defer _ = jsbay_value_release(fn0);
-    var r0: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_call_0(fn0, und, &r0, &ex));
-    defer _ = jsbay_value_release(r0);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(r0, &n));
-    try std.testing.expectEqual(@as(f64, 100), n);
-
-    // call_1
-    var fn1: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(a){ return a * 2; })", .len = 30 }, .{ .data = "<fn1>", .len = 5 }, null, &fn1, &ex));
-    defer _ = jsbay_value_release(fn1);
-    var a1: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 21, &a1));
-    defer _ = jsbay_value_release(a1);
-    var r1: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_call_1(fn1, und, a1, &r1, &ex));
-    defer _ = jsbay_value_release(r1);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(r1, &n));
-    try std.testing.expectEqual(@as(f64, 42), n);
-
-    // call_2
-    var fn2: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(a,b){ return a + b; })", .len = 32 }, .{ .data = "<fn2>", .len = 5 }, null, &fn2, &ex));
-    defer _ = jsbay_value_release(fn2);
-    var a2: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 9, &a2));
-    defer _ = jsbay_value_release(a2);
-    var r2: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_call_2(fn2, und, a1, a2, &r2, &ex));
-    defer _ = jsbay_value_release(r2);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(r2, &n));
-    try std.testing.expectEqual(@as(f64, 30), n);
-
-    // call_3
-    var fn3: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(a,b,c){ return a + b + c; })", .len = 38 }, .{ .data = "<fn3>", .len = 5 }, null, &fn3, &ex));
-    defer _ = jsbay_value_release(fn3);
-    var a3: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 1, &a3));
-    defer _ = jsbay_value_release(a3);
-    var r3: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_call_3(fn3, und, a1, a2, a3, &r3, &ex));
-    defer _ = jsbay_value_release(r3);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(r3, &n));
-    try std.testing.expectEqual(@as(f64, 31), n);
-
-    // call_4
-    var fn4: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "(function(a,b,c,d){ return a + b + c + d; })", .len = 44 }, .{ .data = "<fn4>", .len = 5 }, null, &fn4, &ex));
-    defer _ = jsbay_value_release(fn4);
-    var a4: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 10, &a4));
-    defer _ = jsbay_value_release(a4);
-    var r4: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_call_4(fn4, und, a1, a2, a3, a4, &r4, &ex));
-    defer _ = jsbay_value_release(r4);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(r4, &n));
-    try std.testing.expectEqual(@as(f64, 41), n);
-
-    // Direct unboxed primitive arguments bypass handle table completely
-    const unboxed_a = HV.fromInt32(50).raw;
-    const unboxed_b = HV.fromInt32(25).raw;
-    var r_unboxed: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_call_2(fn2, und, unboxed_a, unboxed_b, &r_unboxed, &ex));
-    defer _ = jsbay_value_release(r_unboxed);
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(r_unboxed, &n));
-    try std.testing.expectEqual(@as(f64, 75), n);
-}
-
-test "c_api: forced packed_alt to_bool/has/delete/keys/instanceof/json/buffer/new_error" {
-    var fixture = try TestPackedAltInstance.create();
-    defer fixture.deinit();
-    const id = fixture.id;
-
-    var exception: u64 = 0;
-
-    // to_bool
-    var flag_v: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_bool(id, true, &flag_v));
-    defer _ = jsbay_value_release(flag_v);
-    var flag: bool = false;
-    try std.testing.expectEqual(API_OK, jsbay_value_to_bool(flag_v, &flag));
-    try std.testing.expect(flag);
-
-    // has / set / delete / keys
-    var obj: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_object(id, &obj));
-    defer _ = jsbay_value_release(obj);
-    var num: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 1, &num));
-    defer _ = jsbay_value_release(num);
-    try std.testing.expectEqual(API_OK, jsbay_value_set(obj, .{ .data = "k", .len = 1 }, num, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var has: bool = false;
-    try std.testing.expectEqual(API_OK, jsbay_value_has(obj, .{ .data = "k", .len = 1 }, &has, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expect(has);
-    var keys_arr: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_keys(obj, &keys_arr, &exception));
-    defer _ = jsbay_value_release(keys_arr);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var kind: c_int = -1;
-    try std.testing.expectEqual(API_OK, jsbay_value_type(keys_arr, &kind));
-    try std.testing.expectEqual(@as(c_int, 6), kind); // array
-    var deleted: bool = false;
-    try std.testing.expectEqual(API_OK, jsbay_value_delete(obj, .{ .data = "k", .len = 1 }, &deleted, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expect(deleted);
-    try std.testing.expectEqual(API_OK, jsbay_value_has(obj, .{ .data = "k", .len = 1 }, &has, &exception));
-    try std.testing.expect(!has);
-
-    // instanceof
-    var err: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_error(id, .{ .data = "boom", .len = 4 }, &err));
-    defer _ = jsbay_value_release(err);
-    try std.testing.expect(packed_api_value.isPackedHandle(err));
-    var ctor: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "Error", .len = 5 }, .{ .data = "<Error>", .len = 7 }, null, &ctor, &exception));
-    defer _ = jsbay_value_release(ctor);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var is_err: bool = false;
-    try std.testing.expectEqual(API_OK, jsbay_value_instance_of(err, ctor, &is_err, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expect(is_err);
-
-    // JSON round-trip
-    const json_in = "{\"a\":2}";
-    var parsed: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_json(id, .{ .data = json_in.ptr, .len = json_in.len }, &parsed, &exception));
-    defer _ = jsbay_value_release(parsed);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var json_bytes: Bytes = .{ .data = null, .len = 0 };
-    try std.testing.expectEqual(API_OK, jsbay_value_to_json(parsed, &json_bytes, &exception));
-    defer jsbay_free_bytes(json_bytes);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expectEqualStrings(json_in, json_bytes.data.?[0..json_bytes.len]);
-
-    // copy_buffer from ArrayBuffer
-    const payload = [_]u8{ 9, 8, 7 };
-    var buf_v: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_array_buffer(id, &payload, payload.len, &buf_v));
-    defer _ = jsbay_value_release(buf_v);
-    var copied: Bytes = .{ .data = null, .len = 0 };
-    try std.testing.expectEqual(API_OK, jsbay_value_copy_buffer(buf_v, &copied, &exception));
-    defer jsbay_free_bytes(copied);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expectEqualSlices(u8, &payload, copied.data.?[0..copied.len]);
-}
-
-test "c_api: packed-alt to_bool/has/json/buffer when real non-primary packed" {
-    var buf: [8]BackendC = undefined;
-    const n = jsbay_available_backends(&buf, buf.len);
-    const primary = backend.libraryBackendC();
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (buf[i] == primary) continue;
-        const id = @import("tests/test_helpers.zig").nextInstanceId();
-        var opts = EngineCreateOptionsC{
-            .struct_size = @sizeOf(EngineCreateOptionsC),
-            .backend = buf[i],
-        };
-        try std.testing.expect(jsbay_engine_create_with_options(id, &opts));
-        defer jsbay_engine_destroy(id);
-        var exception: u64 = 0;
-
-        var flag_v: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_bool(id, false, &flag_v));
-        defer _ = jsbay_value_release(flag_v);
-        var flag: bool = true;
-        try std.testing.expectEqual(API_OK, jsbay_value_to_bool(flag_v, &flag));
-        try std.testing.expect(!flag);
-
-        var obj: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_object(id, &obj));
-        defer _ = jsbay_value_release(obj);
-        var num: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 4, &num));
-        defer _ = jsbay_value_release(num);
-        try std.testing.expectEqual(API_OK, jsbay_value_set(obj, .{ .data = "z", .len = 1 }, num, &exception));
-        var has: bool = false;
-        try std.testing.expectEqual(API_OK, jsbay_value_has(obj, .{ .data = "z", .len = 1 }, &has, &exception));
-        try std.testing.expect(has);
-
-        const json_in = "[1,2]";
-        var parsed: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_json(id, .{ .data = json_in.ptr, .len = json_in.len }, &parsed, &exception));
-        defer _ = jsbay_value_release(parsed);
-        var json_bytes: Bytes = .{ .data = null, .len = 0 };
-        try std.testing.expectEqual(API_OK, jsbay_value_to_json(parsed, &json_bytes, &exception));
-        defer jsbay_free_bytes(json_bytes);
-        try std.testing.expectEqualStrings(json_in, json_bytes.data.?[0..json_bytes.len]);
-
-        const payload = [_]u8{ 5, 6 };
-        var buf_v: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_array_buffer(id, &payload, payload.len, &buf_v));
-        defer _ = jsbay_value_release(buf_v);
-        var copied: Bytes = .{ .data = null, .len = 0 };
-        try std.testing.expectEqual(API_OK, jsbay_value_copy_buffer(buf_v, &copied, &exception));
-        defer jsbay_free_bytes(copied);
-        try std.testing.expectEqualSlices(u8, &payload, copied.data.?[0..copied.len]);
-
-        var err: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_error(id, .{ .data = "x", .len = 1 }, &err));
-        defer _ = jsbay_value_release(err);
-        try std.testing.expect(packed_api_value.isPackedHandle(err));
-    }
-}
-
-test "c_api: packed-alt adversarial get exception / bind / empty options / destroy stale" {
-    var fixture = try TestPackedAltInstance.create();
-    defer fixture.deinit();
-    const id = fixture.id;
-
-    var exception: u64 = 0;
-
-    // Empty evaluate options must not be rejected as UNSUPPORTED on packed-alt.
     var empty_opts = EvalOptions{
         .struct_size = @sizeOf(EvalOptions),
         .cache_dir = .{ .data = null, .len = 0 },
@@ -868,201 +490,34 @@ test "c_api: packed-alt adversarial get exception / bind / empty options / destr
         .out_cache_hit = null,
     };
     var value: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "1", .len = 1 }, .{ .data = "<adv>", .len = 5 }, &empty_opts, &value, &exception));
-    defer _ = jsbay_value_release(value);
+    var exception: u64 = 0;
+    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "40+2", .len = 4 }, .{ .data = "<forced-alt>", .len = 12 }, &empty_opts, &value, &exception));
     try std.testing.expectEqual(@as(u64, 0), exception);
+    try std.testing.expect(packed_api_value.isPackedHandle(value));
 
-    // Getter throw must surface as status 1 + exception handle (not silent undefined).
-    var toxic: u64 = 0;
-    const toxic_src = "({ get boom() { throw new Error('nope'); } })";
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = toxic_src.ptr, .len = toxic_src.len }, .{ .data = "<toxic>", .len = 7 }, null, &toxic, &exception));
-    defer _ = jsbay_value_release(toxic);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var got: u64 = 0;
-    try std.testing.expectEqual(@as(c_int, 1), jsbay_value_get(toxic, .{ .data = "boom", .len = 4 }, &got, &exception));
-    try std.testing.expectEqual(@as(u64, 0), got);
-    try std.testing.expect(packed_api_value.isPackedHandle(exception));
-    _ = jsbay_value_release(exception);
-    exception = 0;
+    var retained: u64 = 0;
+    try std.testing.expectEqual(API_OK, jsbay_value_retain(value, &retained));
+    try std.testing.expectEqual(API_OK, jsbay_value_release(retained));
 
-    // null/undefined receiver must TypeError (ToObject), not crash.
-    var nul: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_null(id, &nul));
-    defer _ = jsbay_value_release(nul);
-    try std.testing.expectEqual(@as(c_int, 1), jsbay_value_get(nul, .{ .data = "x", .len = 1 }, &got, &exception));
-    try std.testing.expectEqual(@as(u64, 0), got);
-    try std.testing.expect(exception != 0);
-    _ = jsbay_value_release(exception);
-    exception = 0;
-
-    // Number primitive boxes via ToObject; missing prop is undefined (not a throw, not a crash).
-    var num: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 3, &num));
-    defer _ = jsbay_value_release(num);
-    try std.testing.expectEqual(API_OK, jsbay_value_get(num, .{ .data = "x", .len = 1 }, &got, &exception));
-    defer _ = jsbay_value_release(got);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    var prim_kind: c_int = -1;
-    try std.testing.expectEqual(API_OK, jsbay_value_type(got, &prim_kind));
-    try std.testing.expectEqual(@as(c_int, 0), prim_kind);
-
-    // Throwing toString must surface via to_utf8 exception path.
-    var bad_str: u64 = 0;
-    const bad_src = "({ toString() { throw new Error('bad'); } })";
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = bad_src.ptr, .len = bad_src.len }, .{ .data = "<bad>", .len = 5 }, null, &bad_str, &exception));
-    defer _ = jsbay_value_release(bad_str);
-    var utf8: Bytes = .{ .data = null, .len = 0 };
-    try std.testing.expectEqual(@as(c_int, 1), jsbay_value_to_utf8(bad_str, &utf8, &exception));
-    try std.testing.expect(utf8.data == null);
-    try std.testing.expect(exception != 0);
-    _ = jsbay_value_release(exception);
-    exception = 0;
-
-    // bind / platform-loop attach on packed-alt must be honest UNSUPPORTED (not INSTANCE_NOT_FOUND).
     var fn_out: u64 = 0;
-    try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_bind(id, .{ .data = "host", .len = 4 }, &bindOomCallback, null, null, &fn_out, &exception));
-    try std.testing.expectEqual(@as(u64, 0), fn_out);
-    try std.testing.expectEqual(@as(u64, 0), exception);
+    const unsupported_cb = struct {
+        fn run(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, _: *u64, _: *u64) callconv(.c) c_int {
+            return API_OK;
+        }
+    }.run;
+    try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_bind_local(id, .{ .data = "host", .len = 4 }, &unsupported_cb, null, null, &fn_out, &exception));
     try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_attach_loop(id, &noopLoopSchedule, &noopLoopCancel, null));
     try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_detach_loop(id));
     try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_run_loop(id));
 
-    // keys content: length === 1 after one own enumerable string key.
-    var obj: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_object(id, &obj));
-    defer _ = jsbay_value_release(obj);
-    var one: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 1, &one));
-    defer _ = jsbay_value_release(one);
-    try std.testing.expectEqual(API_OK, jsbay_value_set(obj, .{ .data = "k", .len = 1 }, one, &exception));
-    var keys_arr: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_keys(obj, &keys_arr, &exception));
-    defer _ = jsbay_value_release(keys_arr);
-    var len_v: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(keys_arr, .{ .data = "length", .len = 6 }, &len_v, &exception));
-    defer _ = jsbay_value_release(len_v);
-    var len_n: f64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(len_v, &len_n));
-    try std.testing.expectEqual(@as(f64, 1), len_n);
-
-    // Empty keys array length === 0
-    var empty_obj: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_object(id, &empty_obj));
-    defer _ = jsbay_value_release(empty_obj);
-    var empty_keys: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_keys(empty_obj, &empty_keys, &exception));
-    defer _ = jsbay_value_release(empty_keys);
-    var empty_len_v: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_get(empty_keys, .{ .data = "length", .len = 6 }, &empty_len_v, &exception));
-    defer _ = jsbay_value_release(empty_len_v);
-    var empty_len_n: f64 = -1;
-    try std.testing.expectEqual(API_OK, jsbay_value_to_number(empty_len_v, &empty_len_n));
-    try std.testing.expectEqual(@as(f64, 0), empty_len_n);
-
-    // Invalid JSON → status 1 + owned exception
-    var bad_json: u64 = 0;
-    try std.testing.expectEqual(@as(c_int, 1), jsbay_value_new_json(id, .{ .data = "{", .len = 1 }, &bad_json, &exception));
-    try std.testing.expectEqual(@as(u64, 0), bad_json);
-    try std.testing.expect(exception != 0);
-    _ = jsbay_value_release(exception);
-    exception = 0;
-
-    // Zero-length ArrayBuffer copy_buffer
-    var zbuf: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_array_buffer(id, &[_]u8{}, 0, &zbuf));
-    defer _ = jsbay_value_release(zbuf);
-    var zcopied: Bytes = .{ .data = null, .len = 0 };
-    try std.testing.expectEqual(API_OK, jsbay_value_copy_buffer(zbuf, &zcopied, &exception));
-    defer jsbay_free_bytes(zcopied);
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expectEqual(@as(usize, 0), zcopied.len);
-
-    // Cross-instance set must reject (STALE), not mix backends/ctx.
-    var fixture2 = try TestPackedAltInstance.create();
-    defer fixture2.deinit();
-    const id2 = fixture2.id;
-    var obj2: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_object(id2, &obj2));
-    defer _ = jsbay_value_release(obj2);
-    var foreign: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 9, &foreign));
-    defer _ = jsbay_value_release(foreign);
-    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_set(obj2, .{ .data = "k", .len = 1 }, foreign, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-
-    // Double-release after single release
-    var once: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 2, &once));
-    try std.testing.expectEqual(API_OK, jsbay_value_release(once));
-    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_release(once));
-
-    // Retain a handle, destroy engine, then ops must be STALE (registry dropInstance).
-    var live: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_bool(id, true, &live));
-    try std.testing.expect(packed_api_value.isPackedHandle(live));
     jsbay_engine_destroy(id);
-    var kind: c_int = -1;
-    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_type(live, &kind));
-    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_release(live));
-}
-
-test "c_api: packed-alt adversarial when real non-primary packed" {
-    var backends_buf: [8]BackendC = undefined;
-    const n = jsbay_available_backends(&backends_buf, backends_buf.len);
-    const primary = backend.libraryBackendC();
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (backends_buf[i] == primary) continue;
-        const alt_id = @import("tests/test_helpers.zig").nextInstanceId();
-        var create_opts = EngineCreateOptionsC{
-            .struct_size = @sizeOf(EngineCreateOptionsC),
-            .backend = backends_buf[i],
-        };
-        try std.testing.expect(jsbay_engine_create_with_options(alt_id, &create_opts));
-        defer jsbay_engine_destroy(alt_id);
-        var exception: u64 = 0;
-        var toxic: u64 = 0;
-        const toxic_src = "({ get boom() { throw new Error('alt-nope'); } })";
-        try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(alt_id, .{ .data = toxic_src.ptr, .len = toxic_src.len }, .{ .data = "<alt-toxic>", .len = 11 }, null, &toxic, &exception));
-        defer _ = jsbay_value_release(toxic);
-        var got: u64 = 0;
-        try std.testing.expectEqual(@as(c_int, 1), jsbay_value_get(toxic, .{ .data = "boom", .len = 4 }, &got, &exception));
-        try std.testing.expect(exception != 0);
-        defer _ = jsbay_value_release(exception);
-        try std.testing.expectEqual(@as(u64, 0), got);
-
-        var released: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_new_bool(alt_id, true, &released));
-        try std.testing.expectEqual(API_OK, jsbay_value_release(released));
-        var flag: bool = false;
-        try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_to_bool(released, &flag));
-
-        try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_bind(alt_id, .{ .data = "host", .len = 4 }, &bindOomCallback, null, null, &got, &exception));
-    }
+    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_retain(value, &retained));
+    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_release(value));
 }
 
 pub const ShutdownStatusC = extern struct {
     phase: c_int,
     remaining_ms: u64,
-};
-
-/// One-shot fault for the next property-key copy shared by set/has/delete.
-const key_fault = if (builtin.is_test) struct {
-    var fail_next_allocation = false;
-
-    fn request() void {
-        fail_next_allocation = true;
-    }
-
-    fn consume() bool {
-        if (!fail_next_allocation) return false;
-        fail_next_allocation = false;
-        return true;
-    }
-} else struct {
-    fn consume() bool {
-        return false;
-    }
 };
 
 const sync_start_observer = if (builtin.is_test) struct {
@@ -1107,7 +562,7 @@ pub const test_only = if (builtin.is_test) struct {
     pub const threadRun = testThreadRun;
     pub const threadEvalCString = testThreadEvalCString;
     pub const dispatchCString = testDispatchCString;
-    pub const failNextKeyAllocation = key_fault.request;
+    pub const failNextKeyAllocation = api_backend.failNextKeyAllocationForTesting;
     pub const setSyncStartObservers = sync_start_observer.set;
     pub const setDestroyAdmissionHook = setDestroyAdmissionHookForTesting;
     pub const DestroyStage = DestroyStageForTesting;
@@ -1264,69 +719,62 @@ pub export fn jsbay_engine_create_with_limits(
     if (host_wake.isNotifying()) return false;
     const parsed = limitsFromC(limits) orelse return false;
     const id: i32 = @intCast(instance_id);
-    if (!engine.create(id, cApiEngineConfig(log_handler, log_user_data, parsed))) return false;
+    const created_gen = engine.createGeneration(id, cApiEngineConfig(log_handler, log_user_data, parsed)) orelse return false;
     if (!runtime_control.init(id)) {
-        engine.destroy(id);
+        engine.destroyGeneration(id, created_gen);
         return false;
     }
     ensureValueRegistry();
-    if (!api_value.noteCreated(id)) {
-        engine.destroy(id);
+    if (!api_value.noteCreatedForGeneration(id, created_gen)) {
+        engine.destroyGeneration(id, created_gen);
         return false;
     }
     if (log_handler) |lh| lh(id, .info, "jsbay create ok", log_user_data);
     return true;
 }
 
-const ValueScopeProbe = struct {
+const LocalScopeAnchorProbe = struct {
     instance_id: c_int,
     called: bool = false,
-    value_status: c_int = -1,
     type_status: c_int = -1,
-    release_status: c_int = -1,
     nested_status: c_int = -1,
     nested_called: bool = false,
     kind: c_int = -1,
     anchor_before: usize = 0,
     anchor_after: usize = 0,
 
-    fn callback(user_data: ?*anyopaque) callconv(.c) void {
-        const self: *ValueScopeProbe = @ptrCast(@alignCast(user_data.?));
+    fn callback(scope: u64, user_data: ?*anyopaque) callconv(.c) c_int {
+        const self: *LocalScopeAnchorProbe = @ptrCast(@alignCast(user_data.?));
         self.called = true;
-        self.nested_status = jsbay_engine_with_value_scope(self.instance_id, nestedCallback, self);
+        self.nested_status = jsbay_engine_with_local_scope(self.instance_id, nestedCallback, self);
         if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
             self.anchor_before = backend.ActiveEngineModule.debugStackAnchorSp(engine.getContext(self.instance_id) orelse null);
         }
-        var value: u64 = 0;
-        self.value_status = jsbay_value_undefined(self.instance_id, &value);
-        if (self.value_status == API_OK) {
-            self.type_status = jsbay_value_type(value, &self.kind);
-            self.release_status = jsbay_value_release(value);
-        }
+        self.type_status = jsbay_local_type(scope, value_mod.HyperValue.undefinedValue().raw, &self.kind);
         if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
             self.anchor_after = backend.ActiveEngineModule.debugStackAnchorSp(engine.getContext(self.instance_id) orelse null);
         }
+        return API_OK;
     }
 
-    fn nestedCallback(user_data: ?*anyopaque) callconv(.c) void {
-        const self: *ValueScopeProbe = @ptrCast(@alignCast(user_data.?));
+    fn nestedCallback(_: u64, user_data: ?*anyopaque) callconv(.c) c_int {
+        const self: *LocalScopeAnchorProbe = @ptrCast(@alignCast(user_data.?));
         self.nested_called = true;
+        return API_OK;
     }
 };
 
-test "c_api: value scope batches typed calls without moving the stack anchor" {
+test "c_api: local scope batches local calls without moving the stack anchor" {
     const id = @import("tests/test_helpers.zig").nextInstanceId();
     try std.testing.expect(jsbay_engine_create(id, null, null));
     defer jsbay_engine_destroy(id);
 
-    var probe = ValueScopeProbe{ .instance_id = id };
-    try std.testing.expectEqual(API_OK, jsbay_engine_with_value_scope(id, ValueScopeProbe.callback, &probe));
+    var probe = LocalScopeAnchorProbe{ .instance_id = id };
+    try std.testing.expectEqual(API_OK, jsbay_engine_with_local_scope(id, LocalScopeAnchorProbe.callback, &probe));
     try std.testing.expect(probe.called);
     try std.testing.expectEqual(API_OK, probe.nested_status);
     try std.testing.expect(probe.nested_called);
-    try std.testing.expectEqual(API_OK, probe.value_status);
     try std.testing.expectEqual(API_OK, probe.type_status);
-    try std.testing.expectEqual(API_OK, probe.release_status);
     try std.testing.expectEqual(@as(c_int, 0), probe.kind);
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         try std.testing.expect(probe.anchor_before != 0);
@@ -1363,8 +811,8 @@ test "c_api: engine creation keeps recursion below native stack limits" {
 }
 
 pub export fn jsbay_engine_destroy(instance_id: c_int) void {
-    if (host_wake.isNotifying()) return;
     const id: i32 = @intCast(instance_id);
+    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return;
     if (destroySignalsActive(id)) return;
     // Choose the instance lifetime and close its public admission before touching any ID-indexed host state.
     const generation = instance_registry.closeAdmissionAndGetGeneration(id) orelse return;
@@ -1823,6 +1271,7 @@ pub export fn jsbay_engine_get_memory_usage(instance_id: c_int, out_usage: ?*Mem
 /// Owner-thread forced GC. Returns false when missing or wrong thread.
 pub export fn jsbay_engine_run_gc(instance_id: c_int) bool {
     const id: i32 = @intCast(instance_id);
+    if (engine_thread.isBufferBorrowActive(id)) return false;
     if (!api_value.isOwner(id)) return false;
     return runtime_control.runGc(id);
 }
@@ -1862,7 +1311,7 @@ pub export fn jsbay_engine_set_error_observer(
     user_data: ?*anyopaque,
 ) c_int {
     const id: i32 = @intCast(instance_id);
-    if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
+    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
     if (@import("runtime/instance_map.zig").isTeardownPending(id) or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     const lease = engine_thread.beginEval(id);
@@ -2073,15 +1522,6 @@ const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
     .API_LOOP_FAILED = API_LOOP_FAILED,
 });
 
-const sso_api = @import("abi/sso_api.zig").Operations(.{ .ok = API_OK, .invalid_argument = API_INVALID_ARGUMENT, .stale_value = API_STALE_VALUE });
-pub const utf16_api = @import("abi/utf16_api.zig").Operations(Utf16, Utf16Buffer, value_operation, host_string_values.get, .{
-    .ok = API_OK,
-    .invalid_argument = API_INVALID_ARGUMENT,
-    .instance_not_found = API_INSTANCE_NOT_FOUND,
-    .stale_value = API_STALE_VALUE,
-    .out_of_memory = API_OUT_OF_MEMORY,
-});
-
 const ApiOp = value_operation.ApiOp;
 
 const ApiOpResult = value_operation.ApiOpResult;
@@ -2100,9 +1540,17 @@ const ValueOp = value_operation.ValueOp;
 
 const beginValueOp = value_operation.beginValueOp;
 
+const PinnedValue = value_operation.PinnedValue;
+
 const pinValue = value_operation.pinValue;
 
+const duplicateForConsume = value_operation.duplicateForConsume;
+
 const apiStore = value_operation.apiStore;
+
+const apiStoreOp = value_operation.apiStoreOp;
+
+const apiStoreScalarOp = value_operation.apiStoreScalarOp;
 
 const drainApiJobs = value_operation.drainApiJobs;
 
@@ -2120,8 +1568,8 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
         out_value.* = value;
         return API_OK;
     }
-    ensureValueRegistry();
-    if (packed_api_value.isPackedHandle(value)) {
+    _ = api_value.ensureInitialized(std.heap.c_allocator);
+    if (!val.isHandle() and packed_api_value.isPackedHandle(value)) {
         const instance_id = packed_api_value.instanceFor(value) orelse return API_STALE_VALUE;
         if (!api_value.isOwner(instance_id)) return API_WRONG_THREAD;
         const entry = packed_api_value.get(value) orelse return API_STALE_VALUE;
@@ -2133,12 +1581,20 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
         out_value.* = packed_api_value.retain(value) orelse return API_OUT_OF_MEMORY;
         return API_OK;
     }
-    const instance_id = api_value.instanceFor(value) orelse return API_STALE_VALUE;
+    const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
+    const instance_id = api_value.instanceForRef(h.ref) orelse return API_STALE_VALUE;
+    if (!value_operation.hasAdmissionTestHooks()) {
+        if (value_operation.tryRunFastValueRetainRef(instance_id, h, out_value)) |status| return status;
+    }
     var op = switch (beginCleanupApiOp(instance_id)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
     defer op.deinit();
+    if (op.shard) |shard| {
+        out_value.* = api_value.retainRefInShard(shard, op.ctx, h.ref) orelse return API_OUT_OF_MEMORY;
+        return API_OK;
+    }
     out_value.* = api_value.retain(value) orelse return API_OUT_OF_MEMORY;
     return API_OK;
 }
@@ -2147,461 +1603,46 @@ pub export fn jsbay_value_release(value: u64) c_int {
     const val = value_mod.HyperValue{ .raw = value };
     if (val.isEmpty()) return API_STALE_VALUE;
     if (val.isPrimitive()) return API_OK;
-    ensureValueRegistry();
-    if (host_string_values.take(value)) |entry| {
-        std.heap.c_allocator.free(entry.bytes);
-        return API_OK;
+    _ = api_value.ensureInitialized(std.heap.c_allocator);
+    if (!val.isHandle()) {
+        if (host_string_values.take(value)) |entry| {
+            std.heap.c_allocator.free(entry.bytes);
+            return API_OK;
+        }
+        if (packed_api_value.isPackedHandle(value)) {
+            const instance_id = packed_api_value.instanceFor(value) orelse return API_STALE_VALUE;
+            if (!api_value.isOwner(instance_id)) return API_WRONG_THREAD;
+            const entry = packed_api_value.get(value) orelse return API_STALE_VALUE;
+            var op = switch (beginPackedCleanupOp(entry.instance_id, entry.tag, entry.ctx_addr)) {
+                .status => |status| return status,
+                .ok => |ok| ok,
+            };
+            defer op.deinit();
+            return if (packed_api_value.release(value)) API_OK else API_STALE_VALUE;
+        }
+        return API_STALE_VALUE;
     }
-    if (packed_api_value.isPackedHandle(value)) {
-        const instance_id = packed_api_value.instanceFor(value) orelse return API_STALE_VALUE;
-        if (!api_value.isOwner(instance_id)) return API_WRONG_THREAD;
-        const entry = packed_api_value.get(value) orelse return API_STALE_VALUE;
-        var op = switch (beginPackedCleanupOp(entry.instance_id, entry.tag, entry.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer op.deinit();
-        return if (packed_api_value.release(value)) API_OK else API_STALE_VALUE;
+    const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
+    const instance_id = api_value.instanceForRef(h.ref) orelse return API_STALE_VALUE;
+    if (!value_operation.hasAdmissionTestHooks()) {
+        if (value_operation.tryRunFastValueReleaseRef(instance_id, h)) |status| return status;
     }
-    const instance_id = api_value.instanceFor(value) orelse return API_STALE_VALUE;
     var op = switch (beginCleanupApiOp(instance_id)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
     defer op.deinit();
+    if (op.shard) |shard| {
+        return if (api_value.releaseRefInShard(shard, op.ctx, h.ref)) API_OK else API_STALE_VALUE;
+    }
     return if (api_value.release(value)) API_OK else API_STALE_VALUE;
-}
-
-pub export fn jsbay_engine_global(instance_id_raw: c_int, out_value: *u64) c_int {
-    out_value.* = 0;
-    const instance_id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(instance_id) != null) {
-        const ready = switch (packedInstanceReady(instance_id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(instance_id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueGetGlobal(ready.tag, ready.ctx_addr);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublish(instance_id, ready.tag, ready.ctx_addr, result, out_value, null);
-    }
-    var op = switch (beginApiOp(instance_id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    return apiStore(instance_id, ActiveEngine.getGlobalObject(op.ctx), out_value);
-}
-
-fn apiNewSimple(instance_id_raw: c_int, out_value: *u64, comptime make: anytype) c_int {
-    out_value.* = 0;
-    const instance_id: i32 = @intCast(instance_id_raw);
-    var op = switch (beginApiOp(instance_id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    return apiStore(instance_id, make(op.ctx), out_value);
-}
-
-const packedNewFromResult = value_operation.packedNewFromResult;
-
-fn apiNewPackedValue(instance_id_raw: c_int, out_value: *u64, comptime dispatch_call: anytype, args: anytype) c_int {
-    const id: i32 = @intCast(instance_id_raw);
-    const ready = switch (packedInstanceReady(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer packed_js.deinit();
-    const result = @call(.auto, dispatch_call, .{ ready.tag, ready.ctx_addr } ++ args);
-    if (!drainPackedJobs(&packed_js)) {
-        discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-}
-
-fn apiNewConstant(instance_id_raw: c_int, out_value: *u64, comptime dispatch_fn: anytype, comptime make: anytype) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) return apiNewPackedValue(instance_id_raw, out_value, dispatch_fn, .{});
-    return apiNewSimple(instance_id_raw, out_value, make);
-}
-
-fn apiNewScalar(instance_id_raw: c_int, input: anytype, out_value: *u64, comptime dispatch_fn: anytype, comptime make: anytype) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) return apiNewPackedValue(instance_id_raw, out_value, dispatch_fn, .{input});
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    return apiStore(id, make(op.ctx, input), out_value);
-}
-
-pub export fn jsbay_value_undefined(instance_id: c_int, out_value: *u64) c_int {
-    return apiNewConstant(instance_id, out_value, @import("backend_dispatch.zig").valueNewUndefined, struct {
-        fn make(_: ActiveEngine.Context) ActiveEngine.Value {
-            return ActiveEngine.undefinedValue();
-        }
-    }.make);
-}
-
-pub export fn jsbay_value_null(instance_id: c_int, out_value: *u64) c_int {
-    return apiNewConstant(instance_id, out_value, @import("backend_dispatch.zig").valueNewNull, struct {
-        fn make(_: ActiveEngine.Context) ActiveEngine.Value {
-            return ActiveEngine.nullValue();
-        }
-    }.make);
-}
-
-pub export fn jsbay_value_new_bool(instance_id: c_int, input: bool, out_value: *u64) c_int {
-    return apiNewScalar(instance_id, input, out_value, @import("backend_dispatch.zig").valueNewBool, ActiveEngine.newBoolVal);
-}
-
-pub export fn jsbay_value_new_number(instance_id: c_int, input: f64, out_value: *u64) c_int {
-    return apiNewScalar(instance_id, input, out_value, @import("backend_dispatch.zig").valueNewNumber, ActiveEngine.newFloat64Val);
-}
-
-pub export fn jsbay_value_new_string(instance_id: c_int, input: Utf8, out_value: *u64) c_int {
-    out_value.* = 0;
-    const bytes = checkedUtf8(input) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(bytes)) return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewString(ready.tag, ready.ctx_addr, bytes);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-    }
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const result = api_backend.newString(op.ctx, bytes);
-    return switch (result) {
-        .ok => |val| apiStore(id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-pub export fn jsbay_value_new_string_utf16(instance_id: c_int, input: Utf16, out_value: *u64) c_int {
-    return utf16_api.newString(instance_id, input, out_value);
-}
-
-pub export fn jsbay_value_new_array_buffer(instance_id: c_int, data: ?[*]const u8, len: usize, out_value: *u64) c_int {
-    out_value.* = 0;
-    const bytes: []const u8 = if (data) |ptr| ptr[0..len] else if (len == 0) "" else return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewArrayBuffer(ready.tag, ready.ctx_addr, bytes);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        var exc: u64 = 0;
-        const status = packedPublish(id, ready.tag, ready.ctx_addr, result, out_value, &exc);
-        if (status == 1) {
-            // ArrayBuffer ctor failure as exception → treat as OOM for this API (no out_exception).
-            _ = jsbay_value_release(exc);
-            return API_OUT_OF_MEMORY;
-        }
-        return status;
-    }
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const result = api_backend.newArrayBuffer(op.ctx, bytes);
-    return switch (result) {
-        .ok => |val| apiStore(id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
 }
 
 pub const BytesDeallocatorFn = ?*const fn (user_data: ?*anyopaque, bytes: ?*anyopaque, len: usize) callconv(.c) void;
 
-pub export fn jsbay_value_new_array_buffer_no_copy(
-    instance_id: c_int,
-    data: ?*anyopaque,
-    len: usize,
-    deallocator: BytesDeallocatorFn,
-    user_data: ?*anyopaque,
-    out_value: *u64,
-) c_int {
-    out_value.* = 0;
-    if (len == 0) {
-        if (deallocator) |dealloc| dealloc(user_data, data, 0);
-        return jsbay_value_new_array_buffer(instance_id, null, 0, out_value);
-    }
-    if (data == null) {
-        if (deallocator) |dealloc| dealloc(user_data, data, len);
-        return API_INVALID_ARGUMENT;
-    }
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        if (deallocator) |dealloc| dealloc(user_data, data, len);
-        return API_UNSUPPORTED;
-    }
-    var op = switch (beginApiOp(id)) {
-        .status => |status| {
-            if (deallocator) |dealloc| dealloc(user_data, data, len);
-            return status;
-        },
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const reserved = api_value.reserveHandle(id) catch |err| {
-        if (deallocator) |dealloc| dealloc(user_data, data, len);
-        return switch (err) {
-            error.OutOfMemory => API_OUT_OF_MEMORY,
-            error.HandleExhausted => API_OUT_OF_MEMORY,
-        };
-    };
-    const byte_ptr: [*]u8 = @ptrCast(data.?);
-    const fin: ?value_buffers.BufferFinalizer = if (deallocator) |d| @ptrCast(d) else null;
-    const maybe_val = value_buffers.newArrayBufferFromBytes(id, byte_ptr, len, fin, user_data);
-    if (maybe_val) |val| {
-        var owned = value_mod.OwnedValue.init(op.ctx, val);
-        defer owned.deinit();
-        reserved.commit(&owned) catch |err| {
-            return switch (err) {
-                error.RegistryUnavailable => API_INSTANCE_NOT_FOUND,
-                error.InvalidReservation => API_STALE_VALUE,
-            };
-        };
-        out_value.* = reserved.handle;
-        return API_OK;
-    } else {
-        reserved.cancel();
-        return API_OUT_OF_MEMORY;
-    }
-}
-
-pub export fn jsbay_value_type(value: u64, out_kind: *c_int) c_int {
-    out_kind.* = 0;
-    const val = value_mod.HyperValue{ .raw = value };
-    if (val.isEmpty()) return API_STALE_VALUE;
-    if (val.isUndefined()) {
-        out_kind.* = 0;
-        return API_OK;
-    }
-    if (val.isNull()) {
-        out_kind.* = 1;
-        return API_OK;
-    }
-    if (val.isBool()) {
-        out_kind.* = 2;
-        return API_OK;
-    }
-    if (val.isNumber()) {
-        out_kind.* = 3;
-        return API_OK;
-    }
-    if (val.isSso()) {
-        out_kind.* = 4;
-        return API_OK;
-    }
-    if (host_string_values.get(value) != null) {
-        out_kind.* = 4; // JSBAY_VALUE_STRING
-        return API_OK;
-    }
-    if (packed_api_value.isPackedHandle(value)) {
-        var data = switch (beginPackedValueOp(value)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        out_kind.* = @import("backend_dispatch.zig").valueTypeKind(data.js.tag, data.js.ctx_addr, data.bytes());
-        return API_OK;
-    }
-    var data = switch (beginValueOp(value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    out_kind.* = if (ActiveEngine.isUndefined(data.op.ctx, data.value)) 0 else if (ActiveEngine.isNull(data.op.ctx, data.value)) 1 else if (ActiveEngine.isBool(data.op.ctx, data.value)) 2 else if (ActiveEngine.isNumber(data.op.ctx, data.value)) 3 else if (ActiveEngine.isString(data.op.ctx, data.value)) 4 else if (ActiveEngine.isArray(data.op.ctx, data.value)) 6 else if (ActiveEngine.isFunction(data.op.ctx, data.value)) 7 else if (ActiveEngine.isSymbol(data.op.ctx, data.value)) 8 else if (ActiveEngine.isBigInt(data.op.ctx, data.value)) 9 else 5;
-    return API_OK;
-}
-
-pub export fn jsbay_value_to_bool(value: u64, out_value: *bool) c_int {
-    out_value.* = false;
-    const val = value_mod.HyperValue{ .raw = value };
-    if (val.isBool()) {
-        out_value.* = val.asBool();
-        return API_OK;
-    }
-    if (val.isPrimitive()) return API_INVALID_ARGUMENT;
-    if (packed_api_value.isPackedHandle(value)) {
-        var data = switch (beginPackedValueOp(value)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        if (!@import("backend_dispatch.zig").valueIsBool(data.js.tag, data.js.ctx_addr, data.bytes())) return API_INVALID_ARGUMENT;
-        out_value.* = @import("backend_dispatch.zig").valueToBool(data.js.tag, data.js.ctx_addr, data.bytes()) orelse return API_INVALID_ARGUMENT;
-        return API_OK;
-    }
-    var data = switch (beginValueOp(value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    if (!ActiveEngine.isBool(data.op.ctx, data.value)) return API_INVALID_ARGUMENT;
-    out_value.* = ActiveEngine.toBool(data.op.ctx, data.value) orelse return API_INVALID_ARGUMENT;
-    return API_OK;
-}
-
-pub export fn jsbay_value_to_number(value: u64, out_value: *f64) c_int {
-    out_value.* = 0;
-    const val = value_mod.HyperValue{ .raw = value };
-    if (val.isNumber()) {
-        out_value.* = val.asFloat();
-        return API_OK;
-    }
-    if (val.isPrimitive()) return API_INVALID_ARGUMENT;
-    if (packed_api_value.isPackedHandle(value)) {
-        var data = switch (beginPackedValueOp(value)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        if (!@import("backend_dispatch.zig").valueIsNumber(data.js.tag, data.js.ctx_addr, data.bytes())) return API_INVALID_ARGUMENT;
-        out_value.* = @import("backend_dispatch.zig").valueToFloat64(data.js.tag, data.js.ctx_addr, data.bytes()) orelse return API_INVALID_ARGUMENT;
-        return API_OK;
-    }
-    var data = switch (beginValueOp(value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    if (!ActiveEngine.isNumber(data.op.ctx, data.value)) return API_INVALID_ARGUMENT;
-    out_value.* = ActiveEngine.toFloat64(data.op.ctx, data.value) orelse return API_INVALID_ARGUMENT;
-    return API_OK;
-}
-
-pub export fn jsbay_value_new_object(instance_id: c_int, out_value: *u64) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewObject(ready.tag, ready.ctx_addr);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-    }
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const result = api_backend.newObject(op.ctx);
-    return switch (result) {
-        .ok => |val| apiStore(id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-pub export fn jsbay_value_new_array(instance_id: c_int, out_value: *u64) c_int {
-    out_value.* = 0;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewArray(ready.tag, ready.ctx_addr);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-    }
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const result = api_backend.newArray(op.ctx, 0);
-    return switch (result) {
-        .ok => |val| apiStore(id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
 // Shared validation and output-storage helpers for C value operations.
 fn noEmbeddedNul(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, bytes, 0) == null;
-}
-
-fn duplicateKey(key: []const u8) ?[:0]u8 {
-    if (key_fault.consume()) return null;
-    return std.heap.c_allocator.dupeSentinel(u8, key, 0) catch null;
 }
 
 /// Host-owned UTF-8 result storage; packed-alt evaluation publishes typed packed_api_value handles.
@@ -2609,6 +1650,7 @@ const host_string_values = struct {
     var mutex: @import("zev").Mutex = .{};
     var map = std.AutoHashMap(u64, Entry).init(std.heap.c_allocator);
     var next: u64 = 1;
+    var active_count = std.atomic.Value(usize).init(0);
 
     const Entry = struct {
         instance_id: i32,
@@ -2629,23 +1671,28 @@ const host_string_values = struct {
             std.heap.c_allocator.free(owned);
             return null;
         };
+        _ = active_count.fetchAdd(1, .release);
         return handle;
     }
 
     fn take(handle: u64) ?Entry {
+        if (active_count.load(.acquire) == 0) return null;
         mutex.lock();
         defer mutex.unlock();
         const kv = map.fetchRemove(handle) orelse return null;
+        _ = active_count.fetchSub(1, .release);
         return kv.value;
     }
 
     fn get(handle: u64) ?Entry {
+        if (active_count.load(.acquire) == 0) return null;
         mutex.lock();
         defer mutex.unlock();
         return map.get(handle);
     }
 
     fn dropInstance(instance_id: i32) void {
+        if (active_count.load(.acquire) == 0) return;
         mutex.lock();
         defer mutex.unlock();
         var to_free = std.ArrayList(u64).empty;
@@ -2658,6 +1705,7 @@ const host_string_values = struct {
         }
         for (to_free.items) |h| {
             if (map.fetchRemove(h)) |kv| {
+                _ = active_count.fetchSub(1, .release);
                 std.heap.c_allocator.free(kv.value.bytes);
             }
         }
@@ -2678,32 +1726,6 @@ const beginPackedJsOp = value_operation.beginPackedJsOp;
 const beginPackedCleanupOp = value_operation.beginPackedCleanupOp;
 
 pub const ValueScopeCallback = ?*const fn (?*anyopaque) callconv(.c) void;
-
-/// Keep one owner-thread admission and JS-stack lease around a synchronous batch of typed Value API calls.
-pub export fn jsbay_engine_with_value_scope(instance_id: c_int, callback: ValueScopeCallback, user_data: ?*anyopaque) c_int {
-    const cb = callback orelse return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |value| value,
-        };
-        var op = switch (beginPackedCleanupOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |value| value,
-        };
-        defer op.deinit();
-        cb(user_data);
-        return API_OK;
-    }
-    var op = switch (beginCleanupApiOp(id)) {
-        .status => |status| return status,
-        .ok => |value| value,
-    };
-    defer op.deinit();
-    cb(user_data);
-    return API_OK;
-}
 
 pub export fn jsbay_engine_with_generation_scope(
     instance_id: c_int,
@@ -2730,6 +1752,8 @@ const discardPackedBytesResult = value_operation.discardPackedBytesResult;
 const discardPackedBoolResult = value_operation.discardPackedBoolResult;
 
 const packedTagOf = value_operation.packedTagOf;
+
+const packedNewFromResult = value_operation.packedNewFromResult;
 
 const packedStore = value_operation.packedStore;
 
@@ -2825,7 +1849,7 @@ pub export fn jsbay_engine_evaluate(instance_id_raw: c_int, source_arg: Utf8, fi
     }
     const id: i32 = @intCast(instance_id_raw);
     const instance_map = @import("runtime/instance_map.zig");
-    if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
+    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
     const generation = instance_map.captureGeneration(id) orelse return API_INSTANCE_NOT_FOUND;
     if (builtin.is_test) if (evaluate_lookup_test_hook) |hook| hook(id);
     if (!api_value.isOwner(id)) {
@@ -2983,12 +2007,24 @@ test "c_api: evaluation and cache preserve inspector source contract" {
             try testing.expectEqual(@as(u32, 0), script_id);
         }
         var runs: f64 = 0;
-        try testing.expectEqual(API_OK, jsbay_value_to_number(value, &runs));
+        const ReadNum = struct {
+            handle: u64,
+            out: *f64,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                const imp_st = jsbay_local_import(scope, s.handle, &lv);
+                if (imp_st != API_OK) return imp_st;
+                return jsbay_local_to_number(scope, lv, s.out);
+            }
+        };
+        var rn = ReadNum{ .handle = value, .out = &runs };
+        try testing.expectEqual(API_OK, jsbay_engine_with_turn(id, ReadNum.run, &rn));
         try testing.expectEqual(@as(f64, @floatFromInt(index + 1)), runs);
     }
 }
 
-pub export fn jsbay_value_new_json(instance_id_raw: c_int, input_arg: Utf8, out_value: *u64, out_exception: *u64) c_int {
+fn valueNewJsonInternal(instance_id_raw: c_int, input_arg: Utf8, out_value: *u64, out_exception: *u64) c_int {
     out_value.* = 0;
     out_exception.* = 0;
     const input = checkedUtf8(input_arg) orelse return API_INVALID_ARGUMENT;
@@ -3030,7 +2066,7 @@ pub export fn jsbay_value_new_json(instance_id_raw: c_int, input_arg: Utf8, out_
         .out_of_memory => API_OUT_OF_MEMORY,
     };
 }
-pub export fn jsbay_value_new_error(instance_id_raw: c_int, message_arg: Utf8, out_value: *u64) c_int {
+fn valueNewErrorInternal(instance_id_raw: c_int, message_arg: Utf8, out_value: *u64) c_int {
     out_value.* = 0;
     const message = checkedUtf8(message_arg) orelse return API_INVALID_ARGUMENT;
     if (!std.unicode.utf8ValidateSlice(message)) return API_INVALID_ARGUMENT;
@@ -3068,732 +2104,43 @@ pub export fn jsbay_value_new_error(instance_id_raw: c_int, message_arg: Utf8, o
         .out_of_memory => API_OUT_OF_MEMORY,
     };
 }
-pub export fn jsbay_value_to_utf8(value: u64, out_bytes: *Bytes, out_exception: *u64) c_int {
-    out_bytes.* = .{ .data = null, .len = 0 };
-    out_exception.* = 0;
-    const val = value_mod.HyperValue{ .raw = value };
-    if (val.isSso()) {
-        var sso_buf: [6]u8 = undefined;
-        const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return API_STALE_VALUE;
-        const duped = std.heap.c_allocator.dupe(u8, slice) catch return API_OUT_OF_MEMORY;
-        out_bytes.* = .{ .data = duped.ptr, .len = duped.len };
-        return API_OK;
-    }
-    if (val.isPrimitive()) return API_INVALID_ARGUMENT;
-    if (host_string_values.get(value)) |entry| {
-        const duped = std.heap.c_allocator.dupe(u8, entry.bytes) catch return API_OUT_OF_MEMORY;
-        out_bytes.* = .{ .data = duped.ptr, .len = duped.len };
-        return API_OK;
-    }
-    if (packed_api_value.isPackedHandle(value)) {
-        var data = switch (beginPackedValueOp(value)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        const result = @import("backend_dispatch.zig").valueToUtf8(data.js.tag, data.js.ctx_addr, data.bytes());
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedBytesResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        const status = packedPublishBytes(data.js.id, data.js.tag, data.js.ctx_addr, result, out_bytes, out_exception);
-        if (status != API_OK) return status;
-        // QuickJS may surface WTF-8; public ABI promises UTF-8.
-        if (out_bytes.data) |ptr| {
-            const bytes = ptr[0..out_bytes.len];
-            if (!std.unicode.utf8ValidateSlice(bytes)) {
-                std.unicode.wtf8ToUtf8Lossy(bytes, bytes) catch {
-                    std.heap.c_allocator.free(bytes);
-                    out_bytes.* = .{ .data = null, .len = 0 };
-                    return API_INVALID_ARGUMENT;
-                };
-            }
-        }
-        return API_OK;
-    }
-    var data = switch (beginValueOp(value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const result = api_backend.toUtf8(std.heap.c_allocator, data.op.ctx, data.value);
-    if (!drainApiJobs(&data.op)) {
-        discardBytesResult(data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    switch (result) {
-        .ok => |bytes| {
-            // QuickJS exposes unpaired UTF-16 surrogates as WTF-8. The public ABI promises ordinary UTF-8, so rewrite each surrogate half to U+FFFD in place. Valid UTF-8 (including NUL and paired emoji) is untouched.
-            if (!std.unicode.utf8ValidateSlice(bytes)) {
-                std.unicode.wtf8ToUtf8Lossy(bytes, bytes) catch {
-                    std.heap.c_allocator.free(bytes);
-                    return API_INVALID_ARGUMENT;
-                };
-            }
-            out_bytes.* = .{ .data = bytes.ptr, .len = bytes.len };
-            return API_OK;
-        },
-        .exception => |exception| {
-            const stored = apiStore(data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => return API_OUT_OF_MEMORY,
-        .invalid_argument => return API_INVALID_ARGUMENT,
-    }
-}
-
-pub export fn jsbay_value_to_utf16(value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
-    return utf16_api.toUtf16(std.heap.c_allocator, value, out_text, out_exception);
-}
 pub export fn jsbay_free_utf16(text: Utf16Buffer) void {
-    utf16_api.freeUtf16(std.heap.c_allocator, text);
-}
-pub export fn jsbay_value_to_sso_utf8(value: u64, out_buf: ?[*]u8, out_len: ?*usize) c_int {
-    return sso_api.toUtf8(value, out_buf, out_len);
-}
-pub export fn jsbay_value_new_sso_string(utf8: ?[*]const u8, len: usize, out_value: ?*u64) c_int {
-    return sso_api.newString(utf8, len, out_value);
-}
-pub export fn jsbay_value_to_json(value: u64, out_bytes: *Bytes, out_exception: *u64) c_int {
-    out_bytes.* = .{ .data = null, .len = 0 };
-    out_exception.* = 0;
-    if (packed_api_value.isPackedHandle(value)) {
-        var data = switch (beginPackedValueOp(value)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        const result = @import("backend_dispatch.zig").valueToJson(data.js.tag, data.js.ctx_addr, data.bytes());
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedBytesResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublishBytes(data.js.id, data.js.tag, data.js.ctx_addr, result, out_bytes, out_exception);
-    }
-    var data = switch (beginValueOp(value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const result = api_backend.toJson(std.heap.c_allocator, data.op.ctx, data.value);
-    if (!drainApiJobs(&data.op)) {
-        discardBytesResult(data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    switch (result) {
-        .ok => |bytes| {
-            out_bytes.* = .{ .data = bytes.ptr, .len = bytes.len };
-            return API_OK;
-        },
-        .exception => |exception| {
-            const stored = apiStore(data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => return API_OUT_OF_MEMORY,
-        .invalid_argument => return API_INVALID_ARGUMENT,
-    }
-}
-pub export fn jsbay_value_copy_buffer(value: u64, out_bytes: *Bytes, out_exception: *u64) c_int {
-    out_bytes.* = .{ .data = null, .len = 0 };
-    out_exception.* = 0;
-    if (packed_api_value.isPackedHandle(value)) {
-        var data = switch (beginPackedValueOp(value)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        const result = @import("backend_dispatch.zig").valueCopyBuffer(data.js.tag, data.js.ctx_addr, data.bytes());
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedBytesResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublishBytes(data.js.id, data.js.tag, data.js.ctx_addr, result, out_bytes, out_exception);
-    }
-    var data = switch (beginValueOp(value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const result = api_backend.copyBuffer(std.heap.c_allocator, data.op.ctx, data.value);
-    if (!drainApiJobs(&data.op)) {
-        discardBytesResult(data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    switch (result) {
-        .ok => |bytes| {
-            out_bytes.* = .{ .data = bytes.ptr, .len = bytes.len };
-            return API_OK;
-        },
-        .exception => |exception| {
-            const stored = apiStore(data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => return API_OUT_OF_MEMORY,
-        .invalid_argument => return API_INVALID_ARGUMENT,
-    }
+    if (text.data) |data| std.heap.c_allocator.free(data[0..text.len]);
 }
 pub export fn jsbay_free_bytes(bytes: Bytes) void {
     if (bytes.data) |data| std.heap.c_allocator.free(data[0..bytes.len]);
 }
-pub export fn jsbay_value_get(object: u64, key_arg: Utf8, out_value: *u64, out_exception: *u64) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return API_INVALID_ARGUMENT;
-    if (packed_api_value.isPackedHandle(object)) {
-        var data = switch (beginPackedValueOp(object)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        const key_z = std.heap.c_allocator.dupeSentinel(u8, key, 0) catch return API_OUT_OF_MEMORY;
-        defer std.heap.c_allocator.free(key_z);
-        const result = @import("backend_dispatch.zig").valueGetProperty(data.js.tag, data.js.ctx_addr, data.bytes(), key_z);
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedEvalResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublish(data.js.id, data.js.tag, data.js.ctx_addr, result, out_value, out_exception);
-    }
-    var data = switch (beginValueOp(object)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const key_z = std.heap.c_allocator.dupeSentinel(u8, key, 0) catch return API_OUT_OF_MEMORY;
-    defer std.heap.c_allocator.free(key_z);
-    const result = api_backend.get(data.op.ctx, data.value, key_z);
-    if (!drainApiJobs(&data.op)) {
-        discardBackendResult(data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return switch (result) {
-        .ok => |val| apiStore(data.op.id, val, out_value),
-        .exception => |exception| {
-            const stored = apiStore(data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-pub export fn jsbay_value_set(object: u64, key_arg: Utf8, value: u64, out_exception: *u64) c_int {
-    out_exception.* = 0;
-    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return API_INVALID_ARGUMENT;
-    if (packed_api_value.isPackedHandle(object)) {
-        // Acquire the eval lease before duplicating the value so Zig LIFO runs lease release after freeValue cleanup.
-        var data = switch (beginPackedValueOp(object)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        if (!isPackedOperand(value)) return API_STALE_VALUE;
-        // Allocate before duplicating `value`: a key-allocation failure must not leave a duplicate without an owner.
-        const key_z = duplicateKey(key) orelse return API_OUT_OF_MEMORY;
-        defer std.heap.c_allocator.free(key_z);
-        var value_buf: [@import("backend_dispatch.zig").value_storage_size]u8 = undefined;
-        const value_len = switch (packedDupBytes(value, data.js.id, data.js.tag, value_buf[0..])) {
-            .ok => |len| len,
-            .out_of_memory => return API_OUT_OF_MEMORY,
-            .stale => return API_STALE_VALUE,
-        };
-        // valueSetProperty consumes the duplicated value.
-        const result = @import("backend_dispatch.zig").valueSetProperty(data.js.tag, data.js.ctx_addr, data.bytes(), key_z, value_buf[0..value_len]);
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedEvalResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        var dummy: u64 = 0;
-        return packedPublish(data.js.id, data.js.tag, data.js.ctx_addr, result, &dummy, out_exception);
-    }
-    var object_data = switch (beginValueOp(object)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer object_data.deinit();
-    // Allocate before duplicating `value`: a key-allocation failure must not leave a protected/reference-counted duplicate without an owner.
-    const key_z = duplicateKey(key) orelse return API_OUT_OF_MEMORY;
-    defer std.heap.c_allocator.free(key_z);
-    const pinned_value = switch (pinValue(object_data.op, value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    const result = api_backend.set(object_data.op.ctx, object_data.value, key_z, pinned_value);
-    if (!drainApiJobs(&object_data.op)) {
-        discardBackendResult(object_data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return switch (result) {
-        .ok => API_OK,
-        .exception => |exception| {
-            const stored = apiStore(object_data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-pub export fn jsbay_value_call(function: u64, this_value: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    if (args == null and argc != 0) return API_INVALID_ARGUMENT;
-    const INLINE_ARGS_CAP = 8;
-    if (packed_api_value.isPackedHandle(function)) {
-        if (!isPackedOperand(this_value)) return API_STALE_VALUE;
-        // Acquire the eval lease before duplicating this/args so Zig LIFO runs lease release after freeValue cleanup.
-        var data = switch (beginPackedValueOp(function)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        var this_buf: [@import("backend_dispatch.zig").value_storage_size]u8 = undefined;
-        const this_len = switch (packedDupBytes(this_value, data.js.id, data.js.tag, this_buf[0..])) {
-            .ok => |len| len,
-            .out_of_memory => return API_OUT_OF_MEMORY,
-            .stale => return API_STALE_VALUE,
-        };
-        defer @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, this_buf[0..this_len]);
 
-        var stack_storage: [INLINE_ARGS_CAP][@import("backend_dispatch.zig").value_storage_size]u8 = undefined;
-        var stack_lens: [INLINE_ARGS_CAP]usize = undefined;
-        var stack_slices: [INLINE_ARGS_CAP][]const u8 = undefined;
-        var heap_storage = std.ArrayList([@import("backend_dispatch.zig").value_storage_size]u8).empty;
-        defer heap_storage.deinit(data.js.allocator);
-        var heap_lens = std.ArrayList(usize).empty;
-        defer heap_lens.deinit(data.js.allocator);
-        var heap_slices = std.ArrayList([]const u8).empty;
-        defer heap_slices.deinit(data.js.allocator);
-        var duped_count: usize = 0;
-        defer {
-            var i: usize = 0;
-            if (argc <= INLINE_ARGS_CAP) {
-                while (i < duped_count) : (i += 1) {
-                    @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, stack_storage[i][0..stack_lens[i]]);
-                }
-            } else {
-                while (i < heap_storage.items.len) : (i += 1) {
-                    @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, heap_storage.items[i][0..heap_lens.items[i]]);
-                }
-            }
-        }
-        if (args) |raw_args| {
-            if (argc <= INLINE_ARGS_CAP) {
-                for (raw_args[0..argc], 0..) |handle, idx| {
-                    if (!isPackedOperand(handle)) return API_STALE_VALUE;
-                    const len = switch (packedDupBytes(handle, data.js.id, data.js.tag, stack_storage[idx][0..])) {
-                        .ok => |l| l,
-                        .out_of_memory => return API_OUT_OF_MEMORY,
-                        .stale => return API_STALE_VALUE,
-                    };
-                    stack_lens[idx] = len;
-                    stack_slices[idx] = stack_storage[idx][0..len];
-                    duped_count += 1;
-                }
-            } else {
-                for (raw_args[0..argc]) |handle| {
-                    if (!isPackedOperand(handle)) return API_STALE_VALUE;
-                    var buf: [@import("backend_dispatch.zig").value_storage_size]u8 = undefined;
-                    const len = switch (packedDupBytes(handle, data.js.id, data.js.tag, buf[0..])) {
-                        .ok => |l| l,
-                        .out_of_memory => return API_OUT_OF_MEMORY,
-                        .stale => return API_STALE_VALUE,
-                    };
-                    heap_storage.append(data.js.allocator, buf) catch {
-                        @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, buf[0..len]);
-                        return API_OUT_OF_MEMORY;
-                    };
-                    heap_lens.append(data.js.allocator, len) catch {
-                        @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, buf[0..len]);
-                        _ = heap_storage.pop();
-                        return API_OUT_OF_MEMORY;
-                    };
-                }
-                heap_slices.ensureTotalCapacityPrecise(data.js.allocator, heap_storage.items.len) catch return API_OUT_OF_MEMORY;
-                var ai: usize = 0;
-                while (ai < heap_storage.items.len) : (ai += 1) {
-                    heap_slices.appendAssumeCapacity(heap_storage.items[ai][0..heap_lens.items[ai]]);
-                }
-            }
-        }
-        const effective_slices: []const []const u8 = if (argc <= INLINE_ARGS_CAP) stack_slices[0..argc] else heap_slices.items;
-        const result = @import("backend_dispatch.zig").valueCall(data.js.allocator, data.js.tag, data.js.ctx_addr, data.bytes(), this_buf[0..this_len], effective_slices);
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedEvalResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublish(data.js.id, data.js.tag, data.js.ctx_addr, result, out_value, out_exception);
-    }
-    var function_data = switch (beginValueOp(function)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer function_data.deinit();
-    const pinned_this = switch (pinValue(function_data.op, this_value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer ActiveEngine.freeValue(function_data.op.ctx, pinned_this);
-
-    var stack_values: [INLINE_ARGS_CAP]ActiveEngine.Value = undefined;
-    var heap_values = std.ArrayList(ActiveEngine.Value).empty;
-    defer heap_values.deinit(function_data.op.allocator);
-    var pinned_count: usize = 0;
-    defer {
-        if (argc <= INLINE_ARGS_CAP) {
-            for (stack_values[0..pinned_count]) |item| ActiveEngine.freeValue(function_data.op.ctx, item);
-        } else {
-            for (heap_values.items) |item| ActiveEngine.freeValue(function_data.op.ctx, item);
-        }
-    }
-    if (args) |raw_args| {
-        if (argc <= INLINE_ARGS_CAP) {
-            for (raw_args[0..argc], 0..) |handle, idx| {
-                const item = switch (pinValue(function_data.op, handle)) {
-                    .status => |status| return status,
-                    .ok => |ok| ok,
-                };
-                stack_values[idx] = item;
-                pinned_count += 1;
-            }
-        } else {
-            for (raw_args[0..argc]) |handle| {
-                const item = switch (pinValue(function_data.op, handle)) {
-                    .status => |status| return status,
-                    .ok => |ok| ok,
-                };
-                heap_values.append(function_data.op.allocator, item) catch {
-                    ActiveEngine.freeValue(function_data.op.ctx, item);
-                    return API_OUT_OF_MEMORY;
-                };
-            }
-        }
-    }
-    const call_args: []const ActiveEngine.Value = if (argc <= INLINE_ARGS_CAP) stack_values[0..argc] else heap_values.items;
-    const result = api_backend.call(function_data.op.allocator, function_data.op.ctx, function_data.value, pinned_this, call_args);
-    if (!drainApiJobs(&function_data.op)) {
-        discardBackendResult(function_data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return switch (result) {
-        .ok => |val| apiStore(function_data.op.id, val, out_value),
-        .exception => |exception| {
-            const stored = apiStore(function_data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-pub export fn jsbay_value_call_0(function: u64, this_value: u64, out_value: *u64, out_exception: *u64) c_int {
-    return jsbay_value_call(function, this_value, null, 0, out_value, out_exception);
-}
-
-pub export fn jsbay_value_call_1(function: u64, this_value: u64, a0: u64, out_value: *u64, out_exception: *u64) c_int {
-    const args = [1]u64{a0};
-    return jsbay_value_call(function, this_value, &args, 1, out_value, out_exception);
-}
-
-pub export fn jsbay_value_call_2(function: u64, this_value: u64, a0: u64, a1: u64, out_value: *u64, out_exception: *u64) c_int {
-    const args = [2]u64{ a0, a1 };
-    return jsbay_value_call(function, this_value, &args, 2, out_value, out_exception);
-}
-
-pub export fn jsbay_value_call_3(function: u64, this_value: u64, a0: u64, a1: u64, a2: u64, out_value: *u64, out_exception: *u64) c_int {
-    const args = [3]u64{ a0, a1, a2 };
-    return jsbay_value_call(function, this_value, &args, 3, out_value, out_exception);
-}
-
-pub export fn jsbay_value_call_4(function: u64, this_value: u64, a0: u64, a1: u64, a2: u64, a3: u64, out_value: *u64, out_exception: *u64) c_int {
-    const args = [4]u64{ a0, a1, a2, a3 };
-    return jsbay_value_call(function, this_value, &args, 4, out_value, out_exception);
-}
-
-pub export fn jsbay_value_construct(function: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    if (args == null and argc != 0) return API_INVALID_ARGUMENT;
-    const INLINE_ARGS_CAP = 8;
-    if (packed_api_value.isPackedHandle(function)) {
-        // Acquire the eval lease before duplicating args so Zig LIFO runs lease release after freeValue cleanup.
-        var data = switch (beginPackedValueOp(function)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-
-        var stack_storage: [INLINE_ARGS_CAP][@import("backend_dispatch.zig").value_storage_size]u8 = undefined;
-        var stack_lens: [INLINE_ARGS_CAP]usize = undefined;
-        var stack_slices: [INLINE_ARGS_CAP][]const u8 = undefined;
-        var heap_storage = std.ArrayList([@import("backend_dispatch.zig").value_storage_size]u8).empty;
-        defer heap_storage.deinit(data.js.allocator);
-        var heap_lens = std.ArrayList(usize).empty;
-        defer heap_lens.deinit(data.js.allocator);
-        var heap_slices = std.ArrayList([]const u8).empty;
-        defer heap_slices.deinit(data.js.allocator);
-        var duped_count: usize = 0;
-        defer {
-            var i: usize = 0;
-            if (argc <= INLINE_ARGS_CAP) {
-                while (i < duped_count) : (i += 1) {
-                    @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, stack_storage[i][0..stack_lens[i]]);
-                }
-            } else {
-                while (i < heap_storage.items.len) : (i += 1) {
-                    @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, heap_storage.items[i][0..heap_lens.items[i]]);
-                }
-            }
-        }
-        if (args) |raw_args| {
-            if (argc <= INLINE_ARGS_CAP) {
-                for (raw_args[0..argc], 0..) |handle, idx| {
-                    if (!isPackedOperand(handle)) return API_STALE_VALUE;
-                    const len = switch (packedDupBytes(handle, data.js.id, data.js.tag, stack_storage[idx][0..])) {
-                        .ok => |l| l,
-                        .out_of_memory => return API_OUT_OF_MEMORY,
-                        .stale => return API_STALE_VALUE,
-                    };
-                    stack_lens[idx] = len;
-                    stack_slices[idx] = stack_storage[idx][0..len];
-                    duped_count += 1;
-                }
-            } else {
-                for (raw_args[0..argc]) |handle| {
-                    if (!isPackedOperand(handle)) return API_STALE_VALUE;
-                    var buf: [@import("backend_dispatch.zig").value_storage_size]u8 = undefined;
-                    const len = switch (packedDupBytes(handle, data.js.id, data.js.tag, buf[0..])) {
-                        .ok => |l| l,
-                        .out_of_memory => return API_OUT_OF_MEMORY,
-                        .stale => return API_STALE_VALUE,
-                    };
-                    heap_storage.append(data.js.allocator, buf) catch {
-                        @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, buf[0..len]);
-                        return API_OUT_OF_MEMORY;
-                    };
-                    heap_lens.append(data.js.allocator, len) catch {
-                        @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, buf[0..len]);
-                        _ = heap_storage.pop();
-                        return API_OUT_OF_MEMORY;
-                    };
-                }
-                heap_slices.ensureTotalCapacityPrecise(data.js.allocator, heap_storage.items.len) catch return API_OUT_OF_MEMORY;
-                var ai: usize = 0;
-                while (ai < heap_storage.items.len) : (ai += 1) {
-                    heap_slices.appendAssumeCapacity(heap_storage.items[ai][0..heap_lens.items[ai]]);
-                }
-            }
-        }
-        const effective_slices: []const []const u8 = if (argc <= INLINE_ARGS_CAP) stack_slices[0..argc] else heap_slices.items;
-        const result = @import("backend_dispatch.zig").valueConstruct(data.js.allocator, data.js.tag, data.js.ctx_addr, data.bytes(), effective_slices);
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedEvalResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublish(data.js.id, data.js.tag, data.js.ctx_addr, result, out_value, out_exception);
-    }
-    var function_data = switch (beginValueOp(function)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer function_data.deinit();
-
-    var stack_values: [INLINE_ARGS_CAP]ActiveEngine.Value = undefined;
-    var heap_values = std.ArrayList(ActiveEngine.Value).empty;
-    defer heap_values.deinit(function_data.op.allocator);
-    var pinned_count: usize = 0;
-    defer {
-        if (argc <= INLINE_ARGS_CAP) {
-            for (stack_values[0..pinned_count]) |item| ActiveEngine.freeValue(function_data.op.ctx, item);
-        } else {
-            for (heap_values.items) |item| ActiveEngine.freeValue(function_data.op.ctx, item);
-        }
-    }
-    if (args) |raw_args| {
-        if (argc <= INLINE_ARGS_CAP) {
-            for (raw_args[0..argc], 0..) |handle, idx| {
-                const item = switch (pinValue(function_data.op, handle)) {
-                    .status => |status| return status,
-                    .ok => |ok| ok,
-                };
-                stack_values[idx] = item;
-                pinned_count += 1;
-            }
-        } else {
-            for (raw_args[0..argc]) |handle| {
-                const item = switch (pinValue(function_data.op, handle)) {
-                    .status => |status| return status,
-                    .ok => |ok| ok,
-                };
-                heap_values.append(function_data.op.allocator, item) catch {
-                    ActiveEngine.freeValue(function_data.op.ctx, item);
-                    return API_OUT_OF_MEMORY;
-                };
-            }
-        }
-    }
-    const call_args: []const ActiveEngine.Value = if (argc <= INLINE_ARGS_CAP) stack_values[0..argc] else heap_values.items;
-    const result = api_backend.construct(function_data.op.allocator, function_data.op.ctx, function_data.value, call_args);
-    if (!drainApiJobs(&function_data.op)) {
-        discardBackendResult(function_data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return switch (result) {
-        .ok => |val| apiStore(function_data.op.id, val, out_value),
-        .exception => |exception| {
-            const stored = apiStore(function_data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-/// Publish a boolean backend result, or its original throw value, once the microtask checkpoint has run. A checkpoint that tears the instance down publishes nothing.
-const finishBoolOp = value_operation.finishBoolOp;
-
-fn keyedBoolOp(
-    comptime backendOp: fn (ActiveEngine.Context, ActiveEngine.Value, [:0]const u8) api_backend.BoolResult,
-    object: u64,
-    key_arg: Utf8,
-    out_flag: *bool,
-    out_exception: *u64,
-) c_int {
-    out_flag.* = false;
-    out_exception.* = 0;
-    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return API_INVALID_ARGUMENT;
-    var data = switch (beginValueOp(object)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const key_z = duplicateKey(key) orelse return API_OUT_OF_MEMORY;
-    defer std.heap.c_allocator.free(key_z);
-    return finishBoolOp(&data.op, backendOp(data.op.ctx, data.value, key_z), out_flag, out_exception);
-}
-
-fn packedKeyedBoolOp(
-    comptime which: enum { has, delete },
-    object: u64,
-    key_arg: Utf8,
-    out_flag: *bool,
-    out_exception: *u64,
-) c_int {
-    out_flag.* = false;
-    out_exception.* = 0;
-    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return API_INVALID_ARGUMENT;
-    var data = switch (beginPackedValueOp(object)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const key_z = duplicateKey(key) orelse return API_OUT_OF_MEMORY;
-    defer std.heap.c_allocator.free(key_z);
-    const result = switch (which) {
-        .has => @import("backend_dispatch.zig").valueHas(data.js.tag, data.js.ctx_addr, data.bytes(), key_z),
-        .delete => @import("backend_dispatch.zig").valueDelete(data.js.tag, data.js.ctx_addr, data.bytes(), key_z),
-    };
-    if (!drainPackedJobs(&data.js)) {
-        discardPackedBoolResult(data.js.tag, data.js.ctx_addr, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return packedPublishBool(data.js.id, data.js.tag, data.js.ctx_addr, result, out_flag, out_exception);
-}
-pub export fn jsbay_value_has(object: u64, key: Utf8, out_has: *bool, out_exception: *u64) c_int {
-    if (packed_api_value.isPackedHandle(object)) return packedKeyedBoolOp(.has, object, key, out_has, out_exception);
-    return keyedBoolOp(api_backend.has, object, key, out_has, out_exception);
-}
-
-pub export fn jsbay_value_delete(object: u64, key: Utf8, out_deleted: *bool, out_exception: *u64) c_int {
-    if (packed_api_value.isPackedHandle(object)) return packedKeyedBoolOp(.delete, object, key, out_deleted, out_exception);
-    return keyedBoolOp(api_backend.delete, object, key, out_deleted, out_exception);
-}
-
-pub export fn jsbay_value_keys(object: u64, out_array: *u64, out_exception: *u64) c_int {
-    out_array.* = 0;
-    out_exception.* = 0;
-    if (packed_api_value.isPackedHandle(object)) {
-        var data = switch (beginPackedValueOp(object)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        const result = @import("backend_dispatch.zig").valueKeys(data.js.tag, data.js.ctx_addr, data.bytes());
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedEvalResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublish(data.js.id, data.js.tag, data.js.ctx_addr, result, out_array, out_exception);
-    }
-    var data = switch (beginValueOp(object)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const result = api_backend.keys(data.op.ctx, data.value);
-    if (!drainApiJobs(&data.op)) {
-        discardBackendResult(data.op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return switch (result) {
-        .ok => |val| apiStore(data.op.id, val, out_array),
-        .exception => |exception| {
-            const stored = apiStore(data.op.id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-pub export fn jsbay_value_instance_of(value: u64, constructor: u64, out_result: *bool, out_exception: *u64) c_int {
-    out_result.* = false;
-    out_exception.* = 0;
-    if (packed_api_value.isPackedHandle(value)) {
-        if (!packed_api_value.isPackedHandle(constructor)) return API_STALE_VALUE;
-        // Acquire the eval lease before duplicating the constructor so Zig LIFO runs lease release after freeValue cleanup.
-        var data = switch (beginPackedValueOp(value)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer data.deinit();
-        var ctor_buf: [@import("backend_dispatch.zig").value_storage_size]u8 = undefined;
-        const ctor_len = switch (packedDupBytes(constructor, data.js.id, data.js.tag, ctor_buf[0..])) {
-            .ok => |l| l,
-            .out_of_memory => return API_OUT_OF_MEMORY,
-            .stale => return API_STALE_VALUE,
-        };
-        defer @import("backend_dispatch.zig").timerFreeValue(data.js.tag, data.js.ctx_addr, ctor_buf[0..ctor_len]);
-        const result = @import("backend_dispatch.zig").valueInstanceOf(data.js.tag, data.js.ctx_addr, data.bytes(), ctor_buf[0..ctor_len]);
-        if (!drainPackedJobs(&data.js)) {
-            discardPackedBoolResult(data.js.tag, data.js.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublishBool(data.js.id, data.js.tag, data.js.ctx_addr, result, out_result, out_exception);
-    }
-    var data = switch (beginValueOp(value)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer data.deinit();
-    const pinned_constructor = switch (pinValue(data.op, constructor)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer ActiveEngine.freeValue(data.op.ctx, pinned_constructor);
-    return finishBoolOp(&data.op, api_backend.instanceOf(data.op.ctx, data.value, pinned_constructor), out_result, out_exception);
-}
-test "c_api: set key allocation failure does not retain its value duplicate" {
+test "c_api: local_set key allocation failure clears outputs cleanly" {
     const id = @import("tests/test_helpers.zig").nextInstanceId();
     try std.testing.expect(jsbay_engine_create(id, null, null));
     defer jsbay_engine_destroy(id);
-    var object: u64 = 0;
-    var value: u64 = 0;
-    var exception: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_new_object(id, &object));
-    try std.testing.expectEqual(API_OK, jsbay_value_new_number(id, 1, &value));
-    test_only.failNextKeyAllocation();
-    try std.testing.expectEqual(API_OUT_OF_MEMORY, jsbay_value_set(object, .{ .data = "x", .len = 1 }, value, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expectEqual(API_OK, jsbay_value_release(value));
-    try std.testing.expectEqual(API_OK, jsbay_value_release(object));
+    const Ctx = struct {
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var object: u64 = 0;
+            var exception: u64 = 99;
+            std.testing.expectEqual(API_OK, jsbay_local_new_object(scope, &object)) catch |e| {
+                self.err = e;
+                return API_OK;
+            };
+            test_only.failNextKeyAllocation();
+            const val = value_mod.HyperValue.fromInt32(1).raw;
+            std.testing.expectEqual(API_OUT_OF_MEMORY, jsbay_local_set(scope, object, .{ .data = "x", .len = 1 }, val, &exception)) catch |e| {
+                self.err = e;
+                return API_OK;
+            };
+            std.testing.expectEqual(@as(u64, 0), exception) catch |e| {
+                self.err = e;
+                return API_OK;
+            };
+            return API_OK;
+        }
+    };
+    var ctx = Ctx{};
+    try std.testing.expectEqual(API_OK, jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    if (ctx.err) |e| return e;
 }
 
 fn noopLoopSchedule(_: ?*anyopaque, _: u64, _: LoopTask, _: ?*anyopaque) callconv(.c) bool {
@@ -3802,7 +2149,7 @@ fn noopLoopSchedule(_: ?*anyopaque, _: u64, _: LoopTask, _: ?*anyopaque) callcon
 
 fn noopLoopCancel(_: ?*anyopaque) callconv(.c) void {}
 
-fn bindOomCallback(_: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+fn bindOomCallback(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_value.* = 0;
     out_exception.* = 0;
     return API_OK;
@@ -3814,7 +2161,7 @@ fn bindOomFinalize(_: ?*anyopaque) callconv(.c) void {
     _ = bind_oom_finalize_count.fetchAdd(1, .seq_cst);
 }
 
-test "c_api: bind OOM clears the pending QuickJS exception" {
+test "c_api: bind_local OOM clears the pending QuickJS exception" {
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return;
     const id = @import("tests/test_helpers.zig").nextInstanceId();
     const m = backend.ActiveEngineModule;
@@ -3830,7 +2177,7 @@ test "c_api: bind OOM clears the pending QuickJS exception" {
         var exception: u64 = 98;
         var name: [32]u8 = undefined;
         const text = try std.fmt.bufPrint(&name, "bind_oom_{d}", .{count});
-        const status = jsbay_engine_bind(id, .{ .data = text.ptr, .len = text.len }, &bindOomCallback, null, &bindOomFinalize, &out, &exception);
+        const status = jsbay_engine_bind_local(id, .{ .data = text.ptr, .len = text.len }, &bindOomCallback, null, &bindOomFinalize, &out, &exception);
         if (status == API_OK) {
             held[count] = out;
             continue;
@@ -3851,7 +2198,19 @@ test "c_api: bind OOM clears the pending QuickJS exception" {
         try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "6*7", .len = 3 }, .{ .data = "bind.js", .len = 7 }, null, &recovered, &exception));
         try std.testing.expect(recovered != 0 and exception == 0);
         var number: f64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_to_number(recovered, &number));
+        const ReadRecovered = struct {
+            handle: u64,
+            out: *f64,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                const imp_st = jsbay_local_import(scope, s.handle, &lv);
+                if (imp_st != API_OK) return imp_st;
+                return jsbay_local_to_number(scope, lv, s.out);
+            }
+        };
+        var rr = ReadRecovered{ .handle = recovered, .out = &number };
+        try std.testing.expectEqual(API_OK, jsbay_engine_with_turn(id, ReadRecovered.run, &rr));
         try std.testing.expectEqual(@as(f64, 42), number);
         try std.testing.expectEqual(API_OK, jsbay_value_release(recovered));
         return;
@@ -3859,7 +2218,7 @@ test "c_api: bind OOM clears the pending QuickJS exception" {
     return error.NoOom;
 }
 
-pub export fn jsbay_engine_bind(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
+fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
     out_function.* = 0;
     out_exception.* = 0;
     const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
@@ -3887,6 +2246,435 @@ pub export fn jsbay_engine_bind(instance_id_raw: c_int, name_arg: Utf8, callback
     }
 }
 
+pub export fn jsbay_engine_bind_local(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.LocalCallback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
+    out_function.* = 0;
+    out_exception.* = 0;
+    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
+    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
+    const cb = callback orelse return API_INVALID_ARGUMENT;
+    const id: i32 = @intCast(instance_id_raw);
+    if (packedTagOf(id) != null) return API_UNSUPPORTED;
+    var op = switch (beginApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    const installed = api_bind.installLocal(op.allocator, id, op.ctx, name, cb, user_data, finalize);
+    switch (installed) {
+        .out_of_memory => return API_OUT_OF_MEMORY,
+        .exception => |exception| {
+            const stored = apiStore(id, exception, out_exception);
+            return if (stored == API_OK) 1 else stored;
+        },
+        .installed => |ok| {
+            const stored = apiStore(id, ok.function, out_function);
+            if (stored == API_OK) api_bind.commit(ok.binding) else api_bind.abort(ok.binding);
+            return stored;
+        },
+    }
+}
+
+pub export fn jsbay_engine_bind_local_f64(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.LocalF64Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
+    out_function.* = 0;
+    out_exception.* = 0;
+    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
+    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
+    const cb = callback orelse return API_INVALID_ARGUMENT;
+    const id: i32 = @intCast(instance_id_raw);
+    if (packedTagOf(id) != null) return API_UNSUPPORTED;
+    var op = switch (beginApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    const installed = api_bind.installLocalF64(op.allocator, id, op.ctx, name, cb, user_data, finalize);
+    switch (installed) {
+        .out_of_memory => return API_OUT_OF_MEMORY,
+        .exception => |exception| {
+            const stored = apiStore(id, exception, out_exception);
+            return if (stored == API_OK) 1 else stored;
+        },
+        .installed => |ok| {
+            const stored = apiStore(id, ok.function, out_function);
+            if (stored == API_OK) api_bind.commit(ok.binding) else api_bind.abort(ok.binding);
+            return stored;
+        },
+    }
+}
+
+fn runScopeOrTurn(instance_id: c_int, as_turn: bool, callback: ?local_scope.LocalScopeCallback, user_data: ?*anyopaque) c_int {
+    const cb = callback orelse return API_INVALID_ARGUMENT;
+    const id: i32 = @intCast(instance_id);
+    if (packedTagOf(id) != null) return API_UNSUPPORTED;
+    var op = switch (beginCleanupApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    return if (as_turn)
+        value_operation.runWithTurn(&op, cb, user_data)
+    else
+        value_operation.runWithLocalScope(&op, cb, user_data);
+}
+
+pub export fn jsbay_engine_with_local_scope(instance_id: c_int, callback: ?local_scope.LocalScopeCallback, user_data: ?*anyopaque) c_int {
+    if (!value_operation.hasAdmissionTestHooks()) {
+        const cb = callback orelse return API_INVALID_ARGUMENT;
+        if (value_operation.tryRunFastScopeOrTurn(@intCast(instance_id), false, cb, user_data)) |status| {
+            return status;
+        }
+    }
+    return runScopeOrTurn(instance_id, false, callback, user_data);
+}
+
+pub export fn jsbay_engine_with_turn(instance_id: c_int, callback: ?local_scope.LocalScopeCallback, user_data: ?*anyopaque) c_int {
+    if (!value_operation.hasAdmissionTestHooks()) {
+        const cb = callback orelse return API_INVALID_ARGUMENT;
+        if (value_operation.tryRunFastScopeOrTurn(@intCast(instance_id), true, cb, user_data)) |status| {
+            return status;
+        }
+    }
+    return runScopeOrTurn(instance_id, true, callback, user_data);
+}
+
+pub export fn jsbay_scope_mark(scope: u64, out_mark: *u64) c_int {
+    return local_scope.scopeMark(scope, out_mark);
+}
+
+pub export fn jsbay_scope_rewind(scope: u64, mark: u64) c_int {
+    return local_scope.scopeRewind(scope, mark);
+}
+
+pub export fn jsbay_scope_escape(scope: u64, value: u64, out_escaped: *u64) c_int {
+    return local_scope.scopeEscape(scope, value, out_escaped);
+}
+
+pub export fn jsbay_local_import(scope: u64, value: u64, out_local: *u64) c_int {
+    return local_scope.localImport(scope, value, out_local);
+}
+
+pub export fn jsbay_local_retain(scope: u64, value: u64, out_value: *u64) c_int {
+    return local_scope.localRetain(scope, value, out_value);
+}
+
+pub export fn jsbay_local_global(scope: u64, out_global: *u64) c_int {
+    return local_scope.localGlobal(scope, out_global);
+}
+
+pub export fn jsbay_local_evaluate(scope: u64, source_arg: Utf8, filename_arg: Utf8, options: ?*const EvalOptions, out_value: *u64, out_exception: *u64) c_int {
+    out_value.* = 0;
+    out_exception.* = 0;
+    const source = checkedUtf8(source_arg) orelse return API_INVALID_ARGUMENT;
+    const filename = checkedUtf8(filename_arg) orelse return API_INVALID_ARGUMENT;
+    var cache_dir: []const u8 = "";
+    var cache_version: []const u8 = "";
+    var out_cache_hit: ?*bool = null;
+    if (options) |opts| {
+        if (opts.struct_size < @sizeOf(EvalOptions)) return API_INVALID_ARGUMENT;
+        if (opts.out_cache_hit) |hit| hit.* = false;
+        out_cache_hit = opts.out_cache_hit;
+        cache_dir = checkedUtf8(opts.cache_dir) orelse return API_INVALID_ARGUMENT;
+        cache_version = checkedUtf8(opts.cache_version) orelse return API_INVALID_ARGUMENT;
+    }
+    return local_scope.localEvaluate(scope, source, filename, cache_dir, cache_version, out_cache_hit, out_value, out_exception);
+}
+
+pub export fn jsbay_local_new_object(scope: u64, out_object: *u64) c_int {
+    return local_scope.localNewObject(scope, out_object);
+}
+
+pub export fn jsbay_local_new_array(scope: u64, out_array: *u64) c_int {
+    return local_scope.localNewArray(scope, out_array);
+}
+
+pub export fn jsbay_local_new_string(scope: u64, input_arg: Utf8, out_local: *u64) c_int {
+    out_local.* = 0;
+    const bytes = checkedUtf8(input_arg) orelse return API_INVALID_ARGUMENT;
+    return local_scope.localNewString(scope, bytes, out_local);
+}
+
+pub export fn jsbay_local_new_string_utf16(scope: u64, input: Utf16, out_local: *u64) c_int {
+    return local_scope.localNewStringUtf16(scope, input.data, input.len, out_local);
+}
+
+pub export fn jsbay_local_new_error(scope: u64, message_arg: Utf8, out_local: *u64) c_int {
+    out_local.* = 0;
+    const msg = checkedUtf8(message_arg) orelse return API_INVALID_ARGUMENT;
+    return local_scope.localNewError(scope, msg, out_local);
+}
+
+pub export fn jsbay_local_type(scope: u64, value: u64, out_kind: *c_int) c_int {
+    return local_scope.localType(scope, value, out_kind);
+}
+
+pub export fn jsbay_local_to_bool(scope: u64, value: u64, out_value: *bool) c_int {
+    return local_scope.localToBool(scope, value, out_value);
+}
+
+pub export fn jsbay_local_to_number(scope: u64, value: u64, out_value: *f64) c_int {
+    return local_scope.localToNumber(scope, value, out_value);
+}
+
+pub export fn jsbay_local_to_utf8_into(scope: u64, value: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+    return local_scope.localToUtf8Into(scope, value, dst, capacity, out_len, out_exception);
+}
+
+pub export fn jsbay_local_to_utf16(scope: u64, value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
+    return local_scope.localToUtf16(std.heap.c_allocator, scope, value, &out_text.data, &out_text.len, out_exception);
+}
+
+pub export fn jsbay_key_create(instance_id_raw: c_int, name_arg: Utf8, out_key: *u64) c_int {
+    out_key.* = 0;
+    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
+    if (!std.unicode.utf8ValidateSlice(name)) return API_INVALID_ARGUMENT;
+    const id: i32 = @intCast(instance_id_raw);
+    if (packedTagOf(id) != null) return API_UNSUPPORTED;
+    var op = switch (beginCleanupApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
+    const table = property_keys.ensureTableForInstance(inst) orelse return API_OUT_OF_MEMORY;
+    out_key.* = property_keys.createKey(table, op.ctx, name) catch |err| switch (err) {
+        error.Unsupported => return API_UNSUPPORTED,
+        error.OutOfMemory => return API_OUT_OF_MEMORY,
+    };
+    return API_OK;
+}
+
+pub export fn jsbay_key_release(key: u64) c_int {
+    const meta = property_keys.resolveMetadata(key) orelse return API_STALE_VALUE;
+    var op = switch (beginCleanupApiOp(meta.instance_id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
+    const table = property_keys.tableFromOpaque(inst.property_keys) orelse return API_STALE_VALUE;
+    return if (property_keys.releaseInTable(table, op.ctx, key)) API_OK else API_STALE_VALUE;
+}
+
+pub export fn jsbay_local_get_key(scope: u64, object: u64, key: u64, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localGetKey(scope, object, key, out_value, out_exception);
+}
+
+pub export fn jsbay_local_set_key(scope: u64, object: u64, key: u64, value: u64, out_exception: *u64) c_int {
+    return local_scope.localSetKey(scope, object, key, value, out_exception);
+}
+
+pub export fn jsbay_local_has_key(scope: u64, object: u64, key: u64, out_has: *bool, out_exception: *u64) c_int {
+    return local_scope.localHasKey(scope, object, key, out_has, out_exception);
+}
+
+pub export fn jsbay_local_delete_key(scope: u64, object: u64, key: u64, out_deleted: *bool, out_exception: *u64) c_int {
+    return local_scope.localDeleteKey(scope, object, key, out_deleted, out_exception);
+}
+
+pub export fn jsbay_local_get(scope: u64, object: u64, key_arg: Utf8, out_value: *u64, out_exception: *u64) c_int {
+    out_value.* = 0;
+    out_exception.* = 0;
+    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
+    return local_scope.localGet(scope, object, key, out_value, out_exception);
+}
+
+pub export fn jsbay_local_set(scope: u64, object: u64, key_arg: Utf8, value: u64, out_exception: *u64) c_int {
+    out_exception.* = 0;
+    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
+    return local_scope.localSet(scope, object, key, value, out_exception);
+}
+
+pub export fn jsbay_local_has(scope: u64, object: u64, key_arg: Utf8, out_has: *bool, out_exception: *u64) c_int {
+    out_has.* = false;
+    out_exception.* = 0;
+    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
+    return local_scope.localHas(scope, object, key, out_has, out_exception);
+}
+
+pub export fn jsbay_local_delete(scope: u64, object: u64, key_arg: Utf8, out_deleted: *bool, out_exception: *u64) c_int {
+    out_deleted.* = false;
+    out_exception.* = 0;
+    const key = checkedUtf8(key_arg) orelse return API_INVALID_ARGUMENT;
+    return local_scope.localDelete(scope, object, key, out_deleted, out_exception);
+}
+
+pub export fn jsbay_local_keys(scope: u64, object: u64, out_array: *u64, out_exception: *u64) c_int {
+    return local_scope.localKeys(scope, object, out_array, out_exception);
+}
+
+pub export fn jsbay_local_instance_of(scope: u64, value: u64, constructor: u64, out_result: *bool, out_exception: *u64) c_int {
+    return local_scope.localInstanceOf(scope, value, constructor, out_result, out_exception);
+}
+
+pub export fn jsbay_local_get_index(scope: u64, object: u64, index: u32, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localGetIndex(scope, object, index, out_value, out_exception);
+}
+
+pub export fn jsbay_local_set_index(scope: u64, object: u64, index: u32, value: u64, out_exception: *u64) c_int {
+    return local_scope.localSetIndex(scope, object, index, value, out_exception);
+}
+
+pub export fn jsbay_local_call(scope: u64, function: u64, this_value: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localCall(scope, function, this_value, args, argc, out_value, out_exception);
+}
+
+pub export fn jsbay_local_call_with_flags(scope: u64, function: u64, this_value: u64, args: ?[*]const u64, argc: usize, call_flags: u32, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localCallWithBehaviorFlags(scope, function, this_value, args, argc, call_flags, out_value, out_exception);
+}
+
+pub export fn jsbay_local_call_0(scope: u64, function: u64, this_value: u64, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localCallFixed(0, scope, function, this_value, .{}, out_value, out_exception);
+}
+
+pub export fn jsbay_local_call_1(scope: u64, function: u64, this_value: u64, a0: u64, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localCallFixed(1, scope, function, this_value, .{a0}, out_value, out_exception);
+}
+
+pub export fn jsbay_local_call_2(scope: u64, function: u64, this_value: u64, a0: u64, a1: u64, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localCallFixed(2, scope, function, this_value, .{ a0, a1 }, out_value, out_exception);
+}
+
+pub export fn jsbay_local_call_3(scope: u64, function: u64, this_value: u64, a0: u64, a1: u64, a2: u64, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localCallFixed(3, scope, function, this_value, .{ a0, a1, a2 }, out_value, out_exception);
+}
+
+pub export fn jsbay_local_call_4(scope: u64, function: u64, this_value: u64, a0: u64, a1: u64, a2: u64, a3: u64, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localCallFixed(4, scope, function, this_value, .{ a0, a1, a2, a3 }, out_value, out_exception);
+}
+
+pub export fn jsbay_local_construct(scope: u64, function: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) c_int {
+    return local_scope.localConstruct(scope, function, args, argc, out_value, out_exception);
+}
+
+pub export fn jsbay_local_new_json(scope: u64, input_arg: Utf8, out_value: *u64, out_exception: *u64) c_int {
+    out_value.* = 0;
+    out_exception.* = 0;
+    const input = checkedUtf8(input_arg) orelse return API_INVALID_ARGUMENT;
+    return local_scope.localNewJson(scope, input, out_value, out_exception);
+}
+
+pub export fn jsbay_local_to_json_into(scope: u64, value: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+    return local_scope.localToJsonInto(scope, value, dst, capacity, out_len, out_exception);
+}
+
+pub export fn jsbay_local_new_array_buffer(scope: u64, data: ?[*]const u8, len: usize, out_value: *u64) c_int {
+    return local_scope.localNewArrayBuffer(scope, data, len, out_value);
+}
+
+pub export fn jsbay_local_new_array_buffer_no_copy(
+    scope: u64,
+    bytes: ?*anyopaque,
+    len: usize,
+    deallocator: BytesDeallocatorFn,
+    user_data: ?*anyopaque,
+    out_value: *u64,
+) c_int {
+    return local_scope.localNewArrayBufferNoCopy(scope, bytes, len, deallocator, user_data, out_value);
+}
+
+pub export fn jsbay_local_copy_buffer_into(scope: u64, value: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+    return local_scope.localCopyBufferInto(scope, value, dst, capacity, out_len, out_exception);
+}
+
+pub export fn jsbay_local_exec_batch(
+    scope: u64,
+    ops: ?[*]const local_scope.BatchOp,
+    count: usize,
+    out_locals: ?[*]u64,
+    out_locals_len: usize,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) c_int {
+    return local_scope.localExecBatch(scope, ops, count, out_locals, out_locals_len, out_completed, out_exception);
+}
+
+pub export fn jsbay_plan_prepare(
+    instance_id: c_int,
+    ops_ptr: ?[*]const local_scope.BatchOp,
+    count: usize,
+    plan_flags: u32,
+    out_plan: ?*?*prepared_plan.Plan,
+) c_int {
+    const out = out_plan orelse return API_INVALID_ARGUMENT;
+    out.* = null;
+    if (count == 0) return API_INVALID_ARGUMENT;
+    const ops = ops_ptr orelse return API_INVALID_ARGUMENT;
+    const id: i32 = @intCast(instance_id);
+    if (packedTagOf(id) != null) return API_UNSUPPORTED;
+    var op = switch (beginApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    return prepared_plan.prepare(id, ops[0..count], plan_flags, out);
+}
+
+pub export fn jsbay_plan_destroy(plan: ?*prepared_plan.Plan) void {
+    prepared_plan.destroy(plan);
+}
+
+pub export fn jsbay_local_exec_plan(
+    scope: u64,
+    plan: ?*prepared_plan.Plan,
+    local_params: ?[*]const u64,
+    local_param_count: usize,
+    f64_params: ?[*]const f64,
+    f64_param_count: usize,
+    out_locals: ?[*]u64,
+    out_locals_len: usize,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) c_int {
+    return prepared_plan.execPlan(scope, plan, local_params, local_param_count, f64_params, f64_param_count, out_locals, out_locals_len, out_completed, out_exception);
+}
+
+pub export fn jsbay_local_exec_plan_f64(
+    scope: u64,
+    plan: ?*prepared_plan.Plan,
+    local_params: ?[*]const u64,
+    local_param_count: usize,
+    f64_params: ?[*]const f64,
+    f64_param_count: usize,
+    out_value: *f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) c_int {
+    return prepared_plan.execPlanF64(scope, plan, local_params, local_param_count, f64_params, f64_param_count, out_value, out_completed, out_exception);
+}
+
+pub export fn jsbay_local_record_call_f64(
+    scope: u64,
+    function: u64,
+    this_value: u64,
+    keys: ?[*]const u64,
+    values: ?[*]const f64,
+    field_count: usize,
+    call_flags: u32,
+    out_value: *f64,
+    out_exception: *u64,
+) c_int {
+    return prepared_plan.localRecordCallF64(scope, function, this_value, keys, values, field_count, call_flags, out_value, out_exception);
+}
+
+pub export fn jsbay_local_call_many_f64(
+    scope: u64,
+    function: u64,
+    this_value: u64,
+    args: ?[*]const f64,
+    call_count: usize,
+    argc_per_call: usize,
+    call_flags: u32,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) c_int {
+    return prepared_plan.localCallManyF64(scope, function, this_value, args, call_count, argc_per_call, call_flags, out_last, out_completed, out_exception);
+}
+
+pub export fn jsbay_local_with_buffer_bytes(scope: u64, value: u64, callback: local_scope.LocalBufferBorrowFn, user_data: ?*anyopaque, out_exception: *u64) c_int {
+    return local_scope.localWithBufferBytes(scope, value, callback, user_data, out_exception);
+}
+
 pub const NativeSyncStart = *const fn (i32, ?*anyopaque, u64, u64, usize, ?[*]const u64) callconv(.c) void;
 
 const SyncBinding = struct {
@@ -3903,7 +2691,7 @@ fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
 }
 
 fn syncError(instance_id: i32, message: []const u8, out_exception: *u64) c_int {
-    const status = jsbay_value_new_error(instance_id, .{ .data = message.ptr, .len = message.len }, out_exception);
+    const status = valueNewErrorInternal(instance_id, .{ .data = message.ptr, .len = message.len }, out_exception);
     return if (status == API_OK) API_EXCEPTION else status;
 }
 
@@ -4004,7 +2792,7 @@ fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc: us
                     const utf8 = Utf8{ .data = payload.ptr, .len = payload.len };
                     var parsed: u64 = 0;
                     var parse_exception: u64 = 0;
-                    const parsed_status = jsbay_value_new_json(instance_id, utf8, &parsed, &parse_exception);
+                    const parsed_status = valueNewJsonInternal(instance_id, utf8, &parsed, &parse_exception);
                     std.heap.c_allocator.free(payload);
                     if (parsed_status != API_OK) {
                         out_exception.* = parse_exception;
@@ -4052,7 +2840,7 @@ pub export fn jsbay_engine_bind_sync(instance_id_raw: c_int, name_arg: Utf8, sta
     const start_fn = start orelse return API_INVALID_ARGUMENT;
     const binding = std.heap.c_allocator.create(SyncBinding) catch return API_OUT_OF_MEMORY;
     binding.* = .{ .start = start_fn, .user_data = user_data, .finalize = finalize, .timeout_ms = timeout_ms };
-    const status = jsbay_engine_bind(instance_id_raw, name_arg, &syncTrampoline, binding, &syncBindingFinalize, out_function, out_exception);
+    const status = engineBindInternal(instance_id_raw, name_arg, &syncTrampoline, binding, &syncBindingFinalize, out_function, out_exception);
     if (status != API_OK) std.heap.c_allocator.destroy(binding);
     return status;
 }

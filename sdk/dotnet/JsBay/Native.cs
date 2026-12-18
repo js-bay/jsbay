@@ -35,8 +35,10 @@ internal static class Native
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate int HostCallback(int instanceId, IntPtr userData, ulong thisValue,
+    internal delegate int LocalCallback(ulong scope, IntPtr userData, ulong thisValue,
         nuint argc, IntPtr args, out ulong value, out ulong exception);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate Status LocalScopeCallback(ulong scope, IntPtr userData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void HostFinalize(IntPtr userData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -199,64 +201,92 @@ internal static class Native
     [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SetEventHandler(int id, EngineEventHandler? handler, IntPtr userData);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_evaluate")]
     internal static extern Status Evaluate(int id, Utf8 source, Utf8 filename, IntPtr options, out ulong value, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_global")]
-    internal static extern Status Global(int id, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_undefined")]
-    internal static extern Status Undefined(int id, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_null")]
-    internal static extern Status Null(int id, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_bool")]
-    internal static extern Status NewBool(int id, [MarshalAs(UnmanagedType.I1)] bool input, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_number")]
-    internal static extern Status NewNumber(int id, double input, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_string")]
-    internal static extern Status NewString(int id, Utf8 input, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_array_buffer")]
-    internal static extern Status NewArrayBuffer(int id, IntPtr data, nuint length, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_json")]
-    internal static extern Status NewJson(int id, Utf8 input, out ulong value, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_error")]
-    internal static extern Status NewError(int id, Utf8 input, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_object")]
-    internal static extern Status NewObject(int id, out ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_new_array")]
-    internal static extern Status NewArray(int id, out ulong value);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_retain")]
     internal static extern Status Retain(ulong value, out ulong copy);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_release")]
     internal static extern Status Release(ulong value);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_type")]
-    internal static extern Status Type(ulong value, out ValueKind kind);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_to_bool")]
-    internal static extern Status ToBool(ulong value, [MarshalAs(UnmanagedType.I1)] out bool output);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_to_number")]
-    internal static extern Status ToNumber(ulong value, out double output);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_to_utf8")]
-    internal static extern Status ToUtf8(ulong value, out Bytes output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_to_json")]
-    internal static extern Status ToJson(ulong value, out Bytes output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_copy_buffer")]
-    internal static extern Status CopyBuffer(ulong value, out Bytes output, out ulong exception);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_free_bytes")]
     internal static extern void FreeBytes(Bytes bytes);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_get")]
-    internal static extern Status Get(ulong value, Utf8 key, out ulong output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_set")]
-    internal static extern Status Set(ulong target, Utf8 key, ulong value, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_call")]
-    internal static extern Status Call(ulong function, ulong thisValue, IntPtr args, nuint argc, out ulong output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_construct")]
-    internal static extern Status Construct(ulong function, IntPtr args, nuint argc, out ulong output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_has")]
-    internal static extern Status Has(ulong target, Utf8 key, [MarshalAs(UnmanagedType.I1)] out bool output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_delete")]
-    internal static extern Status Delete(ulong target, Utf8 key, [MarshalAs(UnmanagedType.I1)] out bool deleted, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_keys")]
-    internal static extern Status Keys(ulong target, out ulong output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_instance_of")]
-    internal static extern Status InstanceOf(ulong value, ulong constructor, [MarshalAs(UnmanagedType.I1)] out bool output, out ulong exception);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_bind")]
-    internal static extern Status Bind(int id, Utf8 name, HostCallback callback, IntPtr userData, HostFinalize finalize, out ulong function, out ulong exception);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_with_turn")]
+    internal static extern Status WithTurn(int id, LocalScopeCallback callback, IntPtr userData);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_scope_mark")]
+    internal static extern Status ScopeMark(ulong scope, out ulong outMark);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_scope_rewind")]
+    internal static extern Status ScopeRewind(ulong scope, ulong mark);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_scope_escape")]
+    internal static extern Status ScopeEscape(ulong scope, ulong value, out ulong outEscaped);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_import")]
+    internal static extern Status LocalImport(ulong scope, ulong value, out ulong outLocal);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_retain")]
+    internal static extern Status LocalRetain(ulong scope, ulong value, out ulong outValue);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_global")]
+    internal static extern Status LocalGlobal(ulong scope, out ulong outGlobal);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_evaluate")]
+    internal static extern Status LocalEvaluate(ulong scope, Utf8 source, Utf8 filename, IntPtr options, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_new_object")]
+    internal static extern Status LocalNewObject(ulong scope, out ulong outObject);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_new_array")]
+    internal static extern Status LocalNewArray(ulong scope, out ulong outArray);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_new_string")]
+    internal static extern Status LocalNewString(ulong scope, Utf8 input, out ulong outLocal);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_new_error")]
+    internal static extern Status LocalNewError(ulong scope, Utf8 message, out ulong outLocal);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_new_json")]
+    internal static extern Status LocalNewJson(ulong scope, Utf8 input, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_new_array_buffer")]
+    internal static extern Status LocalNewArrayBuffer(ulong scope, IntPtr data, nuint len, out ulong outValue);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_type")]
+    internal static extern Status LocalType(ulong scope, ulong value, out ValueKind outKind);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_to_bool")]
+    internal static extern Status LocalToBool(ulong scope, ulong value, [MarshalAs(UnmanagedType.I1)] out bool outValue);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_to_number")]
+    internal static extern Status LocalToNumber(ulong scope, ulong value, out double outValue);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_to_utf8_into")]
+    internal static extern Status LocalToUtf8Into(ulong scope, ulong value, IntPtr dst, nuint capacity, out nuint outLen, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_to_json_into")]
+    internal static extern Status LocalToJsonInto(ulong scope, ulong value, IntPtr dst, nuint capacity, out nuint outLen, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_copy_buffer_into")]
+    internal static extern Status LocalCopyBufferInto(ulong scope, ulong value, IntPtr dst, nuint capacity, out nuint outLen, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_key_create")]
+    internal static extern Status KeyCreate(int id, Utf8 name, out ulong outKey);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_key_release")]
+    internal static extern Status KeyRelease(ulong key);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_get_key")]
+    internal static extern Status LocalGetKey(ulong scope, ulong obj, ulong key, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_set_key")]
+    internal static extern Status LocalSetKey(ulong scope, ulong obj, ulong key, ulong value, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_has_key")]
+    internal static extern Status LocalHasKey(ulong scope, ulong obj, ulong key, [MarshalAs(UnmanagedType.I1)] out bool outHas, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_delete_key")]
+    internal static extern Status LocalDeleteKey(ulong scope, ulong obj, ulong key, [MarshalAs(UnmanagedType.I1)] out bool outDeleted, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_get")]
+    internal static extern Status LocalGet(ulong scope, ulong obj, Utf8 key, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_set")]
+    internal static extern Status LocalSet(ulong scope, ulong obj, Utf8 key, ulong value, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_has")]
+    internal static extern Status LocalHas(ulong scope, ulong obj, Utf8 key, [MarshalAs(UnmanagedType.I1)] out bool outHas, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_delete")]
+    internal static extern Status LocalDelete(ulong scope, ulong obj, Utf8 key, [MarshalAs(UnmanagedType.I1)] out bool outDeleted, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_get_index")]
+    internal static extern Status LocalGetIndex(ulong scope, ulong obj, uint index, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_set_index")]
+    internal static extern Status LocalSetIndex(ulong scope, ulong obj, uint index, ulong value, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_keys")]
+    internal static extern Status LocalKeys(ulong scope, ulong obj, out ulong outArray, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_instance_of")]
+    internal static extern Status LocalInstanceOf(ulong scope, ulong value, ulong constructor, [MarshalAs(UnmanagedType.I1)] out bool outResult, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_call")]
+    internal static extern Status LocalCall(ulong scope, ulong function, ulong thisValue, IntPtr args, nuint argc, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_call_0")]
+    internal static extern Status LocalCall0(ulong scope, ulong function, ulong thisValue, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_call_1")]
+    internal static extern Status LocalCall1(ulong scope, ulong function, ulong thisValue, ulong a0, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_call_2")]
+    internal static extern Status LocalCall2(ulong scope, ulong function, ulong thisValue, ulong a0, ulong a1, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_construct")]
+    internal static extern Status LocalConstruct(ulong scope, ulong function, IntPtr args, nuint argc, out ulong outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_bind_local")]
+    internal static extern Status BindLocal(int id, Utf8 name, LocalCallback callback, IntPtr userData, HostFinalize finalize, out ulong function, out ulong exception);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_bind_sync")]
     internal static extern Status BindSync(int id, Utf8 name, SyncStart start, IntPtr userData,
         HostFinalize finalize, ulong timeoutMilliseconds, out ulong function, out ulong exception);

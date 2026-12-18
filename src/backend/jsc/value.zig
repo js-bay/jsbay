@@ -16,20 +16,150 @@ pub const Value = jsc.JSValueRef;
 // Protected, context-owned copies of Function.prototype.apply, TypeError.prototype, DataView.prototype.byteLength's getter, and the TypedArray methods used by copyBuffer. Calling apply with the target function as its object receiver forwards the original JS value of `this`; the TypeError prototype classifies native JSC buffer errors and the DataView getter checks native view state without consulting mutable globals or instance properties.
 const CapturedIntrinsics = struct {
     apply: jsc.JSObjectRef,
+    call: jsc.JSObjectRef,
     type_error_prototype: jsc.JSValueRef,
     data_view_byte_length_getter: jsc.JSObjectRef,
     typed_array_set: jsc.JSObjectRef,
     typed_array_values: jsc.JSObjectRef,
     big_int: jsc.JSObjectRef,
     is_big_int: jsc.JSObjectRef,
+    json_stringify: jsc.JSObjectRef = null,
+    turn_trampoline: jsc.JSObjectRef = null,
+    copy_scratch_ta: jsc.JSObjectRef = null,
+    copy_scratch_ptr: ?[*]const u8 = null,
+    copy_scratch_cap: usize = 0,
+    copy_scratch_busy: bool = false,
 };
 
-var function_apply_by_context = std.AutoHashMap(usize, CapturedIntrinsics).init(std.heap.c_allocator);
+var function_apply_by_context = std.AutoHashMap(usize, *CapturedIntrinsics).init(std.heap.c_allocator);
 var function_apply_mutex: sync.Mutex = .{};
+var intrinsics_epoch = std.atomic.Value(u64).init(1);
+// 0 = unchecked, 1 = verified 64-bit JSC NaN-boxing, 2 = fallback to C API
+var jsc_nanbox_mode = std.atomic.Value(u8).init(0);
+threadlocal var tl_nanbox_mode: u8 = 0;
+
+pub inline fn hasVerifiedNanBox() bool {
+    if (comptime @sizeOf(usize) != 8) return false;
+    const cached = tl_nanbox_mode;
+    if (cached != 0) return cached == 1;
+    const loaded = jsc_nanbox_mode.load(.acquire);
+    if (loaded != 0) {
+        tl_nanbox_mode = loaded;
+        return loaded == 1;
+    }
+    return false;
+}
+
+pub const NANBOX_UNDEFINED: jsc.JSValueRef = @ptrFromInt(0x0000_0000_0000_000a);
+pub const NANBOX_NULL: jsc.JSValueRef = @ptrFromInt(0x0000_0000_0000_0002);
+pub const NANBOX_FALSE: jsc.JSValueRef = @ptrFromInt(0x0000_0000_0000_0006);
+pub const NANBOX_TRUE: jsc.JSValueRef = @ptrFromInt(0x0000_0000_0000_0007);
+pub const NANBOX_NAN: jsc.JSValueRef = @ptrFromInt(0x7ffa_0000_0000_0000);
+
+pub const VerifiedPrimitive = union(enum) {
+    undefined,
+    null_value,
+    boolean: bool,
+    int32: i32,
+    float64: f64,
+};
+
+pub inline fn nanBoxInt32(v: i32) jsc.JSValueRef {
+    return @ptrFromInt(@as(u64, 0xfffe_0000_0000_0000) | @as(u32, @bitCast(v)));
+}
+
+pub inline fn nanBoxDouble(d: f64) jsc.JSValueRef {
+    if (std.math.isNan(d)) return NANBOX_NAN;
+    return @ptrFromInt(@as(u64, @bitCast(d)) +% 0x0002_0000_0000_0000);
+}
+
+pub inline fn decodeVerifiedPrimitive(raw_val: jsc.JSValueRef) ?VerifiedPrimitive {
+    if (comptime @sizeOf(usize) != 8) return null;
+    const bits: u64 = @intFromPtr(raw_val);
+    const hi: u64 = bits >> 48;
+    if (hi == 0xfffe) {
+        return .{ .int32 = @bitCast(@as(u32, @truncate(bits))) };
+    }
+    if (hi != 0) {
+        if (hi < 0xfffe) {
+            const d: f64 = @bitCast(bits -% 0x0002_0000_0000_0000);
+            return .{ .float64 = d };
+        }
+        return .{ .float64 = std.math.nan(f64) };
+    }
+    return switch (bits) {
+        0x000a => .undefined,
+        0x0002 => .null_value,
+        0x0006 => .{ .boolean = false },
+        0x0007 => .{ .boolean = true },
+        else => null,
+    };
+}
+
+pub fn initNanBoxVerification(ctx_ref: jsc.JSContextRef) void {
+    if (comptime @sizeOf(usize) != 8) return;
+    if (jsc_nanbox_mode.load(.acquire) != 0) return;
+    const f_pos: f64 = 1.5;
+    const f_neg_zero: f64 = -0.0;
+    const f_inf: f64 = std.math.inf(f64);
+    const f_nan: f64 = std.math.nan(f64);
+    const ok = jsc.JSValueMakeUndefined(ctx_ref) == NANBOX_UNDEFINED and
+        jsc.JSValueMakeNull(ctx_ref) == NANBOX_NULL and
+        jsc.JSValueMakeBoolean(ctx_ref, false) == NANBOX_FALSE and
+        jsc.JSValueMakeBoolean(ctx_ref, true) == NANBOX_TRUE and
+        jsc.JSValueMakeNumber(ctx_ref, 42.0) == nanBoxInt32(42) and
+        jsc.JSValueMakeNumber(ctx_ref, -1.0) == nanBoxInt32(-1) and
+        jsc.JSValueMakeNumber(ctx_ref, f_pos) == nanBoxDouble(f_pos) and
+        jsc.JSValueMakeNumber(ctx_ref, f_neg_zero) == nanBoxDouble(f_neg_zero) and
+        jsc.JSValueMakeNumber(ctx_ref, f_inf) == nanBoxDouble(f_inf) and
+        jsc.JSValueMakeNumber(ctx_ref, f_nan) == NANBOX_NAN;
+    jsc_nanbox_mode.store(if (ok) 1 else 2, .release);
+}
+
+const IntrinsicsCacheSlot = struct {
+    ctx: usize = 0,
+    entry: ?*CapturedIntrinsics = null,
+};
+
+threadlocal var tl_intrinsics_epoch: u64 = 0;
+threadlocal var tl_intrinsics_slots: [4]IntrinsicsCacheSlot = .{ .{}, .{}, .{}, .{} };
+
+fn lookupIntrinsics(ctx: Context) ?*CapturedIntrinsics {
+    const cur_epoch = intrinsics_epoch.load(.acquire);
+    const key = @intFromPtr(ctx);
+    if (tl_intrinsics_epoch == cur_epoch) {
+        inline for (0..4) |idx| {
+            if (tl_intrinsics_slots[idx].ctx == key) {
+                const hit = tl_intrinsics_slots[idx].entry;
+                if (idx > 0) {
+                    var j: usize = idx;
+                    while (j > 0) : (j -= 1) tl_intrinsics_slots[j] = tl_intrinsics_slots[j - 1];
+                    tl_intrinsics_slots[0] = .{ .ctx = key, .entry = hit };
+                }
+                return hit;
+            }
+        }
+    }
+    function_apply_mutex.lock();
+    defer function_apply_mutex.unlock();
+    const entry = function_apply_by_context.get(key) orelse return null;
+    if (intrinsics_epoch.load(.acquire) == cur_epoch) {
+        if (tl_intrinsics_epoch != cur_epoch) {
+            tl_intrinsics_slots = .{ .{}, .{}, .{}, .{} };
+            tl_intrinsics_epoch = cur_epoch;
+        }
+        tl_intrinsics_slots[3] = tl_intrinsics_slots[2];
+        tl_intrinsics_slots[2] = tl_intrinsics_slots[1];
+        tl_intrinsics_slots[1] = tl_intrinsics_slots[0];
+        tl_intrinsics_slots[0] = .{ .ctx = key, .entry = entry };
+    }
+    return entry;
+}
 
 pub fn captureFunctionApply(ctx: Context) bool {
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
-    const source = common.jsStringFromSlice("[Function.prototype.apply, TypeError.prototype, Object.getOwnPropertyDescriptor(DataView.prototype,'byteLength').get, Uint8Array.prototype.set, Uint8Array.prototype.values, typeof BigInt === 'function' ? BigInt : null, typeof BigInt === 'function' ? function(value){ return typeof value === 'bigint'; } : null]") orelse return false;
+    initNanBoxVerification(ctx_ref);
+    const source = common.jsStringFromSlice("[Function.prototype.apply, TypeError.prototype, Object.getOwnPropertyDescriptor(DataView.prototype,'byteLength').get, Uint8Array.prototype.set, Uint8Array.prototype.values, typeof BigInt === 'function' ? BigInt : null, typeof BigInt === 'function' ? function(value){ return typeof value === 'bigint'; } : null, Function.prototype.call, typeof JSON === 'object' && JSON !== null && typeof JSON.stringify === 'function' ? JSON.stringify : null]") orelse return false;
     defer jsc.JSStringRelease(source);
     var exception: jsc.JSValueRef = null;
     const value = jsc.JSEvaluateScript(ctx_ref, source, null, null, 1, &exception);
@@ -37,128 +167,210 @@ pub fn captureFunctionApply(ctx: Context) bool {
     jsc.JSValueProtect(ctx_ref, value);
     defer jsc.JSValueUnprotect(ctx_ref, value);
     const array: jsc.JSObjectRef = @ptrCast(@constCast(value));
-    const zero = common.jsStringFromSlice("0") orelse return false;
-    defer jsc.JSStringRelease(zero);
-    const one = common.jsStringFromSlice("1") orelse return false;
-    defer jsc.JSStringRelease(one);
-    const two = common.jsStringFromSlice("2") orelse return false;
-    defer jsc.JSStringRelease(two);
-    const three = common.jsStringFromSlice("3") orelse return false;
-    defer jsc.JSStringRelease(three);
-    const four = common.jsStringFromSlice("4") orelse return false;
-    defer jsc.JSStringRelease(four);
-    const five = common.jsStringFromSlice("5") orelse return false;
-    defer jsc.JSStringRelease(five);
-    const six = common.jsStringFromSlice("6") orelse return false;
-    defer jsc.JSStringRelease(six);
-    const apply_value = jsc.JSObjectGetProperty(ctx_ref, array, zero, &exception);
+    const apply_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 0, &exception);
     if (exception != null or apply_value == null or !jsc.JSValueIsObject(ctx_ref, apply_value)) return false;
-    const type_error_prototype = jsc.JSObjectGetProperty(ctx_ref, array, one, &exception);
+    const type_error_prototype = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 1, &exception);
     if (exception != null or type_error_prototype == null or !jsc.JSValueIsObject(ctx_ref, type_error_prototype)) return false;
-    const data_view_byte_length_getter_value = jsc.JSObjectGetProperty(ctx_ref, array, two, &exception);
+    const data_view_byte_length_getter_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 2, &exception);
     if (exception != null or data_view_byte_length_getter_value == null or !jsc.JSValueIsObject(ctx_ref, data_view_byte_length_getter_value)) return false;
-    const typed_array_set_value = jsc.JSObjectGetProperty(ctx_ref, array, three, &exception);
+    const typed_array_set_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 3, &exception);
     if (exception != null or typed_array_set_value == null or !jsc.JSValueIsObject(ctx_ref, typed_array_set_value)) return false;
-    const typed_array_values_value = jsc.JSObjectGetProperty(ctx_ref, array, four, &exception);
+    const typed_array_values_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 4, &exception);
     if (exception != null or typed_array_values_value == null or !jsc.JSValueIsObject(ctx_ref, typed_array_values_value)) return false;
-    const big_int_value = jsc.JSObjectGetProperty(ctx_ref, array, five, &exception);
+    const big_int_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 5, &exception);
     if (exception != null or big_int_value == null) return false;
-    const is_big_int_value = jsc.JSObjectGetProperty(ctx_ref, array, six, &exception);
+    const is_big_int_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 6, &exception);
     if (exception != null or is_big_int_value == null) return false;
+    const call_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 7, &exception);
+    if (exception != null or call_value == null or !jsc.JSValueIsObject(ctx_ref, call_value)) return false;
+    const json_stringify_value = jsc.JSObjectGetPropertyAtIndex(ctx_ref, array, 8, &exception);
+    if (exception != null or json_stringify_value == null) return false;
     const apply: jsc.JSObjectRef = @ptrCast(@constCast(apply_value));
+    const call_intrinsic: jsc.JSObjectRef = @ptrCast(@constCast(call_value));
     const data_view_byte_length_getter: jsc.JSObjectRef = @ptrCast(@constCast(data_view_byte_length_getter_value));
     const typed_array_set: jsc.JSObjectRef = @ptrCast(@constCast(typed_array_set_value));
     const typed_array_values: jsc.JSObjectRef = @ptrCast(@constCast(typed_array_values_value));
     const big_int: jsc.JSObjectRef = if (jsc.JSValueIsObject(ctx_ref, big_int_value)) @ptrCast(@constCast(big_int_value)) else null;
     const is_big_int: jsc.JSObjectRef = if (jsc.JSValueIsObject(ctx_ref, is_big_int_value)) @ptrCast(@constCast(is_big_int_value)) else null;
-    if (!jsc.JSObjectIsFunction(ctx_ref, apply) or !jsc.JSObjectIsFunction(ctx_ref, data_view_byte_length_getter) or !jsc.JSObjectIsFunction(ctx_ref, typed_array_set) or !jsc.JSObjectIsFunction(ctx_ref, typed_array_values) or (big_int != null and !jsc.JSObjectIsFunction(ctx_ref, big_int.?)) or (is_big_int != null and !jsc.JSObjectIsFunction(ctx_ref, is_big_int.?))) return false;
+    const json_stringify: jsc.JSObjectRef = if (jsc.JSValueIsObject(ctx_ref, json_stringify_value)) @ptrCast(@constCast(json_stringify_value)) else null;
+    if (!jsc.JSObjectIsFunction(ctx_ref, apply) or !jsc.JSObjectIsFunction(ctx_ref, call_intrinsic) or !jsc.JSObjectIsFunction(ctx_ref, data_view_byte_length_getter) or !jsc.JSObjectIsFunction(ctx_ref, typed_array_set) or !jsc.JSObjectIsFunction(ctx_ref, typed_array_values) or (big_int != null and !jsc.JSObjectIsFunction(ctx_ref, big_int.?)) or (is_big_int != null and !jsc.JSObjectIsFunction(ctx_ref, is_big_int.?)) or (json_stringify != null and !jsc.JSObjectIsFunction(ctx_ref, json_stringify.?))) return false;
     jsc.JSValueProtect(ctx_ref, apply_value);
+    jsc.JSValueProtect(ctx_ref, call_value);
     jsc.JSValueProtect(ctx_ref, type_error_prototype);
     jsc.JSValueProtect(ctx_ref, data_view_byte_length_getter_value);
     jsc.JSValueProtect(ctx_ref, typed_array_set_value);
     jsc.JSValueProtect(ctx_ref, typed_array_values_value);
     if (big_int != null) jsc.JSValueProtect(ctx_ref, big_int_value);
     if (is_big_int != null) jsc.JSValueProtect(ctx_ref, is_big_int_value);
-    function_apply_mutex.lock();
-    function_apply_by_context.put(@intFromPtr(ctx), .{
-        .apply = apply,
-        .type_error_prototype = type_error_prototype,
-        .data_view_byte_length_getter = data_view_byte_length_getter,
-        .typed_array_set = typed_array_set,
-        .typed_array_values = typed_array_values,
-        .big_int = big_int,
-        .is_big_int = is_big_int,
-    }) catch {
-        function_apply_mutex.unlock();
+    if (json_stringify != null) jsc.JSValueProtect(ctx_ref, json_stringify_value);
+    const box = function_apply_by_context.allocator.create(CapturedIntrinsics) catch {
         jsc.JSValueUnprotect(ctx_ref, apply_value);
+        jsc.JSValueUnprotect(ctx_ref, call_value);
         jsc.JSValueUnprotect(ctx_ref, type_error_prototype);
         jsc.JSValueUnprotect(ctx_ref, data_view_byte_length_getter_value);
         jsc.JSValueUnprotect(ctx_ref, typed_array_set_value);
         jsc.JSValueUnprotect(ctx_ref, typed_array_values_value);
         if (big_int != null) jsc.JSValueUnprotect(ctx_ref, big_int_value);
         if (is_big_int != null) jsc.JSValueUnprotect(ctx_ref, is_big_int_value);
+        if (json_stringify != null) jsc.JSValueUnprotect(ctx_ref, json_stringify_value);
         return false;
     };
+    box.* = .{
+        .apply = apply,
+        .call = call_intrinsic,
+        .type_error_prototype = type_error_prototype,
+        .data_view_byte_length_getter = data_view_byte_length_getter,
+        .typed_array_set = typed_array_set,
+        .typed_array_values = typed_array_values,
+        .big_int = big_int,
+        .is_big_int = is_big_int,
+        .json_stringify = json_stringify,
+    };
+    function_apply_mutex.lock();
+    function_apply_by_context.put(@intFromPtr(ctx), box) catch {
+        function_apply_mutex.unlock();
+        function_apply_by_context.allocator.destroy(box);
+        jsc.JSValueUnprotect(ctx_ref, apply_value);
+        jsc.JSValueUnprotect(ctx_ref, call_value);
+        jsc.JSValueUnprotect(ctx_ref, type_error_prototype);
+        jsc.JSValueUnprotect(ctx_ref, data_view_byte_length_getter_value);
+        jsc.JSValueUnprotect(ctx_ref, typed_array_set_value);
+        jsc.JSValueUnprotect(ctx_ref, typed_array_values_value);
+        if (big_int != null) jsc.JSValueUnprotect(ctx_ref, big_int_value);
+        if (is_big_int != null) jsc.JSValueUnprotect(ctx_ref, is_big_int_value);
+        if (json_stringify != null) jsc.JSValueUnprotect(ctx_ref, json_stringify_value);
+        return false;
+    };
+    _ = intrinsics_epoch.fetchAdd(1, .seq_cst);
     function_apply_mutex.unlock();
     return true;
 }
 pub fn releaseFunctionApply(ctx: Context) void {
     function_apply_mutex.lock();
+    _ = intrinsics_epoch.fetchAdd(1, .seq_cst);
     const apply = function_apply_by_context.fetchRemove(@intFromPtr(ctx));
     function_apply_mutex.unlock();
     if (apply) |entry| {
-        jsc.JSValueUnprotect(@ptrCast(ctx), entry.value.apply);
-        jsc.JSValueUnprotect(@ptrCast(ctx), entry.value.type_error_prototype);
-        jsc.JSValueUnprotect(@ptrCast(ctx), entry.value.data_view_byte_length_getter);
-        jsc.JSValueUnprotect(@ptrCast(ctx), entry.value.typed_array_set);
-        jsc.JSValueUnprotect(@ptrCast(ctx), entry.value.typed_array_values);
-        if (entry.value.big_int != null) jsc.JSValueUnprotect(@ptrCast(ctx), entry.value.big_int);
-        if (entry.value.is_big_int != null) jsc.JSValueUnprotect(@ptrCast(ctx), entry.value.is_big_int);
+        const box = entry.value;
+        jsc.JSValueUnprotect(@ptrCast(ctx), box.apply);
+        jsc.JSValueUnprotect(@ptrCast(ctx), box.call);
+        jsc.JSValueUnprotect(@ptrCast(ctx), box.type_error_prototype);
+        jsc.JSValueUnprotect(@ptrCast(ctx), box.data_view_byte_length_getter);
+        jsc.JSValueUnprotect(@ptrCast(ctx), box.typed_array_set);
+        jsc.JSValueUnprotect(@ptrCast(ctx), box.typed_array_values);
+        if (box.big_int != null) jsc.JSValueUnprotect(@ptrCast(ctx), box.big_int);
+        if (box.is_big_int != null) jsc.JSValueUnprotect(@ptrCast(ctx), box.is_big_int);
+        if (box.json_stringify != null) jsc.JSValueUnprotect(@ptrCast(ctx), box.json_stringify);
+        if (box.turn_trampoline != null) jsc.JSValueUnprotect(@ptrCast(ctx), box.turn_trampoline);
+        if (box.copy_scratch_ta != null) jsc.JSValueUnprotect(@ptrCast(ctx), box.copy_scratch_ta);
+        function_apply_by_context.allocator.destroy(box);
     }
 }
 
-pub fn functionApply(ctx: Context) ?jsc.JSObjectRef {
+pub fn getOrCreateTurnTrampoline(ctx: Context, callback: jsc.JSObjectCallAsFunctionCallback) ?jsc.JSObjectRef {
+    if (lookupIntrinsics(ctx)) |entry| {
+        if (@atomicLoad(jsc.JSObjectRef, &entry.turn_trampoline, .acquire)) |tr| return tr;
+    }
+    const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
+    const fn_obj = jsc.JSObjectMakeFunctionWithCallback(ctx_ref, null, callback) orelse return null;
+    jsc.JSValueProtect(ctx_ref, fn_obj);
     function_apply_mutex.lock();
-    defer function_apply_mutex.unlock();
-    return if (function_apply_by_context.get(@intFromPtr(ctx))) |entry| entry.apply else null;
+    if (function_apply_by_context.get(@intFromPtr(ctx))) |box| {
+        if (box.turn_trampoline != null) {
+            const existing = box.turn_trampoline;
+            function_apply_mutex.unlock();
+            jsc.JSValueUnprotect(ctx_ref, fn_obj);
+            return existing;
+        }
+        @atomicStore(jsc.JSObjectRef, &box.turn_trampoline, fn_obj, .release);
+        function_apply_mutex.unlock();
+        return fn_obj;
+    }
+    function_apply_mutex.unlock();
+    jsc.JSValueUnprotect(ctx_ref, fn_obj);
+    return null;
+}
+
+pub const CopyScratchLease = struct {
+    set_fn: jsc.JSObjectRef,
+    dest_ta: jsc.JSObjectRef,
+    dest_ptr: [*]const u8,
+    box: *CapturedIntrinsics,
+
+    pub fn release(self: CopyScratchLease) void {
+        self.box.copy_scratch_busy = false;
+    }
+};
+
+/// Acquire a per-context scratch Uint8Array so copyBufferInto avoids allocating/protecting a destination TypedArray per call while leaving the source ArrayBuffer unlocked and transferable.
+pub fn acquireCopyScratch(ctx: Context, needed_len: usize) ?CopyScratchLease {
+    if (needed_len == 0 or needed_len > 64 * 1024) return null;
+    const box = lookupIntrinsics(ctx) orelse return null;
+    if (box.copy_scratch_busy) return null;
+    const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
+    if (box.copy_scratch_ta == null or box.copy_scratch_ptr == null or box.copy_scratch_cap < needed_len) {
+        const target_cap: usize = @max(@as(usize, 4096), std.math.ceilPowerOfTwo(usize, needed_len) catch 64 * 1024);
+        var exc: jsc.JSValueRef = null;
+        const ta = jsc.JSObjectMakeTypedArray(ctx_ref, @intCast(jsc.kJSTypedArrayTypeUint8Array), target_cap, &exc);
+        if (ta == null or exc != null) return null;
+        jsc.JSValueProtect(ctx_ref, ta);
+        exc = null;
+        const raw_ptr = jsc.JSObjectGetTypedArrayBytesPtr(ctx_ref, ta, &exc);
+        if (exc != null or raw_ptr == null) {
+            jsc.JSValueUnprotect(ctx_ref, ta);
+            return null;
+        }
+        if (box.copy_scratch_ta != null) jsc.JSValueUnprotect(ctx_ref, box.copy_scratch_ta);
+        box.copy_scratch_ta = ta;
+        box.copy_scratch_ptr = @ptrCast(raw_ptr.?);
+        box.copy_scratch_cap = target_cap;
+    }
+    box.copy_scratch_busy = true;
+    return .{
+        .set_fn = box.typed_array_set,
+        .dest_ta = box.copy_scratch_ta,
+        .dest_ptr = box.copy_scratch_ptr.?,
+        .box = box,
+    };
+}
+
+pub fn functionApply(ctx: Context) ?jsc.JSObjectRef {
+    return if (lookupIntrinsics(ctx)) |entry| entry.apply else null;
+}
+
+pub fn functionCall(ctx: Context) ?jsc.JSObjectRef {
+    return if (lookupIntrinsics(ctx)) |entry| entry.call else null;
 }
 
 pub fn typeErrorPrototype(ctx: Context) ?jsc.JSValueRef {
-    function_apply_mutex.lock();
-    defer function_apply_mutex.unlock();
-    return if (function_apply_by_context.get(@intFromPtr(ctx))) |entry| entry.type_error_prototype else null;
+    return if (lookupIntrinsics(ctx)) |entry| entry.type_error_prototype else null;
 }
 
 pub fn dataViewByteLengthGetter(ctx: Context) ?jsc.JSObjectRef {
-    function_apply_mutex.lock();
-    defer function_apply_mutex.unlock();
-    return if (function_apply_by_context.get(@intFromPtr(ctx))) |entry| entry.data_view_byte_length_getter else null;
+    return if (lookupIntrinsics(ctx)) |entry| entry.data_view_byte_length_getter else null;
 }
 
 pub fn typedArraySet(ctx: Context) ?jsc.JSObjectRef {
-    function_apply_mutex.lock();
-    defer function_apply_mutex.unlock();
-    return if (function_apply_by_context.get(@intFromPtr(ctx))) |entry| entry.typed_array_set else null;
+    return if (lookupIntrinsics(ctx)) |entry| entry.typed_array_set else null;
 }
 
 pub fn typedArrayValues(ctx: Context) ?jsc.JSObjectRef {
-    function_apply_mutex.lock();
-    defer function_apply_mutex.unlock();
-    return if (function_apply_by_context.get(@intFromPtr(ctx))) |entry| entry.typed_array_values else null;
+    return if (lookupIntrinsics(ctx)) |entry| entry.typed_array_values else null;
 }
 
 pub fn bigIntConstructor(ctx: Context) ?jsc.JSObjectRef {
-    function_apply_mutex.lock();
-    defer function_apply_mutex.unlock();
-    const entry = function_apply_by_context.get(@intFromPtr(ctx)) orelse return null;
+    const entry = lookupIntrinsics(ctx) orelse return null;
     return entry.big_int orelse return null;
 }
 
 pub fn isBigIntFunction(ctx: Context) ?jsc.JSObjectRef {
-    function_apply_mutex.lock();
-    defer function_apply_mutex.unlock();
-    const entry = function_apply_by_context.get(@intFromPtr(ctx)) orelse return null;
+    const entry = lookupIntrinsics(ctx) orelse return null;
     return entry.is_big_int orelse return null;
+}
+
+pub fn jsonStringifyFn(ctx: Context) ?jsc.JSObjectRef {
+    const entry = lookupIntrinsics(ctx) orelse return null;
+    return entry.json_stringify orelse return null;
 }
 
 test {
@@ -543,6 +755,14 @@ pub fn getTypedArrayBytesVal(ctx: Context, val: Value) ?TypedArrayBytes {
 }
 
 pub fn newArrayBufferCopyVal(ctx: Context, data: []const u8) Value {
+    return newArrayBufferCopyImpl(ctx, data, true);
+}
+
+pub fn newArrayBufferUnprotectedVal(ctx: Context, data: []const u8) Value {
+    return newArrayBufferCopyImpl(ctx, data, false);
+}
+
+fn newArrayBufferCopyImpl(ctx: Context, data: []const u8, comptime protect: bool) Value {
     // JSC has no direct AB-copy API; copy into C-allocator and use NoCopy with a deallocator that c_allocator-frees on GC.
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     if (data.len == 0) {
@@ -554,7 +774,7 @@ pub fn newArrayBufferCopyVal(ctx: Context, data: []const u8) Value {
         exc = null;
         const result = jsc.JSObjectGetTypedArrayBuffer(ctx_ref, view, &exc);
         if (exc != null or result == null) return null;
-        jsc.JSValueProtect(ctx_ref, result);
+        if (protect) jsc.JSValueProtect(ctx_ref, result);
         return result;
     }
     // Use raw malloc so the deallocator can call free() directly. The documented contract of JSObjectMakeArrayBufferWithBytesNoCopy guarantees the deallocator runs even on exception.
@@ -574,7 +794,7 @@ pub fn newArrayBufferCopyVal(ctx: Context, data: []const u8) Value {
         // deallocator is guaranteed to have been called on exception, per header docs.
         return null;
     }
-    jsc.JSValueProtect(ctx_ref, result);
+    if (protect) jsc.JSValueProtect(ctx_ref, result);
     return result;
 }
 

@@ -189,3 +189,261 @@ void JS_WalkHeapGraph(JSRuntime *rt, JSHeapGraphNodeVisitor *visit_node,
     }
 #endif
 }
+
+/* Allocate a pure 7-bit ASCII JSString directly once the caller already validated ASCII. */
+JSValue jsbay_qjs_new_ascii_string(JSContext *ctx, const char *ptr, size_t len)
+{
+    if (len == 0 || len > JS_STRING_LEN_MAX)
+        return JS_NewStringLen(ctx, ptr, len);
+    return js_new_string8_len(ctx, ptr, (int)len);
+}
+
+/* Copy a contiguous 7-bit ASCII JSString directly without allocating a temporary JSString or JS_ToCStringLen buffer. Returns 0 on copy, 2 when buffer is too small (with *out_len set), or -1 to delegate non-ASCII, wide, or non-string values. */
+int jsbay_qjs_copy_utf8_into(JSValueConst val, uint8_t *dst, size_t cap, size_t *out_len)
+{
+    JSString *s;
+    const uint8_t *src;
+    size_t len, i = 0;
+    uint64_t high_mask = 0x8080808080808080ULL;
+    uint64_t word;
+
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return -1;
+    s = (JSString *)JS_VALUE_GET_PTR(val);
+    if (!s || s->is_wide_char)
+        return -1;
+#ifdef JS_EXTERN
+    src = str8(s);
+#else
+    src = s->u.str8;
+#endif
+    len = (size_t)s->len;
+    while (i + 8 <= len) {
+        memcpy(&word, src + i, 8);
+        if ((word & high_mask) != 0)
+            return -1;
+        i += 8;
+    }
+    while (i < len) {
+        if ((src[i] & 0x80U) != 0)
+            return -1;
+        i++;
+    }
+    *out_len = len;
+    if (!dst || cap < len)
+        return 2;
+    if (len > 0)
+        memcpy(dst, src, len);
+    return 0;
+}
+
+int jsbay_qjs_try_release_non_final(JSValue val)
+{
+    if (!JS_VALUE_HAS_REF_COUNT(val))
+        return 1;
+    if (js_rc(JS_VALUE_GET_PTR(val))->ref_count > 1) {
+        js_rc(JS_VALUE_GET_PTR(val))->ref_count--;
+        return 1;
+    }
+    return 0;
+}
+
+enum {
+    JSBAY_QJS_BUF_NOT_BUFFER = 0,
+    JSBAY_QJS_BUF_LIVE = 1,
+    JSBAY_QJS_BUF_DETACHED = 2,
+    JSBAY_QJS_BUF_OOB = 3
+};
+
+static inline int jsbay_qjs_read_ab(JSObject *p, uint8_t **out_ptr, size_t *out_len)
+{
+    JSArrayBuffer *abuf = p->u.array_buffer;
+    if (!abuf || abuf->detached) {
+        *out_ptr = NULL;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_DETACHED;
+    }
+    *out_len = (size_t)abuf->byte_length;
+    *out_ptr = abuf->data;
+    return JSBAY_QJS_BUF_LIVE;
+}
+
+static inline int jsbay_qjs_read_ta(JSObject *p, uint8_t **out_ptr, size_t *out_len,
+                                    size_t *out_bpe, int *out_kind)
+{
+    JSTypedArray *ta = p->u.typed_array;
+    JSArrayBuffer *abuf;
+    uint32_t size_log2;
+    size_t len, ab_len, off;
+
+    if (!ta || !ta->buffer) {
+        *out_ptr = NULL;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_OOB;
+    }
+    abuf = ta->buffer->u.array_buffer;
+    if (!abuf || abuf->detached) {
+        *out_ptr = NULL;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_DETACHED;
+    }
+    if (typed_array_is_oob(p)) {
+        *out_ptr = NULL;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_OOB;
+    }
+    size_log2 = typed_array_size_log2(p->class_id);
+    len = ((size_t)p->u.array.count) << size_log2;
+    off = (size_t)ta->offset;
+    ab_len = (size_t)abuf->byte_length;
+    if (off > ab_len || len > ab_len - off) {
+        *out_ptr = NULL;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_OOB;
+    }
+    *out_len = len;
+    *out_ptr = abuf->data ? (abuf->data + off) : NULL;
+    if (out_bpe)
+        *out_bpe = ((size_t)1) << size_log2;
+    if (out_kind)
+        *out_kind = (int)(p->class_id - JS_CLASS_UINT8C_ARRAY);
+    return JSBAY_QJS_BUF_LIVE;
+}
+
+static inline int jsbay_qjs_dataview_is_oob(const JSArrayBuffer *abuf, const JSTypedArray *ta)
+{
+    int64_t len = abuf->byte_length;
+    if (abuf->detached)
+        return 1;
+    if ((int64_t)ta->offset > len)
+        return 1;
+    if (ta->track_rab)
+        return 0;
+    return (int64_t)ta->offset + (int64_t)ta->length > len;
+}
+
+static inline int jsbay_qjs_read_dv(JSObject *p, uint8_t **out_ab_ptr, size_t *out_ab_len,
+                                    size_t *out_off, size_t *out_len)
+{
+    JSTypedArray *ta = p->u.typed_array;
+    JSArrayBuffer *abuf;
+    size_t ab_len, off, len;
+
+    if (!ta || !ta->buffer) {
+        *out_ab_ptr = NULL;
+        *out_ab_len = 0;
+        *out_off = 0;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_OOB;
+    }
+    abuf = ta->buffer->u.array_buffer;
+    if (!abuf || abuf->detached) {
+        *out_ab_ptr = NULL;
+        *out_ab_len = 0;
+        *out_off = 0;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_DETACHED;
+    }
+    if (jsbay_qjs_dataview_is_oob(abuf, ta)) {
+        *out_ab_ptr = NULL;
+        *out_ab_len = 0;
+        *out_off = 0;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_OOB;
+    }
+    ab_len = (size_t)abuf->byte_length;
+    off = (size_t)ta->offset;
+    len = ta->track_rab ? (ab_len - off) : (size_t)ta->length;
+    if (off > ab_len || len > ab_len - off) {
+        *out_ab_ptr = NULL;
+        *out_ab_len = 0;
+        *out_off = 0;
+        *out_len = 0;
+        return JSBAY_QJS_BUF_OOB;
+    }
+    *out_ab_ptr = abuf->data;
+    *out_ab_len = ab_len;
+    *out_off = off;
+    *out_len = len;
+    return JSBAY_QJS_BUF_LIVE;
+}
+
+int jsbay_qjs_buffer_window(JSValueConst val, uint8_t **out_ptr, size_t *out_len)
+{
+    JSObject *p;
+    uint16_t cid;
+
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
+        return JSBAY_QJS_BUF_NOT_BUFFER;
+    p = JS_VALUE_GET_OBJ(val);
+    cid = p->class_id;
+    if (cid == JS_CLASS_ARRAY_BUFFER || cid == JS_CLASS_SHARED_ARRAY_BUFFER)
+        return jsbay_qjs_read_ab(p, out_ptr, out_len);
+    if (cid >= JS_CLASS_UINT8C_ARRAY && cid <= JS_CLASS_FLOAT64_ARRAY)
+        return jsbay_qjs_read_ta(p, out_ptr, out_len, NULL, NULL);
+    if (cid == JS_CLASS_DATAVIEW) {
+        uint8_t *ab_ptr = NULL;
+        size_t ab_len = 0, off = 0, len = 0;
+        int st = jsbay_qjs_read_dv(p, &ab_ptr, &ab_len, &off, &len);
+        if (st == JSBAY_QJS_BUF_LIVE) {
+            *out_ptr = ab_ptr ? (ab_ptr + off) : NULL;
+            *out_len = len;
+        }
+        return st;
+    }
+    return JSBAY_QJS_BUF_NOT_BUFFER;
+}
+
+int jsbay_qjs_ab_slice(JSValueConst val, uint8_t **out_ptr, size_t *out_len)
+{
+    JSObject *p;
+    uint16_t cid;
+
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
+        return JSBAY_QJS_BUF_NOT_BUFFER;
+    p = JS_VALUE_GET_OBJ(val);
+    cid = p->class_id;
+    if (cid == JS_CLASS_ARRAY_BUFFER || cid == JS_CLASS_SHARED_ARRAY_BUFFER)
+        return jsbay_qjs_read_ab(p, out_ptr, out_len);
+    return JSBAY_QJS_BUF_NOT_BUFFER;
+}
+
+int jsbay_qjs_ta_slice(JSValueConst val, uint8_t **out_ptr, size_t *out_len,
+                       size_t *out_bpe, int *out_kind)
+{
+    JSObject *p;
+    uint16_t cid;
+
+    *out_ptr = NULL;
+    *out_len = 0;
+    *out_bpe = 0;
+    *out_kind = -1;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
+        return JSBAY_QJS_BUF_NOT_BUFFER;
+    p = JS_VALUE_GET_OBJ(val);
+    cid = p->class_id;
+    if (cid >= JS_CLASS_UINT8C_ARRAY && cid <= JS_CLASS_FLOAT64_ARRAY)
+        return jsbay_qjs_read_ta(p, out_ptr, out_len, out_bpe, out_kind);
+    return JSBAY_QJS_BUF_NOT_BUFFER;
+}
+
+int jsbay_qjs_dv_info(JSValueConst val, uint8_t **out_ab_ptr, size_t *out_ab_len,
+                      size_t *out_off, size_t *out_len)
+{
+    JSObject *p;
+
+    *out_ab_ptr = NULL;
+    *out_ab_len = 0;
+    *out_off = 0;
+    *out_len = 0;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
+        return JSBAY_QJS_BUF_NOT_BUFFER;
+    p = JS_VALUE_GET_OBJ(val);
+    if (p->class_id == JS_CLASS_DATAVIEW)
+        return jsbay_qjs_read_dv(p, out_ab_ptr, out_ab_len, out_off, out_len);
+    return JSBAY_QJS_BUF_NOT_BUFFER;
+}

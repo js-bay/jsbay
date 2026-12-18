@@ -414,6 +414,54 @@ try {
   expect(blockingCalls === 1, 'blocking loop automatically executes its timer')
   native.close(blockingEngine)
 
+  const turnEngine = native.create(1007)
+  const kX = native.createKey(turnEngine, 'x')
+  const kY = native.createKey(turnEngine, 'y')
+  const kOk = native.createKey(turnEngine, 'ok')
+  const kAddTouch = native.createKey(turnEngine, 'addTouch')
+  release(native.evaluate(turnEngine, 'globalThis.addTouch = function(e) { return e.x + e.y + (e.ok ? 1 : 0); };', 'turn.js'))
+  release(native.bindLocal(turnEngine, 'localInc', (scope, _self, nSlot) => scope.number(scope.toNumber(nSlot) + 10)))
+  let escapedScope = null
+  let escapedSlot = -1
+  let retained = null
+  const turnTotal = native.withTurn(turnEngine, scope => {
+    escapedScope = scope
+    const g = scope.global()
+    const obj = scope.newObject()
+    escapedSlot = obj
+    scope.setKeyNumber(obj, kX, 12.5)
+    scope.setKeyNumber(obj, kY, 7.5)
+    scope.setKeyBool(obj, kOk, true)
+    const callKeyRes = scope.callKey(g, kAddTouch, obj)
+    expect(scope.toNumber(callKeyRes) === 21, 'callKey computes touch sum')
+    const mark = scope.mark()
+    const tmp = scope.newObject()
+    expect(tmp > 0, 'temp slot allocated')
+    scope.rewind(mark)
+    expectStatus(() => scope.getKey(tmp, kX), Status.STALE_VALUE, 'rewind invalidates temp slot')
+    const reused = scope.newObject()
+    expect(reused !== tmp, 'slot epoch advances after rewind before slot reuse')
+    expectStatus(() => scope.getKey(tmp, kX), Status.STALE_VALUE, 'reused slot still rejects pre-rewind handle')
+    const incFn = scope.get(g, 'localInc')
+    const incSlot = scope.call1(incFn, scope.undefined, callKeyRes)
+    retained = scope.retainValue(obj)
+    return scope.toNumber(incSlot)
+  })
+  expect(turnTotal === 31, 'withTurn + bindLocal + PropertyKey returned 31')
+  expect(native.toNumber(native.get(retained, 'x')) === 12.5, 'retainValue survives turn exit')
+  release(retained)
+  expectStatus(() => escapedScope.global(), Status.STALE_VALUE, 'escaped TurnScope rejected outside turn')
+  native.withTurn(turnEngine, scope => {
+    expectStatus(() => scope.getKey(escapedSlot, kX), Status.STALE_VALUE, 'slot from prior turn rejected as stale')
+  })
+  native.releaseKey(turnEngine, kX)
+  native.withTurn(turnEngine, scope => {
+    const o = scope.newObject()
+    expectStatus(() => scope.getKey(o, kX), Status.STALE_VALUE, 'released PropertyKey rejected as stale')
+  })
+  native.close(turnEngine)
+  expectStatus(() => escapedScope.global(), Status.INSTANCE_NOT_FOUND, 'escaped TurnScope after close reports InstanceNotFound')
+
   const stale = native.newNumber(engine, 9)
   native.close(engine)
   expectStatus(() => native.toNumber(stale), Status.STALE_VALUE, 'destroy invalidates existing Value')

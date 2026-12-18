@@ -25,12 +25,48 @@ fn createPromise(id: i32) !struct { request: u64, promise: u64 } {
 }
 
 fn installPromise(id: i32, promise: u64, name: []const u8) !void {
-    var global: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_set(global, .{ .data = name.ptr, .len = name.len }, promise, &exception));
-    try testing.expectEqual(@as(u64, 0), exception);
+    const Ctx = struct {
+        promise: u64,
+        name: []const u8,
+        status: c_int = 0,
+        exception: u64 = 0,
+        fn turn(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var global: u64 = 0;
+            var local_promise: u64 = 0;
+            self.status = c_api.jsbay_local_global(scope, &global);
+            if (self.status != 0) return 0;
+            self.status = c_api.jsbay_local_import(scope, self.promise, &local_promise);
+            if (self.status != 0) return 0;
+            self.status = c_api.jsbay_local_set(scope, global, .{ .data = self.name.ptr, .len = self.name.len }, local_promise, &self.exception);
+            return 0;
+        }
+    };
+    var ctx = Ctx{ .promise = promise, .name = name };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Ctx.turn, &ctx));
+    try testing.expectEqual(@as(c_int, 0), ctx.status);
+    try testing.expectEqual(@as(u64, 0), ctx.exception);
+}
+
+fn newUtf8Value(id: i32, text: []const u8) !u64 {
+    const Ctx = struct {
+        text: []const u8,
+        out: u64 = 0,
+        status: c_int = 0,
+        fn turn(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            self.status = c_api.jsbay_local_new_string(scope, .{ .data = self.text.ptr, .len = self.text.len }, &lv);
+            if (self.status == 0) {
+                self.status = c_api.jsbay_local_retain(scope, lv, &self.out);
+            }
+            return 0;
+        }
+    };
+    var ctx = Ctx{ .text = text };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Ctx.turn, &ctx));
+    try testing.expectEqual(@as(c_int, 0), ctx.status);
+    return ctx.out;
 }
 
 fn advance(id: i32) void {
@@ -133,16 +169,19 @@ test "async promise: cancellation rejects once and a nested reaction may destroy
     _ = c_api.jsbay_value_release(created.promise);
     try helpers.evalOk(id, "globalThis.cancelMessage=''; asyncCancel.catch(error=>{cancelMessage=error.message; return 1;}).then(()=>globalThis.__nestedAsyncClose__());");
     const Close = struct {
-        fn callback(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
-            c_api.jsbay_engine_destroy(instance_id);
+        id: i32,
+        fn callback(_: u64, raw: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            c_api.jsbay_engine_destroy(self.id);
             out_value.* = 0;
             return 0;
         }
     };
+    var close = Close{ .id = id };
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "__nestedAsyncClose__";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = name.ptr, .len = name.len }, Close.callback, null, null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, Close.callback, &close, null, &function, &exception));
     _ = c_api.jsbay_value_release(function);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_cancel(created.request));
     advance(id);
@@ -373,8 +412,7 @@ test "async promise: owner settle accepts only a value owned by the same instanc
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(other_id, .{ .data = source.ptr, .len = source.len }, .{ .data = "<foreign>".ptr, .len = 9 }, null, &foreign, &exception));
     defer _ = c_api.jsbay_value_release(foreign);
     try testing.expectEqual(@as(c_int, 2), c_api.jsbay_promise_settle(created.request, 0, foreign));
-    var local: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_string(id, .{ .data = "local".ptr, .len = 5 }, &local));
+    const local = try newUtf8Value(id, "local");
     defer _ = c_api.jsbay_value_release(local);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_promise_settle(created.request, 0, local));
     try helpers.expectEvalEquals(id, "ownerValue", "local");
@@ -386,8 +424,7 @@ test "async promise: owner settle rejects a non-owner thread without consuming t
     defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
-    var value: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_string(id, .{ .data = "owner".ptr, .len = 5 }, &value));
+    const value = try newUtf8Value(id, "owner");
     defer _ = c_api.jsbay_value_release(value);
     const Worker = struct {
         request: u64,
@@ -411,20 +448,22 @@ test "async promise: direct owner settlement survives a reaction that destroys t
     try installPromise(id, created.promise, "directSettle");
     _ = c_api.jsbay_value_release(created.promise);
     const Close = struct {
-        fn callback(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
-            c_api.jsbay_engine_destroy(instance_id);
+        id: i32,
+        fn callback(_: u64, raw: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            c_api.jsbay_engine_destroy(self.id);
             out_value.* = 0;
             return 0;
         }
     };
+    var close = Close{ .id = id };
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "directSettleClose";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = name.ptr, .len = name.len }, Close.callback, null, null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, Close.callback, &close, null, &function, &exception));
     _ = c_api.jsbay_value_release(function);
     try helpers.evalOk(id, "directSettle.then(()=>directSettleClose());");
-    var value: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_string(id, .{ .data = "value".ptr, .len = 5 }, &value));
+    const value = try newUtf8Value(id, "value");
     defer _ = c_api.jsbay_value_release(value);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_promise_settle(created.request, 0, value));
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
@@ -476,7 +515,7 @@ test "async promise: generation cancellation drops queued work without entering 
     try installPromise(id, created.promise, "asyncGeneration");
     _ = c_api.jsbay_value_release(created.promise);
     const SideEffect = struct {
-        fn callback(_: i32, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
+        fn callback(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
             const calls: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
             calls.* += 1;
             out_value.* = 0;
@@ -487,7 +526,7 @@ test "async promise: generation cancellation drops queued work without entering 
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "generationSideEffect";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = name.ptr, .len = name.len }, SideEffect.callback, @ptrCast(&calls), null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, SideEffect.callback, @ptrCast(&calls), null, &function, &exception));
     _ = c_api.jsbay_value_release(function);
     try helpers.evalOk(id, "asyncGeneration.then(()=>generationSideEffect());");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "queued".ptr, .len = 6 }));
@@ -511,7 +550,7 @@ test "async promise: shutdown deadline rejects late completion without entering 
     try installPromise(id, created.promise, "shutdownDeadline");
     _ = c_api.jsbay_value_release(created.promise);
     const SideEffect = struct {
-        fn callback(_: i32, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
+        fn callback(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
             const calls: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
             calls.* += 1;
             out_value.* = 0;
@@ -522,7 +561,7 @@ test "async promise: shutdown deadline rejects late completion without entering 
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "shutdownDeadlineSideEffect";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = name.ptr, .len = name.len }, SideEffect.callback, @ptrCast(&calls), null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, SideEffect.callback, @ptrCast(&calls), null, &function, &exception));
     _ = c_api.jsbay_value_release(function);
     try helpers.evalOk(id, "shutdownDeadline.then(()=>shutdownDeadlineSideEffect());");
     try testing.expect(c_api.jsbay_engine_begin_shutdown(id, snapshot.generation, 2));

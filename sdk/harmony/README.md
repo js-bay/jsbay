@@ -4,7 +4,7 @@ Create each `Engine` on one ArkTS Worker and call all its `Engine` and `Value` m
 
 When consuming the packaged bytecode HAR, set `app.products[].runtimeOS` to `HarmonyOS` and enable `app.buildModeSet[].buildOption.strictMode.useNormalizedOHMUrl` in the consumer app's `build-profile.json5`. Hvigor requires normalized OHM URLs for projects that depend on a bytecode HAR; see [Huawei's HAR build guidance](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-hvigor-build-har/). The fixture at `tests/harmony-sdk/fixture/build-profile.json5` shows the required settings.
 
-Close owned values explicitly. Callback values are borrowed and remain valid only for the callback; call `retain()` inside the callback before it returns to keep a value afterward. Create engines with `Engine.create(instanceId)`; the `Engine` and `Value` constructors are private.
+Close owned values explicitly. Callback values are borrowed and remain valid only for the callback; call `retain()` inside the callback before it returns to keep a value afterward. Create engines with `Engine.create(instanceId)`; the `Engine` and `Value` constructors are private. Internally, the native N-API bridge runs `Engine`, `Value`, and callback operations inside `jsbay_engine_with_turn` and `jsbay_engine_bind_local` scopes without exposing a separate ArkTS `TurnScope` class.
 
 ## Install from OHPM
 

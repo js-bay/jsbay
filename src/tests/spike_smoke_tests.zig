@@ -97,19 +97,21 @@ fn bindFin(ptr: ?*anyopaque) callconv(.c) void {
     g_bind_fin_count += 1;
 }
 
-fn bindReturn42(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+fn bindReturn42(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_exception.* = 0;
-    return c_api.jsbay_value_new_number(instance_id, 42, out_value);
+    out_value.* = 0xFFF8000000000000 | @as(u64, 42);
+    return 0;
 }
 
-fn bindIncCounter(instance_id: i32, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+fn bindIncCounter(_: u64, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_exception.* = 0;
     const counter: *i32 = @ptrCast(@alignCast(data orelse {
         out_value.* = 0;
         return 2;
     }));
     counter.* += 1;
-    return c_api.jsbay_value_new_number(instance_id, @floatFromInt(counter.*), out_value);
+    out_value.* = 0xFFF8000000000000 | @as(u64, @as(u32, @bitCast(counter.*)));
+    return 0;
 }
 
 test "spike smoke: public bind finalize on teardown" {
@@ -120,7 +122,7 @@ test "spike smoke: public bind finalize on teardown" {
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "spikeBindFin";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(
         id,
         .{ .data = name.ptr, .len = name.len },
         bindReturn42,
@@ -143,7 +145,7 @@ test "spike smoke: public bind callable returns 42" {
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "nh";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(
         id,
         .{ .data = name.ptr, .len = name.len },
         bindReturn42,
@@ -171,7 +173,7 @@ test "spike smoke: public bind mutates userdata counter" {
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "inc";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(
         id,
         .{ .data = name.ptr, .len = name.len },
         bindIncCounter,

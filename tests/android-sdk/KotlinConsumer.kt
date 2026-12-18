@@ -9,6 +9,7 @@ import io.jsbay.Status
 import io.jsbay.SubmissionResult
 import io.jsbay.SubmissionStatus
 import io.jsbay.SyncCompletion
+import io.jsbay.TurnScope
 import io.jsbay.Value
 import io.jsbay.ValueKind
 import java.io.File
@@ -841,5 +842,46 @@ private fun runKotlinDedicatedThreadParityTests() {
     ) { "Kotlin dedicated lifecycle closed" }
     check(directInvokeDedicated.isClosed && !directInvokeDedicated.isClosing) {
         "Kotlin dedicated closed isClosed/isClosing"
+    }
+
+    Engine(7111).use { turnEngine ->
+        lateinit var escapedScope: TurnScope
+        turnEngine.createKey("sum").use { sumKey ->
+            turnEngine
+                .bindLocal("sumLocal") { scope, _, args ->
+                    var acc = 0.0
+                    for (a in args) acc += scope.numberValue(a)
+                    TurnScope.number(acc)
+                }.use { fn ->
+                    val retainedObj =
+                        turnEngine.withTurn { scope ->
+                            escapedScope = scope
+                            val mark = scope.mark()
+                            val obj = scope.newObject()
+                            scope.setKey(obj, sumKey, scope.evaluate("sumLocal(10, 20, 12)", "turn.js"))
+                            check(scope.hasKey(obj, sumKey)) { "Kotlin TurnScope hasKey" }
+                            check(scope.numberValue(scope.getKey(obj, sumKey)) == 42.0) { "Kotlin TurnScope getKey" }
+                            scope.rewind(mark)
+                            val fresh = scope.newObject()
+                            scope.setKey(fresh, sumKey, TurnScope.int32(42))
+                            scope.retain(fresh)
+                        }
+                    retainedObj.use {
+                        turnEngine.withTurn { scope ->
+                            val localObj = scope.importValue(it)
+                            check(scope.numberValue(scope.getKey(localObj, sumKey)) == 42.0) {
+                                "Kotlin TurnScope importValue round-trip"
+                            }
+                        }
+                    }
+                    check(fn.kind() == ValueKind.FUNCTION) { "Kotlin bindLocal returns function Value" }
+                }
+        }
+        try {
+            escapedScope.newObject()
+            error("Kotlin escaped TurnScope rejects use after withTurn")
+        } catch (error: JsBayException) {
+            check(error.status == Status.STALE_VALUE) { "Kotlin escaped TurnScope status: ${error.status}" }
+        }
     }
 }

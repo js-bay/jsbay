@@ -16,4 +16,5 @@ data class EngineOptions
         val limits: ResourceLimits? = null,
         val logHandler: LogHandler? = null,
         val eventHandler: EventHandler? = null,
+        val synchronous: Boolean = false,
     )

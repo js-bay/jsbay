@@ -18,16 +18,24 @@ const identity_cache = @import("../inspector/source_identity_cache.zig");
 const CacheArtifact = identity_cache.Artifact;
 
 pub fn evaluate(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
+    return evaluateForInstance(ctx, null, source, filename, cache_dir, version);
+}
+
+pub fn evaluateForInstance(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
     const result = switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => evaluateQuickJs(ctx, source, filename, cache_dir, version),
-        .jsc => evaluateJsc(ctx, source, filename),
-        .escargot, .hermes => evaluateSpike(ctx, source, filename),
+        .quickjs, .quickjs_ng => evaluateQuickJs(ctx, inst, source, filename, cache_dir, version),
+        .jsc => evaluateJsc(ctx, inst, source, filename),
+        .escargot, .hermes => evaluateSpike(ctx, inst, source, filename),
     };
-    if (result.exception) |exception| @import("../inspector/root.zig").exceptions.reportValue(ActiveEngine.instanceIdFromCtx(ctx), ctx, exception, filename);
+    if (result.exception) |exception| @import("../inspector/root.zig").exceptions.reportValue(if (inst) |p| p.instance_id else ActiveEngine.instanceIdFromCtx(ctx), ctx, exception, filename);
     return result;
 }
 
-fn evaluateQuickJs(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
+inline fn isTeardownPendingKnown(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance) bool {
+    return if (inst) |p| p.isTeardownPendingAtomic() else instance_map.isTeardownPending(ActiveEngine.instanceIdFromCtx(ctx));
+}
+
+fn evaluateQuickJs(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
     const module = backend.ActiveEngineModule;
     const c = module.c_api;
     const qjs = module.qjs;
@@ -35,15 +43,20 @@ fn evaluateQuickJs(ctx: ActiveEngine.Context, source: []const u8, filename: []co
     defer module.lifecycle.leaveJs(ctx);
     // Capture the original exception before draining jobs, which may throw too.
     defer {
-        if (!instance_map.isTeardownPending(ActiveEngine.instanceIdFromCtx(ctx))) ActiveEngine.processPendingJobs(ctx);
+        if (!isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
     }
 
     const gpa = std.heap.c_allocator;
     const path = cacheFile(source, filename, cache_dir, version);
     defer if (path) |owned| gpa.free(owned);
     // Raw bytecode remains opaque. Cache entries carry the compiler-selected identity in an outer envelope because runtime script tags are deliberately not serialized.
-    const filename_z = gpa.dupeSentinel(u8, filename, 0) catch return .{ .out_of_memory = true };
-    defer gpa.free(filename_z);
+    var filename_stack: [256]u8 = undefined;
+    const filename_z: [:0]const u8 = if (filename.len < filename_stack.len) blk: {
+        @memcpy(filename_stack[0..filename.len], filename);
+        filename_stack[filename.len] = 0;
+        break :blk filename_stack[0..filename.len :0];
+    } else gpa.dupeSentinel(u8, filename, 0) catch return .{ .out_of_memory = true };
+    defer if (filename.len >= filename_stack.len) gpa.free(filename_z);
     if (path) |file| {
         if (cache.readBytes(file)) |bytes| {
             defer gpa.free(bytes);
@@ -74,8 +87,13 @@ fn evaluateQuickJs(ctx: ActiveEngine.Context, source: []const u8, filename: []co
         }
     }
 
-    const source_z = gpa.dupeSentinel(u8, source, 0) catch return .{ .out_of_memory = true };
-    defer gpa.free(source_z);
+    var source_stack: [4096]u8 = undefined;
+    const source_z: [:0]const u8 = if (source.len < source_stack.len) blk: {
+        @memcpy(source_stack[0..source.len], source);
+        source_stack[source.len] = 0;
+        break :blk source_stack[0..source.len :0];
+    } else gpa.dupeSentinel(u8, source, 0) catch return .{ .out_of_memory = true };
+    defer if (source.len >= source_stack.len) gpa.free(source_z);
     if (path) |file| {
         if (comptime source_url_cache_envelope) qjs.jsbay_qjs_set_capture_compiled_source_url(ctx, 1);
         defer if (comptime source_url_cache_envelope) qjs.jsbay_qjs_set_capture_compiled_source_url(ctx, 0);
@@ -129,9 +147,9 @@ fn cacheFile(source: []const u8, filename: []const u8, cache_dir: []const u8, ve
     return cache.cachePath(gpa, cache_dir, version, source_hash, name_hash);
 }
 
-fn evaluateSpike(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8) Result {
+fn evaluateSpike(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8) Result {
     defer {
-        if (!instance_map.isTeardownPending(ActiveEngine.instanceIdFromCtx(ctx))) ActiveEngine.processPendingJobs(ctx);
+        if (!isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
     }
     // Prefer value-returning eval when the active backend exposes it (Escargot / Hermes).
     if (comptime @hasDecl(ActiveEngine, "evalValue")) {
@@ -162,7 +180,7 @@ fn evaluateSpike(ctx: ActiveEngine.Context, source: []const u8, filename: []cons
     return .{};
 }
 
-fn evaluateJsc(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8) Result {
+fn evaluateJsc(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8) Result {
     const module = @import("../backend/jsc.zig");
     const jsc = module.jsc;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
@@ -171,7 +189,7 @@ fn evaluateJsc(ctx: ActiveEngine.Context, source: []const u8, filename: []const 
     const filename_string = jscString(filename) orelse return .{ .out_of_memory = true };
     defer jsc.JSStringRelease(filename_string);
     defer {
-        if (!instance_map.isTeardownPending(ActiveEngine.instanceIdFromCtx(ctx))) ActiveEngine.processPendingJobs(ctx);
+        if (!isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
     }
     var exception: jsc.JSValueRef = null;
     const result = jsc.JSEvaluateScript(ctx_ref, source_string, null, filename_string, 1, &exception);
@@ -186,10 +204,26 @@ fn evaluateJsc(ctx: ActiveEngine.Context, source: []const u8, filename: []const 
 
 fn jscString(input: []const u8) @import("../backend/jsc.zig").jsc.JSStringRef {
     const jsc = @import("../backend/jsc.zig").jsc;
+    if (input.len == 0) {
+        const empty = [_]u16{0};
+        return jsc.JSStringCreateWithCharacters(&empty, 0);
+    }
+    // Any valid UTF-8 sequence of N bytes requires at most N UTF-16 code units, so small scripts stay stack-buffered without c_allocator churn.
+    var stack_u16: [4096]u16 = undefined;
+    if (input.len <= stack_u16.len) {
+        var ascii_or: u8 = 0;
+        for (input) |b| ascii_or |= b;
+        if (ascii_or < 0x80) {
+            for (input, 0..) |b, i| stack_u16[i] = b;
+            return jsc.JSStringCreateWithCharacters(&stack_u16, input.len);
+        }
+        if (std.unicode.utf8ToUtf16Le(&stack_u16, input)) |n| {
+            return jsc.JSStringCreateWithCharacters(&stack_u16, n);
+        } else |_| {}
+    }
     const chars = std.unicode.utf8ToUtf16LeAlloc(std.heap.c_allocator, input) catch return null;
     defer std.heap.c_allocator.free(chars);
-    const empty = [_]u16{0};
-    return jsc.JSStringCreateWithCharacters(if (chars.len == 0) &empty else chars.ptr, chars.len);
+    return jsc.JSStringCreateWithCharacters(chars.ptr, chars.len);
 }
 
 test "typed eval: keeps live functions and raw exceptions" {

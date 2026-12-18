@@ -570,6 +570,24 @@ public final class JavaConsumer {
         Value result = replacement.evaluate("40+2", "java-reused-id.js")) {
       require(!closed.requestInterrupt(), "Java closed Engine requestInterrupt rejects reused id");
       require(result.number() == 42, "Java replacement Engine remains runnable");
+      try (io.jsbay.PropertyKey key = replacement.createKey("total");
+          Value localFn =
+              replacement.bindLocal(
+                  "javaLocalAdd",
+                  (scope, self, args) ->
+                      io.jsbay.TurnScope.number(
+                          scope.numberValue(args[0]) + scope.numberValue(args[1])))) {
+        double sum =
+            replacement.withTurn(
+                scope -> {
+                  long obj = scope.newObject();
+                  scope.setKey(obj, key, scope.evaluate("javaLocalAdd(40, 2)", "java-turn.js"));
+                  return scope.numberValue(scope.getKey(obj, key));
+                });
+        require(
+            sum == 42.0 && localFn.kind() == io.jsbay.ValueKind.FUNCTION,
+            "Java TurnScope and bindLocal round-trip");
+      }
     }
   }
 }

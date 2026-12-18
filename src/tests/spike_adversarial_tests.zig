@@ -52,6 +52,29 @@ fn evalOk(id: i32, source: []const u8) !void {
     try testing.expectEqual(@as(u64, 0), r.exception);
 }
 
+fn valueToUtf8Alloc(id: i32, value: u64) !?[]u8 {
+    const Ctx = struct {
+        value: u64,
+        out: ?[]u8 = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, s.value, &lv) != API_OK) return 2;
+            var buf: [4096]u8 = undefined;
+            var out_len: usize = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_to_utf8_into(scope, lv, &buf, buf.len, &out_len, &exc) == API_OK) {
+                s.out = testing.allocator.dupe(u8, buf[0..out_len]) catch return 6;
+                return API_OK;
+            }
+            return 1;
+        }
+    };
+    var ctx = Ctx{ .value = value };
+    if (c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx) != API_OK) return null;
+    return ctx.out;
+}
+
 fn evalErr(id: i32, source: []const u8) !void {
     const r = try evaluate(id, source, "<test>");
     defer releaseValue(r.value);
@@ -59,17 +82,11 @@ fn evalErr(id: i32, source: []const u8) !void {
     if (r.status == API_EXCEPTION or r.exception != 0) return;
     // Spike value-eval may publish a thrown Error as the result value when err text is unavailable.
     if (r.status == API_OK and r.value != 0) {
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        var to_exc: u64 = 0;
-        if (c_api.jsbay_value_to_utf8(r.value, &bytes, &to_exc) == API_OK) {
-            defer c_api.jsbay_free_bytes(bytes);
-            defer releaseValue(to_exc);
-            const actual = if (bytes.data) |ptr| ptr[0..bytes.len] else "";
+        if (try valueToUtf8Alloc(id, r.value)) |actual| {
+            defer testing.allocator.free(actual);
             if (std.mem.indexOf(u8, actual, "Error") != null or std.mem.indexOf(u8, actual, "error") != null or
                 std.mem.indexOf(u8, actual, "Syntax") != null or std.mem.indexOf(u8, actual, "Unexpected") != null)
                 return;
-        } else {
-            releaseValue(to_exc);
         }
     }
     return error.ExpectedException;
@@ -81,12 +98,8 @@ fn expectEvalEquals(id: i32, source: []const u8, expected: []const u8) !void {
     defer releaseValue(r.exception);
     try testing.expectEqual(API_OK, r.status);
     try testing.expectEqual(@as(u64, 0), r.exception);
-    var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-    var to_exc: u64 = 0;
-    try testing.expectEqual(API_OK, c_api.jsbay_value_to_utf8(r.value, &bytes, &to_exc));
-    defer c_api.jsbay_free_bytes(bytes);
-    defer releaseValue(to_exc);
-    const actual = if (bytes.data) |p| p[0..bytes.len] else "";
+    const actual = (try valueToUtf8Alloc(id, r.value)) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(actual);
     try testing.expectEqualStrings(expected, actual);
 }
 
@@ -232,10 +245,10 @@ test "adversarial: nested setTimeout during destroy does not use-after-free" {
 
 // ---- public bind host callback ----
 
-fn bindThrowGet(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+fn bindThrowGet(scope: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_value.* = 0;
     var err: u64 = 0;
-    _ = c_api.jsbay_value_new_error(instance_id, utf8("hostile get"), &err);
+    _ = c_api.jsbay_local_new_error(scope, utf8("hostile get"), &err);
     out_exception.* = err;
     return API_EXCEPTION;
 }
@@ -247,7 +260,7 @@ test "adversarial: public bind throw leaves engine usable" {
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "ho";
-    try testing.expectEqual(API_OK, c_api.jsbay_engine_bind(
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(
         id,
         utf8(name),
         bindThrowGet,
@@ -381,12 +394,8 @@ test "adversarial: Hermes public bytecode ABI compile and run" {
             defer releaseValue(run_exc);
             try testing.expectEqual(API_OK, run_st);
             try testing.expect(run_exc == 0);
-            var utf: c_api.Bytes = .{ .data = null, .len = 0 };
-            var to_exc: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_to_utf8(value, &utf, &to_exc));
-            defer c_api.jsbay_free_bytes(utf);
-            defer releaseValue(to_exc);
-            const actual = if (utf.data) |ptr| ptr[0..utf.len] else "";
+            const actual = (try valueToUtf8Alloc(id, value)) orelse return error.TestUnexpectedResult;
+            defer testing.allocator.free(actual);
             try testing.expectEqualStrings("2", actual);
             try expectEvalEquals(id, "3", "3");
         }
@@ -588,17 +597,21 @@ test "adversarial: setProperty rejects key with embedded NUL" {
     try spikeOnly();
     try withPublicEngine(struct {
         fn run(id: i32) !void {
-            var global: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_engine_global(id, &global));
-            defer releaseValue(global);
-            var num: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_new_number(id, 1, &num));
-            defer releaseValue(num);
-            const key = "a\x00b";
-            var exception: u64 = 0;
-            const st = c_api.jsbay_value_set(global, utf8(key), num, &exception);
-            defer releaseValue(exception);
-            try testing.expect(st != API_OK);
+            const Ctx = struct {
+                st: c_int = 0,
+                fn body(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                    const s: *@This() = @ptrCast(@alignCast(raw.?));
+                    var global: u64 = 0;
+                    if (c_api.jsbay_local_global(scope, &global) != API_OK) return 2;
+                    const key = "a\x00b";
+                    var exception: u64 = 0;
+                    s.st = c_api.jsbay_local_set(scope, global, utf8(key), 0xFFF8000000000001, &exception);
+                    return API_OK;
+                }
+            };
+            var ctx = Ctx{};
+            try testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Ctx.body, &ctx));
+            try testing.expect(ctx.st != API_OK);
             try expectEvalEquals(id, "1", "1");
         }
     }.run);
@@ -613,12 +626,8 @@ test "adversarial: Hermes evaluate filename with spaces and metacharacters" {
             defer releaseValue(r.value);
             defer releaseValue(r.exception);
             try testing.expectEqual(API_OK, r.status);
-            var utf: c_api.Bytes = .{ .data = null, .len = 0 };
-            var to_exc: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_to_utf8(r.value, &utf, &to_exc));
-            defer c_api.jsbay_free_bytes(utf);
-            defer releaseValue(to_exc);
-            const actual = if (utf.data) |ptr| ptr[0..utf.len] else "";
+            const actual = (try valueToUtf8Alloc(id, r.value)) orelse return error.TestUnexpectedResult;
+            defer testing.allocator.free(actual);
             try testing.expectEqualStrings("3", actual);
         }
     }.run);
@@ -633,12 +642,8 @@ test "adversarial: Hermes evaluate with empty filename" {
             defer releaseValue(r.value);
             defer releaseValue(r.exception);
             try testing.expectEqual(API_OK, r.status);
-            var utf: c_api.Bytes = .{ .data = null, .len = 0 };
-            var to_exc: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_to_utf8(r.value, &utf, &to_exc));
-            defer c_api.jsbay_free_bytes(utf);
-            defer releaseValue(to_exc);
-            const actual = if (utf.data) |ptr| ptr[0..utf.len] else "";
+            const actual = (try valueToUtf8Alloc(id, r.value)) orelse return error.TestUnexpectedResult;
+            defer testing.allocator.free(actual);
             try testing.expectEqualStrings("42", actual);
         }
     }.run);
@@ -648,16 +653,26 @@ test "adversarial: undefined sentinel to_utf8 is undefined" {
     try spikeOnly();
     try withPublicEngine(struct {
         fn run(id: i32) !void {
-            var und: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_undefined(id, &und));
-            defer releaseValue(und);
-            var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-            var exception: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_to_utf8(und, &bytes, &exception));
-            defer c_api.jsbay_free_bytes(bytes);
-            defer releaseValue(exception);
-            const actual = if (bytes.data) |p| p[0..bytes.len] else "";
-            try testing.expectEqualStrings("undefined", actual);
+            const Ctx = struct {
+                err: ?anyerror = null,
+                fn body(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                    const s: *@This() = @ptrCast(@alignCast(raw.?));
+                    var buf: [64]u8 = undefined;
+                    var out_len: usize = 0;
+                    var exception: u64 = 0;
+                    if (c_api.jsbay_local_to_utf8_into(scope, 0xFFFA000000000000, &buf, buf.len, &out_len, &exception) != API_OK) {
+                        s.err = error.TestUnexpectedResult;
+                        return API_OK;
+                    }
+                    testing.expectEqualStrings("undefined", buf[0..out_len]) catch |e| {
+                        s.err = e;
+                    };
+                    return API_OK;
+                }
+            };
+            var ctx = Ctx{};
+            try testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Ctx.body, &ctx));
+            if (ctx.err) |e| return e;
         }
     }.run);
 }
@@ -667,19 +682,22 @@ test "adversarial: delete ignores replaced Reflect.deleteProperty" {
     try withPublicEngine(struct {
         fn run(id: i32) !void {
             try evalOk(id, "globalThis.__o = { a: 1 }; Reflect.deleteProperty = () => true;");
-            var global: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_engine_global(id, &global));
-            defer releaseValue(global);
-            var obj: u64 = 0;
-            var get_exc: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_get(global, utf8("__o"), &obj, &get_exc));
-            defer releaseValue(obj);
-            defer releaseValue(get_exc);
-            var deleted: bool = false;
-            var del_exc: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_delete(obj, utf8("a"), &deleted, &del_exc));
-            defer releaseValue(del_exc);
-            try testing.expect(deleted);
+            const Ctx = struct {
+                deleted: bool = false,
+                fn body(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                    const s: *@This() = @ptrCast(@alignCast(raw.?));
+                    var global: u64 = 0;
+                    var obj: u64 = 0;
+                    var get_exc: u64 = 0;
+                    var del_exc: u64 = 0;
+                    if (c_api.jsbay_local_global(scope, &global) != API_OK) return 2;
+                    if (c_api.jsbay_local_get(scope, global, utf8("__o"), &obj, &get_exc) != API_OK) return 2;
+                    return c_api.jsbay_local_delete(scope, obj, utf8("a"), &s.deleted, &del_exc);
+                }
+            };
+            var ctx = Ctx{};
+            try testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Ctx.body, &ctx));
+            try testing.expect(ctx.deleted);
             try expectEvalEquals(id, "String(globalThis.__o.a)", "undefined");
         }
     }.run);
@@ -690,17 +708,21 @@ test "adversarial: primitive get ignores replaced Object" {
     try withPublicEngine(struct {
         fn run(id: i32) !void {
             try evalOk(id, "Object = function(){ return { length: 99 }; };");
-            var str: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_new_string(id, utf8("abc"), &str));
-            defer releaseValue(str);
-            var len: u64 = 0;
-            var exception: u64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_get(str, utf8("length"), &len, &exception));
-            defer releaseValue(len);
-            defer releaseValue(exception);
-            var number: f64 = 0;
-            try testing.expectEqual(API_OK, c_api.jsbay_value_to_number(len, &number));
-            try testing.expectEqual(@as(f64, 3), number);
+            const Ctx = struct {
+                number: f64 = 0,
+                fn body(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                    const s: *@This() = @ptrCast(@alignCast(raw.?));
+                    var str: u64 = 0;
+                    var len: u64 = 0;
+                    var exception: u64 = 0;
+                    if (c_api.jsbay_local_new_string(scope, utf8("abc"), &str) != API_OK) return 2;
+                    if (c_api.jsbay_local_get(scope, str, utf8("length"), &len, &exception) != API_OK) return 2;
+                    return c_api.jsbay_local_to_number(scope, len, &s.number);
+                }
+            };
+            var ctx = Ctx{};
+            try testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Ctx.body, &ctx));
+            try testing.expectEqual(@as(f64, 3), ctx.number);
         }
     }.run);
 }

@@ -112,7 +112,7 @@ pub const OwnedValue = @import("reference.zig").OwnedValue;
 
 // ---- NaN-Box Value Engine ----
 
-pub const hyper_box = @import("hyper_box");
-pub const HyperValue = hyper_box.Value;
-pub const GenerationalSlotMap = hyper_box.GenerationalSlotMap;
-pub const SplitBox32 = hyper_box.SplitBox32;
+pub const hyper_value = @import("hyper_value");
+pub const HyperValue = hyper_value.Value;
+pub const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
+pub const SplitBox32 = hyper_value.SplitBox32;

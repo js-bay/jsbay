@@ -81,13 +81,9 @@ pub fn requestInterrupt(instance_id: i32) bool {
         break :blk false;
     } else true;
     if (!supportsMidScriptUserInterruptForState(state, polling_enabled)) return false;
-    const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
-    const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
-    const cur_epoch = epoch_ptr.load(.monotonic);
-    const target_epoch = if (cur_epoch % 2 == 1) cur_epoch else cur_epoch + 1;
-    _ = target_ptr.fetchMax(target_epoch, .monotonic);
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = p.fetchOr(1, .monotonic);
+    control_registry.syncFastBitsLocked(state);
     return true;
 }
 
@@ -445,10 +441,9 @@ pub fn clearInterrupt(instance_id: i32) bool {
         registry_mutex.unlock();
         return false;
     }
-    const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
-    target_ptr.store(0, .monotonic);
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = p.fetchAnd(~@as(u8, 1), .monotonic);
+    control_registry.syncFastBitsLocked(state);
     registry_mutex.unlock();
     // Unwatch only — do not evaluate here (may race a live mid-script eval).
     // Sticky Timeout AsyncBreak from stop/destroy is drained in clearStopInterrupt after join.
@@ -469,6 +464,7 @@ pub fn requestStopInterrupt(instance_id: i32) bool {
     }
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = p.fetchOr(2, .monotonic);
+    control_registry.syncFastBitsLocked(state);
     registry_mutex.unlock();
     hermesTriggerTimeout(instance_id);
     return true;
@@ -491,9 +487,10 @@ pub fn requestShutdownCancel(instance_id: i32) bool {
 }
 
 fn cancelShutdownState(state: *InterruptState) void {
-    state.shutdown_phase = .cancelled;
+    @atomicStore(ShutdownPhase, &state.shutdown_phase, .cancelled, .release);
     const flag: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = flag.fetchOr(4, .monotonic);
+    control_registry.syncFastBitsLocked(state);
 }
 
 fn refreshShutdown(state: *InterruptState, now: u64) void {
@@ -515,7 +512,8 @@ pub fn beginShutdown(instance_id: i32, millis: u64) bool {
     if (state.shutdown_phase != .open) return state.shutdown_phase == .closing or state.shutdown_phase == .sealed;
     const deadline: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     deadline.store(std.math.add(u64, now, millis) catch std.math.maxInt(u64), .monotonic);
-    state.shutdown_phase = .closing;
+    @atomicStore(ShutdownPhase, &state.shutdown_phase, .closing, .release);
+    control_registry.syncFastBitsLocked(state);
     return true;
 }
 
@@ -542,7 +540,9 @@ pub fn canEnterExecution(instance_id: i32) bool {
     defer registry_mutex.unlock();
     const state = registry.get(instance_id) orelse return true;
     if (!isHandlerReady(state)) return false;
-    refreshShutdown(state, @intCast(io.monotonicMilliseconds()));
+    if (state.shutdown_phase == .closing or state.shutdown_phase == .sealed) {
+        refreshShutdown(state, @intCast(io.monotonicMilliseconds()));
+    }
     return state.shutdown_phase == .open or state.shutdown_phase == .closing or state.budget_depth != 0;
 }
 
@@ -554,7 +554,8 @@ pub fn sealShutdown(instance_id: i32) bool {
     if (!isHandlerReady(state)) return false;
     refreshShutdown(state, @intCast(io.monotonicMilliseconds()));
     if (state.shutdown_phase != .closing) return false;
-    state.shutdown_phase = .sealed;
+    @atomicStore(ShutdownPhase, &state.shutdown_phase, .sealed, .release);
+    control_registry.syncFastBitsLocked(state);
     return true;
 }
 
@@ -566,7 +567,8 @@ pub fn completeShutdownDrain(instance_id: i32) bool {
     if (!isHandlerReady(state)) return false;
     refreshShutdown(state, @intCast(io.monotonicMilliseconds()));
     if (state.shutdown_phase != .sealed) return false;
-    state.shutdown_phase = .drained;
+    @atomicStore(ShutdownPhase, &state.shutdown_phase, .drained, .release);
+    control_registry.syncFastBitsLocked(state);
     return true;
 }
 
@@ -582,6 +584,7 @@ pub fn clearStopInterrupt(instance_id: i32) bool {
     }
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = p.fetchAnd(~@as(u8, 2), .monotonic);
+    control_registry.syncFastBitsLocked(state);
     registry_mutex.unlock();
     // threadStop → requestStopInterrupt → asyncTriggerTimeout is sticky on Hermes.
     hermesWatchTimeLimit(instance_id, 0);
@@ -646,10 +649,11 @@ pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
     defer registry_mutex.unlock();
     const state = registry.get(instance_id) orelse return false;
     if (!isHandlerReady(state)) return false;
-    if (millis != 0 and jscPollingControlsUnavailable(state)) return false;
+    if (millis != 0 and (state.cooperative or jscPollingControlsUnavailable(state))) return false;
     const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
     if (millis == 0) {
         p.store(0, .monotonic);
+        control_registry.syncFastBitsLocked(state);
         return true;
     }
     const now: u64 = @intCast(io.monotonicMilliseconds());
@@ -657,10 +661,9 @@ pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
     const deadline = std.math.add(u64, now, millis) catch std.math.maxInt(u64);
     p.store(deadline, .monotonic);
     // Setting a fresh execution time limit establishes a new execution window; clear any stale user interrupt flag so the upcoming execution is not prematurely aborted.
-    const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
-    target_ptr.store(0, .monotonic);
     const req_ptr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = req_ptr.fetchAnd(~@as(u8, 1), .monotonic);
+    control_registry.syncFastBitsLocked(state);
     return true;
 }
 
@@ -670,14 +673,13 @@ pub fn setExecutionBudget(instance_id: i32, millis: u64) bool {
     defer registry_mutex.unlock();
     const state = registry.get(instance_id) orelse return false;
     if (!isHandlerReady(state)) return false;
-    if (millis != 0 and jscPollingControlsUnavailable(state)) return false;
-    state.budget_millis = millis;
+    if (millis != 0 and (state.cooperative or jscPollingControlsUnavailable(state))) return false;
+    @atomicStore(u64, &state.budget_millis, millis, .release);
     if (millis != 0) {
-        const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
-        target_ptr.store(0, .monotonic);
         const req_ptr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
         _ = req_ptr.fetchAnd(~@as(u8, 1), .monotonic);
     }
+    control_registry.syncFastBitsLocked(state);
     return true;
 }
 
@@ -694,16 +696,12 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
     }
     var short_budget_millis: u64 = 0;
     if (state.budget_depth == 0) {
-        const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
-        const cur = epoch_ptr.load(.monotonic);
-        const next_odd = if (cur % 2 == 0) cur + 1 else cur + 2;
-        epoch_ptr.store(next_odd, .monotonic);
-
         if (state.budget_millis != 0) {
             const now: u64 = @intCast(io.monotonicMilliseconds());
             const deadline: u64 = std.math.add(u64, now, state.budget_millis) catch std.math.maxInt(u64);
             const deadline_ptr: *std.atomic.Value(u64) = @ptrCast(&state.budget_deadline_ms);
             deadline_ptr.store(deadline, .monotonic);
+            control_registry.syncFastBitsLocked(state);
             if (state.budget_millis < 50) short_budget_millis = state.budget_millis;
         }
     }
@@ -724,14 +722,50 @@ pub fn endExecutionBudget(instance_id: i32) void {
     std.debug.assert(state.budget_depth != 0);
     state.budget_depth -= 1;
     if (state.budget_depth == 0) {
-        const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
-        const cur = epoch_ptr.load(.monotonic);
-        const next_even = if (cur % 2 == 1) cur + 1 else cur + 2;
-        epoch_ptr.store(next_even, .monotonic);
-
         const deadline_ptr: *std.atomic.Value(u64) = @ptrCast(&state.budget_deadline_ms);
         deadline_ptr.store(0, .monotonic);
+        control_registry.syncFastBitsLocked(state);
     }
+}
+
+/// Fast owner-thread check avoiding registry_mutex when runtime is open and no per-entry budget is armed.
+pub inline fn canEnterFast(ctrl: *const InterruptState) bool {
+    if ((@atomicLoad(u32, &ctrl.fast_abort_bits, .acquire) & control_registry.FAST_ENTER_BLOCK_MASK) == 0) return true;
+    if (@atomicLoad(HandlerStatus, &ctrl.handler_status, .acquire) != .ready) return false;
+    if (@atomicLoad(ShutdownPhase, &ctrl.shutdown_phase, .acquire) != .open) return false;
+    return @atomicLoad(u64, &ctrl.budget_millis, .acquire) == 0;
+}
+
+/// Owner-thread fast depth tracking when budget_millis == 0.
+pub inline fn beginExecutionDepthFast(ctrl: *InterruptState) void {
+    ctrl.budget_depth += 1;
+}
+
+pub inline fn endExecutionDepthFast(ctrl: *InterruptState) void {
+    std.debug.assert(ctrl.budget_depth != 0);
+    ctrl.budget_depth -= 1;
+}
+
+pub const FAST_ABORT_ANY: u32 = control_registry.FAST_ABORT_ANY;
+
+/// Check whether an active execution turn must abort due to interrupt, shutdown cancellation, or expired deadline without locking the registry.
+pub inline fn shouldAbortFast(ctrl: *const InterruptState) bool {
+    if ((@atomicLoad(u32, &ctrl.fast_abort_bits, .acquire) & FAST_ABORT_ANY) == 0) return false;
+    return shouldAbortSlow(ctrl);
+}
+
+noinline fn shouldAbortSlow(ctrl: *const InterruptState) bool {
+    if (@atomicLoad(u8, &ctrl.interrupt_requested, .monotonic) != 0) return true;
+    const phase = @atomicLoad(ShutdownPhase, &ctrl.shutdown_phase, .acquire);
+    if (phase == .cancelled or phase == .drained) return true;
+    const d1 = @atomicLoad(u64, &ctrl.deadline_ms, .monotonic);
+    const d2 = @atomicLoad(u64, &ctrl.budget_deadline_ms, .monotonic);
+    const d3 = @atomicLoad(u64, &ctrl.shutdown_deadline_ms, .monotonic);
+    if (d1 != 0 or d2 != 0 or d3 != 0) {
+        const now: u64 = @intCast(io.monotonicMilliseconds());
+        if ((d1 != 0 and now >= d1) or (d2 != 0 and now >= d2) or (d3 != 0 and now >= d3)) return true;
+    }
+    return false;
 }
 
 /// Snapshot the remaining engine execution budget without entering the VM. Null means no configured deadline; zero means it has already elapsed.

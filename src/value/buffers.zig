@@ -43,6 +43,17 @@ pub fn newArrayBufferFromBytes(
         if (finalizer) |fin| fin(user_data, bytes, len);
         return null;
     };
+    return newArrayBufferFromBytesInContext(ctx, bytes, len, finalizer, user_data);
+}
+
+/// Caller already holds an active `ctx` inside the instance thread; wraps `bytes[0..len]` without re-querying the global instance table.
+pub fn newArrayBufferFromBytesInContext(
+    ctx: ActiveEngine.Context,
+    bytes: [*]u8,
+    len: usize,
+    finalizer: ?BufferFinalizer,
+    user_data: ?*anyopaque,
+) ?ActiveEngine.Value {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => {
             const qjs_mod = @import("../backend.zig").ActiveEngineModule;

@@ -12,17 +12,17 @@ test "submission: cancelled work does not invoke its host side effect" {
     const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
     var side_effects: usize = 0;
     const SideEffect = struct {
-        fn call(_: i32, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn call(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const count: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
             count.* += 1;
-            out_value.* = 0;
+            out_value.* = 0xFFFA000000000000;
             out_exception.* = 0;
             return 0;
         }
     };
     var binding: u64 = 0;
     var exception: u64 = 0;
-    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = "submissionSideEffect", .len = 20 }, SideEffect.call, @ptrCast(&side_effects), null, &binding, &exception));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = "submissionSideEffect", .len = 20 }, SideEffect.call, @ptrCast(&side_effects), null, &binding, &exception));
     defer _ = c_api.jsbay_value_release(binding);
     var probe = struct {
         calls: usize = 0,
@@ -74,14 +74,11 @@ test "submission: packed-alt script and fence complete after its promise checkpo
         try std.testing.expectEqual(submission.Status.completed, probe.statuses[1]);
         var value: u64 = 0;
         var exception: u64 = 0;
-        const name = "globalThis.__packedSubmission";
+        const check_src = "if (globalThis.__packedSubmission !== 42) throw new Error('expected 42, got ' + globalThis.__packedSubmission);";
         const filename = "<packed-submission-check>";
-        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = name.ptr, .len = name.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = check_src.ptr, .len = check_src.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
         defer _ = c_api.jsbay_value_release(value);
         try std.testing.expectEqual(@as(u64, 0), exception);
-        var number: f64 = 0;
-        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_number(value, &number));
-        try std.testing.expectEqual(@as(f64, 42), number);
     }
 }
 

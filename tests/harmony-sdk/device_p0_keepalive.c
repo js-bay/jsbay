@@ -102,13 +102,64 @@ static void soft_deinit(SoftHost *h) {
     pthread_mutex_destroy(&h->mu);
 }
 
-static jsbay_status_t after_resume_cb(int instance_id, void *user_data,
-    jsbay_value_t this_value, size_t argc, const jsbay_value_t *args,
-    jsbay_value_t *out_value, jsbay_value_t *out_exception) {
-    (void)instance_id; (void)this_value; (void)argc; (void)args; (void)out_exception;
+struct ReadNumberCtx { jsbay_value_t value; double out; jsbay_status_t status; };
+static jsbay_status_t read_number_cb(jsbay_scope_t scope, void *ud) {
+    struct ReadNumberCtx *c = (struct ReadNumberCtx *)ud;
+    jsbay_local_t local = 0;
+    c->status = jsbay_local_import(scope, c->value, &local);
+    if (c->status == JSBAY_OK) c->status = jsbay_local_to_number(scope, local, &c->out);
+    return JSBAY_OK;
+}
+static jsbay_status_t read_number(int id, jsbay_value_t value, double *out) {
+    struct ReadNumberCtx c = {value, 0.0, JSBAY_OK};
+    jsbay_status_t s = jsbay_engine_with_turn(id, read_number_cb, &c);
+    *out = c.out;
+    return s != JSBAY_OK ? s : c.status;
+}
+
+struct ReadBoolCtx { jsbay_value_t value; bool out; jsbay_status_t status; };
+static jsbay_status_t read_bool_cb(jsbay_scope_t scope, void *ud) {
+    struct ReadBoolCtx *c = (struct ReadBoolCtx *)ud;
+    jsbay_local_t local = 0;
+    c->status = jsbay_local_import(scope, c->value, &local);
+    if (c->status == JSBAY_OK) c->status = jsbay_local_to_bool(scope, local, &c->out);
+    return JSBAY_OK;
+}
+static jsbay_status_t read_bool(int id, jsbay_value_t value, bool *out) {
+    struct ReadBoolCtx c = {value, false, JSBAY_OK};
+    jsbay_status_t s = jsbay_engine_with_turn(id, read_bool_cb, &c);
+    *out = c.out;
+    return s != JSBAY_OK ? s : c.status;
+}
+
+struct ReadUtf8Ctx { jsbay_value_t value; char buf[256]; size_t len; jsbay_status_t status; };
+static jsbay_status_t read_utf8_cb(jsbay_scope_t scope, void *ud) {
+    struct ReadUtf8Ctx *c = (struct ReadUtf8Ctx *)ud;
+    jsbay_local_t local = 0, ex = 0;
+    c->status = jsbay_local_import(scope, c->value, &local);
+    if (c->status == JSBAY_OK) c->status = jsbay_local_to_utf8_into(scope, local, (uint8_t *)c->buf, sizeof(c->buf), &c->len, &ex);
+    return JSBAY_OK;
+}
+static jsbay_status_t read_utf8(int id, jsbay_value_t value, char *buf, size_t cap, size_t *out_len) {
+    struct ReadUtf8Ctx c;
+    c.value = value;
+    c.len = 0;
+    c.status = JSBAY_OK;
+    if (cap > sizeof(c.buf)) cap = sizeof(c.buf);
+    jsbay_status_t s = jsbay_engine_with_turn(id, read_utf8_cb, &c);
+    if (s == JSBAY_OK && c.status == JSBAY_OK && c.len <= cap) memcpy(buf, c.buf, c.len);
+    *out_len = c.len;
+    return s != JSBAY_OK ? s : c.status;
+}
+
+static jsbay_status_t after_resume_cb(jsbay_scope_t scope, void *user_data,
+    jsbay_local_t this_value, size_t argc, const jsbay_local_t *args,
+    jsbay_local_t *out_value, jsbay_local_t *out_exception) {
+    (void)scope; (void)this_value; (void)argc; (void)args; (void)out_exception;
     int *fired = (int *)user_data;
     *fired = 1;
-    return jsbay_value_undefined(instance_id, out_value);
+    *out_value = JSBAY_LOCAL_UNDEFINED;
+    return JSBAY_OK;
 }
 
 static void sleep_ms(unsigned ms) {
@@ -129,7 +180,7 @@ static int test_suspend_resume(void) {
     /* drain initial attach schedule if any */
     soft_run_next(&host);
 
-    CHECK(jsbay_engine_bind(id, TEXT("afterResume"), after_resume_cb, &fired, NULL, &fn, &exc) == JSBAY_OK);
+    CHECK(jsbay_engine_bind_local(id, TEXT("afterResume"), after_resume_cb, &fired, NULL, &fn, &exc) == JSBAY_OK);
     CHECK(jsbay_value_release(fn) == JSBAY_OK);
     CHECK(jsbay_engine_evaluate(id, TEXT("globalThis.__p0Keep = 42"), TEXT("keep.js"), NULL, &val, &exc) == JSBAY_OK);
     CHECK(jsbay_value_release(val) == JSBAY_OK);
@@ -150,7 +201,7 @@ static int test_suspend_resume(void) {
     CHECK(jsbay_engine_evaluate(id, TEXT("globalThis.__p0Keep"), TEXT("keep-check.js"), NULL, &val, &exc) == JSBAY_OK);
     {
         double n = 0;
-        CHECK(jsbay_value_to_number(val, &n) == JSBAY_OK);
+        CHECK(read_number(id, val, &n) == JSBAY_OK);
         CHECK(n == 42.0);
         CHECK(jsbay_value_release(val) == JSBAY_OK);
     }
@@ -173,7 +224,7 @@ static int test_suspend_resume(void) {
     CHECK(jsbay_engine_evaluate(id, TEXT("1+1"), TEXT("alive.js"), NULL, &val, &exc) == JSBAY_OK);
     {
         double n = 0;
-        CHECK(jsbay_value_to_number(val, &n) == JSBAY_OK);
+        CHECK(read_number(id, val, &n) == JSBAY_OK);
         CHECK(n == 2.0);
         CHECK(jsbay_value_release(val) == JSBAY_OK);
     }
@@ -262,10 +313,10 @@ static int test_bind_sync(void) {
     CHECK(jsbay_value_release(fn) == JSBAY_OK);
     CHECK(jsbay_engine_evaluate(id, TEXT("p0SyncStr()"), TEXT("sync-str.js"), NULL, &val, &exc) == JSBAY_OK);
     {
-        jsbay_bytes_t bytes = {0};
-        CHECK(jsbay_value_to_utf8(val, &bytes, &exc) == JSBAY_OK);
-        CHECK(bytes.len == 8 && memcmp(bytes.data, "typed-ok", 8) == 0);
-        jsbay_free_bytes(bytes);
+        char bytes[64];
+        size_t len = 0;
+        CHECK(read_utf8(id, val, bytes, sizeof(bytes), &len) == JSBAY_OK);
+        CHECK(len == 8 && memcmp(bytes, "typed-ok", 8) == 0);
         CHECK(jsbay_value_release(val) == JSBAY_OK);
     }
     CHECK(pthread_join(st.thread, &join_rc) == 0 && join_rc == NULL);
@@ -278,7 +329,7 @@ static int test_bind_sync(void) {
         TEXT("sync-bytes.js"), NULL, &val, &exc) == JSBAY_OK);
     {
         bool ok = false;
-        CHECK(jsbay_value_to_bool(val, &ok) == JSBAY_OK);
+        CHECK(read_bool(id, val, &ok) == JSBAY_OK);
         CHECK(ok);
         CHECK(jsbay_value_release(val) == JSBAY_OK);
     }

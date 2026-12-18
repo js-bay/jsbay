@@ -194,6 +194,7 @@ fn enqueueDeferred(instance_id: i32, generation: u64, user_data: ?*anyopaque, cb
         deferred_head = job;
     }
     deferred_tail = job;
+    @import("../runtime/engine_thread.zig").noteDeferredQueued();
 }
 
 fn popDeferred(instance_id: i32, generation: u64) ?*DeferredJob {
@@ -206,6 +207,7 @@ fn popDeferred(instance_id: i32, generation: u64) ?*DeferredJob {
             if (prev) |p| p.next = job.next else deferred_head = job.next;
             if (deferred_tail == job) deferred_tail = prev;
             job.next = null;
+            @import("../runtime/engine_thread.zig").noteDeferredConsumed();
             return job;
         }
         prev = job;

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +14,50 @@ typedef enum { JSBAY_LOG_DEBUG = 0, JSBAY_LOG_INFO = 1, JSBAY_LOG_WARN = 2, JSBA
 typedef void (*jsbay_log_handler_t)(int instance_id, jsbay_log_level_t level, const char *message, void *user_data);
 
 typedef uint64_t jsbay_value_t; /* 0 is invalid; undefined has a non-zero handle. */
+typedef uint64_t jsbay_local_t;
+typedef uint64_t jsbay_key_t;
+typedef uint64_t jsbay_scope_t;
+typedef uint64_t jsbay_scope_mark_t;
+
+#define JSBAY_LOCAL_EMPTY ((jsbay_local_t)0ULL)
+#define JSBAY_LOCAL_UNDEFINED ((jsbay_local_t)0xFFFA000000000000ULL)
+#define JSBAY_LOCAL_NULL ((jsbay_local_t)0xFFFA000000000001ULL)
+#define JSBAY_LOCAL_FALSE ((jsbay_local_t)0xFFF9000000000000ULL)
+#define JSBAY_LOCAL_TRUE ((jsbay_local_t)0xFFF9000000000001ULL)
+
+static inline jsbay_local_t JSBAY_LOCAL_BOOL(bool b) {
+    return b ? JSBAY_LOCAL_TRUE : JSBAY_LOCAL_FALSE;
+}
+static inline jsbay_local_t JSBAY_LOCAL_I32(int32_t v) {
+    return 0xFFF8000000000000ULL | (uint64_t)(uint32_t)v;
+}
+typedef char jsbay_static_assert_f64_size_[(sizeof(double) == sizeof(uint64_t)) ? 1 : -1];
+static inline jsbay_local_t JSBAY_LOCAL_F64(double v) {
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    if (bits == 0ULL) return 0xFFF8000000000000ULL;
+    if ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL && (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL) {
+        return 0x7FF8000000000000ULL;
+    }
+    return bits;
+}
+static inline bool JSBAY_LOCAL_IS_UNDEFINED(jsbay_local_t v) { return v == JSBAY_LOCAL_UNDEFINED; }
+static inline bool JSBAY_LOCAL_IS_NULL(jsbay_local_t v) { return v == JSBAY_LOCAL_NULL; }
+static inline bool JSBAY_LOCAL_IS_BOOL(jsbay_local_t v) { return (v & 0xFFFF000000000000ULL) == 0xFFF9000000000000ULL; }
+static inline bool JSBAY_LOCAL_AS_BOOL(jsbay_local_t v) { return (v & 1ULL) != 0ULL; }
+static inline bool JSBAY_LOCAL_IS_I32(jsbay_local_t v) { return (v & 0xFFFF000000000000ULL) == 0xFFF8000000000000ULL; }
+static inline int32_t JSBAY_LOCAL_AS_I32(jsbay_local_t v) { return (int32_t)(uint32_t)v; }
+static inline bool JSBAY_LOCAL_IS_DOUBLE(jsbay_local_t v) { return (v - 1ULL) < (0xFFF8000000000000ULL - 1ULL); }
+static inline bool JSBAY_LOCAL_IS_NUMBER(jsbay_local_t v) { return JSBAY_LOCAL_IS_I32(v) || JSBAY_LOCAL_IS_DOUBLE(v); }
+static inline double JSBAY_LOCAL_AS_F64(jsbay_local_t v) {
+    if (JSBAY_LOCAL_IS_I32(v)) return (double)(int32_t)(uint32_t)v;
+    double d = 0.0;
+    memcpy(&d, &v, sizeof(d));
+    return d;
+}
+static inline bool JSBAY_LOCAL_IS_SSO(jsbay_local_t v) {
+    return v >= 0xFFFF000000000000ULL || (v >= 0xFFFE000000000000ULL && ((v >> 40) & 0xFFULL) <= 5ULL);
+}
 typedef struct { const uint8_t *data; size_t len; } jsbay_utf8_t;
 typedef struct { uint8_t *data; size_t len; } jsbay_bytes_t;
 typedef struct { const uint16_t *data; size_t len; } jsbay_utf16_t;
@@ -76,6 +121,11 @@ size_t jsbay_available_backends(jsbay_backend_t *out, size_t cap);
  * JSBAY_BACKEND_PRIMARY selects the pack primary. Any backend returned by
  * jsbay_available_backends may be selected at create time (not a live hot-switch).
  * Returns false when options are invalid, the backend is not packed, or create fails. */
+typedef enum {
+    JSBAY_EXECUTION_INTERRUPTIBLE = 0,
+    JSBAY_EXECUTION_COOPERATIVE = 1,
+} jsbay_execution_policy_t;
+
 typedef struct {
     uint32_t struct_size;
     jsbay_backend_t backend;
@@ -84,6 +134,8 @@ typedef struct {
     /* Optional create-time heap cap in bytes (Hermes MaxHeapSize). Zero keeps the backend default.
      * Older callers with a smaller struct_size leave this unset; the implementation treats missing as 0. */
     uint64_t max_heap_size;
+    /* Optional execution policy. Cooperative instances omit the JSC watchdog timer on trusted workloads, clearing JSBAY_CAP_INTERRUPT_DEADLINE and disabling mid-script interrupt/deadline/budget controls. */
+    jsbay_execution_policy_t execution_policy;
 } jsbay_engine_create_options_t;
 bool jsbay_engine_create_with_options(int instance_id, const jsbay_engine_create_options_t *options);
 
@@ -180,14 +232,21 @@ typedef struct {
 bool jsbay_engine_create(int instance_id, jsbay_log_handler_t log_handler, void *log_user_data);
 /* limits may be NULL for the same defaults as jsbay_engine_create. Otherwise struct_size must be sizeof(*limits). */
 bool jsbay_engine_create_with_limits(int instance_id, jsbay_log_handler_t log_handler, void *log_user_data, const jsbay_resource_limits_t *limits);
+enum {
+    JSBAY_CREATE_FLAG_SYNCHRONOUS = 1u << 0,
+};
+typedef struct {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint64_t generation;
+} jsbay_engine_create_result_t;
+/* Create an engine with optional options, resource limits, and creation flags while returning the assigned instance generation directly. */
+jsbay_status_t jsbay_engine_create_ex(int instance_id, const jsbay_engine_create_options_t *options, const jsbay_resource_limits_t *limits, uint32_t create_flags, jsbay_engine_create_result_t *out_result);
 /* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone (including waking a blocking run_loop). Prefer owner-thread destroy after releasing values when following the embed shutdown checklist. A destroy requested from a JS/native callback on the owner may defer physical cleanup until that callback unwinds; a later destroy joins that work. */
 void jsbay_engine_destroy(int instance_id);
 /* Destroy only when instance_id still names generation. Safe against id reuse. */
 void jsbay_engine_destroy_generation(int instance_id, uint64_t generation);
 typedef void (*jsbay_value_scope_callback_t)(void *user_data);
-/* Owner-thread synchronous scope for batching typed Value API calls. The return status reports admission; the callback records operation results through user_data. Value handle ownership is unchanged. The callback must return without yielding or crossing threads, and C++ exceptions must not cross the callback boundary; each typed API call keeps its normal validation and error behavior. This is not a transaction and does not roll back changes. A destroy requested by the callback follows the existing deferred-destroy rules and physical teardown waits until the callback returns. Nested scopes for the same instance are supported. */
-jsbay_status_t jsbay_engine_with_value_scope(int instance_id, jsbay_value_scope_callback_t callback,
-                                             void *user_data);
 /* Run a synchronous callback only while the requested generation is admitted and pinned. */
 jsbay_status_t jsbay_engine_with_generation_scope(int instance_id, uint64_t generation,
                                                   jsbay_value_scope_callback_t callback,
@@ -311,70 +370,161 @@ jsbay_status_t jsbay_engine_evaluate(int instance_id, jsbay_utf8_t source,
                                        jsbay_value_t *out_value,
                                        jsbay_value_t *out_exception);
 
-/* retain duplicates any live handle (including a callback-borrowed this/arg) into a new caller-owned handle. */
+/* Boundary lifecycle helpers for persistent handles and returned host buffers. */
 jsbay_status_t jsbay_value_retain(jsbay_value_t value, jsbay_value_t *out_value);
 jsbay_status_t jsbay_value_release(jsbay_value_t value);
-jsbay_status_t jsbay_engine_global(int instance_id, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_undefined(int instance_id, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_null(int instance_id, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_new_bool(int instance_id, bool input, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_new_number(int instance_id, double input, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_new_string(int instance_id, jsbay_utf8_t input, jsbay_value_t *out_value);
-/* Lengths are UTF-16 code units. Unpaired surrogates and embedded NUL are preserved. */
-jsbay_status_t jsbay_value_new_string_utf16(int instance_id, jsbay_utf16_t input, jsbay_value_t *out_value);
-typedef void (*jsbay_bytes_deallocator_t)(void *user_data, void *bytes, size_t len);
-jsbay_status_t jsbay_value_new_array_buffer(int instance_id, const uint8_t *data, size_t len, jsbay_value_t *out_value);
-/* Wrap caller-owned bytes as an ArrayBuffer without copying. If deallocator is non-NULL, it is guaranteed to be invoked exactly once: either when the ArrayBuffer is collected, or immediately during this call if instance is invalid, wrong thread, out of memory, or arguments are invalid. bytes must not be NULL when len > 0. When len == 0, deallocator (if non-NULL) fires immediately and an empty ArrayBuffer is returned. Owner thread only. */
-jsbay_status_t jsbay_value_new_array_buffer_no_copy(int instance_id, void *bytes, size_t len, jsbay_bytes_deallocator_t deallocator, void *user_data, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_new_json(int instance_id, jsbay_utf8_t input, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_new_error(int instance_id, jsbay_utf8_t message, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_new_object(int instance_id, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_new_array(int instance_id, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_type(jsbay_value_t value, jsbay_value_kind_t *out_kind);
-jsbay_status_t jsbay_value_to_bool(jsbay_value_t value, bool *out_value);
-jsbay_status_t jsbay_value_to_number(jsbay_value_t value, double *out_value);
-jsbay_status_t jsbay_value_to_utf8(jsbay_value_t value, jsbay_bytes_t *out_bytes, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_to_utf16(jsbay_value_t value, jsbay_utf16_buffer_t *out_text, jsbay_value_t *out_exception);
 void jsbay_free_utf16(jsbay_utf16_buffer_t text);
-/* Direct zero-allocation extraction of inline SSO small strings (<= 6 bytes). Writes string bytes to out_buf if value is an SSO string; otherwise returns JSBAY_INVALID_ARGUMENT. */
-jsbay_status_t jsbay_value_to_sso_utf8(jsbay_value_t value, char out_buf[6], size_t *out_len);
-/* Construct an inline small string directly into a register without touching any engine instance or heap. Fails if len > 6 or invalid UTF-8. */
-jsbay_status_t jsbay_value_new_sso_string(const char *utf8, size_t len, jsbay_value_t *out_value);
-jsbay_status_t jsbay_value_to_json(jsbay_value_t value, jsbay_bytes_t *out_bytes, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_copy_buffer(jsbay_value_t value, jsbay_bytes_t *out_bytes, jsbay_value_t *out_exception);
 /* Free library-owned bytes exactly once. A second free is undefined and typically aborts. */
 void jsbay_free_bytes(jsbay_bytes_t bytes);
-jsbay_status_t jsbay_value_get(jsbay_value_t object, jsbay_utf8_t key, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_set(jsbay_value_t object, jsbay_utf8_t key, jsbay_value_t value, jsbay_value_t *out_exception);
-/* args may be NULL only when argc is zero. */
-jsbay_status_t jsbay_value_call(jsbay_value_t function, jsbay_value_t this_value, const jsbay_value_t *args, size_t argc, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-/* Direct register-pass call trampolines for 0 to 4 arguments, avoiding argument slice allocation. */
-jsbay_status_t jsbay_value_call_0(jsbay_value_t function, jsbay_value_t this_value, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_call_1(jsbay_value_t function, jsbay_value_t this_value, jsbay_value_t a0, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_call_2(jsbay_value_t function, jsbay_value_t this_value, jsbay_value_t a0, jsbay_value_t a1, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_call_3(jsbay_value_t function, jsbay_value_t this_value, jsbay_value_t a0, jsbay_value_t a1, jsbay_value_t a2, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-jsbay_status_t jsbay_value_call_4(jsbay_value_t function, jsbay_value_t this_value, jsbay_value_t a0, jsbay_value_t a1, jsbay_value_t a2, jsbay_value_t a3, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-/* new function(...args). args may be NULL only when argc is zero. A non-constructor or a constructor that throws returns 1 with the JS exception in out_exception. */
-jsbay_status_t jsbay_value_construct(jsbay_value_t function, const jsbay_value_t *args, size_t argc, jsbay_value_t *out_value, jsbay_value_t *out_exception);
-/* key in object, including the prototype chain. A non-object throws a TypeError: returns 1 with the exception in out_exception and *out_has false. */
-jsbay_status_t jsbay_value_has(jsbay_value_t object, jsbay_utf8_t key, bool *out_has, jsbay_value_t *out_exception);
-/* Non-strict delete object[key]. A non-configurable property yields *out_deleted == false without throwing; a missing property yields true. undefined and null throw a TypeError. */
-jsbay_status_t jsbay_value_delete(jsbay_value_t object, jsbay_utf8_t key, bool *out_deleted, jsbay_value_t *out_exception);
-/* Equivalent to Object.keys(object): own, enumerable, string keys; integer keys ascending first, then creation order (a Proxy reports its ownKeys order). Inherited, non-enumerable and Symbol keys are excluded. out_array is a new JS array Value that the caller must release. */
-jsbay_status_t jsbay_value_keys(jsbay_value_t object, jsbay_value_t *out_array, jsbay_value_t *out_exception);
-/* value instanceof constructor, honoring Symbol.hasInstance. A constructor that is neither callable nor defines Symbol.hasInstance throws a TypeError: returns 1 with the exception in out_exception and *out_result false. */
-jsbay_status_t jsbay_value_instance_of(jsbay_value_t value, jsbay_value_t constructor, bool *out_result, jsbay_value_t *out_exception);
 
-typedef jsbay_status_t (*jsbay_host_callback_t)(int instance_id, void *user_data,
-    jsbay_value_t this_value, size_t argc, const jsbay_value_t *args,
-    jsbay_value_t *out_value, jsbay_value_t *out_exception);
+typedef void (*jsbay_bytes_deallocator_t)(void *user_data, void *bytes, size_t len);
 typedef void (*jsbay_host_finalize_t)(void *user_data);
-/* this_value and args are borrowed during the callback. Do not release them. Call jsbay_value_retain to keep an owned copy past return. A returned non-zero value/exception is consumed by the engine. */
-jsbay_status_t jsbay_engine_bind(int instance_id, jsbay_utf8_t name,
-                                   jsbay_host_callback_t callback, void *user_data,
-                                   jsbay_host_finalize_t finalize,
-                                   jsbay_value_t *out_function,
-                                   jsbay_value_t *out_exception);
+
+/* Scoped local values, pre-interned property keys, and zero-boxing local host callbacks. */
+typedef jsbay_status_t (*jsbay_local_scope_callback_t)(jsbay_scope_t scope, void *user_data);
+typedef jsbay_status_t (*jsbay_local_callback_t)(jsbay_scope_t scope, void *user_data,
+    jsbay_local_t this_value, size_t argc, const jsbay_local_t *args,
+    jsbay_local_t *out_value, jsbay_local_t *out_exception);
+/* Execute callback on the owner thread with an active local scope frame without an outer VM trampoline; microtasks drain per local call, making it optimal on JavaScriptCore for 1-2 standalone operations. Heap-backed jsbay_local_t handles created inside scope stay valid until rewind or scope exit. */
+jsbay_status_t jsbay_engine_with_local_scope(int instance_id, jsbay_local_scope_callback_t callback, void *user_data);
+/* Execute callback inside a shared outer execution turn on the owner thread, batching VM entry, execution budget enforcement, and outermost microtask checkpointing across nested local operations, which amortizes JavaScriptCore locking across multi-op batches. */
+jsbay_status_t jsbay_engine_with_turn(int instance_id, jsbay_local_scope_callback_t callback, void *user_data);
+jsbay_status_t jsbay_scope_mark(jsbay_scope_t scope, jsbay_scope_mark_t *out_mark);
+jsbay_status_t jsbay_scope_rewind(jsbay_scope_t scope, jsbay_scope_mark_t mark);
+/* Promote a local value into the immediately enclosing parent scope. Fails with JSBAY_INVALID_ARGUMENT at the outermost scope. */
+jsbay_status_t jsbay_scope_escape(jsbay_scope_t scope, jsbay_local_t value, jsbay_local_t *out_escaped);
+/* Import an owned or borrowed jsbay_value_t into scope; retain a jsbay_local_t as a persistent caller-owned jsbay_value_t. */
+jsbay_status_t jsbay_local_import(jsbay_scope_t scope, jsbay_value_t value, jsbay_local_t *out_local);
+jsbay_status_t jsbay_local_retain(jsbay_scope_t scope, jsbay_local_t value, jsbay_value_t *out_value);
+jsbay_status_t jsbay_local_global(jsbay_scope_t scope, jsbay_local_t *out_global);
+jsbay_status_t jsbay_local_evaluate(jsbay_scope_t scope, jsbay_utf8_t source, jsbay_utf8_t filename, const jsbay_engine_evaluate_options_t *options, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_new_object(jsbay_scope_t scope, jsbay_local_t *out_object);
+jsbay_status_t jsbay_local_new_array(jsbay_scope_t scope, jsbay_local_t *out_array);
+jsbay_status_t jsbay_local_new_string(jsbay_scope_t scope, jsbay_utf8_t input, jsbay_local_t *out_local);
+jsbay_status_t jsbay_local_new_string_utf16(jsbay_scope_t scope, jsbay_utf16_t input, jsbay_local_t *out_local);
+jsbay_status_t jsbay_local_new_error(jsbay_scope_t scope, jsbay_utf8_t message, jsbay_local_t *out_local);
+jsbay_status_t jsbay_local_type(jsbay_scope_t scope, jsbay_local_t value, jsbay_value_kind_t *out_kind);
+jsbay_status_t jsbay_local_to_bool(jsbay_scope_t scope, jsbay_local_t value, bool *out_value);
+jsbay_status_t jsbay_local_to_number(jsbay_scope_t scope, jsbay_local_t value, double *out_value);
+/* Copy UTF-8 string bytes into caller storage without heap-allocating the caller output buffer (non-string coercion or VM UTF-8 transcoding may still use VM memory). Sets *out_len to required length; if dst is NULL or capacity is too small, returns JSBAY_INVALID_ARGUMENT without writing to dst. */
+jsbay_status_t jsbay_local_to_utf8_into(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst, size_t capacity, size_t *out_len, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_to_utf16(jsbay_scope_t scope, jsbay_local_t value, jsbay_utf16_buffer_t *out_text, jsbay_local_t *out_exception);
+/* Intern and release instance-bound property keys. Keys remain valid until released or instance teardown. */
+jsbay_status_t jsbay_key_create(int instance_id, jsbay_utf8_t name, jsbay_key_t *out_key);
+jsbay_status_t jsbay_key_release(jsbay_key_t key);
+jsbay_status_t jsbay_local_get_key(jsbay_scope_t scope, jsbay_local_t object, jsbay_key_t key, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_set_key(jsbay_scope_t scope, jsbay_local_t object, jsbay_key_t key, jsbay_local_t value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_has_key(jsbay_scope_t scope, jsbay_local_t object, jsbay_key_t key, bool *out_has, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_delete_key(jsbay_scope_t scope, jsbay_local_t object, jsbay_key_t key, bool *out_deleted, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_get(jsbay_scope_t scope, jsbay_local_t object, jsbay_utf8_t key, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_set(jsbay_scope_t scope, jsbay_local_t object, jsbay_utf8_t key, jsbay_local_t value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_has(jsbay_scope_t scope, jsbay_local_t object, jsbay_utf8_t key, bool *out_has, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_delete(jsbay_scope_t scope, jsbay_local_t object, jsbay_utf8_t key, bool *out_deleted, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_keys(jsbay_scope_t scope, jsbay_local_t object, jsbay_local_t *out_array, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_instance_of(jsbay_scope_t scope, jsbay_local_t value, jsbay_local_t constructor, bool *out_result, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_get_index(jsbay_scope_t scope, jsbay_local_t object, uint32_t index, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_set_index(jsbay_scope_t scope, jsbay_local_t object, uint32_t index, jsbay_local_t value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_call(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const jsbay_local_t *args, size_t argc, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+enum {
+    JSBAY_CALL_FLAG_SLOPPY_THIS = 1u << 0,
+};
+/* Invoke function inside scope with explicit behavior flags (JSBAY_CALL_FLAG_SLOPPY_THIS allows JavaScriptCore to pass NULL for undefined this instead of Function.prototype.call). */
+jsbay_status_t jsbay_local_call_with_flags(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const jsbay_local_t *args, size_t argc, uint32_t call_flags, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_call_0(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_call_1(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, jsbay_local_t a0, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_call_2(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, jsbay_local_t a0, jsbay_local_t a1, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_call_3(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, jsbay_local_t a0, jsbay_local_t a1, jsbay_local_t a2, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_call_4(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, jsbay_local_t a0, jsbay_local_t a1, jsbay_local_t a2, jsbay_local_t a3, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+/* Invoke new function(...args) inside scope. args may be NULL only when argc is zero. */
+jsbay_status_t jsbay_local_construct(jsbay_scope_t scope, jsbay_local_t function, const jsbay_local_t *args, size_t argc, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+/* Parse UTF-8 JSON text into a local JS value within scope. */
+jsbay_status_t jsbay_local_new_json(jsbay_scope_t scope, jsbay_utf8_t input, jsbay_local_t *out_value, jsbay_local_t *out_exception);
+/* Stringify value to JSON UTF-8 directly into caller storage. Sets *out_len to required bytes; returns JSBAY_INVALID_ARGUMENT without writing dst when unrepresentable (undefined/function/symbol) or when dst is NULL or capacity is too small. */
+jsbay_status_t jsbay_local_to_json_into(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst, size_t capacity, size_t *out_len, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_new_array_buffer(jsbay_scope_t scope, const uint8_t *data, size_t len, jsbay_local_t *out_value);
+/* Wrap caller-owned bytes as a scoped ArrayBuffer without copying. When len == 0 or creation fails before VM ownership transfers, deallocator (if non-NULL) runs exactly once before returning. */
+jsbay_status_t jsbay_local_new_array_buffer_no_copy(jsbay_scope_t scope, void *bytes, size_t len, jsbay_bytes_deallocator_t deallocator, void *user_data, jsbay_local_t *out_value);
+/* Copy visible bytes of an ArrayBuffer, TypedArray, or DataView into caller storage. Sets *out_len to byte length; if dst is NULL or capacity is too small, returns JSBAY_INVALID_ARGUMENT without writing dst. */
+jsbay_status_t jsbay_local_copy_buffer_into(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst, size_t capacity, size_t *out_len, jsbay_local_t *out_exception);
+typedef jsbay_status_t (*jsbay_local_buffer_borrow_t)(const uint8_t *bytes, size_t len, void *user_data);
+/* Synchronously lend the backing bytes of an ArrayBuffer, TypedArray, or DataView to callback without copying. Callback must not re-enter the engine, allocate JS objects, run GC, rewind scope, or destroy the instance while the pointer is borrowed. On JavaScriptCore, acquiring the backing pointer permanently pins the buffer so subsequent ArrayBuffer.prototype.transfer calls copy instead of detaching. Callback returning JSBAY_EXCEPTION is mapped to JSBAY_INVALID_ARGUMENT so out_exception remains empty unless buffer validation itself threw. */
+typedef enum {
+    JSBAY_BATCH_OP_NOP = 0,
+    JSBAY_BATCH_OP_NEW_OBJECT = 1,
+    JSBAY_BATCH_OP_NEW_ARRAY = 2,
+    JSBAY_BATCH_OP_GET_KEY = 3,
+    JSBAY_BATCH_OP_SET_KEY = 4,
+    JSBAY_BATCH_OP_GET_INDEX = 5,
+    JSBAY_BATCH_OP_SET_INDEX = 6,
+    JSBAY_BATCH_OP_CALL = 7,
+    JSBAY_BATCH_OP_CALL_KEY = 8,
+} jsbay_batch_opcode_t;
+
+enum {
+    JSBAY_BATCH_REG_TARGET = 1u << 0,
+    JSBAY_BATCH_REG_THIS = 1u << 1,
+    JSBAY_BATCH_REG_ARG0 = 1u << 2,
+    JSBAY_BATCH_REG_ARG1 = 1u << 3,
+    JSBAY_BATCH_REG_ARG2 = 1u << 4,
+    JSBAY_BATCH_REG_ARG3 = 1u << 5,
+};
+
+enum {
+    JSBAY_BATCH_FLAG_OUT_LOCAL = 1u << 0,
+    JSBAY_BATCH_FLAG_SLOPPY_THIS = 1u << 1,
+};
+
+#define JSBAY_BATCH_DISCARD_REG ((uint16_t)0xFFFFu)
+
+typedef struct {
+    uint8_t opcode;
+    uint8_t argc;
+    uint8_t reg_mask;
+    uint8_t flags;
+    uint32_t aux;
+    uint16_t dst_reg;
+    uint16_t out_slot;
+    uint32_t _pad;
+    uint64_t key;
+    uint64_t target;
+    uint64_t this_or_val;
+    uint64_t args[4];
+} jsbay_batch_op_t;
+typedef char jsbay_static_assert_batch_op_size_[(sizeof(jsbay_batch_op_t) == 72) ? 1 : -1];
+
+#define JSBAY_BATCH_PARAM_F64(idx) ((uint64_t)0xFFF9000100000000ULL | (uint32_t)(idx))
+#define JSBAY_BATCH_PARAM_LOCAL(idx) ((uint64_t)0xFFF9000200000000ULL | (uint32_t)(idx))
+
+typedef struct jsbay_plan *jsbay_plan_t;
+
+/* Compile, validate, and retain keys for a reusable local batch plan bound to instance_id and its current generation. */
+jsbay_status_t jsbay_plan_prepare(int instance_id, const jsbay_batch_op_t *ops, size_t count, uint32_t plan_flags, jsbay_plan_t *out_plan);
+/* Release a prepared execution plan. Safe to call after the engine instance has been destroyed. */
+void jsbay_plan_destroy(jsbay_plan_t plan);
+/* Execute a prepared plan inside an active local scope with optional dynamic Local and f64 parameter arrays. */
+jsbay_status_t jsbay_local_exec_plan(jsbay_scope_t scope, jsbay_plan_t plan, const jsbay_local_t *local_params, size_t local_param_count, const double *f64_params, size_t f64_param_count, jsbay_local_t *out_locals, size_t out_locals_len, size_t *out_completed, jsbay_local_t *out_exception);
+/* Execute a prepared plan and extract its final operation numeric result directly as double without allocating output locals. */
+jsbay_status_t jsbay_local_exec_plan_f64(jsbay_scope_t scope, jsbay_plan_t plan, const jsbay_local_t *local_params, size_t local_param_count, const double *f64_params, size_t f64_param_count, double *out_value, size_t *out_completed, jsbay_local_t *out_exception);
+/* Construct a temporary record object with numeric properties, call function(this_value, record), and return its numeric result in one boundary crossing. */
+jsbay_status_t jsbay_local_record_call_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const jsbay_key_t *keys, const double *values, size_t field_count, uint32_t call_flags, double *out_value, jsbay_local_t *out_exception);
+/* Invoke function repeatedly with flat numeric arguments inside one scope crossing, discarding intermediate returns and optionally returning the final numeric result. */
+jsbay_status_t jsbay_local_call_many_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const double *args, size_t call_count, size_t argc_per_call, uint32_t call_flags, double *out_last, size_t *out_completed, jsbay_local_t *out_exception);
+
+/* Execute a flat sequence of local operations inside one admitted scope boundary without re-entering the C ABI per op. Sets *out_completed (when non-NULL) to the number of operations completed before stopping or failing. */
+jsbay_status_t jsbay_local_exec_batch(jsbay_scope_t scope, const jsbay_batch_op_t *ops, size_t count, jsbay_local_t *out_locals, size_t out_locals_len, size_t *out_completed, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_local_with_buffer_bytes(jsbay_scope_t scope, jsbay_local_t value, jsbay_local_buffer_borrow_t callback, void *user_data, jsbay_local_t *out_exception);
+jsbay_status_t jsbay_engine_bind_local(int instance_id, jsbay_utf8_t name,
+                                         jsbay_local_callback_t callback, void *user_data,
+                                         jsbay_host_finalize_t finalize,
+                                         jsbay_value_t *out_function,
+                                         jsbay_value_t *out_exception);
+typedef jsbay_status_t (*jsbay_local_f64_callback_t)(void *user_data, size_t argc, const double *args, double *out_value);
+/* Bind a host numeric callback that runs directly on the engine owner thread without constructing a TurnScope frame or boxing arguments. */
+jsbay_status_t jsbay_engine_bind_local_f64(int instance_id, jsbay_utf8_t name,
+                                             jsbay_local_f64_callback_t callback, void *user_data,
+                                             jsbay_host_finalize_t finalize,
+                                             jsbay_value_t *out_function,
+                                             jsbay_value_t *out_exception);
 
 /* A platform scheduler posts an opaque task to the engine owner thread after delay_ms. schedule may be called from any thread, must enqueue asynchronously, and replaces its previous pending task. cancel may also be called from any thread (including during suspend): it must only drop the pending scheduled task so it will not run, and the Host binding must remain reusable for later schedule calls. Permanent teardown (refusing further schedules / freeing user_data) happens only when the SDK releases the binding after detach or destroy — not inside cancel. Neither callback may call engine/Value APIs. The SDK owns user_data through detach or destruction. */
 typedef void (*jsbay_loop_task_t)(void *task_data);

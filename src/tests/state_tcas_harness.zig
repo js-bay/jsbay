@@ -13,5 +13,8 @@ test {
     _ = @import("state_tcas_js_event_loop_driver_harness.zig");
     _ = @import("state_tcas_js_event_loop_driver_gap.zig");
     _ = @import("state_tcas_monitor_harness.zig");
+    _ = @import("state_tcas_handle_table_harness.zig");
+    _ = @import("state_tcas_local_scope_harness.zig");
+    _ = @import("state_tcas_turn_gate_harness.zig");
     _ = @import("state_tcas_tla_harness.zig");
 }

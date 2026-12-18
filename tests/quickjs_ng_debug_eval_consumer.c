@@ -71,21 +71,27 @@ static void stop_engine(struct state *state) {
     state->engine_started = 0;
 }
 
-static int run_frame(struct state *state) {
-    jsbay_value_t value = 0;
-    jsbay_value_t exception = 0;
-    double result = 0;
+struct frame_turn_ctx {
+    double result;
+    int ok;
+};
+
+static jsbay_status_t run_frame_in_turn(jsbay_scope_t scope, void *user_data) {
+    struct frame_turn_ctx *ctx = user_data;
+    jsbay_local_t value = 0, exception = 0;
     const jsbay_status_t status =
-        jsbay_engine_evaluate(state->instance_id, TEXT("globalThis.invoke()"),
-                              TEXT("debug-eval-contract-run.js"), NULL, &value, &exception);
-    const int ok = status == JSBAY_OK && jsbay_value_to_number(value, &result) == JSBAY_OK;
-    if (value)
-        jsbay_value_release(value);
-    if (exception)
-        jsbay_value_release(exception);
-    if (!ok)
+        jsbay_local_evaluate(scope, TEXT("globalThis.invoke()"),
+                             TEXT("debug-eval-contract-run.js"), NULL, &value, &exception);
+    if (status == JSBAY_OK && jsbay_local_to_number(scope, value, &ctx->result) == JSBAY_OK)
+        ctx->ok = 1;
+    return JSBAY_OK;
+}
+
+static int run_frame(struct state *state) {
+    struct frame_turn_ctx ctx = {0, 0};
+    if (jsbay_engine_with_turn(state->instance_id, run_frame_in_turn, &ctx) != JSBAY_OK || !ctx.ok)
         return 0;
-    printf("RESULT %.0f\n", result);
+    printf("RESULT %.0f\n", ctx.result);
     fflush(stdout);
     return 1;
 }

@@ -25,7 +25,9 @@ catch (JsException error)
 }
 ```
 
-Values created inside a callback are released automatically when the callback ends. Return one directly; do not dispose it before returning.
+Values created inside a `Bind` callback are released automatically when the callback ends. Return one directly; do not dispose it before returning.
+
+For batched turn execution and zero-boxing host callbacks, use `engine.WithTurn(scope => ...)` (`Action<TurnScope>` or `Func<TurnScope, T>`), `engine.CreateKey(name)` (`PropertyKey`, `IDisposable`), and `engine.BindLocal(name, (scope, thisValue, args) => ...)`. Inside `TurnScope`, `ulong` local values represent inline primitives (`TurnScope.Undefined`, `Null`, `False`, `True`, `Bool`, `Int32`, `Number`, `TryAsNumber`) or frame-scoped values valid until `Rewind(mark)` or scope exit. Use `Mark()` / `Rewind(mark)` inside loops, `Escape(value)` to promote a local to a parent scope, `Import(Value)` to import an owned or borrowed `Value`, `Retain(ulong)` to promote a local to a persistent `Value`, and `PropertyKey` overloads of `Get`, `Set`, `Has`, and `Delete` for repeated property access. `TurnScope` also exposes `Global()`, `Evaluate`, `NewObject`, `NewArray`, `NewString`, `NewError`, `NewJson`, `NewArrayBuffer`, `Kind`, `ToBool`, `ToNumber`, `ToString`, `ToJson`, `CopyBuffer`, `Get`/`Set` by `uint` index, `Keys`, `InstanceOf`, and `Call`.
 
 `BindSync` is for a system request that must look synchronous to JavaScript while its work completes on another thread. Its starter receives borrowed `SyncCall` values and a thread-safe `SyncCompletion`; schedule the native work, return immediately, then call `ResolveString`, `ResolveBytes`, or `Reject` once. The completion token accepts only copied bytes and has no `Value`, so it is safe to pass to a thread-pool task. It is intentionally unsuitable for work that needs the owner thread's event loop to make progress.
 

@@ -8,6 +8,40 @@ make benchmark-interop RUNNER=c_abi BACKEND=quickjs_ng
 
 The command writes one JSON record with the source fingerprint, toolchain, host details, payload, warmup, iterations, and elapsed time.
 
+## Engine and C ABI microbenchmark suite
+
+Run the paired native-versus-ABI microbenchmark suite across `quickjs_ng`, `quickjs`, and Darwin `jsc`:
+
+```sh
+bash bench/run.sh
+bash bench/run.sh --quick --backends=quickjs_ng,jsc
+zig build bench -Dbackend=quickjs_ng -Doptimize=ReleaseFast -- --samples=15
+zig build bench -Dbackend=quickjs_ng -Doptimize=ReleaseFast -- --mode=compare --json
+```
+
+The suite links the shipped `libjsbay` C ABI (`include/jsbay.h`, `include/jsbay_async.h`, `include/jsbay_bytecode.h`) alongside direct native engine bindings (`quickjs.h` and `jsbay_qjs_*` wrappers on the QuickJS family via `bench/native_backend.zig`, and `JavaScriptCore` on macOS via `bench/native_jsc.zig`). `jsbay` workloads exercise the Turn and LocalScope C ABI (`jsbay_engine_with_turn`, `jsbay_engine_with_local_scope`, `jsbay_local_*`, `jsbay_key_*`, `jsbay_scope_mark` / `jsbay_scope_rewind`, and `jsbay_engine_bind_local`), while every workload separates one-time setup, calibrated multi-sample measurement, and post-loop checksum or invocation-count verification so script parsing does not pollute runtime dispatch numbers.
+
+Each measured operation warms up, calibrates a batch size near the target sample window, alternates native and `jsbay` sample rounds, and reports `P50`, `P95`, `P99` (when at least 20 samples are collected), `MAD`, `IQR`, throughput (`ops/sec` and `MiB/s` for sized payloads), and paired overhead (`jsbay - native` and `jsbay / native`). Capabilities absent from a backend such as explicit bytecode or heap-usage snapshots on JavaScriptCore are explicitly reported as `unsupported` rather than approximated.
+
+The suite covers six workload groups:
+
+- `calls`: `call_js_0`, `call_js_1`, `call_js_4`, `call_js_generic_1`, `call_js_1_scoped` (via `jsbay_engine_with_local_scope`), `callback_host_noop`, `callback_host_add`, `callback_host_varargs`, and `callback_host_json` using precompiled driver functions and `jsbay_engine_bind_local`.
+- `objects`: `object_create_release`, `property_get_hit`, `property_get_hit_scoped` (using `jsbay_key_create` and `jsbay_local_get_key` inside `jsbay_engine_with_turn`), `property_get_miss`, `property_set_overwrite`, and isolated fresh-object `property_set_new`.
+- `values`: `handle_retain_release`, `string_roundtrip_16b`, `string_roundtrip_16k`, `string_sso_6b` (inline 6-byte SSO local strings), `arraybuffer_copy_4k`, `arraybuffer_copy_64k`, `arraybuffer_nocopy_64k`, `json_parse_small`, and `json_stringify_small`.
+- `eval`: `eval_cold_expr`, `eval_compute_loop`, `bytecode_compile`, `bytecode_run`, `eval_cache_miss`, and `eval_cache_hit`.
+- `async`: `promise_create_settle` and `promise_then_drain` with pre-installed promise handlers and drain verification.
+- `lifecycle`: `engine_lifecycle`, `memory_footprint_gc` (`jsbay_engine_run_gc` timing plus per-live-object heap delta), and `mixed_bridge_churn`.
+
+`bench/main.zig` accepts `--json`, `--quick`, `--samples=N` (1 to 101), `--mode=all|compare|jsbay|native`, `--filter=<substr>`, and `--list`. `bench/run.sh` wraps those options with `--backends=a,b`, `--out-dir=<dir>`, `--baseline=<file.jsonl>`, and `--threshold-pct=15`, writing aggregated schema v2 JSONL records (`results.jsonl`) and a cross-backend Markdown summary (`report.md`) to `--out-dir` (or a temporary directory). Compare two runs with noise-aware IQR gating via `bench/compare.mjs` (`--report`, `--baseline`, `--candidate`, `--markdown`, `--threshold-pct=15`, `--no-fail`, `--allow-mismatch`):
+
+```sh
+node bench/compare.mjs --baseline base/results.jsonl --candidate cand/results.jsonl --threshold-pct=15
+```
+
+`make benchmark-suite` runs the full cross-backend runner with `ReleaseFast`.
+
+For standalone container and mechanical-sympathy microbenchmarks outside the engine suite, run `zig build bench-roi -Doptimize=ReleaseFast` (`bench/mechanical_sympathy.zig`) or the `libs/paged_slab` package benchmark target (`(cd libs/paged_slab && zig build bench)`), which measures `paged_slab.pinLive+unpin`, `paged_slab.resolveMetadata`, and `paged_slab.allocLive+revoke`.
+
 ## Public interop benchmarks
 
 `make benchmark-interop` builds the selected public consumer in a temporary directory and prints one JSON record. It does not write to `zig-out`.

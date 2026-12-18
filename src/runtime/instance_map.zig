@@ -88,10 +88,21 @@ pub const EngineInstance = struct {
         };
     }
 
+    pub fn isTeardownPendingAtomic(self: *const EngineInstance) bool {
+        return @atomicLoad(bool, &self.teardown_pending, .acquire);
+    }
+
+    pub const OP_FLAG_TEARDOWN: u32 = 1 << 0;
+    pub const OP_FLAG_ABORT: u32 = 1 << 1;
+
     allocator: std.mem.Allocator,
     instance_id: i32,
     /// Changes on every successful publication, including when an id is reused. Asynchronous producers must capture this with `dispatch.captureInstanceToken` before starting work and use it when posting the result.
     generation: u64 = 0,
+    op_flags: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    execution_policy: @import("../types.zig").ExecutionPolicy = .interruptible,
+    synchronous_mode: bool = false,
+    prepared_plans_head: ?*anyopaque = null,
     resources: *@import("resource_limits.zig").Budget,
     execution_cpu: ?*@import("execution_cpu.zig").Ledger = null,
     engine_handles: EngineHandles,
@@ -103,6 +114,9 @@ pub const EngineInstance = struct {
     native_task_queue: @import("dispatch.zig").NativeTaskQueue = .{},
     /// Blocks new work before destruction can detach engine-thread state.
     teardown_pending: bool = false,
+    control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
+    value_shard: ?*anyopaque = null,
+    property_keys: ?*anyopaque = null,
     teardown_generation: u64 = 0,
     teardown_owner_claimed: bool = false,
     teardown_claimed: bool = false,
@@ -175,6 +189,17 @@ pub fn generationOf(instance_id: i32) ?u64 {
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
     return inst.generation;
+}
+
+/// Read the packed backend tag (or null for mono primary) under the registry lock.
+pub fn backendTagOf(instance_id: i32) ?backend.BackendType {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return switch (inst.engine_handles) {
+        .mono => null,
+        .packed_alt => |a| a.tag,
+    };
 }
 
 /// Read the generation while synchronous evaluation is admitted.
@@ -385,7 +410,9 @@ pub fn claimRuntimeTeardownForGeneration(instance_id: i32, generation: u64) ?*En
 }
 
 fn closeInstanceAdmission(inst: *EngineInstance) void {
-    inst.teardown_pending = true;
+    @atomicStore(bool, &inst.teardown_pending, true, .release);
+    _ = inst.op_flags.fetchOr(EngineInstance.OP_FLAG_TEARDOWN, .release);
+    @import("turn_directory.zig").setClosing(inst.instance_id, inst.generation);
     inst.ref_bookkeeping.mutex.lock();
     inst.ref_bookkeeping.admission_closed = true;
     inst.ref_bookkeeping.wake.broadcast();

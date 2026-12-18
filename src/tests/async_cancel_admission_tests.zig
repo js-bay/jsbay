@@ -16,12 +16,27 @@ fn createPromise(id: i32) !struct { request: u64, promise: u64 } {
 }
 
 fn installPromise(id: i32, promise: u64, name: []const u8) !void {
-    var global: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_set(global, .{ .data = name.ptr, .len = name.len }, promise, &exception));
-    try testing.expectEqual(@as(u64, 0), exception);
+    const Ctx = struct {
+        promise: u64,
+        name: []const u8,
+        status: c_int = 0,
+        exception: u64 = 0,
+        fn turn(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var global: u64 = 0;
+            var local_promise: u64 = 0;
+            self.status = c_api.jsbay_local_global(scope, &global);
+            if (self.status != 0) return 0;
+            self.status = c_api.jsbay_local_import(scope, self.promise, &local_promise);
+            if (self.status != 0) return 0;
+            self.status = c_api.jsbay_local_set(scope, global, .{ .data = self.name.ptr, .len = self.name.len }, local_promise, &self.exception);
+            return 0;
+        }
+    };
+    var ctx = Ctx{ .promise = promise, .name = name };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Ctx.turn, &ctx));
+    try testing.expectEqual(@as(c_int, 0), ctx.status);
+    try testing.expectEqual(@as(u64, 0), ctx.exception);
 }
 
 fn advance(id: i32) void {

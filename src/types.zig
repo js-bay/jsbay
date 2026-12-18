@@ -73,6 +73,11 @@ pub const ErrorEvent = extern struct {
 /// Owner-thread asynchronous error observer. The callback may retain or release Value handles, but must not run JavaScript or destroy the engine.
 pub const ErrorObserver = *const fn (*const ErrorEvent, ?*anyopaque) callconv(.c) void;
 
+pub const ExecutionPolicy = enum(c_int) {
+    interruptible = 0,
+    cooperative = 1,
+};
+
 /// Configuration for creating an engine instance.
 pub const EngineConfig = struct {
     /// Instance-level allocator for internal engine structures. Defaults to `std.heap.c_allocator` when null.
@@ -89,6 +94,10 @@ pub const EngineConfig = struct {
     max_stack_size: usize = 1024 * 1024,
     /// Create-time max JS heap hint in bytes. `0` = backend default. Hermes: applied as `GCConfig.MaxHeapSize` when the Runtime is created (also lowers `InitHeapSize` so Hermes does not clamp Max up). Overridable build default: `-Dhermes-max-heap=N`. Escargot / JSC / QuickJS: ignored here (QuickJS uses runtime `setMemoryLimit`). This is **not** `setMemoryLimit` — on Hermes/Escargot `setMemoryLimit` still returns false.
     max_heap_size: usize = 0,
+    /// Instance-level execution policy. Cooperative instances omit runtime interrupt watchdogs where optional and disable mid-script interrupt/budget APIs.
+    execution_policy: ExecutionPolicy = .interruptible,
+    /// When true, the caller runs synchronous turns without host loop scheduling.
+    synchronous_mode: bool = false,
     /// Optional ES module loader vtable. When non-null, top-level `import` statements in sources evaluated through `engine.evalModule` / `engine.importModule` are dispatched here. The pointed-to `ModuleLoader` must outlive the engine instance — the engine does not take ownership.
     ///
     /// QuickJS / QuickJS-NG: `resolve`, `load`, and `free_resolved` are wired through the runtime module callbacks.

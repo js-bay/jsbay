@@ -36,8 +36,6 @@ pub const JscInterruptState = extern struct {
     budget_depth: usize = 0,
     shutdown_deadline_ms: u64 = 0,
     shutdown_phase: c_int = 0,
-    exec_epoch: u64 = 0,
-    interrupt_target: u64 = 0,
 };
 
 /// Trampoline for the execution-time-limit watchdog. Explicitly re-arm after a false return so the next interrupt check does not depend on framework-specific callback repetition.

@@ -231,14 +231,16 @@ pub fn build(b: *std.Build) void {
     const bytecode_cache = bytecode_cache_dep.module("bytecode_cache");
     const commonjs_dep = b.dependency("commonjs", .{ .target = target, .optimize = optimize });
     const commonjs = commonjs_dep.module("commonjs");
-    const hyper_box_dep = b.dependency("hyper_box", .{ .target = target, .optimize = optimize });
-    const hyper_box = hyper_box_dep.module("hyper_box");
+    const hyper_value_dep = b.dependency("hyper_value", .{ .target = target, .optimize = optimize });
+    const hyper_value = hyper_value_dep.module("hyper_value");
     const cmph_dep = b.dependency("cmph", .{ .target = target, .optimize = optimize });
     const cmph = cmph_dep.module("cmph");
     const simd_utf_dep = b.dependency("simd_utf", .{ .target = target, .optimize = optimize });
     const simd_utf = simd_utf_dep.module("simd_utf");
     const debug_gate_dep = b.dependency("debug_gate", .{ .target = target, .optimize = optimize });
     const debug_gate = debug_gate_dep.module("debug_gate");
+    const paged_slab_dep = b.dependency("paged_slab", .{ .target = target, .optimize = optimize });
+    const paged_slab = paged_slab_dep.module("paged_slab");
     const state_tcas_dep = if (enable_state_tcas) b.lazyDependency("state_tcas", .{ .target = target, .optimize = optimize }) else null;
     const state_tcas = if (state_tcas_dep) |dep| dep.module("state_tcas") else null;
 
@@ -318,7 +320,7 @@ pub fn build(b: *std.Build) void {
         .strip = if (apple_package) true else null,
         .error_tracing = if (apple_package) false else null,
     });
-    wireImports(lib_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+    wireImports(lib_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (target.result.abi.isAndroid()) {
         if (android_sysroot) |sysroot| {
             const api = target.result.os.version_range.linux.android;
@@ -379,7 +381,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    wireImports(mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+    wireImports(mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| mod.addIncludePath(root);
 
     // Demos and benchmarks use this repository-private implementation module. It stays out of the public `jsbay` module so product consumers use the typed C ABI or the documented Zig expert modules instead.
@@ -389,7 +391,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(internal_tools_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+    wireImports(internal_tools_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| internal_tools_module.addIncludePath(root);
 
     const test_module = b.createModule(.{
@@ -398,7 +400,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+    wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
 
     build_support.applyAppleSysroot(b, test_module, apple_sysroot);
@@ -488,17 +490,30 @@ pub fn build(b: *std.Build) void {
         const run_commonjs_package = b.addRunArtifact(commonjs_tests);
         test_step.dependOn(&run_commonjs_package.step);
         package_test_step.dependOn(&run_commonjs_package.step);
-        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, hyper_box_dep, "hyper_box", hyper_box, target, optimize, true, test_filter);
+        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, hyper_value_dep, "hyper_value", hyper_value, target, optimize, true, test_filter);
         _ = build_support.addSimplePackageTest(b, test_step, package_test_step, cmph_dep, "cmph", cmph, target, optimize, false, test_filter);
         const simd_utf_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, simd_utf_dep, "simd_utf", simd_utf, target, optimize, false, test_filter);
         _ = build_support.addSimplePackageTest(b, test_step, package_test_step, debug_gate_dep, "debug_gate", debug_gate, target, optimize, false, test_filter);
+        const paged_slab_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = paged_slab_dep.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "paged_slab", .module = paged_slab },
+                .{ .name = "zev", .module = zev },
+            },
+        }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const run_paged_slab_package = b.addRunArtifact(paged_slab_tests);
+        test_step.dependOn(&run_paged_slab_package.step);
+        package_test_step.dependOn(&run_paged_slab_package.step);
         const fuzz_engine_mod = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
-        wireImports(fuzz_engine_mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+        wireImports(fuzz_engine_mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
         if (state_tcas) |state_tcas_mod| fuzz_engine_mod.addImport("state_tcas", state_tcas_mod);
         build_support.applyAppleSysroot(b, fuzz_engine_mod, apple_sysroot);
         fuzz_engine_mod.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
@@ -550,6 +565,8 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "state_tcas", .module = state_tcas_mod },
                         .{ .name = "js_event_loop", .module = js_event_loop },
                         .{ .name = "zev", .module = zev },
+                        .{ .name = "hyper_value", .module = hyper_value },
+                        .{ .name = "paged_slab", .module = paged_slab },
                     },
                 }),
                 .filters = if (test_filter) |filter| &.{filter} else &.{},
@@ -597,7 +614,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .pic = true,
         });
-        wireImports(contract_module, contract_build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+        wireImports(contract_module, contract_build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
         addPlatformCompatSources(b, contract_module);
         addBackendSources(b, contract_module, packed_backends, false, os, qjs_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
         contract_module.linkSystemLibrary("m", .{});
@@ -625,7 +642,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(conformance_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+    wireImports(conformance_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
     addPlatformCompatSources(b, conformance_module);
     addBackendSources(b, conformance_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
     const conformance_library = b.addLibrary(.{
@@ -673,30 +690,75 @@ pub fn build(b: *std.Build) void {
     if (library_only) return;
 
     // --- Benchmark executable ---
-    // Separate binary that imports jsbay and measures eval, native-call, promise, and typed-array throughput.
+    // Links the shipped jsbay library via the public C ABI and imports direct native engine bindings for paired overhead baselines.
+    const bench_c_headers = b.addWriteFiles();
+    const bench_umbrella_h = bench_c_headers.add("jsbay_bench_abi.h",
+        \\#include "jsbay.h"
+        \\#include "jsbay_async.h"
+        \\#include "jsbay_bytecode.h"
+        \\
+    );
+    const bench_abi_tc = b.addTranslateC(.{
+        .root_source_file = bench_umbrella_h,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bench_abi_tc.addIncludePath(b.path("include"));
+    const bench_abi_mod = bench_abi_tc.createModule();
+
     const bench_module = b.createModule(.{
         .root_source_file = b.path("bench/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    bench_module.addImport("jsbay_tools", internal_tools_module);
-    wireImports(bench_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
-
-    addPlatformCompatSources(b, bench_module);
-    addBackendSources(b, bench_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+    bench_module.addImport("jsbay_c_abi", bench_abi_mod);
+    bench_module.addIncludePath(b.path("include"));
+    bench_module.linkLibrary(lib);
+    bench_module.addOptions("build_options", build_options);
+    if (qjs_mod) |qjs| bench_module.addImport("qjs", qjs);
+    if (backend == .escargot) {
+        addEscargotSources(b, bench_module, spike_escargot_install, spike_libstdcxx.?, false);
+    }
+    for (lib.root_module.include_dirs.items) |include| switch (include) {
+        .framework_path => |p| bench_module.addFrameworkPath(p),
+        .framework_path_system => |p| bench_module.addSystemFrameworkPath(p),
+        else => {},
+    };
+    if (backend == .jsc and (os == .macos or os == .ios)) {
+        bench_module.linkFramework("JavaScriptCore", .{});
+        bench_module.linkFramework("Foundation", .{});
+    }
 
     const bench_exe = b.addExecutable(.{
         .name = b.fmt("bench-{s}", .{@tagName(backend)}),
         .root_module = bench_module,
     });
+    if (lib.zig_lib_dir) |compiler_lib| {
+        bench_exe.zig_lib_dir = compiler_lib;
+        compiler_lib.addStepDependencies(&bench_exe.step);
+    }
 
     const run_bench = b.addRunArtifact(bench_exe);
     forwardRunArgs(b, run_bench);
     const bench_step = b.step("bench", "Run js-bay benchmarks");
     bench_step.dependOn(&run_bench.step);
 
-    const ms_hyper_box = b.dependency("hyper_box", .{ .target = target, .optimize = .ReleaseFast }).module("hyper_box");
+    const bench_test_module = b.createModule(.{
+        .root_source_file = b.path("bench/harness.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const bench_unit_tests = b.addTest(.{
+        .root_module = bench_test_module,
+    });
+    const run_bench_unit_tests = b.addRunArtifact(bench_unit_tests);
+    const test_bench_step = b.step("test-bench", "Run benchmark harness unit tests");
+    test_bench_step.dependOn(&run_bench_unit_tests.step);
+    test_step.dependOn(&run_bench_unit_tests.step);
+
+    const ms_hyper_value = b.dependency("hyper_value", .{ .target = target, .optimize = .ReleaseFast }).module("hyper_value");
     const ms_cmph = b.dependency("cmph", .{ .target = target, .optimize = .ReleaseFast }).module("cmph");
     const ms_simd_utf = b.dependency("simd_utf", .{ .target = target, .optimize = .ReleaseFast }).module("simd_utf");
     const ms_debug_gate = b.dependency("debug_gate", .{ .target = target, .optimize = .ReleaseFast }).module("debug_gate");
@@ -712,7 +774,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .link_libc = true,
     });
-    ms_bench_module.addImport("hyper_box", ms_hyper_box);
+    ms_bench_module.addImport("hyper_value", ms_hyper_value);
     ms_bench_module.addImport("cmph", ms_cmph);
     ms_bench_module.addImport("simd_utf", ms_simd_utf);
     ms_bench_module.addImport("bit_matrix", bit_matrix_mod);
@@ -738,7 +800,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     demo_module.addImport("jsbay_tools", internal_tools_module);
-    wireImports(demo_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
+    wireImports(demo_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
 
     addPlatformCompatSources(b, demo_module);
     addBackendSources(b, demo_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
@@ -831,7 +893,7 @@ pub fn build(b: *std.Build) void {
         });
         build_support.applyAppleSysroot(b, safari_module, apple_sysroot);
         safari_module.addImport("jsbay_tools", internal_tools_module);
-        wireImports(safari_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, null);
+        wireImports(safari_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, null);
         addBackendSources(b, safari_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
         safari_module.linkFramework("JavaScriptCore", .{});
         safari_module.linkFramework("Foundation", .{});
@@ -1206,7 +1268,7 @@ fn ohosLibTriple(arch: std.Target.Cpu.Arch) []const u8 {
 }
 
 /// Only identical module imports belong here. Sources, target/link setup, test dependencies and private tooling imports remain explicit at their call sites.
-fn wireImports(module: *std.Build.Module, options: *std.Build.Step.Options, zev: *std.Build.Module, event_loop: *std.Build.Module, inspector: *std.Build.Module, transport: *std.Build.Module, bytecode_cache: *std.Build.Module, commonjs: *std.Build.Module, hyper_box: *std.Build.Module, cmph: *std.Build.Module, simd_utf: *std.Build.Module, debug_gate: *std.Build.Module, qjs: ?*std.Build.Module) void {
+fn wireImports(module: *std.Build.Module, options: *std.Build.Step.Options, zev: *std.Build.Module, event_loop: *std.Build.Module, inspector: *std.Build.Module, transport: *std.Build.Module, bytecode_cache: *std.Build.Module, commonjs: *std.Build.Module, hyper_value: *std.Build.Module, cmph: *std.Build.Module, simd_utf: *std.Build.Module, debug_gate: *std.Build.Module, paged_slab: *std.Build.Module, qjs: ?*std.Build.Module) void {
     module.addOptions("build_options", options);
     module.addImport("zev", zev);
     module.addImport("js_event_loop", event_loop);
@@ -1214,10 +1276,11 @@ fn wireImports(module: *std.Build.Module, options: *std.Build.Step.Options, zev:
     module.addImport("inspector_transport", transport);
     module.addImport("bytecode_cache", bytecode_cache);
     module.addImport("commonjs", commonjs);
-    module.addImport("hyper_box", hyper_box);
+    module.addImport("hyper_value", hyper_value);
     module.addImport("cmph", cmph);
     module.addImport("simd_utf", simd_utf);
     module.addImport("debug_gate", debug_gate);
+    module.addImport("paged_slab", paged_slab);
     if (qjs) |mod| module.addImport("qjs", mod);
 }
 

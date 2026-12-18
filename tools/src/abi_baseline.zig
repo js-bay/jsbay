@@ -1,4 +1,4 @@
-//! Public C ABI / Zig export baseline (v0.1.4) and internal c_allocator ratchet checks.
+//! Public C ABI / Zig export baseline and internal c_allocator ratchet checks.
 const std = @import("std");
 const tables = @import("abi_baseline_tables.zig");
 
@@ -15,7 +15,7 @@ pub fn checkBaselineHeaders(symbols: *const std.StringHashMap(void)) !void {
     for (baseline_c_symbols) |sym| {
         if (!symbols.contains(sym)) {
             failed = true;
-            std.debug.print("missing v0.1.4 baseline C symbol: {s}\n", .{sym});
+            std.debug.print("missing baseline C symbol: {s}\n", .{sym});
         }
     }
     if (failed) return error.PolicyFailure;
@@ -85,27 +85,24 @@ pub fn checkRootExportsSource(allocator: std.mem.Allocator, source: []const u8) 
     for (baseline_root_exports) |name| {
         if (!present.contains(name)) {
             failed = true;
-            std.debug.print("missing v0.1.4 baseline Zig root export: {s}\n", .{name});
+            std.debug.print("missing baseline Zig root export: {s}\n", .{name});
         }
     }
     if (failed) return error.PolicyFailure;
 }
 
-/// C ABI symbols exported from `src/c_api.zig` and declared in headers without aliases inside `root.c_api` in v0.1.4.
+/// C ABI symbols exported from `src/c_api.zig` and declared in headers without aliases inside `root.c_api`.
 fn isExternalCAbiSymbol(sym: []const u8) bool {
     for ([_][]const u8{
-        "jsbay_async_cancel",            "jsbay_async_complete", "jsbay_engine_cancel",
-        "jsbay_engine_with_value_scope", "jsbay_promise_create", "jsbay_promise_settle",
-        "jsbay_value_call_0",            "jsbay_value_call_1",   "jsbay_value_call_2",
-        "jsbay_value_call_3",            "jsbay_value_call_4",   "jsbay_value_new_sso_string",
-        "jsbay_value_to_sso_utf8",
+        "jsbay_async_cancel",   "jsbay_async_complete", "jsbay_engine_cancel",
+        "jsbay_promise_create", "jsbay_promise_settle",
     }) |excluded| if (std.mem.eql(u8, sym, excluded)) return true;
     return false;
 }
 
 fn checkNamespaceExports(allocator: std.mem.Allocator, source: []const u8, ns: []const u8, expected: []const []const u8) !bool {
     const body = extractStructBody(source, ns) orelse {
-        std.debug.print("missing v0.1.4 namespace struct: {s}\n", .{ns});
+        std.debug.print("missing baseline namespace struct: {s}\n", .{ns});
         return true;
     };
     var decls = try collectPubDecls(allocator, body, false);
@@ -113,7 +110,7 @@ fn checkNamespaceExports(allocator: std.mem.Allocator, source: []const u8, ns: [
     var failed = false;
     for (expected) |sym| if (!decls.contains(sym)) {
         failed = true;
-        std.debug.print("missing v0.1.4 {s} export: {s}\n", .{ ns, sym });
+        std.debug.print("missing baseline {s} export: {s}\n", .{ ns, sym });
     };
     return failed;
 }
@@ -125,15 +122,15 @@ pub fn checkNestedExportsSource(allocator: std.mem.Allocator, root_source: []con
         defer c_api_decls.deinit();
         for (baseline_c_symbols) |sym| if (!isExternalCAbiSymbol(sym) and !c_api_decls.contains(sym)) {
             failed = true;
-            std.debug.print("missing v0.1.4 nested c_api export: {s}\n", .{sym});
+            std.debug.print("missing baseline nested c_api export: {s}\n", .{sym});
         };
         for (baseline_c_api_types) |sym| if (!c_api_decls.contains(sym)) {
             failed = true;
-            std.debug.print("missing v0.1.4 nested c_api type: {s}\n", .{sym});
+            std.debug.print("missing baseline nested c_api type: {s}\n", .{sym});
         };
     } else {
         failed = true;
-        std.debug.print("missing v0.1.4 namespace struct: c_api\n", .{});
+        std.debug.print("missing baseline namespace struct: c_api\n", .{});
     }
     if (try checkNamespaceExports(allocator, root_source, "dispatch", &baseline_dispatch_exports)) failed = true;
     if (try checkNamespaceExports(allocator, root_source, "tsfn", &baseline_tsfn_exports)) failed = true;
@@ -142,7 +139,7 @@ pub fn checkNestedExportsSource(allocator: std.mem.Allocator, root_source: []con
     for ([_][]const u8{ "BridgeAtom", "BRIDGE_ATOM_NAMES", "BridgeAtomMatcher", "matchBridgeAtom" }) |sym| {
         if (!bridge_decls.contains(sym)) {
             failed = true;
-            std.debug.print("missing v0.1.4 bridge_atoms export: {s}\n", .{sym});
+            std.debug.print("missing baseline bridge_atoms export: {s}\n", .{sym});
         }
     }
     if (failed) return error.PolicyFailure;

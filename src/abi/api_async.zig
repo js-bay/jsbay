@@ -112,10 +112,11 @@ pub fn create(instance_id: types.InstanceId) CreateResult {
 
 /// Settle with an existing owner-thread public value. `value` remains owned by its caller.
 pub fn settle(request_id: u64, outcome: Outcome, value_handle: u64) c_int {
-    const entry = api_value.get(value_handle) orelse return 5;
     const instance_id = instanceFor(request_id) orelse return 5;
-    if (entry.instance_id != instance_id.toInt()) return 2;
     if (!api_value.isOwner(instance_id.toInt())) return 3;
+    const meta = api_value.resolveMetadata(value_handle) orelse return 5;
+    if (meta.instance_id != instance_id.toInt()) return 2;
+    const entry = api_value.get(value_handle) orelse return 5;
     const request = switch (claim(request_id)) {
         .ok => |request| request,
         .status => |status| return status,

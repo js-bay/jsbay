@@ -956,6 +956,71 @@ int jsbay_objc_sdk_probe(void) {
               @"same-id replacement did not evaluate");
         Check([replacementValue close:&error], error.localizedDescription);
         Check([replacement close:&error], error.localizedDescription);
+
+        JSBayEngine *turnEngine = [[JSBayEngine alloc] initWithIdentifier:81901
+                                                   allowMainRunLoopAttach:YES
+                                                                    error:&error];
+        Check(turnEngine != nil, error.localizedDescription);
+        JSBayPropertyKey *turnKey = [turnEngine createKey:@"score" error:&error];
+        Check(turnKey != nil, error.localizedDescription);
+        JSBayValue *localFn = [turnEngine
+            bindLocal:@"objcLocalAdd"
+             callback:^uint64_t(JSBayTurnScope *scope, uint64_t thisValue,
+                                const uint64_t *arguments, size_t argumentCount,
+                                NSError **cbError) {
+                 (void)thisValue;
+                 double a = 0, b = 0;
+                 if (argumentCount > 0 && ![JSBayTurnScope isNumberLocal:arguments[0] output:&a] &&
+                     ![scope numberValueOfLocal:arguments[0] output:&a error:cbError])
+                     return 0;
+                 if (argumentCount > 1 && ![JSBayTurnScope isNumberLocal:arguments[1] output:&b] &&
+                     ![scope numberValueOfLocal:arguments[1] output:&b error:cbError])
+                     return 0;
+                 return [JSBayTurnScope numberLocal:a + b];
+             }
+                error:&error];
+        Check(localFn != nil, error.localizedDescription);
+        __block JSBayTurnScope *staleScope = nil;
+        __block JSBayValue *retainedFromTurn = nil;
+        BOOL turnOk = [turnEngine
+            withTurn:^BOOL(JSBayTurnScope *scope, NSError **turnError) {
+                staleScope = scope;
+                uint64_t mark = 0;
+                if (![scope mark:&mark error:turnError])
+                    return NO;
+                uint64_t obj = [scope newObjectWithError:turnError];
+                if (!obj)
+                    return NO;
+                uint64_t sum = [scope evaluate:@"objcLocalAdd(19, 23)"
+                                      filename:@"objc-turn.js"
+                                         error:turnError];
+                if (!sum)
+                    return NO;
+                if (![scope setValue:sum forKey:turnKey onObject:obj error:turnError])
+                    return NO;
+                uint64_t got = [scope getKey:turnKey onObject:obj error:turnError];
+                double gotNum = 0;
+                if (!got || ![JSBayTurnScope isNumberLocal:got output:&gotNum] || gotNum != 42)
+                    return NO;
+                retainedFromTurn = [scope retainLocal:obj error:turnError];
+                if (!retainedFromTurn)
+                    return NO;
+                return [scope rewindToMark:mark error:turnError];
+            }
+               error:&error];
+        Check(turnOk, error.localizedDescription);
+        error = nil;
+        Check([staleScope newObjectWithError:&error] == 0 && error.code == JSBayErrorStaleValue,
+              @"expired JSBayTurnScope did not return stale error");
+        error = nil;
+        JSBayValue *scoreVal = [retainedFromTurn valueForKey:@"score" error:&error];
+        Check(scoreVal != nil && [scoreVal numberValue:&number error:&error] && number == 42,
+              @"retained turn object lost property after rewind");
+        Check([scoreVal close:&error], error.localizedDescription);
+        Check([retainedFromTurn close:&error], error.localizedDescription);
+        Check([localFn close:&error], error.localizedDescription);
+        Check([turnKey close:&error], error.localizedDescription);
+        Check([turnEngine close:&error], error.localizedDescription);
     }
     return 0;
 }
