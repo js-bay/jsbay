@@ -21,7 +21,7 @@ pub fn compile(ctx: ActiveEngine.Context, source: []const u8, filename: []const 
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => compileQuickJs(ctx, source, filename),
         .jsc => .{ .unsupported = true },
-        .escargot => .{ .unsupported = true },
+        .escargot, .jsvm => .{ .unsupported = true },
         .hermes => compileHermes(ctx, source, filename),
     };
 }
@@ -31,7 +31,7 @@ pub fn run(ctx: ActiveEngine.Context, bytes: []const u8) Result {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => runQuickJs(ctx, bytes),
         .jsc => .{ .unsupported = true },
-        .escargot => .{ .unsupported = true },
+        .escargot, .jsvm => .{ .unsupported = true },
         .hermes => runHermes(ctx, bytes),
     };
 }

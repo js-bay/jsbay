@@ -92,6 +92,7 @@ pub fn compile(
             if (out.bytes) |b| return .{ .bytes = b, .err = null, .err_is_heap = false };
             return .{ .bytes = null, .err = out.err, .err_is_heap = out.err_is_heap };
         },
+        .jsvm => return .{ .err = "bytecode cache is not supported on JSVM backend", .err_is_heap = false },
     }
 }
 
@@ -155,6 +156,7 @@ pub fn runBytecode(instance_id: i32, bytes: []const u8) types.EvalResult {
             }
             return @import("../backend/hermes.zig").hermesRunBytecode(ctx, bytes);
         },
+        .jsvm => return .{ .err = "bytecode cache is not supported on JSVM backend", .err_is_heap = false },
     }
 }
 

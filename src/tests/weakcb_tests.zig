@@ -20,6 +20,7 @@ const native_handle = switch (backend.active_backend) {
     .jsc => @import("../backend/jsc/native_handle.zig"),
     .escargot => @import("../backend/escargot/native_handle.zig"),
     .hermes => @import("../backend/hermes/native_handle.zig"),
+    .jsvm => @import("../backend/jsvm/native_handle.zig"),
 };
 
 const ActiveEngine = backend.ActiveEngine;
@@ -106,7 +107,7 @@ test "weakcb: finalizer fires for NativeHandle instance on teardown" {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => native_handle.init(instance.monoRuntime().?),
         .jsc => native_handle.init(),
-        .escargot, .hermes => native_handle.init(),
+        .escargot, .hermes, .jsvm => native_handle.init(),
     }
 
     {

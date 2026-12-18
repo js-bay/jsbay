@@ -19,13 +19,14 @@ pub fn packedCount() usize {
     if (isPacked(.jsc)) n += 1;
     if (isPacked(.escargot)) n += 1;
     if (isPacked(.hermes)) n += 1;
+    if (isPacked(.jsvm)) n += 1;
     return n;
 }
 
 /// Fill `out` with packed backend tags; returns count written.
 pub fn availableBackends(out: []Backend) usize {
     var n: usize = 0;
-    const order = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes };
+    const order = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm };
     for (order) |tag| {
         if (!isPacked(tag)) continue;
         if (n >= out.len) break;
@@ -124,8 +125,8 @@ test "multi_pack: availableBackends matches packed bits" {
 test "multi_pack: createWithBackend primary packed engine" {
     const tag = build_options.backend;
     if (!isPacked(tag)) return error.SkipZigTest;
-    // Bare create/destroy in this module covers multi-packable engines only; spike single-backends use the primary EngineInstance path.
-    if (tag == .escargot or tag == .hermes) return error.SkipZigTest;
+    // Bare create/destroy in this module covers multi-packable engines only; single-backends use the primary EngineInstance path.
+    if (tag == .escargot or tag == .hermes or tag == .jsvm) return error.SkipZigTest;
     const inst = createWithBackend(tag) orelse return error.CreateFailed;
     defer destroyBare(inst);
     try std.testing.expectEqual(tag, inst.tag);
@@ -170,7 +171,7 @@ test "multi_pack: dual create real quickjs_ng and jsc when both packed" {
 }
 
 test "multi_pack: predicate agrees with build bit contract for every backend" {
-    const tags = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes };
+    const tags = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm };
     for (tags, 0..) |tag, index| {
         const expected = (backend_mod.packed_backend_bits & (@as(u32, 1) << @intCast(index))) != 0;
         try std.testing.expectEqual(expected, isPacked(tag));

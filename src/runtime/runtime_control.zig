@@ -66,7 +66,7 @@ pub fn supportsMidScriptUserInterrupt() bool {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => true,
         .jsc => @import("../backend/jsc/polling_config.zig").supportsInterrupt(),
-        .escargot, .hermes => false,
+        .escargot, .hermes, .jsvm => false,
     };
 }
 

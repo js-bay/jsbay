@@ -45,7 +45,7 @@ fn statusException(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) ba
 
 pub fn install(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
     if (comptime backend.isJscApiBackend(backend.active_backend)) return jscInstall(alloc, id, ctx, name, callback, user_data, finalize);
-    if (comptime backend.isSpikeBackend(backend.active_backend)) {
+    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         return spikeInstall(alloc, id, ctx, name, callback, user_data, finalize);
     }
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -146,18 +146,25 @@ fn spikeThrow(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend
         return null;
     }
     if (comptime backend.active_backend == .hermes) @import("../backend/hermes/c_api.zig").hermes_throw(ctx, message);
+    if (comptime backend.active_backend == .jsvm) @import("../backend/jsvm/c_api.zig").jsvm_throw(ctx, message);
     return null;
 }
 
 fn spikeThrowValue(ctx: backend.ActiveEngine.Context, exception: backend.ActiveEngine.Value) backend.ActiveEngine.Value {
-    if (comptime backend.isSpikeBackend(backend.active_backend)) {
+    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         if (comptime backend.active_backend == .escargot) {
             @import("../backend/escargot/c_api.zig").escargot_throw_value(ctx, exception);
-        } else {
+        } else if (comptime backend.active_backend == .hermes) {
             const api = @import("../backend/hermes/c_api.zig");
             if (!api.hermes_take_throw_value(ctx, exception)) {
                 backend.ActiveEngine.freeValue(ctx, exception);
                 api.hermes_throw_static(ctx, "native callback exception transfer failed");
+            }
+        } else {
+            const api = @import("../backend/jsvm/c_api.zig");
+            if (!api.jsvm_take_throw_value(ctx, exception)) {
+                backend.ActiveEngine.freeValue(ctx, exception);
+                api.jsvm_throw_static(ctx, "native callback exception transfer failed");
             }
         }
         return null;

@@ -233,7 +233,7 @@ fn compileWrapper(
             // Protect so the caller can freeValue (JSValueUnprotect) symmetrically.
             return ActiveEngine.dupValue(ctx, raw);
         },
-        .escargot, .hermes => {
+        .escargot, .hermes, .jsvm => {
             const r = ActiveEngine.evalValue(ctx, source, filename);
             if (r.err_text) |e| {
                 std.heap.c_allocator.free(e);
@@ -326,9 +326,9 @@ pub fn runCommonJS(instance_id: i32, bytes: []const u8, filename: []const u8) Cj
         .jsc => {
             return .{ .err = "runCommonJS not supported on JSC", .err_is_heap = false };
         },
-        .escargot, .hermes => {
-            // No stable bytecode blob on Escargot; Hermes .hbc path is separate (hermesCompileBytecode). Text CJS goes through require()/evalAsCjs + evalValue.
-            return .{ .err = "runCommonJS bytecode path not supported on Escargot/Hermes", .err_is_heap = false };
+        .escargot, .hermes, .jsvm => {
+            // No stable bytecode blob on Escargot/JSVM; Hermes .hbc path is separate (hermesCompileBytecode). Text CJS goes through require()/evalAsCjs + evalValue.
+            return .{ .err = "runCommonJS bytecode path not supported on this backend", .err_is_heap = false };
         },
     }
 }
@@ -369,7 +369,7 @@ pub fn evalCachedCjs(
 ) CjsCacheResult {
     if (!@import("build_options").bytecode_cache) return plainCjs(instance_id, source, filename);
     // JSC/Escargot have no QJS-shaped CJS bytecode replay; Hermes .hbc is a different format (hermesCompileBytecode / hermesRunBytecode). Bypass so stale or engine-native blobs cannot block plain require()/evalAsCjs.
-    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend))
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))
         return plainCjs(instance_id, source, filename);
     // Callers already opted this named module into the cache, so modules of any size use it; only unsafe or disabled roots fall back to plain evaluation.
     if (!cache.isSafeVersion(version) or cache_dir.len == 0) return plainCjs(instance_id, source, filename);
@@ -458,7 +458,7 @@ fn registerGlobalRequire(ctx: ActiveEngine.Context) bool {
             jsc_mod.JscBackend.setProperty(jsc_ctx, global, "require", @ptrCast(fn_obj));
             return true;
         },
-        .escargot, .hermes => {
+        .escargot, .hermes, .jsvm => {
             const fn_obj = ActiveEngine.makeNativeFunction(ctx, "require", &spikeRequireCb, null) orelse return false;
             const global = ActiveEngine.getGlobalObject(ctx);
             defer ActiveEngine.freeValue(ctx, global);
@@ -499,7 +499,7 @@ fn newNativeRequire(ctx: ActiveEngine.Context) ActiveEngine.Value {
             if (value != null) jsc_mod.jsc.JSValueProtect(ctx_ref, value);
             return value;
         },
-        .escargot, .hermes => return ActiveEngine.makeNativeFunction(ctx, "require", &spikeModuleRequireCb, null) orelse null,
+        .escargot, .hermes, .jsvm => return ActiveEngine.makeNativeFunction(ctx, "require", &spikeModuleRequireCb, null) orelse null,
     }
 }
 
@@ -779,7 +779,7 @@ fn registerGlobalCjsCache(ctx: ActiveEngine.Context) bool {
             return true;
         },
         .jsc => return false,
-        .escargot, .hermes => return false,
+        .escargot, .hermes, .jsvm => return false,
     }
 }
 

@@ -17,6 +17,7 @@ pub fn isPacked(tag: BackendType) bool {
         .jsc => 1 << 2,
         .escargot => 1 << 3,
         .hermes => 1 << 4,
+        .jsvm => 1 << 5,
     };
     return (packed_backend_bits & bit) != 0;
 }
@@ -39,9 +40,13 @@ pub fn isHermesBackend(tag: BackendType) bool {
     return tag == .hermes;
 }
 
-/// Pointer-handle value backends that are not QuickJS (JSC, Escargot, Hermes).
+pub fn isJsvmBackend(tag: BackendType) bool {
+    return tag == .jsvm;
+}
+
+/// Pointer-handle value backends that are not QuickJS (JSC, Escargot, Hermes, JSVM).
 pub fn isPointerValueBackend(tag: BackendType) bool {
-    return tag == .jsc or tag == .escargot or tag == .hermes;
+    return tag == .jsc or tag == .escargot or tag == .hermes or tag == .jsvm;
 }
 
 /// Whether this engine exposes the bytecode debugger hooks used by debugger.zig.
@@ -69,6 +74,7 @@ pub fn Engine(comptime tag: BackendType) type {
         .jsc => @import("backend/jsc.zig").JscBackend,
         .escargot => @import("backend/escargot.zig").EscargotBackend,
         .hermes => @import("backend/hermes.zig").HermesBackend,
+        .jsvm => @import("backend/jsvm.zig").JsvmBackend,
     };
 }
 
@@ -80,6 +86,7 @@ pub fn EngineModule(comptime tag: BackendType) type {
         .jsc => @import("backend/jsc.zig"),
         .escargot => @import("backend/escargot.zig"),
         .hermes => @import("backend/hermes.zig"),
+        .jsvm => @import("backend/jsvm.zig"),
     };
 }
 
@@ -91,6 +98,7 @@ pub const BackendC = enum(c_int) {
     jsc = 3,
     escargot = 4,
     hermes = 5,
+    jsvm = 6,
     _,
 };
 
@@ -101,6 +109,7 @@ pub fn libraryBackendC() BackendC {
         .jsc => .jsc,
         .escargot => .escargot,
         .hermes => .hermes,
+        .jsvm => .jsvm,
     };
 }
 
@@ -111,6 +120,7 @@ pub fn backendToC(tag: BackendType) BackendC {
         .jsc => .jsc,
         .escargot => .escargot,
         .hermes => .hermes,
+        .jsvm => .jsvm,
     };
 }
 
@@ -123,6 +133,7 @@ pub fn backendFromC(raw: c_int) ?BackendType {
         @backingInt(BackendC.jsc) => .jsc,
         @backingInt(BackendC.escargot) => .escargot,
         @backingInt(BackendC.hermes) => .hermes,
+        @backingInt(BackendC.jsvm) => .jsvm,
         else => null,
     };
 }
@@ -146,8 +157,8 @@ pub fn libraryCapabilityFlags() u32 {
 /// Derive capabilities for an instance using the selected backend and primary-only public API limits.
 pub fn capabilityFlagsFor(tag: BackendType, primary: bool) u32 {
     var flags: u32 = 0;
-    // Interrupt + execution deadline only when mid-script requestInterrupt is real (QJS interrupt handler / JSC time-limit). Escargot/Hermes refuse requestInterrupt — clear CAP_INTERRUPT_DEADLINE so capability discovery matches runtime_control.supportsMidScriptUserInterrupt.
-    const interrupt_supported = !isSpikeBackend(tag) and (tag != .jsc or
+    // Interrupt + execution deadline only when mid-script requestInterrupt is real (QJS interrupt handler / JSC time-limit). Escargot/Hermes/JSVM refuse requestInterrupt — clear CAP_INTERRUPT_DEADLINE so capability discovery matches runtime_control.supportsMidScriptUserInterrupt.
+    const interrupt_supported = !isSpikeBackend(tag) and tag != .jsvm and (tag != .jsc or
         @import("backend/jsc/polling_config.zig").supportsInterrupt());
     if (interrupt_supported) {
         flags |= CapabilityFlags.interrupt_deadline;
@@ -161,8 +172,10 @@ pub fn capabilityFlagsFor(tag: BackendType, primary: bool) u32 {
         if (primary and build_options.bytecode_cache) {
             flags |= CapabilityFlags.persistent_bytecode_cache;
         }
+    } else if (tag == .jsvm) {
+        flags |= CapabilityFlags.heap_usage_snapshot;
     }
-    if (primary and (supportsDebugger(tag) or isHermesBackend(tag)) and build_options.inspector) {
+    if (primary and (supportsDebugger(tag) or isHermesBackend(tag) or isJsvmBackend(tag)) and build_options.inspector) {
         flags |= CapabilityFlags.cdp_source_debugger;
     }
     if (primary and tag == .jsc) {
