@@ -30,9 +30,23 @@ function expectStatus(operation: () => void, status: JsBayStatus, message: strin
 /* This is deliberately exported so a Worker consumer can invoke it on a device. It covers synchronous callback scope ownership without creating a second JavaScript or QuickJS thread. */
 export function harmonyConformance(): boolean {
   const engine = Engine.create(904);
+
   let escaped: Value | undefined;
   let borrowed: Value | undefined;
   try {
+    const byteSource = new Uint8Array([255, 52, 48, 43, 50, 255]);
+    const byteResult = engine.evaluate(byteSource.subarray(1, 5), 'bytes.js');
+    try {
+      expect(byteResult.toNumber() === 42, 'UTF-8 source respects the view window');
+    } finally {
+      byteResult.close();
+    }
+    const viewResult = engine.evaluate(new DataView(byteSource.buffer, 1, 4), 'view.js');
+    viewResult.close();
+    engine.evaluate(new ArrayBuffer(0), 'empty-source.js').close();
+    expect(engine.postScript(byteSource.subarray(1, 5), 'posted-bytes.js'), 'UTF-8 byte submission admitted');
+    expectStatus(() => engine.evaluate(new Uint8Array([255]), 'invalid-utf8.js'), JsBayStatus.InvalidArgument, 'invalid UTF-8 source');
+    expectStatus(() => engine.evaluate(new Uint8Array([226, 130]), 'truncated-utf8.js'), JsBayStatus.InvalidArgument, 'truncated UTF-8 source');
     const binding = engine.bind('scopeProbe', (_this: Value, args: Value[]): Value => {
       borrowed = args[0];
       escaped = args[0].retain();

@@ -36,6 +36,41 @@ RunLoopDeliveryChild("--null-context");
 RunLoopStatusLockOrder();
 using (var engine = new Engine(41001))
 {
+    var sourceBytes = new byte[] { 255, 52, 48, 43, 50, 255 };
+    using (var byteAnswer = engine.Evaluate(sourceBytes.AsSpan(1, 4)))
+    {
+        Check.Equal(42d, byteAnswer.Number(), "UTF-8 source span window");
+    }
+    using (var emptySource = engine.Evaluate(ReadOnlySpan<byte>.Empty))
+    {
+        Check.Equal(ValueKind.Undefined, emptySource.Kind(), "empty UTF-8 source");
+    }
+    foreach (var invalid in new[] { new byte[] { 255 }, new byte[] { 226, 130 } })
+    {
+        Check.Equal(Status.InvalidArgument, Check.Throws<JsBayException>(() => engine.Evaluate(invalid), "invalid UTF-8 source").Status, "invalid UTF-8 source status");
+        Check.Equal(false, engine.PostScript(invalid), "invalid UTF-8 submission rejected");
+    }
+    var nulSource = System.Text.Encoding.UTF8.GetBytes("40+2\0@");
+    using (var thrown = Check.Throws<JsBayException>(() => engine.Evaluate(nulSource), "NUL must not truncate source").Value)
+    {
+        Check.Equal(true, thrown is not null, "NUL source syntax error has a value");
+    }
+
+    var byteCacheDirectory = Directory.CreateTempSubdirectory("jsbay-byte-cache-");
+    try
+    {
+        var byteCache = new Engine.CacheOptions(byteCacheDirectory.FullName, "v1");
+        using var cold = engine.Evaluate("40+2", "byte-cache.js", byteCache);
+        using var warm = engine.Evaluate(new byte[] { 52, 48, 43, 50 }, "byte-cache.js", byteCache);
+        Check.Equal(42d, warm.Number(), "byte source shares string cache contents");
+        var byteHit = byteCache.DidHit;
+        using var stringWarm = engine.Evaluate("40+2", "byte-cache.js", byteCache);
+        Check.Equal(byteHit, byteCache.DidHit, "string and byte sources share cache hits");
+    }
+    finally
+    {
+        byteCacheDirectory.Delete(true);
+    }
     using var nullCheckObject = engine.Object();
     Check.Throws<ArgumentNullException>(() => engine.Exception(null!), "null exception value identifies invalid argument");
     Check.Throws<ArgumentNullException>(() => nullCheckObject.Set("key", null!), "null property value identifies invalid argument");
@@ -212,7 +247,9 @@ using (var rebuilt = new Engine(41007))
 using (var submitted = new Engine(41010))
 {
     var outcomes = new List<SubmissionResult>();
-    Check.Equal(true, submitted.PostScript("globalThis.__dotnetSubmission = 40 + 2", "submission-ok.js", outcomes.Add), "dotnet postScript admission");
+    var postedBytes = System.Text.Encoding.UTF8.GetBytes("globalThis.__dotnetSubmission = 40 + 2");
+    Check.Equal(true, submitted.PostScript(postedBytes, "submission-ok.js", outcomes.Add), "dotnet postScript admission");
+    Array.Fill(postedBytes, (byte)255);
     Check.Equal(true, submitted.PostScript("throw new Error('submission')", "submission-error.js", outcomes.Add), "dotnet exception submission admission");
     Check.Equal(true, submitted.PostFence(false, outcomes.Add), "dotnet postFence admission");
     loopContext.PumpUntil(() => outcomes.Count == 3, TimeSpan.FromSeconds(2));

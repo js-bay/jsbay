@@ -108,3 +108,13 @@ An existing Node-API addon can compile `src/jsbay_node.cpp` into its own module 
 Native addons can group related typed Value calls with [`jsbay_engine_with_value_scope`](../../docs/api-contract.md#value-ownership). The Node.js SDK uses this entry when capturing and releasing its intrinsic references, avoiding repeated native-stack queries during those batches. The callback runs synchronously, preserves normal Value ownership, and catches C++ exceptions before returning. Its return from the scope ends the native lifetime lease, so asynchronous operations remain outside the batch.
 
 Call `jsbay_node_create` with a positive instance id, optional native log handler, and a destruction callback. After creation succeeds, the destruction callback owns the supplied user data and runs once after the core engine has been destroyed. It can release native and Node-API references but must not call JavaScript or use JsBay values. `jsbay_node_set_task_observer` is for native metrics only; its callbacks must not call Node-API or JsBay APIs. `jsbay_node_close` requests the same deferred close used by `Engine.close` and is safe during a log callback or host callback.
+
+## UTF-8 script sources
+
+`ScriptSource` is `string | Binary`. `evaluate`, `evaluateValue`, `evaluateAsync`, and `postScript` accept `ArrayBuffer`, TypedArray (including `Buffer`), and `DataView`; only the selected view window is used. Bytes are passed directly without decoding to a host string. Empty sources are valid; malformed or truncated UTF-8 is rejected. Embedded NUL does not terminate the source. `postScript` copies source bytes before returning, so the caller may reuse the buffer immediately. String and byte sources with identical UTF-8 contents share cache entries when caching is supported.
+
+```js
+const source = Buffer.from('40+2', 'utf8')
+console.log(engine.evaluate(source))
+const result = await engine.postScript(source)
+```

@@ -122,7 +122,21 @@ public sealed class Engine : IDisposable
     public Value Evaluate(string source, string filename = "<eval>", CacheOptions? cache = null)
     {
         RequireOpen();
-        return WithUtf8(source, allowNul: true, sourceText => WithUtf8(filename, allowNul: false, filenameText =>
+        return WithUtf8(source, allowNul: true, sourceText => EvaluateSource(sourceText, filename, cache));
+    }
+
+    public unsafe Value Evaluate(ReadOnlySpan<byte> source, string filename = "<eval>", CacheOptions? cache = null)
+    {
+        RequireOpen();
+        fixed (byte* bytes = source)
+        {
+            return EvaluateSource(new Native.Utf8((IntPtr)bytes, (nuint)source.Length), filename, cache);
+        }
+    }
+
+    private Value EvaluateSource(Native.Utf8 sourceText, string filename, CacheOptions? cache)
+    {
+        return WithUtf8(filename, allowNul: false, filenameText =>
         {
             ulong value = 0, exception = 0;
             if (cache is null)
@@ -148,7 +162,7 @@ public sealed class Engine : IDisposable
                     return ValueResult(status, value, exception);
                 }
             }));
-        }));
+        });
     }
 
     public Value Global() => Simple(Native.Global);
@@ -532,8 +546,22 @@ public sealed class Engine : IDisposable
     public bool PostScript(string source, string filename = "<submission>", Action<SubmissionResult>? completion = null)
     {
         RequireOpen();
-        return WithUtf8(source, allowNul: true, sourceText => WithUtf8(filename, allowNul: false, filenameText =>
-            PostSubmission((callback, userData) => Native.PostScript(Id, generation, sourceText, filenameText, callback, userData), completion)));
+        return WithUtf8(source, allowNul: true, sourceText => PostScriptSource(sourceText, filename, completion));
+    }
+
+    public unsafe bool PostScript(ReadOnlySpan<byte> source, string filename = "<submission>", Action<SubmissionResult>? completion = null)
+    {
+        RequireOpen();
+        fixed (byte* bytes = source)
+        {
+            return PostScriptSource(new Native.Utf8((IntPtr)bytes, (nuint)source.Length), filename, completion);
+        }
+    }
+
+    private bool PostScriptSource(Native.Utf8 sourceText, string filename, Action<SubmissionResult>? completion)
+    {
+        return WithUtf8(filename, allowNul: false, filenameText =>
+            PostSubmission((callback, userData) => Native.PostScript(Id, generation, sourceText, filenameText, callback, userData), completion));
     }
 
     /// <summary>Posts an ordered core fence. Sealing rejects later submissions after this fence is admitted.</summary>

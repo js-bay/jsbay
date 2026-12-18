@@ -1,4 +1,4 @@
-import { Engine, type JsBayError, type AsyncHostCallback, type HostValue } from '../../sdk/node'
+import { Engine, type JsBayError, type AsyncHostCallback, type HostValue, type ScriptSource } from '../../sdk/node'
 
 const engine = Engine.create()
 const value: HostValue = engine.evaluate('1', 'types.js')
@@ -13,4 +13,12 @@ void [value, error, eventual]
 new Engine()
 // @ts-expect-error JsBayError is a type, not an exported constructor.
 new JsBayError()
+const byteSource = new Uint8Array([52, 50])
+const scriptSource: ScriptSource = byteSource
+engine.evaluate(scriptSource)
+engine.evaluateValue(new DataView(byteSource.buffer)).close()
+engine.evaluateAsync(byteSource.buffer)
+engine.postScript(byteSource)
+// @ts-expect-error Script sources exclude arbitrary objects.
+engine.evaluate({ source: '42' })
 engine.close()
