@@ -1,4 +1,5 @@
 import { Engine, JsException, JsBayStatusError, JsBayStatus, Value } from '@js-bay/harmony';
+import { util } from '@kit.ArkTS';
 
 function expect(condition: boolean, message: string): void {
   if (!condition) {
@@ -42,7 +43,10 @@ export function harmonyConformance(): boolean {
       byteResult.close();
     }
     const viewResult = engine.evaluate(new DataView(byteSource.buffer, 1, 4), 'view.js');
+    expect(viewResult.toNumber() === 42, 'DataView source respects the view window');
     viewResult.close();
+    const postedViewBytes = new util.TextEncoder().encodeInto('!globalThis.__harmonyViewPosted=42!');
+    expect(engine.postScript(new DataView(postedViewBytes.buffer, 1, postedViewBytes.length - 2), 'posted-view.js'), 'DataView submission admitted');
     engine.evaluate(new ArrayBuffer(0), 'empty-source.js').close();
     expect(engine.postScript(byteSource.subarray(1, 5), 'posted-bytes.js'), 'UTF-8 byte submission admitted');
     expectStatus(() => engine.evaluate(new Uint8Array([255]), 'invalid-utf8.js'), JsBayStatus.InvalidArgument, 'invalid UTF-8 source');
@@ -86,6 +90,9 @@ export function harmonyConformance(): boolean {
       return engine.undefined();
     });
     engine.runLoop();
+    const viewPosted = engine.evaluate('__harmonyViewPosted', 'posted-view-result.js');
+    expect(viewPosted.toNumber() === 42, 'DataView submission respects the view window');
+    viewPosted.close();
     stopBinding.close();
     const timer = engine.evaluate('__harmonyTick[1]', 'timer.js');
     try {

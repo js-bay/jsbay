@@ -1658,8 +1658,8 @@ static bool validEmptyView(napi_env env, napi_value input, const char *kind) {
            napi_call_function(env, input, method, 0, nullptr, &result) == napi_ok;
 }
 
-static bool bufferWindow(napi_env env, napi_value backing, void *raw, size_t offset,
-                         size_t length) {
+static bool bufferWindow(napi_env env, napi_value backing, void *raw, size_t offset, size_t length,
+                         bool data_view, const uint8_t **data) {
     bool detached = false;
     void *base = nullptr;
     size_t capacity = 0;
@@ -1667,13 +1667,23 @@ static bool bufferWindow(napi_env env, napi_value backing, void *raw, size_t off
         napi_get_arraybuffer_info(env, backing, &base, &capacity) != napi_ok || offset > capacity ||
         length > capacity - offset)
         return false;
-    return base ? raw == static_cast<uint8_t *>(base) + offset : !raw && !offset && !length;
+    if (!base) {
+        *data = nullptr;
+        return !raw && !offset && !length;
+    }
+    const auto *start = static_cast<const uint8_t *>(base) + offset;
+    // DataView implementations may report the backing base instead of the view start.
+    if (raw != start && (!data_view || raw != base))
+        return false;
+    *data = start;
+    return true;
 }
 
 static bool readBufferWindow(napi_env env, napi_value input, const uint8_t **data, size_t *len) {
     bool matches = false;
     void *raw = nullptr;
     size_t offset = 0;
+    bool data_view = false;
     napi_value backing = input;
     if (napi_is_arraybuffer(env, input, &matches) == napi_ok && matches) {
         if (napi_get_arraybuffer_info(env, input, &raw, len) != napi_ok)
@@ -1690,16 +1700,14 @@ static bool readBufferWindow(napi_env env, napi_value input, const uint8_t **dat
             return false;
         *len = count * width;
     } else if (napi_is_dataview(env, input, &matches) == napi_ok && matches) {
+        data_view = true;
         if (napi_get_dataview_info(env, input, len, &raw, &backing, &offset) != napi_ok ||
             (!*len && !validEmptyView(env, input, "view")))
             return false;
     } else {
         return false;
     }
-    if (!bufferWindow(env, backing, raw, offset, *len))
-        return false;
-    *data = static_cast<const uint8_t *>(raw);
-    return true;
+    return bufferWindow(env, backing, raw, offset, *len, data_view, data);
 }
 static napi_value newArrayBufferValue(napi_env env, napi_callback_info info) {
     size_t n = 2;
