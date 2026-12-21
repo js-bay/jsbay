@@ -1,0 +1,69 @@
+//! V8 Runtime/Context lifecycle and eval via the V8 C++ bridge.
+const std = @import("std");
+const types = @import("../../types.zig");
+const c_api = @import("c_api.zig");
+
+pub const Runtime = ?*c_api.Runtime;
+pub const Context = ?*c_api.Context;
+
+pub fn newRuntime() ?Runtime {
+    return newRuntimeWithMaxHeap(0);
+}
+
+pub fn newRuntimeWithMaxHeap(max_heap_bytes: u64) ?Runtime {
+    return c_api.v8_runtime_new(max_heap_bytes);
+}
+
+pub fn setMaxStackSize(_: Runtime, _: usize) void {}
+
+pub fn newContext(rt: Runtime) ?Context {
+    return c_api.v8_context_new(rt);
+}
+
+pub fn freeContext(ctx: Context) void {
+    c_api.v8_context_free(ctx);
+}
+
+pub fn freeRuntime(rt: Runtime) void {
+    c_api.v8_runtime_free(rt);
+}
+
+pub fn suspendJsOwner(ctx: Context) void {
+    if (ctx == null) return;
+    c_api.v8_context_suspend_owner(ctx);
+}
+
+pub fn resumeJsOwner(ctx: Context) void {
+    if (ctx == null) return;
+    c_api.v8_context_resume_owner(ctx);
+}
+
+pub fn runGc(rt: Runtime) void {
+    c_api.v8_runtime_gc(rt);
+}
+
+pub fn processPendingJobs(ctx: Context) void {
+    if (ctx == null) return;
+    if (!@import("../../runtime/scheduler_gate.zig").allows(@ptrCast(ctx))) return;
+    defer @import("../../runtime/scheduler_gate.zig").finished(@ptrCast(ctx));
+    c_api.v8_process_pending_jobs(ctx);
+    const instance_id: i32 = if (c_api.v8_context_get_opaque(ctx)) |p|
+        @bitCast(@as(u32, @truncate(@intFromPtr(p))))
+    else
+        @import("../../runtime/instance_map.zig").findByContextAddr(@intFromPtr(ctx.?)) orelse return;
+    @import("../../runtime/engine_thread.zig").runDeferredDrain(instance_id);
+}
+
+pub fn eval(ctx: Context, script: []const u8, filename: []const u8) types.EvalResult {
+    const raw = c_api.v8_eval(ctx, script.ptr, script.len, filename.ptr, filename.len);
+    const result = c_api.takeMallocSlice(raw.result, raw.result_len);
+    const err = c_api.takeMallocSlice(raw.err, raw.err_len);
+    return .{ .result = result, .err = err, .err_is_heap = if (err) |e| e.len > 0 else false };
+}
+
+pub fn evalDiscardingResult(ctx: Context, script: []const u8, filename: []const u8) types.EvalResult {
+    const raw = c_api.v8_eval_discarding_result(ctx, script.ptr, script.len, filename.ptr, filename.len);
+    if (raw.result) |r| std.c.free(r);
+    const err = c_api.takeMallocSlice(raw.err, raw.err_len);
+    return .{ .result = null, .err = err, .err_is_heap = if (err) |e| e.len > 0 else false };
+}

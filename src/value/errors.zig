@@ -164,6 +164,20 @@ pub fn newError(
             };
             return c_api.hermes_new_error(ctx, kind_i, message.ptr, message.len);
         },
+        .v8 => {
+            const c_api = @import("../backend/v8/c_api.zig");
+            const kind_i: c_int = switch (kind) {
+                .type_error => 1,
+                .range_error => 2,
+                .reference_error => 3,
+                .syntax_error => 4,
+                .uri_error => 5,
+                .eval_error => 6,
+                .aggregate_error => 8,
+                .generic, .internal_error, .unknown => 0,
+            };
+            return c_api.v8_new_error(ctx, kind_i, message.ptr, message.len);
+        },
     }
 }
 
@@ -192,6 +206,10 @@ pub fn inspectError(
         .hermes => blk: {
             const c_api = @import("../backend/hermes/c_api.zig");
             break :blk c_api.hermes_is_error(ctx, value);
+        },
+        .v8 => blk: {
+            const c_api = @import("../backend/v8/c_api.zig");
+            break :blk c_api.v8_is_error(ctx, value);
         },
     };
     if (!is_err) return null;
@@ -267,8 +285,8 @@ pub fn throwError(instance_id: i32, kind: JsErrorKind, message: []const u8) bool
             out[0] = obj;
             return true;
         },
-        .escargot, .hermes => {
-            // pending_throw is message-only (Escargot trampoline → TypeError; Hermes → `throw new Error(...)`). `kind` is honored on QJS/JSC arms only.
+        .escargot, .hermes, .v8 => {
+            // pending_throw is message-only (Escargot trampoline → TypeError; Hermes/V8 → `throw new Error(...)`). `kind` is honored on QJS/JSC arms only.
             var buf: [1024]u8 = undefined;
             if (message.len >= buf.len) return false;
             @memcpy(buf[0..message.len], message);
@@ -276,6 +294,7 @@ pub fn throwError(instance_id: i32, kind: JsErrorKind, message: []const u8) bool
             switch (backend.active_backend) {
                 .escargot => @import("../backend/escargot/c_api.zig").escargot_throw(ctx, @ptrCast(&buf)),
                 .hermes => @import("../backend/hermes/c_api.zig").hermes_throw(ctx, @ptrCast(&buf)),
+                .v8 => @import("../backend/v8/c_api.zig").v8_throw(ctx, @ptrCast(&buf)),
                 else => return false,
             }
             return true;

@@ -69,7 +69,7 @@ fn expectedDomains() []const []const u8 {
         .quickjs_ng, .quickjs => &.{ "Runtime", "Debugger", "Profiler", "HeapProfiler", "Performance", "Schema" },
         .jsc => &.{ "Runtime", "HeapProfiler", "Performance", "Schema" },
         .escargot => &.{ "Runtime", "Debugger", "HeapProfiler", "Performance", "Schema" },
-        .hermes => &.{ "Runtime", "Debugger", "Profiler", "HeapProfiler", "Performance", "Schema" },
+        .hermes, .v8 => &.{ "Runtime", "Debugger", "Profiler", "HeapProfiler", "Performance", "Schema" },
     };
 }
 

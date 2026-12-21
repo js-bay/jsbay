@@ -531,6 +531,7 @@ pub fn main(proc_init: std.process.Init.Minimal) !void {
         .jsc => "jsc",
         .escargot => "escargot",
         .hermes => "hermes",
+        .v8 => "v8",
     };
 
     const optimize_mode = comptime switch (@import("builtin").mode) {

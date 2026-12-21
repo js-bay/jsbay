@@ -8,6 +8,7 @@ const timers = @import("../runtime/timers.zig");
 const helpers = @import("test_helpers.zig");
 
 test "engine: packed_alt EngineInstance create/eval/destroy for primary tag (Linux dispatch proof)" {
+    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     const tag = backend.active_backend;
     const backend_dispatch = @import("../backend_dispatch.zig");

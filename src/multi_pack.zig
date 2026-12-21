@@ -19,13 +19,14 @@ pub fn packedCount() usize {
     if (isPacked(.jsc)) n += 1;
     if (isPacked(.escargot)) n += 1;
     if (isPacked(.hermes)) n += 1;
+    if (isPacked(.v8)) n += 1;
     return n;
 }
 
 /// Fill `out` with packed backend tags; returns count written.
 pub fn availableBackends(out: []Backend) usize {
     var n: usize = 0;
-    const order = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes };
+    const order = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .v8 };
     for (order) |tag| {
         if (!isPacked(tag)) continue;
         if (n >= out.len) break;
@@ -92,7 +93,7 @@ fn destroyReal(comptime tag: Backend, inst: BareInstance) void {
 /// Create a bare engine instance for a packed backend (create-time select).
 pub fn createWithBackend(tag: Backend) ?BareInstance {
     if (!isPacked(tag)) return null;
-    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime isPacked(cand)) return createReal(cand);
             return null;
@@ -102,7 +103,7 @@ pub fn createWithBackend(tag: Backend) ?BareInstance {
 }
 
 pub fn destroyBare(inst: BareInstance) void {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .v8 }) |cand| {
         if (cand == inst.tag) {
             if (comptime isPacked(cand)) destroyReal(cand, inst);
             return;
@@ -125,7 +126,7 @@ test "multi_pack: createWithBackend primary packed engine" {
     const tag = build_options.backend;
     if (!isPacked(tag)) return error.SkipZigTest;
     // Bare create/destroy in this module covers multi-packable engines only; spike single-backends use the primary EngineInstance path.
-    if (tag == .escargot or tag == .hermes) return error.SkipZigTest;
+    if (tag == .escargot or tag == .hermes or tag == .v8) return error.SkipZigTest;
     const inst = createWithBackend(tag) orelse return error.CreateFailed;
     defer destroyBare(inst);
     try std.testing.expectEqual(tag, inst.tag);
@@ -170,7 +171,7 @@ test "multi_pack: dual create real quickjs_ng and jsc when both packed" {
 }
 
 test "multi_pack: predicate agrees with build bit contract for every backend" {
-    const tags = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes };
+    const tags = [_]Backend{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .v8 };
     for (tags, 0..) |tag, index| {
         const expected = (backend_mod.packed_backend_bits & (@as(u32, 1) << @intCast(index))) != 0;
         try std.testing.expectEqual(expected, isPacked(tag));

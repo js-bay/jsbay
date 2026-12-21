@@ -180,6 +180,7 @@ pub fn state(instance_id: i32, value: Local) ?PromiseState {
         .jsc => return jscPromiseState(value),
         .escargot => return escargotPromiseState(ctx, value),
         .hermes => return hermesPromiseState(ctx, value),
+        .v8 => return v8PromiseState(ctx, value),
     }
 }
 
@@ -193,6 +194,7 @@ pub fn result(instance_id: i32, value: Local) ?Local {
         .jsc => return jscPromiseResult(ctx, value),
         .escargot => return escargotPromiseResult(ctx, value),
         .hermes => return hermesPromiseResult(ctx, value),
+        .v8 => return v8PromiseResult(ctx, value),
     }
 }
 
@@ -230,6 +232,11 @@ pub fn setRejectionTracker(instance_id: i32, tracker: ?RejectionTracker, userdat
             const c = @import("../backend/hermes/c_api.zig");
             return c.hermes_set_rejection_tracker(ctx, instance_id, tracker, userdata);
         },
+        .v8 => {
+            const ctx = ctxFor(instance_id) orelse return false;
+            const c = @import("../backend/v8/c_api.zig");
+            return c.v8_set_rejection_tracker(ctx, instance_id, tracker, userdata);
+        },
     }
 }
 
@@ -240,7 +247,7 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
         },
-        .jsc, .escargot, .hermes => return .unsupported,
+        .jsc, .escargot, .hermes, .v8 => return .unsupported,
     }
 }
 
@@ -259,6 +266,7 @@ fn backendCreate(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
         .jsc => return jscCreate(instance_id, ctx),
         .escargot => return escargotCreate(instance_id, ctx),
         .hermes => return hermesCreate(instance_id, ctx),
+        .v8 => return v8Create(instance_id, ctx),
     }
 }
 
@@ -273,6 +281,10 @@ fn backendIsPromise(ctx: ActiveEngine.Context, value: Local) bool {
         .hermes => {
             const c = @import("../backend/hermes/c_api.zig");
             return c.hermes_is_promise(ctx, value);
+        },
+        .v8 => {
+            const c = @import("../backend/v8/c_api.zig");
+            return c.v8_is_promise(ctx, value);
         },
     }
 }
@@ -537,4 +549,48 @@ fn hermesPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     const st = c.hermes_promise_state(ctx, value);
     if (st != 1 and st != 2) return null;
     return c.hermes_promise_result(ctx, value);
+}
+
+fn v8Create(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
+    const c = @import("../backend/v8/c_api.zig");
+    var promise: c.Value = null;
+    var resolve: c.Value = null;
+    var reject: c.Value = null;
+    if (!c.v8_promise_create(ctx, &promise, &resolve, &reject)) return null;
+    var resolve_g = GlobalLocal.init(instance_id, resolve);
+    var reject_g = GlobalLocal.init(instance_id, reject);
+    var promise_keep = GlobalLocal.init(instance_id, promise);
+    ActiveEngine.freeValue(ctx, resolve);
+    ActiveEngine.freeValue(ctx, reject);
+    ActiveEngine.freeValue(ctx, promise);
+    if (resolve_g.isEmpty() or reject_g.isEmpty() or promise_keep.isEmpty()) {
+        resolve_g.reset();
+        reject_g.reset();
+        promise_keep.reset();
+        return null;
+    }
+    return .{
+        .instance_id = instance_id,
+        .promise = promise,
+        .promise_keep = promise_keep,
+        .resolve_fn = resolve_g,
+        .reject_fn = reject_g,
+    };
+}
+
+fn v8PromiseState(ctx: ActiveEngine.Context, value: Local) ?PromiseState {
+    const c = @import("../backend/v8/c_api.zig");
+    return switch (c.v8_promise_state(ctx, value)) {
+        0 => .pending,
+        1 => .fulfilled,
+        2 => .rejected,
+        else => null,
+    };
+}
+
+fn v8PromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
+    const c = @import("../backend/v8/c_api.zig");
+    const st = c.v8_promise_state(ctx, value);
+    if (st != 1 and st != 2) return null;
+    return c.v8_promise_result(ctx, value);
 }

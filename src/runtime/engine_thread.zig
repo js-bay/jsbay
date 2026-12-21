@@ -865,7 +865,7 @@ pub fn reacquire(instance_id: i32) bool {
     if (state.yield_depth == 0) {
         // Block foreign eval before this thread owns the runtime again.
         state.yielded.store(false, .seq_cst);
-        if (backend.isJscApiBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend)) {
+        if (backend.isJscApiBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend)) {
             // Wait for an evaluation already admitted during the yield (Hermes/Escargot resume is a no-op, so the lease still serializes foreign eval). Any queued caller rechecks `yielded` after acquiring the mutex.
             state.external_eval_mu.lock();
             state.external_eval_mu.unlock();
@@ -887,6 +887,10 @@ fn suspendBackend(instance_id: i32) void {
         },
         .jsc => {},
         .escargot, .hermes => {},
+        .v8 => {
+            const ctx = engine.getContext(instance_id) orelse return;
+            @import("../backend/v8/lifecycle.zig").suspendJsOwner(ctx);
+        },
     }
 }
 
@@ -898,6 +902,10 @@ fn resumeBackend(instance_id: i32) void {
         },
         .jsc => {},
         .escargot, .hermes => {},
+        .v8 => {
+            const ctx = engine.getContext(instance_id) orelse return;
+            @import("../backend/v8/lifecycle.zig").resumeJsOwner(ctx);
+        },
     }
 }
 
@@ -1171,7 +1179,7 @@ pub fn hostInstall(
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => return backend.ActiveEngineModule.host_abi.install(instance_id, name, func, user_data),
         .jsc => return @import("../backend/jsc/host_abi.zig").install(instance_id, name, func, user_data),
-        .escargot, .hermes => return @import("../abi/spike_host_abi.zig").install(instance_id, name, func, user_data),
+        .escargot, .hermes, .v8 => return @import("../abi/spike_host_abi.zig").install(instance_id, name, func, user_data),
     }
 }
 
@@ -1320,7 +1328,7 @@ fn releaseHostBindings(instance_id: i32) void {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => backend.ActiveEngineModule.host_abi.releaseInstance(instance_id),
         .jsc => @import("../backend/jsc/host_abi.zig").releaseInstance(instance_id),
-        .escargot, .hermes => @import("../abi/spike_host_abi.zig").releaseInstance(instance_id),
+        .escargot, .hermes, .v8 => @import("../abi/spike_host_abi.zig").releaseInstance(instance_id),
     }
 }
 

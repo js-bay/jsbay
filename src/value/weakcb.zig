@@ -75,6 +75,10 @@ pub fn attachFinalizer(
             const c = @import("../backend/hermes/c_api.zig");
             return c.hermes_weak_attach_finalizer(ctx, target, user_data, @ptrCast(on_finalize));
         },
+        .v8 => {
+            const c = @import("../backend/v8/c_api.zig");
+            return c.v8_weak_attach_finalizer(ctx, target, user_data, @ptrCast(on_finalize));
+        },
     }
 }
 
@@ -143,6 +147,10 @@ fn attachDispatch(instance_id: i32, target: ActiveEngine.Value, dispatch: Dispat
         .hermes => blk: {
             const c = @import("../backend/hermes/c_api.zig");
             break :blk c.hermes_weak_attach_finalizer(ctx, target, @ptrCast(box), dispatchFinalizer);
+        },
+        .v8 => blk: {
+            const c = @import("../backend/v8/c_api.zig");
+            break :blk c.v8_weak_attach_finalizer(ctx, target, @ptrCast(box), dispatchFinalizer);
         },
     };
     if (!installed) std.heap.c_allocator.destroy(box);

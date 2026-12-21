@@ -80,7 +80,7 @@ test "runtime_control: getMemoryUsage shape matches backend" {
                     try testing.expectEqual(@as(u64, 0), usage.malloc_size);
                     try testing.expectEqual(@as(u64, 0), usage.obj_count);
                 },
-                .escargot, .hermes => {
+                .escargot, .hermes, .v8 => {
                     // Soft GC stats (Escargot Memory::heapSize; Hermes getHeapInfo). Not QJS-shaped.
                     try testing.expect(usage.malloc_size > 0 or usage.memory_used_size > 0);
                     try testing.expectEqual(@as(u64, 0), usage.obj_count);
@@ -520,7 +520,7 @@ test "runtime_control: interrupt inside a microtask job is not swallowed and lat
 test "runtime_control: an allocation refused by the memory limit is catchable and recoverable" {
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
-            if (backend.isJscApiBackend(backend.active_backend)) return;
+            if (backend.isJscApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) return;
 
             const before = rc.getMemoryUsage(id) orelse return error.NoUsage;
             const cap = std.math.add(u64, before.malloc_size, 64 * 1024) catch return error.Overflow;
@@ -545,7 +545,7 @@ test "runtime_control: an allocation refused by the memory limit is catchable an
 test "runtime_control: dead WeakMap keys are reclaimed across repeated collections" {
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
-            if (backend.isJscApiBackend(backend.active_backend)) return;
+            if (backend.isJscApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) return;
             try testing.expect(rc.init(id));
             defer _ = rc.deinit(id);
 

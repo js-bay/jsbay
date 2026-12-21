@@ -17,6 +17,7 @@ pub fn isPacked(tag: BackendType) bool {
         .jsc => 1 << 2,
         .escargot => 1 << 3,
         .hermes => 1 << 4,
+        .v8 => 1 << 5,
     };
     return (packed_backend_bits & bit) != 0;
 }
@@ -39,9 +40,13 @@ pub fn isHermesBackend(tag: BackendType) bool {
     return tag == .hermes;
 }
 
-/// Pointer-handle value backends that are not QuickJS (JSC, Escargot, Hermes).
+pub fn isV8Backend(tag: BackendType) bool {
+    return tag == .v8;
+}
+
+/// Pointer-handle value backends that are not QuickJS (JSC, Escargot, Hermes, V8).
 pub fn isPointerValueBackend(tag: BackendType) bool {
-    return tag == .jsc or tag == .escargot or tag == .hermes;
+    return tag == .jsc or tag == .escargot or tag == .hermes or tag == .v8;
 }
 
 /// Whether this engine exposes the bytecode debugger hooks used by debugger.zig.
@@ -51,7 +56,7 @@ pub fn supportsDebugger(tag: BackendType) bool {
 
 /// Spike engines: gate advanced features until the native facade is complete.
 pub fn isSpikeBackend(tag: BackendType) bool {
-    return tag == .escargot or tag == .hermes;
+    return tag == .escargot or tag == .hermes or tag == .v8;
 }
 
 /// Whether the backend can retain compiler-assigned source identities for Debugger.scriptParsed and Debugger.getScriptSource.
@@ -69,6 +74,7 @@ pub fn Engine(comptime tag: BackendType) type {
         .jsc => @import("backend/jsc.zig").JscBackend,
         .escargot => @import("backend/escargot.zig").EscargotBackend,
         .hermes => @import("backend/hermes.zig").HermesBackend,
+        .v8 => @import("backend/v8.zig").V8Backend,
     };
 }
 
@@ -80,6 +86,7 @@ pub fn EngineModule(comptime tag: BackendType) type {
         .jsc => @import("backend/jsc.zig"),
         .escargot => @import("backend/escargot.zig"),
         .hermes => @import("backend/hermes.zig"),
+        .v8 => @import("backend/v8.zig"),
     };
 }
 
@@ -91,6 +98,7 @@ pub const BackendC = enum(c_int) {
     jsc = 3,
     escargot = 4,
     hermes = 5,
+    v8 = 6,
     _,
 };
 
@@ -101,6 +109,7 @@ pub fn libraryBackendC() BackendC {
         .jsc => .jsc,
         .escargot => .escargot,
         .hermes => .hermes,
+        .v8 => .v8,
     };
 }
 
@@ -111,6 +120,7 @@ pub fn backendToC(tag: BackendType) BackendC {
         .jsc => .jsc,
         .escargot => .escargot,
         .hermes => .hermes,
+        .v8 => .v8,
     };
 }
 
@@ -123,6 +133,7 @@ pub fn backendFromC(raw: c_int) ?BackendType {
         @backingInt(BackendC.jsc) => .jsc,
         @backingInt(BackendC.escargot) => .escargot,
         @backingInt(BackendC.hermes) => .hermes,
+        @backingInt(BackendC.v8) => .v8,
         else => null,
     };
 }
@@ -147,8 +158,8 @@ pub fn libraryCapabilityFlags() u32 {
 pub fn capabilityFlagsFor(tag: BackendType, primary: bool) u32 {
     var flags: u32 = 0;
     // Interrupt + execution deadline only when mid-script requestInterrupt is real (QJS interrupt handler / JSC time-limit). Escargot/Hermes refuse requestInterrupt — clear CAP_INTERRUPT_DEADLINE so capability discovery matches runtime_control.supportsMidScriptUserInterrupt.
-    const interrupt_supported = !isSpikeBackend(tag) and (tag != .jsc or
-        @import("backend/jsc/polling_config.zig").supportsInterrupt());
+    const interrupt_supported = (!isSpikeBackend(tag) and (tag != .jsc or
+        @import("backend/jsc/polling_config.zig").supportsInterrupt())) or isV8Backend(tag);
     if (interrupt_supported) {
         flags |= CapabilityFlags.interrupt_deadline;
     }
@@ -161,8 +172,15 @@ pub fn capabilityFlagsFor(tag: BackendType, primary: bool) u32 {
         if (primary and build_options.bytecode_cache) {
             flags |= CapabilityFlags.persistent_bytecode_cache;
         }
+    } else if (isV8Backend(tag)) {
+        // V8 exposes Isolate heap stats cleanly, while dynamic mid-runtime memory limits remain unsupported (create-time max_heap_size is separate).
+        flags |= CapabilityFlags.heap_usage_snapshot;
+        if (primary) flags |= CapabilityFlags.explicit_bytecode;
+        if (primary and build_options.bytecode_cache) {
+            flags |= CapabilityFlags.persistent_bytecode_cache;
+        }
     }
-    if (primary and (supportsDebugger(tag) or isHermesBackend(tag)) and build_options.inspector) {
+    if (primary and (supportsDebugger(tag) or isHermesBackend(tag) or isV8Backend(tag)) and build_options.inspector) {
         flags |= CapabilityFlags.cdp_source_debugger;
     }
     if (primary and tag == .jsc) {

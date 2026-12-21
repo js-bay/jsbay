@@ -1129,8 +1129,8 @@ test "modules: diamond import-then-export keeps a shared originating binding" {
     try testing.expect(res.err == null);
 
     const keeps_shared_binding = comptime switch (backend.active_backend) {
-        // Hermes leaf-origin WeakMap; bellard QuickJS and JSC follow import provenance for star ambiguity.
-        .hermes, .quickjs, .jsc => true,
+        // Hermes leaf-origin WeakMap; bellard QuickJS, JSC, and V8 follow import provenance for star ambiguity.
+        .hermes, .quickjs, .jsc, .v8 => true,
         // Spec-shaped LocalExportEntries identity: exporter module, so the diamond is ambiguous.
         else => false,
     };
@@ -1461,7 +1461,7 @@ test "modules: missing module throws an error" {
 test "modules: resolve hook rewrites specifier" {
     if (hermesModulesUnsupported()) return error.SkipZigTest;
     // Escargot PlatformRef resolve + QuickJS family.
-    if (comptime !(backend.isQuickJsApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend))) return error.SkipZigTest;
+    if (comptime !(backend.isQuickJsApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend))) return error.SkipZigTest;
 
     var ctx = TestLoaderCtx.init(testing.allocator);
     defer ctx.deinit();

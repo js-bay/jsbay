@@ -73,6 +73,8 @@ else
 pub const native_handle = switch (backend_mod.active_backend) {
     .quickjs, .quickjs_ng => @import("value/native_handle.zig"),
     .jsc => @import("backend/jsc/native_handle.zig"),
+    .v8 => @import("backend/v8/native_handle.zig"),
+    .escargot, .hermes => struct {},
 };
 // Chrome DevTools Protocol inspector: start/stop an attach-ready debugger endpoint glued to the transport + console tap machinery.
 pub const inspector = @import("inspector/root.zig");

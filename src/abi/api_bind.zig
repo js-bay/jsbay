@@ -146,6 +146,7 @@ fn spikeThrow(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend
         return null;
     }
     if (comptime backend.active_backend == .hermes) @import("../backend/hermes/c_api.zig").hermes_throw(ctx, message);
+    if (comptime backend.active_backend == .v8) @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
     return null;
 }
 
@@ -153,6 +154,12 @@ fn spikeThrowValue(ctx: backend.ActiveEngine.Context, exception: backend.ActiveE
     if (comptime backend.isSpikeBackend(backend.active_backend)) {
         if (comptime backend.active_backend == .escargot) {
             @import("../backend/escargot/c_api.zig").escargot_throw_value(ctx, exception);
+        } else if (comptime backend.active_backend == .v8) {
+            const api = @import("../backend/v8/c_api.zig");
+            if (!api.v8_take_throw_value(ctx, exception)) {
+                backend.ActiveEngine.freeValue(ctx, exception);
+                api.v8_throw_static(ctx, "native callback exception transfer failed");
+            }
         } else {
             const api = @import("../backend/hermes/c_api.zig");
             if (!api.hermes_take_throw_value(ctx, exception)) {

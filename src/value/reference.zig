@@ -194,7 +194,7 @@ fn weakBackendIsObject(ctx: ActiveEngine.Context, v: Local) bool {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.Backend.jsIsObject(v),
         .jsc => @import("../backend/jsc.zig").JscBackend.isObjectVal(ctx, v),
-        .escargot, .hermes => ActiveEngine.isObjectVal(ctx, v),
+        .escargot, .hermes, .v8 => ActiveEngine.isObjectVal(ctx, v),
     };
 }
 
@@ -203,7 +203,7 @@ fn weakBackendAttach(ctx: ActiveEngine.Context, cell: *WeakCell, v: Local) bool 
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakAttach(ctx, cell, v),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakAttach(ctx, cell, v),
-        .escargot, .hermes => false,
+        .escargot, .hermes, .v8 => false,
     };
 }
 
@@ -212,7 +212,7 @@ fn weakBackendGetLive(ctx: ActiveEngine.Context, cell: *WeakCell) ?Local {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakGetLive(ctx, cell),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakGetLive(ctx, cell),
-        .escargot, .hermes => null,
+        .escargot, .hermes, .v8 => null,
     };
 }
 
@@ -220,7 +220,7 @@ fn weakBackendRelease(ctx: ActiveEngine.Context, cell: *WeakCell) void {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakRelease(ctx, cell),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakRelease(ctx, cell),
-        .escargot, .hermes => {},
+        .escargot, .hermes, .v8 => {},
     }
 }
 

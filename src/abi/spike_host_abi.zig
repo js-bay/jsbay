@@ -145,6 +145,10 @@ fn throwMsg(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend.A
         @import("../backend/hermes/c_api.zig").hermes_throw(ctx, message);
         return null;
     }
+    if (comptime backend.active_backend == .v8) {
+        @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
+        return null;
+    }
     return null;
 }
 

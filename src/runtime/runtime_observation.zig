@@ -41,6 +41,11 @@ pub fn runGc(instance_id: i32) bool {
                     @import("../backend/hermes.zig").HermesBackend.runGc(m.runtime);
                 }
             },
+            .v8 => {
+                if (comptime backend.isV8Backend(backend.active_backend)) {
+                    @import("../backend/v8.zig").V8Backend.runGc(m.runtime);
+                }
+            },
         },
         .packed_alt => |a| @import("../backend_dispatch.zig").runGcPacked(a.tag, .{
             .runtime_addr = a.runtime_addr,
@@ -61,7 +66,7 @@ pub fn setMemoryLimit(instance_id: i32, bytes: u64) bool {
                 qjs_mod.qjsSetMemoryLimit(m.runtime, @intCast(bytes));
                 return true;
             },
-            .jsc, .escargot, .hermes => return false,
+            .jsc, .escargot, .hermes, .v8 => return false,
         },
         .packed_alt => |a| {
             if (!backend.isQuickJsApiBackend(a.tag)) return false;
@@ -147,6 +152,11 @@ pub fn noteIdle(instance_id: i32) bool {
             .hermes => {
                 if (comptime backend.isHermesBackend(backend.active_backend)) {
                     @import("../backend/hermes.zig").HermesBackend.runGc(m.runtime);
+                }
+            },
+            .v8 => {
+                if (comptime backend.isV8Backend(backend.active_backend)) {
+                    @import("../backend/v8.zig").V8Backend.runGc(m.runtime);
                 }
             },
         },
@@ -236,6 +246,20 @@ pub fn getMemoryUsage(instance_id: i32) ?MemoryUsage {
                     return .{
                         .malloc_size = hermes.hermes_runtime_allocated_bytes(m.runtime),
                         .memory_used_size = hermes.hermes_runtime_heap_size(m.runtime),
+                    };
+                }
+                return .{};
+            },
+            .v8 => {
+                if (comptime backend.isV8Backend(backend.active_backend)) {
+                    const v8c = @import("../backend/v8/c_api.zig");
+                    var allocated: u64 = 0;
+                    var heap_size: u64 = 0;
+                    var malloc_bytes: u64 = 0;
+                    v8c.v8_runtime_memory_usage(m.runtime, &allocated, &heap_size, &malloc_bytes);
+                    return .{
+                        .malloc_size = allocated + malloc_bytes,
+                        .memory_used_size = heap_size,
                     };
                 }
                 return .{};

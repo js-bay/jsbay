@@ -16,7 +16,7 @@ const EventCapture = struct {
 };
 
 test "c_api: generation interrupt rejects a replaced instance" {
-    if (comptime backend.isSpikeBackend(backend.active_backend)) return;
+    if (comptime backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) return;
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     const first_generation = instance_map.captureGeneration(id) orelse return error.MissingGeneration;

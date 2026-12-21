@@ -18,6 +18,7 @@ fn rootBackendProtect(ctx: ActiveEngine.Context, cell: *RootCell) ?Local {
             const v = c.hermes_root_protect(ctx, @ptrCast(id));
             break :blk if (v == null) null else v;
         },
+        .v8 => ActiveEngine.dupValue(ctx, cell.val),
     };
 }
 
@@ -25,7 +26,7 @@ fn rootBackendUnprotect(ctx: ActiveEngine.Context, v: Local) void {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.weak.jsbay_qjsRootUnprotect(ctx, v),
         .jsc => @import("../backend/jsc/weak.zig").jsbay_qjsRootUnprotect(ctx, v),
-        .escargot, .hermes => ActiveEngine.freeValue(ctx, v),
+        .escargot, .hermes, .v8 => ActiveEngine.freeValue(ctx, v),
     }
 }
 

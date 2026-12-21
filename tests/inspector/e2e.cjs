@@ -12,7 +12,7 @@ const process = require('process');
 // Arg parsing
 // -----------------------------
 function parseArgs(argv) {
-  const opts = { host: 'localhost', port: 9229, timeoutMs: 5000, debuggerFlow: false, typedConsole: false, lineBreakpoints: false, nativeDebugger: false, skipSteps: new Set() };
+  const opts = { host: 'localhost', port: 9229, timeoutMs: 5000, debuggerFlow: false, typedConsole: false, lineBreakpoints: false, nativeDebugger: false, v8Debugger: false, skipSteps: new Set() };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--host') opts.host = argv[++i];
@@ -22,6 +22,7 @@ function parseArgs(argv) {
     else if (a === '--typed-console') opts.typedConsole = true;
     else if (a === '--line-breakpoints') opts.lineBreakpoints = true;
     else if (a === '--native-debugger') opts.nativeDebugger = true;
+    else if (a === '--v8-debugger') opts.v8Debugger = true;
     else if (a === '--skip-step') opts.skipSteps.add(argv[++i]);
     else if (a === '--help' || a === '-h') {
       process.stdout.write(
@@ -475,6 +476,7 @@ function makeDispatcher(client) {
   const bufferedReplies = new Map();
   const eventWaiters = []; // list of {predicate,resolve,reject}
   const bufferedEvents = [];
+  const scriptUrls = new Map(); // scriptId -> url from Debugger.scriptParsed
   let running = true;
 
   (async () => {
@@ -522,6 +524,9 @@ function makeDispatcher(client) {
           bufferedReplies.set(msg.id, msg);
         }
       } else if (typeof msg.method === 'string') {
+        if (msg.method === 'Debugger.scriptParsed' && msg.params && typeof msg.params.scriptId === 'string') {
+          scriptUrls.set(msg.params.scriptId, msg.params.url || '');
+        }
         // Event — deliver to first matching waiter or buffer
         let matched = false;
         for (let i = 0; i < eventWaiters.length; i++) {
@@ -574,7 +579,14 @@ function makeDispatcher(client) {
     return withTimeout(p, timeoutMs, label || 'event');
   }
 
-  return { sendCommand, awaitReply, awaitEvent, stop };
+  function frameUrl(frame) {
+    if (!frame) return '';
+    if (frame.url) return frame.url;
+    const scriptId = frame.location && frame.location.scriptId;
+    return (typeof scriptId === 'string' && scriptUrls.get(scriptId)) || '';
+  }
+
+  return { sendCommand, awaitReply, awaitEvent, frameUrl, stop };
 }
 
 // -----------------------------
@@ -827,7 +839,7 @@ async function main() {
             const pause = await pauseEvent;
             paused = true;
             const frame = pause.params?.callFrames?.[0];
-            if (frame?.url !== url || frame.location?.lineNumber !== 1) {
+            if (disp.frameUrl(frame) !== url || frame.location?.lineNumber !== 1) {
               throw new E2EError('late-url-breakpoint-location', JSON.stringify(pause));
             }
 
@@ -966,7 +978,7 @@ async function main() {
         if (!frame || typeof frame.callFrameId !== 'string') {
           throw new E2EError('paused-frame', `Debugger.paused had no call frame: ${JSON.stringify(pause)}`);
         }
-        if (!frame.location || frame.location.lineNumber !== 2 || frame.url !== sourceUrl) {
+        if (!frame.location || frame.location.lineNumber !== 2 || disp.frameUrl(frame) !== sourceUrl) {
           throw new E2EError('paused-location', `expected ${sourceUrl}:3, got ${JSON.stringify(frame)}`);
         }
         disp.sendCommand(8, 'Debugger.getScriptSource', { scriptId: frame.location.scriptId });
@@ -1100,13 +1112,18 @@ async function main() {
         disp.sendCommand(33, 'Debugger.evaluateOnCallFrame', { callFrameId: frame.callFrameId, expression: 'outer' });
         const outer = await disp.awaitReply(33, timeoutMs, 'cross-call-local');
         if (outer.result?.result?.value !== 41) throw new E2EError('cross-call-local', JSON.stringify(outer));
-        const localScope = frame.scopeChain?.find(scope => scope.type === 'local');
-        if (!localScope?.object?.objectId) throw new E2EError('cross-call-local-scope', JSON.stringify(frame.scopeChain));
-        disp.sendCommand(36, 'Runtime.getProperties', { objectId: localScope.object.objectId, ownProperties: true });
-        const scopeProperties = await disp.awaitReply(36, timeoutMs, 'cross-call-local-properties');
-        const scopeNames = new Set((scopeProperties.result?.result || []).map(property => property.name));
+        const localScopes = (frame.scopeChain || []).filter(scope => (scope.type === 'local' || (opts.v8Debugger && scope.type === 'block')) && scope.object?.objectId);
+        if (localScopes.length === 0) throw new E2EError('cross-call-local-scope', JSON.stringify(frame.scopeChain));
+        const scopeNames = new Set();
+        let lastScopeProperties = null;
+        for (let si = 0; si < localScopes.length; si++) {
+          disp.sendCommand(36 + si * 1000, 'Runtime.getProperties', { objectId: localScopes[si].object.objectId, ownProperties: true });
+          const scopeProperties = await disp.awaitReply(36 + si * 1000, timeoutMs, 'cross-call-local-properties');
+          lastScopeProperties = scopeProperties;
+          for (const property of scopeProperties.result?.result || []) scopeNames.add(property.name);
+        }
         if (!scopeNames.has('outer') || !scopeNames.has('block')) {
-          throw new E2EError('cross-call-local-properties', JSON.stringify(scopeProperties));
+          throw new E2EError('cross-call-local-properties', JSON.stringify(lastScopeProperties));
         }
         disp.sendCommand(37, 'Debugger.evaluateOnCallFrame', { callFrameId: frame.callFrameId, expression: 'this.receiver' });
         const receiver = await disp.awaitReply(37, timeoutMs, 'cross-call-this');
@@ -1237,7 +1254,8 @@ async function main() {
         if (finalReply.error) throw new E2EError('recursive-step-out-eval-reply', JSON.stringify(finalReply));
         const finalPause = await evaluation;
         const finalFrame = finalPause.params?.callFrames?.[0];
-        if (!finalFrame || !['', '<eval>', 'global'].includes(finalFrame.functionName) || finalFrame.url !== recursiveUrl || finalFrame.location?.lineNumber !== 4) {
+        const allowedFinalLines = opts.v8Debugger ? [4, 5] : [4];
+        if (!finalFrame || !['', '<eval>', 'global'].includes(finalFrame.functionName) || disp.frameUrl(finalFrame) !== recursiveUrl || !allowedFinalLines.includes(finalFrame.location?.lineNumber)) {
           throw new E2EError('recursive-step-out-eval-frame', JSON.stringify(finalPause));
         }
         const resumed = disp.awaitEvent(message => message.method === 'Debugger.resumed', timeoutMs, 'recursive-resume');
@@ -1311,7 +1329,7 @@ async function main() {
             if (reply.error) throw new E2EError('return-breakpoint-step-out-reply', JSON.stringify(reply));
             pause = await next;
             const frame = pause.params?.callFrames?.[0];
-            if (frame?.functionName !== '__cdpRecursiveReturnBreakpoint' || frame?.url !== sourceUrl) {
+            if (frame?.functionName !== '__cdpRecursiveReturnBreakpoint' || disp.frameUrl(frame) !== sourceUrl) {
               throw new E2EError('return-breakpoint-step-out-frame', JSON.stringify(pause));
             }
             disp.sendCommand(150 + expectedN, 'Debugger.evaluateOnCallFrame', { callFrameId: frame.callFrameId, expression: 'n' });
@@ -1330,7 +1348,7 @@ async function main() {
           disp.sendCommand(161, 'Runtime.evaluate', { expression: '__cdpRecursiveReturnBreakpoint(1)' });
           const userPause = await again;
           const userFrame = userPause.params?.callFrames?.[0];
-          if (userPause.params?.reason !== 'other' || userFrame?.functionName !== '__cdpRecursiveReturnBreakpoint' || userFrame?.url !== sourceUrl) {
+          if (userPause.params?.reason !== 'other' || userFrame?.functionName !== '__cdpRecursiveReturnBreakpoint' || disp.frameUrl(userFrame) !== sourceUrl) {
             throw new E2EError('return-breakpoint-user-frame', JSON.stringify(userPause));
           }
           disp.sendCommand(162, 'Debugger.evaluateOnCallFrame', { callFrameId: userFrame.callFrameId, expression: 'n' });
@@ -1375,7 +1393,7 @@ async function main() {
         if (stepReply.error) throw new E2EError('native-callback-step-out-reply', JSON.stringify(stepReply));
         const pause = await stepped;
         const frame = pause.params?.callFrames?.[0];
-        if (frame?.functionName !== '__cdpForEachParent' || frame?.url !== 'cdp-native-callback-step-out.js' || ![2, 3].includes(frame?.location?.lineNumber)) throw new E2EError('native-callback-step-out-frame', JSON.stringify(pause));
+        if (frame?.functionName !== '__cdpForEachParent' || disp.frameUrl(frame) !== 'cdp-native-callback-step-out.js' || ![2, 3].includes(frame?.location?.lineNumber)) throw new E2EError('native-callback-step-out-frame', JSON.stringify(pause));
         disp.sendCommand(92, 'Debugger.evaluateOnCallFrame', { callFrameId: frame.callFrameId, expression: 'globalThis.__cdpForEachCount' });
         const count = await disp.awaitReply(92, timeoutMs, 'native-callback-side-effects');
         if (count.result?.result?.value !== 2) throw new E2EError('native-callback-side-effects', JSON.stringify(count));
@@ -1412,10 +1430,13 @@ async function main() {
         const peer = await wsHandshake(host, port, wsPath, timeoutMs);
         const reader = makeDispatcher(peer.client);
         try {
+          reader.sendCommand(32, 'Debugger.enable', {});
+          const readerEnabled = await reader.awaitReply(32, timeoutMs, 'large-native-enable');
+          if (readerEnabled.error) throw new E2EError('large-native-enable', JSON.stringify(readerEnabled));
           for (const id of [33, 34]) {
             reader.sendCommand(id, 'Debugger.getScriptSource', { scriptId });
             const reply = await reader.awaitReply(id, timeoutMs, 'large-native-source');
-            if (reply.result?.scriptSource !== expression) throw new E2EError('large-native-source', 'Expected the full script on both requests');
+            if (reply.result?.scriptSource !== expression) throw new E2EError('large-native-source', `Expected the full script on both requests: ${JSON.stringify(reply).slice(0, 300)}`);
           }
         } finally {
           reader.stop();

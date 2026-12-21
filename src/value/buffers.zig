@@ -93,8 +93,8 @@ pub fn newArrayBufferFromBytes(
                 return esc.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
             }
         },
-        .hermes => {
-            const herm = @import("../backend/hermes.zig").HermesBackend;
+        .hermes, .v8 => {
+            const eng = backend.ActiveEngine;
             const Pack = struct {
                 fin: BufferFinalizer,
                 bytes: [*]u8,
@@ -114,11 +114,11 @@ pub fn newArrayBufferFromBytes(
                     return null;
                 };
                 pack.* = .{ .fin = fin, .bytes = bytes, .len = len, .user_data = user_data };
-                const val = herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
+                const val = eng.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
                 if (val == null) return null;
                 return val;
             } else {
-                return herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
+                return eng.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
             }
         },
     }
@@ -189,8 +189,8 @@ pub fn newUint8ArrayFromBytes(
             // kind 1 = Uint8Array; length is element count
             return esc.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
         },
-        .hermes => {
-            const herm = @import("../backend/hermes.zig").HermesBackend;
+        .hermes, .v8 => {
+            const eng = backend.ActiveEngine;
             const Pack = struct {
                 fin: BufferFinalizer,
                 bytes: [*]u8,
@@ -211,14 +211,14 @@ pub fn newUint8ArrayFromBytes(
                         return null;
                     };
                     pack.* = .{ .fin = fin, .bytes = bytes, .len = len, .user_data = user_data };
-                    break :blk herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
+                    break :blk eng.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
                 } else {
-                    break :blk herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
+                    break :blk eng.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
                 }
             };
             if (ab == null) return null;
-            defer herm.freeValue(ctx, ab);
-            return herm.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
+            defer eng.freeValue(ctx, ab);
+            return eng.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
         },
     }
 }
@@ -278,6 +278,22 @@ pub fn getBufferView(instance_id: i32, value: ActiveEngine.Value) ?BufferView {
             }
             return null;
         },
+        .v8 => {
+            const eng = backend.ActiveEngine;
+            if (eng.isArrayBufferVal(ctx, value)) {
+                const slice = eng.getArrayBufferSliceVal(ctx, value) orelse return null;
+                return .{ .ptr = slice.ptr, .len = slice.len };
+            }
+            if (eng.isTypedArrayVal(ctx, value)) {
+                const info = eng.getTypedArrayBytesVal(ctx, value) orelse return null;
+                return .{ .ptr = info.bytes.ptr, .len = info.byte_length };
+            }
+            if (eng.isDataView(ctx, value)) {
+                const info = eng.dataViewInfo(ctx, value) orelse return null;
+                return .{ .ptr = info.bytes.ptr + info.byte_offset, .len = info.byte_length };
+            }
+            return null;
+        },
     }
 }
 
@@ -312,6 +328,12 @@ fn bufferObjectKey(ctx: ActiveEngine.Context, value: ActiveEngine.Value) ?usize 
             // Distinct retained jsi::Value wrappers must share one key for the same JS object.
             const c = @import("../backend/hermes/c_api.zig");
             const id = c.hermes_object_identity(ctx, value);
+            if (id == 0) return null;
+            return @intCast(id);
+        },
+        .v8 => {
+            const c = @import("../backend/v8/c_api.zig");
+            const id = c.v8_object_identity(ctx, value);
             if (id == 0) return null;
             return @intCast(id);
         },

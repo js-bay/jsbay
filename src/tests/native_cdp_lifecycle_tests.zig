@@ -19,6 +19,7 @@ const Host = struct {
     send_started: std.atomic.Value(bool) = .init(false),
     release_send: std.atomic.Value(bool) = .init(false),
     report_session_closed: bool = true,
+    max_message_bytes: ?usize = null,
 
     const vtable: inspector.Transport.VTable = .{
         .start = start,
@@ -26,6 +27,7 @@ const Host = struct {
         .send_text = send,
         .broadcast_text = broadcast,
         .close_session = closeSession,
+        .max_message_bytes = maxMessageBytes,
     };
 
     fn start(raw: *anyopaque, ctx: ?*anyopaque, handler: inspector.EventHandler) !void {
@@ -66,6 +68,11 @@ const Host = struct {
         const self: *Host = @ptrCast(@alignCast(raw));
         if (self.report_session_closed) self.handler.?(self.handler_ctx, .{ .kind = .session_closed, .session_id = session_id, .payload = "" });
         _ = self.closed_sessions.fetchAdd(1, .seq_cst);
+    }
+
+    fn maxMessageBytes(raw: *anyopaque) usize {
+        const self: *Host = @ptrCast(@alignCast(raw));
+        return self.max_message_bytes orelse inspector.Transport.default_max_message_bytes;
     }
 
     fn emit(self: *Host, kind: inspector.EventKind, text: []const u8) void {
@@ -133,19 +140,23 @@ fn stopDuringNativeSend(marker: []const u8, enable: ?[]const u8, expression: []c
 }
 
 comptime {
-    if (backend.active_backend == .hermes and @import("build_options").inspector) {
+    if ((backend.active_backend == .hermes or backend.active_backend == .v8) and @import("build_options").inspector) {
         _ = struct {
             test "native CDP rejection does not fall through to generic Runtime" {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
                 host.emit(.session_opened, "");
                 const state: *inspector.state.InspectorState = @ptrCast(@alignCast(handle));
-                backend.ActiveEngineModule.c_api.hermes_inspector_close_sessions(@ptrCast(state.native_debugger));
+                if (comptime backend.active_backend == .v8) {
+                    backend.ActiveEngineModule.c_api.v8_inspector_close_sessions(@ptrCast(state.native_debugger));
+                } else {
+                    backend.ActiveEngineModule.c_api.hermes_inspector_close_sessions(@ptrCast(state.native_debugger));
+                }
                 host.emit(.message, "{\"id\":42,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.__nativeRoutingLeak = true\"}}");
                 engine.runEventLoopOnce(id);
                 try std.testing.expect(host.rejected.load(.seq_cst));
@@ -156,7 +167,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -169,7 +180,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -185,7 +196,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -223,7 +234,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -238,7 +249,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -257,14 +268,15 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
                 host.emit(.session_opened, "");
                 host.emit(.message, "{\"id\":1,\"method\":\"Runtime.enable\"}");
                 for (0..16) |_| engine.runEventLoopOnce(id);
-                const command = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":2,\"method\":\"Runtime.callFunctionOn\",\"params\":{{\"executionContextId\":{d},\"functionDeclaration\":\"function() {{ globalThis.__nativeTeardownLeak = true; }}\"}}}}", .{id});
+                const context_id: i32 = if (comptime backend.active_backend == .v8) 1 else id;
+                const command = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":2,\"method\":\"Runtime.callFunctionOn\",\"params\":{{\"executionContextId\":{d},\"functionDeclaration\":\"function() {{ globalThis.__nativeTeardownLeak = true; }}\"}}}}", .{context_id});
                 defer std.testing.allocator.free(command);
                 host.emit(.message, command);
                 inspector.stop(handle);
