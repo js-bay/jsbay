@@ -99,3 +99,5 @@ if [ "$(uname -s)" = "Darwin" ]; then
     all(.[]; .backend == "jsc" and .status == "unsupported" and (.reason | length > 0))
   ' "$tmp_dir/jsc_bc.jsonl" >/dev/null
 fi
+
+node --test "$root/tests/bench_diff_contract.mjs"

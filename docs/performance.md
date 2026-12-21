@@ -80,9 +80,65 @@ make bench-diff BASE=main FILTER=eval_ WARN_ONLY=1
 bash scripts/bench-diff.sh --base main --samples 3 --baseline bench/baselines/apple-m4-quickjs_ng-releasefast.json
 ```
 
-`scripts/bench-diff.sh` checks out `BASE` in a temporary git worktree, builds and runs `zig build bench -Doptimize=ReleaseFast -- --json` for `SAMPLES` rounds on `BASE` and `HEAD`, takes each workload's median `ns_per_op`, and prints `workload | base median ns/op | head median ns/op | delta% | status`. Any non-skipped workload whose median slows down by more than `THRESHOLD` percent is marked `REGRESSION` and causes a non-zero exit unless `--warn-only` (or `WARN_ONLY=1`) is set.
+`scripts/bench-diff.sh` checks out `BASE` in a temporary git worktree, builds and runs `zig build bench -Doptimize=ReleaseFast -- --json` for `SAMPLES` rounds on `BASE` and `HEAD`, aggregates schema v2 `p50_ns` and `iqr_ns` medians per `(workload, path)` (and legacy schema v1 `ns_per_op` records), and prints `workload | base median ns/op | head median ns/op | delta% | status`. Any non-skipped workload whose median slows down beyond `THRESHOLD` percent (and exceeds the `max(5ns, base_iqr + head_iqr)` noise floor when `iqr_ns` is present) is marked `REGRESSION` and causes a non-zero exit unless `--warn-only` (or `WARN_ONLY=1`) is set.
 
-Reference hardware baselines live under `bench/baselines/*.json`. When `--baseline <file>` is passed or a matching file exists in `bench/baselines/`, `scripts/bench-diff.sh` matches `cpu_model`, `backend`, and `optimize` against the current host configuration and skips numeric baseline assertions with a clear message if the fingerprint does not match.
+Reference hardware baselines live under `bench/baselines/*.json` (used by `scripts/bench-diff.sh`) and `bench/baselines/apple-m4-releasefast.jsonl` (used by `bench/run.sh --baseline=...` and `bench/compare.mjs`). When `--baseline <file>` is passed or a matching file exists in `bench/baselines/`, `scripts/bench-diff.sh` matches `cpu_model`, `backend`, and `optimize` against the current host configuration and skips numeric baseline assertions with a clear message if the fingerprint does not match.
+
+## Recorded baselines and cross-comparison (Apple M4, ReleaseFast)
+
+All baseline tables below were measured on `Darwin arm64` (`Apple M4`, `ReleaseFast`, `samples=15` for `bench/run.sh` and `n=1024` for `bench/interop/run-batch.sh`). Re-run on identical hardware before comparing numeric latencies.
+
+### Paired native C API vs JS Bay C ABI
+
+| Workload | `quickjs_ng` jsbay P50 | `quickjs_ng` Native P50 | `quickjs_ng` Overhead | `jsc` jsbay P50 | `jsc` Native P50 | `jsc` Overhead |
+|---|---:|---:|---:|---:|---:|---:|
+| `call_js_0_norewind` | 20.7ns | 13.1ns | +7.6ns (1.58x) | 102.0ns | 38.5ns | +63.5ns (2.65x) |
+| `call_js_0` | 24.7ns | 13.0ns | +11.6ns (1.89x) | 104.2ns | 38.2ns | +66.0ns (2.73x) |
+| `call_js_1` | 29.9ns | 15.2ns | +14.7ns (1.97x) | 117.0ns | 40.4ns | +76.6ns (2.89x) |
+| `callback_host_add_f64` | 27.6ns | 23.5ns | +4.1ns (1.17x) | 39.9ns | 72.7ns | -32.8ns (0.55x) |
+| `property_get_hit_key_paired` | 12.8ns | 2.8ns | +10.0ns (4.56x) | 39.5ns | 31.4ns | +8.1ns (1.26x) |
+| `property_set_overwrite_key_paired` | 14.0ns | 3.9ns | +10.1ns (3.62x) | 41.9ns | 32.0ns | +9.9ns (1.31x) |
+| `string_roundtrip_16b` | 31.2ns | 13.3ns | +17.9ns (2.35x) | 73.0ns | 133.7ns | -60.6ns (0.55x) |
+| `arraybuffer_copy_4k` | 199.6ns | 183.0ns | +16.6ns (1.09x) | 465.8ns | 319.6ns | +146.2ns (1.46x) |
+| `arraybuffer_nocopy_64k` | 58.5ns | 30.2ns | +28.3ns (1.94x) | 1087.9ns | 884.6ns | +203.3ns (1.23x) |
+| `json_parse_small` | 841.9ns | 890.6ns | -48.7ns (0.95x) | 305.8ns | 281.2ns | +24.6ns (1.09x) |
+
+### Cross-backend JS Bay P50 comparison
+
+| Workload | `quickjs_ng` | `quickjs` | `jsc` |
+|---|---:|---:|---:|
+| `call_js_0_norewind` | 20.7ns | 18.2ns | 102.0ns |
+| `call_js_0_sloppy` | 29.0ns | 26.3ns | 49.2ns |
+| `call_many_f64` | 23.7ns | 22.3ns | 44.3ns |
+| `callback_host_add_f64` | 27.6ns | 23.9ns | 39.9ns |
+| `property_get_hit_scoped` | 12.7ns | 12.8ns | 40.3ns |
+| `record_call_many_f64` | 123.3ns | 119.7ns | 212.9ns |
+| `string_sso_6b` | 21.1ns | 20.6ns | 22.3ns |
+| `arraybuffer_nocopy_64k` | 58.5ns | 95.4ns | 1087.9ns |
+| `json_parse_small` | 841.9ns | 808.0ns | 305.8ns |
+| `eval_compute_loop` | 6370.2ns | 6418.1ns | 1731.1ns |
+
+### Cross-SDK batch scaling (`quickjs_ng`, N = 1024, ns/row)
+
+| SDK Runner | `turn_loop` | `record_call_loop` | `record_call_many` | `call_many` | Speedup (`turn_loop` / `call_many`) |
+|---|---:|---:|---:|---:|---:|
+| `c_abi` | 117.1ns | 95.3ns | 62.8ns | 20.3ns | 5.8x |
+| `swift` | 402.2ns | 196.8ns | 63.3ns | 15.8ns | 25.4x |
+| `objc` | 282.2ns | 157.6ns | 60.9ns | 20.3ns | 13.9x |
+| `jvm_kotlin` | 127.5ns | 241.4ns | 61.6ns (DirectBuffer 60.8ns) | 21.1ns | 6.1x |
+| `node_napi` (TypedArray) | 253.7ns | 201.1ns | 69.4ns | 20.7ns | 12.2x |
+| `harmony_napi` (TypedArray) | 257.9ns | 198.9ns | 62.2ns | 17.0ns | 15.1x |
+
+### External wrapper comparison methodology
+
+Keep comparisons against external language wrappers or alternative embedders in an external benchmark harness outside this repository tree. Build all candidates in `ReleaseFast` / `-O3` on the same pinned machine, match underlying JS engine versions and payload sizes, run warmup + multi-sample alternating rounds (`>= 15` samples), verify checksums on every row, and report median `P50`, `P95`, and `IQR` alongside direct native C/JSC API baselines so FFI and abstraction overhead stay transparent.
+
+## Regression prevention layers
+
+1. **Pull request CI structural gates**: `.github/workflows/ci.yml` compiles `zig build bench-compile` and runs `tests/benchmark_suite_contract.sh`, covering `zig build test-bench`, `--quick --json` schema v2 output validation across categories, `bench/compare.mjs` injected regression and mismatch failure checks, and `tests/bench_diff_contract.mjs` schema v1/v2 comparator tests.
+2. **Noise-guarded cross-backend comparison**: `bash bench/run.sh --backends=quickjs_ng,quickjs,jsc --samples=15 --baseline=bench/baselines/apple-m4-releasefast.jsonl --threshold-pct=15` gates both raw `jsbay` latency and paired `ABI - Native` delta with an `IQR` noise band (`deltaPct > 15% && deltaNs > max(5ns, base_iqr + cand_iqr)`).
+3. **Same-host A/B revision diff (`make bench-diff`)**: `scripts/bench-diff.sh` runs repeated `ReleaseFast` rounds on `BASE` and `HEAD` in an isolated worktree and automatically checks any hardware-fingerprinted baseline under `bench/baselines/*.json` (`cpu_model`, `backend`, `optimize`).
+4. **Release hardware discipline**: Shared hosted CI runners validate build, schema, and comparator contracts without hard-failing on multi-tenant VM timing jitter; release gates run `make bench-diff` and `bench/run.sh --baseline=...` on pinned dedicated hardware before tagging a release and refresh `bench/baselines/` in the same commit only when verified architectural changes justify a new baseline.
 
 For engine-internal investigation, use `zig build bench -Dbackend=quickjs_ng -Doptimize=ReleaseFast`. It does not include C ABI or SDK conversion costs. To compare inspector build configurations, use `bash bench/measure-diagnostics.sh OUTPUT_DIRECTORY quickjs_ng`; it preserves commands, artifacts, and exit codes in `OUTPUT_DIRECTORY`.
 

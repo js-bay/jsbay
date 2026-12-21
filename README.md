@@ -82,6 +82,21 @@ Start with the [documentation index](docs/readme.md). The most commonly needed g
 
 `-Dbackend=escargot` and `-Dbackend=hermes` are experimental and do not have a stable ABI. Their sources are submodules in `vendor/escargot` and `vendor/hermes`; install prefixes stay local and are gitignored. See [capabilities and build notes](docs/capability.md).
 
+## Performance
+
+JS Bay ships a paired native-versus-ABI microbenchmark suite (`bench/run.sh`), cross-SDK batch scaling benchmarks (`bench/interop/run-batch.sh`), and regression-diff tooling (`make bench-diff`). On Apple M4 (`ReleaseFast`, 15 samples), hot scoped Turn calls add `4.1ns`–`14.7ns` over raw QuickJS-NG C calls, and `callMany` / `recordCallMany` batch APIs collapse 1024-row cross-language overhead across C, Swift, Objective-C, Kotlin/JVM, Node N-API, and Harmony N-API down to `15.8ns`–`21.1ns` (`call_many`) and `60.8ns`–`69.4ns` (`record_call_many`) per row:
+
+| Layer / Metric (`quickjs_ng`, Apple M4) | Measured P50 / Per-Row | Paired Native / Baseline Comparison | Command |
+|---|---:|---:|---|
+| `call_js_0_norewind` (C ABI vs native) | 20.7ns | +7.6ns (1.58x native 13.1ns) | `bash bench/run.sh --backends=quickjs_ng` |
+| `callback_host_add_f64` (C ABI vs native) | 27.6ns | +4.1ns (1.17x native 23.5ns) | `bash bench/run.sh --backends=quickjs_ng` |
+| `property_get_hit_scoped` (C ABI) | 12.7ns | `78.7M ops/sec` | `bash bench/run.sh --backends=quickjs_ng` |
+| `arraybuffer_nocopy_64k` (zero-copy) | 58.5ns | +28.3ns (1.94x native 30.2ns) | `bash bench/run.sh --backends=quickjs_ng` |
+| SDK `call_many` (N = 1024, all 6 SDKs) | 15.8ns–21.1ns/row | 5.8x–25.4x faster than `turn_loop` | `bash bench/interop/run-batch.sh all` |
+| Same-host regression check | <= 15% + IQR guard | Auto-matched `bench/baselines/*.json` | `make bench-diff BASE=main` |
+
+See [performance and regression gating](docs/performance.md) for full `quickjs_ng` / `quickjs` / `jsc` tables, cross-SDK batch scaling, and CI/local regression gates.
+
 ## C API and SDK checks
 
 See the testing guide for the [C API and SDK checks](docs/testing.md#sdk-abi-source-gate-subset) and [native Buffer consumer tests](docs/testing.md#native-buffer-boundary-consumers), including what they cannot verify.
