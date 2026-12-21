@@ -2148,11 +2148,11 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
         return nil;
     return result;
 }
-static void JSBayMallocFreeDeallocator(void *userData, void *bytes, size_t len) {
-    (void)userData;
+static void JSBayCFReleaseDeallocator(void *userData, void *bytes, size_t len) {
+    (void)bytes;
     (void)len;
-    if (bytes)
-        free(bytes);
+    if (userData)
+        CFRelease(userData);
 }
 - (JSBayValue *)arrayBufferValueNoCopy:(NSData *)input error:(NSError **)error {
     if (![self requireOpen:error])
@@ -2164,18 +2164,20 @@ static void JSBayMallocFreeDeallocator(void *userData, void *bytes, size_t len) 
     }
     if (input.length == 0)
         return [self arrayBufferValue:input error:error];
-    void *fixed = malloc(input.length);
-    if (!fixed) {
+    NSData *immutable = [input copy];
+    if (!immutable || immutable.length != input.length || !immutable.bytes) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
         return nil;
     }
-    memcpy(fixed, input.bytes, input.length);
+    const void *bytes = immutable.bytes;
+    const NSUInteger len = immutable.length;
     __block JSBayValue *result = nil;
     if (!JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            void *retained = (void *)CFBridgingRetain(immutable);
             jsbay_local_t v = 0;
             jsbay_status_t s = jsbay_local_new_array_buffer_no_copy(
-                scope, fixed, input.length, JSBayMallocFreeDeallocator, NULL, &v);
+                scope, (void *)bytes, len, JSBayCFReleaseDeallocator, retained, &v);
             result = JSBayTurnRetainValue(self, scope, s, v, 0, outError);
             return result != nil;
         }))

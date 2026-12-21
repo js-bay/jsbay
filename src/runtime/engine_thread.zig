@@ -584,6 +584,11 @@ threadlocal var tls_eval_depths: [64]EvalDepth = @splat(.{});
 threadlocal var tl_slow_eval_count: u32 = 0;
 
 fn registerEval(instance_id: i32) ?u8 {
+    if (tl_slow_eval_count == 0) {
+        tls_eval_depths[0] = .{ .instance_id = instance_id, .depth = 1 };
+        tl_slow_eval_count = 1;
+        return 0;
+    }
     var free_slot: ?usize = null;
     for (&tls_eval_depths, 0..) |*entry, index| {
         if (entry.depth != 0 and entry.instance_id == instance_id) {

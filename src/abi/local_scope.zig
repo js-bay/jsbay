@@ -1448,14 +1448,14 @@ pub fn localNewString(scope: u64, input: []const u8, out_local: *u64) c_int {
 
 inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_local: *u64) c_int {
     out_local.* = 0;
-    const is_ascii = isAsciiSliceFast(input);
-    if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return 2;
     if (input.len <= 6) {
-        // Inline UTF-8 SSO encodes <=6 bytes directly without entering any frame or backend VM.
+        // Inline UTF-8 SSO validates and encodes <=6 bytes directly without entering any frame or backend VM.
         const sso = HyperValue.fromSso(input) orelse return 2;
         out_local.* = sso.raw;
         return 0;
     }
+    const is_ascii = isAsciiSliceFast(input);
+    if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return 2;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const res = if (is_ascii) api_backend.newAsciiString(frame.ctx, input) else api_backend.newString(frame.ctx, input);
         return switch (res) {
@@ -3316,6 +3316,36 @@ pub fn localGet(scope: u64, object_local: u64, key: []const u8, out_value: *u64,
         .oom => return 6,
     };
     defer freeOperand(frame.ctx, obj_op);
+    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (api_backend.consumeKeyFault()) return 6;
+        const m = @import("../backend/jsc.zig");
+        const common = @import("../backend/jsc/common.zig");
+        const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
+        const js_str = common.jsStringFromSlice(key) orelse return 6;
+        defer m.jsc.JSStringRelease(js_str);
+        var op_exec = switch (OpExecution.begin(frame, out_exception)) {
+            .ok => |v| v,
+            .err => |st| return st,
+        };
+        defer op_exec.abortEarly();
+        var exc: m.jsc.JSValueRef = null;
+        const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
+            @ptrCast(@constCast(obj_op.val))
+        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
+            .ok => |obj| obj,
+            .status => |st| return st,
+        };
+        const val = m.jsc.JSObjectGetProperty(ctx_ref, target, js_str, &exc);
+        if (exc != null) op_exec.noteException();
+        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (exc != null) {
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
+            return 1;
+        }
+        if (val == null) return 6;
+        out_value.* = captureOwnedBackendResult(frame, val) orelse return 6;
+        return 0;
+    }
     var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return 6;
     defer key_scratch.deinit(frame.allocator);
     var op_exec = switch (OpExecution.begin(frame, out_exception)) {
@@ -3344,6 +3374,34 @@ pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64
         .oom => return 6,
     };
     defer freeOperand(frame.ctx, val_op);
+    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (api_backend.consumeKeyFault()) return 6;
+        const m = @import("../backend/jsc.zig");
+        const common = @import("../backend/jsc/common.zig");
+        const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
+        const js_str = common.jsStringFromSlice(key) orelse return 6;
+        defer m.jsc.JSStringRelease(js_str);
+        var op_exec = switch (OpExecution.begin(frame, out_exception)) {
+            .ok => |v| v,
+            .err => |st| return st,
+        };
+        defer op_exec.abortEarly();
+        var exc: m.jsc.JSValueRef = null;
+        const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
+            @ptrCast(@constCast(obj_op.val))
+        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
+            .ok => |obj| obj,
+            .status => |st| return st,
+        };
+        m.jsc.JSObjectSetProperty(ctx_ref, target, js_str, val_op.val, 0, &exc);
+        if (exc != null) op_exec.noteException();
+        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (exc != null) {
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
+            return 1;
+        }
+        return 0;
+    }
     var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return 6;
     defer key_scratch.deinit(frame.allocator);
     var op_exec = switch (OpExecution.begin(frame, out_exception)) {
@@ -3653,32 +3711,47 @@ inline fn finishBatchProducedValue(
 }
 
 const LastBatchKey = struct {
-    id: u64 = 0,
-    pin: property_keys.KeyPin = undefined,
-    active: bool = false,
+    const CAP = 4;
+    const Entry = struct {
+        id: u64 = 0,
+        pin: property_keys.KeyPin = undefined,
+        active: bool = false,
+    };
+    entries: [CAP]Entry = @splat(.{}),
+    next_evict: u8 = 0,
 
     inline fn resolve(self: *LastBatchKey, kt: *property_keys.KeyTable, ctx: ActiveEngine.Context, key_id: u64) ?property_keys.BackendKey {
-        if (self.active and self.id == key_id) return self.pin.backend_key;
+        inline for (0..CAP) |idx| {
+            if (self.entries[idx].active and self.entries[idx].id == key_id) {
+                return self.entries[idx].pin.backend_key;
+            }
+        }
         return self.resolveMiss(kt, ctx, key_id);
     }
 
     noinline fn resolveMiss(self: *LastBatchKey, kt: *property_keys.KeyTable, ctx: ActiveEngine.Context, key_id: u64) ?property_keys.BackendKey {
-        if (self.active) {
-            self.pin.unpin(ctx);
-            self.active = false;
-        }
         const pinned = property_keys.pinInTable(kt, key_id) orelse return null;
-        self.id = key_id;
-        self.pin = pinned;
-        self.active = true;
+        inline for (0..CAP) |idx| {
+            if (!self.entries[idx].active) {
+                self.entries[idx] = .{ .id = key_id, .pin = pinned, .active = true };
+                return pinned.backend_key;
+            }
+        }
+        const slot = self.next_evict;
+        self.next_evict = (slot + 1) & (CAP - 1);
+        if (self.entries[slot].active) self.entries[slot].pin.unpin(ctx);
+        self.entries[slot] = .{ .id = key_id, .pin = pinned, .active = true };
         return pinned.backend_key;
     }
 
     inline fn release(self: *LastBatchKey, ctx: ActiveEngine.Context) void {
-        if (self.active) {
-            self.pin.unpin(ctx);
-            self.active = false;
+        inline for (0..CAP) |idx| {
+            if (self.entries[idx].active) {
+                self.entries[idx].pin.unpin(ctx);
+                self.entries[idx].active = false;
+            }
         }
+        self.next_evict = 0;
     }
 };
 

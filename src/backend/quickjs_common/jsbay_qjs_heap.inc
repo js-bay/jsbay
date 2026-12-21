@@ -237,6 +237,9 @@ int jsbay_qjs_copy_utf8_into(JSValueConst val, uint8_t *dst, size_t cap, size_t 
     return 0;
 }
 
+_Static_assert(offsetof(JSMallocBlockHeader, user_data) - offsetof(JSMallocBlockHeader, ref_count) == sizeof(int), "JSMallocBlockHeader.ref_count must immediately precede user_data");
+_Static_assert(sizeof(((JSMallocBlockHeader *)0)->ref_count) == sizeof(int), "JSMallocBlockHeader.ref_count must match c_int");
+
 int jsbay_qjs_try_release_non_final(JSValue val)
 {
     if (!JS_VALUE_HAS_REF_COUNT(val))

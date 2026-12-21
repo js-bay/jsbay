@@ -38,18 +38,36 @@ pub fn create(
             return true;
         }
 
+        inline fn refCountPtr(val: Value) ?*c_int {
+            if (comptime !(@hasField(Value, "tag") and @hasField(Value, "u"))) return null;
+            const ptr = val.u.ptr orelse return null;
+            return @ptrFromInt(@intFromPtr(ptr) - @sizeOf(c_int));
+        }
+
         pub inline fn dupValue(ctx: Context, val: Value) Value {
             if (!hasRefCount(val)) return val;
+            if (refCountPtr(val)) |rc_ptr| {
+                rc_ptr.* += 1;
+                return val;
+            }
             return c.jsbay_qjs_JS_DupValue(ctx, val);
         }
 
         pub inline fn freeValue(ctx: Context, val: Value) void {
             if (!hasRefCount(val)) return;
+            if (tryFreeNonFinal(val)) return;
             c.jsbay_qjs_JS_FreeValue(ctx, val);
         }
 
         pub inline fn tryFreeNonFinal(val: Value) bool {
             if (!hasRefCount(val)) return true;
+            if (refCountPtr(val)) |rc_ptr| {
+                if (rc_ptr.* > 1) {
+                    rc_ptr.* -= 1;
+                    return true;
+                }
+                return false;
+            }
             return c.jsbay_qjs_try_release_non_final(val) != 0;
         }
 

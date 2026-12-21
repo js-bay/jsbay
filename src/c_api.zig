@@ -1875,11 +1875,8 @@ pub export fn jsbay_engine_evaluate(instance_id_raw: c_int, source_arg: Utf8, fi
         .ok => |value| value,
     };
     defer op.deinit();
-    var execution = @import("runtime/js_scheduler.zig").beginExecution(id) orelse return API_INSTANCE_NOT_FOUND;
-    @import("inspector/debugger.zig").noteScript(id, filename, source);
     @import("inspector/debugger.zig").clearExceptionHold(id);
-    const result = typed_eval.evaluate(op.ctx, source, filename, cache_dir, cache_version);
-    execution.end();
+    const result = typed_eval.evaluateForInstanceNoDrain(op.ctx, inst, source, filename, cache_dir, cache_version);
     if (!drainApiJobs(&op)) {
         if (result.value) |value| ActiveEngine.freeValue(op.ctx, value);
         if (result.exception) |exception| ActiveEngine.freeValue(op.ctx, exception);

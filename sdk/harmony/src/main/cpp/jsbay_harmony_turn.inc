@@ -818,19 +818,19 @@ static napi_value turnScopeCall2(napi_env env, napi_callback_info info) {
 }
 
 static napi_value turnScopeCall(napi_env env, napi_callback_info info) {
-    size_t argc = 0;
-    if (napi_get_cb_info(env, info, &argc, nullptr, nullptr, nullptr) != napi_ok)
-        return nullptr;
     napi_value stack_argv[10];
-    std::vector<napi_value> heap_argv;
+    size_t argc = 10;
     napi_value *argv = stack_argv;
-    if (argc > 10) {
-        heap_argv.resize(argc);
-        argv = heap_argv.data();
-    }
     Engine *engine = requireActiveTurn(env, info, &argc, argv);
     if (!engine)
         return nullptr;
+    std::vector<napi_value> heap_argv;
+    if (argc > 10) {
+        heap_argv.resize(argc);
+        argv = heap_argv.data();
+        if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok)
+            return nullptr;
+    }
     jsbay_local_t fn = 0, this_val = JSBAY_LOCAL_UNDEFINED, out = 0, lex = 0;
     if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &fn))
         return nullptr;
@@ -859,19 +859,19 @@ static napi_value turnScopeCall(napi_env env, napi_callback_info info) {
 }
 
 static napi_value turnScopeCallKey(napi_env env, napi_callback_info info) {
-    size_t argc = 0;
-    if (napi_get_cb_info(env, info, &argc, nullptr, nullptr, nullptr) != napi_ok)
-        return nullptr;
     napi_value stack_argv[10];
-    std::vector<napi_value> heap_argv;
+    size_t argc = 10;
     napi_value *argv = stack_argv;
-    if (argc > 10) {
-        heap_argv.resize(argc);
-        argv = heap_argv.data();
-    }
     Engine *engine = requireActiveTurn(env, info, &argc, argv);
     if (!engine)
         return nullptr;
+    std::vector<napi_value> heap_argv;
+    if (argc > 10) {
+        heap_argv.resize(argc);
+        argv = heap_argv.data();
+        if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok)
+            return nullptr;
+    }
     jsbay_local_t obj = 0, fn = 0, out = 0, lex = 0;
     jsbay_key_t key = 0;
     if (argc < 2 || !resolveTurnSlot(engine, env, argv[0], &obj) ||

@@ -18,14 +18,22 @@ const identity_cache = @import("../inspector/source_identity_cache.zig");
 const CacheArtifact = identity_cache.Artifact;
 
 pub fn evaluate(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
-    return evaluateForInstance(ctx, null, source, filename, cache_dir, version);
+    return evaluateImpl(ctx, null, source, filename, cache_dir, version, true);
 }
 
 pub fn evaluateForInstance(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
+    return evaluateImpl(ctx, inst, source, filename, cache_dir, version, true);
+}
+
+pub fn evaluateForInstanceNoDrain(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
+    return evaluateImpl(ctx, inst, source, filename, cache_dir, version, false);
+}
+
+fn evaluateImpl(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8, drain_jobs: bool) Result {
     const result = switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => evaluateQuickJs(ctx, inst, source, filename, cache_dir, version),
-        .jsc => evaluateJsc(ctx, inst, source, filename),
-        .escargot, .hermes => evaluateSpike(ctx, inst, source, filename),
+        .quickjs, .quickjs_ng => evaluateQuickJs(ctx, inst, source, filename, cache_dir, version, drain_jobs),
+        .jsc => evaluateJsc(ctx, inst, source, filename, drain_jobs),
+        .escargot, .hermes => evaluateSpike(ctx, inst, source, filename, drain_jobs),
     };
     if (result.exception) |exception| @import("../inspector/root.zig").exceptions.reportValue(if (inst) |p| p.instance_id else ActiveEngine.instanceIdFromCtx(ctx), ctx, exception, filename);
     return result;
@@ -35,7 +43,7 @@ inline fn isTeardownPendingKnown(ctx: ActiveEngine.Context, inst: ?*const instan
     return if (inst) |p| p.isTeardownPendingAtomic() else instance_map.isTeardownPending(ActiveEngine.instanceIdFromCtx(ctx));
 }
 
-fn evaluateQuickJs(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
+fn evaluateQuickJs(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8, drain_jobs: bool) Result {
     const module = backend.ActiveEngineModule;
     const c = module.c_api;
     const qjs = module.qjs;
@@ -43,7 +51,7 @@ fn evaluateQuickJs(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineI
     defer module.lifecycle.leaveJs(ctx);
     // Capture the original exception before draining jobs, which may throw too.
     defer {
-        if (!isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
+        if (drain_jobs and !isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
     }
 
     const gpa = std.heap.c_allocator;
@@ -147,9 +155,9 @@ fn cacheFile(source: []const u8, filename: []const u8, cache_dir: []const u8, ve
     return cache.cachePath(gpa, cache_dir, version, source_hash, name_hash);
 }
 
-fn evaluateSpike(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8) Result {
+fn evaluateSpike(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, drain_jobs: bool) Result {
     defer {
-        if (!isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
+        if (drain_jobs and !isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
     }
     // Prefer value-returning eval when the active backend exposes it (Escargot / Hermes).
     if (comptime @hasDecl(ActiveEngine, "evalValue")) {
@@ -180,7 +188,7 @@ fn evaluateSpike(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineIns
     return .{};
 }
 
-fn evaluateJsc(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8) Result {
+fn evaluateJsc(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, source: []const u8, filename: []const u8, drain_jobs: bool) Result {
     const module = @import("../backend/jsc.zig");
     const jsc = module.jsc;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
@@ -189,7 +197,7 @@ fn evaluateJsc(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInsta
     const filename_string = jscString(filename) orelse return .{ .out_of_memory = true };
     defer jsc.JSStringRelease(filename_string);
     defer {
-        if (!isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
+        if (drain_jobs and !isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
     }
     var exception: jsc.JSValueRef = null;
     const result = jsc.JSEvaluateScript(ctx_ref, source_string, null, filename_string, 1, &exception);
