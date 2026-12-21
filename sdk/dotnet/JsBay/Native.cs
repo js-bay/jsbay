@@ -25,26 +25,6 @@ internal static class Native
         internal IntPtr Data; internal nuint Length;
     }
 
-    [StructLayout(LayoutKind.Sequential, Size = 72)]
-    internal struct BatchOp
-    {
-        internal byte Opcode;
-        internal byte Argc;
-        internal byte RegMask;
-        internal byte Flags;
-        internal uint Aux;
-        internal ushort DstReg;
-        internal ushort OutSlot;
-        internal uint Pad;
-        internal ulong Key;
-        internal ulong Target;
-        internal ulong ThisOrVal;
-        internal ulong Arg0;
-        internal ulong Arg1;
-        internal ulong Arg2;
-        internal ulong Arg3;
-    }
-
     [StructLayout(LayoutKind.Sequential)]
     internal struct EvaluateOptions
     {
@@ -307,16 +287,10 @@ internal static class Native
     internal static extern Status LocalCallWithFlags(ulong scope, ulong function, ulong thisValue, IntPtr args, nuint argc, uint callFlags, out ulong outValue, out ulong outException);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_record_call_f64")]
     internal static extern Status LocalRecordCallF64(ulong scope, ulong function, ulong thisValue, IntPtr keys, IntPtr values, nuint fieldCount, uint callFlags, out double outValue, out ulong outException);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_record_call_many_f64")]
+    internal static extern Status LocalRecordCallManyF64(ulong scope, ulong function, ulong thisValue, IntPtr keys, nuint fieldCount, IntPtr values, nuint runCount, nuint f64Stride, uint callFlags, out double outLast, out nuint outCompleted, out ulong outException);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_call_many_f64")]
     internal static extern Status LocalCallManyF64(ulong scope, ulong function, ulong thisValue, IntPtr args, nuint callCount, nuint argcPerCall, uint callFlags, out double outLast, out nuint outCompleted, out ulong outException);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_plan_prepare")]
-    internal static extern Status PlanPrepare(int instanceId, IntPtr ops, nuint count, uint planFlags, out IntPtr outPlan);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_plan_destroy")]
-    internal static extern void PlanDestroy(IntPtr plan);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_exec_plan_f64")]
-    internal static extern Status LocalExecPlanF64(ulong scope, IntPtr plan, IntPtr localParams, nuint localParamCount, IntPtr f64Params, nuint f64ParamCount, out double outValue, out nuint outCompleted, out ulong outException);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_exec_plan_many_f64")]
-    internal static extern Status LocalExecPlanManyF64(ulong scope, IntPtr plan, IntPtr localParams, nuint localParamCount, IntPtr f64Params, nuint runCount, nuint f64Stride, out double outLast, out nuint outCompleted, out ulong outException);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_construct")]
     internal static extern Status LocalConstruct(ulong scope, ulong function, IntPtr args, nuint argc, out ulong outValue, out ulong outException);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_bind_local")]

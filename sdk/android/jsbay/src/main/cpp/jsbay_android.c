@@ -2605,115 +2605,6 @@ static jlong local_call(JNIEnv *e, jclass c, jobject engine, jlong scope, jlong 
         raise_local_error(e, engine, (jsbay_scope_t)scope, s, le);
     return (jlong)out;
 }
-static jint local_exec_batch(JNIEnv *e, jclass c, jobject engine, jlong scope, jlongArray ops_arr,
-                             jint op_count, jlongArray out_arr, jint out_cap) {
-    (void)c;
-    if (op_count <= 0)
-        return 0;
-    if (!ops_arr || op_count < 0 || out_cap < 0 ||
-        (*e)->GetArrayLength(e, ops_arr) < op_count * 9 ||
-        (out_cap > 0 && (!out_arr || (*e)->GetArrayLength(e, out_arr) < out_cap))) {
-        raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
-        return 0;
-    }
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    _Static_assert(sizeof(jsbay_batch_op_t) == 72, "unexpected jsbay_batch_op_t size");
-    _Static_assert(
-        offsetof(jsbay_batch_op_t, opcode) == 0 && offsetof(jsbay_batch_op_t, aux) == 4 &&
-            offsetof(jsbay_batch_op_t, dst_reg) == 8 && offsetof(jsbay_batch_op_t, _pad) == 12 &&
-            offsetof(jsbay_batch_op_t, key) == 16 && offsetof(jsbay_batch_op_t, args) == 40,
-        "unexpected jsbay_batch_op_t layout");
-    jsbay_batch_op_t stack_ops[32];
-    jsbay_local_t stack_out[32];
-    jsbay_batch_op_t *ops_ptr = stack_ops;
-    jsbay_local_t *out_ptr = stack_out;
-    if (op_count > 32) {
-        ops_ptr = malloc((size_t)op_count * sizeof(jsbay_batch_op_t));
-        if (!ops_ptr) {
-            raise_jsbay(e, engine, JSBAY_OUT_OF_MEMORY, 0);
-            return 0;
-        }
-    }
-    if (out_cap > 32) {
-        out_ptr = malloc((size_t)out_cap * sizeof(jsbay_local_t));
-        if (!out_ptr) {
-            if (op_count > 32)
-                free(ops_ptr);
-            raise_jsbay(e, engine, JSBAY_OUT_OF_MEMORY, 0);
-            return 0;
-        }
-    }
-    (*e)->GetLongArrayRegion(e, ops_arr, 0, op_count * 9, (jlong *)ops_ptr);
-    for (jint i = 0; i < op_count; ++i)
-        ops_ptr[i]._pad = 0;
-#else
-    jlong stack_raw[32 * 9];
-    jsbay_batch_op_t stack_ops[32];
-    jsbay_local_t stack_out[32];
-    jlong *raw_ptr = stack_raw;
-    jsbay_batch_op_t *ops_ptr = stack_ops;
-    jsbay_local_t *out_ptr = stack_out;
-    if (op_count > 32) {
-        raw_ptr = malloc((size_t)op_count * 9 * sizeof(jlong));
-        ops_ptr = malloc((size_t)op_count * sizeof(jsbay_batch_op_t));
-        if (!raw_ptr || !ops_ptr) {
-            free(raw_ptr);
-            free(ops_ptr);
-            raise_jsbay(e, engine, JSBAY_OUT_OF_MEMORY, 0);
-            return 0;
-        }
-    }
-    if (out_cap > 32) {
-        out_ptr = malloc((size_t)out_cap * sizeof(jsbay_local_t));
-        if (!out_ptr) {
-            if (op_count > 32) {
-                free(raw_ptr);
-                free(ops_ptr);
-            }
-            raise_jsbay(e, engine, JSBAY_OUT_OF_MEMORY, 0);
-            return 0;
-        }
-    }
-    (*e)->GetLongArrayRegion(e, ops_arr, 0, op_count * 9, raw_ptr);
-    for (jint i = 0; i < op_count; ++i) {
-        const jlong *row = &raw_ptr[i * 9];
-        uint64_t w0 = (uint64_t)row[0];
-        uint64_t w1 = (uint64_t)row[1];
-        ops_ptr[i] = (jsbay_batch_op_t){
-            .opcode = (uint8_t)(w0 & 0xFFu),
-            .argc = (uint8_t)((w0 >> 8) & 0xFFu),
-            .reg_mask = (uint8_t)((w0 >> 16) & 0xFFu),
-            .flags = (uint8_t)((w0 >> 24) & 0xFFu),
-            .aux = (uint32_t)((w0 >> 32) & 0xFFFFFFFFu),
-            .dst_reg = (uint16_t)(w1 & 0xFFFFu),
-            .out_slot = (uint16_t)((w1 >> 16) & 0xFFFFu),
-            ._pad = 0,
-            .key = (uint64_t)row[2],
-            .target = (uint64_t)row[3],
-            .this_or_val = (uint64_t)row[4],
-            .args = {(uint64_t)row[5], (uint64_t)row[6], (uint64_t)row[7], (uint64_t)row[8]},
-        };
-    }
-#endif
-    size_t completed = 0;
-    jsbay_local_t le = 0;
-    jsbay_status_t s =
-        jsbay_local_exec_batch((jsbay_scope_t)scope, ops_ptr, (size_t)op_count,
-                               out_cap ? out_ptr : NULL, (size_t)out_cap, &completed, &le);
-    if (s == JSBAY_OK && out_cap > 0)
-        (*e)->SetLongArrayRegion(e, out_arr, 0, out_cap, (const jlong *)out_ptr);
-    if (op_count > 32) {
-#if !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-        free(raw_ptr);
-#endif
-        free(ops_ptr);
-    }
-    if (out_cap > 32)
-        free(out_ptr);
-    if (s != JSBAY_OK)
-        raise_local_error(e, engine, (jsbay_scope_t)scope, s, le);
-    return (jint)completed;
-}
 static jlong local_call_with_default_this(JNIEnv *e, jclass c, jobject engine, jlong scope,
                                           jlong fn, jlongArray args) {
     (void)c;
@@ -2806,162 +2697,59 @@ static jdouble local_call_many_number(JNIEnv *e, jclass c, jobject engine, jlong
     }
     return (jdouble)out;
 }
-static jsbay_batch_op_t *jni_read_batch_ops(JNIEnv *e, jobject engine, jlongArray ops_arr,
-                                            jint op_count, jsbay_batch_op_t *stack_ops,
-                                            jsize stack_cap) {
-    if (!ops_arr || op_count <= 0 || (*e)->GetArrayLength(e, ops_arr) < op_count * 9) {
-        raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
-        return NULL;
-    }
-    jsbay_batch_op_t *ops_ptr = stack_ops;
-    if (op_count > stack_cap) {
-        ops_ptr = malloc((size_t)op_count * sizeof(jsbay_batch_op_t));
-        if (!ops_ptr) {
-            raise_jsbay(e, engine, JSBAY_OUT_OF_MEMORY, 0);
-            return NULL;
-        }
-    }
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    (*e)->GetLongArrayRegion(e, ops_arr, 0, op_count * 9, (jlong *)ops_ptr);
-    for (jint i = 0; i < op_count; ++i)
-        ops_ptr[i]._pad = 0;
-#else
-    jlong stack_raw[32 * 9];
-    jlong *raw_ptr = stack_raw;
-    if (op_count > stack_cap) {
-        raw_ptr = malloc((size_t)op_count * 9 * sizeof(jlong));
-        if (!raw_ptr) {
-            free(ops_ptr);
-            raise_jsbay(e, engine, JSBAY_OUT_OF_MEMORY, 0);
-            return NULL;
-        }
-    }
-    (*e)->GetLongArrayRegion(e, ops_arr, 0, op_count * 9, raw_ptr);
-    for (jint i = 0; i < op_count; ++i) {
-        const jlong *row = &raw_ptr[i * 9];
-        uint64_t w0 = (uint64_t)row[0];
-        uint64_t w1 = (uint64_t)row[1];
-        ops_ptr[i] = (jsbay_batch_op_t){
-            .opcode = (uint8_t)(w0 & 0xFFu),
-            .argc = (uint8_t)((w0 >> 8) & 0xFFu),
-            .reg_mask = (uint8_t)((w0 >> 16) & 0xFFu),
-            .flags = (uint8_t)((w0 >> 24) & 0xFFu),
-            .aux = (uint32_t)((w0 >> 32) & 0xFFFFFFFFu),
-            .dst_reg = (uint16_t)(w1 & 0xFFFFu),
-            .out_slot = (uint16_t)((w1 >> 16) & 0xFFFFu),
-            ._pad = 0,
-            .key = (uint64_t)row[2],
-            .target = (uint64_t)row[3],
-            .this_or_val = (uint64_t)row[4],
-            .args = {(uint64_t)row[5], (uint64_t)row[6], (uint64_t)row[7], (uint64_t)row[8]},
-        };
-    }
-    if (op_count > stack_cap)
-        free(raw_ptr);
-#endif
-    return ops_ptr;
-}
-static jlong plan_prepare(JNIEnv *e, jclass c, jobject engine, jint engine_id, jlongArray ops_arr,
-                          jint op_count, jint flags) {
+static jdouble local_record_call_many_number(JNIEnv *e, jclass c, jobject engine, jlong scope,
+                                             jlong fn, jlong this_val, jlongArray keys_arr,
+                                             jdoubleArray vals_arr, jint run_count, jint f64_stride,
+                                             jboolean sloppy_this) {
     (void)c;
-    if (flags < 0) {
-        raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
-        return 0;
-    }
-    jsbay_batch_op_t stack_ops[32];
-    jsbay_batch_op_t *ops_ptr = jni_read_batch_ops(e, engine, ops_arr, op_count, stack_ops, 32);
-    if (!ops_ptr)
-        return 0;
-    jsbay_plan_t plan = NULL;
-    jsbay_status_t s =
-        jsbay_plan_prepare((int)engine_id, ops_ptr, (size_t)op_count, (uint32_t)flags, &plan);
-    if (ops_ptr != stack_ops)
-        free(ops_ptr);
-    if (s != JSBAY_OK) {
-        raise_jsbay(e, engine, s, 0);
-        return 0;
-    }
-    return (jlong)(intptr_t)plan;
-}
-static void plan_destroy(JNIEnv *e, jclass c, jlong plan) {
-    (void)e;
-    (void)c;
-    jsbay_plan_destroy((jsbay_plan_t)(intptr_t)plan);
-}
-static jdouble local_exec_plan_number(JNIEnv *e, jclass c, jobject engine, jlong scope, jlong plan,
-                                      jlongArray local_params, jdoubleArray f64_params) {
-    (void)c;
-    jsize lcount = local_params ? (*e)->GetArrayLength(e, local_params) : 0;
-    jsize fcount = f64_params ? (*e)->GetArrayLength(e, f64_params) : 0;
-    if (lcount > 64 || fcount > 64) {
-        raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
-        return 0.0;
-    }
-    jlong lbuf[64];
-    jdouble fbuf[64];
-    if (lcount > 0)
-        (*e)->GetLongArrayRegion(e, local_params, 0, lcount, lbuf);
-    if (fcount > 0)
-        (*e)->GetDoubleArrayRegion(e, f64_params, 0, fcount, fbuf);
-    double out = 0.0;
-    jsbay_local_t le = 0;
-    jsbay_status_t s = jsbay_local_exec_plan_f64(
-        (jsbay_scope_t)scope, (jsbay_plan_t)(intptr_t)plan, lcount ? (const uint64_t *)lbuf : NULL,
-        (size_t)lcount, fcount ? (const double *)fbuf : NULL, (size_t)fcount, &out, NULL, &le);
-    if (s != JSBAY_OK) {
-        raise_local_error(e, engine, (jsbay_scope_t)scope, s, le);
-        return 0.0;
-    }
-    return (jdouble)out;
-}
-static jdouble local_exec_plan_many_number(JNIEnv *e, jclass c, jobject engine, jlong scope,
-                                           jlong plan, jlongArray local_params,
-                                           jdoubleArray f64_params, jint run_count,
-                                           jint f64_stride) {
-    (void)c;
-    jsize lcount = local_params ? (*e)->GetArrayLength(e, local_params) : 0;
-    jsize fcount = f64_params ? (*e)->GetArrayLength(e, f64_params) : 0;
-    if (lcount > 64 || run_count < 0 || f64_stride < 0 ||
+    jsize field_count = keys_arr ? (*e)->GetArrayLength(e, keys_arr) : 0;
+    jsize vlen = vals_arr ? (*e)->GetArrayLength(e, vals_arr) : 0;
+    if (field_count > 16 || run_count < 0 || f64_stride < 0 ||
+        (run_count > 0 && field_count > 0 && f64_stride < field_count) ||
         (run_count > 0 && f64_stride > 0 &&
-         (size_t)fcount / (size_t)f64_stride < (size_t)run_count)) {
+         (size_t)vlen / (size_t)f64_stride < (size_t)run_count)) {
         raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
         return 0.0;
     }
-    jlong lbuf[64];
-    jdouble stack_f64[256];
-    jdouble *fbuf = stack_f64;
-    if (lcount > 0)
-        (*e)->GetLongArrayRegion(e, local_params, 0, lcount, lbuf);
-    if (fcount > 256) {
-        fbuf = malloc((size_t)fcount * sizeof(jdouble));
-        if (!fbuf) {
+    jlong keys_buf[16];
+    if (field_count > 0)
+        (*e)->GetLongArrayRegion(e, keys_arr, 0, field_count, keys_buf);
+    jdouble stack_vals[256];
+    jdouble *vbuf = stack_vals;
+    if (vlen > 256) {
+        vbuf = malloc((size_t)vlen * sizeof(jdouble));
+        if (!vbuf) {
             raise_jsbay(e, engine, JSBAY_OUT_OF_MEMORY, 0);
             return 0.0;
         }
     }
-    if (fcount > 0)
-        (*e)->GetDoubleArrayRegion(e, f64_params, 0, fcount, fbuf);
+    if (vlen > 0)
+        (*e)->GetDoubleArrayRegion(e, vals_arr, 0, vlen, vbuf);
     double out = 0.0;
     jsbay_local_t le = 0;
-    jsbay_status_t s = jsbay_local_exec_plan_many_f64(
-        (jsbay_scope_t)scope, (jsbay_plan_t)(intptr_t)plan, lcount ? (const uint64_t *)lbuf : NULL,
-        (size_t)lcount, fcount ? (const double *)fbuf : NULL, (size_t)run_count, (size_t)f64_stride,
-        &out, NULL, &le);
-    if (fbuf != stack_f64)
-        free(fbuf);
+    uint32_t flags = sloppy_this ? JSBAY_CALL_FLAG_SLOPPY_THIS : 0u;
+    jsbay_status_t s = jsbay_local_record_call_many_f64(
+        (jsbay_scope_t)scope, (jsbay_local_t)fn, (jsbay_local_t)this_val,
+        field_count ? (const jsbay_key_t *)keys_buf : NULL, (size_t)field_count,
+        vlen ? (const double *)vbuf : NULL, (size_t)run_count, (size_t)f64_stride, flags, &out,
+        NULL, &le);
+    if (vlen > 256)
+        free(vbuf);
     if (s != JSBAY_OK) {
         raise_local_error(e, engine, (jsbay_scope_t)scope, s, le);
         return 0.0;
     }
     return (jdouble)out;
 }
-static jdouble local_exec_plan_many_buffer(JNIEnv *e, jclass c, jobject engine, jlong scope,
-                                           jlong plan, jlongArray local_params, jobject f64_buffer,
-                                           jint byte_offset, jint run_count, jint f64_stride) {
+static jdouble local_record_call_many_buffer(JNIEnv *e, jclass c, jobject engine, jlong scope,
+                                             jlong fn, jlong this_val, jlongArray keys_arr,
+                                             jobject f64_buffer, jint byte_offset, jint run_count,
+                                             jint f64_stride, jboolean sloppy_this) {
     (void)c;
-    jsize lcount = local_params ? (*e)->GetArrayLength(e, local_params) : 0;
-    if (lcount > 64 || !f64_buffer || byte_offset < 0 || (byte_offset & 7) != 0 || run_count < 0 ||
-        f64_stride < 0) {
+    jsize field_count = keys_arr ? (*e)->GetArrayLength(e, keys_arr) : 0;
+    if (field_count > 16 || !f64_buffer || byte_offset < 0 || (byte_offset & 7) != 0 ||
+        run_count < 0 || f64_stride < 0 ||
+        (run_count > 0 && field_count > 0 && f64_stride < field_count)) {
         raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
         return 0.0;
     }
@@ -2976,16 +2764,17 @@ static jdouble local_exec_plan_many_buffer(JNIEnv *e, jclass c, jobject engine, 
         raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
         return 0.0;
     }
-    jlong lbuf[64];
-    if (lcount > 0)
-        (*e)->GetLongArrayRegion(e, local_params, 0, lcount, lbuf);
+    jlong keys_buf[16];
+    if (field_count > 0)
+        (*e)->GetLongArrayRegion(e, keys_arr, 0, field_count, keys_buf);
     const double *f64_ptr = (const double *)((const uint8_t *)raw_addr + (size_t)byte_offset);
     double out = 0.0;
     jsbay_local_t le = 0;
-    jsbay_status_t s = jsbay_local_exec_plan_many_f64(
-        (jsbay_scope_t)scope, (jsbay_plan_t)(intptr_t)plan, lcount ? (const uint64_t *)lbuf : NULL,
-        (size_t)lcount, avail_f64 ? f64_ptr : NULL, (size_t)run_count, (size_t)f64_stride, &out,
-        NULL, &le);
+    uint32_t flags = sloppy_this ? JSBAY_CALL_FLAG_SLOPPY_THIS : 0u;
+    jsbay_status_t s = jsbay_local_record_call_many_f64(
+        (jsbay_scope_t)scope, (jsbay_local_t)fn, (jsbay_local_t)this_val,
+        field_count ? (const jsbay_key_t *)keys_buf : NULL, (size_t)field_count,
+        avail_f64 ? f64_ptr : NULL, (size_t)run_count, (size_t)f64_stride, flags, &out, NULL, &le);
     if (s != JSBAY_OK) {
         raise_local_error(e, engine, (jsbay_scope_t)scope, s, le);
         return 0.0;
@@ -3350,16 +3139,12 @@ static JNINativeMethod methods[] = {
     {"localCall1", "(Lio/jsbay/Engine;JJJJ)J", local_call_1},
     {"localCall2", "(Lio/jsbay/Engine;JJJJJ)J", local_call_2},
     {"localCall", "(Lio/jsbay/Engine;JJJ[J)J", local_call},
-    {"localExecBatch", "(Lio/jsbay/Engine;J[JI[JI)I", local_exec_batch},
     {"localCallWithDefaultThis", "(Lio/jsbay/Engine;JJ[J)J", local_call_with_default_this},
     {"localRecordCallNumber", "(Lio/jsbay/Engine;JJJ[J[DZ)D", local_record_call_number},
+    {"localRecordCallManyNumber", "(Lio/jsbay/Engine;JJJ[J[DIIZ)D", local_record_call_many_number},
+    {"localRecordCallManyBuffer", "(Lio/jsbay/Engine;JJJ[JLjava/nio/ByteBuffer;IIIZ)D",
+     local_record_call_many_buffer},
     {"localCallManyNumber", "(Lio/jsbay/Engine;JJJ[DIZ)D", local_call_many_number},
-    {"planPrepare", "(Lio/jsbay/Engine;I[JII)J", plan_prepare},
-    {"planDestroy", "(J)V", plan_destroy},
-    {"localExecPlanNumber", "(Lio/jsbay/Engine;JJ[J[D)D", local_exec_plan_number},
-    {"localExecPlanManyNumber", "(Lio/jsbay/Engine;JJ[J[DII)D", local_exec_plan_many_number},
-    {"localExecPlanManyBuffer", "(Lio/jsbay/Engine;JJ[JLjava/nio/ByteBuffer;III)D",
-     local_exec_plan_many_buffer},
     {"localConstruct", "(Lio/jsbay/Engine;JJ[J)J", local_construct},
     {"startInspector", "(IS)I", inspector_start},
     {"stopInspector", "(I)V", inspector_stop},

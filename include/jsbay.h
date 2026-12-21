@@ -448,72 +448,12 @@ jsbay_status_t jsbay_local_new_array_buffer_no_copy(jsbay_scope_t scope, void *b
 jsbay_status_t jsbay_local_copy_buffer_into(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst, size_t capacity, size_t *out_len, jsbay_local_t *out_exception);
 typedef jsbay_status_t (*jsbay_local_buffer_borrow_t)(const uint8_t *bytes, size_t len, void *user_data);
 /* Synchronously lend the backing bytes of an ArrayBuffer, TypedArray, or DataView to callback without copying. Callback must not re-enter the engine, allocate JS objects, run GC, rewind scope, or destroy the instance while the pointer is borrowed. On JavaScriptCore, acquiring the backing pointer permanently pins the buffer so subsequent ArrayBuffer.prototype.transfer calls copy instead of detaching. Callback returning JSBAY_EXCEPTION is mapped to JSBAY_INVALID_ARGUMENT so out_exception remains empty unless buffer validation itself threw. */
-typedef enum {
-    JSBAY_BATCH_OP_NOP = 0,
-    JSBAY_BATCH_OP_NEW_OBJECT = 1,
-    JSBAY_BATCH_OP_NEW_ARRAY = 2,
-    JSBAY_BATCH_OP_GET_KEY = 3,
-    JSBAY_BATCH_OP_SET_KEY = 4,
-    JSBAY_BATCH_OP_GET_INDEX = 5,
-    JSBAY_BATCH_OP_SET_INDEX = 6,
-    JSBAY_BATCH_OP_CALL = 7,
-    JSBAY_BATCH_OP_CALL_KEY = 8,
-} jsbay_batch_opcode_t;
-
-enum {
-    JSBAY_BATCH_REG_TARGET = 1u << 0,
-    JSBAY_BATCH_REG_THIS = 1u << 1,
-    JSBAY_BATCH_REG_ARG0 = 1u << 2,
-    JSBAY_BATCH_REG_ARG1 = 1u << 3,
-    JSBAY_BATCH_REG_ARG2 = 1u << 4,
-    JSBAY_BATCH_REG_ARG3 = 1u << 5,
-};
-
-enum {
-    JSBAY_BATCH_FLAG_OUT_LOCAL = 1u << 0,
-    JSBAY_BATCH_FLAG_SLOPPY_THIS = 1u << 1,
-};
-
-#define JSBAY_BATCH_DISCARD_REG ((uint16_t)0xFFFFu)
-
-typedef struct {
-    uint8_t opcode;
-    uint8_t argc;
-    uint8_t reg_mask;
-    uint8_t flags;
-    uint32_t aux;
-    uint16_t dst_reg;
-    uint16_t out_slot;
-    uint32_t _pad;
-    uint64_t key;
-    uint64_t target;
-    uint64_t this_or_val;
-    uint64_t args[4];
-} jsbay_batch_op_t;
-typedef char jsbay_static_assert_batch_op_size_[(sizeof(jsbay_batch_op_t) == 72) ? 1 : -1];
-
-#define JSBAY_BATCH_PARAM_F64(idx) ((uint64_t)0xFFF9000100000000ULL | (uint32_t)(idx))
-#define JSBAY_BATCH_PARAM_LOCAL(idx) ((uint64_t)0xFFF9000200000000ULL | (uint32_t)(idx))
-
-typedef struct jsbay_plan *jsbay_plan_t;
-
-/* Compile, validate, and retain keys for a reusable local batch plan bound to instance_id and its current generation. */
-jsbay_status_t jsbay_plan_prepare(int instance_id, const jsbay_batch_op_t *ops, size_t count, uint32_t plan_flags, jsbay_plan_t *out_plan);
-/* Release a prepared execution plan. Safe to call after the engine instance has been destroyed. */
-void jsbay_plan_destroy(jsbay_plan_t plan);
-/* Execute a prepared plan inside an active local scope with optional dynamic Local and f64 parameter arrays. */
-jsbay_status_t jsbay_local_exec_plan(jsbay_scope_t scope, jsbay_plan_t plan, const jsbay_local_t *local_params, size_t local_param_count, const double *f64_params, size_t f64_param_count, jsbay_local_t *out_locals, size_t out_locals_len, size_t *out_completed, jsbay_local_t *out_exception);
-/* Execute a prepared plan and extract its final operation numeric result directly as double without allocating output locals. */
-jsbay_status_t jsbay_local_exec_plan_f64(jsbay_scope_t scope, jsbay_plan_t plan, const jsbay_local_t *local_params, size_t local_param_count, const double *f64_params, size_t f64_param_count, double *out_value, size_t *out_completed, jsbay_local_t *out_exception);
-/* Execute a prepared numeric plan across run_count columnar f64 parameter rows (each of stride f64_stride) inside one scope crossing, storing the final numeric result when out_last is non-NULL. */
-jsbay_status_t jsbay_local_exec_plan_many_f64(jsbay_scope_t scope, jsbay_plan_t plan, const jsbay_local_t *local_params, size_t local_param_count, const double *f64_params, size_t run_count, size_t f64_stride, double *out_last, size_t *out_completed, jsbay_local_t *out_exception);
 /* Construct a temporary record object with numeric properties, call function(this_value, record), and return its numeric result in one boundary crossing. */
 jsbay_status_t jsbay_local_record_call_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const jsbay_key_t *keys, const double *values, size_t field_count, uint32_t call_flags, double *out_value, jsbay_local_t *out_exception);
+/* Construct run_count temporary record objects from columnar double rows (each of stride f64_stride), call function(this_value, record) for each row inside one scope crossing, and store the final numeric result when out_last is non-NULL. */
+jsbay_status_t jsbay_local_record_call_many_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const jsbay_key_t *keys, size_t field_count, const double *values, size_t run_count, size_t f64_stride, uint32_t call_flags, double *out_last, size_t *out_completed, jsbay_local_t *out_exception);
 /* Invoke function repeatedly with flat numeric arguments inside one scope crossing, discarding intermediate returns and optionally returning the final numeric result. */
 jsbay_status_t jsbay_local_call_many_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const double *args, size_t call_count, size_t argc_per_call, uint32_t call_flags, double *out_last, size_t *out_completed, jsbay_local_t *out_exception);
-
-/* Execute a flat sequence of local operations inside one admitted scope boundary without re-entering the C ABI per op. Sets *out_completed (when non-NULL) to the number of operations completed before stopping or failing. */
-jsbay_status_t jsbay_local_exec_batch(jsbay_scope_t scope, const jsbay_batch_op_t *ops, size_t count, jsbay_local_t *out_locals, size_t out_locals_len, size_t *out_completed, jsbay_local_t *out_exception);
 jsbay_status_t jsbay_local_with_buffer_bytes(jsbay_scope_t scope, jsbay_local_t value, jsbay_local_buffer_borrow_t callback, void *user_data, jsbay_local_t *out_exception);
 jsbay_status_t jsbay_engine_bind_local(int instance_id, jsbay_utf8_t name,
                                          jsbay_local_callback_t callback, void *user_data,

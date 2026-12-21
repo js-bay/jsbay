@@ -63,6 +63,13 @@ Set `SAMPLES` (default `1`) to collect multiple interop runs and take the per-op
 SAMPLES=3 make benchmark-interop RUNNER=c_abi BACKEND=quickjs_ng
 ```
 
+To measure per-row scaling across unfused and fused `TurnScope` paths (`turn_loop`, `record_call_loop`, `record_call_many`, and `call_many`) on the C ABI and host SDK bindings, run the standalone batch runner:
+
+```sh
+BACKEND=quickjs_ng bash bench/interop/run-batch.sh all
+BACKEND=jsc bash bench/interop/run-batch.sh swift
+```
+
 ## Same-host A/B benchmark regression check
 
 To compare internal engine workloads (`zig build bench -- --json`) between a base revision and the current working tree on the same machine, run `make bench-diff` or `scripts/bench-diff.sh`:

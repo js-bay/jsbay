@@ -1027,29 +1027,8 @@ int jsbay_objc_sdk_probe(void) {
         Check(objScoreKey != nil, error.localizedDescription);
         JSBayPropertyKey *fnKey = [turnEngine createKey:@"objcLocalAdd" error:&error];
         Check(fnKey != nil, error.localizedDescription);
-        JSBayBatchOp ops[4] = {
-            {.opcode = 1, .dstReg = 0},
-            {.opcode = 4,
-             .regMask = 1,
-             .dstReg = 0xFFFF,
-             .keyHandle = objScoreKey.rawHandle,
-             .target = 0,
-             .thisOrVal = [JSBayTurnScope batchParamF64:0]},
-            {.opcode = 3,
-             .regMask = 1,
-             .dstReg = 1,
-             .keyHandle = objScoreKey.rawHandle,
-             .target = 0},
-            {.opcode = 8,
-             .argc = 2,
-             .regMask = 4,
-             .dstReg = 0xFFFF,
-             .keyHandle = fnKey.rawHandle,
-             .target = [JSBayTurnScope batchParamLocal:0],
-             .args = {1, [JSBayTurnScope batchParamF64:1], 0, 0}},
-        };
-        JSBayPreparedPlan *plan = [turnEngine preparePlanWithOps:ops count:4 error:&error];
-        Check(plan != nil, error.localizedDescription);
+        JSBayPropertyKey *yKey = [turnEngine createKey:@"y" error:&error];
+        Check(yKey != nil, error.localizedDescription);
         BOOL planOk = [turnEngine
             withTurn:^BOOL(JSBayTurnScope *scope, NSError **turnError) {
                 NSError *staleErr = nil;
@@ -1059,32 +1038,41 @@ int jsbay_objc_sdk_probe(void) {
                 uint64_t g = [scope globalLocalWithError:turnError];
                 if (!g)
                     return NO;
+                if (![scope evaluate:
+                                @"globalThis.objcRecordSum = function(o) { return o.score + o.y; };"
+                            filename:@"objc-rec.js"
+                               error:turnError])
+                    return NO;
+                uint64_t recFn = [scope getProperty:@"objcRecordSum" onObject:g error:turnError];
+                if (!recFn)
+                    return NO;
                 double f64[2] = {19.0, 23.0};
                 double single = 0.0;
-                if (![scope execPlanF64:plan
-                            localParams:&g
-                        localParamCount:1
-                              f64Params:f64
-                          f64ParamCount:2
-                              outResult:&single
-                                  error:turnError] ||
+                if (![scope recordCallFunction:recFn
+                                     thisValue:[JSBayTurnScope undefined]
+                                          keys:@[ objScoreKey, yKey ]
+                                        values:f64
+                                    sloppyThis:YES
+                                     outResult:&single
+                                         error:turnError] ||
                     single != 42.0)
                     return NO;
                 double manyVals[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
                 double manyOut = 0.0;
-                return [scope execPlanManyF64:plan
-                                  localParams:&g
-                              localParamCount:1
-                                    f64Params:manyVals
-                                     runCount:3
-                                    f64Stride:2
-                                    outResult:&manyOut
-                                        error:turnError] &&
+                return [scope recordCallManyFunction:recFn
+                                           thisValue:[JSBayTurnScope undefined]
+                                                keys:@[ objScoreKey, yKey ]
+                                              values:manyVals
+                                            runCount:3
+                                           f64Stride:2
+                                          sloppyThis:YES
+                                           outResult:&manyOut
+                                               error:turnError] &&
                        manyOut == 11.0;
             }
                error:&error];
         Check(planOk, error.localizedDescription);
-        Check([plan close:&error], error.localizedDescription);
+        Check([yKey close:&error], error.localizedDescription);
         Check([objScoreKey close:&error], error.localizedDescription);
         Check([fnKey close:&error], error.localizedDescription);
         Check([localFn close:&error], error.localizedDescription);

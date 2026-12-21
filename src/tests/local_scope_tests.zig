@@ -2419,186 +2419,6 @@ test "c_api: detached ArrayBuffer copy and borrow reject cleanly without leaking
     try std.testing.expect(!probe.failed);
 }
 
-test "c_api: local_exec_batch executes chained register ops, CALL_KEY, overflow heap regs, and strict undefined this" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-
-    var key_x: u64 = 0;
-    var key_add: u64 = 0;
-    var key_arr: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("x"), &key_x));
-    defer _ = c_api.jsbay_key_release(key_x);
-    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("add"), &key_add));
-    defer _ = c_api.jsbay_key_release(key_add);
-    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("arr"), &key_arr));
-    defer _ = c_api.jsbay_key_release(key_arr);
-
-    const Probe = struct {
-        key_x: u64,
-        key_add: u64,
-        key_arr: u64,
-        failed: bool = false,
-
-        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
-            const BatchOp = local_scope.BatchOp;
-            var obj_fn: u64 = 0;
-            var strict_fn: u64 = 0;
-            var exc: u64 = 0;
-            const src_obj = "({ base: 10, add(a, b, c) { return this.base + a + b + c + (this.x || 0); } })";
-            const src_strict = "(function(a, b) { 'use strict'; return this === undefined ? (a + b) : -1; })";
-            if (c_api.jsbay_local_evaluate(scope, textArg(src_obj), textArg("b.js"), null, &obj_fn, &exc) != API_OK or
-                c_api.jsbay_local_evaluate(scope, textArg(src_strict), textArg("s.js"), null, &strict_fn, &exc) != API_OK)
-            {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-
-            var ops = [_]BatchOp{
-                // 0: reg[0] = newObject()
-                .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0 },
-                // 1: reg[1] = newArray()
-                .{ .opcode = BatchOp.OP_NEW_ARRAY, .dst_reg = 1 },
-                // 2: reg[1][0] = 7
-                .{ .opcode = BatchOp.OP_SET_INDEX, .reg_mask = BatchOp.REG_TARGET, .target = 1, .aux = 0, .this_or_val = local_scope.zig_scope.Scope.int32(7) },
-                // 3: reg[2] = reg[1][0]
-                .{ .opcode = BatchOp.OP_GET_INDEX, .reg_mask = BatchOp.REG_TARGET, .target = 1, .aux = 0, .dst_reg = 2 },
-                // 4: reg[0].x = reg[2]
-                .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET | BatchOp.REG_THIS, .target = 0, .key = self.key_x, .this_or_val = 2 },
-                // 5: reg[0].arr = reg[1]
-                .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET | BatchOp.REG_THIS, .target = 0, .key = self.key_arr, .this_or_val = 1 },
-                // 6: obj_fn.x = reg[0].x (reuse key_x lookup into reg[3])
-                .{ .opcode = BatchOp.OP_GET_KEY, .reg_mask = BatchOp.REG_TARGET, .target = 0, .key = self.key_x, .dst_reg = 3 },
-                .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_THIS, .target = obj_fn, .key = self.key_x, .this_or_val = 3 },
-                // 8: obj_fn.add(1, 2, 3) -> out_locals[0] (expect 10 + 1 + 2 + 3 + 7 = 23) and store to reg[3] overwrite
-                .{
-                    .opcode = BatchOp.OP_CALL_KEY,
-                    .argc = 3,
-                    .dst_reg = 3,
-                    .flags = BatchOp.FLAG_OUT_LOCAL,
-                    .out_slot = 0,
-                    .target = obj_fn,
-                    .key = self.key_add,
-                    .args = .{ local_scope.zig_scope.Scope.int32(1), local_scope.zig_scope.Scope.int32(2), local_scope.zig_scope.Scope.int32(3), 0 },
-                },
-                // 9: strict_fn.call(undefined, reg[3], 5) -> out_locals[1] (expect 23 + 5 = 28)
-                .{
-                    .opcode = BatchOp.OP_CALL,
-                    .argc = 2,
-                    .dst_reg = BatchOp.DISCARD_REG,
-                    .flags = BatchOp.FLAG_OUT_LOCAL,
-                    .out_slot = 1,
-                    .reg_mask = BatchOp.REG_ARG0,
-                    .target = strict_fn,
-                    .this_or_val = hyper_value.VAL_UNDEFINED.raw,
-                    .args = .{ 3, local_scope.zig_scope.Scope.int32(5), 0, 0 },
-                },
-            };
-
-            var out_locals = [_]u64{ 0, 0 };
-            var completed: usize = 0;
-            exc = 0;
-            const rc = c_api.jsbay_local_exec_batch(scope, &ops, ops.len, &out_locals, out_locals.len, &completed, &exc);
-            if (rc != API_OK or exc != 0 or completed != ops.len) {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-            var n0: f64 = 0;
-            var n1: f64 = 0;
-            if (c_api.jsbay_local_to_number(scope, out_locals[0], &n0) != API_OK or n0 != 23 or
-                c_api.jsbay_local_to_number(scope, out_locals[1], &n1) != API_OK or n1 != 28)
-            {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-
-            // Exercise heap register overflow (> 32 ops) and DISCARD_REG cleanup under testing allocator.
-            var big_ops: [40]BatchOp = undefined;
-            for (&big_ops, 0..) |*bo, bi| {
-                bo.* = .{
-                    .opcode = BatchOp.OP_NEW_OBJECT,
-                    .dst_reg = if (bi < 39) @intCast(bi) else BatchOp.DISCARD_REG,
-                    .flags = if (bi == 39) BatchOp.FLAG_OUT_LOCAL else 0,
-                    .out_slot = 0,
-                };
-            }
-            completed = 0;
-            if (c_api.jsbay_local_exec_batch(scope, &big_ops, big_ops.len, &out_locals, 1, &completed, &exc) != API_OK or completed != 40) {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-            return API_OK;
-        }
-    };
-
-    var probe = Probe{ .key_x = key_x, .key_add = key_add, .key_arr = key_arr };
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Probe.run, &probe));
-    try std.testing.expect(!probe.failed);
-}
-
-test "c_api: local_exec_batch stops cleanly on exception with exact out_completed and drains standalone microtasks" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-
-    var key_boom: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("boom"), &key_boom));
-    defer _ = c_api.jsbay_key_release(key_boom);
-
-    const Probe = struct {
-        key_boom: u64,
-        failed: bool = false,
-
-        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
-            const BatchOp = local_scope.BatchOp;
-            var obj: u64 = 0;
-            var exc: u64 = 0;
-            const src = "({ ran: 0, micro: 0, ok() { this.ran++; Promise.resolve().then(() => { this.micro++; }); return this.ran; }, boom() { throw new Error('batch-boom'); } })";
-            if (c_api.jsbay_local_evaluate(scope, textArg(src), textArg("e.js"), null, &obj, &exc) != API_OK) {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-            var fn_ok: u64 = 0;
-            if (c_api.jsbay_local_get(scope, obj, textArg("ok"), &fn_ok, &exc) != API_OK) {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-            var ops = [_]BatchOp{
-                .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0 },
-                .{ .opcode = BatchOp.OP_CALL, .argc = 0, .dst_reg = BatchOp.DISCARD_REG, .flags = BatchOp.FLAG_OUT_LOCAL, .out_slot = 0, .target = fn_ok, .this_or_val = obj },
-                .{ .opcode = BatchOp.OP_CALL_KEY, .argc = 0, .dst_reg = BatchOp.DISCARD_REG, .target = obj, .key = self.key_boom },
-                .{ .opcode = BatchOp.OP_CALL, .argc = 0, .dst_reg = BatchOp.DISCARD_REG, .target = fn_ok, .this_or_val = obj },
-            };
-            var out_locals = [_]u64{0};
-            var completed: usize = 99;
-            exc = 0;
-            const rc = c_api.jsbay_local_exec_batch(scope, &ops, ops.len, &out_locals, out_locals.len, &completed, &exc);
-            if (rc != API_EXCEPTION or completed != 2 or exc == 0) {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-            var micro_val: u64 = 0;
-            var micro_num: f64 = 0;
-            exc = 0;
-            // Standalone local_scope drained the Promise microtask queued in op[1] at batch finish.
-            if (c_api.jsbay_local_get(scope, obj, textArg("micro"), &micro_val, &exc) != API_OK or
-                c_api.jsbay_local_to_number(scope, micro_val, &micro_num) != API_OK or
-                micro_num != 1)
-            {
-                self.failed = true;
-                return API_INVALID_ARGUMENT;
-            }
-            return API_OK;
-        }
-    };
-
-    var probe = Probe{ .key_boom = key_boom };
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_local_scope(id, Probe.run, &probe));
-    try std.testing.expect(!probe.failed);
-}
-
 test "zig_scope: typed native Scope executes turn ops, batching, and typed exception mapping" {
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
@@ -2636,132 +2456,7 @@ test "zig_scope: typed native Scope executes turn ops, batching, and typed excep
     try std.testing.expect(ctx.saw_exception);
 }
 
-fn runBatchFuzzTrace(scope: u64, obj_hv: u64, key_val: u64, key_inc: u64, key_boom: u64, raw_bytes: []const u8) !void {
-    const BatchOp = local_scope.BatchOp;
-    var obj_lv: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_local_import(scope, obj_hv, &obj_lv));
-    var ops: [24]BatchOp = undefined;
-    var n: usize = 0;
-    var live_regs: u8 = 0;
-    var i: usize = 0;
-    while (i + 2 < raw_bytes.len and n < 24) : (i += 3) {
-        const b0 = raw_bytes[i];
-        const b1 = raw_bytes[i + 1];
-        const b2 = raw_bytes[i + 2];
-        const dst: u16 = if ((b1 & 0x07) == 7) BatchOp.DISCARD_REG else @intCast(b1 & 0x03);
-        const out_flag: u8 = if ((b1 & 0x08) != 0) BatchOp.FLAG_OUT_LOCAL else 0;
-        const out_slot: u16 = @intCast((b1 >> 4) & 0x03);
-        switch (b0 % 7) {
-            0 => {
-                ops[n] = .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = dst, .flags = out_flag, .out_slot = out_slot };
-                if (dst != BatchOp.DISCARD_REG) live_regs |= @as(u8, 1) << @intCast(dst);
-                n += 1;
-            },
-            1 => {
-                ops[n] = .{ .opcode = BatchOp.OP_NEW_ARRAY, .dst_reg = dst, .flags = out_flag, .out_slot = out_slot };
-                if (dst != BatchOp.DISCARD_REG) live_regs |= @as(u8, 1) << @intCast(dst);
-                n += 1;
-            },
-            2 => {
-                const use_reg = (live_regs & (@as(u8, 1) << @intCast(b2 & 0x03))) != 0;
-                ops[n] = .{
-                    .opcode = BatchOp.OP_GET_KEY,
-                    .reg_mask = if (use_reg) BatchOp.REG_TARGET else 0,
-                    .target = if (use_reg) (b2 & 0x03) else obj_lv,
-                    .key = key_val,
-                    .dst_reg = dst,
-                    .flags = out_flag,
-                    .out_slot = out_slot,
-                };
-                if (dst != BatchOp.DISCARD_REG) live_regs |= @as(u8, 1) << @intCast(dst);
-                n += 1;
-            },
-            3 => {
-                ops[n] = .{
-                    .opcode = BatchOp.OP_SET_KEY,
-                    .target = obj_lv,
-                    .key = key_val,
-                    .this_or_val = local_scope.zig_scope.Scope.int32(@intCast(@as(i8, @bitCast(b2)))),
-                };
-                n += 1;
-            },
-            4 => {
-                const want_exc = (b2 & 0x1F) == 0;
-                ops[n] = .{
-                    .opcode = BatchOp.OP_CALL_KEY,
-                    .argc = if (want_exc) 0 else 1,
-                    .target = obj_lv,
-                    .key = if (want_exc) key_boom else key_inc,
-                    .dst_reg = dst,
-                    .flags = out_flag,
-                    .out_slot = out_slot,
-                    .args = .{ local_scope.zig_scope.Scope.int32(1), 0, 0, 0 },
-                };
-                if (!want_exc and dst != BatchOp.DISCARD_REG) live_regs |= @as(u8, 1) << @intCast(dst);
-                n += 1;
-            },
-            5 => {
-                // Intentionally test invalid register bounds recovery cleanly.
-                ops[n] = .{ .opcode = BatchOp.OP_GET_INDEX, .reg_mask = BatchOp.REG_TARGET, .target = 63, .aux = 0, .dst_reg = BatchOp.DISCARD_REG };
-                n += 1;
-            },
-            else => {
-                ops[n] = .{ .opcode = BatchOp.OP_NOP };
-                n += 1;
-            },
-        }
-    }
-    var out_locals = [_]u64{ 0, 0, 0, 0 };
-    var completed: usize = 0;
-    var exc: u64 = 0;
-    const rc = c_api.jsbay_local_exec_batch(scope, &ops, n, &out_locals, out_locals.len, &completed, &exc);
-    try std.testing.expect(rc == API_OK or rc == API_EXCEPTION or rc == API_INVALID_ARGUMENT);
-    try std.testing.expect(completed <= n);
-}
-
-test "c_api: local_exec_batch PRNG fuzz verifies aliasing, bounds rejection, exception recovery, and zero leaks" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-
-    const obj_hv = try evalLocal(id, "({ val: 1, inc(d) { this.val = (this.val | 0) + d; return this.val; }, boom() { throw new Error('fuzz-boom'); } })");
-    defer _ = c_api.jsbay_value_release(obj_hv);
-    var key_val: u64 = 0;
-    var key_inc: u64 = 0;
-    var key_boom: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("val"), &key_val));
-    defer _ = c_api.jsbay_key_release(key_val);
-    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("inc"), &key_inc));
-    defer _ = c_api.jsbay_key_release(key_inc);
-    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("boom"), &key_boom));
-    defer _ = c_api.jsbay_key_release(key_boom);
-
-    const Probe = struct {
-        obj_hv: u64,
-        key_val: u64,
-        key_inc: u64,
-        key_boom: u64,
-        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
-            var prng = std.Random.DefaultPrng.init(0x4241_5443_485F_4655);
-            const rand = prng.random();
-            var buf: [64]u8 = undefined;
-            var trial: usize = 0;
-            while (trial < 150) : (trial += 1) {
-                var mark: u64 = 0;
-                if (c_api.jsbay_scope_mark(scope, &mark) != API_OK) return API_INVALID_ARGUMENT;
-                rand.bytes(&buf);
-                runBatchFuzzTrace(scope, self.obj_hv, self.key_val, self.key_inc, self.key_boom, &buf) catch return API_INVALID_ARGUMENT;
-                if (c_api.jsbay_scope_rewind(scope, mark) != API_OK) return API_INVALID_ARGUMENT;
-            }
-            return API_OK;
-        }
-    };
-    var probe = Probe{ .obj_hv = obj_hv, .key_val = key_val, .key_inc = key_inc, .key_boom = key_boom };
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Probe.run, &probe));
-}
-
-test "c_api: local_call_with_flags and batch SLOPPY_THIS keep strict undefined default and reject invalid flags" {
+test "c_api: local_call_with_flags keeps strict undefined default and rejects invalid flags" {
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
@@ -2797,31 +2492,6 @@ test "c_api: local_call_with_flags and batch SLOPPY_THIS keep strict undefined d
 
             // Unknown call flag must be rejected.
             if (c_api.jsbay_local_call_with_flags(scope, sloppy_fn, hyper_value.VAL_UNDEFINED.raw, null, 0, 1 << 7, &res, &exc) != API_INVALID_ARGUMENT) return API_INVALID_ARGUMENT;
-
-            // Batch FLAG_SLOPPY_THIS is accepted on OP_CALL and rejected on non-call ops.
-            var out_val = [_]u64{0};
-            var completed: usize = 0;
-            const call_ops = [_]local_scope.BatchOp{
-                .{
-                    .opcode = local_scope.BatchOp.OP_CALL,
-                    .flags = local_scope.BatchOp.FLAG_OUT_LOCAL | local_scope.BatchOp.FLAG_SLOPPY_THIS,
-                    .out_slot = 0,
-                    .target = strict_fn,
-                    .this_or_val = hyper_value.VAL_UNDEFINED.raw,
-                },
-            };
-            if (c_api.jsbay_local_exec_batch(scope, &call_ops, call_ops.len, &out_val, 1, &completed, &exc) != API_OK or completed != 1) return API_INVALID_ARGUMENT;
-            if (c_api.jsbay_local_to_number(scope, out_val[0], &num) != API_OK) return API_INVALID_ARGUMENT;
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                if (num != 1) return API_INVALID_ARGUMENT;
-            } else {
-                if (num != 2) return API_INVALID_ARGUMENT;
-            }
-
-            const bad_flag_ops = [_]local_scope.BatchOp{
-                .{ .opcode = local_scope.BatchOp.OP_NOP, .flags = local_scope.BatchOp.FLAG_SLOPPY_THIS },
-            };
-            if (c_api.jsbay_local_exec_batch(scope, &bad_flag_ops, bad_flag_ops.len, &out_val, 1, &completed, &exc) != API_INVALID_ARGUMENT) return API_INVALID_ARGUMENT;
             return API_OK;
         }
     };
@@ -2907,4 +2577,45 @@ test "c_api: bind_local callback frame reclaims temporaries while preserving sco
 
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Probe.outerTurn, &probe));
     try std.testing.expect(!probe.failed);
+}
+
+test "c_api: local_to_utf8_into preserves stateful object toString across buffer retry" {
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+
+    const State = struct {
+        calls: f64 = 0,
+        out_len1: usize = 0,
+        out_len2: usize = 0,
+        rc1: c_int = -1,
+        rc2: c_int = -1,
+        buf2: [5000]u8 = undefined,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var obj: u64 = 0;
+            var exc: u64 = 0;
+            const src =
+                "globalThis.__toStringCalls = 0;" ++
+                "({ toString() { globalThis.__toStringCalls += 1; return (globalThis.__toStringCalls === 1 ? 'a' : 'b').repeat(5000); } });";
+            if (c_api.jsbay_local_evaluate(scope, textArg(src), textArg("retry.js"), null, &obj, &exc) != API_OK) return API_INVALID_ARGUMENT;
+
+            var small: [4096]u8 = undefined;
+            self.rc1 = c_api.jsbay_local_to_utf8_into(scope, obj, &small, small.len, &self.out_len1, &exc);
+            self.rc2 = c_api.jsbay_local_to_utf8_into(scope, obj, &self.buf2, self.buf2.len, &self.out_len2, &exc);
+
+            var count_val: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, textArg("__toStringCalls"), textArg("count.js"), null, &count_val, &exc) != API_OK) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_to_number(scope, count_val, &self.calls) != API_OK) return API_INVALID_ARGUMENT;
+            return API_OK;
+        }
+    };
+    var st = State{};
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, State.run, &st));
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, st.rc1);
+    try std.testing.expectEqual(@as(usize, 5000), st.out_len1);
+    try std.testing.expectEqual(API_OK, st.rc2);
+    try std.testing.expectEqual(@as(usize, 5000), st.out_len2);
+    try std.testing.expectEqual(@as(f64, 1.0), st.calls);
+    for (st.buf2) |b| try std.testing.expectEqual(@as(u8, 'a'), b);
 }

@@ -28,7 +28,7 @@ const interrupt_control = @import("abi/interrupt_control.zig");
 const generation_scope = @import("abi/generation_scope.zig");
 const property_keys = @import("abi/property_keys.zig");
 const local_scope = @import("abi/local_scope.zig");
-const prepared_plan = @import("abi/prepared_plan.zig");
+const fused_calls = @import("abi/fused_calls.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -2573,87 +2573,6 @@ pub export fn jsbay_local_copy_buffer_into(scope: u64, value: u64, dst: ?[*]u8, 
     return local_scope.localCopyBufferInto(scope, value, dst, capacity, out_len, out_exception);
 }
 
-pub export fn jsbay_local_exec_batch(
-    scope: u64,
-    ops: ?[*]const local_scope.BatchOp,
-    count: usize,
-    out_locals: ?[*]u64,
-    out_locals_len: usize,
-    out_completed: ?*usize,
-    out_exception: *u64,
-) c_int {
-    return local_scope.localExecBatch(scope, ops, count, out_locals, out_locals_len, out_completed, out_exception);
-}
-
-pub export fn jsbay_plan_prepare(
-    instance_id: c_int,
-    ops_ptr: ?[*]const local_scope.BatchOp,
-    count: usize,
-    plan_flags: u32,
-    out_plan: ?*?*prepared_plan.Plan,
-) c_int {
-    const out = out_plan orelse return API_INVALID_ARGUMENT;
-    out.* = null;
-    if (count == 0) return API_INVALID_ARGUMENT;
-    const ops = ops_ptr orelse return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    return prepared_plan.prepare(id, ops[0..count], plan_flags, out);
-}
-
-pub export fn jsbay_plan_destroy(plan: ?*prepared_plan.Plan) void {
-    prepared_plan.destroy(plan);
-}
-
-pub export fn jsbay_local_exec_plan(
-    scope: u64,
-    plan: ?*prepared_plan.Plan,
-    local_params: ?[*]const u64,
-    local_param_count: usize,
-    f64_params: ?[*]const f64,
-    f64_param_count: usize,
-    out_locals: ?[*]u64,
-    out_locals_len: usize,
-    out_completed: ?*usize,
-    out_exception: *u64,
-) c_int {
-    return prepared_plan.execPlan(scope, plan, local_params, local_param_count, f64_params, f64_param_count, out_locals, out_locals_len, out_completed, out_exception);
-}
-
-pub export fn jsbay_local_exec_plan_f64(
-    scope: u64,
-    plan: ?*prepared_plan.Plan,
-    local_params: ?[*]const u64,
-    local_param_count: usize,
-    f64_params: ?[*]const f64,
-    f64_param_count: usize,
-    out_value: *f64,
-    out_completed: ?*usize,
-    out_exception: *u64,
-) c_int {
-    return prepared_plan.execPlanF64(scope, plan, local_params, local_param_count, f64_params, f64_param_count, out_value, out_completed, out_exception);
-}
-
-pub export fn jsbay_local_exec_plan_many_f64(
-    scope: u64,
-    plan: ?*prepared_plan.Plan,
-    local_params: ?[*]const u64,
-    local_param_count: usize,
-    f64_params: ?[*]const f64,
-    run_count: usize,
-    f64_stride: usize,
-    out_last: ?*f64,
-    out_completed: ?*usize,
-    out_exception: *u64,
-) c_int {
-    return prepared_plan.execPlanManyF64(scope, plan, local_params, local_param_count, f64_params, run_count, f64_stride, out_last, out_completed, out_exception);
-}
-
 pub export fn jsbay_local_record_call_f64(
     scope: u64,
     function: u64,
@@ -2665,7 +2584,24 @@ pub export fn jsbay_local_record_call_f64(
     out_value: *f64,
     out_exception: *u64,
 ) c_int {
-    return prepared_plan.localRecordCallF64(scope, function, this_value, keys, values, field_count, call_flags, out_value, out_exception);
+    return fused_calls.localRecordCallF64(scope, function, this_value, keys, values, field_count, call_flags, out_value, out_exception);
+}
+
+pub export fn jsbay_local_record_call_many_f64(
+    scope: u64,
+    function: u64,
+    this_value: u64,
+    keys: ?[*]const u64,
+    field_count: usize,
+    values: ?[*]const f64,
+    run_count: usize,
+    f64_stride: usize,
+    call_flags: u32,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) c_int {
+    return fused_calls.localRecordCallManyF64(scope, function, this_value, keys, field_count, values, run_count, f64_stride, call_flags, out_last, out_completed, out_exception);
 }
 
 pub export fn jsbay_local_call_many_f64(
@@ -2680,7 +2616,7 @@ pub export fn jsbay_local_call_many_f64(
     out_completed: ?*usize,
     out_exception: *u64,
 ) c_int {
-    return prepared_plan.localCallManyF64(scope, function, this_value, args, call_count, argc_per_call, call_flags, out_last, out_completed, out_exception);
+    return fused_calls.localCallManyF64(scope, function, this_value, args, call_count, argc_per_call, call_flags, out_last, out_completed, out_exception);
 }
 
 pub export fn jsbay_local_with_buffer_bytes(scope: u64, value: u64, callback: local_scope.LocalBufferBorrowFn, user_data: ?*anyopaque, out_exception: *u64) c_int {

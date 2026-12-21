@@ -857,7 +857,6 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     @import("inspector/root.zig").dropInstance(instance_id);
     timers.cancelAll(instance);
     @import("abi/api_bind.zig").dropInstance(instance_id);
-    @import("abi/prepared_plan.zig").dropInstance(instance_id);
     @import("abi/property_keys.zig").dropInstance(instance_id);
     @import("abi/api_value.zig").dropInstance(instance_id);
     @import("value/buffers.zig").dropInstance(instance_id);

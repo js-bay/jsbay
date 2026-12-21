@@ -220,7 +220,9 @@ pub const c_api = struct {
     pub const jsbay_local_new_array_buffer = c_api_impl.jsbay_local_new_array_buffer;
     pub const jsbay_local_new_array_buffer_no_copy = c_api_impl.jsbay_local_new_array_buffer_no_copy;
     pub const jsbay_local_copy_buffer_into = c_api_impl.jsbay_local_copy_buffer_into;
-    pub const jsbay_local_exec_batch = c_api_impl.jsbay_local_exec_batch;
+    pub const jsbay_local_record_call_f64 = c_api_impl.jsbay_local_record_call_f64;
+    pub const jsbay_local_record_call_many_f64 = c_api_impl.jsbay_local_record_call_many_f64;
+    pub const jsbay_local_call_many_f64 = c_api_impl.jsbay_local_call_many_f64;
     pub const jsbay_local_with_buffer_bytes = c_api_impl.jsbay_local_with_buffer_bytes;
     pub const jsbay_engine_bind_local = c_api_impl.jsbay_engine_bind_local;
 };
@@ -278,7 +280,9 @@ comptime {
     _ = &c_api_impl.jsbay_local_new_array_buffer;
     _ = &c_api_impl.jsbay_local_new_array_buffer_no_copy;
     _ = &c_api_impl.jsbay_local_copy_buffer_into;
-    _ = &c_api_impl.jsbay_local_exec_batch;
+    _ = &c_api_impl.jsbay_local_record_call_f64;
+    _ = &c_api_impl.jsbay_local_record_call_many_f64;
+    _ = &c_api_impl.jsbay_local_call_many_f64;
     _ = &c_api_impl.jsbay_local_with_buffer_bytes;
     _ = &c_api_impl.jsbay_engine_bind_local;
 }

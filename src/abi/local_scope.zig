@@ -132,6 +132,8 @@ pub const LocalFrame = struct {
     jsc_call_fn_ptr: ?*anyopaque = null,
     pending_json_local: u64 = 0,
     pending_json_bytes: ?[]u8 = null,
+    pending_utf8_local: u64 = 0,
+    pending_utf8_bytes: ?[]u8 = null,
     inline_vals: [INLINE_SLOTS_CAP]ActiveEngine.Value = undefined,
     inline_tokens: [INLINE_SLOTS_CAP]LocalToken = undefined,
     inline_flags: [INLINE_SLOTS_CAP]u8 = undefined,
@@ -170,6 +172,7 @@ pub const LocalFrame = struct {
         if (start < self.cursor) {
             self.rewind_epoch_dirty = true;
             self.clearPendingJson();
+            self.clearPendingUtf8();
         }
         self.reclaiming = true;
         defer self.reclaiming = false;
@@ -223,6 +226,11 @@ pub const LocalFrame = struct {
             self.pending_json_bytes = null;
             self.pending_json_local = 0;
         }
+        if (self.pending_utf8_bytes) |buf| {
+            self.allocator.free(buf);
+            self.pending_utf8_bytes = null;
+            self.pending_utf8_local = 0;
+        }
         if (self.cursor != 0) self.deinitSlotsFrom(0);
         if (self.chunks.items.len != 0) self.deinitChunksSlow();
     }
@@ -232,6 +240,14 @@ pub const LocalFrame = struct {
             self.allocator.free(buf);
             self.pending_json_bytes = null;
             self.pending_json_local = 0;
+        }
+    }
+
+    fn clearPendingUtf8(self: *LocalFrame) void {
+        if (self.pending_utf8_bytes) |buf| {
+            self.allocator.free(buf);
+            self.pending_utf8_bytes = null;
+            self.pending_utf8_local = 0;
         }
     }
 
@@ -1615,6 +1631,22 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
     };
     defer freeOperand(frame.ctx, op);
 
+    if (frame.pending_utf8_bytes) |cached| {
+        if (frame.pending_utf8_local == local_val) {
+            if (dst) |out_ptr| {
+                if (capacity >= cached.len) {
+                    if (cached.len > 0) @memcpy(out_ptr[0..cached.len], cached);
+                    out_len.* = cached.len;
+                    frame.clearPendingUtf8();
+                    return 0;
+                }
+            }
+            out_len.* = cached.len;
+            return 2;
+        }
+        frame.clearPendingUtf8();
+    }
+
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         const is_str = op.is_str or ActiveEngine.isString(frame.ctx, op.val);
@@ -1656,7 +1688,21 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
         defer m.qjs.JS_FreeCString(frame.ctx, cstr);
         return switch (api_backend.copyValidatedUtf8(dst, capacity, out_len, cstr[0..len])) {
             .ok => 0,
-            .buffer_too_small, .invalid_argument => 2,
+            .buffer_too_small => blk: {
+                if (!is_str and out_len.* > 0) {
+                    const cached = frame.allocator.alloc(u8, out_len.*) catch return 6;
+                    var cached_len: usize = 0;
+                    if (api_backend.copyValidatedUtf8(cached.ptr, cached.len, &cached_len, cstr[0..len]) != .ok) {
+                        frame.allocator.free(cached);
+                        break :blk 2;
+                    }
+                    frame.pending_utf8_local = local_val;
+                    frame.pending_utf8_bytes = cached[0..cached_len];
+                    frame.has_cleanup = true;
+                }
+                break :blk 2;
+            },
+            .invalid_argument => 2,
         };
     }
 
@@ -1691,6 +1737,17 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
             if (!ox.finishOkOrTeardown()) return 4;
         } else if (frame.inst.isTeardownPendingAtomic()) return 4;
         if (common.jsStringToUtf8Into(text, dst, capacity, out_len)) return 0;
+        if (!is_str and out_len.* > 0 and (dst == null or capacity < out_len.*)) {
+            const cached = frame.allocator.alloc(u8, out_len.*) catch return 6;
+            var cached_len: usize = 0;
+            if (!common.jsStringToUtf8Into(text, cached.ptr, cached.len, &cached_len)) {
+                frame.allocator.free(cached);
+                return 2;
+            }
+            frame.pending_utf8_local = local_val;
+            frame.pending_utf8_bytes = cached[0..cached_len];
+            frame.has_cleanup = true;
+        }
         return 2;
     }
     return 7;
@@ -3531,323 +3588,6 @@ pub fn localInstanceOf(scope: u64, value_local: u64, ctor_local: u64, out_result
     return finishBackendBool(frame, &op_exec, api_backend.instanceOf(frame.ctx, val_op.val, ctor_op.val), out_result, out_exception);
 }
 
-pub const BatchOp = extern struct {
-    opcode: u8 = 0,
-    argc: u8 = 0,
-    reg_mask: u8 = 0,
-    flags: u8 = 0,
-    aux: u32 = 0,
-    dst_reg: u16 = DISCARD_REG,
-    out_slot: u16 = 0,
-    _pad: u32 = 0,
-    key: u64 = 0,
-    target: u64 = 0,
-    this_or_val: u64 = 0,
-    args: [4]u64 = .{ 0, 0, 0, 0 },
-
-    pub const DISCARD_REG: u16 = 0xFFFF;
-    pub const OP_NOP: u8 = 0;
-    pub const OP_NEW_OBJECT: u8 = 1;
-    pub const OP_NEW_ARRAY: u8 = 2;
-    pub const OP_GET_KEY: u8 = 3;
-    pub const OP_SET_KEY: u8 = 4;
-    pub const OP_GET_INDEX: u8 = 5;
-    pub const OP_SET_INDEX: u8 = 6;
-    pub const OP_CALL: u8 = 7;
-    pub const OP_CALL_KEY: u8 = 8;
-
-    pub const REG_TARGET: u8 = 1 << 0;
-    pub const REG_THIS: u8 = 1 << 1;
-    pub const REG_ARG0: u8 = 1 << 2;
-    pub const REG_ARG1: u8 = 1 << 3;
-    pub const REG_ARG2: u8 = 1 << 4;
-    pub const REG_ARG3: u8 = 1 << 5;
-
-    pub const FLAG_OUT_LOCAL: u8 = 1 << 0;
-    pub const FLAG_SLOPPY_THIS: u8 = 1 << 1;
-
-    comptime {
-        if (@sizeOf(BatchOp) != 72) @compileError("BatchOp must match jsbay_batch_op_t (72 bytes)");
-    }
-};
-
-const BATCH_REG_LIVE: u8 = 1 << 0;
-const BATCH_REG_OWNED: u8 = 1 << 1;
-const BATCH_REG_IS_OBJ: u8 = 1 << 2;
-const BATCH_REG_IS_STR: u8 = 1 << 3;
-const INLINE_BATCH_REGS: usize = 32;
-
-const BatchReg = struct {
-    val: ActiveEngine.Value = undefined,
-    flags: u8 = 0,
-};
-
-noinline fn freeBatchRegsSlow(ctx: ActiveEngine.Context, regs: []BatchReg) void {
-    for (regs) |*r| {
-        if ((r.flags & BATCH_REG_OWNED) != 0) ActiveEngine.freeValue(ctx, r.val);
-        r.flags = 0;
-    }
-}
-
-noinline fn boxBatchRawToLocal(frame: *LocalFrame, regs: []const BatchReg, dst_reg: u16, fallback_raw: ActiveEngine.Value, fallback_is_owned: bool) ?u64 {
-    if (dst_reg != BatchOp.DISCARD_REG) {
-        const reg = regs[dst_reg];
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-            return boxQjsValue(frame, reg.val, false);
-        }
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
-            return boxJscValue(frame, reg.val);
-        }
-        return null;
-    }
-    if (fallback_is_owned) {
-        return captureProtectedBackendResult(frame, fallback_raw);
-    }
-    return captureOwnedBackendResult(frame, fallback_raw);
-}
-
-inline fn storeRawIntoBatchReg(frame: *LocalFrame, reg: *BatchReg, raw: ActiveEngine.Value, already_owned: bool, comptime known_obj: bool, out_consumed_own: *bool) bool {
-    out_consumed_own.* = false;
-    var next_flags: u8 = BATCH_REG_LIVE;
-    var stored = raw;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        const m = backend.ActiveEngineModule;
-        if (comptime known_obj) {
-            next_flags |= BATCH_REG_OWNED | BATCH_REG_IS_OBJ;
-        } else if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
-            switch (raw.tag) {
-                m.qjs.JS_TAG_UNDEFINED, m.qjs.JS_TAG_NULL, m.qjs.JS_TAG_BOOL, m.qjs.JS_TAG_INT, m.qjs.JS_TAG_FLOAT64 => {},
-                m.qjs.JS_TAG_STRING => next_flags |= BATCH_REG_OWNED | BATCH_REG_IS_STR,
-                m.qjs.JS_TAG_OBJECT => next_flags |= BATCH_REG_OWNED | BATCH_REG_IS_OBJ,
-                else => next_flags |= BATCH_REG_OWNED,
-            }
-        } else {
-            next_flags |= BATCH_REG_OWNED;
-        }
-        out_consumed_own.* = (next_flags & BATCH_REG_OWNED) != 0;
-    } else if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const m = @import("../backend/jsc.zig");
-        const jsc_val = @import("../backend/jsc/value.zig");
-        const common = @import("../backend/jsc/common.zig");
-        const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-        if (comptime known_obj) {
-            if (!already_owned) m.jsc.JSValueProtect(ctx_ref, raw);
-            out_consumed_own.* = already_owned;
-            next_flags |= BATCH_REG_OWNED | BATCH_REG_IS_OBJ;
-        } else if (raw != null and !common.isSentinel(raw)) {
-            const is_prim = (comptime @sizeOf(usize) == 8) and jsc_val.hasVerifiedNanBox() and jsc_val.decodeVerifiedPrimitive(raw) != null;
-            if (!is_prim) {
-                switch (m.jsc.JSValueGetType(ctx_ref, raw)) {
-                    m.jsc.kJSTypeUndefined, m.jsc.kJSTypeNull, m.jsc.kJSTypeBoolean, m.jsc.kJSTypeNumber => {},
-                    m.jsc.kJSTypeString => {
-                        if (!already_owned) m.jsc.JSValueProtect(ctx_ref, raw);
-                        out_consumed_own.* = already_owned;
-                        next_flags |= BATCH_REG_OWNED | BATCH_REG_IS_STR;
-                    },
-                    m.jsc.kJSTypeObject => {
-                        if (!already_owned) m.jsc.JSValueProtect(ctx_ref, raw);
-                        out_consumed_own.* = already_owned;
-                        next_flags |= BATCH_REG_OWNED | BATCH_REG_IS_OBJ;
-                    },
-                    else => {
-                        if (!already_owned) m.jsc.JSValueProtect(ctx_ref, raw);
-                        out_consumed_own.* = already_owned;
-                        next_flags |= BATCH_REG_OWNED;
-                    },
-                }
-            } else if (already_owned) {
-                ActiveEngine.freeValue(frame.ctx, raw);
-                out_consumed_own.* = true;
-            }
-        }
-    }
-    if ((reg.flags & BATCH_REG_OWNED) != 0) ActiveEngine.freeValue(frame.ctx, reg.val);
-    reg.* = .{ .val = stored, .flags = next_flags };
-    _ = &stored;
-    return true;
-}
-
-inline fn finishBatchProducedValueWithKind(
-    frame: *LocalFrame,
-    regs: []BatchReg,
-    regs_written: *bool,
-    op: *const BatchOp,
-    out_locals_slice: []u64,
-    raw: ActiveEngine.Value,
-    already_owned: bool,
-    comptime known_obj: bool,
-) c_int {
-    const wants_out = (op.flags & BatchOp.FLAG_OUT_LOCAL) != 0;
-    if (op.dst_reg != BatchOp.DISCARD_REG) {
-        regs_written.* = true;
-        var consumed_own = false;
-        _ = storeRawIntoBatchReg(frame, &regs[op.dst_reg], raw, already_owned, known_obj, &consumed_own);
-        if (already_owned and !consumed_own) ActiveEngine.freeValue(frame.ctx, raw);
-        if (wants_out) {
-            out_locals_slice[op.out_slot] = boxBatchRawToLocal(frame, regs, op.dst_reg, raw, false) orelse return 6;
-        }
-        return 0;
-    }
-    if (wants_out) {
-        out_locals_slice[op.out_slot] = (if (already_owned) captureProtectedBackendResult(frame, raw) else captureOwnedBackendResult(frame, raw)) orelse return 6;
-        return 0;
-    }
-    if (already_owned or comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        ActiveEngine.freeValue(frame.ctx, raw);
-    }
-    return 0;
-}
-
-inline fn finishBatchProducedValue(
-    frame: *LocalFrame,
-    regs: []BatchReg,
-    regs_written: *bool,
-    op: *const BatchOp,
-    out_locals_slice: []u64,
-    raw: ActiveEngine.Value,
-    already_owned: bool,
-) c_int {
-    return finishBatchProducedValueWithKind(frame, regs, regs_written, op, out_locals_slice, raw, already_owned, false);
-}
-
-const LastBatchKey = struct {
-    const CAP = 4;
-    const Entry = struct {
-        id: u64 = 0,
-        pin: property_keys.KeyPin = undefined,
-        active: bool = false,
-    };
-    entries: [CAP]Entry = @splat(.{}),
-    next_evict: u8 = 0,
-
-    inline fn resolve(self: *LastBatchKey, kt: *property_keys.KeyTable, ctx: ActiveEngine.Context, key_id: u64) ?property_keys.BackendKey {
-        inline for (0..CAP) |idx| {
-            if (self.entries[idx].active and self.entries[idx].id == key_id) {
-                return self.entries[idx].pin.backend_key;
-            }
-        }
-        return self.resolveMiss(kt, ctx, key_id);
-    }
-
-    noinline fn resolveMiss(self: *LastBatchKey, kt: *property_keys.KeyTable, ctx: ActiveEngine.Context, key_id: u64) ?property_keys.BackendKey {
-        const pinned = property_keys.pinInTable(kt, key_id) orelse return null;
-        inline for (0..CAP) |idx| {
-            if (!self.entries[idx].active) {
-                self.entries[idx] = .{ .id = key_id, .pin = pinned, .active = true };
-                return pinned.backend_key;
-            }
-        }
-        const slot = self.next_evict;
-        self.next_evict = (slot + 1) & (CAP - 1);
-        if (self.entries[slot].active) self.entries[slot].pin.unpin(ctx);
-        self.entries[slot] = .{ .id = key_id, .pin = pinned, .active = true };
-        return pinned.backend_key;
-    }
-
-    inline fn release(self: *LastBatchKey, ctx: ActiveEngine.Context) void {
-        inline for (0..CAP) |idx| {
-            if (self.entries[idx].active) {
-                self.entries[idx].pin.unpin(ctx);
-                self.entries[idx].active = false;
-            }
-        }
-        self.next_evict = 0;
-    }
-};
-
-inline fn resolveBatchFast(
-    frame: *LocalFrame,
-    regs: []const BatchReg,
-    is_reg: bool,
-    raw_operand: u64,
-    out_val: *ActiveEngine.Value,
-    out_is_obj: *bool,
-    out_needs_free: *bool,
-) c_int {
-    out_needs_free.* = false;
-    if (is_reg) {
-        if (raw_operand >= regs.len) return 2;
-        const idx: usize = @intCast(raw_operand);
-        const r = regs[idx];
-        if ((r.flags & BATCH_REG_LIVE) == 0) return 2;
-        out_val.* = r.val;
-        out_is_obj.* = (r.flags & BATCH_REG_IS_OBJ) != 0;
-        return 0;
-    }
-    if (decodeLocalSlot(raw_operand) == null) {
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-            const m = backend.ActiveEngineModule;
-            if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
-                const hv = HyperValue{ .raw = raw_operand };
-                if (hv.isInt32()) {
-                    out_val.* = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32());
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isDouble()) {
-                    out_val.* = .{ .u = .{ .float64 = hv.asFloat() }, .tag = m.qjs.JS_TAG_FLOAT64 };
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isUndefined()) {
-                    out_val.* = m.c_api.JS_UNDEFINED;
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isNull()) {
-                    out_val.* = m.c_api.JS_NULL;
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isBool()) {
-                    out_val.* = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool()));
-                    out_is_obj.* = false;
-                    return 0;
-                }
-            }
-        } else if (comptime backend.isJscApiBackend(backend.active_backend) and @sizeOf(usize) == 8) {
-            const jsc_val = @import("../backend/jsc/value.zig");
-            if (jsc_val.hasVerifiedNanBox()) {
-                const hv = HyperValue{ .raw = raw_operand };
-                if (hv.isInt32()) {
-                    out_val.* = jsc_val.nanBoxInt32(hv.asInt32());
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isDouble()) {
-                    out_val.* = jsc_val.nanBoxDouble(hv.asFloat());
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isUndefined()) {
-                    out_val.* = jsc_val.NANBOX_UNDEFINED;
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isNull()) {
-                    out_val.* = jsc_val.NANBOX_NULL;
-                    out_is_obj.* = false;
-                    return 0;
-                }
-                if (hv.isBool()) {
-                    out_val.* = if (hv.asBool()) jsc_val.NANBOX_TRUE else jsc_val.NANBOX_FALSE;
-                    out_is_obj.* = false;
-                    return 0;
-                }
-            }
-        }
-    }
-    const resolved = switch (resolveLocalOperandImpl(frame, raw_operand, false, false)) {
-        .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
-    };
-    out_val.* = resolved.val;
-    out_is_obj.* = resolved.is_obj;
-    out_needs_free.* = resolved.needs_free;
-    return 0;
-}
-
 noinline fn finishBatchOpFailure(
     frame: *LocalFrame,
     op_exec: *OpExecution,
@@ -3861,480 +3601,11 @@ noinline fn finishBatchOpFailure(
         return 4;
     }
     if (caught_exc) |exc| {
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-        } else {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-        }
+        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
         return 1;
     }
     return 0;
 }
-
-pub fn localExecBatch(
-    scope: u64,
-    ops_ptr: ?[*]const BatchOp,
-    count: usize,
-    out_locals_ptr: ?[*]u64,
-    out_locals_len: usize,
-    out_completed: ?*usize,
-    out_exception: *u64,
-) c_int {
-    out_exception.* = 0;
-    if (out_completed) |c| c.* = 0;
-    if (out_locals_ptr == null and out_locals_len != 0) return 2;
-    if (count == 0) return 0;
-    const raw_ops = ops_ptr orelse return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
-    var empty_locals = [_]u64{};
-    const out_locals: []u64 = if (out_locals_ptr) |p| p[0..out_locals_len] else &empty_locals;
-    return localExecBatchWithFrame(frame, op_flags, raw_ops[0..count], out_locals, out_completed, out_exception);
-}
-
-fn localExecBatchWithFrame(
-    frame: *LocalFrame,
-    op_flags: u32,
-    ops: []const BatchOp,
-    out_locals: []u64,
-    out_completed: ?*usize,
-    out_exception: *u64,
-) c_int {
-    out_exception.* = 0;
-    if (out_completed) |c| c.* = 0;
-    if (ops.len == 0) return 0;
-
-    var uses_regs = ops.len <= INLINE_BATCH_REGS;
-    if (!uses_regs) {
-        for (ops) |op| {
-            if (op.reg_mask != 0 or op.dst_reg != BatchOp.DISCARD_REG) {
-                uses_regs = true;
-                break;
-            }
-        }
-    }
-    var regs_written = false;
-    var empty_regs = [_]BatchReg{};
-    var stack_regs: [INLINE_BATCH_REGS]BatchReg = undefined;
-    var heap_regs: ?[]BatchReg = null;
-    const regs: []BatchReg = if (!uses_regs)
-        &empty_regs
-    else if (ops.len <= INLINE_BATCH_REGS) blk: {
-        for (stack_regs[0..ops.len]) |*r| r.flags = 0;
-        break :blk stack_regs[0..ops.len];
-    } else blk: {
-        const buf = frame.allocator.alloc(BatchReg, ops.len) catch return 6;
-        for (buf) |*r| r.flags = 0;
-        heap_regs = buf;
-        break :blk buf;
-    };
-    defer {
-        if (regs_written) freeBatchRegsSlow(frame.ctx, regs);
-        if (heap_regs) |buf| frame.allocator.free(buf);
-    }
-
-    var op_exec = switch (OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
-    defer op_exec.abortEarly();
-
-    const prev_batch_pinned = frame.pinned_ceil;
-    if (frame.pinned_ceil < frame.cursor) frame.pinned_ceil = frame.cursor;
-    defer frame.pinned_ceil = @min(prev_batch_pinned, frame.cursor);
-
-    var last_key = LastBatchKey{};
-    defer last_key.release(frame.ctx);
-
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys);
-    var idx: usize = 0;
-    while (idx < ops.len) : (idx += 1) {
-        const op: *const BatchOp = &ops[idx];
-        if (idx > 0 and op.opcode >= BatchOp.OP_GET_KEY) {
-            const cur_flags = frame.inst.op_flags.load(.acquire);
-            if (frame.reclaiming or (cur_flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) {
-                if (out_completed) |c| c.* = idx;
-                return 4;
-            }
-            if (frame.in_turn) {
-                const ts = frame.turn_state orelse {
-                    if (out_completed) |c| c.* = idx;
-                    return 4;
-                };
-                if (ts.terminated) {
-                    if (out_completed) |c| c.* = idx;
-                    return OpExecution.beginTurnTerminatedSlow(frame, ts, out_exception);
-                }
-                if ((cur_flags & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
-                    if (ts.control_state) |ctrl| {
-                        if (runtime_control.shouldAbortFast(ctrl)) {
-                            if (out_completed) |c| c.* = idx;
-                            return OpExecution.beginTurnAbortedSlow(frame, ts, out_exception);
-                        }
-                    }
-                }
-            }
-        }
-        const allowed_flags: u8 = if (op.opcode == BatchOp.OP_CALL) (BatchOp.FLAG_OUT_LOCAL | BatchOp.FLAG_SLOPPY_THIS) else BatchOp.FLAG_OUT_LOCAL;
-        if ((op.flags & ~allowed_flags) != 0) {
-            if (out_completed) |c| c.* = idx;
-            return 2;
-        }
-        if (op.dst_reg != BatchOp.DISCARD_REG and op.dst_reg >= regs.len) {
-            if (out_completed) |c| c.* = idx;
-            return 2;
-        }
-        if ((op.flags & BatchOp.FLAG_OUT_LOCAL) != 0 and op.out_slot >= out_locals.len) {
-            if (out_completed) |c| c.* = idx;
-            return 2;
-        }
-
-        const step_rc = execSingleBatchOp(frame, &op_exec, regs, &regs_written, op, out_locals, key_table, &last_key, out_exception);
-        if (step_rc != 0) {
-            if (out_completed) |c| c.* = idx;
-            return step_rc;
-        }
-    }
-
-    if (!op_exec.finishOkOrTeardown()) {
-        if (out_completed) |c| c.* = ops.len;
-        return 4;
-    }
-    if (out_completed) |c| c.* = ops.len;
-    return 0;
-}
-
-inline fn execSingleBatchOp(
-    frame: *LocalFrame,
-    op_exec: *OpExecution,
-    regs: []BatchReg,
-    regs_written: *bool,
-    op: *const BatchOp,
-    out_locals: []u64,
-    key_table: ?*property_keys.KeyTable,
-    last_key: *LastBatchKey,
-    out_exception: *u64,
-) c_int {
-    switch (op.opcode) {
-        BatchOp.OP_NOP => {
-            if ((op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) return 2;
-            return 0;
-        },
-        BatchOp.OP_NEW_OBJECT => {
-            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-                return switch (api_backend.newObject(frame.ctx)) {
-                    .ok => |v| finishBatchProducedValueWithKind(frame, regs, regs_written, op, out_locals, v, false, true),
-                    .exception => |e| finishBatchOpFailure(frame, op_exec, e, null, out_exception),
-                    .out_of_memory => 6,
-                };
-            }
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                if (api_backend.consumeConstructorFault()) return 6;
-                const m = @import("../backend/jsc.zig");
-                const obj = m.jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return 6;
-                return finishBatchProducedValueWithKind(frame, regs, regs_written, op, out_locals, obj, false, true);
-            }
-            return 7;
-        },
-        BatchOp.OP_NEW_ARRAY => {
-            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-                return switch (api_backend.newArray(frame.ctx, 0)) {
-                    .ok => |v| finishBatchProducedValueWithKind(frame, regs, regs_written, op, out_locals, v, false, true),
-                    .exception => |e| finishBatchOpFailure(frame, op_exec, e, null, out_exception),
-                    .out_of_memory => 6,
-                };
-            }
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                if (api_backend.consumeConstructorFault()) return 6;
-                const m = @import("../backend/jsc.zig");
-                var exc: m.jsc.JSValueRef = null;
-                const arr = m.jsc.JSObjectMakeArray(@ptrCast(frame.ctx), 0, null, &exc) orelse return 6;
-                if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-                return finishBatchProducedValueWithKind(frame, regs, regs_written, op, out_locals, arr, false, true);
-            }
-            return 7;
-        },
-        BatchOp.OP_GET_KEY => {
-            const kt = key_table orelse return 5;
-            const backend_key = last_key.resolve(kt, frame.ctx, op.key) orelse return 5;
-            var obj_val: ActiveEngine.Value = undefined;
-            var obj_is_obj = false;
-            var obj_free = false;
-            const rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_TARGET) != 0, op.target, &obj_val, &obj_is_obj, &obj_free);
-            if (rc != 0) return rc;
-            defer if (obj_free) ActiveEngine.freeValue(frame.ctx, obj_val);
-            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-                const m = backend.ActiveEngineModule;
-                const raw = m.qjs.JS_GetProperty(frame.ctx, obj_val, @intCast(backend_key.atom));
-                if (m.c_api.jsIsException(raw)) {
-                    return finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), raw, out_exception);
-                }
-                return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, raw, false);
-            }
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                const m = @import("../backend/jsc.zig");
-                const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-                var exc: m.jsc.JSValueRef = null;
-                const target: m.jsc.JSObjectRef = if (obj_is_obj)
-                    @ptrCast(@constCast(obj_val))
-                else switch (jscCoerceObject(frame, op_exec, obj_val, out_exception)) {
-                    .ok => |obj| obj,
-                    .status => |st| return st,
-                };
-                const js_str: m.jsc.JSStringRef = @ptrFromInt(backend_key.jsc_str);
-                const val = m.jsc.JSObjectGetProperty(ctx_ref, target, js_str, &exc);
-                if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-                if (val == null) return 6;
-                return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, val, false);
-            }
-            return 7;
-        },
-        BatchOp.OP_SET_KEY => {
-            if ((op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) return 2;
-            const kt = key_table orelse return 5;
-            const backend_key = last_key.resolve(kt, frame.ctx, op.key) orelse return 5;
-            var obj_val: ActiveEngine.Value = undefined;
-            var obj_is_obj = false;
-            var obj_free = false;
-            var rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_TARGET) != 0, op.target, &obj_val, &obj_is_obj, &obj_free);
-            if (rc != 0) return rc;
-            defer if (obj_free) ActiveEngine.freeValue(frame.ctx, obj_val);
-            var prop_val: ActiveEngine.Value = undefined;
-            var prop_is_obj = false;
-            var prop_free = false;
-            rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_THIS) != 0, op.this_or_val, &prop_val, &prop_is_obj, &prop_free);
-            if (rc != 0) return rc;
-            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-                const m = backend.ActiveEngineModule;
-                const consumed_val = if (prop_free) prop_val else ActiveEngine.dupValue(frame.ctx, prop_val);
-                const set_rc = m.qjs.JS_SetProperty(frame.ctx, obj_val, @intCast(backend_key.atom), consumed_val);
-                if (set_rc < 0) return finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), null, out_exception);
-                return 0;
-            }
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                defer if (prop_free) ActiveEngine.freeValue(frame.ctx, prop_val);
-                const m = @import("../backend/jsc.zig");
-                const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-                var exc: m.jsc.JSValueRef = null;
-                const target: m.jsc.JSObjectRef = if (obj_is_obj)
-                    @ptrCast(@constCast(obj_val))
-                else switch (jscCoerceObject(frame, op_exec, obj_val, out_exception)) {
-                    .ok => |obj| obj,
-                    .status => |st| return st,
-                };
-                const js_str: m.jsc.JSStringRef = @ptrFromInt(backend_key.jsc_str);
-                m.jsc.JSObjectSetProperty(ctx_ref, target, js_str, prop_val, 0, &exc);
-                if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-                return 0;
-            }
-            if (prop_free) ActiveEngine.freeValue(frame.ctx, prop_val);
-            return 7;
-        },
-        BatchOp.OP_GET_INDEX => {
-            var obj_val: ActiveEngine.Value = undefined;
-            var obj_is_obj = false;
-            var obj_free = false;
-            const rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_TARGET) != 0, op.target, &obj_val, &obj_is_obj, &obj_free);
-            if (rc != 0) return rc;
-            defer if (obj_free) ActiveEngine.freeValue(frame.ctx, obj_val);
-            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-                const m = backend.ActiveEngineModule;
-                const raw = m.qjs.JS_GetPropertyUint32(frame.ctx, obj_val, op.aux);
-                if (m.c_api.jsIsException(raw)) {
-                    return finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), raw, out_exception);
-                }
-                return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, raw, false);
-            }
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                const m = @import("../backend/jsc.zig");
-                const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-                var exc: m.jsc.JSValueRef = null;
-                const target: m.jsc.JSObjectRef = if (obj_is_obj)
-                    @ptrCast(@constCast(obj_val))
-                else switch (jscCoerceObject(frame, op_exec, obj_val, out_exception)) {
-                    .ok => |obj| obj,
-                    .status => |st| return st,
-                };
-                const val = m.jsc.JSObjectGetPropertyAtIndex(ctx_ref, target, op.aux, &exc);
-                if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-                if (val == null) return 6;
-                return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, val, false);
-            }
-            return 7;
-        },
-        BatchOp.OP_SET_INDEX => {
-            if ((op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) return 2;
-            var obj_val: ActiveEngine.Value = undefined;
-            var obj_is_obj = false;
-            var obj_free = false;
-            var rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_TARGET) != 0, op.target, &obj_val, &obj_is_obj, &obj_free);
-            if (rc != 0) return rc;
-            defer if (obj_free) ActiveEngine.freeValue(frame.ctx, obj_val);
-            var prop_val: ActiveEngine.Value = undefined;
-            var prop_is_obj = false;
-            var prop_free = false;
-            rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_THIS) != 0, op.this_or_val, &prop_val, &prop_is_obj, &prop_free);
-            if (rc != 0) return rc;
-            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-                const m = backend.ActiveEngineModule;
-                const consumed_val = if (prop_free) prop_val else ActiveEngine.dupValue(frame.ctx, prop_val);
-                const set_rc = m.qjs.JS_SetPropertyUint32(frame.ctx, obj_val, op.aux, consumed_val);
-                if (set_rc < 0) return finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), null, out_exception);
-                return 0;
-            }
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                defer if (prop_free) ActiveEngine.freeValue(frame.ctx, prop_val);
-                const m = @import("../backend/jsc.zig");
-                const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-                var exc: m.jsc.JSValueRef = null;
-                const target: m.jsc.JSObjectRef = if (obj_is_obj)
-                    @ptrCast(@constCast(obj_val))
-                else switch (jscCoerceObject(frame, op_exec, obj_val, out_exception)) {
-                    .ok => |obj| obj,
-                    .status => |st| return st,
-                };
-                m.jsc.JSObjectSetPropertyAtIndex(ctx_ref, target, op.aux, prop_val, &exc);
-                if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-                return 0;
-            }
-            if (prop_free) ActiveEngine.freeValue(frame.ctx, prop_val);
-            return 7;
-        },
-        BatchOp.OP_CALL, BatchOp.OP_CALL_KEY => {
-            return execBatchCallOp(frame, op_exec, regs, regs_written, op, out_locals, key_table, last_key, out_exception);
-        },
-        else => return 2,
-    }
-}
-
-noinline fn execBatchCallOp(
-    frame: *LocalFrame,
-    op_exec: *OpExecution,
-    regs: []BatchReg,
-    regs_written: *bool,
-    op: *const BatchOp,
-    out_locals: []u64,
-    key_table: ?*property_keys.KeyTable,
-    last_key: *LastBatchKey,
-    out_exception: *u64,
-) c_int {
-    if (op.argc > 4) return 2;
-    const argc: usize = op.argc;
-    var arg_vals: [4]ActiveEngine.Value = undefined;
-    var free_mask: u8 = 0;
-    defer if (free_mask != 0) {
-        var fi: usize = 0;
-        while (fi < argc) : (fi += 1) {
-            if ((free_mask & (@as(u8, 1) << @intCast(fi))) != 0) ActiveEngine.freeValue(frame.ctx, arg_vals[fi]);
-        }
-    };
-    var arg_i: usize = 0;
-    while (arg_i < argc) : (arg_i += 1) {
-        var a_is_obj = false;
-        var a_free = false;
-        const bit: u8 = @as(u8, 1) << @intCast(2 + arg_i);
-        const rc = resolveBatchFast(frame, regs, (op.reg_mask & bit) != 0, op.args[arg_i], &arg_vals[arg_i], &a_is_obj, &a_free);
-        if (rc != 0) return rc;
-        if (a_free) free_mask |= @as(u8, 1) << @intCast(arg_i);
-    }
-
-    if (op.opcode == BatchOp.OP_CALL_KEY) {
-        const kt = key_table orelse return 5;
-        const backend_key = last_key.resolve(kt, frame.ctx, op.key) orelse return 5;
-        var obj_val: ActiveEngine.Value = undefined;
-        var obj_is_obj = false;
-        var obj_free = false;
-        const rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_TARGET) != 0, op.target, &obj_val, &obj_is_obj, &obj_free);
-        if (rc != 0) return rc;
-        defer if (obj_free) ActiveEngine.freeValue(frame.ctx, obj_val);
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-            const m = backend.ActiveEngineModule;
-            const fn_val = m.qjs.JS_GetProperty(frame.ctx, obj_val, @intCast(backend_key.atom));
-            if (m.c_api.jsIsException(fn_val)) return finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), fn_val, out_exception);
-            defer m.c_api.jsbay_qjs_JS_FreeValue(frame.ctx, fn_val);
-            const argv_ptr: [*c]m.qjs.JSValue = if (argc == 0) null else @ptrCast(@constCast(&arg_vals));
-            const raw = m.qjs.JS_Call(frame.ctx, fn_val, obj_val, @intCast(argc), argv_ptr);
-            if (m.c_api.jsIsException(raw)) return finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), raw, out_exception);
-            return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, raw, false);
-        }
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
-            const m = @import("../backend/jsc.zig");
-            const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-            var exc: m.jsc.JSValueRef = null;
-            const target_obj: m.jsc.JSObjectRef = if (obj_is_obj)
-                @ptrCast(@constCast(obj_val))
-            else switch (jscCoerceObject(frame, op_exec, obj_val, out_exception)) {
-                .ok => |obj| obj,
-                .status => |st| return st,
-            };
-            const js_str: m.jsc.JSStringRef = @ptrFromInt(backend_key.jsc_str);
-            const fn_val = m.jsc.JSObjectGetProperty(ctx_ref, target_obj, js_str, &exc);
-            if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-            if (fn_val == null or !m.jsc.JSValueIsObject(ctx_ref, fn_val)) {
-                return finishTypeError(frame, op_exec, "value is not callable", out_exception);
-            }
-            const ret = m.jsc.JSObjectCallAsFunction(ctx_ref, @ptrCast(@constCast(fn_val)), target_obj, argc, if (argc == 0) null else &arg_vals, &exc);
-            if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-            return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, ret, false);
-        }
-        return 7;
-    }
-
-    var fn_val: ActiveEngine.Value = undefined;
-    var fn_is_obj = false;
-    var fn_free = false;
-    var rc = resolveBatchFast(frame, regs, (op.reg_mask & BatchOp.REG_TARGET) != 0, op.target, &fn_val, &fn_is_obj, &fn_free);
-    if (rc != 0) return rc;
-    defer if (fn_free) ActiveEngine.freeValue(frame.ctx, fn_val);
-    const this_is_reg = (op.reg_mask & BatchOp.REG_THIS) != 0;
-    const this_is_undef = !this_is_reg and op.this_or_val == hyper_value.VAL_UNDEFINED.raw;
-    var this_val: ActiveEngine.Value = undefined;
-    var this_is_obj = false;
-    var this_free = false;
-    if (this_is_undef) {
-        this_val = defaultUndefinedBackendValue(frame.ctx);
-    } else {
-        rc = resolveBatchFast(frame, regs, this_is_reg, op.this_or_val, &this_val, &this_is_obj, &this_free);
-        if (rc != 0) return rc;
-    }
-    defer if (this_free) ActiveEngine.freeValue(frame.ctx, this_val);
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        const m = backend.ActiveEngineModule;
-        const argv_ptr: [*c]m.qjs.JSValue = if (argc == 0) null else @ptrCast(@constCast(&arg_vals));
-        const raw = m.qjs.JS_Call(frame.ctx, fn_val, this_val, @intCast(argc), argv_ptr);
-        if (m.c_api.jsIsException(raw)) return finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), raw, out_exception);
-        return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, raw, false);
-    }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const m = @import("../backend/jsc.zig");
-        const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-        if (!fn_is_obj and (fn_val == null or !m.jsc.JSValueIsObject(ctx_ref, fn_val))) {
-            return finishTypeError(frame, op_exec, "value is not callable", out_exception);
-        }
-        const fn_obj: m.jsc.JSObjectRef = @ptrCast(@constCast(fn_val));
-        const sloppy_this = (op.flags & BatchOp.FLAG_SLOPPY_THIS) != 0;
-        var exc: m.jsc.JSValueRef = null;
-        var ret: m.jsc.JSValueRef = null;
-        if (sloppy_this and (this_is_undef or (!this_is_obj and (this_val == null or m.jsc.JSValueIsUndefined(ctx_ref, this_val))))) {
-            ret = m.jsc.JSObjectCallAsFunction(ctx_ref, fn_obj, null, argc, if (argc == 0) null else &arg_vals, &exc);
-        } else if (!this_is_undef and (this_is_obj or (this_val != null and m.jsc.JSValueIsObject(ctx_ref, this_val)))) {
-            ret = m.jsc.JSObjectCallAsFunction(ctx_ref, fn_obj, @ptrCast(@constCast(this_val)), argc, if (argc == 0) null else &arg_vals, &exc);
-        } else {
-            const call_fn = frame.getJscCallFn() orelse return 6;
-            var s_args: [5]m.jsc.JSValueRef = undefined;
-            s_args[0] = this_val;
-            for (arg_vals[0..argc], 0..) |a, ai| s_args[1 + ai] = a;
-            ret = m.jsc.JSObjectCallAsFunction(ctx_ref, call_fn, fn_obj, 1 + argc, &s_args, &exc);
-        }
-        if (exc != null) return finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
-        return finishBatchProducedValue(frame, regs, regs_written, op, out_locals, ret, false);
-    }
-    return 7;
-}
-
-const LocalBatchOp = BatchOp;
 
 pub const zig_scope = struct {
     pub const ScopeError = error{
@@ -4351,7 +3622,6 @@ pub const zig_scope = struct {
     pub const Local = u64;
     pub const Key = u64;
     pub const Persistent = u64;
-    pub const BatchOp = LocalBatchOp;
     pub const undefined_local: Local = hyper_value.VAL_UNDEFINED.raw;
     pub const null_local: Local = hyper_value.VAL_NULL.raw;
 
@@ -4480,15 +3750,6 @@ pub const zig_scope = struct {
             return self.finishValueCall(localCallWithFrame(self.frame, op_flags, func, this_val, ptr, args.len, &out, &exc), out, exc);
         }
 
-        pub inline fn execBatch(self: *Scope, ops: []const LocalBatchOp, out_locals: []Local, out_completed: ?*usize) ScopeError!void {
-            if (out_completed) |c| c.* = 0;
-            if (ops.len == 0) return;
-            var op_flags: u32 = 0;
-            try statusToError(checkScopeOperationalWithFlags(self.frame, &op_flags));
-            var exc: u64 = 0;
-            return self.finishVoidCall(localExecBatchWithFrame(self.frame, op_flags, ops, out_locals, out_completed, &exc), exc);
-        }
-
         pub inline fn toNumber(self: *Scope, val: Local) ScopeError!f64 {
             var out: f64 = 0;
             try statusToError(localToNumberWithFrame(self.frame, val, &out));
@@ -4575,21 +3836,12 @@ pub const zig_scope = struct {
 pub const plan_host = struct {
     pub const LocalFrame = @import("local_scope.zig").LocalFrame;
     pub const OpExecution = @import("local_scope.zig").OpExecution;
-    pub const BatchReg = @import("local_scope.zig").BatchReg;
-    pub const BATCH_REG_LIVE = @import("local_scope.zig").BATCH_REG_LIVE;
-    pub const BATCH_REG_OWNED = @import("local_scope.zig").BATCH_REG_OWNED;
     pub const ResolvedOperand = @import("local_scope.zig").ResolvedOperand;
-    pub const INLINE_BATCH_REGS = @import("local_scope.zig").INLINE_BATCH_REGS;
     pub const findActiveScope = @import("local_scope.zig").findActiveScope;
     pub const checkScopeOperationalWithFlags = @import("local_scope.zig").checkScopeOperationalWithFlags;
-    pub const decodeLocalSlot = @import("local_scope.zig").decodeLocalSlot;
-    pub const freeBatchRegsSlow = @import("local_scope.zig").freeBatchRegsSlow;
-    pub const resolveBatchFast = @import("local_scope.zig").resolveBatchFast;
-    pub const finishBatchProducedValueWithKind = @import("local_scope.zig").finishBatchProducedValueWithKind;
     pub const finishBatchOpFailure = @import("local_scope.zig").finishBatchOpFailure;
     pub const finishTypeError = @import("local_scope.zig").finishTypeError;
     pub const defaultUndefinedBackendValue = @import("local_scope.zig").defaultUndefinedBackendValue;
-    pub const jscCoerceObject = @import("local_scope.zig").jscCoerceObject;
     pub const resolveLocalOperandPinned = @import("local_scope.zig").resolveLocalOperandPinned;
     pub const freeOperand = @import("local_scope.zig").freeOperand;
     pub const qjsInt32FromVal = @import("local_scope.zig").qjsInt32FromVal;

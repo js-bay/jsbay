@@ -257,6 +257,17 @@ try {
       assert.throws(() => scope.setKeyNumber(o, foreignKey, 1), error => error && [2, 5].includes(error.status))
       assert.throws(() => scope.callKey(scope.global(), foreignKey), error => error && [2, 5].includes(error.status))
     })
+    turnEngine.withTurn(scopeA => {
+      foreignKeyEngine.withTurn(scopeB => {
+        const objA = scopeA.newObject()
+        const objB = scopeB.newObject()
+        scopeA.setKeyNumber(objA, kX, 11)
+        scopeB.setKeyNumber(objB, foreignKey, 22)
+        assert.throws(() => scopeB.toNumber(objA), error => error && error.status === 2)
+        assert.throws(() => scopeB.getKey(objA, foreignKey), error => error && error.status === 2)
+        assert.throws(() => scopeA.getKey(objB, kX), error => error && error.status === 2)
+      })
+    })
     assert.throws(() => turnEngine.releaseKey(foreignKey), error => error && [2, 5].includes(error.status))
     foreignKeyEngine.withTurn(scope => {
       const fo = scope.newObject()
@@ -272,25 +283,16 @@ try {
     const o = scope.newObject()
     assert.throws(() => scope.getKey(o, kX), error => error && error.status === 5)
   })
-  const kXPlan = turnEngine.createKey('x')
-  const touchPlan = turnEngine.preparePlan([
-    { opcode: 1, dstReg: 0 },
-    { opcode: 4, key: kXPlan, target: { reg: 0 }, thisOrVal: 0 },
-    { opcode: 4, key: kY, target: { reg: 0 }, thisOrVal: { paramF64: 0 } },
-    { opcode: 4, key: kOk, target: { reg: 0 }, thisOrVal: true },
-    { opcode: 8, argc: 1, key: kAddTouch, target: { paramLocal: 0 }, args: [{ reg: 0 }] },
-  ])
-  try {
-    turnEngine.withTurn(scope => {
-      const g = scope.global()
-      assert.equal(scope.execPlanNumber(touchPlan, [g], new Float64Array([19])), 20)
-      const cols = new Float64Array([10, 20, 30])
-      assert.equal(scope.execPlanManyNumber(touchPlan, [g], cols, 3, 1), 31)
-    })
-  } finally {
-    turnEngine.destroyPlan(touchPlan)
-    turnEngine.releaseKey(kXPlan)
-  }
+  const kXRecord = turnEngine.createKey('x')
+  turnEngine.withTurn(scope => {
+    const g = scope.global()
+    const recordFn = scope.evaluate('(function(p) { return p.x + p.y + (p.ok ? 1 : 0); })')
+    assert.equal(scope.recordCallNumber(recordFn, g, [kXRecord, kY, kOk], [10, 9, 1]), 20)
+    const rows = new Float64Array([10, 0, 0, 20, 10, 1, 30, 1, 0])
+    assert.equal(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], rows, 3, 3), 31)
+    assert.equal(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], [10, 0, 0, 20, 10, 1, 30, 1, 0], 3, 3), 31)
+  })
+  turnEngine.releaseKey(kXRecord)
   turnEngine.close()
   assert.throws(() => escapedScope.global(), error => error && [4, 5].includes(error.status))
 } finally {

@@ -846,26 +846,12 @@ struct SwiftConsumer {
     guard try retainedLocalObj?.get("score").number() == 42 else {
       fatalError("retained object lost after turn rewind")
     }
-    let fnKey = try engine.createKey("swiftLocalAdd")
-    let valKey = try engine.createKey("x")
+    let fnKey = try engine.createKey("x")
+    let yKey = try engine.createKey("y")
     defer {
       try? fnKey.close()
-      try? valKey.close()
+      try? yKey.close()
     }
-    let planOps = [
-      BatchOp(opcode: TurnScope.batchOpNewObject, dstReg: 0),
-      BatchOp(
-        opcode: TurnScope.batchOpSetKey, regMask: TurnScope.batchRegTarget, key: valKey, target: 0,
-        thisOrVal: TurnScope.batchParamF64(0)),
-      BatchOp(
-        opcode: TurnScope.batchOpGetKey, regMask: TurnScope.batchRegTarget, dstReg: 1, key: valKey,
-        target: 0),
-      BatchOp(
-        opcode: TurnScope.batchOpCallKey, argc: 2, regMask: TurnScope.batchRegArg0, key: fnKey,
-        target: TurnScope.batchParamLocal(0), arg0: 1, arg1: TurnScope.batchParamF64(1)),
-    ]
-    let plan = try engine.preparePlan(planOps)
-    defer { try? plan.close() }
     try engine.withTurn { turn in
       if let staleTurn = escapedTurn {
         do {
@@ -877,15 +863,19 @@ struct SwiftConsumer {
           }
         }
       }
+      _ = try turn.evaluate(
+        "globalThis.swiftRecordSum = function(o) { return o.x + o.y; };", filename: "rec.js")
       let g = try turn.global()
-      let single = try turn.execPlanF64(plan, localParams: [g], f64Params: [19.0, 23.0])
-      guard single == 42.0 else { fatalError("Swift PreparedPlan execPlanF64 mismatch: \(single)") }
+      let fn = try turn.get(g, key: "swiftRecordSum")
+      let single = try turn.recordCall(
+        fn, keys: [fnKey, yKey], values: [19.0, 23.0], sloppyThis: true)
+      guard single == 42.0 else { fatalError("Swift recordCall mismatch: \(single)") }
       let rows = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-      let many = try turn.execPlanManyF64(
-        plan, localParams: [g], f64Params: rows, runCount: 3, f64Stride: 2)
-      guard many == 11.0 else { fatalError("Swift PreparedPlan execPlanManyF64 mismatch: \(many)") }
+      let many = try turn.recordCallMany(
+        fn, keys: [fnKey, yKey], values: rows, runCount: 3, f64Stride: 2, sloppyThis: true)
+      guard many == 11.0 else { fatalError("Swift recordCallMany mismatch: \(many)") }
     }
-    print("PASS: Swift TurnScope/PropertyKey/bindLocal/PreparedPlan")
+    print("PASS: Swift TurnScope/PropertyKey/bindLocal/recordCallMany")
   }
 
 }

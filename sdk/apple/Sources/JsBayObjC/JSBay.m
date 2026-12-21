@@ -17,8 +17,6 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 @property(nonatomic) void *loopUserData;
 @property(nonatomic) jsbay_status_t loopRestoreFailure;
 @property(nonatomic, strong) NSMutableArray<JSBayCallbackScope *> *scopes;
-@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSValue *> *openPlans;
-@property(nonatomic) uint64_t nextPlanToken;
 - (nullable JSBayValue *)ownedValue:(uint64_t)handle;
 - (BOOL)requireOpen:(NSError **)error;
 - (BOOL)requireTurnOpen:(NSError **)error;
@@ -33,7 +31,6 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 - (void)endCallbackScope:(JSBayCallbackScope *)scope;
 - (JSBayTurnScope *)borrowTurnScope:(jsbay_scope_t)scope;
 - (void)returnTurnScope:(JSBayTurnScope *)turnScope;
-- (BOOL)closePlanToken:(uint64_t)token rawPlan:(jsbay_plan_t *)rawPlan error:(NSError **)error;
 @end
 
 @interface JSBaySubmissionBinding : NSObject
@@ -1056,36 +1053,6 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
 - (instancetype)initWithEngine:(JSBayEngine *)engine rawKey:(jsbay_key_t)rawKey;
 @end
 
-@interface JSBayPreparedPlan ()
-@property(nonatomic, weak) JSBayEngine *engine;
-@property(nonatomic) uint64_t planToken;
-@property(nonatomic) jsbay_plan_t rawPlan;
-- (instancetype)initWithEngine:(JSBayEngine *)engine
-                     planToken:(uint64_t)planToken
-                       rawPlan:(jsbay_plan_t)rawPlan;
-@end
-
-@implementation JSBayPreparedPlan
-- (instancetype)initWithEngine:(JSBayEngine *)engine
-                     planToken:(uint64_t)planToken
-                       rawPlan:(jsbay_plan_t)rawPlan {
-    if ((self = [super init])) {
-        _engine = engine;
-        _planToken = planToken;
-        _rawPlan = rawPlan;
-    }
-    return self;
-}
-- (BOOL)close:(NSError **)error {
-    if (!_rawPlan)
-        return YES;
-    if (_engine && ![_engine closePlanToken:_planToken rawPlan:&_rawPlan error:error])
-        return NO;
-    _rawPlan = NULL;
-    return YES;
-}
-@end
-
 @implementation JSBayPropertyKey
 - (uint64_t)rawHandle {
     return _rawKey;
@@ -1165,12 +1132,6 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
         return YES;
     }
     return NO;
-}
-+ (uint64_t)batchParamF64:(uint32_t)index {
-    return JSBAY_BATCH_PARAM_F64(index);
-}
-+ (uint64_t)batchParamLocal:(uint32_t)index {
-    return JSBAY_BATCH_PARAM_LOCAL(index);
 }
 - (BOOL)mark:(uint64_t *)output error:(NSError **)error {
     if (!output || ![self requireActive:error])
@@ -1580,46 +1541,39 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
                                   flags, outResult, NULL, &ex);
     return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
 }
-- (BOOL)execPlanF64:(JSBayPreparedPlan *)plan
-        localParams:(const uint64_t *)localParams
-    localParamCount:(size_t)localParamCount
-          f64Params:(const double *)f64Params
-      f64ParamCount:(size_t)f64ParamCount
-          outResult:(double *)outResult
-              error:(NSError **)error {
+- (BOOL)recordCallManyFunction:(uint64_t)function
+                     thisValue:(uint64_t)thisValue
+                          keys:(NSArray<JSBayPropertyKey *> *)keys
+                        values:(const double *)values
+                      runCount:(size_t)runCount
+                     f64Stride:(size_t)f64Stride
+                    sloppyThis:(BOOL)sloppyThis
+                     outResult:(double *)outResult
+                         error:(NSError **)error {
     if (![self requireActive:error])
         return NO;
-    if (!plan || !plan.rawPlan || plan.engine != _engine) {
+    size_t count = keys ? keys.count : 0;
+    if (count > 16 || f64Stride < count || (runCount > 0 && count > 0 && !values)) {
         if (error)
-            *error = JSBayStatusError(JSBAY_STALE_VALUE);
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
         return NO;
+    }
+    uint64_t keyHandles[16];
+    for (size_t i = 0; i < count; ++i) {
+        JSBayPropertyKey *k = keys[i];
+        if (!k || !k.rawKey || k.engine != _engine) {
+            if (error)
+                *error = JSBayStatusError(JSBAY_STALE_VALUE);
+            return NO;
+        }
+        keyHandles[i] = k.rawKey;
     }
     double localOut = 0.0;
     jsbay_local_t ex = 0;
-    jsbay_status_t s =
-        jsbay_local_exec_plan_f64(_rawScope, plan.rawPlan, localParams, localParamCount, f64Params,
-                                  f64ParamCount, outResult ? outResult : &localOut, NULL, &ex);
-    return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
-}
-- (BOOL)execPlanManyF64:(JSBayPreparedPlan *)plan
-            localParams:(const uint64_t *)localParams
-        localParamCount:(size_t)localParamCount
-              f64Params:(const double *)f64Params
-               runCount:(size_t)runCount
-              f64Stride:(size_t)f64Stride
-              outResult:(double *)outResult
-                  error:(NSError **)error {
-    if (![self requireActive:error])
-        return NO;
-    if (!plan || !plan.rawPlan || plan.engine != _engine) {
-        if (error)
-            *error = JSBayStatusError(JSBAY_STALE_VALUE);
-        return NO;
-    }
-    jsbay_local_t ex = 0;
-    jsbay_status_t s =
-        jsbay_local_exec_plan_many_f64(_rawScope, plan.rawPlan, localParams, localParamCount,
-                                       f64Params, runCount, f64Stride, outResult, NULL, &ex);
+    uint32_t flags = sloppyThis ? JSBAY_CALL_FLAG_SLOPPY_THIS : 0u;
+    jsbay_status_t s = jsbay_local_record_call_many_f64(
+        _rawScope, function, thisValue, count ? keyHandles : NULL, count, values, runCount,
+        f64Stride, flags, outResult ? outResult : &localOut, NULL, &ex);
     return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
 }
 @end
@@ -1961,8 +1915,6 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
     _owner = pthread_self();
     _allowMainRunLoopAttach = allowMainRunLoopAttach;
     _scopes = [NSMutableArray array];
-    _openPlans = [NSMutableDictionary dictionary];
-    _nextPlanToken = 1;
     if (!synchronous && CFEqual(CFRunLoopGetCurrent(), CFRunLoopGetMain()) &&
         !allowMainRunLoopAttach) {
         if (error)
@@ -2076,17 +2028,9 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
         return YES;
     }
     self.open = NO;
-    NSDictionary<NSNumber *, NSValue *> *danglingPlans = [_openPlans copy];
-    [_openPlans removeAllObjects];
     void *loopUser = _loopUserData;
     _loopUserData = NULL;
     [lock unlock];
-
-    for (NSValue *val in danglingPlans.allValues) {
-        jsbay_plan_t plan = (jsbay_plan_t)val.pointerValue;
-        if (plan)
-            jsbay_plan_destroy(plan);
-    }
 
     jsbay_status_t status = loopUser ? jsbay_engine_detach_loop(_identifier) : JSBAY_OK;
     if (loopUser) {
@@ -2368,21 +2312,6 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
 - (void)returnTurnScope:(JSBayTurnScope *)turnScope {
     [turnScope invalidate];
 }
-- (BOOL)closePlanToken:(uint64_t)token rawPlan:(jsbay_plan_t *)rawPlan error:(NSError **)error {
-    if (self.open && ![self requireOpen:error])
-        return NO;
-    NSNumber *key = @(token);
-    NSValue *boxed = _openPlans[key];
-    if (boxed) {
-        [_openPlans removeObjectForKey:key];
-        jsbay_plan_t plan = (jsbay_plan_t)boxed.pointerValue;
-        if (plan)
-            jsbay_plan_destroy(plan);
-    }
-    if (rawPlan)
-        *rawPlan = NULL;
-    return YES;
-}
 - (BOOL)withTurn:(JSBayTurnBlock)block error:(NSError **)error {
     if (!block) {
         if (error)
@@ -2415,55 +2344,6 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         return nil;
     }
     return [[JSBayPropertyKey alloc] initWithEngine:self rawKey:raw];
-}
-- (nullable JSBayPreparedPlan *)preparePlanWithOps:(const JSBayBatchOp *)ops
-                                             count:(size_t)count
-                                             error:(NSError **)error {
-    if (![self requireOpen:error])
-        return nil;
-    if (!ops || count == 0 || count > 4096) {
-        if (error)
-            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
-        return nil;
-    }
-    jsbay_batch_op_t stackOps[32];
-    jsbay_batch_op_t *cOps = stackOps;
-    if (count > 32) {
-        cOps = calloc(count, sizeof(jsbay_batch_op_t));
-        if (!cOps) {
-            if (error)
-                *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
-            return nil;
-        }
-    }
-    for (size_t i = 0; i < count; ++i) {
-        cOps[i] = (jsbay_batch_op_t){
-            .opcode = ops[i].opcode,
-            .argc = ops[i].argc,
-            .reg_mask = ops[i].regMask,
-            .flags = ops[i].flags,
-            .aux = ops[i].aux,
-            .dst_reg = ops[i].dstReg,
-            .out_slot = ops[i].outSlot,
-            ._pad = 0,
-            .key = ops[i].keyHandle,
-            .target = ops[i].target,
-            .this_or_val = ops[i].thisOrVal,
-            .args = {ops[i].args[0], ops[i].args[1], ops[i].args[2], ops[i].args[3]},
-        };
-    }
-    jsbay_plan_t rawPlan = NULL;
-    jsbay_status_t s = jsbay_plan_prepare(_identifier, cOps, count, 0u, &rawPlan);
-    if (count > 32)
-        free(cOps);
-    if (s != JSBAY_OK || !rawPlan) {
-        if (error)
-            *error = JSBayStatusError(s);
-        return nil;
-    }
-    uint64_t token = _nextPlanToken++;
-    _openPlans[@(token)] = [NSValue valueWithPointer:rawPlan];
-    return [[JSBayPreparedPlan alloc] initWithEngine:self planToken:token rawPlan:rawPlan];
 }
 - (nullable JSBayValue *)bindLocal:(NSString *)name
                           callback:(JSBayLocalCallback)callback

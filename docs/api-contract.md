@@ -54,6 +54,8 @@ Local host callbacks bound with `jsbay_engine_bind_local` receive `jsbay_scope_t
 
 Handle-based SDK wrappers (`TurnScope`, `PropertyKey`, and `Value` in Swift, Objective-C, Kotlin, and .NET) mirror this contract: `TurnScope` exposes scoped `jsbay_local_t` operations inside `withTurn` and `bindLocal`, while `Value` owns persistent `jsbay_value_t` handles whose wrapper `close`/`Dispose` releases the reference explicitly on the owner thread.
 
+For tight numeric loops across the C ABI and host SDK bindings, `jsbay_local_record_call_f64`, `jsbay_local_record_call_many_f64`, and `jsbay_local_call_many_f64` fuse property packing and repeated invocations into single boundary crossings while preserving active-turn error and guest-exception semantics.
+
 The Node.js SDK copies supported values between Node.js and the engine using `jsbay_engine_with_turn` and local values internally. Its JavaScript callers do not own C handles and do not call retain or release. Copies preserve supported property values and binary bytes, but not object identity across runtimes. Its [SDK guide](../sdk/node/README.md) defines supported types, accessor handling, Promise behavior, and closure of pending evaluations.
 
 A successful native binding transfers its `user_data` to the engine until actual instance teardown, after active JavaScript and native callbacks have unwound. Rebinding the same name or collecting the JavaScript function does not run its finalizer early. The finalizer runs once on the owner thread; a failed bind does not transfer ownership or call it. Finalizers may release host resources but must not call engine or value APIs. Destroy the engine while the language runtime owning those resources is still alive.

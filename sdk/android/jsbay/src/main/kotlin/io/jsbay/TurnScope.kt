@@ -1,6 +1,5 @@
 package io.jsbay
 
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.jvm.JvmName
 import kotlin.jvm.JvmSynthetic
 
@@ -25,28 +24,6 @@ class PropertyKey internal constructor(
         val key = handle
         handle = 0L
         Native.keyRelease(key)
-    }
-}
-
-/** Prepared batch execution plan bound to one [Engine] instance for low-overhead repeated runs. */
-class PreparedPlan internal constructor(
-    internal val engine: Engine,
-    rawHandle: Long,
-) : AutoCloseable {
-    private val handle = AtomicLong(rawHandle)
-
-    internal fun live(): Long {
-        val current = handle.get()
-        if (current == 0L || engine.isClosed()) throw JsBayException(Status.STALE_VALUE)
-        engine.checkTurnOwner()
-        return current
-    }
-
-    override fun close() {
-        val plan = handle.getAndSet(0L)
-        if (plan == 0L) return
-        if (!engine.isClosed()) engine.checkOwner()
-        Native.planDestroy(plan)
     }
 }
 
@@ -249,15 +226,6 @@ class TurnScope internal constructor(
         }
     }
 
-    /** Executes packed 9-long batch operations across one JNI transition. */
-    @JvmOverloads
-    fun execBatch(
-        ops: LongArray,
-        opCount: Int,
-        outLocals: LongArray,
-        outCap: Int = outLocals.size,
-    ): Int = Native.localExecBatch(engine, liveScope(), ops, opCount, outLocals, outCap)
-
     @JvmOverloads fun callWithDefaultThis(
         function: Long,
         args: LongArray = EMPTY_ARGS,
@@ -282,6 +250,54 @@ class TurnScope internal constructor(
         )
     }
 
+    @JvmOverloads fun recordCallManyNumber(
+        function: Long,
+        thisValue: Long = UNDEFINED,
+        keys: Array<PropertyKey>,
+        values: DoubleArray,
+        runCount: Int,
+        f64Stride: Int = keys.size,
+        sloppyThis: Boolean = false,
+    ): Double {
+        val rawKeys = LongArray(keys.size) { keys[it].live() }
+        return Native.localRecordCallManyNumber(
+            engine,
+            liveScope(),
+            function,
+            thisValue,
+            rawKeys,
+            values,
+            runCount,
+            f64Stride,
+            sloppyThis,
+        )
+    }
+
+    @JvmOverloads fun recordCallManyNumber(
+        function: Long,
+        thisValue: Long = UNDEFINED,
+        keys: Array<PropertyKey>,
+        valuesBuffer: java.nio.ByteBuffer,
+        runCount: Int,
+        f64Stride: Int = keys.size,
+        byteOffset: Int = 0,
+        sloppyThis: Boolean = false,
+    ): Double {
+        val rawKeys = LongArray(keys.size) { keys[it].live() }
+        return Native.localRecordCallManyBuffer(
+            engine,
+            liveScope(),
+            function,
+            thisValue,
+            rawKeys,
+            valuesBuffer,
+            byteOffset,
+            runCount,
+            f64Stride,
+            sloppyThis,
+        )
+    }
+
     @JvmOverloads fun callManyNumber(
         function: Long,
         thisValue: Long = UNDEFINED,
@@ -299,98 +315,10 @@ class TurnScope internal constructor(
             sloppyThis,
         )
 
-    /** Encodes one 9-long batch slot using validated [PropertyKey] handles. */
-    @JvmOverloads
-    fun writeBatchOp(
-        ops: LongArray,
-        opIndex: Int,
-        opcode: Int,
-        key: PropertyKey? = null,
-        target: Long = 0L,
-        thisOrVal: Long = 0L,
-        argc: Int = 0,
-        regMask: Int = 0,
-        flags: Int = 0,
-        aux: Int = 0,
-        dstReg: Int = BATCH_DISCARD_REG,
-        outSlot: Int = 0,
-        a0: Long = 0L,
-        a1: Long = 0L,
-        a2: Long = 0L,
-        a3: Long = 0L,
-    ) {
-        val rawKey =
-            if (key != null) {
-                if (key.engine !== engine) throw JsBayException(Status.STALE_VALUE)
-                key.live()
-            } else {
-                0L
-            }
-        val base = opIndex * BATCH_STRIDE
-        ops[base] = packBatchWord0(opcode, argc, regMask, flags, aux)
-        ops[base + 1] = packBatchWord1(dstReg, outSlot)
-        ops[base + 2] = rawKey
-        ops[base + 3] = target
-        ops[base + 4] = thisOrVal
-        ops[base + 5] = a0
-        ops[base + 6] = a1
-        ops[base + 7] = a2
-        ops[base + 8] = a3
-    }
-
     @JvmOverloads fun construct(
         function: Long,
         args: LongArray = EMPTY_ARGS,
     ): Long = Native.localConstruct(engine, liveScope(), function, args)
-
-    @JvmOverloads fun execPlanNumber(
-        plan: PreparedPlan,
-        localParams: LongArray = EMPTY_ARGS,
-        f64Params: DoubleArray = EMPTY_DOUBLES,
-    ): Double =
-        Native.localExecPlanNumber(
-            engine,
-            liveScope(),
-            plan.live(),
-            localParams,
-            f64Params,
-        )
-
-    @JvmOverloads fun execPlanManyNumber(
-        plan: PreparedPlan,
-        localParams: LongArray = EMPTY_ARGS,
-        f64Params: DoubleArray,
-        runCount: Int,
-        f64Stride: Int,
-    ): Double =
-        Native.localExecPlanManyNumber(
-            engine,
-            liveScope(),
-            plan.live(),
-            localParams,
-            f64Params,
-            runCount,
-            f64Stride,
-        )
-
-    @JvmOverloads fun execPlanManyNumber(
-        plan: PreparedPlan,
-        localParams: LongArray = EMPTY_ARGS,
-        f64Buffer: java.nio.ByteBuffer,
-        runCount: Int,
-        f64Stride: Int,
-        byteOffset: Int = 0,
-    ): Double =
-        Native.localExecPlanManyBuffer(
-            engine,
-            liveScope(),
-            plan.live(),
-            localParams,
-            f64Buffer,
-            byteOffset,
-            runCount,
-            f64Stride,
-        )
 
     companion object {
         const val EMPTY: Long = 0L
@@ -398,63 +326,10 @@ class TurnScope internal constructor(
         const val NULL: Long = (0xFFFA0000L shl 32) or 1L
         const val FALSE: Long = 0xFFF90000L shl 32
         const val TRUE: Long = (0xFFF90000L shl 32) or 1L
-        const val BATCH_OP_NOP = 0
-        const val BATCH_OP_NEW_OBJECT = 1
-        const val BATCH_OP_NEW_ARRAY = 2
-        const val BATCH_OP_GET_KEY = 3
-        const val BATCH_OP_SET_KEY = 4
-        const val BATCH_OP_GET_INDEX = 5
-        const val BATCH_OP_SET_INDEX = 6
-        const val BATCH_OP_CALL = 7
-        const val BATCH_OP_CALL_KEY = 8
-        const val BATCH_FLAG_OUT_LOCAL = 1 shl 0
-        const val BATCH_REG_TARGET = 1 shl 0
-        const val BATCH_REG_THIS = 1 shl 1
-        const val BATCH_REG_ARG0 = 1 shl 2
-        const val BATCH_REG_ARG1 = 1 shl 3
-        const val BATCH_REG_ARG2 = 1 shl 4
-        const val BATCH_REG_ARG3 = 1 shl 5
-        const val BATCH_DISCARD_REG = 0xFFFF
-        const val BATCH_STRIDE = 9
-
-        @JvmStatic @JvmOverloads
-        fun packBatchWord0(
-            opcode: Int,
-            argc: Int = 0,
-            regMask: Int = 0,
-            flags: Int = 0,
-            aux: Int = 0,
-        ): Long =
-            (opcode.toLong() and 0xFFL) or
-                ((argc.toLong() and 0xFFL) shl 8) or
-                ((regMask.toLong() and 0xFFL) shl 16) or
-                ((flags.toLong() and 0xFFL) shl 24) or
-                ((aux.toLong() and 0xFFFFFFFFL) shl 32)
-
-        @JvmStatic @JvmOverloads
-        fun packBatchWord1(
-            dstReg: Int = BATCH_DISCARD_REG,
-            outSlot: Int = 0,
-        ): Long =
-            (dstReg.toLong() and 0xFFFFL) or
-                ((outSlot.toLong() and 0xFFFFL) shl 16)
 
         private const val TAG_I32: Long = 0xFFF80000L shl 32
         private const val NAN_MANTISSA_HI: Long = 0x000FFFFFL shl 32
-        private const val BATCH_PARAM_F64_TAG: Long = 0xFFF90001L shl 32
-        private const val BATCH_PARAM_LOCAL_TAG: Long = 0xFFF90002L shl 32
         private val EMPTY_ARGS = LongArray(0)
-        private val EMPTY_DOUBLES = DoubleArray(0)
-
-        @JvmStatic fun batchParamF64(index: Int): Long {
-            require(index >= 0) { "param index must be non-negative" }
-            return BATCH_PARAM_F64_TAG or (index.toLong() and 0xFFFFFFFFL)
-        }
-
-        @JvmStatic fun batchParamLocal(index: Int): Long {
-            require(index >= 0) { "param index must be non-negative" }
-            return BATCH_PARAM_LOCAL_TAG or (index.toLong() and 0xFFFFFFFFL)
-        }
 
         @JvmStatic fun boolean(value: Boolean): Long = if (value) TRUE else FALSE
 

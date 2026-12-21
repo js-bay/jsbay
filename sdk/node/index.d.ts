@@ -34,21 +34,6 @@ export type HostCallback = (...args: HostValue[]) => HostValue | void
 export type AsyncHostCallback = (...args: HostValue[]) => HostValue | void | PromiseLike<HostValue | void>
 export type TurnSlot = number
 export type PropertyKey = number
-export type PreparedPlan = number
-export type BatchOperand = number | bigint | { paramF64: number } | { paramLocal: number } | { reg: number }
-export interface BatchOp {
-  opcode: number
-  argc?: number
-  regMask?: number
-  flags?: number
-  aux?: number
-  dstReg?: number
-  outSlot?: number
-  key?: PropertyKey
-  target?: BatchOperand
-  thisOrVal?: BatchOperand
-  args?: readonly BatchOperand[]
-}
 export type LocalHostCallback = (scope: TurnScope, thisSlot: TurnSlot, ...args: TurnSlot[]) => TurnSlot | boolean | void
 
 export interface TurnScope {
@@ -80,9 +65,8 @@ export interface TurnScope {
   call(fn: TurnSlot, thisSlot?: TurnSlot, ...args: TurnSlot[]): TurnSlot
   callWithDefaultThis(fn: TurnSlot, ...args: TurnSlot[]): TurnSlot
   recordCallNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: readonly PropertyKey[], values: Float64Array | readonly number[], sloppyThis?: boolean): number
+  recordCallManyNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: readonly PropertyKey[], values: Float64Array | readonly number[], runCount: number, f64Stride: number, sloppyThis?: boolean): number
   callManyNumber(fn: TurnSlot, thisSlot: TurnSlot, args: Float64Array | readonly number[], argcPerCall: number, sloppyThis?: boolean): number
-  execPlanNumber(plan: PreparedPlan, localParams?: readonly TurnSlot[], f64Params?: Float64Array | readonly number[]): number
-  execPlanManyNumber(plan: PreparedPlan, localParams: readonly TurnSlot[], f64Params: Float64Array | readonly number[], runCount: number, f64Stride: number): number
   callKey(object: TurnSlot, key: PropertyKey, ...args: TurnSlot[]): TurnSlot
   evaluate(source: string, filename?: string): TurnSlot
   toNumber(slot: TurnSlot): number
@@ -166,8 +150,6 @@ export interface Engine {
   withTurn<T>(callback: (scope: TurnScope) => T): T
   createKey(name: string): PropertyKey
   releaseKey(key: PropertyKey): void
-  preparePlan(ops: readonly BatchOp[]): PreparedPlan
-  destroyPlan(plan: PreparedPlan): void
   close(): void
   closeAsync(): Promise<void>
   setExecutionTimeLimit(milliseconds: number): void

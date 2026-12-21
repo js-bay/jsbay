@@ -222,65 +222,6 @@ public sealed class Engine : IDisposable
         });
     }
 
-    public PreparedPlan PreparePlan(ReadOnlySpan<BatchOp> ops, uint flags = 0)
-    {
-        RequireOpen();
-        if (ops.IsEmpty || ops.Length > 4096)
-        {
-            throw new JsBayException(Status.InvalidArgument);
-        }
-        unsafe
-        {
-            Native.BatchOp* ptr;
-            Native.BatchOp* heapPtr = null;
-            var stackBuf = stackalloc Native.BatchOp[32];
-            if (ops.Length <= 32)
-            {
-                ptr = stackBuf;
-            }
-            else
-            {
-                heapPtr = (Native.BatchOp*)NativeMemory.Alloc((nuint)ops.Length, (nuint)sizeof(Native.BatchOp));
-                ptr = heapPtr;
-            }
-            try
-            {
-                for (var i = 0; i < ops.Length; i++)
-                {
-                    var op = ops[i];
-                    var keyHandle = op.Key is null ? 0UL : op.Key.RequireUsableOwnerless(this);
-                    ptr[i] = new Native.BatchOp
-                    {
-                        Opcode = op.Opcode,
-                        Argc = op.Argc,
-                        RegMask = op.RegMask,
-                        Flags = op.Flags,
-                        Aux = op.Aux,
-                        DstReg = op.DstReg,
-                        OutSlot = op.OutSlot,
-                        Pad = 0,
-                        Key = keyHandle,
-                        Target = op.Target,
-                        ThisOrVal = op.ThisOrVal,
-                        Arg0 = op.Arg0,
-                        Arg1 = op.Arg1,
-                        Arg2 = op.Arg2,
-                        Arg3 = op.Arg3,
-                    };
-                }
-                RequireOk(Native.PlanPrepare(Id, (IntPtr)ptr, (nuint)ops.Length, flags, out var rawPlan));
-                return new PreparedPlan(this, rawPlan);
-            }
-            finally
-            {
-                if (heapPtr != null)
-                {
-                    NativeMemory.Free(heapPtr);
-                }
-            }
-        }
-    }
-
     public T WithTurn<T>(Func<TurnScope, T> action)
     {
         ArgumentNullException.ThrowIfNull(action);

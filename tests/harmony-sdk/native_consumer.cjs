@@ -472,6 +472,17 @@ try {
       expectStatus(() => scope.setKeyNumber(o, foreignKey, 1), Status.INVALID_ARGUMENT, 'setKeyNumber rejects key from another engine')
       expectStatus(() => scope.callKey(scope.global(), foreignKey), Status.INVALID_ARGUMENT, 'callKey rejects key from another engine')
     })
+    native.withTurn(turnEngine, scopeA => {
+      native.withTurn(foreignKeyEngine, scopeB => {
+        const objA = scopeA.newObject()
+        const objB = scopeB.newObject()
+        scopeA.setKeyNumber(objA, kX, 11)
+        scopeB.setKeyNumber(objB, foreignKey, 22)
+        expectStatus(() => scopeB.toNumber(objA), Status.INVALID_ARGUMENT, 'toNumber rejects TurnSlot from another engine')
+        expectStatus(() => scopeB.getKey(objA, foreignKey), Status.INVALID_ARGUMENT, 'getKey rejects TurnSlot from another engine')
+        expectStatus(() => scopeA.getKey(objB, kX), Status.INVALID_ARGUMENT, 'foreign scope getKey rejects TurnSlot from another engine')
+      })
+    })
     expectStatus(() => native.releaseKey(turnEngine, foreignKey), Status.INVALID_ARGUMENT, 'releaseKey rejects key from another engine')
     native.withTurn(foreignKeyEngine, scope => {
       const fo = scope.newObject()
@@ -487,25 +498,16 @@ try {
     const o = scope.newObject()
     expectStatus(() => scope.getKey(o, kX), Status.STALE_VALUE, 'released PropertyKey rejected as stale')
   })
-  const kXPlan = native.createKey(turnEngine, 'x')
-  const touchPlan = native.preparePlan(turnEngine, [
-    { opcode: 1, dstReg: 0 },
-    { opcode: 4, key: kXPlan, target: { reg: 0 }, thisOrVal: 0 },
-    { opcode: 4, key: kY, target: { reg: 0 }, thisOrVal: { paramF64: 0 } },
-    { opcode: 4, key: kOk, target: { reg: 0 }, thisOrVal: true },
-    { opcode: 8, argc: 1, key: kAddTouch, target: { paramLocal: 0 }, args: [{ reg: 0 }] },
-  ])
-  try {
-    native.withTurn(turnEngine, scope => {
-      const g = scope.global()
-      expect(scope.execPlanNumber(touchPlan, [g], new Float64Array([19])) === 20, 'PreparedPlan execPlanNumber returns 20')
-      const cols = new Float64Array([10, 20, 30])
-      expect(scope.execPlanManyNumber(touchPlan, [g], cols, 3, 1) === 31, 'PreparedPlan execPlanManyNumber returns 31')
-    })
-  } finally {
-    native.destroyPlan(turnEngine, touchPlan)
-    native.releaseKey(turnEngine, kXPlan)
-  }
+  const kXRecord = native.createKey(turnEngine, 'x')
+  native.withTurn(turnEngine, scope => {
+    const g = scope.global()
+    const recordFn = scope.evaluate('(function(p) { return p.x + p.y + (p.ok ? 1 : 0); })')
+    expect(scope.recordCallNumber(recordFn, g, [kXRecord, kY, kOk], [10, 9, 1]) === 20, 'recordCallNumber returns 20')
+    const rows = new Float64Array([10, 0, 0, 20, 10, 1, 30, 1, 0])
+    expect(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], rows, 3, 3) === 31, 'recordCallManyNumber Float64Array returns 31')
+    expect(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], [10, 0, 0, 20, 10, 1, 30, 1, 0], 3, 3) === 31, 'recordCallManyNumber array returns 31')
+  })
+  native.releaseKey(turnEngine, kXRecord)
   native.close(turnEngine)
   expectStatus(() => escapedScope.global(), Status.INSTANCE_NOT_FOUND, 'escaped TurnScope after close reports InstanceNotFound')
 

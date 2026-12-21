@@ -60,13 +60,12 @@ struct Engine {
     uint32_t active_turn_gen = 0;
     size_t active_turn_base = 0;
     size_t active_marks_base = 0;
-    int32_t active_global_slot = 0;
+    int64_t active_global_slot = 0;
+    uint32_t turn_slot_token = 0;
     std::vector<TurnSlotEntry> turn_slots;
     std::vector<std::pair<jsbay_scope_mark_t, size_t>> turn_marks;
     std::vector<jsbay_key_t> turn_keys;
     uint32_t turn_key_token = 0;
-    std::vector<jsbay_plan_t> turn_plans;
-    uint32_t turn_plan_token = 0;
     napi_ref turn_scope_ref = nullptr;
     TurnScopeHandle *turn_scope_handle = nullptr;
 };
@@ -205,7 +204,6 @@ static void trackOwnedValue(Value *v) {
 static void clearLoop(Engine *engine);
 static void releaseTurnScopeResources(Engine *engine, bool can_delete_ref);
 static void releaseTurnKeys(Engine *engine);
-static void releaseTurnPlans(Engine *engine);
 static void envCleanup(void *data);
 static void submissionDispatch(napi_env env, napi_value, void *, void *data) {
     auto *record = static_cast<SubmissionRecord *>(data);
@@ -881,7 +879,6 @@ static void envCleanup(void *data) {
         if (!engine->closed) {
             engine->closed = true;
             releaseTurnScopeResources(engine, false);
-            releaseTurnPlans(engine);
             releaseTurnKeys(engine);
             detachSubmissions(engine, napi_tsfn_abort);
             jsbay_engine_destroy(engine->id);
@@ -1321,7 +1318,6 @@ static napi_value closeEngine(napi_env env, napi_callback_info info) {
     e->owned_value_peak.store(0, std::memory_order_release);
     e->abandoned_value_count.store(0, std::memory_order_release);
     releaseTurnScopeResources(e, true);
-    releaseTurnPlans(e);
     releaseTurnKeys(e);
     jsbay_engine_destroy(e->id);
     detachSubmissions(e, napi_tsfn_release);
@@ -2371,8 +2367,6 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"withTurn", 0, withTurn, 0, 0, 0, napi_default, 0},
         {"createKey", 0, createKey, 0, 0, 0, napi_default, 0},
         {"releaseKey", 0, releaseKey, 0, 0, 0, napi_default, 0},
-        {"preparePlan", 0, preparePlan, 0, 0, 0, napi_default, 0},
-        {"destroyPlan", 0, destroyPlan, 0, 0, 0, napi_default, 0},
         {"bindLocal", 0, bindLocal, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(p) / sizeof(p[0]), p);
     return exports;

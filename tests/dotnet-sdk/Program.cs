@@ -69,25 +69,19 @@ using (var engine = new Engine(41001))
         TurnScope.Number((TurnScope.TryAsNumber(args[0], out var a) ? a : scope.ToNumber(args[0])) +
                          (TurnScope.TryAsNumber(args[1], out var b) ? b : scope.ToNumber(args[1]))));
     using var planXKey = engine.CreateKey("x");
-    using var planFnKey = engine.CreateKey("turnAdd");
-    BatchOp[] ops =
-    [
-        new BatchOp(TurnScope.BatchOpNewObject, DstReg: 0),
-        new BatchOp(TurnScope.BatchOpSetKey, RegMask: TurnScope.BatchRegTarget, Key: planXKey, Target: 0, ThisOrVal: TurnScope.BatchParamF64(0)),
-        new BatchOp(TurnScope.BatchOpGetKey, RegMask: TurnScope.BatchRegTarget, DstReg: 1, Key: planXKey, Target: 0),
-        new BatchOp(TurnScope.BatchOpCallKey, Argc: 2, RegMask: TurnScope.BatchRegArg0, Key: planFnKey, Target: TurnScope.BatchParamLocal(0), Arg0: 1, Arg1: TurnScope.BatchParamF64(1)),
-    ];
-    using var plan = engine.PreparePlan(ops);
+    using var planYKey = engine.CreateKey("y");
     TurnScope? escapedTurn = null;
     engine.WithTurn(scope =>
     {
         escapedTurn = scope;
+        _ = scope.Evaluate("globalThis.csRecordSum = function(o) { return o.x + o.y; };", "rec.js");
         var g = scope.Global();
-        ReadOnlySpan<ulong> locals = [g];
+        var recFn = scope.Get(g, "csRecordSum");
+        ReadOnlySpan<PropertyKey> keys = [planXKey, planYKey];
         ReadOnlySpan<double> f64 = [19.0, 23.0];
-        Check.Equal(42d, scope.ExecPlanNumber(plan, locals, f64), "PreparedPlan execPlanNumber");
+        Check.Equal(42d, scope.RecordCallNumber(recFn, TurnScope.Undefined, keys, f64, sloppyThis: true), "RecordCallNumber");
         ReadOnlySpan<double> rows = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        Check.Equal(11d, scope.ExecPlanManyNumber(plan, locals, rows, 3, 2), "PreparedPlan execPlanManyNumber");
+        Check.Equal(11d, scope.RecordCallManyNumber(recFn, TurnScope.Undefined, keys, rows, 3, 2, sloppyThis: true), "RecordCallManyNumber");
     });
     engine.WithTurn(scope =>
     {
