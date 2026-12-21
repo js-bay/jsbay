@@ -108,9 +108,9 @@ fn createAndroidDirPath(path: []const u8) bool {
     return std.c.mkdir(owned, 0o777) == 0 or std.c.errno(-1) == .EXIST;
 }
 
-pub fn delete(io: std.Io, path: []const u8) void {
+pub fn delete(io: std.Io, allocator: std.mem.Allocator, path: []const u8) void {
     if (builtin.os.tag == .windows) {
-        deleteWindows(std.heap.c_allocator, path);
+        deleteWindows(allocator, path);
         return;
     }
     std.Io.Dir.cwd().deleteFile(io, path) catch {};

@@ -1129,7 +1129,11 @@ static bool bytes(napi_env env, napi_value input, const uint8_t **data, size_t *
         size_t width =
             type == napi_int8_array || type == napi_uint8_array || type == napi_uint8_clamped_array
                 ? 1
-            : type == napi_int16_array || type == napi_uint16_array ? 2
+            : type == napi_int16_array || type == napi_uint16_array
+#ifdef NODE_API_HAS_FLOAT16_ARRAY
+                    || type == napi_float16_array
+#endif
+                ? 2
             : type == napi_int32_array || type == napi_uint32_array || type == napi_float32_array
                 ? 4
             : type == napi_float64_array || type == napi_bigint64_array ||

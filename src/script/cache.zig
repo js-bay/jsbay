@@ -152,5 +152,5 @@ pub fn writeBytes(path: []const u8, bytes: []const u8) void {
 }
 
 pub fn deleteFile(path: []const u8) void {
-    bytecode_cache.delete(io.get(), path);
+    bytecode_cache.delete(io.get(), std.heap.c_allocator, path);
 }

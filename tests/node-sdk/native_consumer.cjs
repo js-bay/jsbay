@@ -33,7 +33,11 @@ async function main() {
     await assert.rejects(engine.postScript(source))
   }
   assert.throws(() => engine.evaluate(Buffer.from('40+2\0@')))
-  for (const Type of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]) {
+  for (const Type of [
+    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+    ...(typeof Float16Array === 'function' ? [Float16Array] : []),
+    Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+  ]) {
     const padded = new Uint8Array(24).fill(255)
     padded.set(Buffer.from('40+2    '), 8)
     const source = new Type(padded.buffer, 8, 8 / Type.BYTES_PER_ELEMENT)
