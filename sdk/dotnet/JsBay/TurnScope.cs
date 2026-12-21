@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -65,6 +66,7 @@ public sealed class TurnScope
     internal void Invalidate() => rawScope = 0;
 
     public static ulong Bool(bool value) => value ? True : False;
+    [SuppressMessage("Naming", "CA1720", Justification = "Matches the 32-bit integer slot constructor represented by the public API.")]
     public static ulong Int32(int value) => IntTag | unchecked((uint)value);
 
     public static ulong Number(double value)
@@ -73,11 +75,12 @@ public sealed class TurnScope
         {
             return QuietNaN;
         }
-        if (BitConverter.DoubleToUInt64Bits(value) == 0UL)
+        var bits = BitConverter.DoubleToUInt64Bits(value);
+        if (bits == 0UL)
         {
             return IntTag;
         }
-        if (value >= int.MinValue && value <= int.MaxValue && Math.Truncate(value) == value)
+        if (value != 0.0 && value >= int.MinValue && value <= int.MaxValue && Math.Truncate(value) == value)
         {
             var intVal = (int)value;
             if (intVal == value)
@@ -85,7 +88,7 @@ public sealed class TurnScope
                 return Int32(intVal);
             }
         }
-        return BitConverter.DoubleToUInt64Bits(value);
+        return bits;
     }
 
     public static bool TryAsNumber(ulong value, out double number)

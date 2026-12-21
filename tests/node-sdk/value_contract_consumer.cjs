@@ -196,6 +196,7 @@ try {
   const kY = turnEngine.createKey('y')
   const kOk = turnEngine.createKey('ok')
   const kSum = turnEngine.createKey('sum')
+  const kAddTouch = turnEngine.createKey('addTouch')
   turnEngine.evaluate('globalThis.addTouch = function(e) { return e.x + e.y + (e.ok ? 1 : 0); }; void 0')
   turnEngine.bindLocal('localInc', (scope, _self, nSlot) => {
     const val = scope.toNumber(nSlot)
@@ -222,7 +223,6 @@ try {
     const reused = scope.newObject()
     assert.notEqual(reused, tmp)
     assert.throws(() => scope.getKey(tmp, kX), error => error && error.status === 5)
-    const kAddTouch = turnEngine.createKey('addTouch')
     const callKeySum = scope.callKey(g, kAddTouch, obj)
     assert.equal(scope.toNumber(callKeySum), 21)
     const addTouch = scope.get(g, 'addTouch')
@@ -238,7 +238,35 @@ try {
   assert.throws(() => escapedScope.global(), error => error && error.status === 5)
   turnEngine.withTurn(scope => {
     assert.throws(() => scope.getKey(escapedSlot, kX), error => error && error.status === 5)
+    assert.ok(Object.is(scope.toNumber(scope.number(-0)), -0), 'scope.number preserves -0')
+    const markBeforeGlobal = scope.mark()
+    const g1 = scope.global()
+    assert.equal(scope.global(), g1)
+    scope.rewind(markBeforeGlobal)
+    const g2 = scope.global()
+    assert.notEqual(g2, g1)
+    assert.equal(scope.toNumber(scope.callKey(g2, kAddTouch, scope.evaluate('({ x: 3, y: 4, ok: false })'))), 7)
   })
+  const foreignKeyEngine = addon.Engine.create()
+  try {
+    const foreignKey = foreignKeyEngine.createKey('x')
+    turnEngine.withTurn(scope => {
+      const o = scope.newObject()
+      assert.throws(() => scope.getKey(o, foreignKey), error => error && [2, 5].includes(error.status))
+      assert.throws(() => scope.setKey(o, foreignKey, scope.number(1)), error => error && [2, 5].includes(error.status))
+      assert.throws(() => scope.setKeyNumber(o, foreignKey, 1), error => error && [2, 5].includes(error.status))
+      assert.throws(() => scope.callKey(scope.global(), foreignKey), error => error && [2, 5].includes(error.status))
+    })
+    assert.throws(() => turnEngine.releaseKey(foreignKey), error => error && [2, 5].includes(error.status))
+    foreignKeyEngine.withTurn(scope => {
+      const fo = scope.newObject()
+      scope.setKeyNumber(fo, foreignKey, 99)
+      assert.equal(scope.toNumber(scope.getKey(fo, foreignKey)), 99)
+    })
+    foreignKeyEngine.releaseKey(foreignKey)
+  } finally {
+    foreignKeyEngine.close()
+  }
   turnEngine.releaseKey(kX)
   turnEngine.withTurn(scope => {
     const o = scope.newObject()

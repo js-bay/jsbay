@@ -861,6 +861,15 @@ private fun runKotlinDedicatedThreadParityTests() {
                             scope.setKey(obj, sumKey, scope.evaluate("sumLocal(10, 20, 12)", "turn.js"))
                             check(scope.hasKey(obj, sumKey)) { "Kotlin TurnScope hasKey" }
                             check(scope.numberValue(scope.getKey(obj, sumKey)) == 42.0) { "Kotlin TurnScope getKey" }
+                            val negZeroBits = java.lang.Double.doubleToRawLongBits(-0.0)
+                            val negZeroLocal = TurnScope.number(-0.0)
+                            check(
+                                java.lang.Double.doubleToRawLongBits(
+                                    TurnScope.asNumber(negZeroLocal),
+                                ) == negZeroBits,
+                            ) {
+                                "Kotlin TurnScope negative zero sign"
+                            }
                             scope.rewind(mark)
                             val fresh = scope.newObject()
                             scope.setKey(fresh, sumKey, TurnScope.int32(42))

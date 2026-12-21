@@ -210,15 +210,45 @@ static inline bool resolveTurnSlot(Engine *engine, napi_env env, napi_value inpu
     return true;
 }
 
-static inline bool resolveTurnKey(Engine *engine, napi_env env, napi_value input,
-                                  jsbay_key_t *out) {
-    int32_t raw = -1;
-    if (napi_get_value_int32(env, input, &raw) != napi_ok || raw < 0 ||
-        static_cast<size_t>(raw) >= engine->turn_keys.size()) {
-        throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+static inline uint32_t allocTurnKeyToken() {
+    static std::atomic<uint32_t> next_token{1};
+    uint32_t token = next_token.fetch_add(1, std::memory_order_relaxed) & 0x01FFFFFFU;
+    if (token == 0) {
+        token = next_token.fetch_add(1, std::memory_order_relaxed) & 0x01FFFFFFU;
+        if (token == 0)
+            token = 1;
+    }
+    return token;
+}
+
+static inline bool decodeTurnKey(Engine *engine, napi_env env, napi_value input, size_t *out_idx,
+                                 jsbay_status_t *out_status) {
+    double raw = -1.0;
+    if (napi_get_value_double(env, input, &raw) != napi_ok || !std::isfinite(raw) || raw < 0.0 ||
+        raw > 9007199254740991.0 || std::floor(raw) != raw) {
+        *out_status = JSBAY_INVALID_ARGUMENT;
         return false;
     }
-    const jsbay_key_t key = engine->turn_keys[static_cast<size_t>(raw)];
+    const uint64_t packed = static_cast<uint64_t>(raw);
+    const uint32_t token = static_cast<uint32_t>(packed >> 28);
+    const size_t idx = static_cast<size_t>(packed & 0x0FFFFFFFULL);
+    if (token == 0 || token != engine->turn_key_token || idx >= engine->turn_keys.size()) {
+        *out_status = JSBAY_INVALID_ARGUMENT;
+        return false;
+    }
+    *out_idx = idx;
+    return true;
+}
+
+static inline bool resolveTurnKey(Engine *engine, napi_env env, napi_value input,
+                                  jsbay_key_t *out) {
+    size_t idx = 0;
+    jsbay_status_t st = JSBAY_OK;
+    if (!decodeTurnKey(engine, env, input, &idx, &st)) {
+        throwTurnStatus(env, st);
+        return false;
+    }
+    const jsbay_key_t key = engine->turn_keys[idx];
     if (!key) {
         throwTurnStatus(env, JSBAY_STALE_VALUE);
         return false;
@@ -1055,6 +1085,11 @@ static napi_value turnScopeRewind(napi_env env, napi_callback_info info) {
     if (st != JSBAY_OK)
         return throwTurnStatus(env, st);
     if (entry.second < engine->turn_slots.size()) {
+        if (engine->active_global_slot != 0) {
+            const size_t global_idx = static_cast<uint32_t>(engine->active_global_slot) & 0xFFFFU;
+            if (global_idx >= entry.second)
+                engine->active_global_slot = 0;
+        }
         engine->turn_slots.resize(entry.second);
         engine->active_turn_gen = allocTurnGen(engine);
     }
@@ -1230,10 +1265,18 @@ static napi_value createKey(napi_env env, napi_callback_info info) {
     const jsbay_status_t st = jsbay_key_create(engine->id, name.utf8(), &key);
     if (st != JSBAY_OK)
         return throwStatus(env, st);
-    const int32_t idx = static_cast<int32_t>(engine->turn_keys.size());
+    const size_t idx = engine->turn_keys.size();
+    if (idx > 0x0FFFFFFFULL) {
+        (void)jsbay_key_release(key);
+        return throwStatus(env, JSBAY_OUT_OF_MEMORY);
+    }
+    if (engine->turn_key_token == 0)
+        engine->turn_key_token = allocTurnKeyToken();
     engine->turn_keys.push_back(key);
+    const uint64_t packed =
+        (static_cast<uint64_t>(engine->turn_key_token) << 28) | static_cast<uint64_t>(idx);
     napi_value out = nullptr;
-    napi_create_int32(env, idx, &out);
+    napi_create_double(env, static_cast<double>(packed), &out);
     return out;
 }
 
@@ -1243,11 +1286,10 @@ static napi_value releaseKey(napi_env env, napi_callback_info info) {
     Engine *engine = engineWithArgs(env, info, &count, args, 1);
     if (!engine)
         return nullptr;
-    int32_t raw = -1;
-    if (count < 1 || napi_get_value_int32(env, args[0], &raw) != napi_ok || raw < 0 ||
-        static_cast<size_t>(raw) >= engine->turn_keys.size())
-        return throwStatus(env, JSBAY_INVALID_ARGUMENT);
-    const size_t idx = static_cast<size_t>(raw);
+    size_t idx = 0;
+    jsbay_status_t decode_st = JSBAY_OK;
+    if (count < 1 || !decodeTurnKey(engine, env, args[0], &idx, &decode_st))
+        return throwStatus(env, count < 1 ? JSBAY_INVALID_ARGUMENT : decode_st);
     if (engine->turn_keys[idx]) {
         const jsbay_status_t st = jsbay_key_release(engine->turn_keys[idx]);
         engine->turn_keys[idx] = 0;

@@ -55,6 +55,11 @@ using (var engine = new Engine(41001))
 
     using var result = engine.Evaluate("6 * 7", "consumer.js");
     Check.Equal(42d, result.Number(), "evaluate result");
+    var negZeroLocal = TurnScope.Number(-0.0d);
+    Check.Equal(true, TurnScope.TryAsNumber(negZeroLocal, out var negZeroDecoded), "negative zero decodes as number");
+    Check.Equal(BitConverter.DoubleToInt64Bits(-0.0d), BitConverter.DoubleToInt64Bits(negZeroDecoded), "TurnScope negative zero preserves sign");
+    using var negZeroValue = engine.Number(-0.0d);
+    Check.Equal(BitConverter.DoubleToInt64Bits(-0.0d), BitConverter.DoubleToInt64Bits(negZeroValue.Number()), "Engine.Number negative zero preserves sign");
     using var symbolKind = engine.Evaluate("Symbol('kind')", "symbol-kind.js");
     Check.Equal(ValueKind.Symbol, symbolKind.Kind(), "symbol kind");
     using var bigIntKind = engine.Evaluate("1n", "bigint-kind.js");

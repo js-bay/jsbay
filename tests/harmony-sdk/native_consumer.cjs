@@ -453,7 +453,35 @@ try {
   expectStatus(() => escapedScope.global(), Status.STALE_VALUE, 'escaped TurnScope rejected outside turn')
   native.withTurn(turnEngine, scope => {
     expectStatus(() => scope.getKey(escapedSlot, kX), Status.STALE_VALUE, 'slot from prior turn rejected as stale')
+    expect(Object.is(scope.toNumber(scope.number(-0)), -0), 'scope.number preserves -0')
+    const markBeforeGlobal = scope.mark()
+    const g1 = scope.global()
+    expect(scope.global() === g1, 'cached global slot reused within mark')
+    scope.rewind(markBeforeGlobal)
+    const g2 = scope.global()
+    expect(g2 !== g1, 'rewind past cached global slot invalidates active_global_slot')
+    expect(scope.toNumber(scope.callKey(g2, kAddTouch, scope.evaluate('({ x: 3, y: 4, ok: false })'))) === 7, 'global slot after rewind works')
   })
+  const foreignKeyEngine = native.create(1008)
+  try {
+    const foreignKey = native.createKey(foreignKeyEngine, 'x')
+    native.withTurn(turnEngine, scope => {
+      const o = scope.newObject()
+      expectStatus(() => scope.getKey(o, foreignKey), Status.INVALID_ARGUMENT, 'getKey rejects key from another engine')
+      expectStatus(() => scope.setKey(o, foreignKey, scope.number(1)), Status.INVALID_ARGUMENT, 'setKey rejects key from another engine')
+      expectStatus(() => scope.setKeyNumber(o, foreignKey, 1), Status.INVALID_ARGUMENT, 'setKeyNumber rejects key from another engine')
+      expectStatus(() => scope.callKey(scope.global(), foreignKey), Status.INVALID_ARGUMENT, 'callKey rejects key from another engine')
+    })
+    expectStatus(() => native.releaseKey(turnEngine, foreignKey), Status.INVALID_ARGUMENT, 'releaseKey rejects key from another engine')
+    native.withTurn(foreignKeyEngine, scope => {
+      const fo = scope.newObject()
+      scope.setKeyNumber(fo, foreignKey, 99)
+      expect(scope.toNumber(scope.getKey(fo, foreignKey)) === 99, 'foreignKey still usable on owning engine')
+    })
+    native.releaseKey(foreignKeyEngine, foreignKey)
+  } finally {
+    native.close(foreignKeyEngine)
+  }
   native.releaseKey(turnEngine, kX)
   native.withTurn(turnEngine, scope => {
     const o = scope.newObject()

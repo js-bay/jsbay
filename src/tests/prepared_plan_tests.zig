@@ -293,3 +293,149 @@ test "c_api: local_record_call_f64, call_many_f64, and differential batch vs pre
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Runner.run, &r));
     try std.testing.expect(r.ok);
 }
+
+test "c_api: prepared_plan cleans up retained keys and compiled buffers on validation and OOM failure" {
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+
+    var kx: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("x"), &kx));
+    defer _ = c_api.jsbay_key_release(kx);
+
+    const BatchOp = local_scope.BatchOp;
+    const bad_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0 },
+        .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET, .key = kx, .target = 0, .this_or_val = paramF64(0) },
+        .{ .opcode = BatchOp.OP_CALL, .target = 0, .this_or_val = 0xFFFA_0000_0000_0000 },
+    };
+    try std.testing.expectError(error.InvalidArgument, prepared_plan.prepareWithAllocator(std.testing.allocator, id, &bad_ops, 0));
+
+    const ok_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0 },
+        .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET, .key = kx, .target = 0, .this_or_val = paramF64(0) },
+    };
+    var fail_idx: usize = 0;
+    while (fail_idx < 4) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        try std.testing.expectError(error.OutOfMemory, prepared_plan.prepareWithAllocator(failing.allocator(), id, &ok_ops, 0));
+    }
+
+    // Also exercise maxInt(u16) out_slot widening without u16 overflow.
+    const max_slot = std.math.maxInt(u16);
+    const wide_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0, .flags = BatchOp.FLAG_OUT_LOCAL, .out_slot = max_slot },
+    };
+    var wide_plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &wide_ops, wide_ops.len, 0, &wide_plan));
+    defer c_api.jsbay_plan_destroy(wide_plan);
+    try std.testing.expectEqual(@as(u32, @as(u32, max_slot) + 1), wide_plan.?.out_locals_needed);
+
+    const WideProbe = struct {
+        plan: *prepared_plan.Plan,
+        ok: bool = false,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
+            const out_buf = std.testing.allocator.alloc(u64, @as(usize, std.math.maxInt(u16)) + 1) catch return 6;
+            defer std.testing.allocator.free(out_buf);
+            @memset(out_buf, 0);
+            var done: usize = 0;
+            var lex: u64 = 0;
+            if (c_api.jsbay_local_exec_plan(scope, self.plan, null, 0, null, 0, out_buf.ptr, std.math.maxInt(u16), &done, &lex) != API_INVALID_ARGUMENT) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_exec_plan(scope, self.plan, null, 0, null, 0, out_buf.ptr, out_buf.len, &done, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            if (done != 1 or out_buf[std.math.maxInt(u16)] == 0) return API_INVALID_ARGUMENT;
+            self.ok = true;
+            return API_OK;
+        }
+    };
+    var wp = WideProbe{ .plan = wide_plan.? };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, WideProbe.run, &wp));
+    try std.testing.expect(wp.ok);
+}
+
+test "c_api: fused record plan pins fn and receiver across reentrant setter rewind" {
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+
+    var kx: u64 = 0;
+    var ky: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("x"), &kx));
+    defer _ = c_api.jsbay_key_release(kx);
+    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("y"), &ky));
+    defer _ = c_api.jsbay_key_release(ky);
+
+    const RewindState = struct {
+        caller_scope: u64 = 0,
+        caller_mark: u64 = 0,
+        called: bool = false,
+        rewind_rc: c_int = -1,
+        fn onSetter(
+            _: u64,
+            raw: ?*anyopaque,
+            _: u64,
+            _: usize,
+            _: ?[*]const u64,
+            out_val: *u64,
+            _: *u64,
+        ) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
+            self.called = true;
+            self.rewind_rc = c_api.jsbay_scope_rewind(self.caller_scope, self.caller_mark);
+            out_val.* = 0xFFFA_0000_0000_0000;
+            return API_OK;
+        }
+    };
+    var state = RewindState{};
+    var setter_fn: u64 = 0;
+    var bind_exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(id, textArg("__fusedSetterRewind"), RewindState.onSetter, &state, null, &setter_fn, &bind_exc));
+    defer _ = c_api.jsbay_value_release(setter_fn);
+
+    const BatchOp = local_scope.BatchOp;
+    const ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0 },
+        .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET, .key = kx, .target = 0, .this_or_val = paramF64(0) },
+        .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET, .key = ky, .target = 0, .this_or_val = paramF64(1) },
+        .{ .opcode = BatchOp.OP_CALL, .argc = 1, .reg_mask = BatchOp.REG_ARG0, .target = paramLocal(0), .this_or_val = paramLocal(1), .args = .{ 0, 0, 0, 0 } },
+    };
+    var plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &ops, ops.len, 0, &plan));
+    defer c_api.jsbay_plan_destroy(plan);
+    try std.testing.expect(plan.?.fused_record_call);
+
+    const Runner = struct {
+        plan: *prepared_plan.Plan,
+        state: *RewindState,
+        ok: bool = false,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
+            var lex: u64 = 0;
+            var ignored: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, textArg("Object.defineProperty(Object.prototype, 'x', { configurable: true, set(v) { __fusedSetterRewind(); } }); 1"), textArg("proto.js"), null, &ignored, &lex) != API_OK) return API_INVALID_ARGUMENT;
+
+            var mark: u64 = 0;
+            if (c_api.jsbay_scope_mark(scope, &mark) != API_OK) return API_INVALID_ARGUMENT;
+            var fn_l: u64 = 0;
+            var recv_l: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, textArg("(function(o) { return this.bias + o.y; })"), textArg("callee.js"), null, &fn_l, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_evaluate(scope, textArg("({ bias: 100 })"), textArg("recv.js"), null, &recv_l, &lex) != API_OK) return API_INVALID_ARGUMENT;
+
+            self.state.caller_scope = scope;
+            self.state.caller_mark = mark;
+            const lparams = [_]u64{ fn_l, recv_l };
+            const fparams = [_]f64{ 1.0, 23.0 };
+            var out_v: f64 = 0;
+            var completed: usize = 0;
+            if (c_api.jsbay_local_exec_plan_f64(scope, self.plan, &lparams, 2, &fparams, 2, &out_v, &completed, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            if (!self.state.called or self.state.rewind_rc != API_INVALID_ARGUMENT) return API_INVALID_ARGUMENT;
+            if (out_v != 123.0 or completed != 4) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_scope_rewind(scope, mark) != API_OK) return API_INVALID_ARGUMENT;
+            self.ok = true;
+            return API_OK;
+        }
+    };
+    var r = Runner{ .plan = plan.?, .state = &state };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Runner.run, &r));
+    try std.testing.expect(r.ok);
+}

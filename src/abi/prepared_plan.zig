@@ -47,9 +47,9 @@ pub const CompiledOp = struct {
     out_slot: u16,
     key_idx: u16,
     has_key: bool,
-    target: CompiledOperand,
-    this_or_val: CompiledOperand,
-    args: [4]CompiledOperand,
+    target: CompiledOperand = .{},
+    this_or_val: CompiledOperand = .{},
+    args: [4]CompiledOperand = .{ .{}, .{}, .{}, .{} },
 };
 
 pub const PreparedKey = struct {
@@ -71,7 +71,7 @@ pub const Plan = struct {
     keys: []PreparedKey,
     ops: []CompiledOp,
     reg_count: u16,
-    out_locals_needed: u16,
+    out_locals_needed: u32,
     local_param_count: u16,
     f64_param_count: u16,
     fused_record_call: bool,
@@ -179,47 +179,64 @@ fn detectFusedRecordCall(ops: []const CompiledOp) bool {
     return true;
 }
 
-pub fn prepare(instance_id: i32, raw_ops: []const BatchOp, plan_flags: u32, out_plan: *?*Plan) c_int {
-    out_plan.* = null;
-    if (plan_flags != 0 or raw_ops.len == 0) return 2;
-    const inst = instance_map.getInstance(instance_id) orelse return 4;
-    if (!inst.isPrimaryBackend()) return 7;
-    if (inst.isTeardownPendingAtomic()) return 4;
-    const ctx = inst.monoCtx() orelse return 4;
+pub const PrepareError = error{ InvalidArgument, InstanceNotFound, StaleValue, OutOfMemory, Unsupported };
+
+fn statusFromPrepareError(err: PrepareError) c_int {
+    return switch (err) {
+        error.InvalidArgument => 2,
+        error.InstanceNotFound => 4,
+        error.StaleValue => 5,
+        error.OutOfMemory => 6,
+        error.Unsupported => 7,
+    };
+}
+
+pub fn prepareWithAllocator(
+    allocator: std.mem.Allocator,
+    instance_id: i32,
+    raw_ops: []const BatchOp,
+    plan_flags: u32,
+) PrepareError!*Plan {
+    if (plan_flags != 0 or raw_ops.len == 0) return error.InvalidArgument;
+    const inst = instance_map.getInstance(instance_id) orelse return error.InstanceNotFound;
+    if (!inst.isPrimaryBackend()) return error.Unsupported;
+    if (inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
+    const ctx = inst.monoCtx() orelse return error.InstanceNotFound;
     const key_table = property_keys.tableFromOpaque(inst.property_keys);
     const tid: u64 = @intCast(std.Thread.getCurrentId());
 
-    const compiled = inst.allocator.alloc(CompiledOp, raw_ops.len) catch return 6;
-    errdefer inst.allocator.free(compiled);
+    const compiled = allocator.alloc(CompiledOp, raw_ops.len) catch return error.OutOfMemory;
+    errdefer allocator.free(compiled);
 
     var keys_list: std.ArrayList(PreparedKey) = .empty;
-    defer keys_list.deinit(inst.allocator);
+    defer keys_list.deinit(allocator);
     errdefer for (keys_list.items) |pk| freePreparedKey(ctx, pk);
 
     var reg_count: u16 = 0;
-    var out_locals_needed: u16 = 0;
+    var out_locals_needed: u32 = 0;
     var max_local_p: u16 = 0;
     var max_f64_p: u16 = 0;
 
     for (raw_ops, 0..) |op, idx| {
         const allowed_flags: u8 = if (op.opcode == BatchOp.OP_CALL) (BatchOp.FLAG_OUT_LOCAL | BatchOp.FLAG_SLOPPY_THIS) else BatchOp.FLAG_OUT_LOCAL;
-        if ((op.flags & ~allowed_flags) != 0) return 2;
-        if (op.opcode > BatchOp.OP_CALL_KEY) return 2;
-        if ((op.opcode == BatchOp.OP_CALL or op.opcode == BatchOp.OP_CALL_KEY) and op.argc > 4) return 2;
-        if (op.opcode == BatchOp.OP_NOP and (op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) return 2;
-        if ((op.opcode == BatchOp.OP_SET_KEY or op.opcode == BatchOp.OP_SET_INDEX) and (op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) return 2;
+        if ((op.flags & ~allowed_flags) != 0) return error.InvalidArgument;
+        if (op.opcode > BatchOp.OP_CALL_KEY) return error.InvalidArgument;
+        if ((op.opcode == BatchOp.OP_CALL or op.opcode == BatchOp.OP_CALL_KEY) and op.argc > 4) return error.InvalidArgument;
+        if (op.opcode == BatchOp.OP_NOP and (op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) return error.InvalidArgument;
+        if ((op.opcode == BatchOp.OP_SET_KEY or op.opcode == BatchOp.OP_SET_INDEX) and (op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) return error.InvalidArgument;
         if (op.dst_reg != BatchOp.DISCARD_REG) {
-            if (op.dst_reg >= 4096) return 2;
+            if (op.dst_reg >= 4096) return error.InvalidArgument;
             if (op.dst_reg + 1 > reg_count) reg_count = op.dst_reg + 1;
         }
-        if ((op.flags & BatchOp.FLAG_OUT_LOCAL) != 0 and op.out_slot + 1 > out_locals_needed) {
-            out_locals_needed = op.out_slot + 1;
+        if ((op.flags & BatchOp.FLAG_OUT_LOCAL) != 0) {
+            const needed: u32 = @as(u32, op.out_slot) + 1;
+            if (needed > out_locals_needed) out_locals_needed = needed;
         }
 
         var key_idx: u16 = 0;
         var has_key = false;
         if (op.opcode == BatchOp.OP_GET_KEY or op.opcode == BatchOp.OP_SET_KEY or op.opcode == BatchOp.OP_CALL_KEY) {
-            const kt = key_table orelse return 5;
+            const kt = key_table orelse return error.StaleValue;
             var found_idx: ?u16 = null;
             for (keys_list.items, 0..) |pk, ki| {
                 if (pk.raw_handle == op.key) {
@@ -230,13 +247,16 @@ pub fn prepare(instance_id: i32, raw_ops: []const BatchOp, plan_flags: u32, out_
             if (found_idx) |fi| {
                 key_idx = fi;
             } else {
-                const pin = property_keys.pinInTable(kt, op.key) orelse return 5;
+                const pin = property_keys.pinInTable(kt, op.key) orelse return error.StaleValue;
                 defer pin.unpin(ctx);
                 const pk = retainPreparedKey(ctx, pin.backend_key, op.key);
-                key_idx = @intCast(keys_list.items.len);
-                keys_list.append(inst.allocator, pk) catch {
+                key_idx = std.math.cast(u16, keys_list.items.len) orelse {
                     freePreparedKey(ctx, pk);
-                    return 6;
+                    return error.OutOfMemory;
+                };
+                keys_list.append(allocator, pk) catch {
+                    freePreparedKey(ctx, pk);
+                    return error.OutOfMemory;
                 };
             }
             has_key = true;
@@ -251,35 +271,33 @@ pub fn prepare(instance_id: i32, raw_ops: []const BatchOp, plan_flags: u32, out_
             .out_slot = op.out_slot,
             .key_idx = key_idx,
             .has_key = has_key,
-            .target = .{},
-            .this_or_val = .{},
-            .args = .{ .{}, .{}, .{}, .{} },
         };
         if (op.opcode >= BatchOp.OP_GET_KEY) {
-            c_op.target = compileOperand(op.target, (op.reg_mask & BatchOp.REG_TARGET) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return 2;
+            c_op.target = compileOperand(op.target, (op.reg_mask & BatchOp.REG_TARGET) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return error.InvalidArgument;
         }
         if (op.opcode == BatchOp.OP_SET_KEY or op.opcode == BatchOp.OP_SET_INDEX or op.opcode == BatchOp.OP_CALL) {
-            c_op.this_or_val = compileOperand(op.this_or_val, (op.reg_mask & BatchOp.REG_THIS) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return 2;
+            c_op.this_or_val = compileOperand(op.this_or_val, (op.reg_mask & BatchOp.REG_THIS) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return error.InvalidArgument;
         }
         if (op.opcode == BatchOp.OP_CALL or op.opcode == BatchOp.OP_CALL_KEY) {
             var ai: usize = 0;
             while (ai < op.argc) : (ai += 1) {
                 const bit: u8 = @as(u8, 1) << @intCast(2 + ai);
-                c_op.args[ai] = compileOperand(op.args[ai], (op.reg_mask & bit) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return 2;
+                c_op.args[ai] = compileOperand(op.args[ai], (op.reg_mask & bit) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return error.InvalidArgument;
             }
         }
         compiled[idx] = c_op;
     }
 
-    const keys_owned = inst.allocator.dupe(PreparedKey, keys_list.items) catch return 6;
-    errdefer inst.allocator.free(keys_owned);
+    const keys_owned = allocator.dupe(PreparedKey, keys_list.items) catch return error.OutOfMemory;
+    errdefer allocator.free(keys_owned);
 
-    const plan = inst.allocator.create(Plan) catch return 6;
+    const plan = allocator.create(Plan) catch return error.OutOfMemory;
+    errdefer allocator.destroy(plan);
     plan.* = .{
         .instance_id = instance_id,
         .generation = inst.generation,
         .owner_thread_id = tid,
-        .allocator = inst.allocator,
+        .allocator = allocator,
         .inst = inst,
         .ctx = ctx,
         .keys = keys_owned,
@@ -292,19 +310,23 @@ pub fn prepare(instance_id: i32, raw_ops: []const BatchOp, plan_flags: u32, out_
     };
 
     plan_list_mu.lock();
-    defer plan_list_mu.unlock();
     if (inst.isTeardownPendingAtomic() or inst.generation != plan.generation) {
-        releasePlanKeysLocked(plan);
-        inst.allocator.free(keys_owned);
-        inst.allocator.free(compiled);
-        inst.allocator.destroy(plan);
-        return 4;
+        plan_list_mu.unlock();
+        return error.InstanceNotFound;
     }
     const head_ptr: *?*Plan = @ptrCast(@alignCast(&inst.prepared_plans_head));
     plan.next = head_ptr.*;
     if (head_ptr.*) |h| h.prev = plan;
     head_ptr.* = plan;
-    out_plan.* = plan;
+    plan_list_mu.unlock();
+    return plan;
+}
+
+pub fn prepare(instance_id: i32, raw_ops: []const BatchOp, plan_flags: u32, out_plan: *?*Plan) c_int {
+    out_plan.* = null;
+    if (plan_flags != 0 or raw_ops.len == 0) return 2;
+    const inst = instance_map.getInstance(instance_id) orelse return 4;
+    out_plan.* = prepareWithAllocator(inst.allocator, instance_id, raw_ops, plan_flags) catch |err| return statusFromPrepareError(err);
     return 0;
 }
 

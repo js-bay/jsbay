@@ -4,6 +4,7 @@
 #include <node_api.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <stdint.h>
@@ -63,6 +64,7 @@ struct Engine {
     std::vector<TurnSlotEntry> turn_slots;
     std::vector<std::pair<jsbay_scope_mark_t, size_t>> turn_marks;
     std::vector<jsbay_key_t> turn_keys;
+    uint32_t turn_key_token = 0;
     napi_ref turn_scope_ref = nullptr;
     TurnScopeHandle *turn_scope_handle = nullptr;
 };

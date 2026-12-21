@@ -1002,6 +1002,11 @@ int jsbay_objc_sdk_probe(void) {
                 double gotNum = 0;
                 if (!got || ![JSBayTurnScope isNumberLocal:got output:&gotNum] || gotNum != 42)
                     return NO;
+                uint64_t negZero = [JSBayTurnScope numberLocal:-0.0];
+                double negZeroVal = 0.0;
+                if (![JSBayTurnScope isNumberLocal:negZero output:&negZeroVal] ||
+                    !signbit(negZeroVal))
+                    return NO;
                 retainedFromTurn = [scope retainLocal:obj error:turnError];
                 if (!retainedFromTurn)
                     return NO;

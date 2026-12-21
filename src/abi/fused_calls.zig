@@ -84,6 +84,30 @@ fn finishCallF64(
     return 7;
 }
 
+fn resolveFusedOperandPinned(
+    frame: *ph.LocalFrame,
+    opnd: plan_mod.CompiledOperand,
+    lp: []const u64,
+    fp: []const f64,
+) union(enum) { ok: ph.ResolvedOperand, status: c_int } {
+    return switch (opnd.kind) {
+        .param_local => switch (ph.resolveLocalOperandPinned(frame, lp[opnd.index])) {
+            .ok => |v| .{ .ok = v },
+            .stale => .{ .status = 5 },
+            .oom => .{ .status = 6 },
+        },
+        .param_f64, .constant => blk: {
+            var v: ActiveEngine.Value = undefined;
+            var is_obj = false;
+            var needs_free = false;
+            const rc = plan_mod.resolveCompiledOperand(frame, &.{}, opnd, lp, fp, &v, &is_obj, &needs_free);
+            if (rc != 0) break :blk .{ .status = rc };
+            break :blk .{ .ok = .{ .val = v, .is_obj = is_obj, .needs_free = needs_free } };
+        },
+        .reg, .none => .{ .status = 2 },
+    };
+}
+
 pub fn execFusedRecordPlanF64(
     frame: *ph.LocalFrame,
     op_flags: u32,
@@ -96,28 +120,29 @@ pub fn execFusedRecordPlanF64(
 ) c_int {
     const ops = plan.ops;
     const last = &ops[ops.len - 1];
-    var fn_or_target: ActiveEngine.Value = undefined;
-    var target_is_obj = false;
-    var target_free = false;
-    var rc = plan_mod.resolveCompiledOperand(frame, &.{}, last.target, lp, fp, &fn_or_target, &target_is_obj, &target_free);
-    if (rc != 0) return rc;
-    defer if (target_free) ActiveEngine.freeValue(frame.ctx, fn_or_target);
+    // Pin borrowed local operands and frame slots across setter callbacks until finishCallF64 completes.
+    const fn_op = switch (resolveFusedOperandPinned(frame, last.target, lp, fp)) {
+        .ok => |v| v,
+        .status => |st| return st,
+    };
+    defer ph.freeOperand(frame.ctx, fn_op);
 
-    var this_val: ActiveEngine.Value = ph.defaultUndefinedBackendValue(frame.ctx);
-    var this_is_obj = false;
-    var this_free = false;
     const this_is_undef = last.opcode == BatchOp.OP_CALL and last.this_or_val.kind == .constant and last.this_or_val.raw == hyper_value.VAL_UNDEFINED.raw;
-    if (last.opcode == BatchOp.OP_CALL and !this_is_undef) {
-        rc = plan_mod.resolveCompiledOperand(frame, &.{}, last.this_or_val, lp, fp, &this_val, &this_is_obj, &this_free);
-        if (rc != 0) return rc;
-    }
-    defer if (this_free) ActiveEngine.freeValue(frame.ctx, this_val);
+    const this_op: ph.ResolvedOperand = if (last.opcode == BatchOp.OP_CALL and !this_is_undef) switch (resolveFusedOperandPinned(frame, last.this_or_val, lp, fp)) {
+        .ok => |v| v,
+        .status => |st| return st,
+    } else .{ .val = ph.defaultUndefinedBackendValue(frame.ctx) };
+    defer if (last.opcode == BatchOp.OP_CALL and !this_is_undef) ph.freeOperand(frame.ctx, this_op);
 
     var op_exec = switch (ph.OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
         .ok => |v| v,
         .err => |st| return st,
     };
     defer op_exec.abortEarly();
+
+    const prev_batch_pinned = frame.pinned_ceil;
+    if (frame.pinned_ceil < frame.cursor) frame.pinned_ceil = frame.cursor;
+    defer frame.pinned_ceil = @min(prev_batch_pinned, frame.cursor);
 
     const obj = blk: {
         if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -135,7 +160,7 @@ pub fn execFusedRecordPlanF64(
         var val: ActiveEngine.Value = undefined;
         var v_obj = false;
         var v_free = false;
-        rc = plan_mod.resolveCompiledOperand(frame, &.{}, field_op.this_or_val, lp, fp, &val, &v_obj, &v_free);
+        const rc = plan_mod.resolveCompiledOperand(frame, &.{}, field_op.this_or_val, lp, fp, &val, &v_obj, &v_free);
         if (rc != 0) {
             if (out_completed) |c| c.* = step;
             return rc;
@@ -160,7 +185,7 @@ pub fn execFusedRecordPlanF64(
     }
 
     const call_key = if (last.opcode == BatchOp.OP_CALL_KEY) plan.keys[last.key_idx] else null;
-    const status = finishCallF64(frame, &op_exec, fn_or_target, target_is_obj, this_val, this_is_obj, this_is_undef, (last.flags & BatchOp.FLAG_SLOPPY_THIS) != 0, call_key, obj, out_value, out_exception);
+    const status = finishCallF64(frame, &op_exec, fn_op.val, fn_op.is_obj, this_op.val, this_op.is_obj, this_is_undef, (last.flags & BatchOp.FLAG_SLOPPY_THIS) != 0, call_key, obj, out_value, out_exception);
     if (status == 0) {
         if (out_completed) |c| c.* = ops.len;
     } else if (status == 1 or status == 4) {

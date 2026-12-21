@@ -819,6 +819,16 @@ struct SwiftConsumer {
       try turn.set(obj, key: keyScore, to: val)
       let read = try turn.get(obj, key: keyScore)
       guard TurnScope.asNumber(read) == 42 else { fatalError("TurnScope number mismatch") }
+      let negZero = TurnScope.number(-0.0)
+      guard TurnScope.asNumber(negZero)?.bitPattern == (-0.0).bitPattern else {
+        fatalError("TurnScope negative zero sign lost")
+      }
+      let checkNegZeroFn = try turn.evaluate(
+        "(function(v){ return Object.is(v, -0); })", filename: "neg-zero.js")
+      let isNegZero = try turn.call(checkNegZeroFn, negZero)
+      guard try turn.toBool(isNegZero) else {
+        fatalError("TurnScope negative zero lost across VM boundary")
+      }
       retainedLocalObj = try turn.retain(obj)
       try turn.rewind(mark)
     }

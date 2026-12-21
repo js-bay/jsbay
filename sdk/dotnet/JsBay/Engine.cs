@@ -1074,7 +1074,7 @@ public sealed class Engine : IDisposable
         throw new JsBayException(status);
     }
 
-    internal ulong ImportLocal(ulong scope, ulong persistent)
+    internal static ulong ImportLocal(ulong scope, ulong persistent)
     {
         RequireOk(Native.LocalImport(scope, persistent, out var local));
         return local;
@@ -1129,7 +1129,7 @@ public sealed class Engine : IDisposable
                 }
             }
             CheckTurnResult(scope, status, exception);
-            return Array.Empty<byte>();
+            return System.Array.Empty<byte>();
         }
     }
 
@@ -1150,7 +1150,10 @@ public sealed class Engine : IDisposable
 
     private sealed class TurnBox
     {
-        internal Action<ulong> Execute { get; }
+        internal Action<ulong> Execute
+        {
+            get;
+        }
         internal Exception? Failure;
         internal TurnBox(Action<ulong> execute) => Execute = execute;
     }

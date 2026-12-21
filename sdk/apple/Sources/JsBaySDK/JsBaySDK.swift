@@ -1822,7 +1822,7 @@ public final class TurnScope {
   public static func number(_ value: Double) -> UInt64 {
     if value.isNaN { return quietNaN }
     if value.bitPattern == 0 { return intTag }
-    if let exact = Int32(exactly: value), Double(exact) == value { return int32(exact) }
+    if value != 0, let exact = Int32(exactly: value), Double(exact) == value { return int32(exact) }
     return value.bitPattern
   }
   public static func asNumber(_ value: UInt64) -> Double? {
