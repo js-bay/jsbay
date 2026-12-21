@@ -32,4 +32,7 @@ esac
   "$bridge_source" "$archive" -o "$addon"
 if [[ ${HARMONY_SKIP_NATIVE_CONSUMER:-0} != 1 ]]; then
   JSBAY_HARMONY_NODE="$addon" "$node_bin" --expose-gc "$repo_root/tests/harmony-sdk/native_consumer.cjs"
+  if [[ "$bridge_source" == "$repo_root/sdk/harmony/src/main/cpp/jsbay_harmony.cpp" ]]; then
+    JSBAY_NAPI_HOST_DIR="$tmp_root/dataview-base" bash "$repo_root/tests/harmony-sdk/run_dataview_base_consumer.sh"
+  fi
 fi

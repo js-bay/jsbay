@@ -493,6 +493,16 @@ fun runKotlinConsumer() {
             }
         }
         runKotlinObjectOperations(engine)
+        engine.evaluate("40+2".toByteArray(Charsets.UTF_8)).use { check(it.number() == 42.0) }
+        engine.evaluate(byteArrayOf()).use { check(it.kind() == ValueKind.UNDEFINED) }
+        for (invalid in listOf(byteArrayOf(-1), byteArrayOf(-30, -126))) {
+            rejected(Status.INVALID_ARGUMENT, "invalid UTF-8 source") { engine.evaluate(invalid) }
+            check(!engine.postScript(invalid)) { "invalid UTF-8 submission rejected" }
+        }
+        expectJsError("SyntaxError", "NUL must not truncate source") {
+            engine.evaluate("40+2\u0000@".toByteArray(Charsets.UTF_8))
+        }
+
         val dead = Engine(7106)
         val stale = dead.number(9.0)
         dead.close()
@@ -614,7 +624,7 @@ fun runKotlinConsumer() {
             ).use { cold ->
                 engine
                     .evaluate(
-                        "globalThis.kotlinCache=(globalThis.kotlinCache||0)+1;kotlinCache",
+                        "globalThis.kotlinCache=(globalThis.kotlinCache||0)+1;kotlinCache".toByteArray(Charsets.UTF_8),
                         "kotlin-cache.js",
                         cache.absolutePath,
                         "v1",
@@ -624,6 +634,13 @@ fun runKotlinConsumer() {
                         ) { "Kotlin cache single execution" }
                     }
             }
+        engine
+            .evaluate(
+                "globalThis.kotlinCache=(globalThis.kotlinCache||0)+1;kotlinCache",
+                "kotlin-cache.js",
+                cache.absolutePath,
+                "v1",
+            ).use { check(it.number() == 3.0 && engine.lastCacheHit) { "String reuses byte source cache" } }
         val input = byteArrayOf(0, 1, -1, 42)
         engine.arrayBuffer(byteArrayOf()).use { empty ->
             engine.arrayBuffer(input).use { buffer ->
@@ -689,9 +706,11 @@ private fun runKotlinSubmissionOperations() {
         val fence = CountDownLatch(1)
         val sealed = CountDownLatch(1)
         dedicated.runOnOwner { submitted ->
-            check(submitted.postScript("globalThis.__submitted = 40 + 2", "submission-ok.js") { outcomes += it }) {
+            val source = "globalThis.__submitted = 40 + 2".toByteArray(Charsets.UTF_8)
+            check(submitted.postScript(source, "submission-ok.js") { outcomes += it }) {
                 "Kotlin postScript admission"
             }
+            source.fill(0)
             check(submitted.postScript("throw new Error('submission')", "submission-error.js") { outcomes += it }) {
                 "Kotlin exception submission admission"
             }

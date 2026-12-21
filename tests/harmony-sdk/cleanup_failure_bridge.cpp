@@ -2,8 +2,11 @@
 
 static int cleanup_failure_aborts = 0;
 static int cleanup_failure_hooks = 0;
+static bool armed_cleanup_failure = false;
 
-static napi_status rejectCleanupHook(napi_env, napi_cleanup_hook, void *) {
+static napi_status rejectCleanupHook(napi_env env, napi_cleanup_hook hook, void *arg) {
+    if (!armed_cleanup_failure)
+        return napi_add_env_cleanup_hook(env, hook, arg);
     ++cleanup_failure_hooks;
     return napi_generic_failure;
 }
@@ -37,7 +40,10 @@ static napi_status defineWithCleanupProbe(napi_env env, napi_value object, size_
          napi_default, nullptr},
         {"cleanupFailureHookCount", nullptr, cleanupHookCount, nullptr, nullptr, nullptr,
          napi_default, nullptr}};
-    return napi_define_properties(env, object, 2, probes);
+    const auto added = napi_define_properties(env, object, 2, probes);
+    if (added == napi_ok)
+        armed_cleanup_failure = true;
+    return added;
 }
 
 #define napi_add_env_cleanup_hook rejectCleanupHook

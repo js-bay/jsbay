@@ -7,6 +7,7 @@ const addon = require(process.env.JSBAY_NODE_EMBED_ADDON)
 async function main() {
   assert.equal(addon.createCoreEngineBeforeEmbedded(), true)
   const engine = addon.create(701)
+  assert.equal(addon.hostInstanceDataIntact(), true, 'embedded initialization preserves host instance data')
   if (process.env.JSBAY_NODE_BACKEND === 'jsc' && process.platform === 'darwin' && process.arch === 'arm64') {
     engine.setExecutionTimeLimit(100)
     assert.throws(() => engine.evaluate('while (true) {}'))
@@ -92,6 +93,22 @@ async function main() {
     env: process.env,
   })
   assert.equal(cleanup.match(/JSBAY_NODE_EMBED_ENV_DESTROY/g)?.length, 1)
+  const byteEngine = addon.create(707)
+  try {
+    for (const source of [new Uint8Array(0), new DataView(new ArrayBuffer(0))]) {
+      assert.equal(byteEngine.evaluate(source), undefined, 'embedded empty byte source')
+      const value = byteEngine.evaluateValue(source)
+      value.close()
+      assert.equal(await byteEngine.evaluateAsync(source), undefined)
+      assert.equal((await byteEngine.postScript(source)).status, 'completed')
+      const binary = byteEngine.value(source)
+      try { assert.equal(binary.copyBuffer().byteLength, 0) } finally { binary.close() }
+    }
+    assert.equal(byteEngine.evaluate(Buffer.from('40+2')), 42)
+  } finally {
+    await byteEngine.closeAsync()
+  }
+  assert.equal(addon.hostInstanceDataIntact(), true)
 }
 
 main().then(() => console.log('JSBAY_NODE_EMBED_PASS'))

@@ -1,3 +1,4 @@
+type BinarySource = ArrayBuffer | DataView | Int8Array | Uint8Array | Uint8ClampedArray | Int16Array | Uint16Array | Int32Array | Uint32Array | Float32Array | Float64Array | BigInt64Array | BigUint64Array;
 type Raw = object;
 export interface NativeBridge {
   create(id: number): Raw;
@@ -8,8 +9,8 @@ export interface NativeBridge {
   listEngines(): number[];
   snapshotEngine(id: number): object | null;
   close(engine: Raw): void;
-  evaluate(engine: Raw, source: string, filename: string): Raw;
-  evaluate(engine: Raw, source: string, filename: string, cacheDir: string, cacheVersion: string): Raw;
+  evaluate(engine: Raw, source: string | BinarySource, filename: string): Raw;
+  evaluate(engine: Raw, source: string | BinarySource, filename: string, cacheDir: string, cacheVersion: string): Raw;
   bind(engine: Raw, name: string, callback: (thisValue: Raw, ...args: Raw[]) => Raw): Raw;
   bindSync(engine: Raw, name: string, timeoutMs: bigint, starter: (requestId: bigint, thisValue: Raw, args: Raw[]) => void): Raw;
   completeSync(requestId: bigint, outcome: number, kind: number, data: string | ArrayBuffer | object): number;
@@ -52,7 +53,7 @@ export interface NativeBridge {
   toStringValue(value: Raw): string;
   toJsonStringValue(value: Raw): string;
   cacheHit(value: Raw): boolean;
-  postScript(engine: Raw, source: string, filename: string, callback: (outcome: { status: number; error: string }) => void): boolean;
+  postScript(engine: Raw, source: string | BinarySource, filename: string, callback: (outcome: { status: number; error: string }) => void): boolean;
   postFence(engine: Raw, sealShutdown: boolean, callback: (outcome: { status: number; error: string }) => void): boolean;
   requestInterrupt(engine: Raw): boolean;
   cancelEngine(instanceId: number, generation: bigint): boolean;
