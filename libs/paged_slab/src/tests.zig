@@ -205,3 +205,41 @@ test "paged_slab: shrunk-generation fuzzing prevents ABA, double free, and tagge
     TestDir.retireDetachedShard(detached, null, &dc, DestroyCounter.destroy);
     try std.testing.expectEqual(live_expected, dc.count);
 }
+
+test "paged_slab: LIFO free list reuses most recently freed slot and retirement counter tracks retired pages" {
+    TestDir.init(std.testing.allocator);
+    defer TestDir.deinit();
+
+    const shard = TestDir.createShard(std.testing.allocator, 10, .{ .gen = 1, .tid = 1 }).?;
+    const r0 = try shard.allocLive(100, false);
+    const r1 = try shard.allocLive(101, false);
+    const r2 = try shard.allocLive(102, false);
+    try std.testing.expectEqual(@as(u6, 0), r0.offset);
+    try std.testing.expectEqual(@as(u6, 1), r1.offset);
+    try std.testing.expectEqual(@as(u6, 2), r2.offset);
+
+    try std.testing.expect(shard.beginRevokeDeferredStamp(r1) == .reclaim);
+    shard.finishReclaim(r1.page_id, r1.offset);
+    try std.testing.expect(shard.beginRevokeDeferredStamp(r2) == .reclaim);
+    shard.finishReclaim(r2.page_id, r2.offset);
+
+    // LIFO free list pops slot 2 before slot 1.
+    const reuse_a = try shard.allocLive(202, false);
+    const reuse_b = try shard.allocLive(201, false);
+    try std.testing.expectEqual(r2.offset, reuse_a.offset);
+    try std.testing.expectEqual(r1.offset, reuse_b.offset);
+
+    const meta = TestDir.metaForLiveRef(reuse_a) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 1), meta.gen);
+
+    // Retire slot 0 and confirm page retired_count increments accurately.
+    const maxed = TestDir.setSlotGenerationForTesting(r0, TestDir.MAX_GEN) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(shard.beginRevokeDeferredStamp(maxed) == .reclaim);
+    shard.finishReclaim(maxed.page_id, maxed.offset);
+    const page = TestDir.pagePtr(r0.page_id).?;
+    try std.testing.expectEqual(@as(u8, 1), page.retired_count);
+
+    var dc = DestroyCounter{};
+    const detached = TestDir.detachShard(10, shard);
+    TestDir.retireDetachedShard(detached, null, &dc, DestroyCounter.destroy);
+}

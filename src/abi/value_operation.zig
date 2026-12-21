@@ -176,10 +176,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                         @import("local_scope.zig").runWithScopeFrame(inst, state, ctx, inst.allocator, self.callback, self.user_data);
                 }
             };
-            return runUnderFastTurnLease(id, true, as_turn, Action{ .callback = callback, .user_data = user_data });
+            return runUnderFastTurnLease(id, turn_directory.NO_ROUTE, true, as_turn, Action{ .callback = callback, .user_data = user_data });
         }
 
-        pub fn tryRunFastValueRetainRef(id: i32, ref: api_value.HandleRef, out_value: *u64) ?c_int {
+        pub fn tryRunFastValueRetainRef(id: i32, turn_route_id: u16, ref: api_value.HandleRef, out_value: *u64) ?c_int {
             out_value.* = 0;
             if (findFastFrame(id)) |frame| {
                 if (frame.is_packed) return null;
@@ -201,10 +201,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                     return API_OK;
                 }
             };
-            return runUnderFastTurnLease(id, false, false, Action{ .id = id, .ref = ref, .out_value = out_value });
+            return runUnderFastTurnLease(id, turn_route_id, false, false, Action{ .id = id, .ref = ref, .out_value = out_value });
         }
 
-        pub fn tryRunFastValueReleaseRef(id: i32, ref: api_value.HandleRef) ?c_int {
+        pub fn tryRunFastValueReleaseRef(id: i32, turn_route_id: u16, ref: api_value.HandleRef) ?c_int {
             if (ref.tag) return API_STALE_VALUE;
             if (findFastFrame(id)) |frame| {
                 if (frame.is_packed) return null;
@@ -217,12 +217,12 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             }
             if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
             const tid = engine_thread.currentThreadIdFast();
-            const lease = turn_directory.acquireFastTurn(id, tid) orelse return null;
+            const lease = acquireFastTurnPreferred(id, turn_route_id, tid) orelse return null;
             const shard = api_value.shardFromOpaque(lease.inst.value_shard) orelse api_value.shardForInstance(id) orelse {
                 lease.release();
                 return null;
             };
-            switch (api_value.beginRevokeRef(shard, ref.ref)) {
+            switch (api_value.beginRevokeFastRef(shard, ref.ref)) {
                 .not_found => {
                     lease.release();
                     return API_STALE_VALUE;
@@ -244,6 +244,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                             return API_OK;
                         }
                     }
+                    api_value.publishReclaimingRef(shard, ref.ref);
                     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
                         ActiveEngine.freeValue(lease.ctx, item.value.backend);
                         api_value.finishReclaimRef(shard, ref.ref);
@@ -278,10 +279,17 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             }
         }
 
-        inline fn runUnderFastTurnLease(id: i32, comptime push_access_frame: bool, comptime enter_vm_exec: bool, action: anytype) ?c_int {
+        inline fn acquireFastTurnPreferred(id: i32, turn_route_id: u16, tid: u64) ?turn_directory.FastTurnLease {
+            if (turn_route_id != turn_directory.NO_ROUTE) {
+                return turn_directory.acquireFastTurnByRoute(turn_route_id, id, tid);
+            }
+            return turn_directory.acquireFastTurn(id, tid);
+        }
+
+        inline fn runUnderFastTurnLease(id: i32, turn_route_id: u16, comptime push_access_frame: bool, comptime enter_vm_exec: bool, action: anytype) ?c_int {
             if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
             const tid = engine_thread.currentThreadIdFast();
-            const lease = turn_directory.acquireFastTurn(id, tid) orelse return null;
+            const lease = acquireFastTurnPreferred(id, turn_route_id, tid) orelse return null;
 
             if (comptime @import("build_options").inspector) {
                 if (@import("../inspector/root.zig").state.hasPendingAsyncDepthReconciliation()) {

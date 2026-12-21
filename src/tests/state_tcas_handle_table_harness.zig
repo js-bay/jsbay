@@ -173,7 +173,6 @@ pub fn HandleTableModel(comptime Cfg: type) type {
             engine_generation: u64 = 0,
             route_id: u16 = 0,
             free_head: ?SlotAddr = null,
-            free_tail: ?SlotAddr = null,
             live_count: usize = 0,
             pages_used: [max_pages]bool = @splat(false),
         };
@@ -346,7 +345,6 @@ pub fn HandleTableModel(comptime Cfg: type) type {
                 h.update(&.{@intFromBool(sh.active)});
                 h.update(std.mem.asBytes(&sh.live_count));
                 hashSlotAddrOpt(&h, sh.free_head);
-                hashSlotAddrOpt(&h, sh.free_tail);
                 for (sh.pages_used) |used| h.update(&.{@intFromBool(used)});
             }
             for (0..max_pages) |p| {
@@ -513,22 +511,15 @@ pub fn HandleTableModel(comptime Cfg: type) type {
             if (!self.pages[addr.page_id].allocated) return null;
             const next = self.pages[addr.page_id].slots[addr.offset].next_free;
             sh.free_head = next;
-            if (next == null) sh.free_tail = null;
             self.pages[addr.page_id].slots[addr.offset].next_free = null;
             return addr;
         }
 
-        fn pushFreeSlotTail(self: *Self, route_id: u16, addr: SlotAddr) void {
+        fn pushFreeSlotHead(self: *Self, route_id: u16, addr: SlotAddr) void {
             if (!self.pages[addr.page_id].allocated) return;
-            self.pages[addr.page_id].slots[addr.offset].next_free = null;
             const sh = &self.shards[route_id];
-            if (sh.free_tail) |tail| {
-                self.pages[tail.page_id].slots[tail.offset].next_free = addr;
-                sh.free_tail = addr;
-            } else {
-                sh.free_head = addr;
-                sh.free_tail = addr;
-            }
+            self.pages[addr.page_id].slots[addr.offset].next_free = sh.free_head;
+            sh.free_head = addr;
         }
 
         fn allocPage(self: *Self, route_id: u16) bool {
@@ -574,7 +565,13 @@ pub fn HandleTableModel(comptime Cfg: type) type {
                 };
                 meta.stamps[i] = packStamp(.free, false, next_gen);
                 self.cov.saw_free = true;
-                self.pushFreeSlotTail(route_id, .{ .page_id = page_id, .offset = @intCast(i) });
+            }
+            var rev_i: usize = slots_per_page;
+            while (rev_i > 0) {
+                rev_i -= 1;
+                if (self.pages[page_id].slots[rev_i].state == .free) {
+                    self.pushFreeSlotHead(route_id, .{ .page_id = page_id, .offset = @intCast(rev_i) });
+                }
             }
             return true;
         }
@@ -609,7 +606,7 @@ pub fn HandleTableModel(comptime Cfg: type) type {
             slot.next_free = null;
             self.page_metas[addr.page_id].stamps[addr.offset] = packStamp(.free, false, slot.generation);
             self.cov.saw_free = true;
-            self.pushFreeSlotTail(route_id, addr);
+            self.pushFreeSlotHead(route_id, addr);
         }
 
         pub fn noteCreated(self: *Self, inst_idx: u8) bool {
@@ -1352,7 +1349,7 @@ test "state_tcas handle-table: exhaustive dfsKeyed across 2 pages, MAX_GEN=4 ret
     try std.testing.expectEqual(@as(usize, 0), model.sp);
 }
 
-test "state_tcas handle-table: multi-slot 2-page 2-instance dfsKeyed checks FIFO reuse, partial page retirement, and isolation" {
+test "state_tcas handle-table: multi-slot 2-page 2-instance dfsKeyed checks LIFO reuse, partial page retirement, and isolation" {
     const Cfg = struct {
         pub const slots_per_page: usize = 2;
         pub const max_pages: usize = 2;
@@ -1396,9 +1393,9 @@ test "state_tcas handle-table: multi-slot 2-page 2-instance dfsKeyed checks FIFO
 
     try state_tcas.explore.dfsKeyed(ModelAct, u64, &keyed, 200_000, &stats, &visited);
     try liv.finish();
-    try std.testing.expectEqual(@as(usize, 49839), stats.visits);
-    try std.testing.expectEqual(@as(usize, 189927), stats.expansions);
-    try std.testing.expectEqual(@as(usize, 140089), stats.pruned);
+    try std.testing.expectEqual(@as(usize, 53361), stats.visits);
+    try std.testing.expectEqual(@as(usize, 201593), stats.expansions);
+    try std.testing.expectEqual(@as(usize, 148233), stats.pruned);
 
     try std.testing.expect(stats.visits > 500);
     try std.testing.expect(model.cov.saw_page_overflow);
@@ -1420,12 +1417,11 @@ test "state_tcas handle-table: multi-slot 2-page 2-instance dfsKeyed checks FIFO
     try std.testing.expectEqual(@as(u16, 1), decodeHandle(h2, 2).?.page_id);
     try std.testing.expect(retirement_check.cov.saw_page_overflow);
 
-    // Cycle page 0 slot 0 through MAX_GEN=4 until permanently retired while page 0 slot 1 stays usable.
-    try std.testing.expect(retirement_check.release(h0));
-    retirement_check.finishReclaimSlot(0, .{ .page_id = 0, .offset = 0 });
-    // Release h1 so slot (0,1) frees once, then reallocate/retire slot (0,0).
+    // Cycle page 0 slot 0 through MAX_GEN=4 until permanently retired while page 0 slot 1 stays usable (free slot 1 first so LIFO pops slot 0 first).
     try std.testing.expect(retirement_check.release(h1));
     retirement_check.finishReclaimSlot(0, .{ .page_id = 0, .offset = 1 });
+    try std.testing.expect(retirement_check.release(h0));
+    retirement_check.finishReclaimSlot(0, .{ .page_id = 0, .offset = 0 });
 
     // Retire slot (0,0) across generations 2 -> 3 -> 4 -> retired.
     while (retirement_check.pages[0].slots[0].state != .retired) {

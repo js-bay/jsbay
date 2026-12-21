@@ -2186,6 +2186,66 @@ test "c_api: turn_directory reacquires fast-ready slot after evaluate and re-pri
     lease2.release();
 }
 
+test "c_api: dense route turn_directory fast path handles high IDs, ABA, and concurrent destroy drain" {
+    const turn_directory = @import("../runtime/turn_directory.zig");
+    const tid = engine_thread.currentThreadIdFast();
+    const high_ids = [_]i32{ 8191, 8192, 200_000, std.math.maxInt(i32), -77 };
+
+    for (high_ids) |id| {
+        try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+        defer c_api.jsbay_engine_destroy(id);
+
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, FastTurnPrimeProbe.run, null));
+        const lease = turn_directory.acquireFastTurn(id, tid) orelse return error.TestUnexpectedResult;
+        lease.release();
+
+        const handle = try evalLocal(id, "({ value: 123 })");
+        var retained: u64 = 0;
+        try std.testing.expectEqual(API_OK, c_api.jsbay_value_retain(handle, &retained));
+        try std.testing.expectEqual(API_OK, c_api.jsbay_value_release(retained));
+        try std.testing.expectEqual(API_OK, c_api.jsbay_value_release(handle));
+        try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(handle));
+    }
+
+    // Recreate on same high ID must invalidate old route handles and leases cleanly.
+    const aba_id: i32 = 200_000;
+    try std.testing.expect(c_api.jsbay_engine_create(aba_id, null, null));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(aba_id, FastTurnPrimeProbe.run, null));
+    const old_handle = try evalLocal(aba_id, "({ gen: 1 })");
+    c_api.jsbay_engine_destroy(aba_id);
+
+    try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(old_handle));
+
+    try std.testing.expect(c_api.jsbay_engine_create(aba_id, null, null));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(aba_id, FastTurnPrimeProbe.run, null));
+    const fresh_lease = turn_directory.acquireFastTurn(aba_id, tid) orelse return error.TestUnexpectedResult;
+    const new_handle = try evalLocal(aba_id, "({ gen: 2 })");
+    try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(old_handle));
+
+    // Concurrent destroy must wait while a fast turn lease on high ID is active.
+    const DestroyWorker = struct {
+        id: i32,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            self.started.store(true, .release);
+            c_api.jsbay_engine_destroy(self.id);
+            self.finished.store(true, .release);
+        }
+    };
+    var worker = DestroyWorker{ .id = aba_id };
+    const thread = try std.Thread.spawn(.{}, DestroyWorker.run, .{&worker});
+    while (!worker.started.load(.acquire)) std.Thread.yield() catch {};
+    io.sleepMs(2);
+    try std.testing.expect(!worker.finished.load(.acquire));
+
+    fresh_lease.release();
+    thread.join();
+    try std.testing.expect(worker.finished.load(.acquire));
+    try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(new_handle));
+}
+
 const ToJsonSingleEvalProbe = struct {
     obj_hv: u64,
     out_len: usize = 0,

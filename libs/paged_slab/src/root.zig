@@ -143,6 +143,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             tag_mask: u64,
             reserved_mask: u64,
             page_id: u16,
+            retired_count: u8 = 0,
             next_in_shard: ?*Page,
 
             pub inline fn hasTag(self: *const Page, offset: u6) bool {
@@ -287,18 +288,15 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             route_id: u16,
             pages_head: ?*Page = null,
             free_head: u32 = SENTINEL_FREE,
-            free_tail: u32 = SENTINEL_FREE,
             live_count: usize = 0,
 
             fn popFreeSlot(self: *Shard) ?Reservation {
-                if (self.free_head == SENTINEL_FREE) return null;
                 const head_packed = self.free_head;
+                if (head_packed == SENTINEL_FREE) return null;
                 const page_id = unpackPageId(head_packed);
                 const offset = unpackOffset(head_packed);
                 const page = page_ptrs[page_id] orelse return null;
-                const next = page.next_free[offset];
-                self.free_head = next;
-                if (next == SENTINEL_FREE) self.free_tail = SENTINEL_FREE;
+                self.free_head = page.next_free[offset];
                 page.next_free[offset] = SENTINEL_FREE;
                 return .{
                     .page_id = page_id,
@@ -307,18 +305,11 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 };
             }
 
-            pub fn pushFreeSlotTail(self: *Shard, page_id: u16, offset: u6) void {
+            pub fn pushFreeSlotHead(self: *Shard, page_id: u16, offset: u6) void {
                 const page = page_ptrs[page_id] orelse return;
-                page.next_free[offset] = SENTINEL_FREE;
                 const packed_idx = packSlotIdx(page_id, offset);
-                if (self.free_tail != SENTINEL_FREE) {
-                    const tail_page = page_ptrs[unpackPageId(self.free_tail)].?;
-                    tail_page.next_free[unpackOffset(self.free_tail)] = packed_idx;
-                    self.free_tail = packed_idx;
-                } else {
-                    self.free_head = packed_idx;
-                    self.free_tail = packed_idx;
-                }
+                page.next_free[offset] = self.free_head;
+                self.free_head = packed_idx;
             }
 
             fn allocPage(self: *Shard) ReserveError!void {
@@ -341,6 +332,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     .tag_mask = 0,
                     .reserved_mask = 0,
                     .page_id = page_id,
+                    .retired_count = 0,
                     .next_in_shard = self.pages_head,
                 };
                 page_ptrs[page_id] = page;
@@ -353,6 +345,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     if (stampState(prev_stamp) == .retired) {
                         page.states[i] = .retired;
                         page.generations[i] = MAX_GEN;
+                        page.retired_count += 1;
                         continue;
                     }
                     const prev_gen: Gen = @truncate(prev_stamp & GEN_MASK);
@@ -364,10 +357,11 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 meta.route_plus_one.store(@as(u32, self.route_id) + 1, .release);
                 dir_mutex.unlock();
 
-                i = 0;
-                while (i < SLOTS_PER_PAGE) : (i += 1) {
-                    if (page.states[i] == .free) {
-                        self.pushFreeSlotTail(page_id, @intCast(i));
+                var rev_i: usize = SLOTS_PER_PAGE;
+                while (rev_i > 0) {
+                    rev_i -= 1;
+                    if (page.states[rev_i] == .free) {
+                        self.pushFreeSlotHead(page_id, @intCast(rev_i));
                     }
                 }
             }
@@ -461,6 +455,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 const gen = page.generations[offset];
                 if (gen >= MAX_GEN) {
                     page.states[offset] = .retired;
+                    page.retired_count += 1;
                     page_metas[page_id].stamps[offset].store(packStamp(.retired, false, MAX_GEN), .release);
                     return;
                 }
@@ -469,10 +464,28 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 page.generations[offset] = next_gen;
                 page.states[offset] = .free;
                 page_metas[page_id].stamps[offset].store(packStamp(.free, false, next_gen), .release);
-                self.pushFreeSlotTail(page_id, offset);
+                self.pushFreeSlotHead(page_id, offset);
             }
 
             pub fn beginRevoke(self: *Shard, ref: SlotRef) RevokeResult {
+                return beginRevokeImpl(self, ref, true);
+            }
+
+            /// Revoke a live slot while deferring the `.reclaiming` stamp release store for unpinned immediate reclaims so non-final releases publish a single `.free` stamp store on finishReclaim.
+            pub inline fn beginRevokeDeferredStamp(self: *Shard, ref: SlotRef) RevokeResult {
+                return beginRevokeImpl(self, ref, false);
+            }
+
+            pub fn publishReclaimingStamp(_: *Shard, page_id: u16, offset: u6) void {
+                if (page_id >= Config.max_pages) return;
+                const page = page_ptrs[page_id] orelse return;
+                page_metas[page_id].stamps[offset].store(
+                    packStamp(.reclaiming, false, page.generations[offset]),
+                    .release,
+                );
+            }
+
+            inline fn beginRevokeImpl(self: *Shard, ref: SlotRef, comptime store_reclaiming_stamp: bool) RevokeResult {
                 const found = self.lookupLive(ref) orelse return .not_found;
                 const page = found.page;
                 const offset = found.offset;
@@ -489,10 +502,12 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 }
 
                 page.states[offset] = .reclaiming;
-                page_metas[ref.page_id].stamps[offset].store(
-                    packStamp(.reclaiming, false, page.generations[offset]),
-                    .release,
-                );
+                if (store_reclaiming_stamp) {
+                    page_metas[ref.page_id].stamps[offset].store(
+                        packStamp(.reclaiming, false, page.generations[offset]),
+                        .release,
+                    );
+                }
                 return .{ .reclaim = .{ .value = payload, .tag = ref.tag } };
             }
 
@@ -777,6 +792,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                         .free => packStamp(.free, false, gen),
                         .reserved, .live, .revoked, .reclaiming => if (gen >= MAX_GEN) blk: {
                             page.states[i] = .retired;
+                            page.retired_count += 1;
                             break :blk packStamp(.retired, false, MAX_GEN);
                         } else packStamp(.free, false, gen + 1),
                         .retired => packStamp(.retired, false, MAX_GEN),
@@ -796,14 +812,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             dir_mutex.lock();
             cur_page = s.pages_head;
             while (cur_page) |page| {
-                var has_usable = false;
-                var i: usize = 0;
-                while (i < SLOTS_PER_PAGE) : (i += 1) {
-                    if (stampState(page_metas[page.page_id].stamps[i].load(.monotonic)) != .retired) {
-                        has_usable = true;
-                        break;
-                    }
-                }
+                const has_usable = page.retired_count < SLOTS_PER_PAGE;
                 page_metas[page.page_id].route_plus_one.store(0, .seq_cst);
                 page_ptrs[page.page_id] = null;
                 if (has_usable) releasePageIdLocked(page.page_id);
@@ -880,6 +889,29 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (rm.epoch.load(.acquire) != epoch_before) return null;
             if (pm.route_plus_one.load(.acquire) != route_raw) return null;
             return key;
+        }
+
+        /// Resolve only the owning RouteMeta for a live SlotRef without copying metadata outside the route slot.
+        pub inline fn metaForLiveRef(ref: SlotRef) ?RouteMeta {
+            if (!initialized.load(.acquire)) return null;
+            if (ref.page_id >= Config.max_pages) return null;
+
+            const pm = &page_metas[ref.page_id];
+            const wanted = packStamp(.live, ref.tag, ref.generation);
+            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+
+            const route_raw = pm.route_plus_one.load(.acquire);
+            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return null;
+            const rm = &route_metas[route_raw - 1];
+            const epoch_before = rm.epoch.load(.acquire);
+            if ((epoch_before & 1) != 0) return null;
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            const meta = loadMeta(rm);
+
+            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+            if (rm.epoch.load(.acquire) != epoch_before) return null;
+            if (pm.route_plus_one.load(.acquire) != route_raw) return null;
+            return meta;
         }
 
         pub fn routeMeta(key: Key) ?RouteMeta {

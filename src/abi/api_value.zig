@@ -72,6 +72,7 @@ pub const SlotValue = union(enum) {
 
 const ValueRouteMeta = struct {
     instance_id: i32,
+    turn_route_id: u16 = std.math.maxInt(u16),
     engine_generation: u64,
     owner_thread_id: u64,
 };
@@ -128,8 +129,21 @@ pub inline fn decodeHandleRef(raw: u64) ?HandleRef {
     return Codec.decode(raw);
 }
 
+pub const FastRouteInfo = struct {
+    instance_id: i32,
+    turn_route_id: u16,
+};
+
 pub inline fn instanceForRef(ref: Dir.SlotRef) ?i32 {
     return Dir.keyForLiveRef(ref);
+}
+
+pub inline fn fastRouteForRef(ref: Dir.SlotRef) ?FastRouteInfo {
+    const meta = Dir.metaForLiveRef(ref) orelse return null;
+    return .{
+        .instance_id = meta.instance_id,
+        .turn_route_id = meta.turn_route_id,
+    };
 }
 
 /// Ensure the value registry is initialized with the supplied allocator; returns true as a thread-safe no-op if already initialized.
@@ -181,8 +195,14 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
     defer create_mu.unlock();
 
     const alloc = if (maybe_inst) |inst| inst.allocator else return false;
+    const turn_directory = @import("../runtime/turn_directory.zig");
+    const turn_route_id = if (maybe_inst) |inst|
+        turn_directory.ensureRouteForInstance(instance_id, inst.generation) orelse turn_directory.NO_ROUTE
+    else
+        turn_directory.NO_ROUTE;
     const shard = Dir.createShard(alloc, instance_id, .{
         .instance_id = instance_id,
+        .turn_route_id = turn_route_id,
         .engine_generation = eng_gen,
         .owner_thread_id = owner_tid,
     }) orelse return false;
@@ -405,7 +425,7 @@ pub fn putBorrowed(instance_id: i32, value: ActiveEngine.Value) ?u64 {
 pub fn revokeBorrowedOnShard(shard: *ValueShard, value: u64) void {
     const d = Codec.decode(value) orelse return;
     if (!d.tag) return;
-    switch (shard.beginRevoke(d.ref)) {
+    switch (shard.beginRevokeDeferredStamp(d.ref)) {
         .not_found, .deferred => {},
         .reclaim => shard.finishReclaim(d.page_id, d.offset),
     }
@@ -566,6 +586,14 @@ pub inline fn beginRevokeRef(shard: *ValueShard, ref: Dir.SlotRef) RevokeRefResu
     return shard.beginRevoke(ref);
 }
 
+pub inline fn beginRevokeFastRef(shard: *ValueShard, ref: Dir.SlotRef) RevokeRefResult {
+    return shard.beginRevokeDeferredStamp(ref);
+}
+
+pub inline fn publishReclaimingRef(shard: *ValueShard, ref: Dir.SlotRef) void {
+    shard.publishReclaimingStamp(ref.page_id, ref.offset);
+}
+
 pub inline fn finishReclaimRef(shard: *ValueShard, ref: Dir.SlotRef) void {
     shard.finishReclaim(ref.page_id, ref.offset);
 }
@@ -577,11 +605,21 @@ pub inline fn abortReclaimRef(shard: *ValueShard, ref: Dir.SlotRef, item: Dir.Re
 /// Release a public owned SlotRef on an admitted shard, deferring freeValue until active_pins drops to zero.
 pub inline fn releaseRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) bool {
     if (ref.tag) return false;
-    return switch (shard.beginRevoke(ref)) {
+    return switch (shard.beginRevokeDeferredStamp(ref)) {
         .not_found => false,
         .deferred => true,
         .reclaim => |item| blk: {
-            if (item.value == .backend) ActiveEngine.freeValue(ctx, item.value.backend);
+            if (item.value == .backend) {
+                if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                    if (!ActiveEngine.tryFreeNonFinal(item.value.backend)) {
+                        shard.publishReclaimingStamp(ref.page_id, ref.offset);
+                        ActiveEngine.freeValue(ctx, item.value.backend);
+                    }
+                } else {
+                    shard.publishReclaimingStamp(ref.page_id, ref.offset);
+                    ActiveEngine.freeValue(ctx, item.value.backend);
+                }
+            }
             shard.finishReclaim(ref.page_id, ref.offset);
             break :blk true;
         },

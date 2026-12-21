@@ -1582,11 +1582,11 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
         return API_OK;
     }
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
-    const instance_id = api_value.instanceForRef(h.ref) orelse return API_STALE_VALUE;
+    const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
     if (!value_operation.hasAdmissionTestHooks()) {
-        if (value_operation.tryRunFastValueRetainRef(instance_id, h, out_value)) |status| return status;
+        if (value_operation.tryRunFastValueRetainRef(route.instance_id, route.turn_route_id, h, out_value)) |status| return status;
     }
-    var op = switch (beginCleanupApiOp(instance_id)) {
+    var op = switch (beginCleanupApiOp(route.instance_id)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
@@ -1623,11 +1623,11 @@ pub export fn jsbay_value_release(value: u64) c_int {
         return API_STALE_VALUE;
     }
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
-    const instance_id = api_value.instanceForRef(h.ref) orelse return API_STALE_VALUE;
+    const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
     if (!value_operation.hasAdmissionTestHooks()) {
-        if (value_operation.tryRunFastValueReleaseRef(instance_id, h)) |status| return status;
+        if (value_operation.tryRunFastValueReleaseRef(route.instance_id, route.turn_route_id, h)) |status| return status;
     }
-    var op = switch (beginCleanupApiOp(instance_id)) {
+    var op = switch (beginCleanupApiOp(route.instance_id)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
