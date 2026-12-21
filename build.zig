@@ -717,7 +717,31 @@ pub fn build(b: *std.Build) void {
     bench_module.addIncludePath(b.path("include"));
     bench_module.linkLibrary(lib);
     bench_module.addOptions("build_options", build_options);
-    if (qjs_mod) |qjs| bench_module.addImport("qjs", qjs);
+    if (qjs_mod) |qjs| {
+        bench_module.addImport("qjs", qjs);
+        if (backend == .quickjs or backend == .quickjs_ng) {
+            if (qjs_root) |root| {
+                const c_opt: []const u8 = switch (optimize) {
+                    .debug => "-O0",
+                    .safe => "-O2",
+                    .fast, .small => "-O3",
+                };
+                bench_module.addIncludePath(root);
+                if (backend == .quickjs) bench_module.addIncludePath(b.path("src/backend/quickjs"));
+                bench_module.addCSourceFile(.{
+                    .file = b.path("bench/native_qjs_ops.c"),
+                    .flags = &.{
+                        if (backend == .quickjs_ng) "-DJSBAY_QJS_NG=1" else "-DJSBAY_QJS_NG=0",
+                        if (inspector_enabled) "-DJSBAY_INSPECTOR=1" else "-DJSBAY_INSPECTOR=0",
+                        if (heap_snapshot) "-DJSBAY_HEAP_SNAPSHOT=1" else "-DJSBAY_HEAP_SNAPSHOT=0",
+                        "-fwrapv",
+                        "-w",
+                        c_opt,
+                    },
+                });
+            }
+        }
+    }
     if (backend == .escargot) {
         addEscargotSources(b, bench_module, spike_escargot_install, spike_libstdcxx.?, false);
     }

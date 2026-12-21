@@ -28,28 +28,27 @@ else
 
 pub const HostCallbackResult = enum(c_int) { ok = 0 };
 
-// QuickJS inline wrappers compiled into libjsbay.
-extern fn jsbay_qjs_JS_NewString(ctx: ?*qjs.JSContext, str: [*:0]const u8) qjs.JSValue;
-extern fn jsbay_qjs_JS_NewInt32(ctx: ?*qjs.JSContext, val: i32) qjs.JSValue;
-extern fn jsbay_qjs_JS_NewFloat64(ctx: ?*qjs.JSContext, val: f64) qjs.JSValue;
-extern fn jsbay_qjs_JS_NewCFunction(
-    ctx: ?*qjs.JSContext,
-    func: ?*const fn (?*qjs.JSContext, qjs.JSValue, c_int, [*c]qjs.JSValue) callconv(.c) qjs.JSValue,
-    name: [*:0]const u8,
-    length: c_int,
-) qjs.JSValue;
-extern fn jsbay_qjs_JS_DupValue(ctx: ?*qjs.JSContext, val: qjs.JSValue) qjs.JSValue;
-extern fn jsbay_qjs_JS_FreeValue(ctx: ?*qjs.JSContext, val: qjs.JSValue) void;
-extern fn jsbay_qjs_JS_FreeCString(ctx: ?*qjs.JSContext, ptr: ?[*:0]const u8) void;
-extern fn jsbay_qjs_JS_NewArrayBuffer(
-    ctx: ?*qjs.JSContext,
-    buf: [*c]u8,
-    len: usize,
-    max_len: usize,
-    realloc_func: ?*const anyopaque,
-    opaque_ptr: ?*anyopaque,
-    is_shared: c_int,
-) qjs.JSValue;
+// Direct native QuickJS helpers compiled in bench/native_qjs_ops.c with quickjs.h inlines enabled.
+extern fn bench_qjs_reset_host_hits() void;
+extern fn bench_qjs_get_host_hits() usize;
+extern fn bench_qjs_dup_value(ctx: ?*qjs.JSContext, val: qjs.JSValue) qjs.JSValue;
+extern fn bench_qjs_free_value(ctx: ?*qjs.JSContext, val: qjs.JSValue) void;
+extern fn bench_qjs_new_int32(ctx: ?*qjs.JSContext, val: i32) qjs.JSValue;
+extern fn bench_qjs_new_float64(ctx: ?*qjs.JSContext, val: f64) qjs.JSValue;
+extern fn bench_qjs_new_string(ctx: ?*qjs.JSContext, str: [*:0]const u8) qjs.JSValue;
+extern fn bench_qjs_free_cstring(ctx: ?*qjs.JSContext, ptr: ?[*:0]const u8) void;
+extern fn bench_qjs_new_array_buffer_nocopy(ctx: ?*qjs.JSContext, buf: [*c]u8, len: usize) qjs.JSValue;
+extern fn bench_qjs_install_host_fns(ctx: ?*qjs.JSContext) c_int;
+extern fn bench_qjs_value_to_utf8_sum(ctx: ?*qjs.JSContext, val: qjs.JSValue, scratch: [*]u8, scratch_len: usize, out_sum: *u64) c_int;
+extern fn bench_qjs_call_batch(ctx: ?*qjs.JSContext, fn_val: qjs.JSValue, argc: usize, args: ?[*]qjs.JSValue, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_obj_create_batch(ctx: ?*qjs.JSContext, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_prop_get_batch(ctx: ?*qjs.JSContext, obj: qjs.JSValue, key: [*:0]const u8, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_prop_get_atom_batch(ctx: ?*qjs.JSContext, obj: qjs.JSValue, key: [*:0]const u8, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_prop_set_batch(ctx: ?*qjs.JSContext, obj: qjs.JSValue, key: [*:0]const u8, write_val: qjs.JSValue, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_prop_set_atom_batch(ctx: ?*qjs.JSContext, obj: qjs.JSValue, key: [*:0]const u8, write_val: qjs.JSValue, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_retain_release_batch(ctx: ?*qjs.JSContext, obj: qjs.JSValue, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_str_roundtrip_batch(ctx: ?*qjs.JSContext, input: [*]const u8, len: usize, scratch: [*]u8, scratch_len: usize, count: usize, out_checksum: *u64) c_int;
+extern fn bench_qjs_mixed_churn_batch(ctx: ?*qjs.JSContext, cb_fn: qjs.JSValue, payload: [*]const u8, payload_len: usize, scratch: [*]u8, scratch_len: usize, count: usize, out_checksum: *u64) c_int;
 
 fn qjsMkVal(tag: i64) qjs.JSValue {
     return .{ .u = std.mem.zeroes(qjs.JSValueUnion), .tag = tag };
@@ -141,7 +140,7 @@ pub const NativeContext = struct {
             const v = qjs.JS_Eval(self.ctx, source.ptr, source.len, filename.ptr, qjs.JS_EVAL_TYPE_GLOBAL);
             if (qjsIsException(v)) {
                 const exc = qjs.JS_GetException(self.ctx);
-                jsbay_qjs_JS_FreeValue(self.ctx, exc);
+                bench_qjs_free_value(self.ctx, exc);
                 return error.JsException;
             }
             return v;
@@ -161,13 +160,13 @@ pub const NativeContext = struct {
 
     pub fn freeVal(self: *NativeContext, v: NativeVal) void {
         if (comptime is_qjs_family) {
-            jsbay_qjs_JS_FreeValue(self.ctx, v);
+            bench_qjs_free_value(self.ctx, v);
         }
     }
 
     pub fn dupVal(self: *NativeContext, v: NativeVal) NativeVal {
         if (comptime is_qjs_family) {
-            return jsbay_qjs_JS_DupValue(self.ctx, v);
+            return bench_qjs_dup_value(self.ctx, v);
         } else if (comptime is_jsc) {
             jsc.JSValueProtect(self.ctx, v);
             return v;
@@ -178,7 +177,7 @@ pub const NativeContext = struct {
 
     pub fn releaseProtectedVal(self: *NativeContext, v: NativeVal) void {
         if (comptime is_qjs_family) {
-            jsbay_qjs_JS_FreeValue(self.ctx, v);
+            bench_qjs_free_value(self.ctx, v);
         } else if (comptime is_jsc) {
             jsc.JSValueUnprotect(self.ctx, v);
         }
@@ -203,7 +202,7 @@ pub const NativeContext = struct {
 
     pub fn getGlobalProperty(self: *NativeContext, name: [:0]const u8) Error!NativeVal {
         const g = self.getGlobalObject();
-        defer if (comptime is_qjs_family) jsbay_qjs_JS_FreeValue(self.ctx, g);
+        defer if (comptime is_qjs_family) bench_qjs_free_value(self.ctx, g);
         return self.getProperty(g, name);
     }
 
@@ -212,7 +211,7 @@ pub const NativeContext = struct {
             const v = qjs.JS_GetPropertyStr(self.ctx, obj, key.ptr);
             if (qjsIsException(v)) {
                 const exc = qjs.JS_GetException(self.ctx);
-                jsbay_qjs_JS_FreeValue(self.ctx, exc);
+                bench_qjs_free_value(self.ctx, exc);
                 return error.JsException;
             }
             return v;
@@ -230,7 +229,7 @@ pub const NativeContext = struct {
 
     pub fn setProperty(self: *NativeContext, obj: NativeVal, key: [:0]const u8, val: NativeVal) Error!void {
         if (comptime is_qjs_family) {
-            const dup = jsbay_qjs_JS_DupValue(self.ctx, val);
+            const dup = bench_qjs_dup_value(self.ctx, val);
             const rc = qjs.JS_SetPropertyStr(self.ctx, obj, key.ptr, dup);
             if (rc < 0) return error.JsException;
         } else if (comptime is_jsc) {
@@ -259,7 +258,7 @@ pub const NativeContext = struct {
 
     pub fn newNumber(self: *NativeContext, n: f64) NativeVal {
         if (comptime is_qjs_family) {
-            return jsbay_qjs_JS_NewFloat64(self.ctx, n);
+            return bench_qjs_new_float64(self.ctx, n);
         } else if (comptime is_jsc) {
             return jsc.JSValueMakeNumber(self.ctx, n);
         } else {
@@ -269,7 +268,7 @@ pub const NativeContext = struct {
 
     pub fn newInt32(self: *NativeContext, n: i32) NativeVal {
         if (comptime is_qjs_family) {
-            return jsbay_qjs_JS_NewInt32(self.ctx, n);
+            return bench_qjs_new_int32(self.ctx, n);
         } else if (comptime is_jsc) {
             return jsc.JSValueMakeNumber(self.ctx, @floatFromInt(n));
         } else {
@@ -298,7 +297,7 @@ pub const NativeContext = struct {
             const res = qjs.JS_Call(self.ctx, fn_val, self.undef, @intCast(args.len), argv);
             if (qjsIsException(res)) {
                 const exc = qjs.JS_GetException(self.ctx);
-                jsbay_qjs_JS_FreeValue(self.ctx, exc);
+                bench_qjs_free_value(self.ctx, exc);
                 return error.JsException;
             }
             return res;
@@ -317,17 +316,10 @@ pub const NativeContext = struct {
         if (comptime is_qjs_family) {
             const s = qjs.JS_NewStringLen(self.ctx, input.ptr, input.len);
             if (qjsIsException(s)) return error.JsException;
-            defer jsbay_qjs_JS_FreeValue(self.ctx, s);
-            var out_len: usize = 0;
-            const cstr = if (comptime backend_tag == .quickjs_ng)
-                qjs.JS_ToCStringLen2(self.ctx, &out_len, s, false)
-            else
-                qjs.JS_ToCStringLen2(self.ctx, &out_len, s, 0);
-            if (cstr == null) return error.JsException;
-            defer jsbay_qjs_JS_FreeCString(self.ctx, cstr);
-            const copy_len = @min(out_len, scratch.len);
-            @memcpy(scratch[0..copy_len], cstr[0..copy_len]);
-            return @as(u64, out_len) +% scratch[0];
+            defer bench_qjs_free_value(self.ctx, s);
+            var sum: u64 = 0;
+            if (bench_qjs_value_to_utf8_sum(self.ctx, s, scratch.ptr, scratch.len, &sum) != 0) return error.JsException;
+            return sum;
         } else if (comptime is_jsc) {
             const js_s = jsc.JSStringCreateWithUTF8CString(input.ptr);
             const v = jsc.JSValueMakeString(self.ctx, js_s);
@@ -348,7 +340,7 @@ pub const NativeContext = struct {
         if (comptime is_qjs_family) {
             const ab = qjs.JS_NewArrayBufferCopy(self.ctx, input.ptr, input.len);
             if (qjsIsException(ab)) return error.JsException;
-            defer jsbay_qjs_JS_FreeValue(self.ctx, ab);
+            defer bench_qjs_free_value(self.ctx, ab);
             var out_len: usize = 0;
             const ptr = qjs.JS_GetArrayBuffer(self.ctx, &out_len, ab);
             if (ptr == null or out_len != input.len) return error.JsException;
@@ -378,9 +370,9 @@ pub const NativeContext = struct {
 
     pub fn arrayBufferNoCopy(self: *NativeContext, buf: []u8) Error!u64 {
         if (comptime is_qjs_family) {
-            const ab = jsbay_qjs_JS_NewArrayBuffer(self.ctx, buf.ptr, buf.len, 0, null, null, 0);
+            const ab = bench_qjs_new_array_buffer_nocopy(self.ctx, buf.ptr, buf.len);
             if (qjsIsException(ab)) return error.JsException;
-            defer jsbay_qjs_JS_FreeValue(self.ctx, ab);
+            defer bench_qjs_free_value(self.ctx, ab);
             return qjsValueFold(ab);
         } else if (comptime is_jsc) {
             var exc: jsc.JSValueRef = null;
@@ -396,7 +388,7 @@ pub const NativeContext = struct {
         if (comptime is_qjs_family) {
             const v = qjs.JS_ParseJSON(self.ctx, json_text.ptr, json_text.len, "<json>");
             if (qjsIsException(v)) return error.JsException;
-            defer jsbay_qjs_JS_FreeValue(self.ctx, v);
+            defer bench_qjs_free_value(self.ctx, v);
             return qjsValueFold(v);
         } else if (comptime is_jsc) {
             const js_s = jsc.JSStringCreateWithUTF8CString(json_text.ptr);
@@ -413,17 +405,10 @@ pub const NativeContext = struct {
         if (comptime is_qjs_family) {
             const s = qjs.JS_JSONStringify(self.ctx, obj, self.undef, self.undef);
             if (qjsIsException(s)) return error.JsException;
-            defer jsbay_qjs_JS_FreeValue(self.ctx, s);
-            var out_len: usize = 0;
-            const cstr = if (comptime backend_tag == .quickjs_ng)
-                qjs.JS_ToCStringLen2(self.ctx, &out_len, s, false)
-            else
-                qjs.JS_ToCStringLen2(self.ctx, &out_len, s, 0);
-            if (cstr == null) return error.JsException;
-            defer jsbay_qjs_JS_FreeCString(self.ctx, cstr);
-            const copy_len = @min(out_len, scratch.len);
-            @memcpy(scratch[0..copy_len], cstr[0..copy_len]);
-            return @as(u64, out_len) +% scratch[0];
+            defer bench_qjs_free_value(self.ctx, s);
+            var sum: u64 = 0;
+            if (bench_qjs_value_to_utf8_sum(self.ctx, s, scratch.ptr, scratch.len, &sum) != 0) return error.JsException;
+            return sum;
         } else if (comptime is_jsc) {
             var exc: jsc.JSValueRef = null;
             const js_s = jsc.JSValueCreateJSONString(self.ctx, obj, 0, &exc);
@@ -439,16 +424,7 @@ pub const NativeContext = struct {
 
     pub fn bindNoopAndAdd(self: *NativeContext) Error!void {
         if (comptime is_qjs_family) {
-            const g = qjs.JS_GetGlobalObject(self.ctx);
-            defer jsbay_qjs_JS_FreeValue(self.ctx, g);
-            const f1 = jsbay_qjs_JS_NewCFunction(self.ctx, qjsNativeNoop, "hostNoop", 0);
-            _ = qjs.JS_SetPropertyStr(self.ctx, g, "hostNoop", f1);
-            const f2 = jsbay_qjs_JS_NewCFunction(self.ctx, qjsNativeAdd, "hostAdd", 2);
-            _ = qjs.JS_SetPropertyStr(self.ctx, g, "hostAdd", f2);
-            const f3 = jsbay_qjs_JS_NewCFunction(self.ctx, qjsNativeVarargs, "hostVarargs", 8);
-            _ = qjs.JS_SetPropertyStr(self.ctx, g, "hostVarargs", f3);
-            const f4 = jsbay_qjs_JS_NewCFunction(self.ctx, qjsNativeJson, "hostJson", 1);
-            _ = qjs.JS_SetPropertyStr(self.ctx, g, "hostJson", f4);
+            if (bench_qjs_install_host_fns(self.ctx) != 0) return error.JsException;
         } else if (comptime is_jsc) {
             const g = jsc.JSContextGetGlobalObject(self.ctx);
             const n1 = jsc.JSStringCreateWithUTF8CString("hostNoop");
@@ -497,7 +473,7 @@ pub const NativeContext = struct {
             const flags = qjs.JS_EVAL_TYPE_GLOBAL | qjs.JS_EVAL_FLAG_COMPILE_ONLY;
             const func = qjs.JS_Eval(self.ctx, source.ptr, source.len, filename.ptr, flags);
             if (qjsIsException(func)) return error.JsException;
-            defer jsbay_qjs_JS_FreeValue(self.ctx, func);
+            defer bench_qjs_free_value(self.ctx, func);
             var len: usize = 0;
             const ptr = qjs.JS_WriteObject(self.ctx, &len, func, qjs.JS_WRITE_OBJ_BYTECODE);
             if (ptr == null) return error.JsException;
@@ -514,8 +490,193 @@ pub const NativeContext = struct {
             if (qjsIsException(obj)) return error.JsException;
             const res = qjs.JS_EvalFunction(self.ctx, obj);
             if (qjsIsException(res)) return error.JsException;
-            defer jsbay_qjs_JS_FreeValue(self.ctx, res);
+            defer bench_qjs_free_value(self.ctx, res);
             return qjsValueFold(res);
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn valueToUtf8Sum(self: *NativeContext, v: NativeVal, scratch: []u8) Error!u64 {
+        if (comptime is_qjs_family) {
+            var sum: u64 = 0;
+            if (bench_qjs_value_to_utf8_sum(self.ctx, v, scratch.ptr, scratch.len, &sum) != 0) return error.JsException;
+            return sum;
+        } else if (comptime is_jsc) {
+            var exc: jsc.JSValueRef = null;
+            const copy_s = jsc.JSValueToStringCopy(self.ctx, v, &exc);
+            if (exc != null or copy_s == null) return error.JsException;
+            defer jsc.JSStringRelease(copy_s);
+            const written = jsc.JSStringGetUTF8CString(copy_s, scratch.ptr, scratch.len);
+            if (written == 0) return error.JsException;
+            return @as(u64, written - 1) +% scratch[0];
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn callBatchNative(self: *NativeContext, fn_val: NativeVal, args: []const NativeVal, target_ops: usize) Error!u64 {
+        if (comptime is_qjs_family) {
+            var checksum: u64 = 0;
+            const argv: ?[*]qjs.JSValue = if (args.len == 0) null else @constCast(args.ptr);
+            if (bench_qjs_call_batch(self.ctx, fn_val, args.len, argv, target_ops, &checksum) != 0) return error.JsException;
+            return checksum;
+        } else if (comptime is_jsc) {
+            var checksum: u64 = 0;
+            for (0..target_ops) |_| {
+                const out = try self.call(fn_val, args);
+                checksum +%= self.foldVal(out);
+            }
+            return checksum;
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn objCreateBatchNative(self: *NativeContext, target_ops: usize) Error!u64 {
+        if (comptime is_qjs_family) {
+            var checksum: u64 = 0;
+            if (bench_qjs_obj_create_batch(self.ctx, target_ops, &checksum) != 0) return error.JsException;
+            return checksum;
+        } else if (comptime is_jsc) {
+            var checksum: u64 = 0;
+            for (0..target_ops) |_| {
+                const obj = try self.newObject();
+                checksum +%= self.foldVal(obj);
+            }
+            return checksum;
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn propGetBatchNative(self: *NativeContext, obj: NativeVal, key: [:0]const u8, cached: bool, target_ops: usize) Error!u64 {
+        if (comptime is_qjs_family) {
+            var checksum: u64 = 0;
+            const rc = if (cached)
+                bench_qjs_prop_get_atom_batch(self.ctx, obj, key.ptr, target_ops, &checksum)
+            else
+                bench_qjs_prop_get_batch(self.ctx, obj, key.ptr, target_ops, &checksum);
+            if (rc != 0) return error.JsException;
+            return checksum;
+        } else if (comptime is_jsc) {
+            var checksum: u64 = 0;
+            if (cached) {
+                const k = jsc.JSStringCreateWithUTF8CString(key.ptr);
+                defer jsc.JSStringRelease(k);
+                const obj_ref: jsc.JSObjectRef = @ptrCast(@constCast(obj));
+                for (0..target_ops) |_| {
+                    var exc: jsc.JSValueRef = null;
+                    const v = jsc.JSObjectGetProperty(self.ctx, obj_ref, k, &exc);
+                    if (exc != null or v == null) return error.JsException;
+                    checksum +%= self.foldVal(v);
+                }
+            } else {
+                for (0..target_ops) |_| {
+                    const out = try self.getProperty(obj, key);
+                    checksum +%= self.foldVal(out);
+                }
+            }
+            return checksum;
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn propSetBatchNative(self: *NativeContext, obj: NativeVal, key: [:0]const u8, write_val: NativeVal, cached: bool, target_ops: usize) Error!u64 {
+        if (comptime is_qjs_family) {
+            var checksum: u64 = 0;
+            const rc = if (cached)
+                bench_qjs_prop_set_atom_batch(self.ctx, obj, key.ptr, write_val, target_ops, &checksum)
+            else
+                bench_qjs_prop_set_batch(self.ctx, obj, key.ptr, write_val, target_ops, &checksum);
+            if (rc != 0) return error.JsException;
+            return checksum;
+        } else if (comptime is_jsc) {
+            var checksum: u64 = 0;
+            if (cached) {
+                const k = jsc.JSStringCreateWithUTF8CString(key.ptr);
+                defer jsc.JSStringRelease(k);
+                const obj_ref: jsc.JSObjectRef = @ptrCast(@constCast(obj));
+                for (0..target_ops) |_| {
+                    var exc: jsc.JSValueRef = null;
+                    jsc.JSObjectSetProperty(self.ctx, obj_ref, k, write_val, 0, &exc);
+                    if (exc != null) return error.JsException;
+                    checksum +%= 1;
+                }
+            } else {
+                for (0..target_ops) |_| {
+                    try self.setProperty(obj, key, write_val);
+                    checksum +%= 1;
+                }
+            }
+            return checksum;
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn retainReleaseBatchNative(self: *NativeContext, val: NativeVal, target_ops: usize) Error!u64 {
+        if (comptime is_qjs_family) {
+            var checksum: u64 = 0;
+            if (bench_qjs_retain_release_batch(self.ctx, val, target_ops, &checksum) != 0) return error.JsException;
+            return checksum;
+        } else if (comptime is_jsc) {
+            var checksum: u64 = 0;
+            for (0..target_ops) |_| {
+                const dup = self.dupVal(val);
+                checksum +%= self.foldVal(dup);
+                self.releaseProtectedVal(dup);
+            }
+            return checksum;
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn strRoundtripBatchNative(self: *NativeContext, input: [:0]const u8, scratch: []u8, target_ops: usize) Error!u64 {
+        if (comptime is_qjs_family) {
+            var checksum: u64 = 0;
+            if (bench_qjs_str_roundtrip_batch(self.ctx, input.ptr, input.len, scratch.ptr, scratch.len, target_ops, &checksum) != 0) return error.JsException;
+            return checksum;
+        } else if (comptime is_jsc) {
+            var checksum: u64 = 0;
+            for (0..target_ops) |_| checksum +%= try self.stringRoundtrip(input, scratch);
+            return checksum;
+        } else {
+            return error.NativeUnsupported;
+        }
+    }
+
+    pub fn mixedChurnBatchNative(self: *NativeContext, cb_fn: NativeVal, payload: [:0]const u8, scratch: []u8, target_ops: usize) Error!u64 {
+        if (comptime is_qjs_family) {
+            var checksum: u64 = 0;
+            if (bench_qjs_mixed_churn_batch(self.ctx, cb_fn, payload.ptr, payload.len, scratch.ptr, scratch.len, target_ops, &checksum) != 0) return error.JsException;
+            return checksum;
+        } else if (comptime is_jsc) {
+            var checksum: u64 = 0;
+            const k_id = jsc.JSStringCreateWithUTF8CString("id");
+            defer jsc.JSStringRelease(k_id);
+            const k_tag = jsc.JSStringCreateWithUTF8CString("tag");
+            defer jsc.JSStringRelease(k_tag);
+            const one_v = self.newInt32(1);
+            for (0..target_ops) |i| {
+                const obj = try self.newObject();
+                const obj_ref: jsc.JSObjectRef = @ptrCast(@constCast(obj));
+                const num_v = self.newInt32(@intCast(i % 1_000_000));
+                const str_v = try self.newStringLen(payload);
+                var exc: jsc.JSValueRef = null;
+                jsc.JSObjectSetProperty(self.ctx, obj_ref, k_id, num_v, 0, &exc);
+                if (exc != null) return error.JsException;
+                jsc.JSObjectSetProperty(self.ctx, obj_ref, k_tag, str_v, 0, &exc);
+                if (exc != null) return error.JsException;
+                const got_str = jsc.JSObjectGetProperty(self.ctx, obj_ref, k_tag, &exc) orelse return error.JsException;
+                if (exc != null) return error.JsException;
+                const str_sum = try self.valueToUtf8Sum(got_str, scratch);
+                const call_ret = try self.call(cb_fn, &.{ num_v, one_v });
+                checksum +%= str_sum +% self.foldVal(call_ret);
+            }
+            return checksum;
         } else {
             return error.NativeUnsupported;
         }
@@ -536,27 +697,13 @@ pub const NativeContext = struct {
 var g_native_host_hits: usize = 0;
 
 pub fn resetNativeHostHits() void {
+    if (comptime is_qjs_family) bench_qjs_reset_host_hits();
     g_native_host_hits = 0;
 }
 
 pub fn getNativeHostHits() usize {
+    if (comptime is_qjs_family) return bench_qjs_get_host_hits();
     return g_native_host_hits;
-}
-
-fn qjsNativeNoop(ctx: ?*qjs.JSContext, _: qjs.JSValue, _: c_int, _: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
-    _ = ctx;
-    g_native_host_hits += 1;
-    return qjsMkVal(qjs.JS_TAG_UNDEFINED);
-}
-
-fn qjsNativeAdd(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
-    g_native_host_hits += 1;
-    if (argc < 2) return jsbay_qjs_JS_NewInt32(ctx, 0);
-    var a: f64 = 0;
-    var b: f64 = 0;
-    _ = qjs.JS_ToFloat64(ctx, &a, argv[0]);
-    _ = qjs.JS_ToFloat64(ctx, &b, argv[1]);
-    return jsbay_qjs_JS_NewFloat64(ctx, a + b);
 }
 
 fn jscNativeNoop(
@@ -584,53 +731,6 @@ fn jscNativeAdd(
     const a = jsc.JSValueToNumber(ctx, argv[0], exc);
     const b = jsc.JSValueToNumber(ctx, argv[1], exc);
     return jsc.JSValueMakeNumber(ctx, a + b);
-}
-
-fn qjsNativeVarargs(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
-    g_native_host_hits += 1;
-    if (argc < 8) return jsbay_qjs_JS_NewInt32(ctx, -1);
-    var sum: f64 = 0;
-    const num_indices = [_]usize{ 0, 3, 4, 7 };
-    for (num_indices) |idx| {
-        var v: f64 = 0;
-        _ = qjs.JS_ToFloat64(ctx, &v, argv[idx]);
-        sum += v;
-    }
-    const str_indices = [_]usize{ 1, 5 };
-    for (str_indices) |idx| {
-        var len: usize = 0;
-        const cstr = if (comptime backend_tag == .quickjs_ng)
-            qjs.JS_ToCStringLen2(ctx, &len, argv[idx], false)
-        else
-            qjs.JS_ToCStringLen2(ctx, &len, argv[idx], 0);
-        if (cstr != null) {
-            sum += @floatFromInt(len);
-            jsbay_qjs_JS_FreeCString(ctx, cstr);
-        }
-    }
-    const bool_indices = [_]usize{ 2, 6 };
-    for (bool_indices) |idx| {
-        const b = qjs.JS_ToBool(ctx, argv[idx]);
-        if (b > 0) sum += 1;
-    }
-    return jsbay_qjs_JS_NewFloat64(ctx, sum);
-}
-
-fn qjsNativeJson(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
-    g_native_host_hits += 1;
-    if (argc < 1) return jsbay_qjs_JS_NewInt32(ctx, -1);
-    const undef = qjsUndefined();
-    const s = qjs.JS_JSONStringify(ctx, argv[0], undef, undef);
-    if (qjsIsException(s)) return s;
-    defer jsbay_qjs_JS_FreeValue(ctx, s);
-    var len: usize = 0;
-    const cstr = if (comptime backend_tag == .quickjs_ng)
-        qjs.JS_ToCStringLen2(ctx, &len, s, false)
-    else
-        qjs.JS_ToCStringLen2(ctx, &len, s, 0);
-    if (cstr == null) return jsbay_qjs_JS_NewInt32(ctx, -1);
-    defer jsbay_qjs_JS_FreeCString(ctx, cstr);
-    return qjs.JS_ParseJSON(ctx, cstr, len, "<bridge>");
 }
 
 fn jscNativeVarargs(

@@ -29,6 +29,7 @@ fn runBench(proc_init: std.process.Init) !u8 {
     var list_only = false;
     var filter: ?[]const u8 = null;
     var cfg: harness.BenchConfig = .{};
+    var next_instance_id: i32 = 1;
 
     var args = try proc_init.minimal.args.iterateAllocator(allocator);
     defer args.deinit();
@@ -45,6 +46,12 @@ fn runBench(proc_init: std.process.Init) !u8 {
             list_only = true;
         } else if (std.mem.startsWith(u8, arg, "--filter=")) {
             filter = arg["--filter=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--id-base=")) {
+            const raw = arg["--id-base=".len..];
+            next_instance_id = std.fmt.parseInt(i32, raw, 10) catch {
+                try std.Io.File.stderr().writeStreamingAll(io, "invalid --id-base value\n");
+                return 2;
+            };
         } else if (std.mem.startsWith(u8, arg, "--samples=")) {
             const raw = arg["--samples=".len..];
             cfg.samples = std.fmt.parseInt(usize, raw, 10) catch {
@@ -101,7 +108,6 @@ fn runBench(proc_init: std.process.Init) !u8 {
         harness.formatHumanTableHeader(backend_name, optimize_mode, cfg.mode, cfg.samples);
     }
 
-    var next_instance_id: i32 = 200_000;
     var had_error = false;
     var matched_count: usize = 0;
 
