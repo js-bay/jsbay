@@ -916,14 +916,12 @@ void dynImportRejectCb(const v8::FunctionCallbackInfo<v8::Value> &info) {
     hold->mod.Reset();
 }
 
-void nativeFunctionTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
+void invokeNativeCallback(
+    const v8::FunctionCallbackInfo<v8::Value> &info,
+    JsbayV8Context *c,
+    V8NativeFn fn,
+    void *user_data) {
     v8::Isolate *isolate = info.GetIsolate();
-    v8::HandleScope hs(isolate);
-    v8::Local<v8::Value> ext_val = v8compat::callbackData(info);
-    if (!ext_val->IsExternal()) return;
-    auto *box = static_cast<NativeFnBox *>(v8compat::externalValue(ext_val.As<v8::External>()));
-    if (!box || box->fired || !box->ctx || !box->fn) return;
-    JsbayV8Context *c = box->ctx;
     TlsGuard tls(c, isolate);
 
     const int argc = info.Length();
@@ -940,19 +938,27 @@ void nativeFunctionTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
     }
     V8Value this_wrapped = borrowLocal(c, info.This());
 
+    const bool outer_has_throw = c->has_pending_throw;
+    v8::Global<v8::Value> outer_throw_val;
+    if (!c->pending_throw_value.IsEmpty()) {
+        outer_throw_val.Reset(isolate, c->pending_throw_value.Get(isolate));
+    }
+    std::string outer_throw_msg = std::move(c->pending_throw_msg);
+
     c->has_pending_throw = false;
     c->pending_throw_value.Reset();
     c->pending_throw_msg.clear();
     c->native_call_depth += 1;
 
-    V8Value ret = box->fn(c, this_wrapped, argc > 0 ? args_ptr : nullptr, static_cast<size_t>(argc), box->user_data);
+    V8Value ret = fn(c, this_wrapped, argc > 0 ? args_ptr : nullptr, static_cast<size_t>(argc), user_data);
 
     c->native_call_depth -= 1;
 
     for (int i = 0; i < argc; ++i) releaseBorrowedValue(c, args_ptr[i]);
     releaseBorrowedValue(c, this_wrapped);
 
-    if (c->has_pending_throw) {
+    const bool threw = c->has_pending_throw;
+    if (threw) {
         c->has_pending_throw = false;
         if (!c->pending_throw_value.IsEmpty()) {
             v8::Local<v8::Value> exc = c->pending_throw_value.Get(isolate);
@@ -963,8 +969,14 @@ void nativeFunctionTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
         }
         c->pending_throw_msg.clear();
         v8_free_value(c, ret);
-        return;
     }
+
+    if (outer_has_throw) {
+        c->has_pending_throw = true;
+        if (!outer_throw_val.IsEmpty()) c->pending_throw_value.Reset(isolate, outer_throw_val.Get(isolate));
+        c->pending_throw_msg = std::move(outer_throw_msg);
+    }
+    if (threw) return;
 
     if (ret == nullptr || ret == kUndefinedSentinel) {
         info.GetReturnValue().SetUndefined();
@@ -985,6 +997,16 @@ void nativeFunctionTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
             v8_free_value(c, ret);
         }
     }
+}
+
+void nativeFunctionTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    v8::Isolate *isolate = info.GetIsolate();
+    v8::HandleScope hs(isolate);
+    v8::Local<v8::Value> ext_val = v8compat::callbackData(info);
+    if (!ext_val->IsExternal()) return;
+    auto *box = static_cast<NativeFnBox *>(v8compat::externalValue(ext_val.As<v8::External>()));
+    if (!box || box->fired || !box->ctx || !box->fn) return;
+    invokeNativeCallback(info, box->ctx, box->fn, box->user_data);
 }
 
 v8::Local<v8::Value> hostValueToV8(v8::Isolate *isolate, const V8HostValue &hv) {
@@ -1134,43 +1156,7 @@ void nativeHandleCallTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info)
     if (!ext_val->IsExternal()) return;
     auto *box = static_cast<NativeHandleBox *>(v8compat::externalValue(ext_val.As<v8::External>()));
     if (!box || box->fired || !box->ctx || !box->call_fn) return;
-    JsbayV8Context *c = box->ctx;
-    TlsGuard tls(c, isolate);
-    const int argc = info.Length();
-    constexpr int kStackArgs = 8;
-    V8Value stack_args[kStackArgs];
-    std::vector<V8Value> heap_args;
-    V8Value *args_ptr = stack_args;
-    if (argc > kStackArgs) {
-        heap_args.resize(static_cast<size_t>(argc));
-        args_ptr = heap_args.data();
-    }
-    for (int i = 0; i < argc; ++i) {
-        args_ptr[i] = borrowLocal(c, info[i]);
-    }
-    V8Value this_wrapped = borrowLocal(c, info.This());
-    V8Value ret = box->call_fn(c, this_wrapped, argc > 0 ? args_ptr : nullptr, static_cast<size_t>(argc), box->handle_data);
-    for (int i = 0; i < argc; ++i) releaseBorrowedValue(c, args_ptr[i]);
-    releaseBorrowedValue(c, this_wrapped);
-    if (ret == nullptr || ret == kUndefinedSentinel) {
-        info.GetReturnValue().SetUndefined();
-    } else if (ret == kNullSentinel) {
-        info.GetReturnValue().SetNull();
-    } else if (ret == kFalseSentinel) {
-        info.GetReturnValue().Set(false);
-    } else if (ret == kTrueSentinel) {
-        info.GetReturnValue().Set(true);
-    } else {
-        auto *rbox = static_cast<V8ValBox *>(ret);
-        if ((rbox->flags & (kFlagLazyPrimitive | kFlagNumber)) == (kFlagLazyPrimitive | kFlagNumber) &&
-            rbox->refcount.load(std::memory_order_relaxed) == 1) {
-            info.GetReturnValue().Set(rbox->num_val);
-            freeBoxToPool(rbox);
-        } else {
-            info.GetReturnValue().Set(toLocal(c, ret));
-            v8_free_value(c, ret);
-        }
-    }
+    invokeNativeCallback(info, box->ctx, box->call_fn, box->handle_data);
 }
 
 void resolverResolveCallback(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -2159,7 +2145,16 @@ extern "C" V8Value v8_new_object(JsbayV8Context *c) {
 extern "C" V8Value v8_new_array(JsbayV8Context *c, uint32_t len) {
     if (!c || !c->rt) return nullptr;
     ScopeGuard guard(c);
-    return retainLocal(c, v8::Array::New(c->rt->isolate, static_cast<int>(len)));
+    v8::Isolate *isolate = c->rt->isolate;
+    if (len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        return retainLocal(c, v8::Array::New(isolate, static_cast<int>(len)));
+    }
+    v8::Local<v8::Array> arr = v8::Array::New(isolate, 0);
+    v8::Local<v8::Context> ctx = v8_context_local(c);
+    if (!arr->Set(ctx, v8::String::NewFromUtf8Literal(isolate, "length"), v8::Integer::NewFromUnsigned(isolate, len)).FromMaybe(false)) {
+        return nullptr;
+    }
+    return retainLocal(c, arr);
 }
 extern "C" V8Value v8_dup(JsbayV8Context *, V8Value v) {
     if (isPrimitiveSentinel(v)) return v;

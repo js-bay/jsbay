@@ -14,6 +14,8 @@ const Host = struct {
     closed: std.atomic.Value(usize) = .init(0),
     rejected: std.atomic.Value(bool) = .init(false),
     response_5: std.atomic.Value(bool) = .init(false),
+    paused_seen: std.atomic.Value(bool) = .init(false),
+    auto_resume_loop: bool = false,
     closed_sessions: std.atomic.Value(usize) = .init(0),
     block_send: std.atomic.Value(bool) = .init(false),
     send_started: std.atomic.Value(bool) = .init(false),
@@ -46,6 +48,13 @@ const Host = struct {
         const self: *Host = @ptrCast(@alignCast(raw));
         if (std.mem.indexOf(u8, text, "\"id\":42") != null and std.mem.indexOf(u8, text, "\"error\"") != null) self.rejected.store(true, .seq_cst);
         if (std.mem.indexOf(u8, text, "\"id\":5") != null) self.response_5.store(true, .seq_cst);
+        if (self.auto_resume_loop) {
+            if (std.mem.indexOf(u8, text, "Debugger.paused") != null) {
+                self.paused_seen.store(true, .seq_cst);
+                self.emit(.message, "{\"id\":901,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.__nativeLoopDone = true;\"}}");
+                self.emit(.message, "{\"id\":902,\"method\":\"Debugger.resume\"}");
+            }
+        }
         if (self.block_send.load(.seq_cst)) {
             self.send_started.store(true, .seq_cst);
             while (!self.release_send.load(.seq_cst)) std.Thread.yield() catch {};
@@ -293,6 +302,53 @@ comptime {
 
             test "native CDP host can synchronously stop from a paused event" {
                 try stopDuringNativeSend("Debugger.paused", "{\"id\":1,\"method\":\"Debugger.enable\"}", "debugger; 42");
+            }
+
+            test "native CDP Debugger.pause interrupts an active JS loop" {
+                if (comptime backend.active_backend != .v8) return;
+                const v8_val = @import("../backend/v8/value.zig");
+                const v8_c = @import("../backend/v8/c_api.zig");
+                const entered_state = struct {
+                    var entered = std.atomic.Value(bool).init(false);
+                    fn notify(_: ?*v8_c.Context, _: v8_val.Value, _: ?[*]const v8_val.Value, _: usize, _: ?*anyopaque) callconv(.c) v8_val.Value {
+                        entered.store(true, .seq_cst);
+                        return v8_val.undefinedValue();
+                    }
+                };
+                entered_state.entered.store(false, .seq_cst);
+
+                const id = helpers.nextInstanceId();
+                try std.testing.expect(engine.create(id, .{}));
+                defer engine.destroy(id);
+
+                const ctx = engine.getContext(id) orelse return error.NoContext;
+                const cb = v8_val.makeFunction(ctx, "__nativeLoopEntered", entered_state.notify, null);
+                {
+                    const global = v8_val.getGlobalObject(ctx);
+                    defer v8_val.freeValue(ctx, global);
+                    v8_val.setPropertyStr(ctx, global, "__nativeLoopEntered", cb);
+                }
+
+                var host = Host{ .stop_marker = "", .auto_resume_loop = true };
+                var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
+                const handle = try inspector.startWithTransport(id, &transport, .{});
+                defer inspector.stop(handle);
+
+                host.emit(.session_opened, "");
+                host.emit(.message, "{\"id\":1,\"method\":\"Debugger.enable\"}");
+                for (0..32) |_| engine.runEventLoopOnce(id);
+
+                const Worker = struct {
+                    fn run(h: *Host) void {
+                        while (!entered_state.entered.load(.seq_cst)) std.Thread.yield() catch {};
+                        h.emit(.message, "{\"id\":2,\"method\":\"Debugger.pause\"}");
+                    }
+                };
+                const thread = try std.Thread.spawn(.{}, Worker.run, .{&host});
+                defer thread.join();
+
+                try helpers.evalOk(id, "globalThis.__nativeLoopDone = false; __nativeLoopEntered(); while (!globalThis.__nativeLoopDone) {}");
+                try std.testing.expect(host.paused_seen.load(.seq_cst));
             }
         };
     }

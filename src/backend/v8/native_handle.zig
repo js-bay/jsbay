@@ -30,8 +30,11 @@ pub const MethodEntry = struct {
 const class_id_sentinel: usize = 0x5638_4E48_4431; // 'V8NHD1'
 
 fn contextAllocator(ctx: Context) std.mem.Allocator {
-    const p = c_api.v8_context_get_opaque(ctx) orelse return c_api.c_mem;
-    const instance_id: i32 = @bitCast(@as(u32, @truncate(@intFromPtr(p))));
+    const c = ctx orelse return c_api.c_mem;
+    const instance_id: i32 = if (c_api.v8_context_get_opaque(c)) |p|
+        @bitCast(@as(u32, @truncate(@intFromPtr(p))))
+    else
+        instance_map.findByContextAddr(@intFromPtr(c)) orelse return c_api.c_mem;
     if (instance_map.getInstance(instance_id)) |inst| return inst.allocator;
     return c_api.c_mem;
 }

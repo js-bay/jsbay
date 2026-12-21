@@ -470,6 +470,16 @@ void cancelDrainTask(void *raw) {
     insp->drain_task_queued = false;
 }
 
+void onIsolateInterrupt(v8::Isolate *, void *raw) {
+    auto *insp = static_cast<JsbayV8Inspector *>(raw);
+    {
+        std::lock_guard<std::mutex> live_lock(g_live_mu);
+        if (g_live_inspectors.count(insp) == 0) return;
+    }
+    if (insp->stopped.load(std::memory_order_acquire) || insp->closing.load(std::memory_order_acquire)) return;
+    runDrainTask(insp);
+}
+
 class InspectorClient final : public v8_inspector::V8InspectorClient {
 public:
     explicit InspectorClient(JsbayV8Inspector *insp) : insp_(insp) {}
@@ -608,6 +618,10 @@ bool scheduleInboxDrain(JsbayV8Inspector *insp) {
     if (insp->pause_depth > 0) {
         insp->pause_cv.notify_all();
         return true;
+    }
+    if (insp->isolate) {
+        // Wake active JS execution via V8's thread-safe isolate interrupt while retaining boundary-task delivery when idle.
+        insp->isolate->RequestInterrupt(onIsolateInterrupt, insp);
     }
     if (insp->drain_task_queued) return true;
     insp->drain_task_queued = true;
