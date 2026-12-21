@@ -5,7 +5,6 @@ const std = @import("std");
 pub const Runtime = opaque {};
 pub const Context = opaque {};
 pub const ValSlot = opaque {};
-pub const Inspector = opaque {};
 pub const RootIdentity = opaque {};
 pub const Value = ?*ValSlot;
 
@@ -39,10 +38,6 @@ pub const FinalizeFn = *const fn (user_data: ?*anyopaque) callconv(.c) void;
 pub const MapForEachFn = *const fn (ctx: ?*Context, cb_ctx: ?*anyopaque, key: Value, val: Value) callconv(.c) bool;
 pub const SetForEachFn = *const fn (ctx: ?*Context, cb_ctx: ?*anyopaque, val: Value) callconv(.c) bool;
 pub const RejectionTrackerFn = *const fn (instance_id: i32, handled: bool, reason: [*]const u8, len: usize, user_data: ?*anyopaque) callconv(.c) void;
-pub const TaskCallback = *const fn (?*anyopaque) callconv(.c) void;
-pub const InspectorEmitFn = *const fn (session_id: u64, json: [*]const u8, len: usize, token: u64, user_data: ?*anyopaque) callconv(.c) bool;
-pub const InspectorCloseFn = *const fn (session_id: u64, user_data: ?*anyopaque) callconv(.c) void;
-pub const InspectorEnqueueFn = *const fn (run: TaskCallback, cancel: TaskCallback, data: ?*anyopaque, user_data: ?*anyopaque) callconv(.c) bool;
 
 pub extern fn jsvm_runtime_new(max_heap_bytes: u64) ?*Runtime;
 pub extern fn jsvm_runtime_free(rt: ?*Runtime) void;
@@ -89,6 +84,7 @@ pub extern fn jsvm_is_constructor(ctx: ?*Context, v: Value) bool;
 pub extern fn jsvm_to_bool(ctx: ?*Context, v: Value) bool;
 pub extern fn jsvm_to_int32(ctx: ?*Context, v: Value, out: *i32) bool;
 pub extern fn jsvm_to_float64(ctx: ?*Context, v: Value, out: *f64) bool;
+pub extern fn jsvm_to_float64_or_throw(ctx: ?*Context, v: Value, out: *f64) bool;
 pub extern fn jsvm_value_to_utf8_n(ctx: ?*Context, v: Value, out_len: *usize) ?[*]u8;
 pub extern fn jsvm_value_to_utf16_n(ctx: ?*Context, v: Value, out_len: *usize) ?[*]u16;
 pub extern fn jsvm_json_stringify(ctx: ?*Context, v: Value, out_len: *usize) ?[*]u8;
@@ -237,11 +233,3 @@ pub const c_mem: std.mem.Allocator = .{
 pub extern fn jsvm_native_handle_create(ctx: ?*Context, handle_data: ?*anyopaque, call_fn: ?NativeFn, fin: ?FinalizeFn) Value;
 pub extern fn jsvm_native_handle_get(ctx: ?*Context, v: Value) ?*anyopaque;
 pub extern fn jsvm_native_handle_is(ctx: ?*Context, v: Value) bool;
-
-pub extern fn jsvm_inspector_start(ctx: ?*Context, instance_id: i32, emit: ?InspectorEmitFn, close_cb: ?InspectorCloseFn, enqueue: ?InspectorEnqueueFn, user_data: ?*anyopaque, max_message_bytes: usize, max_backlog_bytes: usize) ?*Inspector;
-pub extern fn jsvm_inspector_session_open(inspector: ?*Inspector, session_id: u64) bool;
-pub extern fn jsvm_inspector_message(inspector: ?*Inspector, session_id: u64, json: [*]const u8, len: usize) bool;
-pub extern fn jsvm_inspector_session_close(inspector: ?*Inspector, session_id: u64) void;
-pub extern fn jsvm_inspector_close_sessions(inspector: ?*Inspector) void;
-pub extern fn jsvm_inspector_stop(inspector: ?*Inspector) void;
-pub extern fn jsvm_inspector_console(ctx: ?*Context, args: ?[*]const Value, argc: usize, level: c_int) void;

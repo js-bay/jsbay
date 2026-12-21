@@ -203,7 +203,8 @@ fn weakBackendAttach(ctx: ActiveEngine.Context, cell: *WeakCell, v: Local) bool 
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakAttach(ctx, cell, v),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakAttach(ctx, cell, v),
-        .escargot, .hermes, .jsvm => false,
+        .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakAttach(ctx, cell, v),
+        .escargot, .hermes => false,
     };
 }
 
@@ -212,7 +213,8 @@ fn weakBackendGetLive(ctx: ActiveEngine.Context, cell: *WeakCell) ?Local {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakGetLive(ctx, cell),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakGetLive(ctx, cell),
-        .escargot, .hermes, .jsvm => null,
+        .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakGetLive(ctx, cell),
+        .escargot, .hermes => null,
     };
 }
 
@@ -220,7 +222,8 @@ fn weakBackendRelease(ctx: ActiveEngine.Context, cell: *WeakCell) void {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakRelease(ctx, cell),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakRelease(ctx, cell),
-        .escargot, .hermes, .jsvm => {},
+        .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakRelease(ctx, cell),
+        .escargot, .hermes => {},
     }
 }
 

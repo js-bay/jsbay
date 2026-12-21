@@ -4,19 +4,13 @@
 #include "jsvm_bridge.h"
 
 #include <ark_runtime/jsvm.h>
-#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,6 +24,7 @@ static bool is_sentinel(JsvmValue v) {
 struct JsvmValSlot {
     JSVM_Ref ref;
     uint32_t refcount;
+    bool borrowed_weak;
     struct JsvmValSlot *prev;
     struct JsvmValSlot *next;
 };
@@ -116,14 +111,10 @@ struct JsvmContext {
     JSVM_Ref ref_wm_get;
     JSVM_Ref ref_wm_set;
     JSVM_Ref ref_promise_then;
-    JSVM_Ref ref_orig_console;
-    JSVM_Ref ref_orig_console_fns[5];
-    JSVM_Ref ref_noop_fn;
 
     JsvmPromiseEntry *promises;
     uint64_t next_identity;
     JsvmRejectSlot reject_slot;
-    JsvmInspector *inspector;
 };
 
 static const JSVM_TypeTag NATIVE_HANDLE_TAG = {
@@ -427,17 +418,6 @@ static void capture_intrinsics(JsvmContext *ctx) {
                 capture_ref(ctx->env, pp, "then", &ctx->ref_promise_then);
             }
         }
-        JSVM_Value orig_console = NULL;
-        if (OH_JSVM_GetNamedProperty(ctx->env, global, "console", &orig_console) == JSVM_OK && orig_console != NULL) {
-            JSVM_ValueType ct = JSVM_UNDEFINED;
-            if (OH_JSVM_Typeof(ctx->env, orig_console, &ct) == JSVM_OK && ct == JSVM_OBJECT) {
-                static const char *const names[5] = { "log", "debug", "info", "warn", "error" };
-                (void)OH_JSVM_CreateReference(ctx->env, orig_console, 1, &ctx->ref_orig_console);
-                for (size_t i = 0; i < 5; i++) {
-                    capture_ref(ctx->env, orig_console, names[i], &ctx->ref_orig_console_fns[i]);
-                }
-            }
-        }
     }
     {
         JSVM_Value wm_ctor = NULL, wm_inst = NULL;
@@ -536,11 +516,6 @@ void jsvm_context_free(JsvmContext *ctx) {
         delete_ref_if_set(ctx->env, &ctx->ref_wm_get);
         delete_ref_if_set(ctx->env, &ctx->ref_wm_set);
         delete_ref_if_set(ctx->env, &ctx->ref_promise_then);
-        delete_ref_if_set(ctx->env, &ctx->ref_orig_console);
-        for (size_t i = 0; i < 5; i++) {
-            delete_ref_if_set(ctx->env, &ctx->ref_orig_console_fns[i]);
-        }
-        delete_ref_if_set(ctx->env, &ctx->ref_noop_fn);
 
         if (ctx->env_scope) (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
         (void)OH_JSVM_DestroyEnv(ctx->env);
@@ -680,14 +655,25 @@ JsvmValue jsvm_undefined(void) { return JSVM_SENTINEL_UNDEF; }
 JsvmValue jsvm_null(void) { return JSVM_SENTINEL_NULL; }
 
 JsvmValue jsvm_dup(JsvmContext *ctx, JsvmValue v) {
-    (void)ctx;
     if (is_sentinel(v)) return v;
+    if (v->borrowed_weak) {
+        if (!ctx || !ctx->env || ctx->tearing_down || !v->ref) return NULL;
+        JSVM_HandleScope hs = NULL;
+        if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+        JSVM_Value jv = NULL;
+        JsvmValue res = NULL;
+        if (OH_JSVM_GetReferenceValue(ctx->env, v->ref, &jv) == JSVM_OK && jv != NULL) {
+            res = wrap(ctx, jv);
+        }
+        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        return res;
+    }
     v->refcount += 1;
     return v;
 }
 
 void jsvm_free_value(JsvmContext *ctx, JsvmValue v) {
-    if (is_sentinel(v)) return;
+    if (is_sentinel(v) || v->borrowed_weak) return;
     if (v->refcount > 1) {
         v->refcount -= 1;
         return;
@@ -925,6 +911,35 @@ bool jsvm_to_float64(JsvmContext *ctx, JsvmValue v, double *out) {
             ok = OH_JSVM_GetValueDouble(ctx->env, nv, out) == JSVM_OK;
         } else {
             clear_pending_js_exception(ctx);
+        }
+    }
+    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    return ok;
+}
+
+bool jsvm_to_float64_or_throw(JsvmContext *ctx, JsvmValue v, double *out) {
+    if (!ctx || !ctx->env || !out || v == NULL) return false;
+    JSVM_HandleScope hs = NULL;
+    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    JSVM_Value jv = NULL;
+    bool ok = false;
+    if (unwrap(ctx, v, &jv)) {
+        JSVM_Value nv = NULL;
+        if (OH_JSVM_CoerceToNumber(ctx->env, jv, &nv) == JSVM_OK && nv != NULL) {
+            ok = OH_JSVM_GetValueDouble(ctx->env, nv, out) == JSVM_OK;
+        } else {
+            clear_pending_throw_storage(ctx);
+            JSVM_Value exc = NULL;
+            if (OH_JSVM_GetAndClearLastException(ctx->env, &exc) == JSVM_OK && exc) {
+                ctx->pending_throw_val = wrap(ctx, exc);
+                if (!ctx->pending_throw_val) {
+                    ctx->pending_throw_msg = dup_bytes_nul("Cannot convert value to number", 30);
+                }
+                ctx->has_pending_throw = true;
+            } else {
+                ctx->pending_throw_msg = dup_bytes_nul("Cannot convert value to number", 30);
+                ctx->has_pending_throw = true;
+            }
         }
     }
     (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
@@ -1891,6 +1906,14 @@ JsvmValue jsvm_new_array_buffer_no_copy(JsvmContext *ctx, uint8_t *bytes, size_t
                 bool copied = false;
                 JSVM_Value ab = NULL;
                 if (ext_ab_fn(ctx->env, bytes, len, external_ab_finalize, box, &copied, &ab) == JSVM_OK && ab) {
+                    if (copied) {
+                        /* Reject copy fallbacks so zero-copy ownership and host/JS shared visibility hold strictly. */
+                        box->deleter = NULL;
+                        clear_pending_js_exception(ctx);
+                        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+                        if (deleter) deleter(user_data);
+                        return NULL;
+                    }
                     JsvmValue res = wrap(ctx, ab);
                     (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
                     return res;
@@ -1902,10 +1925,8 @@ JsvmValue jsvm_new_array_buffer_no_copy(JsvmContext *ctx, uint8_t *bytes, size_t
         }
     }
 
-    /* Fallback: copy into engine-managed ArrayBuffer and release caller memory on GC or immediately. */
-    JsvmValue ab = jsvm_new_array_buffer_copy(ctx, bytes, len);
     if (deleter) deleter(user_data);
-    return ab;
+    return NULL;
 }
 
 uint8_t *jsvm_array_buffer_data(JsvmContext *ctx, JsvmValue ab, size_t *out_len) {
@@ -2140,8 +2161,24 @@ static JSVM_Value invoke_native_trampoline(JSVM_Env env, JSVM_CallbackInfo info,
         (void)OH_JSVM_GetCbInfo(env, info, &actual_argc, jargs, &jthis, NULL);
     }
     JsvmValue wthis = wrap(ctx, jthis);
+    if (!wthis) {
+        if (jargs != stack_jargs) free(jargs);
+        if (wargs != stack_wargs) free(wargs);
+        (void)OH_JSVM_ThrowError(env, NULL, "Out of memory");
+        return NULL;
+    }
     for (size_t i = 0; i < actual_argc; i++) {
         wargs[i] = wrap(ctx, jargs[i]);
+        if (!wargs[i]) {
+            jsvm_free_value(ctx, wthis);
+            for (size_t j = 0; j < i; j++) {
+                jsvm_free_value(ctx, wargs[j]);
+            }
+            if (jargs != stack_jargs) free(jargs);
+            if (wargs != stack_wargs) free(wargs);
+            (void)OH_JSVM_ThrowError(env, NULL, "Out of memory");
+            return NULL;
+        }
     }
 
     JsvmValue wret = fn(ctx, wthis, actual_argc > 0 ? wargs : NULL, actual_argc, ud);
@@ -3125,6 +3162,7 @@ bool jsvm_weak_attach_finalizer(JsvmContext *ctx, JsvmValue target, void *user_d
 
 typedef struct JsvmWeakRefBox {
     JSVM_Ref weak_ref;
+    struct JsvmValSlot borrowed_slot;
 } JsvmWeakRefBox;
 
 void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_data, JsvmFinalizeFn on_finalize) {
@@ -3137,6 +3175,8 @@ void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_dat
         JsvmWeakRefBox *box = (JsvmWeakRefBox *)calloc(1, sizeof(JsvmWeakRefBox));
         if (box) {
             if (OH_JSVM_CreateReference(ctx->env, jv, 0, &box->weak_ref) == JSVM_OK && box->weak_ref) {
+                box->borrowed_slot.ref = box->weak_ref;
+                box->borrowed_slot.borrowed_weak = true;
                 if (on_finalize && !jsvm_weak_attach_finalizer(ctx, target, watcher_data, on_finalize)) {
                     (void)OH_JSVM_DeleteReference(ctx->env, box->weak_ref);
                     free(box);
@@ -3154,13 +3194,13 @@ void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_dat
 
 JsvmValue jsvm_weak_ref_get_live(JsvmContext *ctx, void *weak_ref) {
     JsvmWeakRefBox *box = (JsvmWeakRefBox *)weak_ref;
-    if (!ctx || !ctx->env || !box || !box->weak_ref) return NULL;
+    if (!ctx || !ctx->env || ctx->tearing_down || !box || !box->weak_ref) return NULL;
     JSVM_HandleScope hs = NULL;
     if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_GetReferenceValue(ctx->env, box->weak_ref, &jv) == JSVM_OK && jv != NULL) {
-        res = wrap(ctx, jv);
+        res = &box->borrowed_slot;
     }
     (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
     return res;
@@ -3344,945 +3384,3 @@ bool jsvm_native_handle_is(JsvmContext *ctx, JsvmValue v) {
     return match;
 }
 
-/* ---- Native Inspector WebSocket Loopback Bridge ---- */
-
-typedef struct JsvmPumpGate {
-    pthread_mutex_t mu;
-    int refs;
-    JsvmContext *ctx;
-    bool alive;
-    bool queued;
-} JsvmPumpGate;
-
-typedef struct JsvmInsSession {
-    JsvmInspector *ins;
-    uint64_t session_id;
-    int sock_fd;
-    pthread_mutex_t write_mu;
-    pthread_t reader_thread;
-    bool thread_started;
-    bool closed;
-    bool reader_done;
-    struct JsvmInsSession *next;
-} JsvmInsSession;
-
-struct JsvmInspector {
-    JsvmContext *ctx;
-    int32_t instance_id;
-    uint16_t port;
-    char ws_path[128];
-    JsvmInspectorEmitFn emit;
-    JsvmInspectorCloseFn close_cb;
-    JsvmInspectorEnqueueFn enqueue;
-    void *user_data;
-    size_t max_message_bytes;
-    size_t max_backlog_bytes;
-    pthread_mutex_t mu;
-    pthread_cond_t nudge_cond;
-    pthread_t nudge_thread;
-    bool nudge_started;
-    bool stopping;
-    uint32_t mask_seed;
-    uint64_t next_token;
-    uint64_t tx_seq;
-    JsvmPumpGate *pump_gate;
-    JsvmInsSession *sessions;
-    JsvmInsSession *zombies;
-};
-
-static int send_flags_nosigpipe(void) {
-#ifdef MSG_NOSIGNAL
-    return MSG_NOSIGNAL;
-#else
-    return 0;
-#endif
-}
-
-static uint16_t pick_loopback_port(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return 0;
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    uint16_t port = 0;
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-        socklen_t alen = sizeof(addr);
-        if (getsockname(fd, (struct sockaddr *)&addr, &alen) == 0) {
-            port = ntohs(addr.sin_port);
-        }
-    }
-    close(fd);
-    return port;
-}
-
-static int connect_loopback(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int one = 1;
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static bool send_all_fd(int fd, const uint8_t *buf, size_t len) {
-    size_t off = 0;
-    int flags = send_flags_nosigpipe();
-    while (off < len) {
-        ssize_t n = send(fd, buf + off, len - off, flags);
-        if (n > 0) {
-            off += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-static bool recv_exact_fd(int fd, uint8_t *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = recv(fd, buf + off, len - off, 0);
-        if (n > 0) {
-            off += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-static bool parse_ws_path_from_json_list(const char *body, uint16_t port, char *out_path, size_t cap) {
-    const char *needle = "\"webSocketDebuggerUrl\"";
-    const char *key = strstr(body, needle);
-    if (!key) return false;
-    const char *colon = strchr(key + strlen(needle), ':');
-    if (!colon) return false;
-    const char *q1 = strchr(colon, '"');
-    if (!q1) return false;
-    const char *url = q1 + 1;
-    const char *q2 = strchr(url, '"');
-    if (!q2) return false;
-    const char *scheme = strstr(url, "://");
-    const char *path_start = NULL;
-    if (scheme && scheme < q2) {
-        path_start = strchr(scheme + 3, '/');
-    } else if (url[0] == '/') {
-        path_start = url;
-    }
-    (void)port;
-    if (!path_start || path_start >= q2) return false;
-    size_t plen = (size_t)(q2 - path_start);
-    if (plen == 0 || plen >= cap) return false;
-    memcpy(out_path, path_start, plen);
-    out_path[plen] = '\0';
-    return true;
-}
-
-static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_clen) {
-    for (size_t i = 0; i + 15 <= hdr_len; i++) {
-        if ((i == 0 || hdr[i - 1] == '\n') &&
-            (hdr[i] == 'C' || hdr[i] == 'c') &&
-            (hdr[i + 1] == 'O' || hdr[i + 1] == 'o') &&
-            (hdr[i + 2] == 'N' || hdr[i + 2] == 'n') &&
-            (hdr[i + 3] == 'T' || hdr[i + 3] == 't') &&
-            (hdr[i + 4] == 'E' || hdr[i + 4] == 'e') &&
-            (hdr[i + 5] == 'N' || hdr[i + 5] == 'n') &&
-            (hdr[i + 6] == 'T' || hdr[i + 6] == 't') &&
-            hdr[i + 7] == '-' &&
-            (hdr[i + 8] == 'L' || hdr[i + 8] == 'l')) {
-            const char *colon = memchr(hdr + i, ':', hdr_len - i);
-            if (!colon) return false;
-            unsigned long v = strtoul(colon + 1, NULL, 10);
-            *out_clen = (size_t)v;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool fetch_inspector_ws_path(uint16_t port, char *out_path, size_t cap) {
-    char req[192];
-    int rlen = snprintf(req, sizeof(req), "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n", (unsigned)port);
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) return false;
-
-    for (int attempt = 0; attempt < 25; attempt++) {
-        int fd = connect_loopback(port);
-        if (fd < 0) {
-            struct pollfd p = { -1, 0, 0 };
-            (void)poll(&p, 0, 10);
-            continue;
-        }
-        struct timeval tv = { 0, 500000 };
-        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        bool ok = send_all_fd(fd, (const uint8_t *)req, (size_t)rlen);
-        char buf[4096];
-        size_t total = 0;
-        if (ok) {
-            while (total + 1 < sizeof(buf)) {
-                ssize_t n = recv(fd, buf + total, sizeof(buf) - 1 - total, 0);
-                if (n > 0) {
-                    total += (size_t)n;
-                    buf[total] = '\0';
-                    const char *hdr_end = strstr(buf, "\r\n\r\n");
-                    if (hdr_end) {
-                        size_t body_off = (size_t)(hdr_end - buf) + 4u;
-                        size_t clen = 0;
-                        if (parse_content_length(buf, body_off, &clen) && total >= body_off + clen) {
-                            break;
-                        }
-                        if (parse_ws_path_from_json_list(buf + body_off, port, out_path, cap)) {
-                            close(fd);
-                            return true;
-                        }
-                    }
-                    continue;
-                }
-                if (n < 0 && errno == EINTR) continue;
-                break;
-            }
-        }
-        close(fd);
-        buf[total] = '\0';
-        if (ok && total > 0 && parse_ws_path_from_json_list(buf, port, out_path, cap)) {
-            return true;
-        }
-        struct pollfd p = { -1, 0, 0 };
-        (void)poll(&p, 0, 10);
-    }
-    return false;
-}
-
-static bool ws_client_handshake(int fd, uint16_t port, const char *ws_path) {
-    char req[512];
-    int rlen = snprintf(
-        req, sizeof(req),
-        "GET %s HTTP/1.1\r\n"
-        "Host: 127.0.0.1:%u\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n",
-        ws_path, (unsigned)port);
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) return false;
-    if (!send_all_fd(fd, (const uint8_t *)req, (size_t)rlen)) return false;
-
-    struct timeval tv_handshake = { 2, 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_handshake, sizeof(tv_handshake));
-
-    /* Read HTTP response headers one byte at a time so initial WebSocket frames remain untouched in the socket buffer. */
-    char hdr[1024];
-    size_t hlen = 0;
-    bool upgraded = false;
-    while (hlen + 1 < sizeof(hdr)) {
-        uint8_t b = 0;
-        if (!recv_exact_fd(fd, &b, 1)) return false;
-        hdr[hlen++] = (char)b;
-        if (hlen >= 4 &&
-            hdr[hlen - 4] == '\r' && hdr[hlen - 3] == '\n' &&
-            hdr[hlen - 2] == '\r' && hdr[hlen - 1] == '\n') {
-            hdr[hlen] = '\0';
-            upgraded = (strstr(hdr, " 101 ") != NULL);
-            break;
-        }
-    }
-    struct timeval tv_none = { 0, 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_none, sizeof(tv_none));
-    return upgraded;
-}
-
-static bool ws_send_masked_frame(int fd, uint8_t opcode, const uint8_t *payload, size_t len, uint32_t *seed) {
-    uint8_t hdr[14];
-    size_t hlen = 0;
-    hdr[0] = (uint8_t)(0x80u | (opcode & 0x0Fu));
-    if (len < 126) {
-        hdr[1] = (uint8_t)(0x80u | len);
-        hlen = 2;
-    } else if (len <= 0xFFFFu) {
-        hdr[1] = (uint8_t)(0x80u | 126u);
-        hdr[2] = (uint8_t)((len >> 8) & 0xFFu);
-        hdr[3] = (uint8_t)(len & 0xFFu);
-        hlen = 4;
-    } else {
-        uint64_t ulen = (uint64_t)len;
-        hdr[1] = (uint8_t)(0x80u | 127u);
-        for (int i = 0; i < 8; i++) {
-            hdr[2 + i] = (uint8_t)((ulen >> ((7 - i) * 8)) & 0xFFu);
-        }
-        hlen = 10;
-    }
-    uint32_t s = *seed;
-    s ^= s << 13;
-    s ^= s >> 17;
-    s ^= s << 5;
-    if (s == 0) s = 0x9E3779B9u;
-    *seed = s;
-    uint8_t mask[4] = {
-        (uint8_t)(s & 0xFFu),
-        (uint8_t)((s >> 8) & 0xFFu),
-        (uint8_t)((s >> 16) & 0xFFu),
-        (uint8_t)((s >> 24) & 0xFFu)
-    };
-    memcpy(hdr + hlen, mask, 4);
-    hlen += 4;
-
-    if (!send_all_fd(fd, hdr, hlen)) return false;
-    if (len == 0) return true;
-
-    uint8_t *masked = (uint8_t *)malloc(len);
-    if (!masked) return false;
-    for (size_t i = 0; i < len; i++) {
-        masked[i] = (uint8_t)(payload[i] ^ mask[i & 3u]);
-    }
-    bool ok = send_all_fd(fd, masked, len);
-    free(masked);
-    return ok;
-}
-
-static void pump_gate_release(JsvmPumpGate *gate) {
-    pthread_mutex_lock(&gate->mu);
-    gate->refs -= 1;
-    bool destroy = (gate->refs == 0);
-    pthread_mutex_unlock(&gate->mu);
-    if (destroy) {
-        pthread_mutex_destroy(&gate->mu);
-        free(gate);
-    }
-}
-
-static void ensure_noop_fn(JsvmContext *ctx) {
-    if (ctx->ref_noop_fn || !ctx->env) return;
-    JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return;
-    JSVM_Value src = NULL, val = NULL;
-    JSVM_Script script = NULL;
-    const char *code = "(function(){})";
-    if (OH_JSVM_CreateStringUtf8(ctx->env, code, 14, &src) == JSVM_OK && src &&
-        OH_JSVM_CompileScript(ctx->env, src, NULL, 0, false, NULL, &script) == JSVM_OK && script &&
-        OH_JSVM_RunScript(ctx->env, script, &val) == JSVM_OK && val) {
-        (void)OH_JSVM_CreateReference(ctx->env, val, 1, &ctx->ref_noop_fn);
-    }
-    clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
-}
-
-static void run_inspector_pump(JsvmContext *ctx) {
-    if (!ctx || !ctx->env || !ctx->vm || ctx->tearing_down) return;
-    ensure_noop_fn(ctx);
-    JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return;
-    /* Brief JS entry lets V8 run pending isolate interrupts queued by the inspector IO thread when the runtime is otherwise idle. */
-    if (ctx->ref_noop_fn) {
-        JSVM_Value fn = NULL, undef = NULL, ret = NULL;
-        if (OH_JSVM_GetReferenceValue(ctx->env, ctx->ref_noop_fn, &fn) == JSVM_OK && fn &&
-            OH_JSVM_GetUndefined(ctx->env, &undef) == JSVM_OK) {
-            (void)OH_JSVM_CallFunction(ctx->env, undef, fn, 0, NULL, &ret);
-            clear_pending_js_exception(ctx);
-        }
-    }
-    bool ran = false;
-    do {
-        ran = false;
-        (void)OH_JSVM_PumpMessageLoop(ctx->vm, &ran);
-    } while (ran);
-    (void)OH_JSVM_PerformMicrotaskCheckpoint(ctx->vm);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
-}
-
-static void pump_task_run(void *data) {
-    JsvmPumpGate *gate = (JsvmPumpGate *)data;
-    if (!gate) return;
-    pthread_mutex_lock(&gate->mu);
-    bool run = gate->alive && gate->ctx != NULL;
-    JsvmContext *ctx = gate->ctx;
-    gate->queued = false;
-    pthread_mutex_unlock(&gate->mu);
-    if (run) {
-        run_inspector_pump(ctx);
-    }
-    pump_gate_release(gate);
-}
-
-static void pump_task_cancel(void *data) {
-    JsvmPumpGate *gate = (JsvmPumpGate *)data;
-    if (!gate) return;
-    pthread_mutex_lock(&gate->mu);
-    gate->queued = false;
-    pthread_mutex_unlock(&gate->mu);
-    pump_gate_release(gate);
-}
-
-static void schedule_inspector_pump(JsvmInspector *ins) {
-    if (!ins) return;
-    pthread_mutex_lock(&ins->mu);
-    if (ins->stopping || !ins->enqueue || !ins->pump_gate) {
-        pthread_mutex_unlock(&ins->mu);
-        return;
-    }
-    JsvmInspectorEnqueueFn enqueue = ins->enqueue;
-    void *user_data = ins->user_data;
-    JsvmPumpGate *gate = ins->pump_gate;
-    pthread_mutex_lock(&gate->mu);
-    if (!gate->alive || gate->queued) {
-        pthread_mutex_unlock(&gate->mu);
-        pthread_mutex_unlock(&ins->mu);
-        return;
-    }
-    gate->queued = true;
-    /* Take one ref for the queued task and one temporary ref across enqueue(). */
-    gate->refs += 2;
-    pthread_mutex_unlock(&gate->mu);
-    pthread_mutex_unlock(&ins->mu);
-
-    if (!enqueue(pump_task_run, pump_task_cancel, gate, user_data)) {
-        pthread_mutex_lock(&gate->mu);
-        gate->queued = false;
-        pthread_mutex_unlock(&gate->mu);
-        pump_gate_release(gate);
-    }
-    pump_gate_release(gate);
-}
-
-static void bump_inspector_tx(JsvmInspector *ins) {
-    if (!ins) return;
-    pthread_mutex_lock(&ins->mu);
-    if (!ins->stopping) {
-        ins->tx_seq += 1;
-        pthread_cond_signal(&ins->nudge_cond);
-    }
-    pthread_mutex_unlock(&ins->mu);
-    schedule_inspector_pump(ins);
-}
-
-static void *nudge_thread_main(void *arg) {
-    JsvmInspector *ins = (JsvmInspector *)arg;
-    /* Follow outbound frames with short bounded nudges so V8 isolate interrupts cannot strand after our immediate pump beats the inspector IO thread. */
-    static const long delays_ms[] = { 2, 10, 30, 80 };
-    uint64_t handled_seq = 0;
-
-    pthread_mutex_lock(&ins->mu);
-    for (;;) {
-        while (!ins->stopping && ins->tx_seq == handled_seq) {
-            pthread_cond_wait(&ins->nudge_cond, &ins->mu);
-        }
-        if (ins->stopping) break;
-
-        uint64_t target_seq = ins->tx_seq;
-        size_t step = 0;
-        while (!ins->stopping && step < sizeof(delays_ms) / sizeof(delays_ms[0])) {
-            struct timeval tv;
-            gettimeofday(&tv, NULL);
-            uint64_t ns = (uint64_t)tv.tv_sec * 1000000000ULL +
-                          (uint64_t)tv.tv_usec * 1000ULL +
-                          (uint64_t)delays_ms[step] * 1000000ULL;
-            struct timespec ts;
-            ts.tv_sec = (time_t)(ns / 1000000000ULL);
-            ts.tv_nsec = (long)(ns % 1000000000ULL);
-            (void)pthread_cond_timedwait(&ins->nudge_cond, &ins->mu, &ts);
-            if (ins->stopping) break;
-            if (ins->tx_seq != target_seq) {
-                target_seq = ins->tx_seq;
-                step = 0;
-                continue;
-            }
-            pthread_mutex_unlock(&ins->mu);
-            schedule_inspector_pump(ins);
-            pthread_mutex_lock(&ins->mu);
-            if (ins->tx_seq != target_seq) {
-                target_seq = ins->tx_seq;
-                step = 0;
-                continue;
-            }
-            step += 1;
-        }
-        if (ins->tx_seq == target_seq) {
-            handled_seq = target_seq;
-        }
-    }
-    pthread_mutex_unlock(&ins->mu);
-    return NULL;
-}
-
-static void *session_reader_main(void *arg) {
-    JsvmInsSession *sess = (JsvmInsSession *)arg;
-    JsvmInspector *ins = sess->ins;
-    int fd = sess->sock_fd;
-    size_t max_msg = ins->max_message_bytes > 0 ? ins->max_message_bytes : (64u * 1024u * 1024u);
-
-    char *accum = NULL;
-    size_t accum_len = 0;
-    size_t accum_cap = 0;
-    bool in_message = false;
-
-    for (;;) {
-        uint8_t h2[2];
-        if (!recv_exact_fd(fd, h2, 2)) break;
-        bool fin = (h2[0] & 0x80u) != 0;
-        uint8_t opcode = (uint8_t)(h2[0] & 0x0Fu);
-        bool masked = (h2[1] & 0x80u) != 0;
-        uint64_t plen = (uint64_t)(h2[1] & 0x7Fu);
-        if (plen == 126u) {
-            uint8_t ext[2];
-            if (!recv_exact_fd(fd, ext, 2)) break;
-            plen = ((uint64_t)ext[0] << 8) | (uint64_t)ext[1];
-        } else if (plen == 127u) {
-            uint8_t ext[8];
-            if (!recv_exact_fd(fd, ext, 8)) break;
-            plen = 0;
-            for (int i = 0; i < 8; i++) plen = (plen << 8) | (uint64_t)ext[i];
-        }
-        uint8_t mkey[4] = {0};
-        if (masked && !recv_exact_fd(fd, mkey, 4)) break;
-        if (plen > (uint64_t)max_msg) break;
-        size_t flen = (size_t)plen;
-        uint8_t *fbuf = NULL;
-        if (flen > 0) {
-            fbuf = (uint8_t *)malloc(flen);
-            if (!fbuf) break;
-            if (!recv_exact_fd(fd, fbuf, flen)) {
-                free(fbuf);
-                break;
-            }
-            if (masked) {
-                for (size_t i = 0; i < flen; i++) fbuf[i] ^= mkey[i & 3u];
-            }
-        }
-
-        if (opcode == 0x8u) {
-            free(fbuf);
-            break;
-        }
-        if (opcode == 0x9u) {
-            pthread_mutex_lock(&sess->write_mu);
-            if (!sess->closed) (void)ws_send_masked_frame(fd, 0xAu, fbuf, flen, &ins->mask_seed);
-            pthread_mutex_unlock(&sess->write_mu);
-            free(fbuf);
-            continue;
-        }
-        if (opcode == 0xAu) {
-            free(fbuf);
-            continue;
-        }
-
-        if (opcode == 0x1u || opcode == 0x2u || opcode == 0x0u) {
-            if (opcode != 0x0u) {
-                accum_len = 0;
-                in_message = true;
-            } else if (!in_message) {
-                free(fbuf);
-                break;
-            }
-            if (flen > max_msg - accum_len) {
-                free(fbuf);
-                break;
-            }
-            if (accum_len + flen > accum_cap) {
-                size_t new_cap = accum_cap == 0 ? 4096u : accum_cap;
-                while (new_cap < accum_len + flen) {
-                    if (new_cap > max_msg / 2u) {
-                        new_cap = max_msg;
-                        break;
-                    }
-                    new_cap *= 2u;
-                }
-                char *nb = (char *)realloc(accum, new_cap);
-                if (!nb) {
-                    free(fbuf);
-                    break;
-                }
-                accum = nb;
-                accum_cap = new_cap;
-            }
-            if (flen > 0) {
-                memcpy(accum + accum_len, fbuf, flen);
-                accum_len += flen;
-            }
-            free(fbuf);
-            if (fin) {
-                in_message = false;
-                pthread_mutex_lock(&ins->mu);
-                bool active = !ins->stopping && !sess->closed;
-                uint64_t tok = active ? ++ins->next_token : 0;
-                pthread_mutex_unlock(&ins->mu);
-                if (!active) break;
-                if (ins->emit) {
-                    const char empty_json = '\0';
-                    const char *ptr = accum_len > 0 ? accum : &empty_json;
-                    if (!ins->emit(sess->session_id, ptr, accum_len, tok, ins->user_data)) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            free(fbuf);
-        }
-    }
-
-    free(accum);
-
-    pthread_mutex_lock(&ins->mu);
-    bool notify_close = !ins->stopping && !sess->closed;
-    sess->closed = true;
-    sess->reader_done = true;
-    pthread_mutex_unlock(&ins->mu);
-
-    if (fd >= 0) (void)shutdown(fd, SHUT_RDWR);
-    if (notify_close && ins->close_cb) {
-        ins->close_cb(sess->session_id, ins->user_data);
-    }
-    return NULL;
-}
-
-static void destroy_session_joined(JsvmInsSession *sess) {
-    if (!sess) return;
-    if (sess->sock_fd >= 0) {
-        close(sess->sock_fd);
-        sess->sock_fd = -1;
-    }
-    pthread_mutex_destroy(&sess->write_mu);
-    free(sess);
-}
-
-static void reap_zombies_not_self(JsvmInspector *ins) {
-    JsvmInsSession *ready_to_free = NULL;
-    pthread_t self = pthread_self();
-
-    pthread_mutex_lock(&ins->mu);
-    JsvmInsSession **pp = &ins->zombies;
-    while (*pp) {
-        JsvmInsSession *z = *pp;
-        if (z->reader_done && (!z->thread_started || !pthread_equal(self, z->reader_thread))) {
-            *pp = z->next;
-            z->next = ready_to_free;
-            ready_to_free = z;
-        } else {
-            pp = &z->next;
-        }
-    }
-    pthread_mutex_unlock(&ins->mu);
-
-    while (ready_to_free) {
-        JsvmInsSession *next = ready_to_free->next;
-        if (ready_to_free->thread_started) (void)pthread_join(ready_to_free->reader_thread, NULL);
-        destroy_session_joined(ready_to_free);
-        ready_to_free = next;
-    }
-}
-
-JsvmInspector *jsvm_inspector_start(
-    JsvmContext *ctx,
-    int32_t instance_id,
-    JsvmInspectorEmitFn emit,
-    JsvmInspectorCloseFn close_cb,
-    JsvmInspectorEnqueueFn enqueue,
-    void *user_data,
-    size_t max_message_bytes,
-    size_t max_backlog_bytes) {
-    (void)instance_id;
-    (void)max_backlog_bytes;
-    if (!ctx || !ctx->env) return NULL;
-    JsvmInspector *ins = (JsvmInspector *)calloc(1, sizeof(JsvmInspector));
-    if (!ins) return NULL;
-    ins->ctx = ctx;
-    ins->instance_id = instance_id;
-    ins->emit = emit;
-    ins->close_cb = close_cb;
-    ins->enqueue = enqueue;
-    ins->user_data = user_data;
-    ins->max_message_bytes = max_message_bytes;
-    ins->max_backlog_bytes = max_backlog_bytes;
-    ins->mask_seed = (uint32_t)((uintptr_t)ins ^ (uint32_t)getpid());
-    if (ins->mask_seed == 0) ins->mask_seed = 0x12345678u;
-    if (pthread_mutex_init(&ins->mu, NULL) != 0) {
-        free(ins);
-        return NULL;
-    }
-    if (pthread_cond_init(&ins->nudge_cond, NULL) != 0) {
-        pthread_mutex_destroy(&ins->mu);
-        free(ins);
-        return NULL;
-    }
-
-    JsvmPumpGate *gate = (JsvmPumpGate *)calloc(1, sizeof(JsvmPumpGate));
-    if (!gate) {
-        pthread_cond_destroy(&ins->nudge_cond);
-        pthread_mutex_destroy(&ins->mu);
-        free(ins);
-        return NULL;
-    }
-    if (pthread_mutex_init(&gate->mu, NULL) != 0) {
-        free(gate);
-        pthread_cond_destroy(&ins->nudge_cond);
-        pthread_mutex_destroy(&ins->mu);
-        free(ins);
-        return NULL;
-    }
-    gate->refs = 1;
-    gate->ctx = ctx;
-    gate->alive = true;
-    ins->pump_gate = gate;
-
-    uint16_t port = 0;
-    bool opened = false;
-    for (int attempt = 0; attempt < 5; attempt++) {
-        port = pick_loopback_port();
-        if (port == 0) continue;
-        if (OH_JSVM_OpenInspector(ctx->env, "127.0.0.1", port) == JSVM_OK) {
-            opened = true;
-            break;
-        }
-    }
-    if (!opened || !fetch_inspector_ws_path(port, ins->ws_path, sizeof(ins->ws_path))) {
-        if (opened) (void)OH_JSVM_CloseInspector(ctx->env);
-        pump_gate_release(gate);
-        pthread_cond_destroy(&ins->nudge_cond);
-        pthread_mutex_destroy(&ins->mu);
-        free(ins);
-        return NULL;
-    }
-    ins->port = port;
-    ensure_noop_fn(ctx);
-    if (pthread_create(&ins->nudge_thread, NULL, nudge_thread_main, ins) != 0) {
-        (void)OH_JSVM_CloseInspector(ctx->env);
-        pump_gate_release(gate);
-        pthread_cond_destroy(&ins->nudge_cond);
-        pthread_mutex_destroy(&ins->mu);
-        free(ins);
-        return NULL;
-    }
-    ins->nudge_started = true;
-    ctx->inspector = ins;
-    return ins;
-}
-
-bool jsvm_inspector_session_open(JsvmInspector *ins, uint64_t session_id) {
-    if (!ins) return false;
-    reap_zombies_not_self(ins);
-
-    pthread_mutex_lock(&ins->mu);
-    if (ins->stopping) {
-        pthread_mutex_unlock(&ins->mu);
-        return false;
-    }
-    uint16_t port = ins->port;
-    char ws_path[128];
-    memcpy(ws_path, ins->ws_path, sizeof(ws_path));
-    pthread_mutex_unlock(&ins->mu);
-
-    int fd = connect_loopback(port);
-    if (fd < 0) return false;
-    if (!ws_client_handshake(fd, port, ws_path)) {
-        close(fd);
-        return false;
-    }
-
-    JsvmInsSession *sess = (JsvmInsSession *)calloc(1, sizeof(JsvmInsSession));
-    if (!sess) {
-        close(fd);
-        return false;
-    }
-    sess->ins = ins;
-    sess->session_id = session_id;
-    sess->sock_fd = fd;
-    if (pthread_mutex_init(&sess->write_mu, NULL) != 0) {
-        free(sess);
-        close(fd);
-        return false;
-    }
-
-    pthread_mutex_lock(&ins->mu);
-    if (ins->stopping) {
-        pthread_mutex_unlock(&ins->mu);
-        destroy_session_joined(sess);
-        return false;
-    }
-    sess->next = ins->sessions;
-    ins->sessions = sess;
-    if (pthread_create(&sess->reader_thread, NULL, session_reader_main, sess) == 0) {
-        sess->thread_started = true;
-    } else {
-        ins->sessions = sess->next;
-        pthread_mutex_unlock(&ins->mu);
-        destroy_session_joined(sess);
-        return false;
-    }
-    pthread_mutex_unlock(&ins->mu);
-    bump_inspector_tx(ins);
-    return true;
-}
-
-bool jsvm_inspector_message(JsvmInspector *ins, uint64_t session_id, const char *json, size_t len) {
-    if (!ins || !json) return false;
-    pthread_mutex_lock(&ins->mu);
-    if (ins->stopping) {
-        pthread_mutex_unlock(&ins->mu);
-        return false;
-    }
-    JsvmInsSession *target = NULL;
-    for (JsvmInsSession *s = ins->sessions; s; s = s->next) {
-        if (s->session_id == session_id && !s->closed) {
-            target = s;
-            break;
-        }
-    }
-    if (!target) {
-        pthread_mutex_unlock(&ins->mu);
-        return false;
-    }
-    pthread_mutex_lock(&target->write_mu);
-    int fd = target->sock_fd;
-    bool ok = !target->closed && fd >= 0 && ws_send_masked_frame(fd, 0x1u, (const uint8_t *)json, len, &ins->mask_seed);
-    pthread_mutex_unlock(&target->write_mu);
-    pthread_mutex_unlock(&ins->mu);
-    if (ok) bump_inspector_tx(ins);
-    return ok;
-}
-
-void jsvm_inspector_session_close(JsvmInspector *ins, uint64_t session_id) {
-    if (!ins) return;
-    pthread_mutex_lock(&ins->mu);
-    JsvmInsSession **pp = &ins->sessions;
-    JsvmInsSession *removed = NULL;
-    while (*pp) {
-        if ((*pp)->session_id == session_id) {
-            removed = *pp;
-            *pp = removed->next;
-            removed->closed = true;
-            break;
-        }
-        pp = &(*pp)->next;
-    }
-    if (removed) {
-        pthread_mutex_lock(&removed->write_mu);
-        if (removed->sock_fd >= 0) (void)shutdown(removed->sock_fd, SHUT_RDWR);
-        pthread_mutex_unlock(&removed->write_mu);
-
-        if (removed->thread_started && pthread_equal(pthread_self(), removed->reader_thread)) {
-            /* Reader-thread self-close defers joining until stop or another thread reaps it. */
-            removed->next = ins->zombies;
-            ins->zombies = removed;
-            removed = NULL;
-        }
-    }
-    pthread_mutex_unlock(&ins->mu);
-
-    if (removed) {
-        if (removed->thread_started) (void)pthread_join(removed->reader_thread, NULL);
-        destroy_session_joined(removed);
-    }
-}
-
-void jsvm_inspector_close_sessions(JsvmInspector *ins) {
-    if (!ins) return;
-    pthread_mutex_lock(&ins->mu);
-    for (JsvmInsSession *s = ins->sessions; s; s = s->next) {
-        s->closed = true;
-        pthread_mutex_lock(&s->write_mu);
-        if (s->sock_fd >= 0) (void)shutdown(s->sock_fd, SHUT_RDWR);
-        pthread_mutex_unlock(&s->write_mu);
-    }
-    pthread_mutex_unlock(&ins->mu);
-}
-
-void jsvm_inspector_stop(JsvmInspector *ins) {
-    if (!ins) return;
-    pthread_mutex_lock(&ins->mu);
-    ins->stopping = true;
-    pthread_cond_broadcast(&ins->nudge_cond);
-    bool join_nudge = ins->nudge_started;
-    ins->nudge_started = false;
-    JsvmInsSession *live = ins->sessions;
-    ins->sessions = NULL;
-    JsvmInsSession *zombies = ins->zombies;
-    ins->zombies = NULL;
-    JsvmContext *ctx = ins->ctx;
-    JsvmPumpGate *gate = ins->pump_gate;
-    ins->pump_gate = NULL;
-    for (JsvmInsSession *s = live; s; s = s->next) {
-        s->closed = true;
-        pthread_mutex_lock(&s->write_mu);
-        if (s->sock_fd >= 0) (void)shutdown(s->sock_fd, SHUT_RDWR);
-        pthread_mutex_unlock(&s->write_mu);
-    }
-    pthread_mutex_unlock(&ins->mu);
-
-    if (gate) {
-        pthread_mutex_lock(&gate->mu);
-        gate->alive = false;
-        gate->ctx = NULL;
-        pthread_mutex_unlock(&gate->mu);
-        pump_gate_release(gate);
-    }
-
-    if (ctx) {
-        ctx->inspector = NULL;
-        if (ctx->env) (void)OH_JSVM_CloseInspector(ctx->env);
-    }
-
-    if (join_nudge) (void)pthread_join(ins->nudge_thread, NULL);
-
-    while (live) {
-        JsvmInsSession *next = live->next;
-        if (live->thread_started) (void)pthread_join(live->reader_thread, NULL);
-        destroy_session_joined(live);
-        live = next;
-    }
-    while (zombies) {
-        JsvmInsSession *next = zombies->next;
-        if (zombies->thread_started) (void)pthread_join(zombies->reader_thread, NULL);
-        destroy_session_joined(zombies);
-        zombies = next;
-    }
-
-    pthread_cond_destroy(&ins->nudge_cond);
-    pthread_mutex_destroy(&ins->mu);
-    free(ins);
-}
-
-void jsvm_inspector_console(JsvmContext *ctx, const JsvmValue *args, size_t argc, int level) {
-    if (!ctx || !ctx->env || !ctx->inspector || !ctx->ref_orig_console) return;
-    int idx = (level >= 0 && level < 5) ? level : 0;
-    JSVM_Ref fn_ref = ctx->ref_orig_console_fns[idx] ? ctx->ref_orig_console_fns[idx] : ctx->ref_orig_console_fns[0];
-    if (!fn_ref) return;
-
-    JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return;
-    JSVM_Value this_obj = NULL, fn_val = NULL;
-    if (OH_JSVM_GetReferenceValue(ctx->env, ctx->ref_orig_console, &this_obj) == JSVM_OK && this_obj &&
-        OH_JSVM_GetReferenceValue(ctx->env, fn_ref, &fn_val) == JSVM_OK && fn_val) {
-        JSVM_Value stack_args[16];
-        JSVM_Value *jargs = stack_args;
-        bool alloc_ok = true;
-        if (argc > 16) {
-            jargs = (JSVM_Value *)malloc(argc * sizeof(JSVM_Value));
-            if (!jargs) alloc_ok = false;
-        }
-        if (alloc_ok) {
-            for (size_t i = 0; i < argc; i++) {
-                JSVM_Value jv = NULL;
-                if (!unwrap(ctx, args ? args[i] : NULL, &jv) || !jv) {
-                    (void)OH_JSVM_GetUndefined(ctx->env, &jv);
-                }
-                jargs[i] = jv;
-            }
-            JSVM_Value ignored = NULL;
-            (void)OH_JSVM_CallFunction(ctx->env, this_obj, fn_val, argc, argc > 0 ? jargs : NULL, &ignored);
-            if (jargs != stack_args) free(jargs);
-        }
-    }
-    clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
-}

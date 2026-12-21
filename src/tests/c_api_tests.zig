@@ -1418,12 +1418,12 @@ test "c_api: library_backend and capabilities match compile-time backend" {
         try std.testing.expect((caps.flags & F.safari_web_inspector) == 0);
     } else {
         try std.testing.expect((caps.flags & F.heap_stack_limit) == 0);
-        try std.testing.expect((caps.flags & F.heap_usage_snapshot) == 0);
+        try std.testing.expectEqual(backend.active_backend == .jsvm, (caps.flags & F.heap_usage_snapshot) != 0);
         try std.testing.expect((caps.flags & F.explicit_bytecode) == 0);
         try std.testing.expect((caps.flags & F.persistent_bytecode_cache) == 0);
         try std.testing.expectEqual(backend.active_backend == .jsc, (caps.flags & F.safari_web_inspector) != 0);
     }
-    if (backend.active_backend != .jsc and @import("build_options").inspector) {
+    if (backend.active_backend != .jsc and backend.active_backend != .jsvm and @import("build_options").inspector) {
         try std.testing.expect((caps.flags & F.cdp_source_debugger) != 0);
     } else {
         try std.testing.expect((caps.flags & F.cdp_source_debugger) == 0);

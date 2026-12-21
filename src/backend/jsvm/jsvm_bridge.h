@@ -90,6 +90,7 @@ bool jsvm_is_constructor(JsvmContext *ctx, JsvmValue v);
 bool jsvm_to_bool(JsvmContext *ctx, JsvmValue v);
 bool jsvm_to_int32(JsvmContext *ctx, JsvmValue v, int32_t *out);
 bool jsvm_to_float64(JsvmContext *ctx, JsvmValue v, double *out);
+bool jsvm_to_float64_or_throw(JsvmContext *ctx, JsvmValue v, double *out);
 char *jsvm_value_to_utf8_n(JsvmContext *ctx, JsvmValue v, size_t *out_len);
 uint16_t *jsvm_value_to_utf16_n(JsvmContext *ctx, JsvmValue v, size_t *out_len);
 char *jsvm_json_stringify(JsvmContext *ctx, JsvmValue v, size_t *out_len);
@@ -200,28 +201,6 @@ void jsvm_root_identity_free(JsvmContext *ctx, JsvmRootIdentity *id);
 JsvmValue jsvm_native_handle_create(JsvmContext *ctx, void *handle_data, JsvmNativeFn call_fn, JsvmFinalizeFn fin);
 void *jsvm_native_handle_get(JsvmContext *ctx, JsvmValue v);
 bool jsvm_native_handle_is(JsvmContext *ctx, JsvmValue v);
-
-typedef struct JsvmInspector JsvmInspector;
-typedef void (*JsvmTaskCallback)(void *data);
-typedef bool (*JsvmInspectorEmitFn)(uint64_t session_id, const char *json, size_t len, uint64_t token, void *user_data);
-typedef void (*JsvmInspectorCloseFn)(uint64_t session_id, void *user_data);
-typedef bool (*JsvmInspectorEnqueueFn)(JsvmTaskCallback run, JsvmTaskCallback cancel, void *data, void *user_data);
-
-JsvmInspector *jsvm_inspector_start(
-    JsvmContext *ctx,
-    int32_t instance_id,
-    JsvmInspectorEmitFn emit,
-    JsvmInspectorCloseFn close_cb,
-    JsvmInspectorEnqueueFn enqueue,
-    void *user_data,
-    size_t max_message_bytes,
-    size_t max_backlog_bytes);
-bool jsvm_inspector_session_open(JsvmInspector *inspector, uint64_t session_id);
-bool jsvm_inspector_message(JsvmInspector *inspector, uint64_t session_id, const char *json, size_t len);
-void jsvm_inspector_session_close(JsvmInspector *inspector, uint64_t session_id);
-void jsvm_inspector_close_sessions(JsvmInspector *inspector);
-void jsvm_inspector_stop(JsvmInspector *inspector);
-void jsvm_inspector_console(JsvmContext *ctx, const JsvmValue *args, size_t argc, int level);
 
 #ifdef __cplusplus
 }

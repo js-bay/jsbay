@@ -67,9 +67,9 @@ fn domainByName(domains: []const std.json.Value, name: []const u8) ?std.json.Val
 fn expectedDomains() []const []const u8 {
     return switch (backend.active_backend) {
         .quickjs_ng, .quickjs => &.{ "Runtime", "Debugger", "Profiler", "HeapProfiler", "Performance", "Schema" },
-        .jsc => &.{ "Runtime", "HeapProfiler", "Performance", "Schema" },
+        .jsc, .jsvm => &.{ "Runtime", "HeapProfiler", "Performance", "Schema" },
         .escargot => &.{ "Runtime", "Debugger", "HeapProfiler", "Performance", "Schema" },
-        .hermes, .jsvm => &.{ "Runtime", "Debugger", "Profiler", "HeapProfiler", "Performance", "Schema" },
+        .hermes => &.{ "Runtime", "Debugger", "Profiler", "HeapProfiler", "Performance", "Schema" },
     };
 }
 

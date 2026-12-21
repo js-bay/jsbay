@@ -293,3 +293,41 @@ pub const installModuleLoader = module_mod.installModuleLoader;
 pub const uninstallModuleLoader = module_mod.uninstallModuleLoader;
 pub const jsvmEvalModule = module_mod.jsvmEvalModule;
 pub const jsvmImportModule = module_mod.jsvmImportModule;
+
+pub fn jsbay_qjsWeakAttach(ctx: lifecycle.Context, cell: *@import("../value/reference.zig").WeakCell, target: value_mod.Value) bool {
+    const reference_mod = @import("../value/reference.zig");
+    if (ctx == null or target == null or !c_api.jsvm_is_object(ctx, target)) return false;
+    const wd = reference_mod.WatcherData.create(cell.allocator) orelse return false;
+    // +1 for the WeakCell and +1 for the native finalizer callback.
+    wd.retain();
+    const weak_ref = c_api.jsvm_weak_ref_create(ctx, target, wd, reference_mod.weakFinalizerCallback) orelse {
+        wd.release();
+        wd.release();
+        return false;
+    };
+    wd.native_handle = weak_ref;
+    cell.watcher = wd;
+    return true;
+}
+
+pub fn jsbay_qjsWeakGetLive(ctx: lifecycle.Context, cell: *@import("../value/reference.zig").WeakCell) ?value_mod.Value {
+    const wd = cell.watcher orelse return null;
+    if (wd.target_collected) return null;
+    const weak_ref = wd.native_handle orelse return null;
+    const live = c_api.jsvm_weak_ref_get_live(ctx, weak_ref);
+    if (live == null) {
+        wd.target_collected = true;
+        return null;
+    }
+    return live;
+}
+
+pub fn jsbay_qjsWeakRelease(ctx: lifecycle.Context, cell: *@import("../value/reference.zig").WeakCell) void {
+    const wd = cell.watcher orelse return;
+    cell.watcher = null;
+    if (wd.native_handle) |weak_ref| {
+        c_api.jsvm_weak_ref_release(ctx, weak_ref);
+        wd.native_handle = null;
+    }
+    wd.release();
+}

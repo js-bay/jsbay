@@ -175,7 +175,7 @@ pub fn capabilityFlagsFor(tag: BackendType, primary: bool) u32 {
     } else if (tag == .jsvm) {
         flags |= CapabilityFlags.heap_usage_snapshot;
     }
-    if (primary and (supportsDebugger(tag) or isHermesBackend(tag) or isJsvmBackend(tag)) and build_options.inspector) {
+    if (primary and (supportsDebugger(tag) or isHermesBackend(tag)) and build_options.inspector) {
         flags |= CapabilityFlags.cdp_source_debugger;
     }
     if (primary and tag == .jsc) {

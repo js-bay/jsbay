@@ -21,7 +21,7 @@ fn instanceIdFromCtx(ctx: Context) i32 {
     return @bitCast(@as(u32, @truncate(@intFromPtr(p))));
 }
 
-fn consoleImpl(ctx: ?*c_api.Context, args: ?[*]const Value, argc: usize, level: types.LogLevel, method_kind: c_int) Value {
+fn consoleImpl(ctx: ?*c_api.Context, args: ?[*]const Value, argc: usize, level: types.LogLevel) Value {
     const c = ctx orelse return null;
     const alloc = std.heap.page_allocator;
     var buf: std.ArrayList(u8) = .empty;
@@ -54,24 +54,23 @@ fn consoleImpl(ctx: ?*c_api.Context, args: ?[*]const Value, argc: usize, level: 
 
     console_log.deliver(id, level, c_msg.ptr);
     console_tap.fire(id, level, c_msg.ptr);
-    c_api.jsvm_inspector_console(c, args, argc, method_kind);
     return value_mod.undefinedValue();
 }
 
 fn jsLog(ctx: ?*c_api.Context, _: Value, args: ?[*]const Value, argc: usize, _: ?*anyopaque) callconv(.c) Value {
-    return consoleImpl(ctx, args, argc, .debug, 0);
+    return consoleImpl(ctx, args, argc, .debug);
 }
 fn jsDebug(ctx: ?*c_api.Context, _: Value, args: ?[*]const Value, argc: usize, _: ?*anyopaque) callconv(.c) Value {
-    return consoleImpl(ctx, args, argc, .debug, 1);
+    return consoleImpl(ctx, args, argc, .debug);
 }
 fn jsInfo(ctx: ?*c_api.Context, _: Value, args: ?[*]const Value, argc: usize, _: ?*anyopaque) callconv(.c) Value {
-    return consoleImpl(ctx, args, argc, .info, 2);
+    return consoleImpl(ctx, args, argc, .info);
 }
 fn jsWarn(ctx: ?*c_api.Context, _: Value, args: ?[*]const Value, argc: usize, _: ?*anyopaque) callconv(.c) Value {
-    return consoleImpl(ctx, args, argc, .warn, 3);
+    return consoleImpl(ctx, args, argc, .warn);
 }
 fn jsError(ctx: ?*c_api.Context, _: Value, args: ?[*]const Value, argc: usize, _: ?*anyopaque) callconv(.c) Value {
-    return consoleImpl(ctx, args, argc, .err, 4);
+    return consoleImpl(ctx, args, argc, .err);
 }
 
 fn bindMethod(ctx: Context, console: Value, name: []const u8, fn_ptr: c_api.NativeFn) void {

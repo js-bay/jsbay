@@ -12,9 +12,9 @@ pub const ProtocolBackend = enum { quickjs_ng, quickjs, jsc, escargot, hermes, j
 pub fn protocolJson(comptime backend: ProtocolBackend, comptime heap_snapshot: bool) []const u8 {
     return switch (backend) {
         .quickjs_ng, .quickjs => if (heap_snapshot) @embedFile("protocol-quickjs.json") else @embedFile("protocol-quickjs-no-heap.json"),
-        .jsc => @embedFile("protocol-jsc.json"),
+        .jsc, .jsvm => @embedFile("protocol-jsc.json"),
         .escargot => @embedFile("protocol-escargot.json"),
-        .hermes, .jsvm => @embedFile("protocol-hermes.json"),
+        .hermes => @embedFile("protocol-hermes.json"),
     };
 }
 
