@@ -634,12 +634,13 @@ fun runKotlinConsumer() {
                         ) { "Kotlin cache single execution" }
                     }
             }
-        engine.evaluate(
-            "globalThis.kotlinCache=(globalThis.kotlinCache||0)+1;kotlinCache",
-            "kotlin-cache.js",
-            cache.absolutePath,
-            "v1",
-        ).use { check(it.number() == 3.0 && engine.lastCacheHit) { "String reuses byte source cache" } }
+        engine
+            .evaluate(
+                "globalThis.kotlinCache=(globalThis.kotlinCache||0)+1;kotlinCache",
+                "kotlin-cache.js",
+                cache.absolutePath,
+                "v1",
+            ).use { check(it.number() == 3.0 && engine.lastCacheHit) { "String reuses byte source cache" } }
         val input = byteArrayOf(0, 1, -1, 42)
         engine.arrayBuffer(byteArrayOf()).use { empty ->
             engine.arrayBuffer(input).use { buffer ->

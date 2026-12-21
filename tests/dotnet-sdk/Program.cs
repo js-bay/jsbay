@@ -51,9 +51,10 @@ using (var engine = new Engine(41001))
         Check.Equal(false, engine.PostScript(invalid), "invalid UTF-8 submission rejected");
     }
     var nulSource = System.Text.Encoding.UTF8.GetBytes("40+2\0@");
-    using (var thrown = Check.Throws<JsBayException>(() => engine.Evaluate(nulSource), "NUL must not truncate source").Value)
+    var nulThrown = Check.Throws<JsException>(() => engine.Evaluate(nulSource), "NUL must not truncate source");
+    using (nulThrown.Value)
     {
-        Check.Equal(true, thrown is not null, "NUL source syntax error has a value");
+        Check.Equal(true, nulThrown.Value is not null, "NUL source syntax error has a value");
     }
 
     var byteCacheDirectory = Directory.CreateTempSubdirectory("jsbay-byte-cache-");

@@ -1,10 +1,10 @@
 import { Engine, JsBayStatus, JsBayStatusError, JsException, Value, ValueKind } from './JsBay';
 
 declare const process: { env: { TMPDIR?: string } };
-const cacheDirectory = `${process.env.TMPDIR}/jsbay-facade-cache`;
 if (process.env.TMPDIR === undefined) {
   throw new Error('TMPDIR must select the test cache directory');
 }
+const cacheDirectory = `${process.env.TMPDIR}/jsbay-facade-cache`;
 
 function expect(condition: boolean, message: string): void {
   if (!condition) {
