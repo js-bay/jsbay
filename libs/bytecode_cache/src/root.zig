@@ -146,16 +146,43 @@ const win32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn CreateDirectoryW(lpPathName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) w.BOOL;
     extern "kernel32" fn MoveFileExW(lpExistingFileName: [*:0]const u16, lpNewFileName: ?[*:0]const u16, dwFlags: u32) callconv(.winapi) w.BOOL;
     extern "kernel32" fn DeleteFileW(lpFileName: [*:0]const u16) callconv(.winapi) w.BOOL;
+    extern "kernel32" fn GetFullPathNameW(lpFileName: [*:0]const u16, nBufferLength: u32, lpBuffer: ?[*]u16, lpFilePart: ?*?[*]u16) callconv(.winapi) u32;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 } else struct {};
 
 fn toWindowsPathZ(allocator: std.mem.Allocator, path: []const u8) ?[:0]u16 {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
-    const wide = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return null;
-    for (wide) |*ch| {
+    const raw = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return null;
+    defer allocator.free(raw);
+    for (raw) |*ch| {
         if (ch.* == '/') ch.* = '\\';
     }
-    return wide;
+    if (raw.len >= 4 and raw[0] == '\\' and raw[1] == '\\' and raw[2] == '?' and raw[3] == '\\') {
+        return allocator.dupeSentinel(u16, raw, 0) catch null;
+    }
+    const needed = win32.GetFullPathNameW(raw.ptr, 0, null, null);
+    if (needed == 0) return null;
+    const full = allocator.alloc(u16, needed) catch return null;
+    defer allocator.free(full);
+    const actual = win32.GetFullPathNameW(raw.ptr, needed, full.ptr, null);
+    if (actual == 0 or actual >= needed) return null;
+    const resolved = full[0..actual];
+
+    const extended_prefix = [_]u16{ '\\', '\\', '?', '\\' };
+    const unc_prefix = [_]u16{ '\\', '\\', '?', '\\', 'U', 'N', 'C', '\\' };
+    if (resolved.len >= 4 and resolved[0] == '\\' and resolved[1] == '\\' and resolved[2] == '?' and resolved[3] == '\\') {
+        return allocator.dupeSentinel(u16, resolved, 0) catch null;
+    }
+    if (resolved.len >= 2 and resolved[0] == '\\' and resolved[1] == '\\') {
+        const out = allocator.allocSentinel(u16, unc_prefix.len + resolved.len - 2, 0) catch return null;
+        @memcpy(out[0..unc_prefix.len], &unc_prefix);
+        @memcpy(out[unc_prefix.len..], resolved[2..]);
+        return out;
+    }
+    const out = allocator.allocSentinel(u16, extended_prefix.len + resolved.len, 0) catch return null;
+    @memcpy(out[0..extended_prefix.len], &extended_prefix);
+    @memcpy(out[extended_prefix.len..], resolved);
+    return out;
 }
 
 fn createWindowsDirPath(allocator: std.mem.Allocator, path: []const u8) bool {
@@ -163,11 +190,11 @@ fn createWindowsDirPath(allocator: std.mem.Allocator, path: []const u8) bool {
     const wide = toWindowsPathZ(allocator, path) orelse return false;
     defer allocator.free(wide);
     var start: usize = 0;
-    if (wide.len >= 3 and wide[1] == ':' and wide[2] == '\\') {
-        start = 3;
-    } else if (wide.len >= 2 and wide[0] == '\\' and wide[1] == '\\') {
+    if (wide.len >= 8 and wide[0] == '\\' and wide[1] == '\\' and wide[2] == '?' and wide[3] == '\\' and
+        wide[4] == 'U' and wide[5] == 'N' and wide[6] == 'C' and wide[7] == '\\')
+    {
         var seps: usize = 0;
-        start = 2;
+        start = 8;
         while (start < wide.len) : (start += 1) {
             if (wide[start] == '\\') {
                 seps += 1;
@@ -177,6 +204,12 @@ fn createWindowsDirPath(allocator: std.mem.Allocator, path: []const u8) bool {
                 }
             }
         }
+    } else if (wide.len >= 7 and wide[0] == '\\' and wide[1] == '\\' and wide[2] == '?' and wide[3] == '\\' and
+        wide[5] == ':' and wide[6] == '\\')
+    {
+        start = 7;
+    } else if (wide.len >= 3 and wide[1] == ':' and wide[2] == '\\') {
+        start = 3;
     }
     var i: usize = start;
     while (i < wide.len) : (i += 1) {
