@@ -23,6 +23,7 @@ typedef struct {
 
 typedef struct {
     JsvmValue value;
+    JsvmValue exception;
     char *err;
     size_t err_len;
 } JsvmValueResult;

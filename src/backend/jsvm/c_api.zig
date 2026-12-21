@@ -17,6 +17,7 @@ pub const EvalResultC = extern struct {
 
 pub const ValueResultC = extern struct {
     value: Value,
+    exception: Value,
     err: ?[*]u8,
     err_len: usize,
 };

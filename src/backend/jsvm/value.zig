@@ -304,9 +304,9 @@ pub fn evalValue(ctx: Context, source: []const u8, filename: []const u8) struct 
     const src_ptr: [*]const u8 = if (source.len > 0) source.ptr else @as([*]const u8, @ptrCast(""));
     const fname_ptr: [*]const u8 = if (filename.len > 0) filename.ptr else @as([*]const u8, @ptrCast(""));
     const r = c_api.jsvm_eval_value(ctx, src_ptr, source.len, fname_ptr, filename.len);
-    if (r.err != null) {
+    if (r.exception != null or r.err != null) {
         const err_text = lifecycle.takeOwnedMallocBytes(r.err, r.err_len);
-        return .{ .value = null, .exception = r.value, .err_text = err_text };
+        return .{ .value = null, .exception = r.exception, .err_text = err_text };
     }
     return .{ .value = r.value, .exception = null, .err_text = null };
 }

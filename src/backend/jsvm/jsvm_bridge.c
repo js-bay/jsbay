@@ -630,7 +630,7 @@ void jsvm_eval_result_free(JsvmEvalResult r) {
 }
 
 JsvmValueResult jsvm_eval_value(JsvmContext *ctx, const char *src, size_t src_len, const char *filename, size_t filename_len) {
-    JsvmValueResult out = { NULL, NULL, 0 };
+    JsvmValueResult out = { NULL, NULL, NULL, 0 };
     if (!ctx || !ctx->env) {
         out.err = dup_bytes_nul("no context", 10);
         out.err_len = out.err ? 10 : 0;
@@ -645,11 +645,15 @@ JsvmValueResult jsvm_eval_value(JsvmContext *ctx, const char *src, size_t src_le
     JSVM_Value val = NULL;
     JSVM_Status st = compile_and_run_internal(ctx, src, src_len, filename, filename_len, &val);
     if (st != JSVM_OK || val == NULL) {
-        capture_exception_value_and_text(ctx, &out.value, &out.err, &out.err_len);
+        capture_exception_value_and_text(ctx, &out.exception, &out.err, &out.err_len);
         (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
         return out;
     }
     out.value = wrap(ctx, val);
+    if (!out.value) {
+        out.err = dup_bytes_nul("Out of memory", 13);
+        out.err_len = out.err ? 13 : 0;
+    }
     (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
     return out;
 }
