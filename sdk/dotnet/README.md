@@ -42,3 +42,13 @@ The application supplies the platform-specific `jsbay` native library through th
 The repository consumer test is `tests/dotnet-sdk/run.sh quickjs_ng` or `tests/dotnet-sdk/run.sh jsc`. Set `DOTNET` when the SDK executable is outside `PATH`, and `JSBAY_DOTNET_ARTIFACTS` to choose the build-artifact directory. It builds the selected shared library and uses the platform native-library search path for that one process.
 
 The managed quality checks use .NET SDK 8.0.426, pinned by the root `global.json`. Run `scripts/quality/dotnet-style.sh check` and `scripts/quality/dotnet-lint.sh check` from any directory; replace `check` with `fix` to apply available Roslyn fixes. Both commands cover the SDK and external consumer, including test-hook code. `self-test` checks each gate against a deliberately invalid temporary source and verifies that fixing twice leaves it unchanged. The lint gate also builds with recommended .NET 8 analyzers and treats warnings as errors, including rules without an automatic fix. Set `DOTNET` when the executable is outside `PATH`.
+
+## UTF-8 script sources
+
+`Evaluate` and `PostScript` accept `string` or `ReadOnlySpan<byte>`. Only the selected span is used; the span is pinned for the native call. Bytes are passed directly without decoding to a host string. Empty sources are valid; malformed or truncated UTF-8 is rejected. Embedded NUL does not terminate the source. `postScript` copies source bytes before returning, so the caller may reuse the buffer immediately. String and byte sources with identical UTF-8 contents share cache entries when caching is supported.
+
+```csharp
+ReadOnlySpan<byte> source = new byte[] { 52, 48, 43, 50 };
+using var value = engine.Evaluate(source);
+bool accepted = engine.PostScript(source);
+```

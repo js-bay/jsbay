@@ -13,3 +13,12 @@ new Engine();
 new Value();
 // @ts-expect-error JavaScript exceptions require an owned Value.
 new JsException('message');
+
+declare const engine: Engine;
+const byteSource = new Uint8Array([52, 50]);
+engine.evaluate(byteSource, 'bytes.js');
+engine.evaluate(byteSource.buffer, 'buffer.js', 'cache', 'v1');
+engine.evaluate(new DataView(byteSource.buffer), 'view.js');
+engine.postScript(byteSource, 'posted.js');
+// @ts-expect-error Script sources exclude arbitrary objects.
+engine.evaluate({}, 'invalid.js');

@@ -111,3 +111,14 @@ Run `make check CHECKS=native-format,harmony-style` through pawl, or `make forma
 `tests/harmony-sdk/build_har.sh` compiles the conformance cases, recursive callback case, and Worker example with the selected SDK’s real ArkTS checker, then packages a HAR without those fixtures. The default fixture targets API 20 and retains API 12 compatibility. To test the actual SDK 12 toolchain, set `HARMONY_TARGET_SDK_VERSION='5.0.0(12)'`; this creates a temporary project without changing the default target. Both builds require a matching OpenHarmony `JSBAY_LIBRARY`, `DEVECO_SDK_HOME`, `HVIGORW`, and `OHPM`. Node host tests exercise the same native bridge and ArkTS facade behavior; they do not prove that a device Worker loads the HAR.
 
 Before shipping Harmony SDK changes, run `make harmony-har-local OUT=/tmp/jsbay-harmony-local` on a machine with the matching SDK 12, Hvigor, OHPM, Node modules, and Zig toolchain configured. This builds fresh `quickjs_ng` and `quickjs` OpenHarmony cores, compiles the ArkTS fixtures with target SDK `5.0.0(12)`, cleans and rebuilds each production HAR, and validates the staged package. The output directory must be empty and outside the checkout; it contains per-backend logs and staged archives. The command stops on the first backend failure and rejects missing or empty HAR output.
+
+## UTF-8 script sources
+
+`evaluate` and `postScript` accept `string` or `BinarySource` (`ArrayBuffer`, TypedArray, or `DataView`). Only the selected view window is used. Bytes are passed directly without decoding to a host string. Empty sources are valid; malformed or truncated UTF-8 is rejected. Embedded NUL does not terminate the source. `postScript` copies source bytes before returning, so the caller may reuse the buffer immediately. String and byte sources with identical UTF-8 contents share cache entries when caching is supported.
+
+```ts
+const source = new Uint8Array([52, 48, 43, 50]);
+const value = engine.evaluate(source, 'bytes.js');
+value.close();
+const accepted = engine.postScript(source, 'posted.js');
+```

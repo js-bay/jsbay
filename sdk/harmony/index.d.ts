@@ -214,8 +214,8 @@ export declare class Engine {
   private constructor();
   static create(instanceId: number, limits?: ResourceLimits): Engine;
   static globalResourceUsage(): ResourceGlobalUsage;
-  evaluate(source: string, filename: string, cacheDir?: string, cacheVersion?: string): Value;
-  postScript(source: string, filename: string, callback?: QueueCallback): boolean;
+  evaluate(source: string | BinarySource, filename: string, cacheDir?: string, cacheVersion?: string): Value;
+  postScript(source: string | BinarySource, filename: string, callback?: QueueCallback): boolean;
   postFence(callback?: QueueCallback, sealShutdown?: boolean): boolean;
   global(): Value;
   newString(value: string): Value;

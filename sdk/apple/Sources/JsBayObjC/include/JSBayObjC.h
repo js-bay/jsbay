@@ -337,6 +337,10 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
                          filename:(NSString *)filename
                             cache:(nullable JSBayCacheOptions *)cache
                             error:(NSError *_Nullable *_Nullable)error;
+- (nullable JSBayValue *)evaluateUTF8Data:(NSData *)source
+                                 filename:(NSString *)filename
+                                    cache:(nullable JSBayCacheOptions *)cache
+                                    error:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayValue *)globalValue:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayValue *)undefinedValue:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayValue *)nullValue:(NSError *_Nullable *_Nullable)error;
@@ -395,6 +399,10 @@ typedef void (^JSBayBytesDeallocator)(void *_Nullable bytes, NSUInteger length);
           filename:(NSString *)filename
         completion:(nullable JSBaySubmissionCompletion)completion
              error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)postScriptUTF8Data:(NSData *)source
+                  filename:(NSString *)filename
+                completion:(nullable JSBaySubmissionCompletion)completion
+                     error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)postFenceSealingShutdown:(BOOL)sealShutdown
                       completion:(nullable JSBaySubmissionCompletion)completion
                            error:(NSError *_Nullable *_Nullable)error;

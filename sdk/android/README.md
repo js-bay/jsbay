@@ -109,3 +109,13 @@ GitHub Packages requires authentication even for public Maven packages. For a lo
 For a build without GitHub Packages credentials, download the engine's Maven ZIP from the public GitHub Release, extract it to a directory, and use `maven { url = uri("/absolute/path/to/extracted/maven-repository") }` instead. Use the same dependency coordinate with either repository.
 
 The release workflow deploys the checked AAR, POM, Gradle module metadata, and sources jar from the Maven ZIP with `scripts/publish-android-maven.sh` and the repository's `GITHUB_TOKEN`. A retry reuses the version when all four files are identical and stops if the version is incomplete or has different contents. `tests/android-sdk/run-maven-deploy-file-consumer.sh <maven.zip> <version> <backend> <mvn> <gradle> [--run-on-device]` deploys to a local file repository, builds an independent consumer, and optionally runs the installed app on an attached Android device.
+
+## UTF-8 script sources
+
+`evaluate` and `postScript` accept `String` or `ByteArray`. Java callers can use the same overloads. Bytes are passed directly without decoding to a host string. Empty sources are valid; malformed or truncated UTF-8 is rejected. Embedded NUL does not terminate the source. `postScript` copies source bytes before returning, so the caller may reuse the buffer immediately. String and byte sources with identical UTF-8 contents share cache entries when caching is supported.
+
+```kotlin
+val source = "40+2".toByteArray(Charsets.UTF_8)
+engine.evaluate(source).use { println(it.number()) }
+val accepted = engine.postScript(source)
+```

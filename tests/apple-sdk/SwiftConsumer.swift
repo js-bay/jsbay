@@ -7,6 +7,24 @@ struct SwiftConsumer {
   static func run() throws {
     let engine = try Engine(id: 81_001, allowMainRunLoopAttach: true)
     defer { try? engine.close() }
+    let byteAnswer = try engine.evaluate(Data("40+2".utf8))
+    guard try byteAnswer.number() == 42 else { fatalError("UTF-8 source result") }
+    try byteAnswer.close()
+    try engine.evaluate(Data()).close()
+    for invalid in [Data([255]), Data([226, 130])] {
+      do {
+        _ = try engine.evaluate(invalid)
+        fatalError("invalid UTF-8 source accepted")
+      } catch let error as JsBayError {
+        guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
+      }
+      guard try !engine.postScript(invalid) else { fatalError("invalid UTF-8 submission accepted") }
+    }
+    do {
+      _ = try engine.evaluate(Data("40+2\u{0000}@".utf8))
+      fatalError("NUL truncated source")
+    } catch let error as JsException { try error.value.close() }
+
     do {
       _ = try engine.evaluate(
         "function namedFailure(){throw new Error('failure')} namedFailure()", filename: "details.js"
@@ -211,7 +229,7 @@ struct SwiftConsumer {
       filename: "cache-probe.js", cache: cacheProbe)
     guard try first.number() == 1, !cacheProbe.didHit else { fatalError("cold cache mismatch") }
     let second = try engine.evaluate(
-      "globalThis.__swiftCache = (globalThis.__swiftCache || 0) + 1; __swiftCache",
+      Data("globalThis.__swiftCache = (globalThis.__swiftCache || 0) + 1; __swiftCache".utf8),
       filename: "cache-probe.js", cache: cacheProbe)
     #if JSBAY_NO_BYTECODE_CACHE
       let expectedHit = false
@@ -476,13 +494,15 @@ struct SwiftConsumer {
     let submissionEngine = try Engine(id: 81_008, allowMainRunLoopAttach: true)
     defer { try? submissionEngine.close() }
     var submissionOutcomes: [SubmissionStatus] = []
+    var sourceBytes = Data("globalThis.__swiftSubmission = 40 + 2".utf8)
     guard
       try submissionEngine.postScript(
-        "globalThis.__swiftSubmission = 40 + 2", filename: "submission-ok.js",
+        sourceBytes, filename: "submission-ok.js",
         completion: {
           submissionOutcomes.append($0.status)
         })
     else { fatalError("Swift postScript admission") }
+    sourceBytes.resetBytes(in: 0..<sourceBytes.count)
     guard
       try submissionEngine.postScript(
         "throw new Error('submission')", filename: "submission-error.js",

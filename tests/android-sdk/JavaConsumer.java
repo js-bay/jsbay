@@ -190,6 +190,19 @@ public final class JavaConsumer {
         "Java status-only exception constructor");
     final int mainInstanceId = 7101;
     try (Engine engine = new Engine(mainInstanceId)) {
+      byte[] source = new byte[] {52, 48, 43, 50};
+      try (Value result = engine.evaluate(source)) {
+        require(result.number() == 42, "Java UTF-8 source overload");
+      }
+      try (Value result = engine.evaluate(source, "bytes.js", null, null)) {
+        require(result.number() == 42, "Java nullable cache arguments");
+      }
+      try (Value result = engine.evaluate("40+2", "string.js", null, null)) {
+        require(result.number() == 42, "Java string overload remains compatible");
+      }
+      require(engine.postScript(source, "bytes-post.js", null), "Java nullable byte completion");
+      require(engine.postScript("40+2", "string-post.js", null), "Java nullable string completion");
+
       rejected(
           () -> new Engine(mainInstanceId),
           io.jsbay.Status.INVALID_ARGUMENT,

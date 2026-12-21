@@ -562,8 +562,8 @@ export class Engine {
   static globalResourceUsage(): ResourceGlobalUsage {
     return invoke(() => native.globalResourceUsage() as ResourceGlobalUsage);
   }
-  evaluate(source: string, filename: string, cacheDir?: string, cacheVersion?: string): Value {
-    const checkedSource = requireWellFormedText(source);
+  evaluate(source: string | BinarySource, filename: string, cacheDir?: string, cacheVersion?: string): Value {
+    const checkedSource = typeof source === 'string' ? requireWellFormedText(source) : source;
     const checkedFilename = requireWellFormedText(filename);
     if ((cacheDir === undefined) !== (cacheVersion === undefined)) {
       throw new JsBayStatusError(JsBayStatus.InvalidArgument);
@@ -575,9 +575,9 @@ export class Engine {
       ? native.evaluate(this.live(), checkedSource, checkedFilename, checkedCacheDir, checkedCacheVersion)
       : native.evaluate(this.live(), checkedSource, checkedFilename)));
   }
-  postScript(source: string, filename: string, callback?: QueueCallback): boolean {
+  postScript(source: string | BinarySource, filename: string, callback?: QueueCallback): boolean {
     const done = callback === undefined ? (_: QueueOutcome): void => {} : callback;
-    return invoke(() => native.postScript(this.live(), requireWellFormedText(source), requireWellFormedText(filename), done) as boolean);
+    return invoke(() => native.postScript(this.live(), typeof source === 'string' ? requireWellFormedText(source) : source, requireWellFormedText(filename), done) as boolean);
   }
   postFence(callback?: QueueCallback, sealShutdown: boolean = false): boolean {
     const done = callback === undefined ? (_: QueueOutcome): void => {} : callback;

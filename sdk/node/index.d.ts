@@ -1,4 +1,5 @@
 export type Binary = ArrayBuffer | ArrayBufferView
+export type ScriptSource = string | Binary
 
 export type JsBayStatusCode = 'JSBAY_OK' | 'JSBAY_EXCEPTION' | 'JSBAY_INVALID_ARGUMENT' | 'JSBAY_WRONG_THREAD' | 'JSBAY_INSTANCE_NOT_FOUND' | 'JSBAY_STALE_VALUE' | 'JSBAY_OUT_OF_MEMORY' | 'JSBAY_UNSUPPORTED' | 'JSBAY_LOOP_FAILED'
 
@@ -141,9 +142,9 @@ export interface Engine {
   readonly id: number
   readonly generation: bigint
   readonly controlToken: ControlToken
-  evaluate(source: string, filename?: string, options?: EvaluateOptions): HostValue
-  evaluateAsync(source: string, filename?: string, options?: EvaluateOptions): Promise<HostValue>
-  evaluateValue(source: string, filename?: string, options?: EvaluateOptions): NodeValue
+  evaluate(source: ScriptSource, filename?: string, options?: EvaluateOptions): HostValue
+  evaluateAsync(source: ScriptSource, filename?: string, options?: EvaluateOptions): Promise<HostValue>
+  evaluateValue(source: ScriptSource, filename?: string, options?: EvaluateOptions): NodeValue
   bind(name: string, callback: HostCallback): void
   bindAsync(name: string, callback: AsyncHostCallback): void
   bindLocal(name: string, callback: LocalHostCallback): void
@@ -174,7 +175,7 @@ export interface Engine {
   snapshot(): EngineSnapshot | undefined
   setLogHandler(callback: ((instanceId: number, level: number, message: string) => void) | null): boolean
   setEventHandler(callback: ((event: EngineEvent) => void) | null): boolean
-  postScript(source: string, filename?: string): Promise<SubmissionResult>
+  postScript(source: ScriptSource, filename?: string): Promise<SubmissionResult>
   postFence(options?: { sealShutdown?: boolean }): Promise<SubmissionResult>
   value(hostValue: HostValue | NodeValue): NodeValue
   global(): NodeValue

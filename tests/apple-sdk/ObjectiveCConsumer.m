@@ -22,6 +22,34 @@ int jsbay_objc_sdk_probe(void) {
                                                allowMainRunLoopAttach:YES
                                                                 error:&error];
         Check(engine != nil, error.localizedDescription);
+        NSData *sourceBytes = [@"40+2" dataUsingEncoding:NSUTF8StringEncoding];
+        JSBayValue *byteAnswer = [engine evaluateUTF8Data:sourceBytes
+                                                 filename:@"bytes.js"
+                                                    cache:nil
+                                                    error:&error];
+        double byteNumber = 0;
+        Check([byteAnswer numberValue:&byteNumber error:&error] && byteNumber == 42,
+              @"UTF-8 source result");
+        [byteAnswer close:NULL];
+        JSBayValue *emptySource = [engine evaluateUTF8Data:[NSData data]
+                                                  filename:@"empty.js"
+                                                     cache:nil
+                                                     error:&error];
+        Check(emptySource != nil, @"empty UTF-8 source");
+        [emptySource close:NULL];
+        const uint8_t invalidSource[] = {0xe2, 0x82};
+        NSData *invalidData = [NSData dataWithBytes:invalidSource length:sizeof(invalidSource)];
+        Check([engine evaluateUTF8Data:invalidData filename:@"invalid.js" cache:nil
+                                 error:&error] == nil &&
+                  error.code == JSBayErrorInvalidArgument,
+              @"truncated UTF-8 source rejected");
+        Check(![engine postScriptUTF8Data:invalidData
+                                 filename:@"invalid.js"
+                               completion:nil
+                                    error:&error],
+              @"truncated UTF-8 submission rejected");
+        error = nil;
+
         error = nil;
         JSBayEngine *duplicate = [[JSBayEngine alloc] initWithIdentifier:81002
                                                   allowMainRunLoopAttach:YES
@@ -241,10 +269,11 @@ int jsbay_objc_sdk_probe(void) {
                                                  version:NSUUID.UUID.UUIDString];
         NSString *cachedSource = @"globalThis.__ocCache=(globalThis.__ocCache||0)+1;__ocCache";
         double cacheNumber = 0;
-        JSBayValue *cold = [engine evaluate:cachedSource
-                                   filename:@"oc-cache.js"
-                                      cache:cache
-                                      error:&error];
+        JSBayValue *cold =
+            [engine evaluateUTF8Data:[cachedSource dataUsingEncoding:NSUTF8StringEncoding]
+                            filename:@"oc-cache.js"
+                               cache:cache
+                               error:&error];
         Check([cold numberValue:&cacheNumber error:&error] && cacheNumber == 1 && !cache.didHit,
               @"cold cache mismatch");
         JSBayValue *warm = [engine evaluate:cachedSource
@@ -612,14 +641,17 @@ int jsbay_objc_sdk_probe(void) {
                                                                     error:&error];
         Check(submission != nil, error.localizedDescription);
         __block NSMutableArray<NSNumber *> *submissionOutcomes = [NSMutableArray array];
-        Check([submission postScript:@"globalThis.__objcSubmission = 40 + 2"
-                            filename:@"submission-ok.js"
-                          completion:^(JSBaySubmissionStatus status, NSData *errorData) {
-                              (void)errorData;
-                              [submissionOutcomes addObject:@(status)];
-                          }
-                               error:&error],
+        NSMutableData *submittedBytes = [[@"globalThis.__objcSubmission = 40 + 2"
+            dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+        Check([submission postScriptUTF8Data:submittedBytes
+                                    filename:@"submission-ok.js"
+                                  completion:^(JSBaySubmissionStatus status, NSData *errorData) {
+                                      (void)errorData;
+                                      [submissionOutcomes addObject:@(status)];
+                                  }
+                                       error:&error],
               error.localizedDescription);
+        [submittedBytes resetBytesInRange:NSMakeRange(0, submittedBytes.length)];
         Check([submission postScript:@"throw new Error('submission')"
                             filename:@"submission-error.js"
                           completion:^(JSBaySubmissionStatus status, NSData *errorData) {

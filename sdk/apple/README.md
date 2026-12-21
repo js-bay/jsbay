@@ -106,3 +106,21 @@ Integrators should treat a Zig SKIP/`WARN` on arm64e-only SDKs as documented beh
 ## Isolation and observability
 
 Prefer `Engine.createOnBackground` (or your own dedicated thread + run loop) so JavaScript never owns the main/UI thread. `getMemoryUsage()`, `runGc()`, and `setEventHandler` are owner-thread reporting hooks. Same-process native faults still terminate the process; see `docs/host-isolation.md`.
+
+## UTF-8 script sources
+
+Swift `evaluate` and `postScript` accept `String` or `Data`. Objective-C callers use `evaluateUTF8Data:filename:cache:error:` and `postScriptUTF8Data:filename:completion:error:` with `NSData`. Bytes are passed directly without decoding to a host string. Empty sources are valid; malformed or truncated UTF-8 is rejected. Embedded NUL does not terminate the source. `postScript` copies source bytes before returning, so the caller may reuse the buffer immediately. String and byte sources with identical UTF-8 contents share cache entries when caching is supported.
+
+```swift
+let source = Data("40+2".utf8)
+let value = try engine.evaluate(source)
+try value.close()
+let accepted = try engine.postScript(source)
+```
+
+```objc
+NSData *source = [@"40+2" dataUsingEncoding:NSUTF8StringEncoding];
+JSBayValue *value = [engine evaluateUTF8Data:source filename:@"bytes.js" cache:nil error:&error];
+[value close:NULL];
+BOOL accepted = [engine postScriptUTF8Data:source filename:@"posted.js" completion:nil error:&error];
+```

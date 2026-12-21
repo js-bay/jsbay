@@ -263,10 +263,24 @@ try {
         const objB = scopeB.newObject()
         scopeA.setKeyNumber(objA, kX, 11)
         scopeB.setKeyNumber(objB, foreignKey, 22)
-        assert.throws(() => scopeB.toNumber(objA), error => error && error.status === 2)
-        assert.throws(() => scopeB.getKey(objA, foreignKey), error => error && error.status === 2)
-        assert.throws(() => scopeA.getKey(objB, kX), error => error && error.status === 2)
+        assert.throws(() => scopeB.toNumber(objA), error => error && error.status === 5)
+        assert.throws(() => scopeB.getKey(objA, foreignKey), error => error && error.status === 5)
+        assert.throws(() => scopeA.getKey(objB, kX), error => error && error.status === 5)
       })
+    })
+    // Exceed 4095 rewinds on the same engine to confirm TurnSlot generations never recycle.
+    turnEngine.withTurn(scope => {
+      const m0 = scope.mark()
+      const firstObj = scope.newObject()
+      scope.setKeyNumber(firstObj, kX, 77)
+      scope.rewind(m0)
+      for (let i = 0; i < 4200; i++) {
+        const m = scope.mark()
+        const tmp = scope.newObject()
+        assert.ok(tmp > 0)
+        scope.rewind(m)
+      }
+      assert.throws(() => scope.getKey(firstObj, kX), error => error && error.status === 5)
     })
     assert.throws(() => turnEngine.releaseKey(foreignKey), error => error && [2, 5].includes(error.status))
     foreignKeyEngine.withTurn(scope => {

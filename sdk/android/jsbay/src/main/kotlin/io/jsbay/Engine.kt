@@ -193,10 +193,27 @@ class Engine
             cacheVersion: String? = null,
         ): Value {
             checkOwner()
+            return evaluateBytes(text(source).toByteArray(Charsets.UTF_8), filename, cacheDirectory, cacheVersion)
+        }
+
+        @JvmOverloads fun evaluate(
+            source: ByteArray,
+            filename: String = "<eval>",
+            cacheDirectory: String? = null,
+            cacheVersion: String? = null,
+        ): Value = evaluateBytes(source, filename, cacheDirectory, cacheVersion)
+
+        private fun evaluateBytes(
+            source: ByteArray,
+            filename: String,
+            cacheDirectory: String?,
+            cacheVersion: String?,
+        ): Value {
+            checkOwner()
             val r =
                 Native.evaluate(
                     id,
-                    text(source).toByteArray(Charsets.UTF_8),
+                    source,
                     text(filename),
                     cacheDirectory?.let(::text),
                     cacheVersion?.let(::text),
@@ -364,10 +381,25 @@ class Engine
             completion: ((SubmissionResult) -> Unit)? = null,
         ): Boolean {
             checkOwner()
+            return postScriptBytes(text(source).toByteArray(Charsets.UTF_8), filename, completion)
+        }
+
+        @JvmOverloads fun postScript(
+            source: ByteArray,
+            filename: String = "<submission>",
+            completion: ((SubmissionResult) -> Unit)? = null,
+        ): Boolean = postScriptBytes(source, filename, completion)
+
+        private fun postScriptBytes(
+            source: ByteArray,
+            filename: String,
+            completion: ((SubmissionResult) -> Unit)?,
+        ): Boolean {
+            checkOwner()
             return Native.postScript(
                 id,
                 generation,
-                text(source).toByteArray(Charsets.UTF_8),
+                source,
                 text(filename),
                 submissionCallback(completion),
             )

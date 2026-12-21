@@ -2104,16 +2104,13 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
         return nil;
     return result;
 }
-- (JSBayValue *)evaluate:(NSString *)source
-                filename:(NSString *)filename
-                   cache:(JSBayCacheOptions *)cache
-                   error:(NSError **)error {
-    if (![self requireOpen:error])
-        return nil;
-    NSData *sourceData, *filenameData, *directoryData, *versionData;
-    jsbay_utf8_t sourceUTF8, filenameUTF8, directoryUTF8, versionUTF8;
-    if (!JSBayUTF8(source, &sourceData, &sourceUTF8, error) ||
-        !JSBayUTF8(filename, &filenameData, &filenameUTF8, error))
+- (JSBayValue *)evaluateUTF8Bytes:(jsbay_utf8_t)sourceUTF8
+                         filename:(NSString *)filename
+                            cache:(JSBayCacheOptions *)cache
+                            error:(NSError **)error {
+    NSData *filenameData, *directoryData, *versionData;
+    jsbay_utf8_t filenameUTF8, directoryUTF8, versionUTF8;
+    if (!JSBayUTF8(filename, &filenameData, &filenameUTF8, error))
         return nil;
     uint64_t value = 0, exception = 0;
     BOOL hit = NO;
@@ -2132,6 +2129,34 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
     if (cache)
         cache.didHit = hit;
     return [self valueResult:status value:value exception:exception error:error];
+}
+- (JSBayValue *)evaluate:(NSString *)source
+                filename:(NSString *)filename
+                   cache:(JSBayCacheOptions *)cache
+                   error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    uint8_t srcStack[1024];
+    NSData *sourceData = nil;
+    jsbay_utf8_t sourceText;
+    if (!JSBayUTF8Buffered(source, srcStack, sizeof(srcStack), &sourceData, &sourceText, error))
+        return nil;
+    return [self evaluateUTF8Bytes:sourceText filename:filename cache:cache error:error];
+}
+- (JSBayValue *)evaluateUTF8Data:(NSData *)source
+                        filename:(NSString *)filename
+                           cache:(JSBayCacheOptions *)cache
+                           error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    if (!source) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return nil;
+    }
+    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+    jsbay_utf8_t sourceUTF8 = {sourceData.bytes, sourceData.length};
+    return [self evaluateUTF8Bytes:sourceUTF8 filename:filename cache:cache error:error];
 }
 - (JSBayValue *)globalValue:(NSError **)error {
     return [self localZeroArg:jsbay_local_global error:error];
@@ -2604,16 +2629,13 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         return NO;
     return jsbay_engine_set_memory_limit(_identifier, x);
 }
-- (BOOL)postScript:(NSString *)source
-          filename:(NSString *)filename
-        completion:(JSBaySubmissionCompletion)completion
-             error:(NSError **)error {
-    if (![self requireOpenCrossThread:error])
-        return NO;
-    NSData *sourceData, *filenameData;
-    jsbay_utf8_t sourceText, filenameText;
-    if (!JSBayUTF8(source, &sourceData, &sourceText, error) ||
-        !JSBayUTF8(filename, &filenameData, &filenameText, error))
+- (BOOL)postScriptUTF8Bytes:(jsbay_utf8_t)sourceText
+                   filename:(NSString *)filename
+                 completion:(JSBaySubmissionCompletion)completion
+                      error:(NSError **)error {
+    NSData *filenameData;
+    jsbay_utf8_t filenameText;
+    if (!JSBayUTF8(filename, &filenameData, &filenameText, error))
         return NO;
     void *user =
         completion ? (void *)CFBridgingRetain([[JSBaySubmissionBinding alloc] init]) : NULL;
@@ -2624,6 +2646,40 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     if (!accepted && user)
         CFBridgingRelease(user);
     return accepted;
+}
+- (BOOL)postScript:(NSString *)source
+          filename:(NSString *)filename
+        completion:(JSBaySubmissionCompletion)completion
+             error:(NSError **)error {
+    if (![self requireOpenCrossThread:error])
+        return NO;
+    uint8_t srcStack[1024];
+    NSData *sourceData = nil;
+    jsbay_utf8_t sourceText;
+    if (!JSBayUTF8Buffered(source, srcStack, sizeof(srcStack), &sourceData, &sourceText, error))
+        return NO;
+    return [self postScriptUTF8Bytes:sourceText
+                            filename:filename
+                          completion:completion
+                               error:error];
+}
+- (BOOL)postScriptUTF8Data:(NSData *)source
+                  filename:(NSString *)filename
+                completion:(JSBaySubmissionCompletion)completion
+                     error:(NSError **)error {
+    if (![self requireOpenCrossThread:error])
+        return NO;
+    if (!source) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
+    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+    jsbay_utf8_t sourceText = {sourceData.bytes, sourceData.length};
+    return [self postScriptUTF8Bytes:sourceText
+                            filename:filename
+                          completion:completion
+                               error:error];
 }
 - (BOOL)postFenceSealingShutdown:(BOOL)sealShutdown
                       completion:(JSBaySubmissionCompletion)completion
