@@ -2639,6 +2639,21 @@ pub export fn jsbay_local_exec_plan_f64(
     return prepared_plan.execPlanF64(scope, plan, local_params, local_param_count, f64_params, f64_param_count, out_value, out_completed, out_exception);
 }
 
+pub export fn jsbay_local_exec_plan_many_f64(
+    scope: u64,
+    plan: ?*prepared_plan.Plan,
+    local_params: ?[*]const u64,
+    local_param_count: usize,
+    f64_params: ?[*]const f64,
+    run_count: usize,
+    f64_stride: usize,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) c_int {
+    return prepared_plan.execPlanManyF64(scope, plan, local_params, local_param_count, f64_params, run_count, f64_stride, out_last, out_completed, out_exception);
+}
+
 pub export fn jsbay_local_record_call_f64(
     scope: u64,
     function: u64,

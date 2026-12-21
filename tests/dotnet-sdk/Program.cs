@@ -65,6 +65,37 @@ using (var engine = new Engine(41001))
     using var bigIntKind = engine.Evaluate("1n", "bigint-kind.js");
     Check.Equal(ValueKind.BigInt, bigIntKind.Kind(), "bigint kind");
 
+    using var addFunc = engine.BindLocal("turnAdd", (scope, _, args) =>
+        TurnScope.Number((TurnScope.TryAsNumber(args[0], out var a) ? a : scope.ToNumber(args[0])) +
+                         (TurnScope.TryAsNumber(args[1], out var b) ? b : scope.ToNumber(args[1]))));
+    using var planXKey = engine.CreateKey("x");
+    using var planFnKey = engine.CreateKey("turnAdd");
+    BatchOp[] ops =
+    [
+        new BatchOp(TurnScope.BatchOpNewObject, DstReg: 0),
+        new BatchOp(TurnScope.BatchOpSetKey, RegMask: TurnScope.BatchRegTarget, Key: planXKey, Target: 0, ThisOrVal: TurnScope.BatchParamF64(0)),
+        new BatchOp(TurnScope.BatchOpGetKey, RegMask: TurnScope.BatchRegTarget, DstReg: 1, Key: planXKey, Target: 0),
+        new BatchOp(TurnScope.BatchOpCallKey, Argc: 2, RegMask: TurnScope.BatchRegArg0, Key: planFnKey, Target: TurnScope.BatchParamLocal(0), Arg0: 1, Arg1: TurnScope.BatchParamF64(1)),
+    ];
+    using var plan = engine.PreparePlan(ops);
+    TurnScope? escapedTurn = null;
+    engine.WithTurn(scope =>
+    {
+        escapedTurn = scope;
+        var g = scope.Global();
+        ReadOnlySpan<ulong> locals = [g];
+        ReadOnlySpan<double> f64 = [19.0, 23.0];
+        Check.Equal(42d, scope.ExecPlanNumber(plan, locals, f64), "PreparedPlan execPlanNumber");
+        ReadOnlySpan<double> rows = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        Check.Equal(11d, scope.ExecPlanManyNumber(plan, locals, rows, 3, 2), "PreparedPlan execPlanManyNumber");
+    });
+    engine.WithTurn(scope =>
+    {
+        var stale = Check.Throws<JsBayException>(() => escapedTurn!.NewObject(), "escaped TurnScope stays stale during active second turn");
+        Check.Equal(Status.StaleValue, stale.Status, "escaped TurnScope status");
+        Check.Equal(true, scope.Global() != 0, "second TurnScope works");
+    });
+
     using var callback = engine.Bind("nativeDouble", (_, args) =>
     {
         return engine.Number(args[0].Number() * 2);

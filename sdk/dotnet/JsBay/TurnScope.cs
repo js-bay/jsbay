@@ -17,6 +17,15 @@ public sealed class PropertyKey : IDisposable
         this.rawKey = rawKey;
     }
 
+    internal ulong RequireUsableOwnerless(Engine expectedEngine)
+    {
+        if (rawKey == 0 || !ReferenceEquals(engine, expectedEngine) || !engine.IsOpen)
+        {
+            throw new JsBayException(Status.StaleValue);
+        }
+        return rawKey;
+    }
+
     internal ulong RequireUsable(Engine expectedEngine)
     {
         if (rawKey == 0 || !ReferenceEquals(engine, expectedEngine) || !engine.IsOpen)
@@ -44,12 +53,84 @@ public sealed class PropertyKey : IDisposable
     }
 }
 
+public readonly record struct BatchOp(
+    byte Opcode,
+    byte Argc = 0,
+    byte RegMask = 0,
+    byte Flags = 0,
+    uint Aux = 0,
+    ushort DstReg = TurnScope.BatchDiscardReg,
+    ushort OutSlot = 0,
+    PropertyKey? Key = null,
+    ulong Target = 0,
+    ulong ThisOrVal = 0,
+    ulong Arg0 = 0,
+    ulong Arg1 = 0,
+    ulong Arg2 = 0,
+    ulong Arg3 = 0);
+
+public sealed class PreparedPlan : IDisposable
+{
+    private readonly Engine engine;
+    private nint rawPlan;
+
+    internal PreparedPlan(Engine engine, IntPtr rawPlan)
+    {
+        this.engine = engine;
+        this.rawPlan = rawPlan;
+    }
+
+    internal IntPtr RequireUsable(Engine expectedEngine)
+    {
+        var current = Volatile.Read(ref rawPlan);
+        if (current == 0 || !ReferenceEquals(engine, expectedEngine) || !engine.IsOpen)
+        {
+            throw new JsBayException(Status.StaleValue);
+        }
+        return current;
+    }
+
+    public void Dispose()
+    {
+        var previous = Interlocked.Exchange(ref rawPlan, 0);
+        if (previous == 0)
+        {
+            return;
+        }
+        if (engine.IsOpen)
+        {
+            engine.RequireOwner();
+        }
+        Native.PlanDestroy(previous);
+    }
+}
+
 public sealed class TurnScope
 {
     public const ulong Undefined = 0xFFFA_0000_0000_0000UL;
     public const ulong Null = 0xFFFA_0000_0000_0001UL;
     public const ulong False = 0xFFF9_0000_0000_0000UL;
     public const ulong True = 0xFFF9_0000_0000_0001UL;
+    public const ushort BatchDiscardReg = 0xFFFF;
+    public const byte BatchOpNop = 0;
+    public const byte BatchOpNewObject = 1;
+    public const byte BatchOpNewArray = 2;
+    public const byte BatchOpGetKey = 3;
+    public const byte BatchOpSetKey = 4;
+    public const byte BatchOpGetIndex = 5;
+    public const byte BatchOpSetIndex = 6;
+    public const byte BatchOpCall = 7;
+    public const byte BatchOpCallKey = 8;
+    public const byte BatchRegTarget = 1 << 0;
+    public const byte BatchRegThis = 1 << 1;
+    public const byte BatchRegArg0 = 1 << 2;
+    public const byte BatchRegArg1 = 1 << 3;
+    public const byte BatchRegArg2 = 1 << 4;
+    public const byte BatchRegArg3 = 1 << 5;
+    public const byte BatchFlagOutLocal = 1 << 0;
+    public const byte BatchFlagSloppyThis = 1 << 1;
+    private const ulong BatchParamF64Tag = 0xFFF9_0001_0000_0000UL;
+    private const ulong BatchParamLocalTag = 0xFFF9_0002_0000_0000UL;
     private const ulong IntTag = 0xFFF8_0000_0000_0000UL;
     private const ulong TagMask = 0xFFFF_0000_0000_0000UL;
     private const ulong QuietNaN = 0x7FF8_0000_0000_0000UL;
@@ -64,6 +145,9 @@ public sealed class TurnScope
     }
 
     internal void Invalidate() => rawScope = 0;
+
+    public static ulong BatchParamF64(uint index) => BatchParamF64Tag | index;
+    public static ulong BatchParamLocal(uint index) => BatchParamLocalTag | index;
 
     public static ulong Bool(bool value) => value ? True : False;
     [SuppressMessage("Naming", "CA1720", Justification = "Matches the 32-bit integer slot constructor represented by the public API.")]
@@ -404,6 +488,89 @@ public sealed class TurnScope
             fixed (ulong* ptr = args)
             {
                 var status = Native.LocalCall(active, function, thisValue, (IntPtr)ptr, (nuint)args.Length, out var result, out var exception);
+                engine.CheckTurnResult(active, status, exception);
+                return result;
+            }
+        }
+    }
+
+    public double RecordCallNumber(ulong function, ulong thisValue, ReadOnlySpan<PropertyKey> keys, ReadOnlySpan<double> values, bool sloppyThis = false)
+    {
+        if (keys.Length != values.Length || keys.Length > 16)
+        {
+            throw new JsBayException(Status.InvalidArgument);
+        }
+        var active = RequireActive();
+        unsafe
+        {
+            var rawKeys = stackalloc ulong[16];
+            for (var i = 0; i < keys.Length; i++)
+            {
+                ArgumentNullException.ThrowIfNull(keys[i]);
+                rawKeys[i] = keys[i].RequireUsable(engine);
+            }
+            fixed (double* valPtr = values)
+            {
+                var flags = sloppyThis ? 1U : 0U;
+                var status = Native.LocalRecordCallF64(active, function, thisValue, (IntPtr)rawKeys, (IntPtr)valPtr, (nuint)keys.Length, flags, out var result, out var exception);
+                engine.CheckTurnResult(active, status, exception);
+                return result;
+            }
+        }
+    }
+
+    public double CallManyNumber(ulong function, ulong thisValue, ReadOnlySpan<double> args, int argcPerCall, bool sloppyThis = false)
+    {
+        if (argcPerCall <= 0 || (args.Length % argcPerCall) != 0)
+        {
+            throw new JsBayException(Status.InvalidArgument);
+        }
+        var active = RequireActive();
+        var callCount = args.Length / argcPerCall;
+        unsafe
+        {
+            fixed (double* argPtr = args)
+            {
+                var flags = sloppyThis ? 1U : 0U;
+                var status = Native.LocalCallManyF64(active, function, thisValue, (IntPtr)argPtr, (nuint)callCount, (nuint)argcPerCall, flags, out var result, out _, out var exception);
+                engine.CheckTurnResult(active, status, exception);
+                return result;
+            }
+        }
+    }
+
+    public double ExecPlanNumber(PreparedPlan plan, ReadOnlySpan<ulong> localParams = default, ReadOnlySpan<double> f64Params = default)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        var active = RequireActive();
+        var rawPlan = plan.RequireUsable(engine);
+        unsafe
+        {
+            fixed (ulong* localPtr = localParams)
+            fixed (double* f64Ptr = f64Params)
+            {
+                var status = Native.LocalExecPlanF64(active, rawPlan, (IntPtr)localPtr, (nuint)localParams.Length, (IntPtr)f64Ptr, (nuint)f64Params.Length, out var result, out _, out var exception);
+                engine.CheckTurnResult(active, status, exception);
+                return result;
+            }
+        }
+    }
+
+    public double ExecPlanManyNumber(PreparedPlan plan, ReadOnlySpan<ulong> localParams, ReadOnlySpan<double> f64Params, int runCount, int f64Stride)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        if (runCount < 0 || f64Stride < 0 || (runCount > 0 && f64Stride > 0 && (f64Params.Length / f64Stride) < runCount))
+        {
+            throw new JsBayException(Status.InvalidArgument);
+        }
+        var active = RequireActive();
+        var rawPlan = plan.RequireUsable(engine);
+        unsafe
+        {
+            fixed (ulong* localPtr = localParams)
+            fixed (double* f64Ptr = f64Params)
+            {
+                var status = Native.LocalExecPlanManyF64(active, rawPlan, (IntPtr)localPtr, (nuint)localParams.Length, (IntPtr)f64Ptr, (nuint)runCount, (nuint)f64Stride, out var result, out _, out var exception);
                 engine.CheckTurnResult(active, status, exception);
                 return result;
             }

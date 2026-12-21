@@ -272,6 +272,25 @@ try {
     const o = scope.newObject()
     assert.throws(() => scope.getKey(o, kX), error => error && error.status === 5)
   })
+  const kXPlan = turnEngine.createKey('x')
+  const touchPlan = turnEngine.preparePlan([
+    { opcode: 1, dstReg: 0 },
+    { opcode: 4, key: kXPlan, target: { reg: 0 }, thisOrVal: 0 },
+    { opcode: 4, key: kY, target: { reg: 0 }, thisOrVal: { paramF64: 0 } },
+    { opcode: 4, key: kOk, target: { reg: 0 }, thisOrVal: true },
+    { opcode: 8, argc: 1, key: kAddTouch, target: { paramLocal: 0 }, args: [{ reg: 0 }] },
+  ])
+  try {
+    turnEngine.withTurn(scope => {
+      const g = scope.global()
+      assert.equal(scope.execPlanNumber(touchPlan, [g], new Float64Array([19])), 20)
+      const cols = new Float64Array([10, 20, 30])
+      assert.equal(scope.execPlanManyNumber(touchPlan, [g], cols, 3, 1), 31)
+    })
+  } finally {
+    turnEngine.destroyPlan(touchPlan)
+    turnEngine.releaseKey(kXPlan)
+  }
   turnEngine.close()
   assert.throws(() => escapedScope.global(), error => error && [4, 5].includes(error.status))
 } finally {

@@ -774,6 +774,8 @@ public final class Engine {
   private var callbackScopes: [CallbackScope] = []
   private var loopBinding: UnsafeMutableRawPointer?
   private var loopRestoreFailure: Int32?
+  private var openPlans: [UInt64: OpaquePointer] = [:]
+  private var nextPlanToken: UInt64 = 1
   fileprivate private(set) var isOpen = true
 
   public convenience init(id: Int32) throws {
@@ -853,10 +855,16 @@ public final class Engine {
       return
     }
     isOpen = false
+    let danglingPlans = openPlans
+    openPlans.removeAll()
     Engine.live.removeValue(forKey: id)
     let binding = self.loopBinding
     self.loopBinding = nil
     Engine.liveLock.unlock()
+
+    for plan in danglingPlans.values {
+      jsbay_plan_destroy(plan)
+    }
 
     defer {
       if let binding {
@@ -1075,10 +1083,71 @@ public final class Engine {
     return PropertyKey(engine: self, rawKey: raw)
   }
 
+  public func preparePlan(_ ops: [BatchOp], flags: UInt32 = 0) throws -> PreparedPlan {
+    try requireOpen()
+    guard !ops.isEmpty, ops.count <= 4096 else {
+      throw JsBayError.status(JsBayStatus.invalidArgument)
+    }
+    var cOps: [jsbay_batch_op_t] = []
+    cOps.reserveCapacity(ops.count)
+    for op in ops {
+      let keyHandle: UInt64
+      if let key = op.key {
+        guard key.engine === self, key.rawKey != 0 else {
+          throw JsBayError.status(JsBayStatus.staleValue)
+        }
+        keyHandle = key.rawKey
+      } else {
+        keyHandle = 0
+      }
+      cOps.append(
+        jsbay_batch_op_t(
+          opcode: op.opcode,
+          argc: op.argc,
+          reg_mask: op.regMask,
+          flags: op.flags,
+          aux: op.aux,
+          dst_reg: op.dstReg,
+          out_slot: op.outSlot,
+          _pad: 0,
+          key: keyHandle,
+          target: op.target,
+          this_or_val: op.thisOrVal,
+          args: (op.arg0, op.arg1, op.arg2, op.arg3)))
+    }
+    var rawPlan: OpaquePointer?
+    let status = cOps.withUnsafeBufferPointer { buf in
+      jsbay_plan_prepare(id, buf.baseAddress, buf.count, flags, &rawPlan)
+    }
+    try requireOK(status)
+    guard let rawPlan else { throw JsBayError.status(JsBayStatus.outOfMemory) }
+    let token = nextPlanToken
+    nextPlanToken &+= 1
+    openPlans[token] = rawPlan
+    return PreparedPlan(engine: self, token: token, rawPlan: rawPlan)
+  }
+
+  fileprivate func closePlan(token: UInt64) throws {
+    if isOpen {
+      try requireOwner()
+    }
+    if let plan = openPlans.removeValue(forKey: token) {
+      jsbay_plan_destroy(plan)
+    }
+  }
+
+  fileprivate func borrowTurnScope(_ rawScope: UInt64) -> TurnScope {
+    TurnScope(engine: self, scope: rawScope)
+  }
+
+  fileprivate func returnTurnScope(_ turnScope: TurnScope) {
+    turnScope.invalidate()
+  }
+
   public func withTurn<T>(_ body: (TurnScope) throws -> T) throws -> T {
     try runTurn { rawScope in
-      let turn = TurnScope(engine: self, scope: rawScope)
-      defer { turn.invalidate() }
+      let turn = borrowTurnScope(rawScope)
+      defer { returnTurnScope(turn) }
       return try body(turn)
     }
   }
@@ -1789,6 +1858,8 @@ public final class PropertyKey {
   fileprivate weak var engine: Engine?
   fileprivate var rawKey: UInt64
 
+  public var rawHandle: UInt64 { rawKey }
+
   fileprivate init(engine: Engine, rawKey: UInt64) {
     self.engine = engine
     self.rawKey = rawKey
@@ -1806,8 +1877,93 @@ public final class PropertyKey {
   }
 }
 
+public struct BatchOp {
+  public let opcode: UInt8
+  public let argc: UInt8
+  public let regMask: UInt8
+  public let flags: UInt8
+  public let aux: UInt32
+  public let dstReg: UInt16
+  public let outSlot: UInt16
+  public let key: PropertyKey?
+  public let target: UInt64
+  public let thisOrVal: UInt64
+  public let arg0: UInt64
+  public let arg1: UInt64
+  public let arg2: UInt64
+  public let arg3: UInt64
+
+  public init(
+    opcode: UInt8,
+    argc: UInt8 = 0,
+    regMask: UInt8 = 0,
+    flags: UInt8 = 0,
+    aux: UInt32 = 0,
+    dstReg: UInt16 = TurnScope.batchDiscardReg,
+    outSlot: UInt16 = 0,
+    key: PropertyKey? = nil,
+    target: UInt64 = 0,
+    thisOrVal: UInt64 = 0,
+    arg0: UInt64 = 0,
+    arg1: UInt64 = 0,
+    arg2: UInt64 = 0,
+    arg3: UInt64 = 0
+  ) {
+    self.opcode = opcode
+    self.argc = argc
+    self.regMask = regMask
+    self.flags = flags
+    self.aux = aux
+    self.dstReg = dstReg
+    self.outSlot = outSlot
+    self.key = key
+    self.target = target
+    self.thisOrVal = thisOrVal
+    self.arg0 = arg0
+    self.arg1 = arg1
+    self.arg2 = arg2
+    self.arg3 = arg3
+  }
+}
+
+public final class PreparedPlan {
+  fileprivate weak var engine: Engine?
+  private let token: UInt64
+  fileprivate var rawPlan: OpaquePointer?
+
+  fileprivate init(engine: Engine, token: UInt64, rawPlan: OpaquePointer) {
+    self.engine = engine
+    self.token = token
+    self.rawPlan = rawPlan
+  }
+
+  public func close() throws {
+    guard rawPlan != nil else { return }
+    try engine?.closePlan(token: token)
+    rawPlan = nil
+  }
+}
+
 public final class TurnScope {
   public static let undefined: UInt64 = 0xFFFA_0000_0000_0000
+  public static let batchDiscardReg: UInt16 = 0xFFFF
+  public static let batchOpNop: UInt8 = 0
+  public static let batchOpNewObject: UInt8 = 1
+  public static let batchOpNewArray: UInt8 = 2
+  public static let batchOpGetKey: UInt8 = 3
+  public static let batchOpSetKey: UInt8 = 4
+  public static let batchOpGetIndex: UInt8 = 5
+  public static let batchOpSetIndex: UInt8 = 6
+  public static let batchOpCall: UInt8 = 7
+  public static let batchOpCallKey: UInt8 = 8
+  public static let batchRegTarget: UInt8 = 1 << 0
+  public static let batchRegThis: UInt8 = 1 << 1
+  public static let batchRegArg0: UInt8 = 1 << 2
+  public static let batchRegArg1: UInt8 = 1 << 3
+  public static let batchRegArg2: UInt8 = 1 << 4
+  public static let batchRegArg3: UInt8 = 1 << 5
+  public static let batchFlagOutLocal: UInt8 = 1 << 0
+  public static let batchFlagSloppyThis: UInt8 = 1 << 1
   public static let null: UInt64 = 0xFFFA_0000_0000_0001
   public static let falseValue: UInt64 = 0xFFF9_0000_0000_0000
   public static let trueValue: UInt64 = 0xFFF9_0000_0000_0001
@@ -1842,6 +1998,14 @@ public final class TurnScope {
   }
 
   fileprivate func invalidate() { scope = 0 }
+
+  public static func batchParamF64(_ index: UInt32) -> UInt64 {
+    0xFFF9_0001_0000_0000 | UInt64(index)
+  }
+
+  public static func batchParamLocal(_ index: UInt32) -> UInt64 {
+    0xFFF9_0002_0000_0000 | UInt64(index)
+  }
 
   private func requireActive() throws -> UInt64 {
     guard scope != 0 else { throw JsBayError.status(JsBayStatus.staleValue) }
@@ -2278,6 +2442,53 @@ public final class TurnScope {
     try engine.checkTurnResult(active, status, exception)
     return out
   }
+
+  public func execPlanF64(
+    _ plan: PreparedPlan, localParams: [UInt64] = [], f64Params: [Double] = []
+  ) throws -> Double {
+    let active = try requireActive()
+    guard let rawPlan = plan.rawPlan, plan.engine === engine else {
+      throw JsBayError.status(JsBayStatus.staleValue)
+    }
+    var out = 0.0
+    var exception: UInt64 = 0
+    let status = localParams.withUnsafeBufferPointer { lp in
+      f64Params.withUnsafeBufferPointer { fp in
+        jsbay_local_exec_plan_f64(
+          active, rawPlan, lp.baseAddress, lp.count, fp.baseAddress, fp.count, &out, nil,
+          &exception)
+      }
+    }
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func execPlanManyF64(
+    _ plan: PreparedPlan, localParams: [UInt64] = [], f64Params: [Double], runCount: Int,
+    f64Stride: Int
+  ) throws -> Double {
+    guard runCount >= 0, f64Stride >= 0 else {
+      throw JsBayError.status(JsBayStatus.invalidArgument)
+    }
+    if runCount > 0, f64Stride > 0, f64Params.count / f64Stride < runCount {
+      throw JsBayError.status(JsBayStatus.invalidArgument)
+    }
+    let active = try requireActive()
+    guard let rawPlan = plan.rawPlan, plan.engine === engine else {
+      throw JsBayError.status(JsBayStatus.staleValue)
+    }
+    var out = 0.0
+    var exception: UInt64 = 0
+    let status = localParams.withUnsafeBufferPointer { lp in
+      f64Params.withUnsafeBufferPointer { fp in
+        jsbay_local_exec_plan_many_f64(
+          active, rawPlan, lp.baseAddress, lp.count, fp.baseAddress, runCount, f64Stride, &out,
+          nil, &exception)
+      }
+    }
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
 }
 
 private func jsbaySwiftCallback(
@@ -2354,8 +2565,8 @@ private func jsbaySwiftLocalCallback(
   guard let engine = binding.engine, engine.isOpen else {
     return JSBAY_INSTANCE_NOT_FOUND
   }
-  let turn = TurnScope(engine: engine, scope: scopeRaw)
-  defer { turn.invalidate() }
+  let turn = engine.borrowTurnScope(scopeRaw)
+  defer { engine.returnTurnScope(turn) }
   do {
     let argBuffer = UnsafeBufferPointer(start: args, count: argc)
     outValue.pointee = try binding.callback(turn, thisLocal, argBuffer)

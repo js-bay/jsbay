@@ -1449,6 +1449,83 @@ fn benchExecPlanRecordF64(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *
     return benchRecordPlanCommon(a, cfg, nid, true);
 }
 
+fn benchExecPlanManyF64(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: []const u8) !WorkloadOutcome {
+    if (cfg.mode == .native) {
+        return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay columnar plan ABI" } };
+    }
+    const id = allocId(nid);
+    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
+    defer abi.jsbay_engine_destroy(id);
+
+    const fn_v = try jsbayEvalOk(id, "(function(o){ return o.x + o.y + o.phase + o.alpha; })", "<plan_many>");
+    defer _ = abi.jsbay_value_release(fn_v);
+
+    var kx: abi.jsbay_key_t = 0;
+    var ky: abi.jsbay_key_t = 0;
+    var kp: abi.jsbay_key_t = 0;
+    var ka: abi.jsbay_key_t = 0;
+    try jsbayLocalCheckOk(abi.jsbay_key_create(id, c_abi.utf8("x"), &kx));
+    defer _ = abi.jsbay_key_release(kx);
+    try jsbayLocalCheckOk(abi.jsbay_key_create(id, c_abi.utf8("y"), &ky));
+    defer _ = abi.jsbay_key_release(ky);
+    try jsbayLocalCheckOk(abi.jsbay_key_create(id, c_abi.utf8("phase"), &kp));
+    defer _ = abi.jsbay_key_release(kp);
+    try jsbayLocalCheckOk(abi.jsbay_key_create(id, c_abi.utf8("alpha"), &ka));
+    defer _ = abi.jsbay_key_release(ka);
+
+    var ops: [6]abi.jsbay_batch_op_t = .{
+        .{ .opcode = abi.JSBAY_BATCH_OP_NEW_OBJECT, .argc = 0, .reg_mask = 0, .flags = 0, .aux = 0, .dst_reg = 0, .out_slot = 0, ._pad = 0, .key = 0, .target = 0, .this_or_val = 0, .args = .{ 0, 0, 0, 0 } },
+        .{ .opcode = abi.JSBAY_BATCH_OP_SET_KEY, .argc = 0, .reg_mask = abi.JSBAY_BATCH_REG_TARGET, .flags = 0, .aux = 0, .dst_reg = abi.JSBAY_BATCH_DISCARD_REG, .out_slot = 0, ._pad = 0, .key = kx, .target = 0, .this_or_val = abi.JSBAY_BATCH_PARAM_F64(0), .args = .{ 0, 0, 0, 0 } },
+        .{ .opcode = abi.JSBAY_BATCH_OP_SET_KEY, .argc = 0, .reg_mask = abi.JSBAY_BATCH_REG_TARGET, .flags = 0, .aux = 0, .dst_reg = abi.JSBAY_BATCH_DISCARD_REG, .out_slot = 0, ._pad = 0, .key = ky, .target = 0, .this_or_val = abi.JSBAY_BATCH_PARAM_F64(1), .args = .{ 0, 0, 0, 0 } },
+        .{ .opcode = abi.JSBAY_BATCH_OP_SET_KEY, .argc = 0, .reg_mask = abi.JSBAY_BATCH_REG_TARGET, .flags = 0, .aux = 0, .dst_reg = abi.JSBAY_BATCH_DISCARD_REG, .out_slot = 0, ._pad = 0, .key = kp, .target = 0, .this_or_val = abi.JSBAY_BATCH_PARAM_F64(2), .args = .{ 0, 0, 0, 0 } },
+        .{ .opcode = abi.JSBAY_BATCH_OP_SET_KEY, .argc = 0, .reg_mask = abi.JSBAY_BATCH_REG_TARGET, .flags = 0, .aux = 0, .dst_reg = abi.JSBAY_BATCH_DISCARD_REG, .out_slot = 0, ._pad = 0, .key = ka, .target = 0, .this_or_val = abi.JSBAY_BATCH_PARAM_F64(3), .args = .{ 0, 0, 0, 0 } },
+        .{ .opcode = abi.JSBAY_BATCH_OP_CALL, .argc = 1, .reg_mask = abi.JSBAY_BATCH_REG_ARG0, .flags = abi.JSBAY_BATCH_FLAG_SLOPPY_THIS, .aux = 0, .dst_reg = abi.JSBAY_BATCH_DISCARD_REG, .out_slot = 0, ._pad = 0, .key = 0, .target = abi.JSBAY_BATCH_PARAM_LOCAL(0), .this_or_val = abi.JSBAY_LOCAL_UNDEFINED, .args = .{ 0, 0, 0, 0 } },
+    };
+    var plan: abi.jsbay_plan_t = null;
+    try jsbayLocalCheckOk(abi.jsbay_plan_prepare(id, &ops, ops.len, 0, &plan));
+    defer abi.jsbay_plan_destroy(plan);
+
+    const Ctx = struct {
+        id: i32,
+        fn_val: abi.jsbay_value_t,
+        plan: abi.jsbay_plan_t,
+        target_ops: usize = 0,
+        checksum: u64 = 0,
+        err: ?anyerror = null,
+        rows: [64 * 4]f64 = @splat(1.0),
+
+        fn turnBody(scope: abi.jsbay_scope_t, raw: ?*anyopaque) callconv(.c) abi.jsbay_status_t {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var fn_local: abi.jsbay_local_t = abi.JSBAY_LOCAL_EMPTY;
+            if (abi.jsbay_local_import(scope, self.fn_val, &fn_local) != abi.JSBAY_OK) return abi.JSBAY_INVALID_ARGUMENT;
+            const l_params = [_]abi.jsbay_local_t{fn_local};
+            var remaining = self.target_ops;
+            var checksum: u64 = 0;
+            while (remaining > 0) {
+                const chunk = @min(remaining, 64);
+                var out: f64 = 0;
+                var completed: usize = 0;
+                var exc: abi.jsbay_local_t = abi.JSBAY_LOCAL_EMPTY;
+                if (abi.jsbay_local_exec_plan_many_f64(scope, self.plan, &l_params, 1, &self.rows, chunk, 4, &out, &completed, &exc) != abi.JSBAY_OK or completed != chunk) {
+                    return abi.JSBAY_INVALID_ARGUMENT;
+                }
+                checksum +%= @intFromFloat(out);
+                remaining -= chunk;
+            }
+            self.checksum = checksum;
+            return abi.JSBAY_OK;
+        }
+        fn runBatch(raw_ctx: *anyopaque, target_ops: usize) !harness.BatchOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            self.target_ops = target_ops;
+            try runInTurn(self.id, @This(), self);
+            return .{ .ops_completed = target_ops, .checksum = self.checksum };
+        }
+    };
+    var j_ctx: Ctx = .{ .id = id, .fn_val = fn_v, .plan = plan };
+    return try runPairedOrSingle(a, cfg, 32, null, 0, .{ .ctx = &j_ctx, .run_batch = Ctx.runBatch }, null, "jsbay columnar plan ABI");
+}
+
 fn benchPropSetNew(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: []const u8) !WorkloadOutcome {
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay-only fresh-object isolation" } };
@@ -2906,6 +2983,7 @@ pub const registry = [_]WorkloadSpec{
     .{ .name = "record_call_f64", .category = "objects", .supports_native = false, .run = benchRecordCallF64 },
     .{ .name = "exec_batch_record", .category = "objects", .supports_native = false, .run = benchExecBatchRecord },
     .{ .name = "exec_plan_record_f64", .category = "objects", .supports_native = false, .run = benchExecPlanRecordF64 },
+    .{ .name = "exec_plan_many_f64", .category = "objects", .supports_native = false, .run = benchExecPlanManyF64 },
 
     // Values, Handles, Strings & Buffers
     .{ .name = "handle_retain_release", .category = "values", .supports_native = true, .run = benchHandleRetainRelease },

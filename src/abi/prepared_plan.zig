@@ -1,4 +1,4 @@
-//! Prepared execution plans: validate structure and retain backend keys once, execute cleanly on host turns.
+//! Prepared execution plans: validate structure and retain backend keys once, compact instructions, and dispatch specialized shape kernels cleanly on host turns.
 
 const std = @import("std");
 const sync = @import("zev");
@@ -17,12 +17,15 @@ const BatchReg = ph.BatchReg;
 pub const PARAM_F64_TAG: u64 = 0xFFF9_0001_0000_0000;
 pub const PARAM_LOCAL_TAG: u64 = 0xFFF9_0002_0000_0000;
 const PARAM_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
-const MAX_PARAM_INDEX: usize = 64;
+pub const MAX_PARAM_INDEX: usize = 64;
 pub const MAX_RECORD_FIELDS: usize = 16;
 pub const MAX_CALL_MANY_ARGC: usize = 8;
 
 pub const localRecordCallF64 = fused_mod.localRecordCallF64;
 pub const localCallManyF64 = fused_mod.localCallManyF64;
+
+pub const LAST_USE_TARGET: u8 = 1 << 0;
+pub const LAST_USE_THIS_OR_VAL: u8 = 1 << 1;
 
 pub const OperandKind = enum(u8) {
     none,
@@ -32,9 +35,9 @@ pub const OperandKind = enum(u8) {
     constant,
 };
 
-pub const CompiledOperand = struct {
+pub const CompactOperand = packed struct(u32) {
     kind: OperandKind = .none,
-    raw: u64 = 0,
+    _pad: u8 = 0,
     index: u16 = 0,
 };
 
@@ -42,14 +45,23 @@ pub const CompiledOp = struct {
     opcode: u8,
     argc: u8,
     flags: u8,
+    last_use_mask: u8 = 0,
     aux: u32,
     dst_reg: u16,
     out_slot: u16,
     key_idx: u16,
     has_key: bool,
-    target: CompiledOperand = .{},
-    this_or_val: CompiledOperand = .{},
-    args: [4]CompiledOperand = .{ .{}, .{}, .{}, .{} },
+    target: CompactOperand = .{},
+    this_or_val: CompactOperand = .{},
+    args: [4]CompactOperand = .{ .{}, .{}, .{}, .{} },
+};
+
+pub const PlanKernel = enum(u8) {
+    generic,
+    record_call_f64,
+    call_f64,
+    get_key_call_f64,
+    set_key_call_f64,
 };
 
 pub const PreparedKey = struct {
@@ -66,15 +78,19 @@ pub const Plan = struct {
     inst: *instance_map.EngineInstance,
     ctx: ActiveEngine.Context,
     keys_released: bool = false,
+    destroy_requested: bool = false,
+    active_execs: u32 = 0,
     next: ?*Plan = null,
     prev: ?*Plan = null,
     keys: []PreparedKey,
+    constants: []u64,
     ops: []CompiledOp,
     reg_count: u16,
     out_locals_needed: u32,
     local_param_count: u16,
     f64_param_count: u16,
     fused_record_call: bool,
+    kernel: PlanKernel,
 };
 
 var plan_list_mu: sync.Mutex = .{};
@@ -132,29 +148,96 @@ pub fn dropInstance(instance_id: i32) void {
     }
 }
 
-fn compileOperand(raw: u64, is_reg: bool, reg_count: *u16, max_local_p: *u16, max_f64_p: *u16) ?CompiledOperand {
+fn appendConstant(allocator: std.mem.Allocator, constants: *std.ArrayList(u64), raw: u64) PrepareError!u16 {
+    for (constants.items, 0..) |existing, idx| {
+        if (existing == raw) return @intCast(idx);
+    }
+    const idx = std.math.cast(u16, constants.items.len) orelse return error.OutOfMemory;
+    constants.append(allocator, raw) catch return error.OutOfMemory;
+    return idx;
+}
+
+fn compileOperand(
+    allocator: std.mem.Allocator,
+    constants: *std.ArrayList(u64),
+    raw: u64,
+    is_reg: bool,
+    reg_count: *u16,
+    max_local_p: *u16,
+    max_f64_p: *u16,
+) PrepareError!CompactOperand {
     if (is_reg) {
-        if (raw >= BatchOp.DISCARD_REG or raw >= 4096) return null;
+        if (raw >= BatchOp.DISCARD_REG or raw >= 4096) return error.InvalidArgument;
         const idx: u16 = @intCast(raw);
         if (idx + 1 > reg_count.*) reg_count.* = idx + 1;
-        return .{ .kind = .reg, .raw = raw, .index = idx };
+        return .{ .kind = .reg, .index = idx };
     }
     if ((raw & PARAM_TAG_MASK) == PARAM_F64_TAG) {
         const idx: u32 = @truncate(raw);
-        if (idx >= MAX_PARAM_INDEX) return null;
+        if (idx >= MAX_PARAM_INDEX) return error.InvalidArgument;
         const idx16: u16 = @intCast(idx);
         if (idx16 + 1 > max_f64_p.*) max_f64_p.* = idx16 + 1;
-        return .{ .kind = .param_f64, .raw = raw, .index = idx16 };
+        return .{ .kind = .param_f64, .index = idx16 };
     }
     if ((raw & PARAM_TAG_MASK) == PARAM_LOCAL_TAG) {
         const idx: u32 = @truncate(raw);
-        if (idx >= MAX_PARAM_INDEX) return null;
+        if (idx >= MAX_PARAM_INDEX) return error.InvalidArgument;
         const idx16: u16 = @intCast(idx);
         if (idx16 + 1 > max_local_p.*) max_local_p.* = idx16 + 1;
-        return .{ .kind = .param_local, .raw = raw, .index = idx16 };
+        return .{ .kind = .param_local, .index = idx16 };
     }
-    if (raw == 0 or ph.decodeLocalSlot(raw) != null) return null;
-    return .{ .kind = .constant, .raw = raw, .index = 0 };
+    if (raw == 0 or ph.decodeLocalSlot(raw) != null) return error.InvalidArgument;
+    const c_idx = try appendConstant(allocator, constants, raw);
+    return .{ .kind = .constant, .index = c_idx };
+}
+
+fn computeLiveness(allocator: std.mem.Allocator, ops: []CompiledOp, reg_count: u16) PrepareError!void {
+    if (reg_count == 0 or ops.len == 0) return;
+    var stack_used: [256]bool = @splat(false);
+    var heap_used: ?[]bool = null;
+    const used_after: []bool = if (reg_count <= 256)
+        stack_used[0..reg_count]
+    else blk: {
+        const buf = allocator.alloc(bool, reg_count) catch return error.OutOfMemory;
+        @memset(buf, false);
+        heap_used = buf;
+        break :blk buf;
+    };
+    defer if (heap_used) |buf| allocator.free(buf);
+
+    var idx = ops.len;
+    while (idx > 0) {
+        idx -= 1;
+        const op = &ops[idx];
+        const writes_dst = op.dst_reg != BatchOp.DISCARD_REG and
+            op.opcode != BatchOp.OP_NOP and
+            op.opcode != BatchOp.OP_SET_KEY and
+            op.opcode != BatchOp.OP_SET_INDEX;
+        if (writes_dst) {
+            used_after[op.dst_reg] = false;
+        }
+        var mask: u8 = 0;
+        if (op.opcode == BatchOp.OP_CALL or op.opcode == BatchOp.OP_CALL_KEY) {
+            var ai: usize = op.argc;
+            while (ai > 0) {
+                ai -= 1;
+                const arg = op.args[ai];
+                if (arg.kind == .reg and !used_after[arg.index]) {
+                    used_after[arg.index] = true;
+                    mask |= @as(u8, 1) << @intCast(2 + ai);
+                }
+            }
+        }
+        if (op.this_or_val.kind == .reg and !used_after[op.this_or_val.index]) {
+            used_after[op.this_or_val.index] = true;
+            mask |= LAST_USE_THIS_OR_VAL;
+        }
+        if (op.target.kind == .reg and !used_after[op.target.index]) {
+            used_after[op.target.index] = true;
+            mask |= LAST_USE_TARGET;
+        }
+        op.last_use_mask = mask;
+    }
 }
 
 fn detectFusedRecordCall(ops: []const CompiledOp) bool {
@@ -177,6 +260,50 @@ fn detectFusedRecordCall(ops: []const CompiledOp) bool {
     if (last.args[0].kind != .reg or last.args[0].index != obj_reg) return false;
     if (last.target.kind == .reg or last.this_or_val.kind == .reg) return false;
     return true;
+}
+
+fn argsAreNonReg(op: CompiledOp) bool {
+    for (op.args[0..op.argc]) |a| if (a.kind == .reg) return false;
+    return true;
+}
+
+fn detectPlanKernel(ops: []const CompiledOp) PlanKernel {
+    if (detectFusedRecordCall(ops)) return .record_call_f64;
+    if (ops.len == 1) {
+        const op = ops[0];
+        if ((op.opcode == BatchOp.OP_CALL or op.opcode == BatchOp.OP_CALL_KEY) and
+            (op.flags & BatchOp.FLAG_OUT_LOCAL) == 0 and
+            op.target.kind != .reg and
+            op.this_or_val.kind != .reg and
+            argsAreNonReg(op))
+        {
+            return .call_f64;
+        }
+    }
+    if (ops.len == 2) {
+        const op0 = ops[0];
+        const op1 = ops[1];
+        if ((op0.flags & BatchOp.FLAG_OUT_LOCAL) == 0 and (op1.flags & BatchOp.FLAG_OUT_LOCAL) == 0) {
+            if (op0.opcode == BatchOp.OP_GET_KEY and op0.dst_reg != BatchOp.DISCARD_REG and
+                op0.target.kind != .reg and
+                op1.opcode == BatchOp.OP_CALL and
+                op1.target.kind == .reg and op1.target.index == op0.dst_reg and
+                op1.this_or_val.kind != .reg and
+                argsAreNonReg(op1))
+            {
+                return .get_key_call_f64;
+            }
+            if (op0.opcode == BatchOp.OP_SET_KEY and op0.dst_reg == BatchOp.DISCARD_REG and
+                op0.target.kind != .reg and op0.this_or_val.kind != .reg and
+                (op1.opcode == BatchOp.OP_CALL or op1.opcode == BatchOp.OP_CALL_KEY) and
+                op1.target.kind != .reg and op1.this_or_val.kind != .reg and
+                argsAreNonReg(op1))
+            {
+                return .set_key_call_f64;
+            }
+        }
+    }
+    return .generic;
 }
 
 pub const PrepareError = error{ InvalidArgument, InstanceNotFound, StaleValue, OutOfMemory, Unsupported };
@@ -211,6 +338,9 @@ pub fn prepareWithAllocator(
     var keys_list: std.ArrayList(PreparedKey) = .empty;
     defer keys_list.deinit(allocator);
     errdefer for (keys_list.items) |pk| freePreparedKey(ctx, pk);
+
+    var constants_list: std.ArrayList(u64) = .empty;
+    defer constants_list.deinit(allocator);
 
     var reg_count: u16 = 0;
     var out_locals_needed: u32 = 0;
@@ -273,23 +403,37 @@ pub fn prepareWithAllocator(
             .has_key = has_key,
         };
         if (op.opcode >= BatchOp.OP_GET_KEY) {
-            c_op.target = compileOperand(op.target, (op.reg_mask & BatchOp.REG_TARGET) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return error.InvalidArgument;
+            c_op.target = try compileOperand(allocator, &constants_list, op.target, (op.reg_mask & BatchOp.REG_TARGET) != 0, &reg_count, &max_local_p, &max_f64_p);
         }
         if (op.opcode == BatchOp.OP_SET_KEY or op.opcode == BatchOp.OP_SET_INDEX or op.opcode == BatchOp.OP_CALL) {
-            c_op.this_or_val = compileOperand(op.this_or_val, (op.reg_mask & BatchOp.REG_THIS) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return error.InvalidArgument;
+            c_op.this_or_val = try compileOperand(allocator, &constants_list, op.this_or_val, (op.reg_mask & BatchOp.REG_THIS) != 0, &reg_count, &max_local_p, &max_f64_p);
         }
         if (op.opcode == BatchOp.OP_CALL or op.opcode == BatchOp.OP_CALL_KEY) {
             var ai: usize = 0;
             while (ai < op.argc) : (ai += 1) {
                 const bit: u8 = @as(u8, 1) << @intCast(2 + ai);
-                c_op.args[ai] = compileOperand(op.args[ai], (op.reg_mask & bit) != 0, &reg_count, &max_local_p, &max_f64_p) orelse return error.InvalidArgument;
+                c_op.args[ai] = try compileOperand(allocator, &constants_list, op.args[ai], (op.reg_mask & bit) != 0, &reg_count, &max_local_p, &max_f64_p);
             }
         }
         compiled[idx] = c_op;
     }
 
+    try computeLiveness(allocator, compiled, reg_count);
+
+    const kernel = detectPlanKernel(compiled);
+
     const keys_owned = allocator.dupe(PreparedKey, keys_list.items) catch return error.OutOfMemory;
-    errdefer allocator.free(keys_owned);
+    keys_list.clearRetainingCapacity();
+    errdefer {
+        for (keys_owned) |pk| freePreparedKey(ctx, pk);
+        allocator.free(keys_owned);
+    }
+
+    const constants_owned: []u64 = if (constants_list.items.len == 0)
+        &.{}
+    else
+        allocator.dupe(u64, constants_list.items) catch return error.OutOfMemory;
+    errdefer if (constants_owned.len != 0) allocator.free(constants_owned);
 
     const plan = allocator.create(Plan) catch return error.OutOfMemory;
     errdefer allocator.destroy(plan);
@@ -301,12 +445,14 @@ pub fn prepareWithAllocator(
         .inst = inst,
         .ctx = ctx,
         .keys = keys_owned,
+        .constants = constants_owned,
         .ops = compiled,
         .reg_count = reg_count,
         .out_locals_needed = out_locals_needed,
         .local_param_count = max_local_p,
         .f64_param_count = max_f64_p,
-        .fused_record_call = detectFusedRecordCall(compiled),
+        .fused_record_call = kernel == .record_call_f64,
+        .kernel = kernel,
     };
 
     plan_list_mu.lock();
@@ -330,18 +476,49 @@ pub fn prepare(instance_id: i32, raw_ops: []const BatchOp, plan_flags: u32, out_
     return 0;
 }
 
+fn freePlanStruct(plan: *Plan) void {
+    const alloc = plan.allocator;
+    alloc.free(plan.keys);
+    if (plan.constants.len != 0) alloc.free(plan.constants);
+    alloc.free(plan.ops);
+    alloc.destroy(plan);
+}
+
+pub fn retainPlanForExec(plan: *Plan, instance_id: i32, generation: u64) bool {
+    plan_list_mu.lock();
+    defer plan_list_mu.unlock();
+    if (plan.keys_released or plan.destroy_requested or plan.instance_id != instance_id or plan.generation != generation) return false;
+    plan.active_execs += 1;
+    return true;
+}
+
+pub fn releasePlanFromExec(plan: *Plan) void {
+    var should_free = false;
+    plan_list_mu.lock();
+    std.debug.assert(plan.active_execs > 0);
+    plan.active_execs -= 1;
+    if (plan.destroy_requested and plan.active_execs == 0) {
+        if (!plan.keys_released) releasePlanKeysLocked(plan);
+        should_free = true;
+    }
+    plan_list_mu.unlock();
+    if (should_free) freePlanStruct(plan);
+}
+
 pub fn destroy(plan_opt: ?*Plan) void {
     const plan = plan_opt orelse return;
+    var should_free = false;
     plan_list_mu.lock();
     if (!plan.keys_released) {
         unlinkPlanLocked(plan);
-        releasePlanKeysLocked(plan);
+    }
+    plan.destroy_requested = true;
+    if (plan.active_execs == 0) {
+        if (!plan.keys_released) releasePlanKeysLocked(plan);
+        should_free = true;
     }
     plan_list_mu.unlock();
-    const alloc = plan.allocator;
-    alloc.free(plan.keys);
-    alloc.free(plan.ops);
-    alloc.destroy(plan);
+    if (should_free) freePlanStruct(plan);
 }
 
 pub inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Value {
@@ -396,10 +573,15 @@ pub inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Val
     return 0;
 }
 
+pub inline fn isUndefinedConstant(constants: []const u64, opnd: CompactOperand) bool {
+    return opnd.kind == .constant and constants[opnd.index] == 0xFFFA_0000_0000_0000;
+}
+
 pub inline fn resolveCompiledOperand(
     frame: *ph.LocalFrame,
     regs: []const BatchReg,
-    opnd: CompiledOperand,
+    constants: []const u64,
+    opnd: CompactOperand,
     local_params: []const u64,
     f64_params: []const f64,
     out_val: *ActiveEngine.Value,
@@ -415,12 +597,12 @@ pub inline fn resolveCompiledOperand(
             break :blk 0;
         },
         .param_local => ph.resolveBatchFast(frame, regs, false, local_params[opnd.index], out_val, out_is_obj, out_needs_free),
-        .constant => ph.resolveBatchFast(frame, regs, false, opnd.raw, out_val, out_is_obj, out_needs_free),
+        .constant => ph.resolveBatchFast(frame, regs, false, constants[opnd.index], out_val, out_is_obj, out_needs_free),
         .none => 2,
     };
 }
 
-fn validateAndEnterPlan(
+pub fn validateAndEnterPlan(
     scope: u64,
     plan_opt: ?*Plan,
     local_params_ptr: ?[*]const u64,
@@ -440,8 +622,11 @@ fn validateAndEnterPlan(
     var op_flags: u32 = 0;
     const status = ph.checkScopeOperationalWithFlags(frame, &op_flags);
     if (status != 0) return .{ .err = status };
-    if (plan.keys_released or plan.instance_id != frame.instance_id or plan.generation != frame.engine_generation) return .{ .err = 5 };
-    if (local_param_count < plan.local_param_count or f64_param_count < plan.f64_param_count or out_locals_len < plan.out_locals_needed) return .{ .err = 2 };
+    if (!retainPlanForExec(plan, frame.instance_id, frame.engine_generation)) return .{ .err = 5 };
+    if (local_param_count < plan.local_param_count or f64_param_count < plan.f64_param_count or out_locals_len < plan.out_locals_needed) {
+        releasePlanFromExec(plan);
+        return .{ .err = 2 };
+    }
     const lp = if (local_param_count == 0) &[_]u64{} else local_params_ptr.?[0..local_param_count];
     const fp = if (f64_param_count == 0) &[_]f64{} else f64_params_ptr.?[0..f64_param_count];
     return .{ .ok = .{ .frame = frame, .plan = plan, .op_flags = op_flags, .lp = lp, .fp = fp } };
@@ -468,6 +653,7 @@ pub fn execPlan(
         .ok => |v| v,
         .err => |st| return st,
     };
+    defer releasePlanFromExec(entered.plan);
     var empty_locals = [_]u64{};
     const out_locals = if (out_locals_ptr) |p| p[0..out_locals_len] else &empty_locals;
     return exec_mod.execPlanGeneric(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, out_locals, null, out_completed, out_exception);
@@ -489,9 +675,30 @@ pub fn execPlanF64(
         .ok => |v| v,
         .err => |st| return st,
     };
-    if (entered.plan.fused_record_call) {
-        return fused_mod.execFusedRecordPlanF64(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, out_value, out_completed, out_exception);
-    }
-    var empty_locals = [_]u64{};
-    return exec_mod.execPlanGeneric(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, &empty_locals, out_value, out_completed, out_exception);
+    defer releasePlanFromExec(entered.plan);
+    return switch (entered.plan.kernel) {
+        .record_call_f64 => fused_mod.execFusedRecordPlanF64(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, out_value, out_completed, out_exception),
+        .call_f64 => fused_mod.execFusedCallPlanF64(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, out_value, out_completed, out_exception),
+        .get_key_call_f64 => fused_mod.execFusedGetKeyCallPlanF64(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, out_value, out_completed, out_exception),
+        .set_key_call_f64 => fused_mod.execFusedSetKeyCallPlanF64(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, out_value, out_completed, out_exception),
+        .generic => blk: {
+            var empty_locals = [_]u64{};
+            break :blk exec_mod.execPlanGeneric(entered.frame, entered.op_flags, entered.plan, entered.lp, entered.fp, &empty_locals, out_value, out_completed, out_exception);
+        },
+    };
+}
+
+pub fn execPlanManyF64(
+    scope: u64,
+    plan_opt: ?*Plan,
+    local_params_ptr: ?[*]const u64,
+    local_param_count: usize,
+    f64_params_ptr: ?[*]const f64,
+    run_count: usize,
+    f64_stride: usize,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) c_int {
+    return fused_mod.execPlanManyF64(scope, plan_opt, local_params_ptr, local_param_count, f64_params_ptr, run_count, f64_stride, out_last, out_completed, out_exception);
 }

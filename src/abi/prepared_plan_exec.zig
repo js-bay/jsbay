@@ -80,7 +80,7 @@ pub fn execPlanGeneric(
             }
         }
         const is_final_f64 = (out_last_f64 != null) and (idx + 1 == plan.ops.len);
-        const step_rc = execCompiledOp(frame, &op_exec, regs, &regs_written, plan.keys, cop, lp, fp, out_locals, if (is_final_f64) out_last_f64 else null, out_exception);
+        const step_rc = execCompiledOp(frame, &op_exec, regs, &regs_written, plan.keys, plan.constants, cop, lp, fp, out_locals, if (is_final_f64) out_last_f64 else null, out_exception);
         if (step_rc != 0) {
             if (out_completed) |c| c.* = idx;
             return step_rc;
@@ -114,12 +114,13 @@ inline fn finishCompiledProduced(
     return ph.finishBatchProducedValueWithKind(frame, regs, regs_written, &dummy, out_locals, raw, false, known_obj);
 }
 
-inline fn execCompiledOp(
+pub inline fn execCompiledOp(
     frame: *ph.LocalFrame,
     op_exec: *ph.OpExecution,
     regs: []BatchReg,
     regs_written: *bool,
     keys: []const plan_mod.PreparedKey,
+    constants: []const u64,
     cop: *const plan_mod.CompiledOp,
     lp: []const u64,
     fp: []const f64,
@@ -159,7 +160,7 @@ inline fn execCompiledOp(
             var obj_val: ActiveEngine.Value = undefined;
             var obj_is_obj = false;
             var obj_free = false;
-            const rc = plan_mod.resolveCompiledOperand(frame, regs, cop.target, lp, fp, &obj_val, &obj_is_obj, &obj_free);
+            const rc = plan_mod.resolveCompiledOperand(frame, regs, constants, cop.target, lp, fp, &obj_val, &obj_is_obj, &obj_free);
             if (rc != 0) return rc;
             defer if (obj_free) ActiveEngine.freeValue(frame.ctx, obj_val);
             if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -189,17 +190,31 @@ inline fn execCompiledOp(
             var obj_val: ActiveEngine.Value = undefined;
             var obj_is_obj = false;
             var obj_free = false;
-            var rc = plan_mod.resolveCompiledOperand(frame, regs, cop.target, lp, fp, &obj_val, &obj_is_obj, &obj_free);
+            var rc = plan_mod.resolveCompiledOperand(frame, regs, constants, cop.target, lp, fp, &obj_val, &obj_is_obj, &obj_free);
             if (rc != 0) return rc;
             defer if (obj_free) ActiveEngine.freeValue(frame.ctx, obj_val);
             var val_v: ActiveEngine.Value = undefined;
             var val_is_obj = false;
             var val_free = false;
-            rc = plan_mod.resolveCompiledOperand(frame, regs, cop.this_or_val, lp, fp, &val_v, &val_is_obj, &val_free);
-            if (rc != 0) return rc;
+            var moved_owned = false;
+            if ((cop.last_use_mask & plan_mod.LAST_USE_THIS_OR_VAL) != 0 and
+                cop.this_or_val.kind == .reg and
+                !(cop.target.kind == .reg and cop.target.index == cop.this_or_val.index))
+            {
+                const slot = &regs[cop.this_or_val.index];
+                if ((slot.flags & (ph.BATCH_REG_LIVE | ph.BATCH_REG_OWNED)) == (ph.BATCH_REG_LIVE | ph.BATCH_REG_OWNED)) {
+                    val_v = slot.val;
+                    slot.flags = 0;
+                    moved_owned = true;
+                }
+            }
+            if (!moved_owned) {
+                rc = plan_mod.resolveCompiledOperand(frame, regs, constants, cop.this_or_val, lp, fp, &val_v, &val_is_obj, &val_free);
+                if (rc != 0) return rc;
+            }
             if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
                 const m = backend.ActiveEngineModule;
-                const consumed = if (val_free) val_v else ActiveEngine.dupValue(frame.ctx, val_v);
+                const consumed = if (moved_owned or val_free) val_v else ActiveEngine.dupValue(frame.ctx, val_v);
                 const set_rc = if (cop.opcode == BatchOp.OP_SET_KEY)
                     m.qjs.JS_SetProperty(frame.ctx, obj_val, @intCast(keys[cop.key_idx].qjs_atom), consumed)
                 else
@@ -207,7 +222,7 @@ inline fn execCompiledOp(
                 if (set_rc < 0) return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), null, out_exception);
                 return 0;
             }
-            defer if (val_free) ActiveEngine.freeValue(frame.ctx, val_v);
+            defer if (moved_owned or val_free) ActiveEngine.freeValue(frame.ctx, val_v);
             const m = @import("../backend/jsc.zig");
             const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
             var exc: m.jsc.JSValueRef = null;
@@ -223,7 +238,7 @@ inline fn execCompiledOp(
             if (exc != null) return ph.finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
             return 0;
         },
-        BatchOp.OP_CALL, BatchOp.OP_CALL_KEY => return execCompiledCallOp(frame, op_exec, regs, regs_written, keys, cop, lp, fp, out_locals, out_f64, out_exception),
+        BatchOp.OP_CALL, BatchOp.OP_CALL_KEY => return execCompiledCallOp(frame, op_exec, regs, regs_written, keys, constants, cop, lp, fp, out_locals, out_f64, out_exception),
         else => return 2,
     }
 }
@@ -234,6 +249,7 @@ noinline fn execCompiledCallOp(
     regs: []BatchReg,
     regs_written: *bool,
     keys: []const plan_mod.PreparedKey,
+    constants: []const u64,
     cop: *const plan_mod.CompiledOp,
     lp: []const u64,
     fp: []const f64,
@@ -252,7 +268,7 @@ noinline fn execCompiledCallOp(
     while (ai < argc) : (ai += 1) {
         var a_obj = false;
         var a_free = false;
-        const rc = plan_mod.resolveCompiledOperand(frame, regs, cop.args[ai], lp, fp, &arg_vals[ai], &a_obj, &a_free);
+        const rc = plan_mod.resolveCompiledOperand(frame, regs, constants, cop.args[ai], lp, fp, &arg_vals[ai], &a_obj, &a_free);
         if (rc != 0) return rc;
         if (a_free) free_mask |= @as(u8, 1) << @intCast(ai);
     }
@@ -260,7 +276,7 @@ noinline fn execCompiledCallOp(
     var t_val: ActiveEngine.Value = undefined;
     var t_obj = false;
     var t_free = false;
-    var rc = plan_mod.resolveCompiledOperand(frame, regs, cop.target, lp, fp, &t_val, &t_obj, &t_free);
+    var rc = plan_mod.resolveCompiledOperand(frame, regs, constants, cop.target, lp, fp, &t_val, &t_obj, &t_free);
     if (rc != 0) return rc;
     defer if (t_free) ActiveEngine.freeValue(frame.ctx, t_val);
 
@@ -289,12 +305,12 @@ noinline fn execCompiledCallOp(
         return finishCompiledProduced(frame, regs, regs_written, cop, out_locals, out_f64, ret, false);
     }
 
-    const this_is_undef = cop.this_or_val.kind == .constant and cop.this_or_val.raw == hyper_value.VAL_UNDEFINED.raw;
+    const this_is_undef = plan_mod.isUndefinedConstant(constants, cop.this_or_val);
     var this_val = ph.defaultUndefinedBackendValue(frame.ctx);
     var this_obj = false;
     var this_free = false;
     if (!this_is_undef) {
-        rc = plan_mod.resolveCompiledOperand(frame, regs, cop.this_or_val, lp, fp, &this_val, &this_obj, &this_free);
+        rc = plan_mod.resolveCompiledOperand(frame, regs, constants, cop.this_or_val, lp, fp, &this_val, &this_obj, &this_free);
         if (rc != 0) return rc;
     }
     defer if (this_free) ActiveEngine.freeValue(frame.ctx, this_val);

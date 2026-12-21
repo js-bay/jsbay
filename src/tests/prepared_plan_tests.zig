@@ -439,3 +439,188 @@ test "c_api: fused record plan pins fn and receiver across reentrant setter rewi
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Runner.run, &r));
     try std.testing.expect(r.ok);
 }
+
+test "c_api: prepared_plan shape kernels, last_use move, and exec_plan_many_f64 columnar batches" {
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+
+    var kf: u64 = 0;
+    var kv: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("compute"), &kf));
+    defer _ = c_api.jsbay_key_release(kf);
+    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("val"), &kv));
+    defer _ = c_api.jsbay_key_release(kv);
+
+    const BatchOp = local_scope.BatchOp;
+    const call_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_CALL, .argc = 2, .flags = BatchOp.FLAG_SLOPPY_THIS, .target = paramLocal(0), .this_or_val = 0xFFFA_0000_0000_0000, .args = .{ paramF64(0), paramF64(1), 0, 0 } },
+    };
+    var call_plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &call_ops, call_ops.len, 0, &call_plan));
+    defer c_api.jsbay_plan_destroy(call_plan);
+    try std.testing.expectEqual(prepared_plan.PlanKernel.call_f64, call_plan.?.kernel);
+
+    const get_call_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_GET_KEY, .dst_reg = 0, .key = kf, .target = paramLocal(0) },
+        .{ .opcode = BatchOp.OP_CALL, .argc = 1, .reg_mask = BatchOp.REG_TARGET, .flags = BatchOp.FLAG_SLOPPY_THIS, .target = 0, .this_or_val = 0xFFFA_0000_0000_0000, .args = .{ paramF64(0), 0, 0, 0 } },
+    };
+    var get_call_plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &get_call_ops, get_call_ops.len, 0, &get_call_plan));
+    defer c_api.jsbay_plan_destroy(get_call_plan);
+    try std.testing.expectEqual(prepared_plan.PlanKernel.get_key_call_f64, get_call_plan.?.kernel);
+
+    const set_call_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_SET_KEY, .key = kv, .target = paramLocal(0), .this_or_val = paramF64(0) },
+        .{ .opcode = BatchOp.OP_CALL_KEY, .argc = 1, .key = kf, .target = paramLocal(0), .args = .{ paramF64(1), 0, 0, 0 } },
+    };
+    var set_call_plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &set_call_ops, set_call_ops.len, 0, &set_call_plan));
+    defer c_api.jsbay_plan_destroy(set_call_plan);
+    try std.testing.expectEqual(prepared_plan.PlanKernel.set_key_call_f64, set_call_plan.?.kernel);
+
+    const generic_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0 },
+        .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 1 },
+        .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET | BatchOp.REG_THIS, .key = kv, .target = 0, .this_or_val = 1 },
+        .{ .opcode = BatchOp.OP_CALL, .argc = 1, .reg_mask = BatchOp.REG_ARG0, .flags = BatchOp.FLAG_SLOPPY_THIS, .target = paramLocal(0), .this_or_val = 0xFFFA_0000_0000_0000, .args = .{ 0, 0, 0, 0 } },
+    };
+    var generic_plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &generic_ops, generic_ops.len, 0, &generic_plan));
+    defer c_api.jsbay_plan_destroy(generic_plan);
+    try std.testing.expectEqual(prepared_plan.PlanKernel.generic, generic_plan.?.kernel);
+    try std.testing.expect((generic_plan.?.ops[2].last_use_mask & prepared_plan.LAST_USE_THIS_OR_VAL) != 0);
+
+    const Runner = struct {
+        call_plan: *prepared_plan.Plan,
+        get_call_plan: *prepared_plan.Plan,
+        set_call_plan: *prepared_plan.Plan,
+        generic_plan: *prepared_plan.Plan,
+        ok: bool = false,
+
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
+            var lex: u64 = 0;
+            var fn_l: u64 = 0;
+            var obj_l: u64 = 0;
+            var check_l: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, textArg("(function(a, b){ if (a === 99) throw new Error('boom'); return a * 10 + b; })"), textArg("c.js"), null, &fn_l, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_evaluate(scope, textArg("({ val: 2, compute(b) { return (this?.val ?? 0) + b; } })"), textArg("o.js"), null, &obj_l, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_evaluate(scope, textArg("(function(o){ return typeof o.val === 'object' ? 7 : -1; })"), textArg("g.js"), null, &check_l, &lex) != API_OK) return API_INVALID_ARGUMENT;
+
+            const l_fn = [_]u64{fn_l};
+            const l_obj = [_]u64{obj_l};
+            const l_chk = [_]u64{check_l};
+
+            // Zero-run validation.
+            var last: f64 = 999;
+            var done: usize = 999;
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.call_plan, &l_fn, 1, null, 0, 0, &last, &done, &lex) != API_OK or last != 0 or done != 0) return API_INVALID_ARGUMENT;
+
+            // Strided columnar execution (stride 3 > f64_param_count 2).
+            const rows = [_]f64{
+                1, 2, 999,
+                3, 4, 999,
+                5, 6, 999,
+            };
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.call_plan, &l_fn, 1, &rows, 3, 3, &last, &done, &lex) != API_OK or last != 56.0 or done != 3) return API_INVALID_ARGUMENT;
+
+            // Bad stride must fail cleanly.
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.call_plan, &l_fn, 1, &rows, 2, 1, &last, &done, &lex) != API_INVALID_ARGUMENT) return API_INVALID_ARGUMENT;
+
+            // Mid-batch exception reports exact failing run index.
+            const boom_rows = [_]f64{
+                1,  2,
+                99, 5,
+                3,  4,
+            };
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.call_plan, &l_fn, 1, &boom_rows, 3, 2, &last, &done, &lex) != API_EXCEPTION or done != 1 or lex == 0) return API_INVALID_ARGUMENT;
+
+            // get_key_call_f64 & set_key_call_f64 & generic many execution.
+            const f1 = [_]f64{ 4, 5 };
+            if (c_api.jsbay_local_exec_plan_f64(scope, self.get_call_plan, &l_obj, 1, &f1, 1, &last, &done, &lex) != API_OK or last != 4.0) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_exec_plan_f64(scope, self.set_call_plan, &l_obj, 1, &f1, 2, &last, &done, &lex) != API_OK or last != 9.0) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.generic_plan, &l_chk, 1, null, 4, 0, &last, &done, &lex) != API_OK or last != 7.0 or done != 4) return API_INVALID_ARGUMENT;
+
+            self.ok = true;
+            return API_OK;
+        }
+    };
+    var r = Runner{
+        .call_plan = call_plan.?,
+        .get_call_plan = get_call_plan.?,
+        .set_call_plan = set_call_plan.?,
+        .generic_plan = generic_plan.?,
+    };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Runner.run, &r));
+    try std.testing.expect(r.ok);
+
+    // Regression: SET_KEY with non-discard dst_reg must not kill liveness; dynamic param_f64 this; re-entrant plan destroy.
+    const keep_reg_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_NEW_OBJECT, .dst_reg = 0 },
+        .{ .opcode = BatchOp.OP_SET_KEY, .reg_mask = BatchOp.REG_TARGET, .dst_reg = 0, .key = kv, .target = 0, .this_or_val = paramF64(0) },
+        .{ .opcode = BatchOp.OP_GET_KEY, .reg_mask = BatchOp.REG_TARGET, .dst_reg = 1, .key = kv, .target = 0 },
+        .{ .opcode = BatchOp.OP_CALL, .argc = 1, .reg_mask = BatchOp.REG_ARG0, .target = paramLocal(0), .this_or_val = 0xFFFA_0000_0000_0000, .args = .{ 1, 0, 0, 0 } },
+    };
+    var keep_reg_plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &keep_reg_ops, keep_reg_ops.len, 0, &keep_reg_plan));
+    defer c_api.jsbay_plan_destroy(keep_reg_plan);
+
+    const dyn_this_ops = [_]BatchOp{
+        .{ .opcode = BatchOp.OP_CALL, .argc = 1, .target = paramLocal(0), .this_or_val = paramF64(0), .args = .{ paramF64(1), 0, 0, 0 } },
+    };
+    var dyn_this_plan: ?*prepared_plan.Plan = null;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_plan_prepare(id, &dyn_this_ops, dyn_this_ops.len, 0, &dyn_this_plan));
+
+    const DestroyHook = struct {
+        var doomed_plan: ?*prepared_plan.Plan = null;
+        fn destroySelf(_: u64, _: ?*anyopaque, _: u64, argc: usize, argv: ?[*]const u64, out_val: *u64, _: *u64) callconv(.c) c_int {
+            if (doomed_plan) |p| {
+                doomed_plan = null;
+                c_api.jsbay_plan_destroy(p);
+            }
+            out_val.* = if (argc > 0 and argv != null) argv.?[0] else 0xFFFA_0000_0000_0000;
+            return API_OK;
+        }
+    };
+    var destroy_fn_val: u64 = 0;
+    var ex: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(id, textArg("destroySelf"), DestroyHook.destroySelf, null, null, &destroy_fn_val, &ex));
+    defer _ = c_api.jsbay_value_release(destroy_fn_val);
+
+    const RegRun = struct {
+        keep_plan: *prepared_plan.Plan,
+        dyn_plan: *prepared_plan.Plan,
+        fn_val: u64,
+        ok: bool = false,
+        fn run(scope: u64, opaque_ptr: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(opaque_ptr orelse return API_INVALID_ARGUMENT));
+            var lex: u64 = 0;
+            var id_fn: u64 = 0;
+            var scale_fn: u64 = 0;
+            var destroy_l: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, textArg("(function(x){ return x + 1; })"), textArg("i.js"), null, &id_fn, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_evaluate(scope, textArg("(function(x){ return Number(this) * 10 + x; })"), textArg("s.js"), null, &scale_fn, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_import(scope, self.fn_val, &destroy_l) != API_OK) return API_INVALID_ARGUMENT;
+            var out: f64 = 0;
+            var done: usize = 0;
+            const f1 = [_]f64{9};
+            const lp_id = [_]u64{id_fn};
+            if (c_api.jsbay_local_exec_plan_f64(scope, self.keep_plan, &lp_id, 1, &f1, 1, &out, &done, &lex) != API_OK or out != 10.0) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.keep_plan, &lp_id, 1, null, 2, 1, &out, &done, &lex) != API_INVALID_ARGUMENT) return API_INVALID_ARGUMENT;
+
+            const dyn_rows = [_]f64{ 2, 3, 4, 5 };
+            const lp_scale = [_]u64{scale_fn};
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.dyn_plan, &lp_scale, 1, &dyn_rows, 2, 2, &out, &done, &lex) != API_OK or out != 45.0) return API_INVALID_ARGUMENT;
+
+            DestroyHook.doomed_plan = self.dyn_plan;
+            const lp_dest = [_]u64{destroy_l};
+            if (c_api.jsbay_local_exec_plan_many_f64(scope, self.dyn_plan, &lp_dest, 1, &dyn_rows, 2, 2, &out, &done, &lex) != API_OK or out != 5.0 or done != 2) return API_INVALID_ARGUMENT;
+            self.ok = true;
+            return API_OK;
+        }
+    };
+    var rr = RegRun{ .keep_plan = keep_reg_plan.?, .dyn_plan = dyn_this_plan.?, .fn_val = destroy_fn_val };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, RegRun.run, &rr));
+    try std.testing.expect(rr.ok);
+}

@@ -846,7 +846,46 @@ struct SwiftConsumer {
     guard try retainedLocalObj?.get("score").number() == 42 else {
       fatalError("retained object lost after turn rewind")
     }
-    print("PASS: Swift TurnScope/PropertyKey/bindLocal")
+    let fnKey = try engine.createKey("swiftLocalAdd")
+    let valKey = try engine.createKey("x")
+    defer {
+      try? fnKey.close()
+      try? valKey.close()
+    }
+    let planOps = [
+      BatchOp(opcode: TurnScope.batchOpNewObject, dstReg: 0),
+      BatchOp(
+        opcode: TurnScope.batchOpSetKey, regMask: TurnScope.batchRegTarget, key: valKey, target: 0,
+        thisOrVal: TurnScope.batchParamF64(0)),
+      BatchOp(
+        opcode: TurnScope.batchOpGetKey, regMask: TurnScope.batchRegTarget, dstReg: 1, key: valKey,
+        target: 0),
+      BatchOp(
+        opcode: TurnScope.batchOpCallKey, argc: 2, regMask: TurnScope.batchRegArg0, key: fnKey,
+        target: TurnScope.batchParamLocal(0), arg0: 1, arg1: TurnScope.batchParamF64(1)),
+    ]
+    let plan = try engine.preparePlan(planOps)
+    defer { try? plan.close() }
+    try engine.withTurn { turn in
+      if let staleTurn = escapedTurn {
+        do {
+          _ = try staleTurn.newObject()
+          fatalError("Turn 1 TurnScope became active again during Turn 2")
+        } catch let err as JsBayError {
+          guard case .status(let code) = err, code == JsBayStatus.staleValue else {
+            fatalError("unexpected stale TurnScope error in second turn: \(err)")
+          }
+        }
+      }
+      let g = try turn.global()
+      let single = try turn.execPlanF64(plan, localParams: [g], f64Params: [19.0, 23.0])
+      guard single == 42.0 else { fatalError("Swift PreparedPlan execPlanF64 mismatch: \(single)") }
+      let rows = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+      let many = try turn.execPlanManyF64(
+        plan, localParams: [g], f64Params: rows, runCount: 3, f64Stride: 2)
+      guard many == 11.0 else { fatalError("Swift PreparedPlan execPlanManyF64 mismatch: \(many)") }
+    }
+    print("PASS: Swift TurnScope/PropertyKey/bindLocal/PreparedPlan")
   }
 
 }

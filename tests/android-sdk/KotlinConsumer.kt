@@ -892,5 +892,61 @@ private fun runKotlinDedicatedThreadParityTests() {
         } catch (error: JsBayException) {
             check(error.status == Status.STALE_VALUE) { "Kotlin escaped TurnScope status: ${error.status}" }
         }
+        turnEngine.createKey("sum").use { planSumKey ->
+            turnEngine.createKey("sumLocal").use { fnKey ->
+                val ops = LongArray(TurnScope.BATCH_STRIDE * 4)
+                turnEngine.withTurn { scope ->
+                    val objReg = 0
+                    val xReg = 1
+                    scope.writeBatchOp(ops, 0, TurnScope.BATCH_OP_NEW_OBJECT, dstReg = objReg)
+                    scope.writeBatchOp(
+                        ops,
+                        1,
+                        TurnScope.BATCH_OP_SET_KEY,
+                        key = planSumKey,
+                        regMask = TurnScope.BATCH_REG_TARGET,
+                        target = objReg.toLong(),
+                        thisOrVal = TurnScope.batchParamF64(0),
+                    )
+                    scope.writeBatchOp(
+                        ops,
+                        2,
+                        TurnScope.BATCH_OP_GET_KEY,
+                        key = planSumKey,
+                        regMask = TurnScope.BATCH_REG_TARGET,
+                        dstReg = xReg,
+                        target = objReg.toLong(),
+                    )
+                    scope.writeBatchOp(
+                        ops,
+                        3,
+                        TurnScope.BATCH_OP_CALL_KEY,
+                        key = fnKey,
+                        argc = 2,
+                        regMask = TurnScope.BATCH_REG_ARG0,
+                        target = TurnScope.batchParamLocal(0),
+                        a0 = xReg.toLong(),
+                        a1 = TurnScope.batchParamF64(1),
+                    )
+                }
+                turnEngine.preparePlan(ops, 4).use { plan ->
+                    turnEngine.withTurn { scope ->
+                        val g = scope.global()
+                        val single = scope.execPlanNumber(plan, longArrayOf(g), doubleArrayOf(19.0, 23.0))
+                        check(single == 42.0) { "Kotlin PreparedPlan execPlanNumber: $single" }
+                        val flat = doubleArrayOf(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+                        val many = scope.execPlanManyNumber(plan, longArrayOf(g), flat, 3, 2)
+                        check(many == 11.0) { "Kotlin PreparedPlan execPlanManyNumber: $many" }
+                        val direct =
+                            java.nio.ByteBuffer
+                                .allocateDirect(6 * 8)
+                                .order(java.nio.ByteOrder.nativeOrder())
+                        direct.asDoubleBuffer().put(flat)
+                        val manyBuf = scope.execPlanManyNumber(plan, longArrayOf(g), direct, 3, 2)
+                        check(manyBuf == 11.0) { "Kotlin PreparedPlan DirectByteBuffer: $manyBuf" }
+                    }
+                }
+            }
+        }
     }
 }

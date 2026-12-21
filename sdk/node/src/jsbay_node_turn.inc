@@ -9,8 +9,7 @@ static constexpr int32_t TURN_SLOT_NULL = -2;
 static constexpr int32_t TURN_SLOT_TRUE = -3;
 static constexpr int32_t TURN_SLOT_FALSE = -4;
 
-template <size_t Cap = 512>
-struct Utf8Stack {
+template <size_t Cap = 512> struct Utf8Stack {
     char stack[Cap];
     std::string heap;
     const char *ptr = nullptr;
@@ -109,6 +108,16 @@ static void releaseTurnKeys(Engine *engine) {
         }
     }
     engine->turn_keys.clear();
+}
+
+static void releaseTurnPlans(Engine *engine) {
+    for (auto &plan : engine->turn_plans) {
+        if (plan) {
+            jsbay_plan_destroy(plan);
+            plan = nullptr;
+        }
+    }
+    engine->turn_plans.clear();
 }
 
 static inline napi_value throwTurnStatus(napi_env env, jsbay_status_t status) {
@@ -257,6 +266,110 @@ static inline bool resolveTurnKey(Engine *engine, napi_env env, napi_value input
     return true;
 }
 
+static inline bool decodeTurnPlan(Engine *engine, napi_env env, napi_value input, size_t *out_idx,
+                                  jsbay_status_t *out_status) {
+    double raw = -1.0;
+    if (napi_get_value_double(env, input, &raw) != napi_ok || !std::isfinite(raw) || raw < 0.0 ||
+        raw > 9007199254740991.0 || std::floor(raw) != raw) {
+        *out_status = JSBAY_INVALID_ARGUMENT;
+        return false;
+    }
+    const uint64_t packed = static_cast<uint64_t>(raw);
+    const uint32_t token = static_cast<uint32_t>(packed >> 28);
+    const size_t idx = static_cast<size_t>(packed & 0x0FFFFFFFULL);
+    if (token == 0 || token != engine->turn_plan_token || idx >= engine->turn_plans.size()) {
+        *out_status = JSBAY_INVALID_ARGUMENT;
+        return false;
+    }
+    *out_idx = idx;
+    return true;
+}
+
+static inline bool resolveTurnPlan(Engine *engine, napi_env env, napi_value input,
+                                   jsbay_plan_t *out) {
+    size_t idx = 0;
+    jsbay_status_t st = JSBAY_OK;
+    if (!decodeTurnPlan(engine, env, input, &idx, &st)) {
+        throwTurnStatus(env, st);
+        return false;
+    }
+    const jsbay_plan_t plan = engine->turn_plans[idx];
+    if (!plan) {
+        throwTurnStatus(env, JSBAY_STALE_VALUE);
+        return false;
+    }
+    *out = plan;
+    return true;
+}
+
+static inline bool readFloat64Slice(napi_env env, napi_value input, std::vector<double> *heap_vals,
+                                    double *stack_vals, size_t stack_cap, const double **out_ptr,
+                                    size_t *out_len, bool copy_if_typed = false) {
+    bool is_ta = false;
+    (void)napi_is_typedarray(env, input, &is_ta);
+    if (is_ta) {
+        napi_typedarray_type ttype;
+        void *raw = nullptr;
+        size_t offset = 0;
+        napi_value buf = nullptr;
+        if (napi_get_typedarray_info(env, input, &ttype, out_len, &raw, &buf, &offset) != napi_ok ||
+            ttype != napi_float64_array)
+            return false;
+        if (!copy_if_typed || *out_len == 0) {
+            *out_ptr = static_cast<const double *>(raw);
+            return true;
+        }
+        double *dst = stack_vals;
+        if (*out_len > stack_cap) {
+            heap_vals->resize(*out_len);
+            dst = heap_vals->data();
+        }
+        std::memcpy(dst, raw, *out_len * sizeof(double));
+        *out_ptr = dst;
+        return true;
+    }
+    uint32_t arr_len = 0;
+    if (napi_get_array_length(env, input, &arr_len) != napi_ok)
+        return false;
+    *out_len = arr_len;
+    double *dst = stack_vals;
+    if (*out_len > stack_cap) {
+        heap_vals->resize(*out_len);
+        dst = heap_vals->data();
+    }
+    for (uint32_t i = 0; i < arr_len; ++i) {
+        napi_value elem = nullptr;
+        if (napi_get_element(env, input, i, &elem) != napi_ok ||
+            napi_get_value_double(env, elem, &dst[i]) != napi_ok)
+            return false;
+    }
+    *out_ptr = dst;
+    return true;
+}
+
+static inline bool readTurnSlotArray(Engine *engine, napi_env env, napi_value input,
+                                     std::vector<jsbay_local_t> *heap_slots,
+                                     jsbay_local_t *stack_slots, size_t stack_cap,
+                                     const jsbay_local_t **out_ptr, size_t *out_len) {
+    uint32_t arr_len = 0;
+    if (napi_get_array_length(env, input, &arr_len) != napi_ok)
+        return false;
+    *out_len = arr_len;
+    jsbay_local_t *dst = stack_slots;
+    if (*out_len > stack_cap) {
+        heap_slots->resize(*out_len);
+        dst = heap_slots->data();
+    }
+    for (uint32_t i = 0; i < arr_len; ++i) {
+        napi_value elem = nullptr;
+        if (napi_get_element(env, input, i, &elem) != napi_ok ||
+            !resolveTurnSlot(engine, env, elem, &dst[i]))
+            return false;
+    }
+    *out_ptr = dst;
+    return true;
+}
+
 static inline Engine *requireActiveTurn(napi_env env, napi_callback_info info, size_t *argc,
                                         napi_value *argv) {
     void *raw_data = nullptr;
@@ -389,8 +502,9 @@ static napi_value turnScopeNewJson(napi_env env, napi_callback_info info) {
         jsbay_local_new_json(engine->active_turn_scope, json.utf8(), &local, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, local);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeCallWithDefaultThis(napi_env env, napi_callback_info info) {
@@ -427,8 +541,9 @@ static napi_value turnScopeCallWithDefaultThis(napi_env env, napi_callback_info 
         call_argc, JSBAY_CALL_FLAG_SLOPPY_THIS, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeRecordCallNumber(napi_env env, napi_callback_info info) {
@@ -454,7 +569,8 @@ static napi_value turnScopeRecordCallNumber(napi_env env, napi_callback_info inf
         size_t ta_len = 0, offset = 0;
         void *raw = nullptr;
         napi_value buf = nullptr;
-        if (napi_get_typedarray_info(env, argv[3], &ttype, &ta_len, &raw, &buf, &offset) != napi_ok ||
+        if (napi_get_typedarray_info(env, argv[3], &ttype, &ta_len, &raw, &buf, &offset) !=
+                napi_ok ||
             ttype != napi_float64_array || ta_len != klen)
             return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
         vals_ptr = static_cast<const double *>(raw);
@@ -486,8 +602,9 @@ static napi_value turnScopeRecordCallNumber(napi_env env, napi_callback_info inf
         napi_create_double(env, out_num, &res);
         return res;
     }
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeCallManyNumber(napi_env env, napi_callback_info info) {
@@ -511,34 +628,8 @@ static napi_value turnScopeCallManyNumber(napi_env env, napi_callback_info info)
     double stack_vals[256];
     const double *vals_ptr = stack_vals;
     size_t total_len = 0;
-    if (is_ta) {
-        napi_typedarray_type ttype;
-        void *raw = nullptr;
-        size_t offset = 0;
-        napi_value buf = nullptr;
-        if (napi_get_typedarray_info(env, argv[2], &ttype, &total_len, &raw, &buf, &offset) !=
-                napi_ok ||
-            ttype != napi_float64_array)
-            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
-        vals_ptr = static_cast<const double *>(raw);
-    } else {
-        uint32_t arr_len = 0;
-        if (napi_get_array_length(env, argv[2], &arr_len) != napi_ok)
-            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
-        total_len = arr_len;
-        double *dst = stack_vals;
-        if (total_len > 256) {
-            heap_vals.resize(total_len);
-            dst = heap_vals.data();
-        }
-        for (uint32_t i = 0; i < arr_len; ++i) {
-            napi_value elem = nullptr;
-            if (napi_get_element(env, argv[2], i, &elem) != napi_ok ||
-                napi_get_value_double(env, elem, &dst[i]) != napi_ok)
-                return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
-        }
-        vals_ptr = dst;
-    }
+    if (!readFloat64Slice(env, argv[2], &heap_vals, stack_vals, 256, &vals_ptr, &total_len, true))
+        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
     const size_t apc = static_cast<size_t>(argc_per_call);
     if ((total_len % apc) != 0)
         return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
@@ -552,8 +643,109 @@ static napi_value turnScopeCallManyNumber(napi_env env, napi_callback_info info)
         napi_create_double(env, out_num, &res);
         return res;
     }
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
+}
+
+static napi_value turnScopeExecPlanNumber(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    Engine *engine = requireActiveTurn(env, info, &argc, argv);
+    if (!engine)
+        return nullptr;
+    if (argc < 1)
+        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    std::vector<jsbay_local_t> heap_locals;
+    jsbay_local_t stack_locals[32];
+    const jsbay_local_t *locals_ptr = nullptr;
+    size_t locals_len = 0;
+    if (argc >= 2) {
+        napi_valuetype lt = napi_undefined;
+        if (napi_typeof(env, argv[1], &lt) == napi_ok && lt != napi_undefined && lt != napi_null) {
+            if (!readTurnSlotArray(engine, env, argv[1], &heap_locals, stack_locals, 32,
+                                   &locals_ptr, &locals_len))
+                return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+        }
+    }
+    std::vector<double> heap_f64;
+    double stack_f64[64];
+    const double *f64_ptr = nullptr;
+    size_t f64_len = 0;
+    if (argc >= 3) {
+        napi_valuetype ft = napi_undefined;
+        if (napi_typeof(env, argv[2], &ft) == napi_ok && ft != napi_undefined && ft != napi_null) {
+            if (!readFloat64Slice(env, argv[2], &heap_f64, stack_f64, 64, &f64_ptr, &f64_len, true))
+                return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+        }
+    }
+    jsbay_plan_t plan = nullptr;
+    if (!resolveTurnPlan(engine, env, argv[0], &plan))
+        return nullptr;
+    double out_num = 0.0;
+    jsbay_local_t lex = 0;
+    const jsbay_status_t st = jsbay_local_exec_plan_f64(
+        engine->active_turn_scope, plan, locals_len ? locals_ptr : nullptr, locals_len,
+        f64_len ? f64_ptr : nullptr, f64_len, &out_num, nullptr, &lex);
+    if (st == JSBAY_OK) {
+        napi_value res = nullptr;
+        napi_create_double(env, out_num, &res);
+        return res;
+    }
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
+}
+
+static napi_value turnScopeExecPlanManyNumber(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5];
+    Engine *engine = requireActiveTurn(env, info, &argc, argv);
+    if (!engine)
+        return nullptr;
+    int32_t run_count_i = 0, stride_i = 0;
+    if (argc < 5 || napi_get_value_int32(env, argv[3], &run_count_i) != napi_ok ||
+        run_count_i < 0 || napi_get_value_int32(env, argv[4], &stride_i) != napi_ok || stride_i < 0)
+        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    std::vector<jsbay_local_t> heap_locals;
+    jsbay_local_t stack_locals[32];
+    const jsbay_local_t *locals_ptr = nullptr;
+    size_t locals_len = 0;
+    napi_valuetype lt = napi_undefined;
+    if (napi_typeof(env, argv[1], &lt) == napi_ok && lt != napi_undefined && lt != napi_null) {
+        if (!readTurnSlotArray(engine, env, argv[1], &heap_locals, stack_locals, 32, &locals_ptr,
+                               &locals_len))
+            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    }
+    std::vector<double> heap_f64;
+    double stack_f64[256];
+    const double *f64_ptr = nullptr;
+    size_t f64_len = 0;
+    napi_valuetype ft = napi_undefined;
+    if (napi_typeof(env, argv[2], &ft) == napi_ok && ft != napi_undefined && ft != napi_null) {
+        if (!readFloat64Slice(env, argv[2], &heap_f64, stack_f64, 256, &f64_ptr, &f64_len, true))
+            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    }
+    const size_t run_count = static_cast<size_t>(run_count_i);
+    const size_t stride = static_cast<size_t>(stride_i);
+    if (run_count > 0 && stride > 0 && f64_len / stride < run_count)
+        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    jsbay_plan_t plan = nullptr;
+    if (!resolveTurnPlan(engine, env, argv[0], &plan))
+        return nullptr;
+    double out_num = 0.0;
+    jsbay_local_t lex = 0;
+    const jsbay_status_t st = jsbay_local_exec_plan_many_f64(
+        engine->active_turn_scope, plan, locals_len ? locals_ptr : nullptr, locals_len,
+        f64_len ? f64_ptr : nullptr, run_count, stride, &out_num, nullptr, &lex);
+    if (st == JSBAY_OK) {
+        napi_value res = nullptr;
+        napi_create_double(env, out_num, &res);
+        return res;
+    }
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeNewArrayBuffer(napi_env env, napi_callback_info info) {
@@ -586,8 +778,9 @@ static napi_value turnScopeGet(napi_env env, napi_callback_info info) {
         jsbay_local_get(engine->active_turn_scope, obj, name.utf8(), &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeSet(napi_env env, napi_callback_info info) {
@@ -601,11 +794,13 @@ static napi_value turnScopeSet(napi_env env, napi_callback_info info) {
     if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &obj) || !name.read(env, argv[1]) ||
         !resolveTurnSlot(engine, env, argv[2], &val))
         return nullptr;
-    const jsbay_status_t st = jsbay_local_set(engine->active_turn_scope, obj, name.utf8(), val, &lex);
+    const jsbay_status_t st =
+        jsbay_local_set(engine->active_turn_scope, obj, name.utf8(), val, &lex);
     if (st == JSBAY_OK)
         return undefined(env);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeGetKey(napi_env env, napi_callback_info info) {
@@ -622,8 +817,9 @@ static napi_value turnScopeGetKey(napi_env env, napi_callback_info info) {
     const jsbay_status_t st = jsbay_local_get_key(engine->active_turn_scope, obj, key, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeSetKey(napi_env env, napi_callback_info info) {
@@ -640,8 +836,9 @@ static napi_value turnScopeSetKey(napi_env env, napi_callback_info info) {
     const jsbay_status_t st = jsbay_local_set_key(engine->active_turn_scope, obj, key, val, &lex);
     if (st == JSBAY_OK)
         return undefined(env);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeSetKeyNumber(napi_env env, napi_callback_info info) {
@@ -662,8 +859,9 @@ static napi_value turnScopeSetKeyNumber(napi_env env, napi_callback_info info) {
         jsbay_local_set_key(engine->active_turn_scope, obj, key, JSBAY_LOCAL_F64(number), &lex);
     if (st == JSBAY_OK)
         return undefined(env);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeSetKeyBool(napi_env env, napi_callback_info info) {
@@ -684,8 +882,9 @@ static napi_value turnScopeSetKeyBool(napi_env env, napi_callback_info info) {
         engine->active_turn_scope, obj, key, flag ? JSBAY_LOCAL_TRUE : JSBAY_LOCAL_FALSE, &lex);
     if (st == JSBAY_OK)
         return undefined(env);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeSetKeyString(napi_env env, napi_callback_info info) {
@@ -708,8 +907,9 @@ static napi_value turnScopeSetKeyString(napi_env env, napi_callback_info info) {
     st = jsbay_local_set_key(engine->active_turn_scope, obj, key, str_local, &lex);
     if (st == JSBAY_OK)
         return undefined(env);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeGetIndex(napi_env env, napi_callback_info info) {
@@ -728,8 +928,9 @@ static napi_value turnScopeGetIndex(napi_env env, napi_callback_info info) {
         jsbay_local_get_index(engine->active_turn_scope, obj, index, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeSetIndex(napi_env env, napi_callback_info info) {
@@ -749,8 +950,9 @@ static napi_value turnScopeSetIndex(napi_env env, napi_callback_info info) {
         jsbay_local_set_index(engine->active_turn_scope, obj, index, val, &lex);
     if (st == JSBAY_OK)
         return undefined(env);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeCall0(napi_env env, napi_callback_info info) {
@@ -768,8 +970,9 @@ static napi_value turnScopeCall0(napi_env env, napi_callback_info info) {
         jsbay_local_call_0(engine->active_turn_scope, fn, this_val, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeCall1(napi_env env, napi_callback_info info) {
@@ -787,8 +990,9 @@ static napi_value turnScopeCall1(napi_env env, napi_callback_info info) {
         jsbay_local_call_1(engine->active_turn_scope, fn, this_val, a0, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeCall2(napi_env env, napi_callback_info info) {
@@ -800,15 +1004,15 @@ static napi_value turnScopeCall2(napi_env env, napi_callback_info info) {
     jsbay_local_t fn = 0, this_val = 0, a0 = 0, a1 = 0, out = 0, lex = 0;
     if (argc < 4 || !resolveTurnSlot(engine, env, argv[0], &fn) ||
         !resolveTurnSlot(engine, env, argv[1], &this_val) ||
-        !resolveTurnSlot(engine, env, argv[2], &a0) ||
-        !resolveTurnSlot(engine, env, argv[3], &a1))
+        !resolveTurnSlot(engine, env, argv[2], &a0) || !resolveTurnSlot(engine, env, argv[3], &a1))
         return nullptr;
     const jsbay_status_t st =
         jsbay_local_call_2(engine->active_turn_scope, fn, this_val, a0, a1, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeCall(napi_env env, napi_callback_info info) {
@@ -847,8 +1051,9 @@ static napi_value turnScopeCall(napi_env env, napi_callback_info info) {
                          call_argc, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeCallKey(napi_env env, napi_callback_info info) {
@@ -888,13 +1093,13 @@ static napi_value turnScopeCallKey(napi_env env, napi_callback_info info) {
         if (!resolveTurnSlot(engine, env, argv[2 + i], &call_args[i]))
             return nullptr;
     }
-    const jsbay_status_t st =
-        jsbay_local_call(engine->active_turn_scope, fn, obj, call_argc ? call_args : nullptr,
-                         call_argc, &out, &lex);
+    const jsbay_status_t st = jsbay_local_call(
+        engine->active_turn_scope, fn, obj, call_argc ? call_args : nullptr, call_argc, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeEvaluate(napi_env env, napi_callback_info info) {
@@ -923,8 +1128,9 @@ static napi_value turnScopeEvaluate(napi_env env, napi_callback_info info) {
         jsbay_local_evaluate(engine->active_turn_scope, src.utf8(), file_utf8, nullptr, &out, &lex);
     if (st == JSBAY_OK)
         return pushTurnSlotValue(engine, out);
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(env, st);
 }
 
 static napi_value turnScopeToNumber(napi_env env, napi_callback_info info) {
@@ -984,8 +1190,9 @@ static napi_value turnScopeStringOut(Engine *engine, jsbay_local_t val, NodeLoca
             return out;
         }
     }
-    return st == JSBAY_EXCEPTION && lex ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
-                                        : throwTurnStatus(engine->env, st);
+    return st == JSBAY_EXCEPTION && lex
+               ? throwTurnGuestException(engine, engine->active_turn_scope, lex)
+               : throwTurnStatus(engine->env, st);
 }
 
 static napi_value turnScopeToString(napi_env env, napi_callback_info info) {
@@ -1188,6 +1395,10 @@ static napi_value ensureTurnScopeObject(Engine *engine) {
          napi_default, handle},
         {"callManyNumber", nullptr, turnScopeCallManyNumber, nullptr, nullptr, nullptr,
          napi_default, handle},
+        {"execPlanNumber", nullptr, turnScopeExecPlanNumber, nullptr, nullptr, nullptr,
+         napi_default, handle},
+        {"execPlanManyNumber", nullptr, turnScopeExecPlanManyNumber, nullptr, nullptr, nullptr,
+         napi_default, handle},
         {"callKey", nullptr, turnScopeCallKey, nullptr, nullptr, nullptr, napi_default, handle},
         {"evaluate", nullptr, turnScopeEvaluate, nullptr, nullptr, nullptr, napi_default, handle},
         {"toNumber", nullptr, turnScopeToNumber, nullptr, nullptr, nullptr, napi_default, handle},
@@ -1297,6 +1508,240 @@ static napi_value releaseKey(napi_env env, napi_callback_info info) {
     return undefined(env);
 }
 
+static inline bool readOptU32Prop(napi_env env, napi_value obj, const char *name, uint32_t def,
+                                  uint32_t *out) {
+    bool has = false;
+    if (napi_has_named_property(env, obj, name, &has) != napi_ok)
+        return false;
+    if (!has) {
+        *out = def;
+        return true;
+    }
+    napi_value val = nullptr;
+    napi_valuetype t = napi_undefined;
+    if (napi_get_named_property(env, obj, name, &val) != napi_ok ||
+        napi_typeof(env, val, &t) != napi_ok)
+        return false;
+    if (t == napi_undefined) {
+        *out = def;
+        return true;
+    }
+    return napi_get_value_uint32(env, val, out) == napi_ok;
+}
+
+static inline bool decodeBatchOperandVal(napi_env env, napi_value val, uint8_t reg_bit,
+                                         uint8_t *reg_mask, uint64_t *out) {
+    napi_valuetype t = napi_undefined;
+    if (napi_typeof(env, val, &t) != napi_ok)
+        return false;
+    if (t == napi_undefined) {
+        if ((*reg_mask & reg_bit) != 0)
+            return false;
+        *out = 0;
+        return true;
+    }
+    if (t == napi_bigint) {
+        if ((*reg_mask & reg_bit) != 0)
+            return false;
+        bool lossless = false;
+        return napi_get_value_bigint_uint64(env, val, out, &lossless) == napi_ok && lossless;
+    }
+    if (t == napi_object) {
+        bool has = false;
+        napi_value sub = nullptr;
+        uint32_t idx = 0;
+        if (napi_has_named_property(env, val, "paramF64", &has) == napi_ok && has) {
+            if (napi_get_named_property(env, val, "paramF64", &sub) != napi_ok ||
+                napi_get_value_uint32(env, sub, &idx) != napi_ok)
+                return false;
+            *reg_mask &= static_cast<uint8_t>(~reg_bit);
+            *out = JSBAY_BATCH_PARAM_F64(idx);
+            return true;
+        }
+        if (napi_has_named_property(env, val, "paramLocal", &has) == napi_ok && has) {
+            if (napi_get_named_property(env, val, "paramLocal", &sub) != napi_ok ||
+                napi_get_value_uint32(env, sub, &idx) != napi_ok)
+                return false;
+            *reg_mask &= static_cast<uint8_t>(~reg_bit);
+            *out = JSBAY_BATCH_PARAM_LOCAL(idx);
+            return true;
+        }
+        if (napi_has_named_property(env, val, "reg", &has) == napi_ok && has) {
+            if (napi_get_named_property(env, val, "reg", &sub) != napi_ok ||
+                napi_get_value_uint32(env, sub, &idx) != napi_ok)
+                return false;
+            *reg_mask |= reg_bit;
+            *out = idx;
+            return true;
+        }
+        return false;
+    }
+    if (t == napi_boolean) {
+        if ((*reg_mask & reg_bit) != 0)
+            return false;
+        bool b = false;
+        if (napi_get_value_bool(env, val, &b) != napi_ok)
+            return false;
+        *out = JSBAY_LOCAL_BOOL(b);
+        return true;
+    }
+    if (t == napi_number) {
+        double d = 0.0;
+        if (napi_get_value_double(env, val, &d) != napi_ok)
+            return false;
+        if ((*reg_mask & reg_bit) != 0) {
+            if (!std::isfinite(d) || d < 0.0 || d > 4095.0 || std::floor(d) != d)
+                return false;
+            *out = static_cast<uint64_t>(d);
+            return true;
+        }
+        if (d == TURN_SLOT_UNDEFINED)
+            *out = JSBAY_LOCAL_UNDEFINED;
+        else if (d == TURN_SLOT_NULL)
+            *out = JSBAY_LOCAL_NULL;
+        else if (d == TURN_SLOT_TRUE)
+            *out = JSBAY_LOCAL_TRUE;
+        else if (d == TURN_SLOT_FALSE)
+            *out = JSBAY_LOCAL_FALSE;
+        else
+            *out = JSBAY_LOCAL_F64(d);
+        return true;
+    }
+    return false;
+}
+
+static inline bool readBatchOperandProp(napi_env env, napi_value obj, const char *name,
+                                        uint8_t reg_bit, uint8_t *reg_mask, uint64_t *out) {
+    bool has = false;
+    if (napi_has_named_property(env, obj, name, &has) != napi_ok)
+        return false;
+    if (!has) {
+        *out = 0;
+        return (*reg_mask & reg_bit) == 0;
+    }
+    napi_value val = nullptr;
+    if (napi_get_named_property(env, obj, name, &val) != napi_ok)
+        return false;
+    return decodeBatchOperandVal(env, val, reg_bit, reg_mask, out);
+}
+
+static napi_value preparePlan(napi_env env, napi_callback_info info) {
+    size_t count = 1;
+    napi_value args[1];
+    Engine *engine = engineWithArgs(env, info, &count, args, 1);
+    if (!engine)
+        return nullptr;
+    uint32_t op_len = 0;
+    if (count < 1 || napi_get_array_length(env, args[0], &op_len) != napi_ok || op_len == 0 ||
+        op_len > 4096)
+        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    std::vector<jsbay_batch_op_t> ops(op_len);
+    for (uint32_t i = 0; i < op_len; ++i) {
+        napi_value item = nullptr;
+        if (napi_get_element(env, args[0], i, &item) != napi_ok)
+            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+        uint32_t opcode = 0, argc_v = 0, reg_mask_v = 0, flags_v = 0, aux_v = 0;
+        uint32_t dst_reg_v = JSBAY_BATCH_DISCARD_REG, out_slot_v = 0;
+        if (!readOptU32Prop(env, item, "opcode", 0xFFFFu, &opcode) || opcode > 8 ||
+            !readOptU32Prop(env, item, "argc", 0, &argc_v) || argc_v > 4 ||
+            !readOptU32Prop(env, item, "regMask", 0, &reg_mask_v) || reg_mask_v > 0xFFu ||
+            !readOptU32Prop(env, item, "flags", 0, &flags_v) || flags_v > 0xFFu ||
+            !readOptU32Prop(env, item, "aux", 0, &aux_v) ||
+            !readOptU32Prop(env, item, "dstReg", JSBAY_BATCH_DISCARD_REG, &dst_reg_v) ||
+            dst_reg_v > 0xFFFFu || !readOptU32Prop(env, item, "outSlot", 0, &out_slot_v) ||
+            out_slot_v > 0xFFFFu)
+            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+        jsbay_key_t raw_key = 0;
+        bool has_key = false;
+        if (napi_has_named_property(env, item, "key", &has_key) != napi_ok)
+            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+        if (has_key) {
+            napi_value kval = nullptr;
+            napi_valuetype kt = napi_undefined;
+            if (napi_get_named_property(env, item, "key", &kval) != napi_ok ||
+                napi_typeof(env, kval, &kt) != napi_ok)
+                return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+            if (kt != napi_undefined && !resolveTurnKey(engine, env, kval, &raw_key))
+                return nullptr;
+        }
+        uint8_t mask = static_cast<uint8_t>(reg_mask_v);
+        uint64_t target = 0, this_or_val = 0, op_args[4] = {0, 0, 0, 0};
+        if (!readBatchOperandProp(env, item, "target", JSBAY_BATCH_REG_TARGET, &mask, &target) ||
+            !readBatchOperandProp(env, item, "thisOrVal", JSBAY_BATCH_REG_THIS, &mask,
+                                  &this_or_val))
+            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+        bool has_args = false;
+        if (napi_has_named_property(env, item, "args", &has_args) != napi_ok)
+            return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+        if (has_args) {
+            napi_value aarr = nullptr;
+            napi_valuetype at = napi_undefined;
+            if (napi_get_named_property(env, item, "args", &aarr) != napi_ok ||
+                napi_typeof(env, aarr, &at) != napi_ok)
+                return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+            if (at != napi_undefined) {
+                uint32_t alen = 0;
+                if (napi_get_array_length(env, aarr, &alen) != napi_ok || alen > 4)
+                    return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+                for (uint32_t j = 0; j < alen; ++j) {
+                    napi_value aval = nullptr;
+                    const uint8_t bit = static_cast<uint8_t>(JSBAY_BATCH_REG_ARG0 << j);
+                    if (napi_get_element(env, aarr, j, &aval) != napi_ok ||
+                        !decodeBatchOperandVal(env, aval, bit, &mask, &op_args[j]))
+                        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+                }
+            }
+        }
+        ops[i] = jsbay_batch_op_t{static_cast<uint8_t>(opcode),
+                                  static_cast<uint8_t>(argc_v),
+                                  mask,
+                                  static_cast<uint8_t>(flags_v),
+                                  aux_v,
+                                  static_cast<uint16_t>(dst_reg_v),
+                                  static_cast<uint16_t>(out_slot_v),
+                                  0,
+                                  raw_key,
+                                  target,
+                                  this_or_val,
+                                  {op_args[0], op_args[1], op_args[2], op_args[3]}};
+    }
+    Operation operation(engine);
+    jsbay_plan_t plan = nullptr;
+    const jsbay_status_t st = jsbay_plan_prepare(engine->id, ops.data(), ops.size(), 0, &plan);
+    if (st != JSBAY_OK)
+        return throwStatus(env, st);
+    const size_t idx = engine->turn_plans.size();
+    if (idx > 0x0FFFFFFFULL) {
+        jsbay_plan_destroy(plan);
+        return throwStatus(env, JSBAY_OUT_OF_MEMORY);
+    }
+    if (engine->turn_plan_token == 0)
+        engine->turn_plan_token = allocTurnKeyToken();
+    engine->turn_plans.push_back(plan);
+    const uint64_t packed =
+        (static_cast<uint64_t>(engine->turn_plan_token) << 28) | static_cast<uint64_t>(idx);
+    napi_value out = nullptr;
+    napi_create_double(env, static_cast<double>(packed), &out);
+    return out;
+}
+
+static napi_value destroyPlan(napi_env env, napi_callback_info info) {
+    size_t count = 1;
+    napi_value args[1];
+    Engine *engine = engineWithArgs(env, info, &count, args, 1);
+    if (!engine)
+        return nullptr;
+    size_t idx = 0;
+    jsbay_status_t decode_st = JSBAY_OK;
+    if (count < 1 || !decodeTurnPlan(engine, env, args[0], &idx, &decode_st))
+        return throwStatus(env, count < 1 ? JSBAY_INVALID_ARGUMENT : decode_st);
+    if (engine->turn_plans[idx]) {
+        jsbay_plan_destroy(engine->turn_plans[idx]);
+        engine->turn_plans[idx] = nullptr;
+    }
+    return undefined(env);
+}
+
 static jsbay_status_t localHostCallImpl(jsbay_scope_t scope, void *opaque, jsbay_local_t this_val,
                                         size_t argc, const jsbay_local_t *argv,
                                         jsbay_local_t *out_value, jsbay_local_t *out_exception) {
@@ -1338,8 +1783,7 @@ static jsbay_status_t localHostCallImpl(jsbay_scope_t scope, void *opaque, jsbay
         napi_create_int32(env, arg_slot, &cb_args[2 + i]);
     }
     napi_value result = nullptr;
-    const napi_status called =
-        napi_call_function(env, scope_obj, cb, argc + 2, cb_args, &result);
+    const napi_status called = napi_call_function(env, scope_obj, cb, argc + 2, cb_args, &result);
     if (called != napi_ok) {
         napi_value exc = nullptr;
         bool pending = false;
@@ -1405,8 +1849,8 @@ static napi_value bindLocalMethod(napi_env env, napi_callback_info info) {
         return nullptr;
     Utf8Stack<256> name;
     napi_valuetype type = napi_undefined;
-    if (count < 2 || !name.read(env, args[0]) ||
-        napi_typeof(env, args[1], &type) != napi_ok || type != napi_function)
+    if (count < 2 || !name.read(env, args[0]) || napi_typeof(env, args[1], &type) != napi_ok ||
+        type != napi_function)
         return throwText(env, "bindLocal requires name and callback");
     Operation operation(engine);
     auto *binding = new Binding{engine, nullptr, false};
@@ -1415,8 +1859,9 @@ static napi_value bindLocalMethod(napi_env env, napi_callback_info info) {
         return throwText(env, "could not retain callback");
     }
     jsbay_value_t function = 0, exception = 0;
-    const jsbay_status_t status = jsbay_engine_bind_local(
-        engine->id, name.utf8(), localHostCallImpl, binding, finalizeBinding, &function, &exception);
+    const jsbay_status_t status =
+        jsbay_engine_bind_local(engine->id, name.utf8(), localHostCallImpl, binding,
+                                finalizeBinding, &function, &exception);
     if (function)
         jsbay_value_release(function);
     if (status != JSBAY_OK) {

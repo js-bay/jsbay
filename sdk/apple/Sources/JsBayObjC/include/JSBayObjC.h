@@ -59,6 +59,7 @@ typedef void (^JSBaySubmissionCompletion)(JSBaySubmissionStatus status, NSData *
 @class JSBaySyncCompletion;
 @class JSBayTurnScope;
 @class JSBayPropertyKey;
+@class JSBayPreparedPlan;
 
 /// Runs on the Engine owner thread. Return a Value, or set error. To throw a JavaScript value, set an NSError whose userInfo has JSBayExceptionValueKey.
 typedef JSBayValue *_Nullable (^JSBayNativeCallback)(JSBayValue *thisValue,
@@ -132,6 +133,27 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
 @interface JSBayPropertyKey : NSObject
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
+@property(nonatomic, readonly) uint64_t rawHandle;
+- (BOOL)close:(NSError *_Nullable *_Nullable)error;
+@end
+
+typedef struct {
+    uint8_t opcode;
+    uint8_t argc;
+    uint8_t regMask;
+    uint8_t flags;
+    uint32_t aux;
+    uint16_t dstReg;
+    uint16_t outSlot;
+    uint64_t keyHandle;
+    uint64_t target;
+    uint64_t thisOrVal;
+    uint64_t args[4];
+} JSBayBatchOp;
+
+@interface JSBayPreparedPlan : NSObject
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
 - (BOOL)close:(NSError *_Nullable *_Nullable)error;
 @end
 
@@ -144,6 +166,8 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
 + (uint64_t)int32Local:(int32_t)value;
 + (uint64_t)numberLocal:(double)value;
 + (BOOL)isNumberLocal:(uint64_t)value output:(double *)output;
++ (uint64_t)batchParamF64:(uint32_t)index;
++ (uint64_t)batchParamLocal:(uint32_t)index;
 - (BOOL)mark:(uint64_t *)output error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)rewindToMark:(uint64_t)mark error:(NSError *_Nullable *_Nullable)error;
 - (uint64_t)escapeValue:(uint64_t)value error:(NSError *_Nullable *_Nullable)error;
@@ -238,6 +262,21 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
               sloppyThis:(BOOL)sloppyThis
                outResult:(double *_Nullable)outResult
                    error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)execPlanF64:(JSBayPreparedPlan *)plan
+        localParams:(const uint64_t *_Nullable)localParams
+    localParamCount:(size_t)localParamCount
+          f64Params:(const double *_Nullable)f64Params
+      f64ParamCount:(size_t)f64ParamCount
+          outResult:(double *_Nullable)outResult
+              error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)execPlanManyF64:(JSBayPreparedPlan *)plan
+            localParams:(const uint64_t *_Nullable)localParams
+        localParamCount:(size_t)localParamCount
+              f64Params:(const double *_Nullable)f64Params
+               runCount:(size_t)runCount
+              f64Stride:(size_t)f64Stride
+              outResult:(double *_Nullable)outResult
+                  error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @interface JSBayResourceLimits : NSObject
@@ -353,6 +392,9 @@ typedef void (^JSBayBytesDeallocator)(void *_Nullable bytes, NSUInteger length);
 - (BOOL)withTurn:(JSBayTurnBlock)block error:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayPropertyKey *)createKey:(NSString *)name
                                    error:(NSError *_Nullable *_Nullable)error;
+- (nullable JSBayPreparedPlan *)preparePlanWithOps:(const JSBayBatchOp *)ops
+                                             count:(size_t)count
+                                             error:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayValue *)bindLocal:(NSString *)name
                           callback:(JSBayLocalCallback)callback
                              error:(NSError *_Nullable *_Nullable)error;

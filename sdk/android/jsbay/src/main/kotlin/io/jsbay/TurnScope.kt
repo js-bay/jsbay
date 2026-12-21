@@ -1,5 +1,6 @@
 package io.jsbay
 
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.jvm.JvmName
 import kotlin.jvm.JvmSynthetic
 
@@ -24,6 +25,28 @@ class PropertyKey internal constructor(
         val key = handle
         handle = 0L
         Native.keyRelease(key)
+    }
+}
+
+/** Prepared batch execution plan bound to one [Engine] instance for low-overhead repeated runs. */
+class PreparedPlan internal constructor(
+    internal val engine: Engine,
+    rawHandle: Long,
+) : AutoCloseable {
+    private val handle = AtomicLong(rawHandle)
+
+    internal fun live(): Long {
+        val current = handle.get()
+        if (current == 0L || engine.isClosed()) throw JsBayException(Status.STALE_VALUE)
+        engine.checkTurnOwner()
+        return current
+    }
+
+    override fun close() {
+        val plan = handle.getAndSet(0L)
+        if (plan == 0L) return
+        if (!engine.isClosed()) engine.checkOwner()
+        Native.planDestroy(plan)
     }
 }
 
@@ -320,6 +343,55 @@ class TurnScope internal constructor(
         args: LongArray = EMPTY_ARGS,
     ): Long = Native.localConstruct(engine, liveScope(), function, args)
 
+    @JvmOverloads fun execPlanNumber(
+        plan: PreparedPlan,
+        localParams: LongArray = EMPTY_ARGS,
+        f64Params: DoubleArray = EMPTY_DOUBLES,
+    ): Double =
+        Native.localExecPlanNumber(
+            engine,
+            liveScope(),
+            plan.live(),
+            localParams,
+            f64Params,
+        )
+
+    @JvmOverloads fun execPlanManyNumber(
+        plan: PreparedPlan,
+        localParams: LongArray = EMPTY_ARGS,
+        f64Params: DoubleArray,
+        runCount: Int,
+        f64Stride: Int,
+    ): Double =
+        Native.localExecPlanManyNumber(
+            engine,
+            liveScope(),
+            plan.live(),
+            localParams,
+            f64Params,
+            runCount,
+            f64Stride,
+        )
+
+    @JvmOverloads fun execPlanManyNumber(
+        plan: PreparedPlan,
+        localParams: LongArray = EMPTY_ARGS,
+        f64Buffer: java.nio.ByteBuffer,
+        runCount: Int,
+        f64Stride: Int,
+        byteOffset: Int = 0,
+    ): Double =
+        Native.localExecPlanManyBuffer(
+            engine,
+            liveScope(),
+            plan.live(),
+            localParams,
+            f64Buffer,
+            byteOffset,
+            runCount,
+            f64Stride,
+        )
+
     companion object {
         const val EMPTY: Long = 0L
         const val UNDEFINED: Long = 0xFFFA0000L shl 32
@@ -369,7 +441,20 @@ class TurnScope internal constructor(
 
         private const val TAG_I32: Long = 0xFFF80000L shl 32
         private const val NAN_MANTISSA_HI: Long = 0x000FFFFFL shl 32
+        private const val BATCH_PARAM_F64_TAG: Long = 0xFFF90001L shl 32
+        private const val BATCH_PARAM_LOCAL_TAG: Long = 0xFFF90002L shl 32
         private val EMPTY_ARGS = LongArray(0)
+        private val EMPTY_DOUBLES = DoubleArray(0)
+
+        @JvmStatic fun batchParamF64(index: Int): Long {
+            require(index >= 0) { "param index must be non-negative" }
+            return BATCH_PARAM_F64_TAG or (index.toLong() and 0xFFFFFFFFL)
+        }
+
+        @JvmStatic fun batchParamLocal(index: Int): Long {
+            require(index >= 0) { "param index must be non-negative" }
+            return BATCH_PARAM_LOCAL_TAG or (index.toLong() and 0xFFFFFFFFL)
+        }
 
         @JvmStatic fun boolean(value: Boolean): Long = if (value) TRUE else FALSE
 

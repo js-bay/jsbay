@@ -451,6 +451,8 @@ struct Engine {
     std::vector<std::pair<jsbay_scope_mark_t, size_t>> turn_marks;
     std::vector<jsbay_key_t> turn_keys;
     uint32_t turn_key_token = 0;
+    std::vector<jsbay_plan_t> turn_plans;
+    uint32_t turn_plan_token = 0;
     napi_ref turn_scope_ref = nullptr;
     TurnScopeHandle *turn_scope_handle = nullptr;
 };
@@ -835,8 +837,10 @@ static void scheduleCloseWake(Engine *engine) {
 static void invalidateTurnScopeHandle(Engine *engine);
 static void releaseTurnScopeResources(Engine *engine);
 static void releaseTurnKeys(Engine *engine);
+static void releaseTurnPlans(Engine *engine);
 
 static void releaseCoreValuesImpl(Engine *engine) {
+    releaseTurnPlans(engine);
     releaseTurnKeys(engine);
     for (auto value :
          {engine->dispatch_ok, engine->dispatch_error, engine->bind_function, engine->get_prototype,
@@ -865,6 +869,7 @@ static void finishCoreGenerationClose(Engine *engine) {
     const jsbay_status_t status = jsbay_engine_with_generation_scope(
         engine->id, engine->core_generation, releaseEngineGenerationInScope, engine);
     if (status != JSBAY_OK) {
+        releaseTurnPlans(engine);
         releaseTurnKeys(engine);
         invalidateNodeValues(engine, false);
         jsbay_engine_destroy_generation(engine->id, engine->core_generation);
@@ -3456,6 +3461,10 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
         {"createKey", nullptr, engineMethodBoundary<createKey>, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"releaseKey", nullptr, engineMethodBoundary<releaseKey>, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"preparePlan", nullptr, engineMethodBoundary<preparePlan>, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"destroyPlan", nullptr, engineMethodBoundary<destroyPlan>, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"close", nullptr, engineMethodBoundary<closeEngine>, nullptr, nullptr, nullptr,
          napi_default, nullptr},

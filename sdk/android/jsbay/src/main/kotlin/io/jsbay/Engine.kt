@@ -253,6 +253,16 @@ class Engine
             return PropertyKey(this, Native.keyCreate(this, id, text(name)))
         }
 
+        @JvmOverloads
+        fun preparePlan(
+            ops: LongArray,
+            opCount: Int = ops.size / TurnScope.BATCH_STRIDE,
+            flags: Int = 0,
+        ): PreparedPlan {
+            checkOwner()
+            return PreparedPlan(this, Native.planPrepare(this, id, ops, opCount, flags))
+        }
+
         @Suppress("UNCHECKED_CAST")
         fun <T> withTurn(callback: TurnCallback<T>): T {
             checkOwner()

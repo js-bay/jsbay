@@ -1023,6 +1023,70 @@ int jsbay_objc_sdk_probe(void) {
               @"retained turn object lost property after rewind");
         Check([scoreVal close:&error], error.localizedDescription);
         Check([retainedFromTurn close:&error], error.localizedDescription);
+        JSBayPropertyKey *objScoreKey = [turnEngine createKey:@"score" error:&error];
+        Check(objScoreKey != nil, error.localizedDescription);
+        JSBayPropertyKey *fnKey = [turnEngine createKey:@"objcLocalAdd" error:&error];
+        Check(fnKey != nil, error.localizedDescription);
+        JSBayBatchOp ops[4] = {
+            {.opcode = 1, .dstReg = 0},
+            {.opcode = 4,
+             .regMask = 1,
+             .dstReg = 0xFFFF,
+             .keyHandle = objScoreKey.rawHandle,
+             .target = 0,
+             .thisOrVal = [JSBayTurnScope batchParamF64:0]},
+            {.opcode = 3,
+             .regMask = 1,
+             .dstReg = 1,
+             .keyHandle = objScoreKey.rawHandle,
+             .target = 0},
+            {.opcode = 8,
+             .argc = 2,
+             .regMask = 4,
+             .dstReg = 0xFFFF,
+             .keyHandle = fnKey.rawHandle,
+             .target = [JSBayTurnScope batchParamLocal:0],
+             .args = {1, [JSBayTurnScope batchParamF64:1], 0, 0}},
+        };
+        JSBayPreparedPlan *plan = [turnEngine preparePlanWithOps:ops count:4 error:&error];
+        Check(plan != nil, error.localizedDescription);
+        BOOL planOk = [turnEngine
+            withTurn:^BOOL(JSBayTurnScope *scope, NSError **turnError) {
+                NSError *staleErr = nil;
+                Check([staleScope newObjectWithError:&staleErr] == 0 &&
+                          staleErr.code == JSBayErrorStaleValue,
+                      @"Turn 1 JSBayTurnScope became active during Turn 2");
+                uint64_t g = [scope globalLocalWithError:turnError];
+                if (!g)
+                    return NO;
+                double f64[2] = {19.0, 23.0};
+                double single = 0.0;
+                if (![scope execPlanF64:plan
+                            localParams:&g
+                        localParamCount:1
+                              f64Params:f64
+                          f64ParamCount:2
+                              outResult:&single
+                                  error:turnError] ||
+                    single != 42.0)
+                    return NO;
+                double manyVals[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+                double manyOut = 0.0;
+                return [scope execPlanManyF64:plan
+                                  localParams:&g
+                              localParamCount:1
+                                    f64Params:manyVals
+                                     runCount:3
+                                    f64Stride:2
+                                    outResult:&manyOut
+                                        error:turnError] &&
+                       manyOut == 11.0;
+            }
+               error:&error];
+        Check(planOk, error.localizedDescription);
+        Check([plan close:&error], error.localizedDescription);
+        Check([objScoreKey close:&error], error.localizedDescription);
+        Check([fnKey close:&error], error.localizedDescription);
         Check([localFn close:&error], error.localizedDescription);
         Check([turnKey close:&error], error.localizedDescription);
         Check([turnEngine close:&error], error.localizedDescription);

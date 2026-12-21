@@ -200,6 +200,26 @@ export class Value {
 export type HostCallback = (thisValue: Value, args: Value[]) => Value;
 export type TurnSlot = number;
 export type PropertyKey = number;
+export type PreparedPlan = number;
+export interface BatchParamRef {
+  paramF64?: number;
+  paramLocal?: number;
+  reg?: number;
+}
+export type BatchOperand = number | bigint | BatchParamRef;
+export interface BatchOp {
+  opcode: number;
+  argc?: number;
+  regMask?: number;
+  flags?: number;
+  aux?: number;
+  dstReg?: number;
+  outSlot?: number;
+  key?: PropertyKey;
+  target?: BatchOperand;
+  thisOrVal?: BatchOperand;
+  args?: BatchOperand[];
+}
 export type LocalHostCallback = (scope: TurnScope, thisSlot: TurnSlot, ...args: TurnSlot[]) => TurnSlot | boolean | void;
 /** Runs synchronously on the Engine owner Worker. requestId is an opaque uint64 token for native completion. */
 export type SyncStarter = (requestId: bigint, thisValue: Value, args: Value[]) => void;
@@ -234,6 +254,8 @@ export interface TurnScope {
   callWithDefaultThis(fn: TurnSlot, ...args: TurnSlot[]): TurnSlot;
   recordCallNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: PropertyKey[], values: Float64Array | number[], sloppyThis?: boolean): number;
   callManyNumber(fn: TurnSlot, thisSlot: TurnSlot, args: Float64Array | number[], argcPerCall: number, sloppyThis?: boolean): number;
+  execPlanNumber(plan: PreparedPlan, localParams?: TurnSlot[], f64Params?: Float64Array | number[]): number;
+  execPlanManyNumber(plan: PreparedPlan, localParams: TurnSlot[], f64Params: Float64Array | number[], runCount: number, f64Stride: number): number;
   callKey(object: TurnSlot, key: PropertyKey, ...args: TurnSlot[]): TurnSlot;
   evaluate(source: string, filename?: string): TurnSlot;
   toNumber(slot: TurnSlot): number;
@@ -641,6 +663,14 @@ export class Engine {
   releaseKey(key: PropertyKey): void {
     invoke((): void => {
       native.releaseKey(this.live(), key);
+    });
+  }
+  preparePlan(ops: BatchOp[]): PreparedPlan {
+    return invoke(() => native.preparePlan(this.live(), ops as object) as number);
+  }
+  destroyPlan(plan: PreparedPlan): void {
+    invoke((): void => {
+      native.destroyPlan(this.live(), plan);
     });
   }
   bindLocal(name: string, callback: LocalHostCallback): Value {

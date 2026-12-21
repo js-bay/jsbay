@@ -602,4 +602,43 @@ internal object Native {
         function: Long,
         args: LongArray,
     ): Long
+
+    external fun planPrepare(
+        engine: Engine,
+        instanceId: Int,
+        ops: LongArray,
+        opCount: Int,
+        flags: Int,
+    ): Long
+
+    external fun planDestroy(plan: Long)
+
+    external fun localExecPlanNumber(
+        engine: Engine,
+        scope: Long,
+        plan: Long,
+        localParams: LongArray,
+        f64Params: DoubleArray,
+    ): Double
+
+    external fun localExecPlanManyNumber(
+        engine: Engine,
+        scope: Long,
+        plan: Long,
+        localParams: LongArray,
+        f64Params: DoubleArray,
+        runCount: Int,
+        f64Stride: Int,
+    ): Double
+
+    external fun localExecPlanManyBuffer(
+        engine: Engine,
+        scope: Long,
+        plan: Long,
+        localParams: LongArray,
+        f64Buffer: java.nio.ByteBuffer,
+        byteOffset: Int,
+        runCount: Int,
+        f64Stride: Int,
+    ): Double
 }
