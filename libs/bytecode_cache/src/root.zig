@@ -72,7 +72,7 @@ pub fn read(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
 pub fn writeAtomically(io: std.Io, allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) void {
     const separator = std.mem.lastIndexOfScalar(u8, path, '/') orelse return;
     if (builtin.os.tag == .windows) {
-        writeAtomicallyWindows(io, allocator, path, separator, bytes);
+        writeAtomicallyWindows(io, allocator, path, separator, bytes) catch {};
         return;
     }
     const dir = std.Io.Dir.cwd();
@@ -150,44 +150,49 @@ const win32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 } else struct {};
 
-fn toWindowsPathZ(allocator: std.mem.Allocator, path: []const u8) ?[:0]u16 {
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
-    const raw = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return null;
+const WriteWindowsError = std.mem.Allocator.Error || error{ InvalidPath, WriteFailed };
+
+fn toWindowsPathZ(allocator: std.mem.Allocator, path: []const u8) (std.mem.Allocator.Error || error{InvalidPath})![:0]u16 {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    const raw = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidWtf8 => return error.InvalidPath,
+    };
     defer allocator.free(raw);
     for (raw) |*ch| {
         if (ch.* == '/') ch.* = '\\';
     }
     if (raw.len >= 4 and raw[0] == '\\' and raw[1] == '\\' and raw[2] == '?' and raw[3] == '\\') {
-        return allocator.dupeSentinel(u16, raw, 0) catch null;
+        return try allocator.dupeSentinel(u16, raw, 0);
     }
     const needed = win32.GetFullPathNameW(raw.ptr, 0, null, null);
-    if (needed == 0) return null;
-    const full = allocator.alloc(u16, needed) catch return null;
+    if (needed == 0) return error.InvalidPath;
+    const full = try allocator.alloc(u16, needed);
     defer allocator.free(full);
     const actual = win32.GetFullPathNameW(raw.ptr, needed, full.ptr, null);
-    if (actual == 0 or actual >= needed) return null;
+    if (actual == 0 or actual >= needed) return error.InvalidPath;
     const resolved = full[0..actual];
 
     const extended_prefix = [_]u16{ '\\', '\\', '?', '\\' };
     const unc_prefix = [_]u16{ '\\', '\\', '?', '\\', 'U', 'N', 'C', '\\' };
     if (resolved.len >= 4 and resolved[0] == '\\' and resolved[1] == '\\' and resolved[2] == '?' and resolved[3] == '\\') {
-        return allocator.dupeSentinel(u16, resolved, 0) catch null;
+        return try allocator.dupeSentinel(u16, resolved, 0);
     }
     if (resolved.len >= 2 and resolved[0] == '\\' and resolved[1] == '\\') {
-        const out = allocator.allocSentinel(u16, unc_prefix.len + resolved.len - 2, 0) catch return null;
+        const out = try allocator.allocSentinel(u16, unc_prefix.len + resolved.len - 2, 0);
         @memcpy(out[0..unc_prefix.len], &unc_prefix);
         @memcpy(out[unc_prefix.len..], resolved[2..]);
         return out;
     }
-    const out = allocator.allocSentinel(u16, extended_prefix.len + resolved.len, 0) catch return null;
+    const out = try allocator.allocSentinel(u16, extended_prefix.len + resolved.len, 0);
     @memcpy(out[0..extended_prefix.len], &extended_prefix);
     @memcpy(out[extended_prefix.len..], resolved);
     return out;
 }
 
-fn createWindowsDirPath(allocator: std.mem.Allocator, path: []const u8) bool {
-    if (path.len == 0) return true;
-    const wide = toWindowsPathZ(allocator, path) orelse return false;
+fn createWindowsDirPath(allocator: std.mem.Allocator, path: []const u8) WriteWindowsError!void {
+    if (path.len == 0) return;
+    const wide = try toWindowsPathZ(allocator, path);
     defer allocator.free(wide);
     var start: usize = 0;
     if (wide.len >= 8 and wide[0] == '\\' and wide[1] == '\\' and wide[2] == '?' and wide[3] == '\\' and
@@ -218,18 +223,23 @@ fn createWindowsDirPath(allocator: std.mem.Allocator, path: []const u8) bool {
             wide[i] = 0;
             if (win32.CreateDirectoryW(wide.ptr, null) == .FALSE and win32.GetLastError() != win32.error_already_exists) {
                 wide[i] = '\\';
-                return false;
+                return error.WriteFailed;
             }
             wide[i] = '\\';
         }
     }
-    return win32.CreateDirectoryW(wide.ptr, null) != .FALSE or win32.GetLastError() == win32.error_already_exists;
+    if (win32.CreateDirectoryW(wide.ptr, null) == .FALSE and win32.GetLastError() != win32.error_already_exists) {
+        return error.WriteFailed;
+    }
 }
 
 const ReadWindowsError = std.mem.Allocator.Error || error{ReadFailed};
 
 fn readWindows(allocator: std.mem.Allocator, path: []const u8) ReadWindowsError![]u8 {
-    const wide = toWindowsPathZ(allocator, path) orelse return error.ReadFailed;
+    const wide = toWindowsPathZ(allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidPath => return error.ReadFailed,
+    };
     defer allocator.free(wide);
     const share = win32.file_share_read | win32.file_share_write | win32.file_share_delete;
     const handle = win32.CreateFileW(wide.ptr, win32.generic_read, share, null, win32.open_existing, win32.file_attribute_normal, null);
@@ -252,55 +262,47 @@ fn readWindows(allocator: std.mem.Allocator, path: []const u8) ReadWindowsError!
     return buf;
 }
 
-fn writeFileWindows(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) bool {
-    const wide = toWindowsPathZ(allocator, path) orelse return false;
-    defer allocator.free(wide);
+fn writeFileWindowsWide(wide_ptr: [*:0]const u16, bytes: []const u8) error{WriteFailed}!void {
     const share = win32.file_share_read | win32.file_share_write | win32.file_share_delete;
-    const handle = win32.CreateFileW(wide.ptr, win32.generic_write, share, null, win32.create_always, win32.file_attribute_normal, null);
-    if (handle == std.os.windows.INVALID_HANDLE_VALUE) return false;
+    const handle = win32.CreateFileW(wide_ptr, win32.generic_write, share, null, win32.create_always, win32.file_attribute_normal, null);
+    if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.WriteFailed;
     defer _ = win32.CloseHandle(handle);
 
     var off: usize = 0;
     while (off < bytes.len) {
         const chunk: u32 = @intCast(@min(bytes.len - off, std.math.maxInt(u32)));
         var wrote: u32 = 0;
-        if (win32.WriteFile(handle, bytes[off..].ptr, chunk, &wrote, null) == .FALSE or wrote == 0) return false;
+        if (win32.WriteFile(handle, bytes[off..].ptr, chunk, &wrote, null) == .FALSE or wrote == 0) return error.WriteFailed;
         off += wrote;
     }
-    return true;
 }
 
 fn deleteWindows(allocator: std.mem.Allocator, path: []const u8) void {
-    const wide = toWindowsPathZ(allocator, path) orelse return;
+    const wide = toWindowsPathZ(allocator, path) catch return;
     defer allocator.free(wide);
     _ = win32.DeleteFileW(wide.ptr);
 }
 
-fn writeAtomicallyWindows(io: std.Io, allocator: std.mem.Allocator, path: []const u8, separator: usize, bytes: []const u8) void {
-    if (!createWindowsDirPath(allocator, path[0..separator])) return;
-    const suffix = temporarySuffix(io, allocator, path) orelse return;
+fn writeAtomicallyWindows(io: std.Io, allocator: std.mem.Allocator, path: []const u8, separator: usize, bytes: []const u8) WriteWindowsError!void {
+    try createWindowsDirPath(allocator, path[0..separator]);
+    const suffix = temporarySuffix(io, allocator, path) orelse return error.OutOfMemory;
     defer allocator.free(suffix);
     const directory_len = separator + 1;
-    const temporary = allocator.alloc(u8, directory_len + suffix.len) catch return;
+    const temporary = try allocator.alloc(u8, directory_len + suffix.len);
     defer allocator.free(temporary);
     @memcpy(temporary[0..directory_len], path[0..directory_len]);
     @memcpy(temporary[directory_len..], suffix);
-    if (!writeFileWindows(allocator, temporary, bytes)) {
-        deleteWindows(allocator, temporary);
-        return;
-    }
-    const temp_w = toWindowsPathZ(allocator, temporary) orelse {
-        deleteWindows(allocator, temporary);
-        return;
-    };
+
+    // Pre-convert both paths before creating the temporary file so cleanup is allocation-free on later failure.
+    const temp_w = try toWindowsPathZ(allocator, temporary);
     defer allocator.free(temp_w);
-    const dest_w = toWindowsPathZ(allocator, path) orelse {
-        deleteWindows(allocator, temporary);
-        return;
-    };
+    const dest_w = try toWindowsPathZ(allocator, path);
     defer allocator.free(dest_w);
+
+    errdefer _ = win32.DeleteFileW(temp_w.ptr);
+    try writeFileWindowsWide(temp_w.ptr, bytes);
     if (win32.MoveFileExW(temp_w.ptr, dest_w.ptr, win32.movefile_replace_existing) == .FALSE) {
-        deleteWindows(allocator, temporary);
+        return error.WriteFailed;
     }
 }
 
