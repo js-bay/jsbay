@@ -11,11 +11,17 @@ fn rootBackendProtect(ctx: ActiveEngine.Context, cell: *RootCell) ?Local {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.weak.jsbay_qjsRootProtect(ctx, cell.val),
         .jsc => @import("../backend/jsc/weak.zig").jsbay_qjsRootProtect(ctx, cell.val),
-        .escargot, .jsvm => ActiveEngine.dupValue(ctx, cell.val),
+        .escargot => ActiveEngine.dupValue(ctx, cell.val),
         .hermes => blk: {
             const c = @import("../backend/hermes/c_api.zig");
             const id = cell.identity orelse break :blk null;
             const v = c.hermes_root_protect(ctx, @ptrCast(id));
+            break :blk if (v == null) null else v;
+        },
+        .jsvm => blk: {
+            const c = @import("../backend/jsvm/c_api.zig");
+            const id = cell.identity orelse break :blk null;
+            const v = c.jsvm_root_protect(ctx, @ptrCast(id));
             break :blk if (v == null) null else v;
         },
     };
@@ -35,6 +41,10 @@ fn rootBackendIdentityCreate(ctx: ActiveEngine.Context, v: Local) ?*anyopaque {
             const c = @import("../backend/hermes/c_api.zig");
             break :blk @ptrCast(c.hermes_root_identity_create(ctx, v));
         },
+        .jsvm => blk: {
+            const c = @import("../backend/jsvm/c_api.zig");
+            break :blk @ptrCast(c.jsvm_root_identity_create(ctx, v));
+        },
         else => null,
     };
 }
@@ -44,6 +54,9 @@ fn rootBackendIdentityFree(ctx: ActiveEngine.Context, identity: ?*anyopaque) voi
     if (comptime backend.active_backend == .hermes) {
         const c = @import("../backend/hermes/c_api.zig");
         c.hermes_root_identity_free(ctx, @ptrCast(id));
+    } else if (comptime backend.active_backend == .jsvm) {
+        const c = @import("../backend/jsvm/c_api.zig");
+        c.jsvm_root_identity_free(ctx, @ptrCast(id));
     }
 }
 
@@ -96,7 +109,7 @@ pub const Rooted = struct {
             return Rooted{ .instance_id = instance_id, .cell = null };
         };
         const identity = rootBackendIdentityCreate(ctx, v);
-        if (comptime backend.active_backend == .hermes) {
+        if (comptime backend.active_backend == .hermes or backend.active_backend == .jsvm) {
             if (identity == null) {
                 inst.allocator.destroy(cell);
                 return Rooted{ .instance_id = instance_id, .cell = null };
@@ -149,7 +162,7 @@ pub const Rooted = struct {
         if (cell.root_count == 0 and cell.protected) {
             rootBackendUnprotect(cell.ctx, cell.val);
             cell.protected = false;
-            if (comptime backend.active_backend == .hermes) {
+            if (comptime backend.active_backend == .hermes or backend.active_backend == .jsvm) {
                 cell.val = ActiveEngine.undefinedValue();
             }
         }

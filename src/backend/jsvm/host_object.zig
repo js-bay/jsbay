@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const host_value = @import("../../abi/host_value.zig");
+const instance_map = @import("../../runtime/instance_map.zig");
 const c_api = @import("c_api.zig");
-const lifecycle = @import("lifecycle.zig");
 const value_mod = @import("value.zig");
 
 pub const GetFn = *const fn (instance_id: i32, user_data: ?*anyopaque, name: []const u8, out: *host_value.HostValue) ?[*:0]const u8;
@@ -61,6 +61,7 @@ const proxy_factory_source =
 ;
 
 const Box = struct {
+    allocator: std.mem.Allocator,
     instance_id: i32,
     user_data: ?*anyopaque,
     get_fn: ?GetFn,
@@ -72,7 +73,8 @@ const Box = struct {
 
 fn releaseBoxRef(box: *Box) void {
     if (box.refs.fetchSub(1, .acq_rel) == 1) {
-        lifecycle.destroyCStruct(Box, box);
+        const allocator = box.allocator;
+        allocator.destroy(box);
     }
 }
 
@@ -195,8 +197,10 @@ pub fn create(
     finalize_fn: ?FinalizeFn,
 ) value_mod.Value {
     if (ctx == null) return null;
-    const box = lifecycle.allocCStruct(Box) orelse return null;
+    const allocator = if (instance_map.getInstance(instance_id)) |inst| inst.allocator else c_api.c_mem;
+    const box = allocator.create(Box) catch return null;
     box.* = .{
+        .allocator = allocator,
         .instance_id = instance_id,
         .user_data = user_data,
         .get_fn = get_fn,
@@ -207,13 +211,13 @@ pub fn create(
     };
 
     const target = value_mod.newObject(ctx) orelse {
-        lifecycle.destroyCStruct(Box, box);
+        allocator.destroy(box);
         return null;
     };
     defer value_mod.freeValue(ctx, target);
 
     if (!c_api.jsvm_weak_attach_finalizer(ctx, target, box, &onTargetFinalize)) {
-        lifecycle.destroyCStruct(Box, box);
+        allocator.destroy(box);
         return null;
     }
 

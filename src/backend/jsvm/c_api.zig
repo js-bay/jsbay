@@ -1,9 +1,12 @@
 //! C ABI declarations for the OpenHarmony JSVM bridge implemented in jsvm_bridge.c.
 
+const std = @import("std");
+
 pub const Runtime = opaque {};
 pub const Context = opaque {};
 pub const ValSlot = opaque {};
 pub const Inspector = opaque {};
+pub const RootIdentity = opaque {};
 pub const Value = ?*ValSlot;
 
 pub const EvalResultC = extern struct {
@@ -188,6 +191,48 @@ pub extern fn jsvm_weak_attach_finalizer(ctx: ?*Context, target: Value, user_dat
 pub extern fn jsvm_weak_ref_create(ctx: ?*Context, target: Value, watcher_data: ?*anyopaque, on_finalize: ?FinalizeFn) ?*anyopaque;
 pub extern fn jsvm_weak_ref_get_live(ctx: ?*Context, weak_ref: ?*anyopaque) Value;
 pub extern fn jsvm_weak_ref_release(ctx: ?*Context, weak_ref: ?*anyopaque) void;
+
+pub extern fn jsvm_root_identity_create(ctx: ?*Context, v: Value) ?*RootIdentity;
+pub extern fn jsvm_root_protect(ctx: ?*Context, id: ?*RootIdentity) Value;
+pub extern fn jsvm_root_identity_free(ctx: ?*Context, id: ?*RootIdentity) void;
+
+extern "c" fn malloc(size: usize) ?*anyopaque;
+extern "c" fn realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque;
+extern "c" fn free(ptr: ?*anyopaque) void;
+
+fn libcAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+    if (alignment.toByteUnits() > @alignOf(std.c.max_align_t)) return null;
+    const actual_len = @max(len, @alignOf(std.c.max_align_t));
+    const ptr = malloc(actual_len) orelse return null;
+    return @ptrCast(ptr);
+}
+
+fn libcResize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+    return new_len <= memory.len;
+}
+
+fn libcRemap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, _: usize) ?[*]u8 {
+    if (alignment.toByteUnits() > @alignOf(std.c.max_align_t)) return null;
+    const actual_len = @max(new_len, @alignOf(std.c.max_align_t));
+    const ptr = realloc(memory.ptr, actual_len) orelse return null;
+    return @ptrCast(ptr);
+}
+
+fn libcFree(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+    free(memory.ptr);
+}
+
+const libc_vtable = std.mem.Allocator.VTable{
+    .alloc = libcAlloc,
+    .resize = libcResize,
+    .remap = libcRemap,
+    .free = libcFree,
+};
+
+pub const c_mem: std.mem.Allocator = .{
+    .ptr = undefined,
+    .vtable = &libc_vtable,
+};
 
 pub extern fn jsvm_native_handle_create(ctx: ?*Context, handle_data: ?*anyopaque, call_fn: ?NativeFn, fin: ?FinalizeFn) Value;
 pub extern fn jsvm_native_handle_get(ctx: ?*Context, v: Value) ?*anyopaque;

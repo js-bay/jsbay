@@ -1,5 +1,7 @@
 //! JSVM NativeHandle with opaque pointer, optional call target, finalizer, and bound methods.
 
+const std = @import("std");
+const instance_map = @import("../../runtime/instance_map.zig");
 const lifecycle = @import("lifecycle.zig");
 const c_api = @import("c_api.zig");
 
@@ -16,12 +18,24 @@ pub const HandleData = struct {
     finalize_fn: ?FinalizeFn = null,
 };
 
+const HandleBox = struct {
+    data: HandleData,
+    allocator: std.mem.Allocator,
+};
+
 pub const MethodEntry = struct {
     name: [*:0]const u8,
     method: MethodFn,
 };
 
 const class_id_sentinel: usize = 0x4A53_564D_4E48; // 'JSVMNH'
+
+fn contextAllocator(ctx: Context) std.mem.Allocator {
+    const p = c_api.jsvm_context_get_opaque(ctx) orelse return c_api.c_mem;
+    const instance_id: i32 = @bitCast(@as(u32, @truncate(@intFromPtr(p))));
+    if (instance_map.getInstance(instance_id)) |inst| return inst.allocator;
+    return c_api.c_mem;
+}
 
 pub fn init() void {}
 pub fn initWithRuntime(_: anytype) void {}
@@ -30,7 +44,9 @@ fn finalizeBridge(raw: ?*anyopaque) callconv(.c) void {
     const p = raw orelse return;
     const data: *HandleData = @ptrCast(@alignCast(p));
     if (data.finalize_fn) |fin| fin(data.ptr);
-    lifecycle.destroyCStruct(HandleData, data);
+    const box: *HandleBox = @fieldParentPtr("data", data);
+    const allocator = box.allocator;
+    allocator.destroy(box);
 }
 
 fn callBridge(
@@ -48,6 +64,7 @@ fn callBridge(
 
 const MethodBox = struct {
     method: MethodFn,
+    allocator: std.mem.Allocator,
 };
 
 fn methodBridge(
@@ -63,12 +80,13 @@ fn methodBridge(
 }
 
 pub fn create(ctx: Context, config: HandleData) Value {
-    const data = lifecycle.allocCStruct(HandleData) orelse return null;
-    data.* = config;
+    const allocator = contextAllocator(ctx);
+    const box = allocator.create(HandleBox) catch return null;
+    box.* = .{ .data = config, .allocator = allocator };
     const call_c: ?c_api.NativeFn = if (config.call_fn != null) &callBridge else null;
-    const out = c_api.jsvm_native_handle_create(ctx, data, call_c, &finalizeBridge);
+    const out = c_api.jsvm_native_handle_create(ctx, &box.data, call_c, &finalizeBridge);
     if (out == null) {
-        lifecycle.destroyCStruct(HandleData, data);
+        allocator.destroy(box);
         return null;
     }
     return out;
@@ -83,7 +101,8 @@ pub fn createWithMethods(ctx: Context, config: HandleData, methods: []const Meth
 
 fn methodBoxFree(_: ?*c_api.Context, user_data: ?*anyopaque) callconv(.c) void {
     const box: *MethodBox = @ptrCast(@alignCast(user_data orelse return));
-    lifecycle.destroyCStruct(MethodBox, box);
+    const allocator = box.allocator;
+    allocator.destroy(box);
 }
 
 fn bindMethodToHandle(ctx: Context, fn_obj: Value, handle: Value) Value {
@@ -105,10 +124,14 @@ fn bindMethodToHandle(ctx: Context, fn_obj: Value, handle: Value) Value {
 
 pub fn setMethod(ctx: Context, obj: Value, name: [*:0]const u8, method: MethodFn) void {
     if (obj == null) return;
-    const box = lifecycle.allocCStruct(MethodBox) orelse return;
-    box.* = .{ .method = method };
+    const allocator = contextAllocator(ctx);
+    const box = allocator.create(MethodBox) catch return;
+    box.* = .{ .method = method, .allocator = allocator };
     const fn_obj = c_api.jsvm_make_function_ex(ctx, name, &methodBridge, box, &methodBoxFree);
-    if (fn_obj == null) return;
+    if (fn_obj == null) {
+        allocator.destroy(box);
+        return;
+    }
     const bound = bindMethodToHandle(ctx, fn_obj, obj);
     c_api.jsvm_free_value(ctx, fn_obj);
     if (bound == null) return;

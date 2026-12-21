@@ -115,6 +115,7 @@ struct JsvmContext {
     JSVM_Ref ref_identity_wm;
     JSVM_Ref ref_wm_get;
     JSVM_Ref ref_wm_set;
+    JSVM_Ref ref_promise_then;
     JSVM_Ref ref_orig_console;
     JSVM_Ref ref_orig_console_fns[5];
     JSVM_Ref ref_noop_fn;
@@ -419,6 +420,13 @@ static void capture_intrinsics(JsvmContext *ctx) {
                 capture_ref(ctx->env, sp, "values", &ctx->ref_set_values);
             }
         }
+        JSVM_Value promise_ctor = NULL;
+        if (OH_JSVM_GetNamedProperty(ctx->env, global, "Promise", &promise_ctor) == JSVM_OK && promise_ctor != NULL) {
+            JSVM_Value pp = NULL;
+            if (OH_JSVM_GetNamedProperty(ctx->env, promise_ctor, "prototype", &pp) == JSVM_OK && pp != NULL) {
+                capture_ref(ctx->env, pp, "then", &ctx->ref_promise_then);
+            }
+        }
         JSVM_Value orig_console = NULL;
         if (OH_JSVM_GetNamedProperty(ctx->env, global, "console", &orig_console) == JSVM_OK && orig_console != NULL) {
             JSVM_ValueType ct = JSVM_UNDEFINED;
@@ -527,6 +535,7 @@ void jsvm_context_free(JsvmContext *ctx) {
         delete_ref_if_set(ctx->env, &ctx->ref_identity_wm);
         delete_ref_if_set(ctx->env, &ctx->ref_wm_get);
         delete_ref_if_set(ctx->env, &ctx->ref_wm_set);
+        delete_ref_if_set(ctx->env, &ctx->ref_promise_then);
         delete_ref_if_set(ctx->env, &ctx->ref_orig_console);
         for (size_t i = 0; i < 5; i++) {
             delete_ref_if_set(ctx->env, &ctx->ref_orig_console_fns[i]);
@@ -1212,7 +1221,6 @@ bool jsvm_define_data_property(JsvmContext *ctx, JsvmValue obj, const char *key,
 }
 
 bool jsvm_strict_equal(JsvmContext *ctx, JsvmValue a, JsvmValue b) {
-    if (a == b) return true;
     if (!ctx || !ctx->env || !a || !b) return false;
     if (is_sentinel(a) || is_sentinel(b)) return a == b;
     JSVM_HandleScope hs = NULL;
@@ -2208,8 +2216,17 @@ JsvmValue jsvm_make_function_ex(JsvmContext *ctx, const char *name, JsvmNativeFn
     if (OH_JSVM_CreateFunction(ctx->env, fn_name, strlen(fn_name), &box->cb, &jfn) == JSVM_OK && jfn) {
         if (OH_JSVM_AddFinalizer(ctx->env, jfn, box, native_cb_finalize, NULL, NULL) == JSVM_OK) {
             res = wrap(ctx, jfn);
+            if (!res) {
+                /* Disarm box finalizer so caller cleanup owns user_data / free_ud without double free; native_cb_finalize still frees box. */
+                box->ctx = NULL;
+                box->fn = NULL;
+                box->user_data = NULL;
+                box->free_ud = NULL;
+                clear_pending_js_exception(ctx);
+            }
         } else {
             free(box);
+            clear_pending_js_exception(ctx);
         }
     } else {
         free(box);
@@ -2742,6 +2759,31 @@ static void deferred_pair_finalize(JSVM_Env env, void *data, void *hint) {
     }
 }
 
+static JsvmPromiseEntry *find_promise_entry(JsvmContext *ctx, uint64_t key) {
+    for (JsvmPromiseEntry *e = ctx->promises; e; e = e->next) {
+        if (e->identity == key) return e;
+    }
+    return NULL;
+}
+
+static void promise_set_state(JsvmContext *ctx, uint64_t key, int state, JsvmValue result, bool only_if_pending) {
+    if (!ctx || key == 0) return;
+    JsvmPromiseEntry *e = find_promise_entry(ctx, key);
+    if (!e) {
+        if (only_if_pending) return;
+        e = (JsvmPromiseEntry *)calloc(1, sizeof(JsvmPromiseEntry));
+        if (!e) return;
+        e->identity = key;
+        e->next = ctx->promises;
+        ctx->promises = e;
+    } else if (only_if_pending && e->state != 0) {
+        return;
+    }
+    e->state = state;
+    if (e->result) jsvm_free_value(ctx, e->result);
+    e->result = result ? jsvm_dup(ctx, result) : NULL;
+}
+
 bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *out_resolve, JsvmValue *out_reject) {
     if (!ctx || !ctx->env || !out_promise || !out_resolve || !out_reject) return false;
     JSVM_HandleScope hs = NULL;
@@ -2804,6 +2846,10 @@ bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *ou
         jsvm_free_value(ctx, wj);
         return false;
     }
+    uint64_t key = jsvm_object_identity(ctx, wp);
+    if (key != 0) {
+        promise_set_state(ctx, key, 0, NULL, false);
+    }
     *out_promise = wp;
     *out_resolve = wr;
     *out_reject = wj;
@@ -2821,27 +2867,123 @@ bool jsvm_is_promise(JsvmContext *ctx, JsvmValue v) {
     return res;
 }
 
-static JsvmPromiseEntry *find_promise_entry(JsvmContext *ctx, uint64_t key) {
-    for (JsvmPromiseEntry *e = ctx->promises; e; e = e->next) {
-        if (e->identity == key) return e;
+typedef struct JsvmPromiseObserverBox {
+    JsvmContext *ctx;
+    uint64_t identity;
+    uint32_t refs;
+    JSVM_CallbackStruct fulfill_cb;
+    JSVM_CallbackStruct reject_cb;
+} JsvmPromiseObserverBox;
+
+static void promise_observer_finalize(JSVM_Env env, void *finalizeData, void *finalizeHint) {
+    (void)env;
+    (void)finalizeHint;
+    JsvmPromiseObserverBox *obs = (JsvmPromiseObserverBox *)finalizeData;
+    if (!obs) return;
+    if (obs->refs <= 1) free(obs);
+    else obs->refs -= 1;
+}
+
+static JSVM_Value promise_observer_trampoline(JSVM_Env env, JSVM_CallbackInfo info, int target_state) {
+    size_t argc = 1;
+    JSVM_Value argv[1] = { NULL };
+    void *data = NULL;
+    if (OH_JSVM_GetCbInfo(env, info, &argc, argv, NULL, &data) == JSVM_OK && data) {
+        JsvmPromiseObserverBox *obs = (JsvmPromiseObserverBox *)data;
+        if (obs->ctx && !obs->ctx->tearing_down) {
+            JSVM_Value arg0 = (argc >= 1 && argv[0]) ? argv[0] : NULL;
+            if (!arg0) (void)OH_JSVM_GetUndefined(env, &arg0);
+            JsvmValue wrapped = arg0 ? wrap(obs->ctx, arg0) : NULL;
+            promise_set_state(obs->ctx, obs->identity, target_state, wrapped, true);
+            if (wrapped) jsvm_free_value(obs->ctx, wrapped);
+        }
     }
-    return NULL;
+    JSVM_Value undef = NULL;
+    (void)OH_JSVM_GetUndefined(env, &undef);
+    return undef;
+}
+
+static JSVM_Value promise_fulfill_cb(JSVM_Env env, JSVM_CallbackInfo info) {
+    return promise_observer_trampoline(env, info, 1);
+}
+
+static JSVM_Value promise_reject_cb(JSVM_Env env, JSVM_CallbackInfo info) {
+    return promise_observer_trampoline(env, info, 2);
 }
 
 void jsvm_promise_note_settled(JsvmContext *ctx, JsvmValue promise, int state, JsvmValue result) {
-    if (!ctx || !promise) return;
+    if (!ctx || !ctx->env || !promise) return;
     uint64_t key = jsvm_object_identity(ctx, promise);
-    JsvmPromiseEntry *e = find_promise_entry(ctx, key);
-    if (!e) {
-        e = (JsvmPromiseEntry *)calloc(1, sizeof(JsvmPromiseEntry));
-        if (!e) return;
-        e->identity = key;
-        e->next = ctx->promises;
-        ctx->promises = e;
+    if (key == 0) return;
+
+    if (state == 2) {
+        promise_set_state(ctx, key, 2, result, false);
+        return;
     }
-    e->state = state;
-    if (e->result) jsvm_free_value(ctx, e->result);
-    e->result = result ? jsvm_dup(ctx, result) : NULL;
+    if (state != 1) return;
+
+    if (!find_promise_entry(ctx, key)) {
+        promise_set_state(ctx, key, 0, NULL, false);
+    }
+
+    if (!result || (!jsvm_is_object(ctx, result) && !jsvm_is_function(ctx, result))) {
+        promise_set_state(ctx, key, 1, result, false);
+        return;
+    }
+
+    JSVM_HandleScope hs = NULL;
+    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) {
+        promise_set_state(ctx, key, 1, result, false);
+        return;
+    }
+
+    bool observed = false;
+    JSVM_Value jpromise = NULL;
+    JSVM_Value jresult = NULL;
+    JSVM_Value then_fn = NULL;
+    if (unwrap(ctx, promise, &jpromise) && unwrap(ctx, result, &jresult) &&
+        ctx->ref_promise_then && OH_JSVM_GetReferenceValue(ctx->env, ctx->ref_promise_then, &then_fn) == JSVM_OK && then_fn) {
+        bool is_js_promise = false;
+        (void)OH_JSVM_IsPromise(ctx->env, jresult, &is_js_promise);
+        JSVM_Value target = is_js_promise ? jresult : jpromise;
+
+        JsvmPromiseObserverBox *obs = (JsvmPromiseObserverBox *)calloc(1, sizeof(JsvmPromiseObserverBox));
+        if (obs) {
+            obs->ctx = ctx;
+            obs->identity = key;
+            obs->fulfill_cb.callback = promise_fulfill_cb;
+            obs->fulfill_cb.data = obs;
+            obs->reject_cb.callback = promise_reject_cb;
+            obs->reject_cb.data = obs;
+
+            JSVM_Value jfulfill = NULL;
+            JSVM_Value jreject = NULL;
+            if (OH_JSVM_CreateFunction(ctx->env, "jsbayPromiseFulfilled", 21, &obs->fulfill_cb, &jfulfill) == JSVM_OK && jfulfill &&
+                OH_JSVM_CreateFunction(ctx->env, "jsbayPromiseRejected", 20, &obs->reject_cb, &jreject) == JSVM_OK && jreject &&
+                OH_JSVM_AddFinalizer(ctx->env, jfulfill, obs, promise_observer_finalize, NULL, NULL) == JSVM_OK) {
+                obs->refs = 1;
+                if (OH_JSVM_AddFinalizer(ctx->env, jreject, obs, promise_observer_finalize, NULL, NULL) == JSVM_OK) {
+                    obs->refs = 2;
+                    JSVM_Value cb_args[2] = { jfulfill, jreject };
+                    JSVM_Value ignored = NULL;
+                    if (OH_JSVM_CallFunction(ctx->env, target, then_fn, 2, cb_args, &ignored) == JSVM_OK) {
+                        observed = true;
+                    } else {
+                        obs->ctx = NULL;
+                    }
+                } else {
+                    obs->ctx = NULL;
+                }
+            } else {
+                free(obs);
+            }
+        }
+    }
+    if (!observed) {
+        clear_pending_js_exception(ctx);
+        promise_set_state(ctx, key, 1, result, false);
+    }
+    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
 }
 
 void jsvm_promise_forget(JsvmContext *ctx, JsvmValue promise) {
@@ -3031,6 +3173,74 @@ void jsvm_weak_ref_release(JsvmContext *ctx, void *weak_ref) {
         (void)OH_JSVM_DeleteReference(ctx->env, box->weak_ref);
     }
     free(box);
+}
+
+struct JsvmRootIdentity {
+    bool is_weak;
+    JSVM_Ref weak_ref;
+    JsvmValue strong;
+};
+
+JsvmRootIdentity *jsvm_root_identity_create(JsvmContext *ctx, JsvmValue v) {
+    if (!ctx || !ctx->env || !v) return NULL;
+    JsvmRootIdentity *id = (JsvmRootIdentity *)calloc(1, sizeof(JsvmRootIdentity));
+    if (!id) return NULL;
+    if (!is_sentinel(v)) {
+        JSVM_HandleScope hs = NULL;
+        if (OH_JSVM_OpenHandleScope(ctx->env, &hs) == JSVM_OK) {
+            JSVM_Value jv = NULL;
+            JSVM_ValueType vt = JSVM_UNDEFINED;
+            if (unwrap(ctx, v, &jv) &&
+                OH_JSVM_Typeof(ctx->env, jv, &vt) == JSVM_OK &&
+                (vt == JSVM_OBJECT || vt == JSVM_FUNCTION) &&
+                OH_JSVM_CreateReference(ctx->env, jv, 0, &id->weak_ref) == JSVM_OK &&
+                id->weak_ref) {
+                id->is_weak = true;
+            }
+            (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        }
+    }
+    if (!id->is_weak) {
+        id->strong = jsvm_dup(ctx, v);
+        if (!id->strong) {
+            free(id);
+            return NULL;
+        }
+    }
+    return id;
+}
+
+JsvmValue jsvm_root_protect(JsvmContext *ctx, JsvmRootIdentity *id) {
+    if (!ctx || !ctx->env || !id) return NULL;
+    if (id->is_weak) {
+        if (!id->weak_ref) return NULL;
+        JSVM_HandleScope hs = NULL;
+        if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+        JSVM_Value jv = NULL;
+        JsvmValue res = NULL;
+        if (OH_JSVM_GetReferenceValue(ctx->env, id->weak_ref, &jv) == JSVM_OK && jv != NULL) {
+            JSVM_ValueType vt = JSVM_UNDEFINED;
+            if (OH_JSVM_Typeof(ctx->env, jv, &vt) == JSVM_OK && (vt == JSVM_OBJECT || vt == JSVM_FUNCTION)) {
+                res = wrap(ctx, jv);
+            }
+        }
+        clear_pending_js_exception(ctx);
+        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        return res;
+    }
+    return id->strong ? jsvm_dup(ctx, id->strong) : NULL;
+}
+
+void jsvm_root_identity_free(JsvmContext *ctx, JsvmRootIdentity *id) {
+    if (!id) return;
+    if (id->is_weak) {
+        if (ctx && ctx->env && !ctx->tearing_down && id->weak_ref) {
+            (void)OH_JSVM_DeleteReference(ctx->env, id->weak_ref);
+        }
+    } else if (id->strong) {
+        jsvm_free_value(ctx, id->strong);
+    }
+    free(id);
 }
 
 static void nh_finalize(JSVM_Env env, void *finalizeData, void *finalizeHint) {

@@ -12,6 +12,7 @@ extern "C" {
 typedef struct JsvmRuntime JsvmRuntime;
 typedef struct JsvmContext JsvmContext;
 typedef struct JsvmValSlot *JsvmValue;
+typedef struct JsvmRootIdentity JsvmRootIdentity;
 
 typedef struct {
     char *result;
@@ -191,6 +192,10 @@ bool jsvm_weak_attach_finalizer(JsvmContext *ctx, JsvmValue target, void *user_d
 void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_data, JsvmFinalizeFn on_finalize);
 JsvmValue jsvm_weak_ref_get_live(JsvmContext *ctx, void *weak_ref);
 void jsvm_weak_ref_release(JsvmContext *ctx, void *weak_ref);
+
+JsvmRootIdentity *jsvm_root_identity_create(JsvmContext *ctx, JsvmValue v);
+JsvmValue jsvm_root_protect(JsvmContext *ctx, JsvmRootIdentity *id);
+void jsvm_root_identity_free(JsvmContext *ctx, JsvmRootIdentity *id);
 
 JsvmValue jsvm_native_handle_create(JsvmContext *ctx, void *handle_data, JsvmNativeFn call_fn, JsvmFinalizeFn fin);
 void *jsvm_native_handle_get(JsvmContext *ctx, JsvmValue v);
