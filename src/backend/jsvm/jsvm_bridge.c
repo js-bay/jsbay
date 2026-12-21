@@ -268,7 +268,21 @@ static void capture_exception_value_and_text(JsvmContext *ctx, JsvmValue *out_va
         if (out_err_len) *out_err_len = fallback ? 16 : 0;
         return;
     }
-    if (out_val) *out_val = wrap(ctx, exc);
+    if (out_val) {
+        *out_val = wrap(ctx, exc);
+        if (out_err) {
+            if (*out_val != NULL) {
+                *out_err = NULL;
+                if (out_err_len) *out_err_len = 0;
+            } else {
+                // Wrapping the exception failed under allocation pressure; avoid invoking user coercion hooks.
+                char *oom = dup_bytes_nul("Out of memory", 13);
+                *out_err = oom;
+                if (out_err_len) *out_err_len = oom ? 13 : 0;
+            }
+        }
+        return;
+    }
     if (out_err) {
         size_t len = 0;
         char *msg = jsvm_val_to_utf8_raw(ctx, exc, &len);
@@ -3043,7 +3057,7 @@ int jsvm_promise_state(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !jsvm_is_promise(ctx, v)) return -1;
     uint64_t key = jsvm_object_identity(ctx, v);
     JsvmPromiseEntry *e = find_promise_entry(ctx, key);
-    return e ? e->state : 0;
+    return e ? e->state : -1;
 }
 
 JsvmValue jsvm_promise_result(JsvmContext *ctx, JsvmValue v) {
@@ -3088,6 +3102,10 @@ JsvmValue jsvm_new_external(JsvmContext *ctx, void *ptr, JsvmFinalizeFn fin) {
     JsvmValue res = NULL;
     if (OH_JSVM_CreateExternal(ctx->env, box, external_finalize, NULL, &jext) == JSVM_OK && jext) {
         res = wrap(ctx, jext);
+        if (!res) {
+            // Disarm finalization when handle wrapping fails so the caller retains ownership of its payload.
+            box->fin = NULL;
+        }
     } else {
         free(box);
     }
