@@ -63,7 +63,7 @@ pub fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, version
 
 pub fn read(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
     if (builtin.os.tag == .windows) {
-        return readWindows(allocator, path);
+        return readWindows(allocator, path) catch null;
     }
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024)) catch null;
 }
@@ -226,25 +226,27 @@ fn createWindowsDirPath(allocator: std.mem.Allocator, path: []const u8) bool {
     return win32.CreateDirectoryW(wide.ptr, null) != .FALSE or win32.GetLastError() == win32.error_already_exists;
 }
 
-fn readWindows(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
-    const wide = toWindowsPathZ(allocator, path) orelse return null;
+const ReadWindowsError = std.mem.Allocator.Error || error{ReadFailed};
+
+fn readWindows(allocator: std.mem.Allocator, path: []const u8) ReadWindowsError![]u8 {
+    const wide = toWindowsPathZ(allocator, path) orelse return error.ReadFailed;
     defer allocator.free(wide);
     const share = win32.file_share_read | win32.file_share_write | win32.file_share_delete;
     const handle = win32.CreateFileW(wide.ptr, win32.generic_read, share, null, win32.open_existing, win32.file_attribute_normal, null);
-    if (handle == std.os.windows.INVALID_HANDLE_VALUE) return null;
+    if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.ReadFailed;
     defer _ = win32.CloseHandle(handle);
 
     var size_i64: i64 = 0;
-    if (win32.GetFileSizeEx(handle, &size_i64) == .FALSE or size_i64 < 0 or size_i64 > 64 * 1024 * 1024) return null;
+    if (win32.GetFileSizeEx(handle, &size_i64) == .FALSE or size_i64 < 0 or size_i64 > 64 * 1024 * 1024) return error.ReadFailed;
     const size: usize = @intCast(size_i64);
-    const buf = allocator.alloc(u8, size) catch return null;
+    const buf = try allocator.alloc(u8, size);
     errdefer allocator.free(buf);
 
     var off: usize = 0;
     while (off < size) {
         const chunk: u32 = @intCast(@min(size - off, std.math.maxInt(u32)));
         var got: u32 = 0;
-        if (win32.ReadFile(handle, buf[off..].ptr, chunk, &got, null) == .FALSE or got == 0) return null;
+        if (win32.ReadFile(handle, buf[off..].ptr, chunk, &got, null) == .FALSE or got == 0) return error.ReadFailed;
         off += got;
     }
     return buf;
