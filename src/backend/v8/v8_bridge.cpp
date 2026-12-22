@@ -272,6 +272,20 @@ char *dupCppString(const std::string &s) {
     return dupCStrLen(s.data(), s.size());
 }
 
+char *dupV8StringUtf8(v8::Isolate *isolate, v8::Local<v8::String> str, size_t *out_len = nullptr) {
+    if (out_len) *out_len = 0;
+    if (str.IsEmpty()) return nullptr;
+    const size_t utf8_len = v8compat::stringUtf8Length(isolate, str);
+    char *buf = static_cast<char *>(std::malloc(utf8_len + 1));
+    if (!buf) return nullptr;
+    if (utf8_len > 0) {
+        v8compat::stringWriteUtf8(isolate, str, buf, utf8_len, true);
+    }
+    buf[utf8_len] = '\0';
+    if (out_len) *out_len = utf8_len;
+    return buf;
+}
+
 v8::Local<v8::String> newV8String(v8::Isolate *isolate, const char *utf8, size_t len) {
     if (!utf8 || len == 0) return v8::String::Empty(isolate);
     v8::Local<v8::String> out;
@@ -2545,15 +2559,7 @@ extern "C" char *v8_value_to_utf8_n(JsbayV8Context *c, V8Value v, size_t *out_le
     } else {
         if (!lv->ToString(ctx).ToLocal(&str)) return nullptr;
     }
-    const size_t utf8_len = v8compat::stringUtf8Length(isolate, str);
-    char *buf = static_cast<char *>(std::malloc(utf8_len + 1));
-    if (!buf) return nullptr;
-    if (utf8_len > 0) {
-        v8compat::stringWriteUtf8(isolate, str, buf, utf8_len, true);
-    }
-    buf[utf8_len] = '\0';
-    if (out_len) *out_len = utf8_len;
-    return buf;
+    return dupV8StringUtf8(isolate, str, out_len);
 }
 extern "C" uint16_t *v8_value_to_utf16_n(JsbayV8Context *c, V8Value v, size_t *out_len) {
     if (out_len) *out_len = 0;
@@ -2583,7 +2589,7 @@ extern "C" char *v8_json_stringify(JsbayV8Context *c, V8Value v) {
     if (!c->pristine_stringify.Get(isolate)->Call(ctx, v8::Undefined(isolate), 1, args).ToLocal(&res) || !res->IsString()) {
         return nullptr;
     }
-    return dupCppString(v8ToStdString(isolate, res));
+    return dupV8StringUtf8(isolate, res.As<v8::String>());
 }
 extern "C" V8Value v8_json_parse(JsbayV8Context *c, const char *utf8, size_t len) {
     if (!c || !c->rt || c->pristine_parse.IsEmpty()) return nullptr;
@@ -2900,7 +2906,7 @@ extern "C" char *v8_map_to_json(JsbayV8Context *c, V8Value map) {
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> jsoned;
     if (!c->pristine_stringify.Get(isolate)->Call(ctx, v8::Undefined(isolate), 1, args).ToLocal(&jsoned) || !jsoned->IsString()) return nullptr;
-    return dupCppString(v8ToStdString(isolate, jsoned));
+    return dupV8StringUtf8(isolate, jsoned.As<v8::String>());
 }
 extern "C" char *v8_set_to_json(JsbayV8Context *c, V8Value set) {
     if (!c || !c->rt || !set || set == kNullSentinel || c->pristine_stringify.IsEmpty()) return nullptr;
@@ -2913,7 +2919,7 @@ extern "C" char *v8_set_to_json(JsbayV8Context *c, V8Value set) {
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> jsoned;
     if (!c->pristine_stringify.Get(isolate)->Call(ctx, v8::Undefined(isolate), 1, args).ToLocal(&jsoned) || !jsoned->IsString()) return nullptr;
-    return dupCppString(v8ToStdString(isolate, jsoned));
+    return dupV8StringUtf8(isolate, jsoned.As<v8::String>());
 }
 extern "C" V8Value v8_new_map_from_json(JsbayV8Context *c, const char *json, size_t len) {
     if (!c || !c->rt || c->pristine_parse.IsEmpty()) return nullptr;
