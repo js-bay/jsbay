@@ -1,8 +1,6 @@
-# Escargot / Hermes — capability vs QuickJS
+# Backend capability notes (Escargot / Hermes / JSVM / V8)
 
-Select these experimental backends with `-Dbackend=escargot` or `-Dbackend=hermes`. Full engine-thread coverage is incomplete. Both backends have partial `native_handle` support; the QuickJS-specific native-handle class-ID tests are not imported for either backend. Escargot has a rejection tracker; Hermes uses a host-side ESM shim. The tables list suites imported by `src/tests/all_tests.zig`. See [production gaps](production-gaps.md) for remaining work.
-
-Shared tree: both engines live under `src/backend/{escargot,hermes}/`. Build one at a time via `-Dbackend=…` (not a multi-engine pack).
+Select these non-default or target-specific backends with `-Dbackend=escargot`, `-Dbackend=hermes`, `-Dbackend=jsvm`, or `-Dbackend=v8`. Build one at a time via `-Dbackend=…` (not `-Dbackends=` multi-pack). For `quickjs`, `quickjs_ng`, and `jsc` overview, see [embedding](embedding.md). Escargot and Hermes are experimental spikes with known limits listed in [production gaps](production-gaps.md); `jsvm` targets OpenHarmony NDK API 12+ (`-Dohos-sysroot=…`), and `v8` links a local V8 C++ prefix (`-Dv8-install=…`).
 
 QuickJS-family engines and Escargot use native source locations for stepping. Step out pauses at the first shallower caller location, which can be on the call line before an assignment completes; V8 may instead advance to the next statement. Before/after locations can share coordinates, so inspect variable values and callee effects to distinguish them. Recursive callers remain observable one at a time.
 
@@ -73,6 +71,31 @@ Scope: eval, value/object, Promise, buffers, timers, host_object, `.hbc` bytecod
 | async / async generators in fixtures | **no** | this Hermes build strips them |
 
 `JSBAY_HERMESC` overrides hermesc if it is not on `PATH` / `vendor/hermes-install/bin/hermesc`.
+
+## OpenHarmony JSVM (`-Dbackend=jsvm`)
+
+Scope: eval, value/object/symbol/date/bigint/map/set, Promise, buffers (no-copy rejects copy-fallback or unaligned pointers cleanly), timers, host_object (Proxy over pristine captured `Proxy`), weak refs (`borrowed_weak` slot via `OH_JSVM_CreateReference`), `native_handle`, and the common C ABI (`aarch64-linux-ohos`, `x86_64-linux-ohos`, `arm-linux-ohos` targeting OpenHarmony NDK API 12+ via `-Dohos-sysroot=…`).
+
+| Area | Status | Notes |
+|------|--------|-------|
+| eval / value / objects | **yes** | `OH_JSVM_CompileScriptWithOrigin` + `OH_JSVM_RunScript` and native value slots |
+| Promise / Deferred | **yes** | `OH_JSVM_CreatePromise`; untracked JS promises report `null` from `promise.state()` (same as JSC) |
+| rejection tracker | **no** | `jsvm_set_rejection_tracker` currently returns false |
+| ES modules / CJS cache | **no** | `module.zig` and `bytecode.zig` return unsupported; CommonJS runs via text path |
+| heap limit / interrupt | **partial** | `getMemoryUsage` reports `OH_JSVM_GetHeapStatistics`; `setMemoryLimit` and `requestInterrupt` return false |
+| inspector / CDP | **partial** | Shared in-process `Runtime`, `Performance`, `HeapProfiler.collectGarbage`, and `Schema` (no in-process source debugger in `libjsvm.so`) |
+
+## V8 (`-Dbackend=v8`)
+
+Scope: eval, value/object/symbol/date/bigint/map/set, Promise (+ rejection tracker), native TypedArray/ArrayBuffer (`resize`, zero-copy finalizers, transfer), timers, Proxy host objects, weak finalizers, reusable `Rooted` weak identity (`V8RootIdentity`), `native_handle`, ES `ModuleLoader` (`v8::Module`), V8 `CachedData` bytecode & persistent cache, interrupt + deadline watchdog (`Isolate::TerminateExecution`), and in-process native CDP debugging via `v8_inspector::V8Inspector`.
+
+| Area | Status | Notes |
+|------|--------|-------|
+| eval / value / object_ops | **yes** | `v8::Script` + typed `v8_eval_value` |
+| ES modules / bytecode cache | **yes** | `v8::Module` (`ModuleLoader`) and `ScriptCompiler::CachedData` (`explicit_bytecode` + `persistent_bytecode_cache`) |
+| heap limit / interrupt | **partial** | `getHeapStatistics` + create-time `max_heap_size` (`EngineConfig` / `jsbay_engine_create_with_options`); `setMemoryLimit` returns false; `requestInterrupt` + watchdog use `Isolate::TerminateExecution` |
+| inspector / CDP / debugger | **yes** | Native `v8_inspector::V8Inspector` session; breakpoints, `Debugger.pause` interrupt, frame evaluation, profiling, and heap snapshots |
+| build flags | **prefix** | `-Dv8-install=<prefix>` (or `JSBAY_V8_INSTALL`, default `/opt/homebrew/opt/v8`), plus `-Dv8-compress-pointers`, `-Dv8-cppgc-microtask-queue`, and `-Dv8-icu-data` / `JSBAY_V8_ICU_DATA_PATH` |
 
 ## Hardening (both)
 

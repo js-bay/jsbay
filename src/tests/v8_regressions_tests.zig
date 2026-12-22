@@ -438,3 +438,116 @@ test "v8 regression: Rooted re-roots live values after unroot to zero and reject
     rooted.root();
     try testing.expect(rooted.isEmpty());
 }
+
+test "v8 regression: invalid NativeResult.data_view bounds fail cleanly without aborting" {
+    const value_mod = @import("../value/root.zig");
+    const Handlers = struct {
+        var backing: [4]u8 = .{ 1, 2, 3, 4 };
+        fn badOffset(_: i32, _: value_mod.NativeArgs) value_mod.NativeResult {
+            return .{ .data_view = .{
+                .buffer = .{ .bytes = &backing, .free_after_copy = false },
+                .byte_offset = 5,
+                .byte_length = 1,
+            } };
+        }
+        fn badLength(_: i32, _: value_mod.NativeArgs) value_mod.NativeResult {
+            return .{ .data_view = .{
+                .buffer = .{ .bytes = &backing, .free_after_copy = false },
+                .byte_offset = 2,
+                .byte_length = 4,
+            } };
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    value_mod.registerFunction(id, null, "badDvOff", &Handlers.badOffset);
+    value_mod.registerFunction(id, null, "badDvLen", &Handlers.badLength);
+
+    try helpers.expectEvalEquals(
+        id,
+        "(() => { try { badDvOff(); return 'ok'; } catch (e) { return e.name; } })()",
+        "RangeError",
+    );
+    try helpers.expectEvalEquals(
+        id,
+        "(() => { try { badDvLen(); return 'ok'; } catch (e) { return e.name; } })()",
+        "RangeError",
+    );
+}
+
+test "v8 regression: caught dynamic import throw does not trigger unhandled rejection" {
+    const LoaderCtx = struct {
+        source: []const u8,
+        fn resolve(_: ?*anyopaque, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) ?[*:0]u8 {
+            return null;
+        }
+        fn load(ud: ?*anyopaque, canonical: [*:0]const u8, out: *types.ModuleLoadResult) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            if (!std.mem.eql(u8, std.mem.span(canonical), "bad")) return false;
+            out.* = .{ .source = self.source.ptr, .source_len = self.source.len };
+            return true;
+        }
+    };
+    const vtable: types.ModuleLoaderVTable = .{
+        .resolve = LoaderCtx.resolve,
+        .load = LoaderCtx.load,
+    };
+    const Tracker = struct {
+        unhandled: u32 = 0,
+        fn onReject(_: i32, handled: bool, _: [*]const u8, _: usize, userdata: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (!handled) self.unhandled += 1;
+        }
+    };
+
+    var lctx = LoaderCtx{ .source = "throw new Error('dyn-boom');" };
+    const loader = types.ModuleLoader{ .vtable = &vtable, .user_data = &lctx };
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .module_loader = &loader }));
+    defer engine.destroy(id);
+
+    var tracker = Tracker{};
+    try testing.expect(promise_mod.setRejectionTracker(id, &Tracker.onReject, &tracker));
+    defer _ = promise_mod.setRejectionTracker(id, null, null);
+
+    try helpers.evalOk(
+        id,
+        "globalThis.__dynRes = 'pending'; import('bad').then(() => { globalThis.__dynRes = 'ok'; }, (e) => { globalThis.__dynRes = 'caught:' + e.message; });",
+    );
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    ActiveEngine.processPendingJobs(ctx);
+    engine.runEventLoopOnce(id);
+    ActiveEngine.processPendingJobs(ctx);
+
+    try helpers.expectEvalEquals(id, "globalThis.__dynRes", "caught:dyn-boom");
+    try testing.expectEqual(@as(u32, 0), tracker.unhandled);
+}
+
+test "v8 regression: callFunction with more than eight arguments forwards all arguments" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    const f_val = blk: {
+        const er = ActiveEngine.evalValue(ctx, "(function(...xs) { return xs.length + ':' + xs[0] + ':' + xs[9]; })", "fn.js");
+        if (er.err_text) |t| std.heap.c_allocator.free(t);
+        if (er.exception != null) ActiveEngine.freeValue(ctx, er.exception);
+        break :blk er.value;
+    };
+    defer ActiveEngine.freeValue(ctx, f_val);
+    try testing.expect(f_val != null);
+
+    var args: [10]ActiveEngine.Value = undefined;
+    for (&args, 0..) |*slot, i| slot.* = ActiveEngine.newInt32Val(ctx, @intCast(i + 1));
+    defer for (args) |a| ActiveEngine.freeValue(ctx, a);
+
+    const ret = ActiveEngine.callFunction(ctx, f_val, ActiveEngine.newUndefinedVal(ctx), &args) orelse return error.CallFailed;
+    defer ActiveEngine.freeValue(ctx, ret);
+    const s = ActiveEngine.valueToString(ctx, ret) orelse return error.ToUtf8Failed;
+    defer std.heap.c_allocator.free(s);
+    try testing.expectEqualStrings("10:1:10", s);
+}

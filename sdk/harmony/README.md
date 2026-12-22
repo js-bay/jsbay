@@ -76,7 +76,7 @@ Pin each instance id to one dedicated ArkTS Worker for its whole lifetime. The n
 
 ## CDP debugging
 
-Call `engine.inspectorStart(0)` from the Engine owner Worker to start the bundled CDP HTTP/WebSocket listener and receive its selected port. Call `engine.inspectorStop()` from that Worker before `close()`. Both QuickJS-family builds expose Chrome DevTools breakpoints, stepping, and paused-frame evaluation.
+Call `engine.inspectorStart(0)` from the Engine owner Worker to start the bundled CDP HTTP/WebSocket listener and receive its selected port. Call `engine.inspectorStop()` from that Worker before `close()`. QuickJS-family builds expose Chrome DevTools breakpoints, stepping, and paused-frame evaluation; OpenHarmony JSVM builds (`-Dbackend=jsvm`, linked against system `libjsvm.so` via `JSBAY_WITH_JSVM` or `OH_JSVM_` symbol detection) expose `Runtime` inspection and GC without source-level debugging.
 
 The host application's `module.json5` must request `ohos.permission.INTERNET` to bind the listener. Expose the returned app-local port with `hdc fport tcp:<forwarded-port> tcp:<app-port>`, then run `node tests/inspector/e2e.cjs --host 127.0.0.1 --port <forwarded-port> --debugger-flow` on the development host. The owner Worker must continue processing debugger control work while execution is paused. Do not use a paused debugger command to run ordinary application tasks.
 

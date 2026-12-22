@@ -73,6 +73,22 @@ constexpr V8Value kUndefinedSentinel = &kUndefinedSentinelStorage;
 constexpr V8Value kFalseSentinel = &kFalseSentinelStorage;
 constexpr V8Value kTrueSentinel = &kTrueSentinelStorage;
 
+template <typename T, size_t StackCap = 8>
+struct ArgStorage {
+    T stack[StackCap];
+    std::unique_ptr<T[]> heap;
+    T *data = stack;
+
+    bool reserve(size_t count) noexcept {
+        if (count <= StackCap) return true;
+        if (count > static_cast<size_t>(std::numeric_limits<int>::max())) return false;
+        heap.reset(new (std::nothrow) T[count]);
+        if (!heap) return false;
+        data = heap.get();
+        return true;
+    }
+};
+
 inline bool isPrimitiveSentinel(V8Value v) {
     return v == nullptr || v == kNullSentinel || v == kUndefinedSentinel || v == kFalseSentinel || v == kTrueSentinel;
 }
@@ -940,14 +956,16 @@ void invokeNativeCallback(
     TlsGuard tls(c, isolate);
 
     const int argc = info.Length();
-    constexpr int kStackArgs = 8;
-    V8Value stack_args[kStackArgs];
-    std::vector<V8Value> heap_args;
-    V8Value *args_ptr = stack_args;
-    if (argc > kStackArgs) {
-        heap_args.resize(static_cast<size_t>(argc));
-        args_ptr = heap_args.data();
+    if (argc < 0) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return;
     }
+    ArgStorage<V8Value> args_buf;
+    if (!args_buf.reserve(static_cast<size_t>(argc))) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return;
+    }
+    V8Value *args_ptr = args_buf.data;
     for (int i = 0; i < argc; ++i) {
         args_ptr[i] = borrowLocal(c, info[i]);
     }
@@ -1562,6 +1580,14 @@ extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
             v8::Local<v8::Promise> eval_prom = eval_ret.As<v8::Promise>();
             const v8::Promise::PromiseState st = eval_prom->State();
             if (st == v8::Promise::kRejected) {
+                eval_prom->MarkAsHandled();
+                for (auto it = c->pending_rejections.begin(); it != c->pending_rejections.end(); ++it) {
+                    if (!it->handled && !it->promise.IsEmpty() && it->promise.Get(isolate) == eval_prom) {
+                        it->promise.Reset();
+                        c->pending_rejections.erase(it);
+                        break;
+                    }
+                }
                 (void)resolver->Reject(context, eval_prom->Result());
             } else if (st == v8::Promise::kPending) {
                 auto *hold = new (std::nothrow) DynamicImportHold();
@@ -2459,14 +2485,12 @@ extern "C" V8Value v8_call(JsbayV8Context *c, V8Value fn, V8Value this_val, cons
         if (out_err) *out_err = dupCppString("not a function");
         return nullptr;
     }
-    constexpr size_t kStackArgv = 8;
-    v8::Local<v8::Value> stack_argv[kStackArgv];
-    std::vector<v8::Local<v8::Value>> heap_argv;
-    v8::Local<v8::Value> *argv_ptr = stack_argv;
-    if (argc > kStackArgv) {
-        heap_argv.resize(argc);
-        argv_ptr = heap_argv.data();
+    ArgStorage<v8::Local<v8::Value>> argv_buf;
+    if (!argv_buf.reserve(argc)) {
+        if (out_err) *out_err = dupCppString("out of memory");
+        return nullptr;
     }
+    v8::Local<v8::Value> *argv_ptr = argv_buf.data;
     for (size_t i = 0; i < argc; ++i) {
         argv_ptr[i] = (args && args[i]) ? toLocal(c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
@@ -2893,6 +2917,28 @@ extern "C" V8Value v8_new_typed_array(JsbayV8Context *c, V8Value ab, int kind, s
     v8::Local<v8::Value> lv = toLocal(c, ab);
     if (!lv->IsArrayBuffer()) return nullptr;
     v8::Local<v8::ArrayBuffer> buf = lv.As<v8::ArrayBuffer>();
+    if (v8compat::arrayBufferWasDetached(buf)) return nullptr;
+    auto setNativeRangeError = [&](const char *msg) {
+        if (c->native_call_depth > 0) {
+            v8::Isolate *iso = c->rt->isolate;
+            c->has_pending_throw = true;
+            c->pending_throw_msg.clear();
+            c->pending_throw_value.Reset(iso, v8::Exception::RangeError(newV8String(iso, msg, std::strlen(msg))));
+        }
+    };
+    size_t elem_size = 0;
+    switch (kind) {
+        case 0: case 1: case 2: elem_size = 1; break;
+        case 3: case 4: elem_size = 2; break;
+        case 5: case 6: case 7: elem_size = 4; break;
+        case 8: case 9: case 10: elem_size = 8; break;
+        default: return nullptr;
+    }
+    const size_t total = buf->ByteLength();
+    if (byte_offset > total || (byte_offset % elem_size) != 0 || length > (total - byte_offset) / elem_size) {
+        setNativeRangeError("TypedArray bounds exceed ArrayBuffer");
+        return nullptr;
+    }
     v8::Local<v8::TypedArray> ta;
     switch (kind) {
         case 0: ta = v8::Int8Array::New(buf, byte_offset, length); break;
@@ -2953,7 +2999,19 @@ extern "C" V8Value v8_new_data_view(JsbayV8Context *c, V8Value ab, size_t byte_o
     ScopeGuard guard(c);
     v8::Local<v8::Value> lv = toLocal(c, ab);
     if (!lv->IsArrayBuffer()) return nullptr;
-    return retainLocal(c, v8::DataView::New(lv.As<v8::ArrayBuffer>(), byte_offset, byte_length));
+    v8::Local<v8::ArrayBuffer> buf = lv.As<v8::ArrayBuffer>();
+    if (v8compat::arrayBufferWasDetached(buf)) return nullptr;
+    const size_t total = buf->ByteLength();
+    if (byte_offset > total || byte_length > total - byte_offset) {
+        if (c->native_call_depth > 0) {
+            v8::Isolate *iso = c->rt->isolate;
+            c->has_pending_throw = true;
+            c->pending_throw_msg.clear();
+            c->pending_throw_value.Reset(iso, v8::Exception::RangeError(newV8String(iso, "DataView bounds exceed ArrayBuffer", 34)));
+        }
+        return nullptr;
+    }
+    return retainLocal(c, v8::DataView::New(buf, byte_offset, byte_length));
 }
 extern "C" uint8_t *v8_data_view_data(JsbayV8Context *c, V8Value dv, size_t *byte_offset, size_t *byte_length, size_t *buffer_byte_length) {
     if (!c || !c->rt || !dv || dv == kNullSentinel) return nullptr;
@@ -3252,14 +3310,9 @@ extern "C" V8OpResult v8_call_result(JsbayV8Context *c, V8Value fn, V8Value this
         out.exception = retainLocal(c, v8::Exception::TypeError(newV8String(isolate, "not a function", 14)));
         return out;
     }
-    constexpr size_t kStackArgv = 8;
-    v8::Local<v8::Value> stack_argv[kStackArgv];
-    std::vector<v8::Local<v8::Value>> heap_argv;
-    v8::Local<v8::Value> *argv_ptr = stack_argv;
-    if (argc > kStackArgv) {
-        heap_argv.resize(argc);
-        argv_ptr = heap_argv.data();
-    }
+    ArgStorage<v8::Local<v8::Value>> argv_buf;
+    if (!argv_buf.reserve(argc)) return out;
+    v8::Local<v8::Value> *argv_ptr = argv_buf.data;
     for (size_t i = 0; i < argc; ++i) {
         argv_ptr[i] = (args && args[i]) ? toLocal(c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
@@ -3284,14 +3337,9 @@ extern "C" V8OpResult v8_construct(JsbayV8Context *c, V8Value ctor, const V8Valu
         out.exception = retainLocal(c, v8::Exception::TypeError(newV8String(isolate, "not a constructor", 17)));
         return out;
     }
-    constexpr size_t kStackArgv = 8;
-    v8::Local<v8::Value> stack_argv[kStackArgv];
-    std::vector<v8::Local<v8::Value>> heap_argv;
-    v8::Local<v8::Value> *argv_ptr = stack_argv;
-    if (argc > kStackArgv) {
-        heap_argv.resize(argc);
-        argv_ptr = heap_argv.data();
-    }
+    ArgStorage<v8::Local<v8::Value>> argv_buf;
+    if (!argv_buf.reserve(argc)) return out;
+    v8::Local<v8::Value> *argv_ptr = argv_buf.data;
     for (size_t i = 0; i < argc; ++i) {
         argv_ptr[i] = (args && args[i]) ? toLocal(c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }

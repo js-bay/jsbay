@@ -24,7 +24,7 @@ Public declarations are in [the C header](../include/jsbay.h). These guides expl
 
 ## Experimental and platform status
 
-- [Capability matrix](capability.md): Escargot and Hermes coverage compared with QuickJS and JSC.
-- [Production gaps](production-gaps.md) and [adversarial review](adversarial-review.md): known limitations of experimental backends.
+- [Capability matrix](capability.md): Escargot, Hermes, JSVM, and V8 coverage compared with QuickJS and JSC.
+- [Production gaps](production-gaps.md) and [adversarial review](adversarial-review.md): known limitations of experimental and target-specific backends.
 - [Upstream known issues](upstream-known-issues.md): tracked upstream behavior.
 - [Android box status](android-box-status.md): experimental backend smoke-build notes.
