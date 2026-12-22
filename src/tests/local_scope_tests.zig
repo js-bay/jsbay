@@ -800,10 +800,8 @@ const ReclaimRewindProbe = struct {
 
     fn childEscapeAttempt(child_scope: u64, user_data: ?*anyopaque) callconv(.c) c_int {
         const self: *ReclaimRewindProbe = @ptrCast(@alignCast(user_data.?));
-        var obj: u64 = 0;
         var escaped: u64 = 0;
-        if (c_api.jsbay_local_new_object(child_scope, &obj) != API_OK) return API_INVALID_ARGUMENT;
-        self.child_escape_status = c_api.jsbay_scope_escape(child_scope, obj, &escaped);
+        self.child_escape_status = c_api.jsbay_scope_escape(child_scope, hyper_value.Value.fromInt32(7).raw, &escaped);
         return API_OK;
     }
 
@@ -2618,4 +2616,60 @@ test "c_api: local_to_utf8_into preserves stateful object toString across buffer
     try std.testing.expectEqual(@as(usize, 5000), st.out_len2);
     try std.testing.expectEqual(@as(f64, 1.0), st.calls);
     for (st.buf2) |b| try std.testing.expectEqual(@as(u8, 'a'), b);
+}
+
+test "c_api: bind_local_f64 aborts before callback when coercion triggers cancel" {
+    const id = helpers.nextInstanceId();
+    var create_res = c_api.EngineCreateResultC{
+        .struct_size = @sizeOf(c_api.EngineCreateResultC),
+        .flags = 0,
+        .generation = 0,
+    };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, 0, &create_res));
+    defer c_api.jsbay_engine_destroy(id);
+
+    const Probe = struct {
+        id: i32,
+        generation: u64,
+        f64_calls: usize = 0,
+
+        fn triggerCancel(_: u64, raw: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_val: *u64, out_exc: *u64) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            out_exc.* = 0;
+            out_val.* = hyper_value.VAL_UNDEFINED.raw;
+            _ = c_api.jsbay_engine_cancel(self.id, self.generation);
+            return API_OK;
+        }
+
+        fn f64Cb(raw: ?*anyopaque, argc: usize, args: ?[*]const f64, out_val: *f64) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.f64_calls += 1;
+            const x = if (argc > 0 and args != null) args.?[0] else 0.0;
+            out_val.* = x * 2.0;
+            return API_OK;
+        }
+    };
+
+    var probe = Probe{ .id = id, .generation = create_res.generation };
+    var cancel_fn: u64 = 0;
+    var f64_fn: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(id, textArg("__abortFromCoercion"), Probe.triggerCancel, &probe, null, &cancel_fn, &exc));
+    defer _ = c_api.jsbay_value_release(cancel_fn);
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local_f64(id, textArg("__hostF64CancelProbe"), Probe.f64Cb, &probe, null, &f64_fn, &exc));
+    defer _ = c_api.jsbay_value_release(f64_fn);
+
+    var val: u64 = 0;
+    const status = c_api.jsbay_engine_evaluate(
+        id,
+        textArg("__hostF64CancelProbe({ valueOf() { __abortFromCoercion(); return 21; } })"),
+        textArg("coerce-abort.js"),
+        null,
+        &val,
+        &exc,
+    );
+    if (exc != 0) _ = c_api.jsbay_value_release(exc);
+    if (val != 0) _ = c_api.jsbay_value_release(val);
+    try std.testing.expectEqual(API_EXCEPTION, status);
+    try std.testing.expectEqual(@as(usize, 0), probe.f64_calls);
 }

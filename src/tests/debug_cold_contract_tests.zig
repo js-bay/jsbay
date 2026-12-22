@@ -78,7 +78,7 @@ fn queueQuickJsJobWithoutDrain(id: i32, source: [:0]const u8) !void {
             try testing.expect(!c.jsIsException(result));
         },
         .jsc => unreachable,
-        .escargot, .hermes => unreachable,
+        .escargot, .hermes, .jsvm, .v8 => unreachable,
     }
 }
 
@@ -102,7 +102,7 @@ fn flipAsyncDepthDuringPromiseJob(id: i32, _: value.NativeArgs) value.NativeResu
             jobs.setAsyncStackDepth(instance.monoRuntime().?, id, 1);
         },
         .jsc => unreachable,
-        .escargot, .hermes => unreachable,
+        .escargot, .hermes, .jsvm, .v8 => unreachable,
     }
     return .undefined_val;
 }
@@ -116,7 +116,7 @@ fn queueDuringZeroDepthWindow(id: i32, _: value.NativeArgs) value.NativeResult {
         .quickjs => @import("../backend/quickjs/jobs.zig").setAsyncStackDepth(instance.monoRuntime().?, id, 0),
         .quickjs_ng => @import("../backend/quickjs_ng/jobs.zig").setAsyncStackDepth(instance.monoRuntime().?, id, 0),
         .jsc => unreachable,
-        .escargot, .hermes => unreachable,
+        .escargot, .hermes, .jsvm, .v8 => unreachable,
     }
     queueQuickJsJobWithoutDrain(id, "Promise.resolve().then(function p2ColdB(){ console.log('p2-cold-b-token'); });") catch {
         cold_window_enqueue_failed = true;
@@ -125,7 +125,7 @@ fn queueDuringZeroDepthWindow(id: i32, _: value.NativeArgs) value.NativeResult {
         .quickjs => @import("../backend/quickjs/jobs.zig").setAsyncStackDepth(instance.monoRuntime().?, id, 1),
         .quickjs_ng => @import("../backend/quickjs_ng/jobs.zig").setAsyncStackDepth(instance.monoRuntime().?, id, 1),
         .jsc => unreachable,
-        .escargot, .hermes => unreachable,
+        .escargot, .hermes, .jsvm, .v8 => unreachable,
     }
     return .undefined_val;
 }

@@ -28,6 +28,8 @@ pub fn toUtf16(allocator: std.mem.Allocator, ctx: backend.ActiveEngine.Context, 
         .jsc => jscToUtf16(allocator, ctx, value),
         .escargot => spikeToUtf16(allocator, ctx, .escargot, value),
         .hermes => spikeToUtf16(allocator, ctx, .hermes, value),
+        .jsvm => spikeToUtf16(allocator, ctx, .jsvm, value),
+        .v8 => spikeToUtf16(allocator, ctx, .v8, value),
     };
 }
 
@@ -59,10 +61,12 @@ fn jscToUtf16(allocator: std.mem.Allocator, ctx: backend.ActiveEngine.Context, v
     return .{ .ok = units };
 }
 
-fn spikeToUtf16(allocator: std.mem.Allocator, ctx: backend.ActiveEngine.Context, comptime which: enum { escargot, hermes }, value: backend.ActiveEngine.Value) Utf16Result {
+fn spikeToUtf16(allocator: std.mem.Allocator, ctx: backend.ActiveEngine.Context, comptime which: enum { escargot, hermes, jsvm, v8 }, value: backend.ActiveEngine.Value) Utf16Result {
     const op_result = switch (which) {
         .escargot => @import("backend/escargot/c_api.zig").escargot_value_to_string_result(ctx, value),
         .hermes => @import("backend/hermes/c_api.zig").hermes_value_to_string_result(ctx, value),
+        .jsvm => @import("backend/jsvm/c_api.zig").jsvm_value_to_string_result(ctx, value),
+        .v8 => @import("backend/v8/c_api.zig").v8_value_to_string_result(ctx, value),
     };
     const op = normalizeValueOp(op_result);
     switch (op) {

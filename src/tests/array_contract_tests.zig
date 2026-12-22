@@ -68,3 +68,16 @@ test "arraySet reads the string back and arrayClear sets length to 0" {
         }
     }.run);
 }
+
+test "newArray preserves unsigned lengths above i32 max" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            const ctx = engine.getContext(id) orelse return error.NoContext;
+            for ([_]u32{ 0x8000_0000, 0xffff_ffff }) |expected_len| {
+                const arr = value.newArray(id, expected_len) orelse return error.NoArray;
+                defer ActiveEngine.freeValue(ctx, arr);
+                try testing.expectEqual(expected_len, value.arrayLength(id, arr) orelse return error.NoLength);
+            }
+        }
+    }.run);
+}

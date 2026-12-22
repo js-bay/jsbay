@@ -81,7 +81,7 @@ test "rejection: nested legacy callback flushes the inner instance" {
 
     var events = EventCount{};
     const observer_status = c_api.jsbay_engine_set_error_observer(inner_id, EventCount.callback, &events);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), observer_status);
         return;
     }

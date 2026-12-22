@@ -302,10 +302,47 @@ try {
     const g = scope.global()
     const recordFn = scope.evaluate('(function(p) { return p.x + p.y + (p.ok ? 1 : 0); })')
     assert.equal(scope.recordCallNumber(recordFn, g, [kXRecord, kY, kOk], [10, 9, 1]), 20)
+    const snapshotInput = new Float64Array([10, 9, 1])
+    const reentrantKeys = [kXRecord]
+    Object.defineProperty(reentrantKeys, 1, {
+      enumerable: true,
+      get() {
+        snapshotInput.fill(999)
+        return kY
+      },
+    })
+    Object.defineProperty(reentrantKeys, 2, { enumerable: true, value: kOk })
+    assert.equal(scope.recordCallNumber(recordFn, g, reentrantKeys, snapshotInput), 20)
     const rows = new Float64Array([10, 0, 0, 20, 10, 1, 30, 1, 0])
     assert.equal(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], rows, 3, 3), 31)
     assert.equal(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], [10, 0, 0, 20, 10, 1, 30, 1, 0], 3, 3), 31)
   })
+  let priorTurnMark = null
+  turnEngine.withTurn(scope => {
+    priorTurnMark = scope.mark()
+  })
+  turnEngine.withTurn(scope => {
+    assert.throws(() => scope.rewind(priorTurnMark), error => error && error.status === 2)
+    const outerMark = scope.mark()
+    const m1 = scope.mark()
+    scope.rewind(outerMark)
+    assert.throws(() => scope.rewind(m1), error => error && error.status === 2)
+    turnEngine.withTurn(inner => {
+      assert.throws(() => inner.rewind(outerMark), error => error && error.status === 2)
+    })
+    scope.rewind(outerMark)
+  })
+  const foreignMarkEngine = addon.Engine.create()
+  try {
+    turnEngine.withTurn(outerScope => {
+      const mOther = outerScope.mark()
+      foreignMarkEngine.withTurn(otherScope => {
+        assert.throws(() => otherScope.rewind(mOther), error => error && error.status === 2)
+      })
+    })
+  } finally {
+    foreignMarkEngine.close()
+  }
   turnEngine.releaseKey(kXRecord)
   turnEngine.close()
   assert.throws(() => escapedScope.global(), error => error && [4, 5].includes(error.status))

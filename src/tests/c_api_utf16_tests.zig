@@ -253,7 +253,7 @@ test "local UTF-16 conversion uses the supplied allocator" {
             var out_len: usize = 0;
             var exception: u64 = 0;
             var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-            testing.expectEqual(@as(c_int, 6), local_scope.localToUtf16(failing.allocator(), scope, sso, &out_data, &out_len, &exception)) catch |e| {
+            testing.expectError(error.OutOfMemory, local_scope.localToUtf16(failing.allocator(), scope, sso, &out_data, &out_len, &exception)) catch |e| {
                 self.err = e;
                 return 0;
             };
@@ -261,7 +261,7 @@ test "local UTF-16 conversion uses the supplied allocator" {
                 self.err = e;
                 return 0;
             };
-            testing.expectEqual(@as(c_int, 0), local_scope.localToUtf16(testing.allocator, scope, sso, &out_data, &out_len, &exception)) catch |e| {
+            local_scope.localToUtf16(testing.allocator, scope, sso, &out_data, &out_len, &exception) catch |e| {
                 self.err = e;
                 return 0;
             };
@@ -280,7 +280,7 @@ test "local UTF-16 conversion uses the supplied allocator" {
             var eng_data: ?[*]u16 = null;
             var eng_len: usize = 0;
             var engine_failure = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-            testing.expectEqual(@as(c_int, 6), local_scope.localToUtf16(engine_failure.allocator(), scope, engine_value, &eng_data, &eng_len, &exception)) catch |e| {
+            testing.expectError(error.OutOfMemory, local_scope.localToUtf16(engine_failure.allocator(), scope, engine_value, &eng_data, &eng_len, &exception)) catch |e| {
                 self.err = e;
                 return 0;
             };
@@ -288,12 +288,41 @@ test "local UTF-16 conversion uses the supplied allocator" {
                 self.err = e;
                 return 0;
             };
-            testing.expectEqual(@as(c_int, 0), local_scope.localToUtf16(testing.allocator, scope, engine_value, &eng_data, &eng_len, &exception)) catch |e| {
+            local_scope.localToUtf16(testing.allocator, scope, engine_value, &eng_data, &eng_len, &exception) catch |e| {
                 self.err = e;
                 return 0;
             };
             defer testing.allocator.free(eng_data.?[0..eng_len]);
             testing.expectEqualSlices(u16, &expected, eng_data.?[0..eng_len]) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            const long_utf8 = "alpha_beta_\xCF\x80_\xF0\x9F\x9A\x80";
+            const expected_long = [_]u16{ 'a', 'l', 'p', 'h', 'a', '_', 'b', 'e', 't', 'a', '_', 0x03C0, '_', 0xD83D, 0xDE80 };
+            var long_val: u64 = 0;
+            testing.expectEqual(@as(c_int, 0), c_api.jsbay_local_new_string(scope, .{ .data = long_utf8.ptr, .len = long_utf8.len }, &long_val)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            var long_data: ?[*]u16 = null;
+            var long_len: usize = 0;
+            local_scope.localToUtf16(testing.allocator, scope, long_val, &long_data, &long_len, &exception) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            defer testing.allocator.free(long_data.?[0..long_len]);
+            testing.expectEqualSlices(u16, &expected_long, long_data.?[0..long_len]) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            var c_utf16 = c_api.Utf16Buffer{ .data = null, .len = 0 };
+            testing.expectEqual(@as(c_int, 0), c_api.jsbay_local_to_utf16(scope, long_val, &c_utf16, &exception)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            defer c_api.jsbay_free_utf16(c_utf16);
+            testing.expectEqualSlices(u16, &expected_long, c_utf16.data.?[0..c_utf16.len]) catch |e| {
                 self.err = e;
                 return 0;
             };

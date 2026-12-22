@@ -22,6 +22,11 @@ struct TurnSlotEntry {
     jsbay_local_t local = 0;
     uint64_t gen = 0;
 };
+struct TurnMarkEntry {
+    uint64_t scope_gen = 0;
+    jsbay_scope_mark_t native_mark = 0;
+    size_t slots_size = 0;
+};
 struct LoopBinding;
 struct SubmissionBinding;
 struct SubmissionRecord;
@@ -58,11 +63,12 @@ struct Engine {
     SubmissionBinding *submissions = nullptr;
     jsbay_scope_t active_turn_scope = 0;
     uint64_t active_turn_gen = 0;
+    uint64_t active_mark_gen = 0;
     size_t active_turn_base = 0;
     size_t active_marks_base = 0;
     int64_t active_global_slot = 0;
     std::vector<TurnSlotEntry> turn_slots;
-    std::vector<std::pair<jsbay_scope_mark_t, size_t>> turn_marks;
+    std::vector<TurnMarkEntry> turn_marks;
     std::vector<jsbay_key_t> turn_keys;
     uint32_t turn_key_token = 0;
     napi_ref turn_scope_ref = nullptr;

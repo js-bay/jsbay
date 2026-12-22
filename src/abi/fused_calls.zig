@@ -11,6 +11,7 @@ const hyper_value = @import("hyper_value");
 
 const ActiveEngine = backend.ActiveEngine;
 const ph = local_scope.plan_host;
+const ScopeError = local_scope.ScopeError;
 
 pub const MAX_RECORD_FIELDS: usize = 16;
 pub const MAX_CALL_MANY_ARGC: usize = 8;
@@ -20,16 +21,16 @@ inline fn checkStepAbort(
     completed: usize,
     out_completed: ?*usize,
     out_exception: *u64,
-) ?c_int {
+) ?ScopeError {
     const cur_flags = frame.inst.op_flags.load(.acquire);
     if (frame.reclaiming or (cur_flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) {
         if (out_completed) |c| c.* = completed;
-        return 4;
+        return error.InstanceNotFound;
     }
     if (frame.in_turn) {
         const ts = frame.turn_state orelse {
             if (out_completed) |c| c.* = completed;
-            return 4;
+            return error.InstanceNotFound;
         };
         if (ts.terminated) {
             if (out_completed) |c| c.* = completed;
@@ -61,19 +62,19 @@ inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Va
     unreachable;
 }
 
-inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, out: *f64) c_int {
+inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, out: *f64) ScopeError!void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (raw.tag == m.qjs.JS_TAG_INT) {
                 out.* = @floatFromInt(ph.qjsInt32FromVal(raw));
-                return 0;
+                return;
             }
             if (raw.tag == m.qjs.JS_TAG_FLOAT64) {
                 out.* = raw.u.float64;
-                return 0;
+                return;
             }
-            return 2;
+            return error.InvalidArgument;
         }
     } else if (comptime backend.isJscApiBackend(backend.active_backend)) {
         const jsc_val = @import("../backend/jsc/value.zig");
@@ -81,20 +82,19 @@ inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, 
             if (jsc_val.decodeVerifiedPrimitive(raw)) |prim| switch (prim) {
                 .int32 => |i| {
                     out.* = @floatFromInt(i);
-                    return 0;
+                    return;
                 },
                 .float64 => |d| {
                     out.* = d;
-                    return 0;
+                    return;
                 },
-                else => return 2,
+                else => return error.InvalidArgument,
             };
-            return 2;
+            return error.InvalidArgument;
         }
     }
-    if (!ActiveEngine.isNumber(ctx, raw)) return 2;
-    out.* = ActiveEngine.toFloat64(ctx, raw) orelse return 2;
-    return 0;
+    if (!ActiveEngine.isNumber(ctx, raw)) return error.InvalidArgument;
+    out.* = ActiveEngine.toFloat64(ctx, raw) orelse return error.InvalidArgument;
 }
 
 const JscCallDispatch = struct {
@@ -116,21 +116,21 @@ fn resolveJscCallDispatch(
     this_is_undef: bool,
     sloppy_this: bool,
     out_exception: *u64,
-) union(enum) { ok: JscCallDispatch, err: c_int } {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) return .{ .ok = .{} };
+) ScopeError!JscCallDispatch {
+    if (comptime !backend.isJscApiBackend(backend.active_backend)) return .{};
     const m = @import("../backend/jsc.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
     if (!fn_op.is_obj and (fn_op.val == null or !m.jsc.JSValueIsObject(ctx_ref, fn_op.val))) {
-        return .{ .err = ph.finishTypeError(frame, op_exec, "value is not callable", out_exception) };
+        return ph.finishTypeError(frame, op_exec, "value is not callable", out_exception);
     }
     const fn_obj: m.jsc.JSObjectRef = @ptrCast(@constCast(fn_op.val));
     if (sloppy_this and (this_is_undef or (!this_op.is_obj and (this_op.val == null or m.jsc.JSValueIsUndefined(ctx_ref, this_op.val))))) {
-        return .{ .ok = .{ .fn_obj = fn_obj, .direct_this = null, .use_call_fn = false } };
+        return .{ .fn_obj = fn_obj, .direct_this = null, .use_call_fn = false };
     }
     if (!this_is_undef and (this_op.is_obj or (this_op.val != null and m.jsc.JSValueIsObject(ctx_ref, this_op.val)))) {
-        return .{ .ok = .{ .fn_obj = fn_obj, .direct_this = @ptrCast(@constCast(this_op.val)), .use_call_fn = false } };
+        return .{ .fn_obj = fn_obj, .direct_this = @ptrCast(@constCast(this_op.val)), .use_call_fn = false };
     }
-    return .{ .ok = .{ .fn_obj = fn_obj, .direct_this = null, .use_call_fn = true } };
+    return .{ .fn_obj = fn_obj, .direct_this = null, .use_call_fn = true };
 }
 
 inline fn callAndExtractOptionalF64(
@@ -142,7 +142,7 @@ inline fn callAndExtractOptionalF64(
     arg_vals: []const ActiveEngine.Value,
     out_value: ?*f64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         const argv_ptr: ?[*]m.qjs.JSValue = if (arg_vals.len == 0) null else @ptrCast(@constCast(arg_vals.ptr));
@@ -150,7 +150,7 @@ inline fn callAndExtractOptionalF64(
         if (m.c_api.jsIsException(raw)) return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), raw, out_exception);
         defer ActiveEngine.freeValue(frame.ctx, raw);
         if (out_value) |dst| return backendValueToF64(frame.ctx, raw, dst);
-        return 0;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -161,7 +161,7 @@ inline fn callAndExtractOptionalF64(
         if (!jsc_dispatch.use_call_fn) {
             ret = m.jsc.JSObjectCallAsFunction(ctx_ref, jsc_dispatch.fn_obj, jsc_dispatch.direct_this, arg_vals.len, if (arg_vals.len == 0) null else arg_vals.ptr, &exc);
         } else {
-            const call_fn = frame.getJscCallFn() orelse return 6;
+            const call_fn = frame.getJscCallFn() orelse return error.OutOfMemory;
             var s_args: [1 + MAX_CALL_MANY_ARGC]m.jsc.JSValueRef = undefined;
             s_args[0] = this_val;
             for (arg_vals, 0..) |a, ai| s_args[1 + ai] = a;
@@ -169,9 +169,9 @@ inline fn callAndExtractOptionalF64(
         }
         if (exc != null) return ph.finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
         if (out_value) |dst| return backendValueToF64(frame.ctx, ret, dst);
-        return 0;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
 inline fn buildAndCallRecordRow(
@@ -186,24 +186,24 @@ inline fn buildAndCallRecordRow(
     out_completed: ?*usize,
     out_value: ?*f64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     const obj = blk: {
         if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
             break :blk switch (api_backend.newObject(frame.ctx)) {
                 .ok => |v| v,
                 .exception => |e| return ph.finishBatchOpFailure(frame, op_exec, e, null, out_exception),
-                .out_of_memory => return 6,
+                .out_of_memory => return error.OutOfMemory,
             };
         }
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
-            break :blk @import("../backend/jsc.zig").jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return 6;
+            break :blk @import("../backend/jsc.zig").jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
         }
-        return 7;
+        return error.Unsupported;
     };
     defer if (comptime backend.isQuickJsApiBackend(backend.active_backend)) ActiveEngine.freeValue(frame.ctx, obj);
 
     for (pins, 0..) |pin, fi| {
-        if (fi > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |st| return st;
+        if (fi > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
         const val = backendValueFromF64(frame.ctx, row_values[fi]);
         if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
             const m = backend.ActiveEngineModule;
@@ -217,7 +217,7 @@ inline fn buildAndCallRecordRow(
             if (exc != null) return ph.finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
         }
     }
-    if (pins.len > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |st| return st;
+    if (pins.len > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
 
     const args_buf = [_]ActiveEngine.Value{obj};
     return callAndExtractOptionalF64(frame, op_exec, fn_val, this_val, jsc_dispatch, &args_buf, out_value, out_exception);
@@ -233,7 +233,7 @@ pub fn localRecordCallF64(
     call_flags: u32,
     out_value: *f64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     var done: usize = 0;
     return localRecordCallManyF64(scope, fn_local, this_local, keys_ptr, field_count, values_ptr, 1, field_count, call_flags, out_value, &done, out_exception);
 }
@@ -251,26 +251,24 @@ pub fn localRecordCallManyF64(
     out_last: ?*f64,
     out_completed: ?*usize,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     out_exception.* = 0;
     if (out_last) |o| o.* = 0;
     if (out_completed) |c| c.* = 0;
-    if ((call_flags & ~local_scope.CALL_FLAG_SLOPPY_THIS) != 0) return 2;
-    if (field_count > MAX_RECORD_FIELDS or f64_stride < field_count) return 2;
-    if (field_count != 0 and keys_ptr == null) return 2;
-    const total_vals = std.math.mul(usize, run_count, f64_stride) catch return 2;
-    if (run_count != 0 and field_count != 0 and (values_ptr == null or total_vals == 0)) return 2;
-    if (run_count == 0) return 0;
+    if ((call_flags & ~local_scope.CALL_FLAG_SLOPPY_THIS) != 0) return error.InvalidArgument;
+    if (field_count > MAX_RECORD_FIELDS or f64_stride < field_count) return error.InvalidArgument;
+    if (field_count != 0 and keys_ptr == null) return error.InvalidArgument;
+    const total_vals = std.math.mul(usize, run_count, f64_stride) catch return error.InvalidArgument;
+    if (run_count != 0 and field_count != 0 and (values_ptr == null or total_vals == 0)) return error.InvalidArgument;
+    if (run_count == 0) return;
 
-    const frame = ph.findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = ph.checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
-    const kt = if (field_count == 0) null else (property_keys.tableFromOpaque(frame.inst.property_keys) orelse return 5);
+    const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
+    const op_flags = try ph.checkScopeOperationalWithFlags(frame);
+    const kt = if (field_count == 0) null else (property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue);
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer ph.freeOperand(frame.ctx, fn_op);
     const this_is_undef = this_local == hyper_value.VAL_UNDEFINED.raw;
@@ -278,8 +276,8 @@ pub fn localRecordCallManyF64(
         .{ .val = ph.defaultUndefinedBackendValue(frame.ctx) }
     else switch (ph.resolveLocalOperandPinned(frame, this_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer if (!this_is_undef) ph.freeOperand(frame.ctx, this_op);
 
@@ -290,40 +288,32 @@ pub fn localRecordCallManyF64(
         pins[pinned].unpin(frame.ctx);
     };
     while (pinned < field_count) : (pinned += 1) {
-        pins[pinned] = property_keys.pinInTable(kt.?, keys_ptr.?[pinned]) orelse return 5;
+        pins[pinned] = property_keys.pinInTable(kt.?, keys_ptr.?[pinned]) orelse return error.StaleValue;
     }
 
-    var op_exec = switch (ph.OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try ph.OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
     const sloppy = (call_flags & local_scope.CALL_FLAG_SLOPPY_THIS) != 0;
-    const jsc_dispatch = switch (resolveJscCallDispatch(frame, &op_exec, fn_op, this_op, this_is_undef, sloppy, out_exception)) {
-        .ok => |d| d,
-        .err => |st| return st,
-    };
+    const jsc_dispatch = try resolveJscCallDispatch(frame, &op_exec, fn_op, this_op, this_is_undef, sloppy, out_exception);
 
     const active_pins = pins[0..field_count];
     var run_i: usize = 0;
     while (run_i < run_count) : (run_i += 1) {
-        if (run_i > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |st| return st;
+        if (run_i > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
         const row_vals = if (field_count == 0) &[_]f64{} else values_ptr.?[run_i * f64_stride ..][0..field_count];
         const dst = if (run_i + 1 == run_count) out_last else null;
-        const rc = buildAndCallRecordRow(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, active_pins, row_vals, run_i, out_completed, dst, out_exception);
-        if (rc != 0) {
+        buildAndCallRecordRow(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, active_pins, row_vals, run_i, out_completed, dst, out_exception) catch |err| {
             if (out_completed) |c| c.* = run_i;
-            return rc;
-        }
+            return err;
+        };
     }
 
     if (!op_exec.finishOkOrTeardown()) {
         if (out_completed) |c| c.* = run_count;
-        return 4;
+        return error.InstanceNotFound;
     }
     if (out_completed) |c| c.* = run_count;
-    return 0;
 }
 
 pub fn localCallManyF64(
@@ -337,24 +327,22 @@ pub fn localCallManyF64(
     out_last: ?*f64,
     out_completed: ?*usize,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     out_exception.* = 0;
     if (out_last) |o| o.* = 0;
     if (out_completed) |c| c.* = 0;
-    if ((call_flags & ~local_scope.CALL_FLAG_SLOPPY_THIS) != 0) return 2;
-    if (argc_per_call > MAX_CALL_MANY_ARGC) return 2;
-    _ = std.math.mul(usize, call_count, argc_per_call) catch return 2;
-    if (call_count != 0 and argc_per_call != 0 and args_ptr == null) return 2;
-    if (call_count == 0) return 0;
+    if ((call_flags & ~local_scope.CALL_FLAG_SLOPPY_THIS) != 0) return error.InvalidArgument;
+    if (argc_per_call > MAX_CALL_MANY_ARGC) return error.InvalidArgument;
+    _ = std.math.mul(usize, call_count, argc_per_call) catch return error.InvalidArgument;
+    if (call_count != 0 and argc_per_call != 0 and args_ptr == null) return error.InvalidArgument;
+    if (call_count == 0) return;
 
-    const frame = ph.findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = ph.checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
+    const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
+    const op_flags = try ph.checkScopeOperationalWithFlags(frame);
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer ph.freeOperand(frame.ctx, fn_op);
     const this_is_undef = this_local == hyper_value.VAL_UNDEFINED.raw;
@@ -362,43 +350,35 @@ pub fn localCallManyF64(
         .{ .val = ph.defaultUndefinedBackendValue(frame.ctx) }
     else switch (ph.resolveLocalOperandPinned(frame, this_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer if (!this_is_undef) ph.freeOperand(frame.ctx, this_op);
 
-    var op_exec = switch (ph.OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try ph.OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
     const sloppy = (call_flags & local_scope.CALL_FLAG_SLOPPY_THIS) != 0;
-    const jsc_dispatch = switch (resolveJscCallDispatch(frame, &op_exec, fn_op, this_op, this_is_undef, sloppy, out_exception)) {
-        .ok => |d| d,
-        .err => |st| return st,
-    };
+    const jsc_dispatch = try resolveJscCallDispatch(frame, &op_exec, fn_op, this_op, this_is_undef, sloppy, out_exception);
 
     var call_i: usize = 0;
     while (call_i < call_count) : (call_i += 1) {
-        if (call_i > 0) if (checkStepAbort(frame, call_i, out_completed, out_exception)) |st| return st;
+        if (call_i > 0) if (checkStepAbort(frame, call_i, out_completed, out_exception)) |abort_err| return abort_err;
         const base = call_i * argc_per_call;
         var arg_vals: [MAX_CALL_MANY_ARGC]ActiveEngine.Value = undefined;
         for (0..argc_per_call) |ai| {
             arg_vals[ai] = backendValueFromF64(frame.ctx, args_ptr.?[base + ai]);
         }
         const dst = if (call_i + 1 == call_count) out_last else null;
-        const rc = callAndExtractOptionalF64(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, arg_vals[0..argc_per_call], dst, out_exception);
-        if (rc != 0) {
+        callAndExtractOptionalF64(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, arg_vals[0..argc_per_call], dst, out_exception) catch |err| {
             if (out_completed) |c| c.* = call_i;
-            return rc;
-        }
+            return err;
+        };
     }
 
     if (!op_exec.finishOkOrTeardown()) {
         if (out_completed) |c| c.* = call_count;
-        return 4;
+        return error.InstanceNotFound;
     }
     if (out_completed) |c| c.* = call_count;
-    return 0;
 }

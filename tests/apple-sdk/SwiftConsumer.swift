@@ -894,6 +894,15 @@ struct SwiftConsumer {
       let many = try turn.recordCallMany(
         fn, keys: [fnKey, yKey], values: rows, runCount: 3, f64Stride: 2, sloppyThis: true)
       guard many == 11.0 else { fatalError("Swift recordCallMany mismatch: \(many)") }
+      let borrowAb = try turn.evaluate("new Uint8Array([5, 6, 7, 8]).buffer", filename: "ab.js")
+      do {
+        try turn.withBufferBytes(borrowAb) { _ in
+          _ = try engine.arrayBufferNoCopy(Data([5, 6, 7, 8]))
+        }
+        fatalError("arrayBufferNoCopy inside borrow should fail turn admission")
+      } catch let error as JsBayError {
+        guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
+      }
     }
     print("PASS: Swift TurnScope/PropertyKey/bindLocal/recordCallMany")
   }

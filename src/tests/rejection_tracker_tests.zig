@@ -132,7 +132,7 @@ test "error observer: retains rejection handles and reports late handling" {
 
     var log = ErrorLog{};
     const registered = c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -201,7 +201,7 @@ test "error observer: same-turn catch stays quiet and unregister suppresses futu
     defer c_api.jsbay_engine_destroy(id);
     var log = ErrorLog{};
     const registered = c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -219,7 +219,7 @@ test "error observer: timer throw keeps the original object" {
     defer c_api.jsbay_engine_destroy(id);
     var log = ErrorLog{};
     const registered = c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -260,7 +260,7 @@ test "error observer: queueMicrotask throw keeps the original object" {
     defer c_api.jsbay_engine_destroy(id);
     var log = ErrorLog{};
     const registered = c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -296,7 +296,7 @@ test "error observer: synchronous evaluation and interrupted timer stay quiet" {
     defer c_api.jsbay_engine_destroy(id);
     var log = ErrorLog{};
     const registered = c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -369,7 +369,7 @@ test "error observer: interrupted rejection drain stays quiet until its catch ru
     defer c_api.jsbay_engine_destroy(id);
     var log = ErrorLog{};
     const registered = c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -397,7 +397,7 @@ test "error observer: interrupted unhandled rejection is reported after recovery
     defer c_api.jsbay_engine_destroy(id);
     var log = ErrorLog{};
     const registered = c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -425,7 +425,7 @@ test "error observer: interrupt during a batch preserves unreported rejections" 
     defer c_api.jsbay_engine_destroy(id);
     var log = InterruptAfterFirstError{};
     const registered = c_api.jsbay_engine_set_error_observer(id, InterruptAfterFirstError.handler, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
@@ -447,7 +447,7 @@ test "error observer: legacy interrupt does not hide the current typed event" {
     var typed = EventCount{};
     var legacy = LegacyInterruptAfterFirst{};
     const registered = c_api.jsbay_engine_set_error_observer(id, EventCount.handler, &typed);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }

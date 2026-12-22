@@ -359,7 +359,11 @@ test "engine: destroy keeps interrupt state alive until an active evaluation unw
         instance_id: i32,
         done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         fn run(self: *@This()) void {
-            const result = engine.evalScript(self.instance_id, "for (let i = 0; i < 1000000; i++) {}", "<destroy-interrupt-state>");
+            const loop_src = if (comptime backend.isV8Backend(backend.active_backend))
+                "globalThis.__destroy_spin = 0; for (let i = 0; i < 20000000; i++) globalThis.__destroy_spin = i;"
+            else
+                "for (let i = 0; i < 1000000; i++) {}";
+            const result = engine.evalScript(self.instance_id, loop_src, "<destroy-interrupt-state>");
             helpers.freeEvalResult(result);
             self.done.store(true, .seq_cst);
         }
@@ -483,6 +487,8 @@ test "c_api: direct error_throw returns backend-expected result" {
                 if (!qjs_mod.Backend.jsIsNull(pending)) {
                     qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
                 }
+            } else if (comptime backend.isV8Backend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) {
+                try testing.expect(ok);
             } else {
                 // JSC cannot surface the throw without a callback bridge.
                 try testing.expect(!ok);
@@ -944,7 +950,7 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
         &cache_hit,
     );
     try testing.expect(err == null);
-    try testing.expectEqual(@import("build_options").bytecode_cache and backend.isQuickJsApiBackend(backend.active_backend), cache_hit);
+    try testing.expectEqual(@import("build_options").bytecode_cache and (backend.isQuickJsApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend)), cache_hit);
     const warm_value = warm_result orelse return error.ExpectedWarmResult;
     defer c_api.test_only.freeCString(warm_value);
 }
@@ -1529,7 +1535,7 @@ test "c_api: get_memory_usage and run_gc are owner-thread observability hooks" {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => try testing.expect(usage.obj_count > 0 or usage.malloc_size > 0),
         .jsc => {},
-        .escargot, .hermes => {},
+        .escargot, .hermes, .jsvm, .v8 => {},
     }
 }
 
@@ -1566,6 +1572,8 @@ test "c_api: library_backend and capabilities match compile-time backend" {
         .jsc => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.jsc)), tag),
         .escargot => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.escargot)), tag),
         .hermes => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.hermes)), tag),
+        .jsvm => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.jsvm)), tag),
+        .v8 => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.v8)), tag),
     }
 
     try std.testing.expect(!c_api.jsbay_library_capabilities(null));
@@ -1578,14 +1586,14 @@ test "c_api: library_backend and capabilities match compile-time backend" {
     try std.testing.expectEqual(backend.libraryCapabilityFlags(), caps.flags);
 
     const F = c_api.CapabilityFlags;
-    // Interrupt/deadline exist for QJS/JSC mid-script cancel; Escargot/Hermes refuse requestInterrupt so the bit stays clear.
-    if (backend.isSpikeBackend(backend.active_backend)) {
+    // Interrupt/deadline exist for QJS/JSC/V8 mid-script cancel; Escargot/Hermes/JSVM refuse requestInterrupt so the bit stays clear.
+    if (backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         try std.testing.expect((caps.flags & F.interrupt_deadline) == 0);
     } else {
         try std.testing.expect((caps.flags & F.interrupt_deadline) != 0);
     }
-    if (backend.isQuickJsApiBackend(backend.active_backend)) {
-        try std.testing.expect((caps.flags & F.heap_stack_limit) != 0);
+    if (backend.isQuickJsApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend)) {
+        try std.testing.expectEqual(backend.isQuickJsApiBackend(backend.active_backend), (caps.flags & F.heap_stack_limit) != 0);
         try std.testing.expect((caps.flags & F.heap_usage_snapshot) != 0);
         try std.testing.expect((caps.flags & F.explicit_bytecode) != 0);
         if (@import("build_options").bytecode_cache) {
@@ -1596,12 +1604,12 @@ test "c_api: library_backend and capabilities match compile-time backend" {
         try std.testing.expect((caps.flags & F.safari_web_inspector) == 0);
     } else {
         try std.testing.expect((caps.flags & F.heap_stack_limit) == 0);
-        try std.testing.expect((caps.flags & F.heap_usage_snapshot) == 0);
+        try std.testing.expectEqual(backend.active_backend == .jsvm, (caps.flags & F.heap_usage_snapshot) != 0);
         try std.testing.expect((caps.flags & F.explicit_bytecode) == 0);
         try std.testing.expect((caps.flags & F.persistent_bytecode_cache) == 0);
         try std.testing.expectEqual(backend.active_backend == .jsc, (caps.flags & F.safari_web_inspector) != 0);
     }
-    if (backend.active_backend != .jsc and @import("build_options").inspector) {
+    if (backend.active_backend != .jsc and backend.active_backend != .jsvm and @import("build_options").inspector) {
         try std.testing.expect((caps.flags & F.cdp_source_debugger) != 0);
     } else {
         try std.testing.expect((caps.flags & F.cdp_source_debugger) == 0);

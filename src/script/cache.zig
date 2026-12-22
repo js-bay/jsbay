@@ -143,14 +143,16 @@ fn freeEvalResult(res: types.EvalResult) void {
     }
 }
 
+const cache_allocator = std.heap.c_allocator;
+
 pub fn readBytes(path: []const u8) ?[]u8 {
-    return bytecode_cache.read(io.get(), std.heap.c_allocator, path);
+    return bytecode_cache.read(io.get(), cache_allocator, path);
 }
 
 pub fn writeBytes(path: []const u8, bytes: []const u8) void {
-    bytecode_cache.writeAtomically(io.get(), std.heap.c_allocator, path, bytes);
+    bytecode_cache.writeAtomically(io.get(), cache_allocator, path, bytes);
 }
 
 pub fn deleteFile(path: []const u8) void {
-    bytecode_cache.delete(io.get(), std.heap.c_allocator, path);
+    bytecode_cache.delete(io.get(), cache_allocator, path);
 }

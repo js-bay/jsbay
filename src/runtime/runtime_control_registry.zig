@@ -55,6 +55,10 @@ pub const InterruptState = extern struct {
     budget_depth: usize = 0,
     shutdown_deadline_ms: u64 = 0,
     shutdown_phase: ShutdownPhase = .open,
+    /// Execution epoch: even = idle, odd = running.
+    exec_epoch: u64 = 0,
+    /// Monotonic target epoch for user interrupts (via fetchMax).
+    interrupt_target: u64 = 0,
     generation: u64 = 0,
     cooperative: bool = false,
     /// Backend tag used by control-plane calls while holding registry_mutex.
@@ -78,6 +82,8 @@ fn assertTrampolinePrefix(comptime Shadow: type) void {
         "budget_depth",
         "shutdown_deadline_ms",
         "shutdown_phase",
+        "exec_epoch",
+        "interrupt_target",
     };
     inline for (fields) |field| {
         if (@offsetOf(Shadow, field) != @offsetOf(InterruptState, field)) {
@@ -317,7 +323,7 @@ fn installInterruptHandler(inst: *instance_map.EngineInstance, state: *Interrupt
                 const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
                 jsc_mod.jscInstallInterruptHandler(group, jsc_state);
             },
-            .escargot, .hermes => {},
+            .escargot, .hermes, .jsvm, .v8 => {},
         },
         .packed_alt => |a| {
             // Dispatch by the instance backend so non-primary packs get interrupt/time-limit handlers too.
@@ -408,7 +414,7 @@ pub fn deinitForInstanceWithWaitObserver(
                     const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
                     jsc_mod.jscUninstallInterruptHandler(group);
                 },
-                .escargot, .hermes => {},
+                .escargot, .hermes, .jsvm, .v8 => {},
             },
             .packed_alt => |a| {
                 inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
@@ -480,9 +486,9 @@ pub fn hermesDrainAsyncTimeout(instance_id: i32) void {
 
 pub fn supportsMidScriptUserInterruptForBackend(tag: backend.BackendType, jsc_polling_enabled: bool) bool {
     return switch (tag) {
-        .quickjs, .quickjs_ng => true,
+        .quickjs, .quickjs_ng, .v8 => true,
         .jsc => jsc_polling_enabled,
-        .escargot, .hermes => false,
+        .escargot, .hermes, .jsvm => false,
     };
 }
 

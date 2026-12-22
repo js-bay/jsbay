@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1870 1870" width="32" height="32" role="img" aria-label="V8">
+  <title>V8 mark (simplified flat)</title>
+  <!-- Flattened dark-surface derivative of official V8 logo (v8.dev/_img/v8.svg). Google V8 trademark; identification only. -->
+  <path fill="#9aa0a6" d="M1815 319l-160 280-45 80h-108l-138 261-429 779-429-780-137-260H261l-46-80L55 319h460l75 149 244 445 101 183 96-183 240-445 85-149z"/>
+  <path fill="#cbd5e1" d="M1530 589l-43 90h122l6-10 45-80h-130zm-1192 0H210l51 90h121l-44-90z"/>
+  <path fill="#4285f4" d="M1364 940c-23-98-77-182-152-243a340 340 0 1 0-615-229 339 339 0 0 0 61 229 439 439 0 0 0-152 242 437 437 0 0 0-11 100c0 186 116 346 280 410a441 441 0 0 0 160 30 439 439 0 0 0 429-539z"/>
+  <circle cx="935" cy="519" r="145" fill="#f8fafc"/>
+  <circle cx="935" cy="1039" r="165" fill="#f8fafc"/>
+</svg>

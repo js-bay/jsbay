@@ -6,7 +6,7 @@
 
 [![QuickJS and QuickJS-NG compiled Zig line coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjs-bay%2Fjsbay%2Fcoverage-badge%2Fcoverage.json)](https://github.com/js-bay/jsbay/actions/workflows/ci.yml)
 
-JS Bay is a Zig package and typed C ABI for embedding QuickJS-NG, QuickJS, or JavaScriptCore. Choose statically linked backends at build time; multi-engine packs select a backend at instance creation. The C API and platform SDKs share the same instance, value, timer, and callback model.
+JS Bay is a Zig package and typed C ABI for embedding QuickJS-NG, QuickJS, JavaScriptCore, OpenHarmony JSVM, or V8. Choose statically linked backends at build time; multi-engine packs select a backend at instance creation. The C API and platform SDKs share the same instance, value, timer, and callback model.
 
 ### Supported engines
 
@@ -15,6 +15,8 @@ JS Bay is a Zig package and typed C ABI for embedding QuickJS-NG, QuickJS, or Ja
 | QuickJS-NG | [quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs) | [v0.17.0](https://github.com/quickjs-ng/quickjs/releases/tag/v0.17.0) · [`6d46d07`](https://github.com/quickjs-ng/quickjs/tree/6d46d07d04041b40f4f49eaa7fdebe44c314c699) |
 | QuickJS (default) | [bellard/quickjs](https://github.com/bellard/quickjs) | [`e2dc3ebb`](https://github.com/bellard/quickjs/tree/e2dc3ebbd874385fbcd48243acad5c8e98c4d451) |
 | JavaScriptCore | [WebKit / JavaScriptCore](https://developer.apple.com/documentation/javascriptcore) | System framework on Apple targets (`-Dbackend=jsc`) |
+| JSVM | [OpenHarmony JSVM C API](https://gitee.com/openharmony/docs) | System `libjsvm.so` on OpenHarmony targets (`-Dbackend=jsvm`) |
+| V8 | [v8/v8](https://chromium.googlesource.com/v8/v8.git) | Local V8 install prefix (`-Dbackend=v8 -Dv8-install=...`) |
 
 Experimental spikes (not a stable ABI; see [docs/capability.md](docs/capability.md)):
 
@@ -35,7 +37,7 @@ zig build -Dbackend=quickjs_ng
 zig build test -Dbackend=quickjs_ng
 ```
 
-Unconfigured `zig build` defaults to QuickJS. The quick start above selects QuickJS-NG explicitly. Supported backend tags are `quickjs_ng`, `quickjs`, and `jsc`; JavaScriptCore requires an Apple target.
+Unconfigured `zig build` defaults to QuickJS. The quick start above selects QuickJS-NG explicitly. Mainline multi-pack builds (`-Dbackends=`) support `quickjs_ng`, `quickjs`, and `jsc`; JavaScriptCore requires an Apple target. Single-backend targets also include `-Dbackend=jsvm` (requires an OpenHarmony target and `-Dohos-sysroot=...`) and `-Dbackend=v8` (requires `-Dv8-install=...` or `JSBAY_V8_INSTALL`).
 
 The public C header is [`include/jsbay.h`](include/jsbay.h). Create and use each engine on one owner thread, prefer `jsbay_engine_with_turn` or `jsbay_engine_with_local_scope` for scoped local values and host calls, release every owned `jsbay_value_t`, and destroy the engine on that same thread. `jsbay_engine_request_interrupt` and `jsbay_engine_stop_loop` are the ordinary cross-thread controls.
 
@@ -78,9 +80,9 @@ Read [the API contract](docs/api-contract.md) before implementing a binding or c
 
 Start with the [documentation index](docs/readme.md). The most commonly needed guides are [embedding](docs/embedding.md), [runtime limits](docs/runtime-limits.md), [backend selection](docs/embedding.md#backend-selection), and [Inspector setup](docs/inspector.md).
 
-## Experimental backends
+## Experimental and target-specific backends
 
-`-Dbackend=escargot` and `-Dbackend=hermes` are experimental and do not have a stable ABI. Their sources are submodules in `vendor/escargot` and `vendor/hermes`; install prefixes stay local and are gitignored. See [capabilities and build notes](docs/capability.md).
+`-Dbackend=escargot` and `-Dbackend=hermes` are experimental and do not have a stable ABI; their sources are submodules in `vendor/escargot` and `vendor/hermes`, and install prefixes stay local and gitignored. `-Dbackend=jsvm` targets OpenHarmony NDK API 12+ (`-Dohos-sysroot=…`), and `-Dbackend=v8` links an external V8 installation (`-Dv8-install=…` or `JSBAY_V8_INSTALL`). See [capabilities and build notes](docs/capability.md).
 
 ## Performance
 

@@ -92,6 +92,8 @@ pub fn protocolJson() []const u8 {
         .jsc => .jsc,
         .escargot => .escargot,
         .hermes => .hermes,
+        .jsvm => .jsvm,
+        .v8 => .v8,
     };
     return inspector_package.protocolJson(active, @import("build_options").heap_snapshot);
 }

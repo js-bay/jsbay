@@ -129,7 +129,7 @@ test "native bare call receiver is undefined on QuickJS and globalThis on JSC" {
             value.registerFunction(id, null, "probeHas", &receiverPresent);
             try helpers.evalOk(id, "globalThis.mark = 'global'; globalThis.x = { mark: 'obj', probe: probe, probeHas: probeHas };");
             // Not the method object on either backend.
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
+            if (comptime backend.isJscApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend)) {
                 try helpers.expectEvalEquals(id, "probe()", "global");
                 // On JSC, hasReceiver is true when thisObject is non-null, so a bare call still reports a receiver; identity is globalThis.
                 try helpers.expectEvalEquals(id, "probeHas()", "true");

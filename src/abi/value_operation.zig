@@ -143,6 +143,19 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             return tryRunFastScopeOrTurn(id, true, callback, user_data);
         }
 
+        fn mapScopeError(err: @import("local_scope.zig").ScopeError) c_int {
+            return switch (err) {
+                error.Exception => API_EXCEPTION,
+                error.InvalidArgument => API_INVALID_ARGUMENT,
+                error.WrongThread => API_WRONG_THREAD,
+                error.InstanceNotFound => API_INSTANCE_NOT_FOUND,
+                error.StaleValue => API_STALE_VALUE,
+                error.OutOfMemory => API_OUT_OF_MEMORY,
+                error.Unsupported => API_UNSUPPORTED,
+                error.LoopFailed => API_LOOP_FAILED,
+            };
+        }
+
         pub fn tryRunFastScopeOrTurn(
             id: i32,
             comptime as_turn: bool,
@@ -161,7 +174,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                     }
                 }
                 return if (as_turn)
-                    @import("local_scope.zig").runWithTurnFrame(frame.inst, frame.thread_state, frame.ctx, frame.allocator, callback, user_data)
+                    @import("local_scope.zig").runWithTurnFrame(frame.inst, frame.thread_state, frame.ctx, frame.allocator, callback, user_data) catch |err| mapScopeError(err)
                 else
                     @import("local_scope.zig").runWithScopeFrame(frame.inst, frame.thread_state, frame.ctx, frame.allocator, callback, user_data);
             }
@@ -171,7 +184,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 user_data: ?*anyopaque,
                 pub inline fn call(self: @This(), inst: *instance_map.EngineInstance, state: *engine_thread.InstanceThreadState, ctx: ActiveEngine.Context) c_int {
                     return if (as_turn)
-                        @import("local_scope.zig").runAdmittedOuterTurn(inst, state, ctx, inst.allocator, self.callback, self.user_data)
+                        @import("local_scope.zig").runAdmittedOuterTurn(inst, state, ctx, inst.allocator, self.callback, self.user_data) catch |err| mapScopeError(err)
                     else
                         @import("local_scope.zig").runWithScopeFrame(inst, state, ctx, inst.allocator, self.callback, self.user_data);
                 }
@@ -367,7 +380,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             if (findFastFrame(op.id)) |existing| {
                 if (existing.is_packed) return API_UNSUPPORTED;
                 return if (as_turn)
-                    @import("local_scope.zig").runWithTurnFrame(inst, existing.thread_state, op.ctx, op.allocator, callback, user_data)
+                    @import("local_scope.zig").runWithTurnFrame(inst, existing.thread_state, op.ctx, op.allocator, callback, user_data) catch |err| mapScopeError(err)
                 else
                     @import("local_scope.zig").runWithScopeFrame(inst, existing.thread_state, op.ctx, op.allocator, callback, user_data);
             }
@@ -389,7 +402,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             active_access_frame = &frame;
             defer active_access_frame = frame.previous;
             return if (as_turn)
-                @import("local_scope.zig").runWithTurnFrame(inst, thread_state, op.ctx, op.allocator, callback, user_data)
+                @import("local_scope.zig").runWithTurnFrame(inst, thread_state, op.ctx, op.allocator, callback, user_data) catch |err| mapScopeError(err)
             else
                 @import("local_scope.zig").runWithScopeFrame(inst, thread_state, op.ctx, op.allocator, callback, user_data);
         }

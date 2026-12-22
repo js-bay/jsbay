@@ -2229,20 +2229,20 @@ static void JSBayCFReleaseDeallocator(void *userData, void *bytes, size_t len) {
     }
     if (input.length == 0)
         return [self arrayBufferValue:input error:error];
-    NSData *immutable = [input copy];
-    if (!immutable || immutable.length != input.length || !immutable.bytes) {
+    NSMutableData *mutableCopy = [input mutableCopy];
+    if (!mutableCopy || mutableCopy.length != input.length || !mutableCopy.mutableBytes) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
         return nil;
     }
-    const void *bytes = immutable.bytes;
-    const NSUInteger len = immutable.length;
+    void *bytes = mutableCopy.mutableBytes;
+    const NSUInteger len = mutableCopy.length;
     __block JSBayValue *result = nil;
     if (!JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
-            void *retained = (void *)CFBridgingRetain(immutable);
+            void *retained = (void *)CFBridgingRetain(mutableCopy);
             jsbay_local_t v = 0;
             jsbay_status_t s = jsbay_local_new_array_buffer_no_copy(
-                scope, (void *)bytes, len, JSBayCFReleaseDeallocator, retained, &v);
+                scope, bytes, len, JSBayCFReleaseDeallocator, retained, &v);
             result = JSBayTurnRetainValue(self, scope, s, v, 0, outError);
             return result != nil;
         }))

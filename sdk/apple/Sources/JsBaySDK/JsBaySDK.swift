@@ -957,10 +957,10 @@ public final class Engine {
   public func arrayBufferNoCopy(_ input: Data) throws -> Value {
     try requireOpen()
     guard !input.isEmpty else { return try arrayBuffer(input) }
-    let count = input.count
-    guard let fixed = malloc(count) else { throw JsBayError.status(JsBayStatus.outOfMemory) }
-    input.copyBytes(to: fixed.assumingMemoryBound(to: UInt8.self), count: count)
     return try runTurn { scope in
+      let count = input.count
+      guard let fixed = malloc(count) else { throw JsBayError.status(JsBayStatus.outOfMemory) }
+      input.copyBytes(to: fixed.assumingMemoryBound(to: UInt8.self), count: count)
       var local: UInt64 = 0
       let status = jsbay_local_new_array_buffer_no_copy(
         scope,

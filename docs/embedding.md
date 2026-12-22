@@ -2,22 +2,22 @@
 
 ## Backend selection
 
-Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, or `-Dbackend=jsc`. All backends support engine lifecycle, ordinary evaluation, values, host objects, timers, references, finalizers, explicit GC, and the common C ABI.
+Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dbackend=jsvm` (OpenHarmony targets), or `-Dbackend=v8` (local V8 prefix). All backends support engine lifecycle, ordinary evaluation, values, host objects, timers, references, finalizers, explicit GC, and the common C ABI.
 
-`jsbay_library_capabilities` describes the library's primary backend. When a multi-backend artifact creates an instance with `jsbay_engine_create_with_options`, call `jsbay_engine_capabilities` for that instance; primary-only APIs such as bytecode operations and inspectors are not reported for secondary instances.
+`jsbay_library_capabilities` describes the library's primary backend. When a multi-backend artifact creates an instance with `jsbay_engine_create_with_options`, call `jsbay_engine_capabilities` for that instance; primary-only APIs such as bytecode operations and inspectors are not reported for secondary instances. Multi-engine `-Dbackends=` builds combine `quickjs_ng`, `quickjs`, and `jsc`; `jsvm`, `v8`, `escargot`, and `hermes` are single-backend builds (`-Dbackend=`).
 
-| Capability | JSC | QuickJS | QuickJS-NG |
-| --- | --- | --- | --- |
-| Configurable JavaScript stack and heap limit | No public heap or stack limit | Yes | Yes |
-| Heap usage snapshot | No supported engine snapshot | Yes | Yes |
-| Interrupt and execution deadline | Platform-dependent integration | Yes | Yes |
-| ES modules with `ModuleLoader` | Private bridge on supported Apple platforms | Resolve and load callbacks | Resolve and load callbacks |
-| CommonJS bytecode and persistent bytecode cache | Source fallback only | Yes | Yes |
-| CDP source debugging | No | No | Partial support |
-| CDP Runtime and Performance | Partial | Partial | Partial |
-| Safari Web Inspector | JSC only | No | No |
+| Capability | JSC | QuickJS | QuickJS-NG | JSVM | V8 |
+| --- | --- | --- | --- | --- | --- |
+| Configurable JavaScript stack and heap limit | No public heap or stack limit | Yes | Yes | No runtime setter | Create-time `max_heap_size` only |
+| Heap usage snapshot | No supported engine snapshot | Yes | Yes | Yes | Yes |
+| Interrupt and execution deadline | Platform-dependent integration | Yes | Yes | No mid-script interrupt | Yes |
+| ES modules with `ModuleLoader` | Private bridge on supported Apple platforms | Resolve and load callbacks | Resolve and load callbacks | No | Resolve and load callbacks |
+| CommonJS bytecode and persistent bytecode cache | Source fallback only | Yes | Yes | Source fallback only | Yes (`CachedData`) |
+| CDP source debugging | No | No | Partial support | No | Native V8 Inspector |
+| CDP Runtime and Performance | Partial | Partial | Partial | Runtime + Performance | Native Runtime + Profiler; shared Performance |
+| Safari Web Inspector | JSC only | No | No | No | No |
 
-`setMemoryLimit(id, 0)` means unlimited through the common API. QuickJS needs an adapter because its native zero means a zero-byte limit; QuickJS-NG already treats zero as unlimited. Engine limits are not process-memory limits. [Runtime limits](runtime-limits.md) explains the admission and isolation boundaries; [Inspector](inspector.md) describes its optional build switches and protocol limits.
+`setMemoryLimit(id, 0)` means unlimited through the common API. QuickJS needs an adapter because its native zero means a zero-byte limit; QuickJS-NG already treats zero as unlimited. JSVM returns `false` from `setMemoryLimit`; V8 returns `false` from `setMemoryLimit` and accepts create-time `EngineConfig.max_heap_size` (`jsbay_engine_create_with_options`). Engine limits are not process-memory limits. [Runtime limits](runtime-limits.md) explains the admission and isolation boundaries; [Inspector](inspector.md) describes its optional build switches and protocol limits.
 
 ## JavaScriptCore polling on macOS arm64
 
@@ -29,7 +29,7 @@ Before JS Bay creates its first JavaScriptCore context group, `jsbay_library_cap
 
 ## Zig
 
-Import `jsbay`, choose a backend with `-Dbackend=quickjs_ng`, `quickjs`, or `jsc`, then use the typed `jsbay.c_api` namespace. The instance ID is supplied by the host and must be unique while the instance is alive.
+Import `jsbay`, choose a backend with `-Dbackend=quickjs_ng`, `quickjs`, `jsc`, `jsvm` (with `-Dtarget=…-ohos` and `-Dohos-sysroot=…`), or `v8` (with `-Dv8-install=…`), then use the typed `jsbay.c_api` namespace. The instance ID is supplied by the host and must be unique while the instance is alive.
 
 ```zig
 const js = @import("jsbay");

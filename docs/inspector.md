@@ -24,7 +24,7 @@ JS Bay implements a subset of CDP for an embedded JavaScript engine. It has no D
 - Runtime evaluation, function calls, console events, and object inspection support limited parameters. CDP object handles retain engine values until released or the session closes; property behavior differs by backend.
 - QuickJS and QuickJS-NG can wait for Promises while the host keeps driving its event loop. Closing Inspector cancels its waits, not application Promises. JSC does not advertise this capability.
 - Exception events cover observable evaluation and asynchronous boundaries, not a complete engine-wide trace. Locations and stacks can be incomplete.
-- Non-JSC backends expose CDP execution debugging through native location hooks or a native protocol agent. JSC uses Safari Web Inspector. See [Backend domain matrix](#backend-domain-matrix) for the supported domains. Raw bytecode without source identity cannot provide reliable attribution.
+- Non-JSC backends other than OpenHarmony JSVM expose CDP execution debugging through native location hooks (`quickjs`, `quickjs_ng`, `escargot`) or a native protocol agent (`v8` via `v8_inspector`, `hermes`). OpenHarmony JSVM has no source debugger, and JSC uses Safari Web Inspector. See [Backend domain matrix](#backend-domain-matrix) for the supported domains. Raw bytecode without source identity cannot provide reliable attribution.
 - QuickJS-family CPU profiles are interrupt samples from a bounded window. Heap snapshots are a custom bounded graph—see [HeapProfiler](#quickjs-family-heapprofiler) below; do not treat them as Chrome Memory.
 - `Performance.getMetrics` is pull-only. `Timestamp` is monotonic seconds and QuickJS-family heap accounting is not process RSS. After `Performance.enable`, builds with supported thread CPU accounting also report `JSBayExecutionCPUTime`, which measures JavaScript execution attributed to that engine instance; do not treat it as process CPU time. Configuration changes are acknowledged after an ordinary owner turn applies them, so changes requested during a debugger pause wait for execution to resume. Session closure stops measurement at the next owner execution boundary.
 
@@ -52,12 +52,12 @@ Building with `-Dheap-snapshot=false` keeps the public symbols but `takeHeapSnap
 
 Authority for what a running build advertises is `Schema.getDomains` and the support manifest [`libs/inspector/src/protocol-support.json`](../libs/inspector/src/protocol-support.json). Advertised commands can still support only a subset of optional parameters.
 
-| Area | `quickjs` | `quickjs_ng` | `jsc` | `escargot` | `hermes` |
-| --- | --- | --- | --- | --- | --- |
-| CDP `Debugger` | Partial execution support: source breakpoints, pause/resume, stepping, and frame evaluation | Same | Safari Web Inspector; CDP on Simulator through the [host bridge](#jsc-cdp-bridge) | Native location hooks; frame evaluation and stepping | Native CDP agent; frame evaluation and stepping |
-| CDP `Runtime` / `Profiler` / `Performance` | Partial | Partial | Runtime + Performance | Runtime + Performance | Native Runtime + Profiler; shared Performance |
-| CDP `HeapProfiler` | Collection and bounded snapshots | Collection and bounded snapshots | Collection | Collection | Native heap commands in the manifest |
-| Safari Web Inspector | No | No | Supported JSC builds only | No | No |
+| Area | `quickjs` | `quickjs_ng` | `jsc` | `jsvm` | `v8` | `escargot` | `hermes` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CDP `Debugger` | Partial execution support: source breakpoints, pause/resume, stepping, and frame evaluation | Same | Safari Web Inspector; CDP on Simulator through the [host bridge](#jsc-cdp-bridge) | Not supported | Native V8 Inspector; source breakpoints, pause/resume, stepping, and frame evaluation | Native location hooks; frame evaluation and stepping | Native CDP agent; frame evaluation and stepping |
+| CDP `Runtime` / `Profiler` / `Performance` | Partial | Partial | Runtime + Performance | Runtime + Performance | Native Runtime + Profiler; shared Performance | Runtime + Performance | Native Runtime + Profiler; shared Performance |
+| CDP `HeapProfiler` | Collection and bounded snapshots | Collection and bounded snapshots | Collection | Collection | Native heap profiler commands + collection | Collection | Native heap commands in the manifest |
+| Safari Web Inspector | No | No | Supported JSC builds only | No | No | No | No |
 
 `/json/protocol` and `Schema.getDomains` describe each backend's exact advertised surface. Escargot provides line breakpoints and top-frame evaluation; it does not advertise exception-pause or async-stack configuration. Hermes owns its Runtime and Debugger object handles, so frame evaluation and property inspection use the same native session. Hermes heap sampling and snapshots use its native agent rather than the QuickJS-family graph format. Backend availability and SDK packaging remain platform-specific.
 
@@ -69,7 +69,7 @@ QuickJS-family paused-frame evaluation uses snapshots of local and closure bindi
 
 Hermes journals source entries by native script id while debugging is enabled. Each entry is limited to 64 KiB, and the journal retains at most 128 entries and 4 MiB of source. `Debugger.getScriptSource` returns an explicit error for entries that exceed these bounds, unavailable bytecode sources, and dynamic scripts without an unambiguous source entry. Recompiling the same URL preserves each retained script id's own source.
 
-Run `zig build test-cdp -Dbackend=<backend>` to exercise discovery, a source breakpoint, paused-frame evaluation, stepping, resume, and reconnect against a real Inspector process. Escargot and Hermes builds also require their native install prefixes and C++ dependencies. JSC source debugging follows the Safari path.
+Run `zig build test-cdp -Dbackend=<backend>` to exercise discovery, a source breakpoint, paused-frame evaluation, stepping, resume, and reconnect against a real Inspector process. V8, Escargot, and Hermes builds also require their native headers/libraries and C++ dependencies. JSC source debugging follows the Safari path.
 
 Rebuild native prefixes with `scripts/rebuild-escargot-install.sh` or `scripts/rebuild-hermes-install.sh` after changing their bridge sources, debugger patches, or build configuration. The scripts write a source digest into the install prefix; Zig rejects a missing or stale digest before linking. The scripts patch `ESCARGOT_SRC` or `HERMES_SRC` in place, so use a separate source copy when the pinned submodule must remain untouched.
 

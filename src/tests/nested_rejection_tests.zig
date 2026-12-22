@@ -51,7 +51,7 @@ test "rejection: nested drain reports the inner instance" {
 
     var log = ErrorLog{};
     const observer_status = c_api.jsbay_engine_set_error_observer(inner_id, ErrorLog.callback, &log);
-    if (backend.active_backend == .jsc) {
+    if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), observer_status);
         return;
     }

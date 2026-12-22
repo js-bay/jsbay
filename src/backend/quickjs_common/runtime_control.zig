@@ -24,6 +24,8 @@ pub fn create(
             budget_depth: usize = 0,
             shutdown_deadline_ms: u64 = 0,
             shutdown_phase: c_int = 0,
+            exec_epoch: u64 = 0,
+            interrupt_target: u64 = 0,
         };
 
         pub const QjsMemoryUsageSnapshot = struct {

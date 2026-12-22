@@ -60,6 +60,16 @@ pub fn newExternal(
             const fin_c: ?c.ExternalFinalizer = if (finalizer) |f| @ptrCast(f) else null;
             return c.hermes_new_external(ctx, ptr, fin_c);
         },
+        .jsvm => {
+            const c = @import("../backend/jsvm/c_api.zig");
+            const fin_c: ?c.FinalizeFn = if (finalizer) |f| @ptrCast(f) else null;
+            return c.jsvm_new_external(ctx, ptr, fin_c);
+        },
+        .v8 => {
+            const c = @import("../backend/v8/c_api.zig");
+            const fin_c: ?c.ExternalFinalizer = if (finalizer) |f| @ptrCast(f) else null;
+            return c.v8_new_external(ctx, ptr, fin_c);
+        },
     }
 }
 
@@ -82,6 +92,14 @@ pub fn getExternal(instance_id: i32, value: ActiveEngine.Value) ?*anyopaque {
         const ctx = engine.getContext(instance_id) orelse return null;
         const c = @import("../backend/hermes/c_api.zig");
         return c.hermes_get_external(ctx, value);
+    } else if (comptime backend.active_backend == .jsvm) {
+        const ctx = engine.getContext(instance_id) orelse return null;
+        const c = @import("../backend/jsvm/c_api.zig");
+        return c.jsvm_get_external(ctx, value);
+    } else if (comptime backend.active_backend == .v8) {
+        const ctx = engine.getContext(instance_id) orelse return null;
+        const c = @import("../backend/v8/c_api.zig");
+        return c.v8_get_external(ctx, value);
     } else {
         _ = .{ instance_id, value };
         return null;
@@ -106,6 +124,14 @@ pub fn isExternal(instance_id: i32, value: ActiveEngine.Value) bool {
         const ctx = engine.getContext(instance_id) orelse return false;
         const c = @import("../backend/hermes/c_api.zig");
         return c.hermes_is_external(ctx, value);
+    } else if (comptime backend.active_backend == .jsvm) {
+        const ctx = engine.getContext(instance_id) orelse return false;
+        const c = @import("../backend/jsvm/c_api.zig");
+        return c.jsvm_is_external(ctx, value);
+    } else if (comptime backend.active_backend == .v8) {
+        const ctx = engine.getContext(instance_id) orelse return false;
+        const c = @import("../backend/v8/c_api.zig");
+        return c.v8_is_external(ctx, value);
     } else {
         _ = .{ instance_id, value };
         return false;

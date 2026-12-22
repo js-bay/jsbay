@@ -1,6 +1,7 @@
 //! Runtime coverage for execution CPU accounting.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 
 const backend = @import("../backend.zig");
@@ -138,8 +139,9 @@ test "execution CPU runtime: a disabled nested engine suppresses its enabled cal
     const disabled_delta = total(caller) - before_disabled;
     try testing.expectEqual(@as(u64, 0), total(nested));
     try testing.expect(nested.seconds() == null);
-    // direct_cost (eval "0") can be near zero on coarse clocks; CI host-call overhead then exceeds 1ms.
-    if (thread_cpu.isSupported()) try testing.expect(disabled_delta <= direct_cost * 8 + 10 * std.time.ns_per_ms);
+    // Windows GetThreadTimes advances in ~15.625ms ticks, so a single tick crossing adds one quantum.
+    const cross_slack_ns: u64 = if (builtin.os.tag == .windows) 32 * std.time.ns_per_ms else 10 * std.time.ns_per_ms;
+    if (thread_cpu.isSupported()) try testing.expect(disabled_delta <= direct_cost * 8 + cross_slack_ns);
 
     nested.enable();
     defer nested.disable();
@@ -151,7 +153,7 @@ test "execution CPU runtime: a disabled nested engine suppresses its enabled cal
     try testing.expect(enabled.err == null);
     try testing.expect(probe.completed);
     try expectIncreased(before_enabled_nested, total(nested));
-    if (thread_cpu.isSupported()) try testing.expect(total(caller) - before_enabled_caller <= direct_cost * 8 + 10 * std.time.ns_per_ms);
+    if (thread_cpu.isSupported()) try testing.expect(total(caller) - before_enabled_caller <= direct_cost * 8 + cross_slack_ns);
 }
 
 const ReenteredCallerProbe = struct {

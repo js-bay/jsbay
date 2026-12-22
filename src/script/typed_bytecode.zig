@@ -21,8 +21,9 @@ pub fn compile(ctx: ActiveEngine.Context, source: []const u8, filename: []const 
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => compileQuickJs(ctx, source, filename),
         .jsc => .{ .unsupported = true },
-        .escargot => .{ .unsupported = true },
-        .hermes => compileHermes(ctx, source, filename),
+        .escargot, .jsvm => .{ .unsupported = true },
+        .hermes => compileSpike(ctx, source, filename, .hermes),
+        .v8 => compileSpike(ctx, source, filename, .v8),
     };
 }
 
@@ -31,8 +32,9 @@ pub fn run(ctx: ActiveEngine.Context, bytes: []const u8) Result {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => runQuickJs(ctx, bytes),
         .jsc => .{ .unsupported = true },
-        .escargot => .{ .unsupported = true },
-        .hermes => runHermes(ctx, bytes),
+        .escargot, .jsvm => .{ .unsupported = true },
+        .hermes => runSpike(ctx, bytes, .hermes),
+        .v8 => runSpike(ctx, bytes, .v8),
     };
 }
 
@@ -81,8 +83,8 @@ fn runQuickJs(ctx: ActiveEngine.Context, bytes: []const u8) Result {
 }
 
 test "typed bytecode: compile and run preserve live values and throw values" {
-    // True limitation: EscargotPublic and Hermes JSI expose no compile-only bytecode blob API comparable to QuickJS JS_WriteObject / JS_EvalFunction. Keep skipped until an engine-native blob API exists; do not shim via eval.
-    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
+    // True limitation: EscargotPublic and Hermes JSI expose no compile-only bytecode blob API comparable to QuickJS JS_WriteObject / JS_EvalFunction or V8 code cache. Keep skipped; do not shim via eval.
+    if (comptime backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     const testing = std.testing;
     const engine = @import("../engine.zig");
     const id = @import("../tests/test_helpers.zig").nextInstanceId();
@@ -101,7 +103,7 @@ test "typed bytecode: compile and run preserve live values and throw values" {
     };
     try testing.expect(entered_js);
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.isJscApiBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         const unsupported = compile(ctx, "1", "unsupported.js");
         try testing.expect(unsupported.unsupported);
         return;
@@ -179,9 +181,11 @@ test "typed bytecode: compile and run preserve live values and throw values" {
     defer ActiveEngine.freeValue(ctx, syntax_exception);
 }
 
-fn compileHermes(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8) Result {
-    const hermes = @import("../backend/hermes.zig");
-    const out = hermes.hermesCompileBytecode(source, filename);
+fn compileSpike(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8, comptime which: enum { hermes, v8 }) Result {
+    const out = switch (which) {
+        .hermes => @import("../backend/hermes.zig").hermesCompileBytecode(source, filename),
+        .v8 => @import("../backend/v8.zig").v8CompileBytecode(ctx, source, filename),
+    };
     if (out.err) |e| {
         defer if (out.err_is_heap) std.heap.c_allocator.free(@constCast(e));
         // Compile failures are reported as string exceptions on the public ABI.
@@ -189,7 +193,7 @@ fn compileHermes(ctx: ActiveEngine.Context, source: []const u8, filename: []cons
         return .{ .exception = synthesized };
     }
     const raw = out.bytes orelse return .{ .out_of_memory = true };
-    // hermesCompileBytecode returns a malloc buffer; copy into c_allocator so freeBytes matches.
+    // Native compile returns a malloc buffer; copy into c_allocator so freeBytes matches.
     const owned = std.heap.c_allocator.alloc(u8, raw.len) catch {
         std.c.free(raw.ptr);
         return .{ .out_of_memory = true };
@@ -199,10 +203,12 @@ fn compileHermes(ctx: ActiveEngine.Context, source: []const u8, filename: []cons
     return .{ .bytes = owned };
 }
 
-fn runHermes(ctx: ActiveEngine.Context, bytes: []const u8) Result {
+fn runSpike(ctx: ActiveEngine.Context, bytes: []const u8, comptime which: enum { hermes, v8 }) Result {
     if (bytes.len == 0) return .{ .invalid_argument = true };
-    const hermes = @import("../backend/hermes.zig");
-    const out = hermes.hermesRunBytecodeValue(ctx, bytes);
+    const out = switch (which) {
+        .hermes => @import("../backend/hermes.zig").hermesRunBytecodeValue(ctx, bytes),
+        .v8 => @import("../backend/v8.zig").v8RunBytecodeValue(ctx, bytes),
+    };
     if (out.err_text) |e| {
         defer std.heap.c_allocator.free(e);
         if (out.exception) |ex| return .{ .exception = ex };

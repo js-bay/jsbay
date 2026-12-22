@@ -929,6 +929,23 @@ private fun runKotlinDedicatedThreadParityTests() {
                     direct.asDoubleBuffer().put(flat)
                     val manyBuf = scope.recordCallManyNumber(recordFn, g, keys, direct, 3, 2)
                     check(manyBuf == 11.0) { "Kotlin recordCallManyNumber DirectByteBuffer: $manyBuf" }
+                    val addTwoFn = scope.evaluate("(function(a, b) { return a + b; })", "add2.js")
+                    try {
+                        scope.callManyNumber(addTwoFn, g, doubleArrayOf(1.0, 2.0, 3.0), 0)
+                        error("Kotlin callManyNumber rejects non-positive argcPerCall")
+                    } catch (error: JsBayException) {
+                        check(
+                            error.status == Status.INVALID_ARGUMENT,
+                        ) { "Kotlin callManyNumber argc=0 status: ${error.status}" }
+                    }
+                    try {
+                        scope.callManyNumber(addTwoFn, g, doubleArrayOf(1.0, 2.0, 3.0), 2)
+                        error("Kotlin callManyNumber rejects non-divisible array length")
+                    } catch (error: JsBayException) {
+                        check(
+                            error.status == Status.INVALID_ARGUMENT,
+                        ) { "Kotlin callManyNumber odd len status: ${error.status}" }
+                    }
                 }
             }
         }

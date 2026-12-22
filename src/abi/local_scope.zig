@@ -40,6 +40,34 @@ pub fn setAfterArgResolvedHookForTesting(hook: ?*const fn (i32, usize) void) voi
     after_arg_resolved_hook_for_testing = hook;
 }
 
+pub const ScopeError = error{
+    Exception,
+    InvalidArgument,
+    WrongThread,
+    InstanceNotFound,
+    StaleValue,
+    OutOfMemory,
+    Unsupported,
+    LoopFailed,
+};
+
+const FrameError = ScopeError;
+
+pub fn statusToScopeError(status: c_int) ScopeError!void {
+    return switch (status) {
+        0 => {},
+        1 => error.Exception,
+        2 => error.InvalidArgument,
+        3 => error.WrongThread,
+        4 => error.InstanceNotFound,
+        5 => error.StaleValue,
+        6 => error.OutOfMemory,
+        7 => error.Unsupported,
+        8 => error.LoopFailed,
+        else => error.InvalidArgument,
+    };
+}
+
 pub const LocalScopeCallback = *const fn (u64, ?*anyopaque) callconv(.c) c_int;
 pub const LocalCallback = *const fn (u64, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int;
 
@@ -51,17 +79,30 @@ threadlocal var tl_token_end: u64 = 0;
 threadlocal var tl_scope_cur: u64 = 0;
 threadlocal var tl_scope_end: u64 = 0;
 threadlocal var top_local_frame: ?*LocalFrame = null;
+threadlocal var tl_reclaiming_depth: u32 = 0;
+
+fn allocLocalTokenFromCounter(counter: *std.atomic.Value(u64), cur_ref: *u64, end_ref: *u64) ?LocalToken {
+    if (cur_ref.* >= end_ref.*) {
+        var cur = counter.load(.monotonic);
+        while (true) {
+            if (cur > MAX_LOCAL_TOKEN) return null;
+            const next = @min(cur +| TOKEN_BLOCK_SIZE, @as(u64, MAX_LOCAL_TOKEN) + 1);
+            if (counter.cmpxchgWeak(cur, next, .monotonic, .monotonic)) |actual| {
+                cur = actual;
+                continue;
+            }
+            cur_ref.* = cur;
+            end_ref.* = next;
+            break;
+        }
+    }
+    const tok = cur_ref.*;
+    cur_ref.* += 1;
+    return @intCast(tok);
+}
 
 fn allocLocalToken() ?LocalToken {
-    if (tl_token_cur >= tl_token_end) {
-        const raw_start = next_token_block.fetchAdd(TOKEN_BLOCK_SIZE, .monotonic);
-        const mod_start = (raw_start % MAX_LOCAL_TOKEN) + 1;
-        tl_token_cur = mod_start;
-        tl_token_end = @min(mod_start + TOKEN_BLOCK_SIZE, @as(u64, MAX_LOCAL_TOKEN) + 1);
-    }
-    const tok = tl_token_cur;
-    tl_token_cur += 1;
-    return @intCast(tok);
+    return allocLocalTokenFromCounter(&next_token_block, &tl_token_cur, &tl_token_end);
 }
 
 fn allocScopeId() u64 {
@@ -175,7 +216,11 @@ pub const LocalFrame = struct {
             self.clearPendingUtf8();
         }
         self.reclaiming = true;
-        defer self.reclaiming = false;
+        tl_reclaiming_depth += 1;
+        defer {
+            tl_reclaiming_depth -= 1;
+            self.reclaiming = false;
+        }
         while (self.cursor > start) {
             self.cursor -= 1;
             const idx = self.cursor;
@@ -466,19 +511,25 @@ noinline fn findActiveScopeSlow(start: ?*LocalFrame, scope_token: u64) ?*LocalFr
     return null;
 }
 
-inline fn checkScopeOperationalWithFlags(frame: *LocalFrame, out_flags: *u32) c_int {
-    if (host_wake.isNotifying() or frame.reclaiming or engine_thread.isBufferBorrowActive(frame.instance_id)) return 2; // INVALID_ARGUMENT
-    const flags = frame.inst.op_flags.load(.acquire);
-    if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) return 4; // INSTANCE_NOT_FOUND
-    if (frame.inst.loop.hasFailedFast()) return 8; // LOOP_FAILED
-    if (!frame.in_turn and !engine_thread.canUseFastFrame(frame.thread_state)) return 4;
-    out_flags.* = flags;
-    return 0;
+noinline fn hasReclaimingFrameForInstance(instance_id: i32) bool {
+    var cur = top_local_frame;
+    while (cur) |f| : (cur = f.prev) {
+        if (f.reclaiming and f.instance_id == instance_id) return true;
+    }
+    return false;
 }
 
-inline fn checkScopeOperational(frame: *LocalFrame, _: bool) c_int {
-    var unused_flags: u32 = 0;
-    return checkScopeOperationalWithFlags(frame, &unused_flags);
+inline fn checkScopeOperationalWithFlags(frame: *LocalFrame) ScopeError!u32 {
+    if (host_wake.isNotifying() or frame.reclaiming or (tl_reclaiming_depth != 0 and hasReclaimingFrameForInstance(frame.instance_id)) or engine_thread.isBufferBorrowActive(frame.instance_id)) return error.InvalidArgument;
+    const flags = frame.inst.op_flags.load(.acquire);
+    if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) return error.InstanceNotFound;
+    if (frame.inst.loop.hasFailedFast()) return error.LoopFailed;
+    if (!frame.in_turn and !engine_thread.canUseFastFrame(frame.thread_state)) return error.InstanceNotFound;
+    return flags;
+}
+
+inline fn checkScopeOperational(frame: *LocalFrame) ScopeError!void {
+    _ = try checkScopeOperationalWithFlags(frame);
 }
 
 const TurnState = struct {
@@ -487,7 +538,7 @@ const TurnState = struct {
     generation: u64,
     control_state: ?*runtime_control.InterruptState,
     terminated: bool = false,
-    aborted_status: c_int = 0,
+    aborted_err: ?ScopeError = null,
 };
 
 threadlocal var active_turn: ?*TurnState = null;
@@ -530,38 +581,37 @@ fn jscTurnTrampoline(
     return m.jsc.JSValueMakeUndefined(ctx_ref);
 }
 
-fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) c_int {
+fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         _ = m.qjs.JS_ThrowInternalError(frame.ctx, "Execution interrupted");
         const exc = m.qjs.JS_GetException(frame.ctx);
         if (frame.inst.isTeardownPendingAtomic()) {
             ActiveEngine.freeValue(frame.ctx, exc);
-            return 4;
+            return error.InstanceNotFound;
         }
-        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-        return 1;
+        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+        return error.Exception;
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-        const msg = common.jsStringFromSlice("Execution interrupted") orelse return 6;
+        const msg = common.jsStringFromSlice("Execution interrupted") orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(msg);
-        const msg_val = m.jsc.JSValueMakeString(ctx_ref, msg) orelse return 6;
+        const msg_val = m.jsc.JSValueMakeString(ctx_ref, msg) orelse return error.OutOfMemory;
         var args = [_]m.jsc.JSValueRef{msg_val};
         var inner_exc: m.jsc.JSValueRef = null;
         const err_obj = m.jsc.JSObjectMakeError(ctx_ref, 1, &args, &inner_exc);
-        if (frame.inst.isTeardownPendingAtomic()) return 4;
-        const picked: m.jsc.JSValueRef = if (inner_exc != null) inner_exc else if (err_obj != null) @ptrCast(err_obj) else return 6;
-        out_exception.* = captureOwnedBackendResult(frame, picked) orelse return 6;
-        return 1;
+        if (frame.inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
+        const picked: m.jsc.JSValueRef = if (inner_exc != null) inner_exc else if (err_obj != null) @ptrCast(err_obj) else return error.OutOfMemory;
+        out_exception.* = captureOwnedBackendResult(frame, picked) orelse return error.OutOfMemory;
+        return error.Exception;
     }
-    return 7;
+    return error.Unsupported;
 }
 
 pub const OpExecution = struct {
-    const BeginResult = union(enum) { ok: OpExecution, err: c_int };
     const Kind = union(enum) {
         turn: *TurnState,
         standalone: js_scheduler.Execution,
@@ -571,46 +621,46 @@ pub const OpExecution = struct {
     frame: *LocalFrame,
     finished: bool = false,
 
-    inline fn begin(frame: *LocalFrame, out_exception: *u64) BeginResult {
+    inline fn begin(frame: *LocalFrame, out_exception: *u64) ScopeError!OpExecution {
         return beginWithFlags(frame, frame.inst.op_flags.load(.acquire), out_exception);
     }
 
-    pub inline fn beginWithFlags(frame: *LocalFrame, op_flags_snapshot: u32, out_exception: *u64) BeginResult {
+    pub inline fn beginWithFlags(frame: *LocalFrame, op_flags_snapshot: u32, out_exception: *u64) ScopeError!OpExecution {
         if (frame.in_turn) {
-            const ts = frame.turn_state orelse return .{ .err = 4 };
-            if (ts.terminated) return .{ .err = beginTurnTerminatedSlow(frame, ts, out_exception) };
+            const ts = frame.turn_state orelse return error.InstanceNotFound;
+            if (ts.terminated) return beginTurnTerminatedSlow(frame, ts, out_exception);
             if ((op_flags_snapshot & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
                 if (ts.control_state) |ctrl| {
-                    if (runtime_control.shouldAbortFast(ctrl)) return .{ .err = beginTurnAbortedSlow(frame, ts, out_exception) };
+                    if (runtime_control.shouldAbortFast(ctrl)) return beginTurnAbortedSlow(frame, ts, out_exception);
                 }
             }
-            return .{ .ok = .{ .kind = .{ .turn = ts }, .frame = frame } };
+            return .{ .kind = .{ .turn = ts }, .frame = frame };
         }
         return beginStandaloneSlow(frame);
     }
 
-    pub noinline fn beginTurnTerminatedSlow(frame: *LocalFrame, ts: *TurnState, out_exception: *u64) c_int {
-        if (ts.aborted_status == 4 or !runtime_control.canEnterExecution(frame.instance_id)) {
-            ts.aborted_status = 4;
-            return 4;
+    pub noinline fn beginTurnTerminatedSlow(frame: *LocalFrame, ts: *TurnState, out_exception: *u64) ScopeError {
+        if ((ts.aborted_err != null and ts.aborted_err.? == error.InstanceNotFound) or !runtime_control.canEnterExecution(frame.instance_id)) {
+            ts.aborted_err = error.InstanceNotFound;
+            return error.InstanceNotFound;
         }
         return finishInterruptError(frame, out_exception);
     }
 
-    pub noinline fn beginTurnAbortedSlow(frame: *LocalFrame, ts: *TurnState, out_exception: *u64) c_int {
+    pub noinline fn beginTurnAbortedSlow(frame: *LocalFrame, ts: *TurnState, out_exception: *u64) ScopeError {
         ts.terminated = true;
         if (!runtime_control.canEnterExecution(frame.instance_id)) {
-            ts.aborted_status = 4;
-            return 4;
+            ts.aborted_err = error.InstanceNotFound;
+            return error.InstanceNotFound;
         }
-        const exc_status = finishInterruptError(frame, out_exception);
-        ts.aborted_status = exc_status;
-        return exc_status;
+        const exc_err = finishInterruptError(frame, out_exception);
+        ts.aborted_err = exc_err;
+        return exc_err;
     }
 
-    noinline fn beginStandaloneSlow(frame: *LocalFrame) BeginResult {
-        const ex = js_scheduler.beginExecutionFast(frame.inst) orelse return .{ .err = 4 };
-        return .{ .ok = .{ .kind = .{ .standalone = ex }, .frame = frame } };
+    noinline fn beginStandaloneSlow(frame: *LocalFrame) ScopeError!OpExecution {
+        const ex = js_scheduler.beginExecutionFast(frame.inst) orelse return error.InstanceNotFound;
+        return .{ .kind = .{ .standalone = ex }, .frame = frame };
     }
 
     pub inline fn finishOkOrTeardown(self: *OpExecution) bool {
@@ -619,7 +669,7 @@ pub const OpExecution = struct {
                 self.finished = true;
                 if ((self.frame.inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) {
                     ts.terminated = true;
-                    ts.aborted_status = 4;
+                    ts.aborted_err = error.InstanceNotFound;
                     return false;
                 }
                 return true;
@@ -837,7 +887,7 @@ fn finishTypeError(
     op_exec: *OpExecution,
     message: [:0]const u8,
     out_exception: *u64,
-) c_int {
+) ScopeError {
     const type_err = api_backend.typeError(frame.ctx, message);
     const ok = op_exec.finishOkOrTeardown();
     if (!ok) {
@@ -846,18 +896,18 @@ fn finishTypeError(
             .exception => |v| ActiveEngine.freeValue(frame.ctx, v),
             .out_of_memory => {},
         }
-        return 4;
+        return error.InstanceNotFound;
     }
     switch (type_err) {
         .exception => |ev| {
-            out_exception.* = frame.pushBackendOwned(ev, true) orelse return 6;
-            return 1;
+            out_exception.* = frame.pushBackendOwned(ev, true) orelse return error.OutOfMemory;
+            return error.Exception;
         },
         .ok => |v| {
             ActiveEngine.freeValue(frame.ctx, v);
-            return 6;
+            return error.OutOfMemory;
         },
-        .out_of_memory => return 6,
+        .out_of_memory => return error.OutOfMemory,
     }
 }
 
@@ -1098,10 +1148,10 @@ pub fn runWithTurnFrame(
     allocator: std.mem.Allocator,
     callback: LocalScopeCallback,
     user_data: ?*anyopaque,
-) c_int {
+) ScopeError!c_int {
     // Nested turn on the same active instance shares the existing Turn and budget.
     if (currentTurnForInstance(inst)) |existing_turn| {
-        if (existing_turn.terminated) return if (existing_turn.aborted_status != 0) existing_turn.aborted_status else 4;
+        if (existing_turn.terminated) return existing_turn.aborted_err orelse error.InstanceNotFound;
         return runTurnScopeFrame(inst, thread_state, ctx, allocator, existing_turn, callback, user_data);
     }
     return runAdmittedOuterTurn(inst, thread_state, ctx, allocator, callback, user_data);
@@ -1115,8 +1165,8 @@ pub fn runAdmittedOuterTurn(
     allocator: std.mem.Allocator,
     callback: LocalScopeCallback,
     user_data: ?*anyopaque,
-) c_int {
-    var execution = js_scheduler.beginExecutionFast(inst) orelse return 4;
+) ScopeError!c_int {
+    var execution = js_scheduler.beginExecutionFast(inst) orelse return error.InstanceNotFound;
     var exec_closed = false;
     defer if (!exec_closed) execution.end();
 
@@ -1134,7 +1184,7 @@ pub fn runAdmittedOuterTurn(
         const m = @import("../backend/jsc.zig");
         const jsc_val = @import("../backend/jsc/value.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
-        const turn_fn = jsc_val.getOrCreateTurnTrampoline(@ptrCast(ctx), jscTurnTrampoline) orelse return 6;
+        const turn_fn = jsc_val.getOrCreateTurnTrampoline(@ptrCast(ctx), jscTurnTrampoline) orelse return error.OutOfMemory;
         var launch = JscTurnLaunch{
             .inst = inst,
             .thread_state = thread_state,
@@ -1150,9 +1200,9 @@ pub fn runAdmittedOuterTurn(
         var outer_exc: m.jsc.JSValueRef = null;
         _ = m.jsc.JSObjectCallAsFunction(ctx_ref, turn_fn, null, 0, null, &outer_exc);
         if (!launch.entered) {
-            if (inst.isTeardownPendingAtomic()) return 4;
+            if (inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
             turn.terminated = true;
-            return if (outer_exc != null) 1 else 4;
+            return if (outer_exc != null) error.Exception else error.InstanceNotFound;
         }
         if (outer_exc != null) turn.terminated = true;
         break :blk launch.cb_status;
@@ -1168,48 +1218,43 @@ pub fn runAdmittedOuterTurn(
     return cb_status;
 }
 
-pub fn scopeMark(scope: u64, out_mark: *u64) c_int {
+pub fn scopeMark(scope: u64, out_mark: *u64) ScopeError!void {
     out_mark.* = 0;
-    const frame = findActiveScope(scope) orelse return 5; // STALE_VALUE
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     // Encode cursor (low 32) and non-zero scope signature (high 32) into opaque mark.
-    if (frame.cursor > std.math.maxInt(u32)) return 6;
+    if (frame.cursor > std.math.maxInt(u32)) return error.OutOfMemory;
     const raw_sig: u32 = @truncate(frame.scope_id ^ (frame.scope_id >> 32) ^ 0xA5A5_5A5A);
     const sig: u32 = if (raw_sig == 0) 1 else raw_sig;
     out_mark.* = (@as(u64, sig) << 32) | @as(u64, @as(u32, @intCast(frame.cursor)));
-    return 0;
 }
 
-pub fn scopeRewind(scope: u64, mark: u64) c_int {
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+pub fn scopeRewind(scope: u64, mark: u64) ScopeError!void {
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const raw_sig: u32 = @truncate(frame.scope_id ^ (frame.scope_id >> 32) ^ 0xA5A5_5A5A);
     const expected_sig: u32 = if (raw_sig == 0) 1 else raw_sig;
-    if (@as(u32, @truncate(mark >> 32)) != expected_sig or mark == 0) return 2;
+    if (@as(u32, @truncate(mark >> 32)) != expected_sig or mark == 0) return error.InvalidArgument;
     const target_cursor: usize = @intCast(@as(u32, @truncate(mark)));
-    if (target_cursor > frame.cursor or target_cursor < frame.pinned_ceil) return 2;
+    if (target_cursor > frame.cursor or target_cursor < frame.pinned_ceil) return error.InvalidArgument;
     frame.deinitSlotsFrom(target_cursor);
-    return 0;
 }
 
-pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) c_int {
+pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) ScopeError!void {
     out_escaped.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
-    const parent = frame.prev orelse return 2;
-    if (parent.reclaiming) return 2;
-    if (parent.instance_id != frame.instance_id or parent.engine_generation != frame.engine_generation) return 2;
-    if (val == 0) return 5;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    const parent = frame.prev orelse return error.InvalidArgument;
+    if (parent.reclaiming) return error.InvalidArgument;
+    if (parent.instance_id != frame.instance_id or parent.engine_generation != frame.engine_generation) return error.InvalidArgument;
+    if (val == 0) return error.StaleValue;
     if (decodeLocalSlot(val)) |decoded| {
-        const found = frame.resolveSlot(decoded) orelse return 5;
+        const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         const type_flags = found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF);
         if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
             const duped = ActiveEngine.dupValue(parent.ctx, found.val);
-            out_escaped.* = parent.pushBackendWithFlags(duped, FLAG_OWNED | type_flags) orelse return 6;
-            return 0;
+            out_escaped.* = parent.pushBackendWithFlags(duped, FLAG_OWNED | type_flags) orelse return error.OutOfMemory;
+            return;
         }
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
@@ -1218,225 +1263,203 @@ pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) c_int {
                 _ = m.jsc.JSStringRetain(js_str);
                 out_escaped.* = parent.pushBackendWithFlags(found.val, FLAG_JSC_STRING_REF) orelse {
                     m.jsc.JSStringRelease(js_str);
-                    return 6;
+                    return error.OutOfMemory;
                 };
-                return 0;
+                return;
             }
-            out_escaped.* = parent.pushBackendWithFlags(found.val, type_flags) orelse return 6;
-            return 0;
+            out_escaped.* = parent.pushBackendWithFlags(found.val, type_flags) orelse return error.OutOfMemory;
+            return;
         }
-        return 7;
+        return error.Unsupported;
     }
     const hv = HyperValue{ .raw = val };
-    if (!hv.isPrimitive()) return 5;
+    if (!hv.isPrimitive()) return error.StaleValue;
     out_escaped.* = val;
-    return 0;
 }
 
-pub fn localImport(scope: u64, value_handle: u64, out_local: *u64) c_int {
+pub fn localImport(scope: u64, value_handle: u64, out_local: *u64) ScopeError!void {
     out_local.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localImportWithFrame(frame, value_handle, out_local);
 }
 
-inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_local: *u64) c_int {
+inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_local: *u64) ScopeError!void {
     out_local.* = 0;
     const hv = HyperValue{ .raw = value_handle };
-    if (hv.isEmpty()) return 5;
+    if (hv.isEmpty()) return error.StaleValue;
     if (hv.isPrimitive()) {
         out_local.* = value_handle;
-        return 0;
+        return;
     }
-    const shard = frame.shard orelse api_value.shardForInstance(frame.instance_id) orelse return 5;
-    const sv = api_value.readSlotValueInShard(shard, value_handle) orelse return 5;
+    const shard = frame.shard orelse api_value.shardForInstance(frame.instance_id) orelse return error.StaleValue;
+    const sv = api_value.readSlotValueInShard(shard, value_handle) orelse return error.StaleValue;
     switch (sv) {
-        .undefined => {
-            out_local.* = hyper_value.VAL_UNDEFINED.raw;
-            return 0;
-        },
-        .null_value => {
-            out_local.* = hyper_value.VAL_NULL.raw;
-            return 0;
-        },
-        .boolean => |b| {
-            out_local.* = HyperValue.fromBool(b).raw;
-            return 0;
-        },
-        .number => |n| {
-            out_local.* = HyperValue.fromFloat(n).raw;
-            return 0;
-        },
+        .undefined => out_local.* = hyper_value.VAL_UNDEFINED.raw,
+        .null_value => out_local.* = hyper_value.VAL_NULL.raw,
+        .boolean => |b| out_local.* = HyperValue.fromBool(b).raw,
+        .number => |n| out_local.* = HyperValue.fromFloat(n).raw,
         .backend => |bv| {
             if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-                out_local.* = boxQjsValue(frame, bv, false) orelse return 6;
-                return 0;
+                out_local.* = boxQjsValue(frame, bv, false) orelse return error.OutOfMemory;
+                return;
             }
             if (comptime backend.isJscApiBackend(backend.active_backend)) {
-                out_local.* = boxJscValue(frame, bv) orelse return 6;
-                return 0;
+                out_local.* = boxJscValue(frame, bv) orelse return error.OutOfMemory;
+                return;
             }
-            return 7;
+            return error.Unsupported;
         },
     }
 }
 
-pub fn localRetain(scope: u64, local_val: u64, out_value: *u64) c_int {
+pub fn localRetain(scope: u64, local_val: u64, out_value: *u64) ScopeError!void {
     out_value.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localRetainWithFrame(frame, local_val, out_value);
 }
 
-inline fn localRetainWithFrame(frame: *LocalFrame, local_val: u64, out_value: *u64) c_int {
+inline fn localRetainWithFrame(frame: *LocalFrame, local_val: u64, out_value: *u64) ScopeError!void {
     out_value.* = 0;
-    const shard = frame.shard orelse api_value.shardForInstance(frame.instance_id) orelse return 5;
-    if (local_val == 0) return 5;
+    const shard = frame.shard orelse api_value.shardForInstance(frame.instance_id) orelse return error.StaleValue;
+    if (local_val == 0) return error.StaleValue;
     if (decodeLocalSlot(local_val)) |decoded| {
-        const found = frame.resolveSlot(decoded) orelse return 5;
+        const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         var val = found.val;
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
-                val = promoteJscStringSlot(found.owner_frame, found.slot_idx, val) orelse return 6;
+                val = promoteJscStringSlot(found.owner_frame, found.slot_idx, val) orelse return error.OutOfMemory;
             }
         }
         const duped = ActiveEngine.dupValue(frame.ctx, val);
         out_value.* = api_value.putOwnedOnShard(shard, duped) orelse {
             ActiveEngine.freeValue(frame.ctx, duped);
-            return 6;
+            return error.OutOfMemory;
         };
-        return 0;
+        return;
     }
     const hv = HyperValue{ .raw = local_val };
-    if (!hv.isPrimitive()) return 5;
+    if (!hv.isPrimitive()) return error.StaleValue;
     if (hv.isUndefined()) {
-        out_value.* = api_value.putScalarOnShard(shard, .undefined) orelse return 6;
-        return 0;
+        out_value.* = api_value.putScalarOnShard(shard, .undefined) orelse return error.OutOfMemory;
+        return;
     }
     if (hv.isNull()) {
-        out_value.* = api_value.putScalarOnShard(shard, .null_value) orelse return 6;
-        return 0;
+        out_value.* = api_value.putScalarOnShard(shard, .null_value) orelse return error.OutOfMemory;
+        return;
     }
     if (hv.isBool()) {
-        out_value.* = api_value.putScalarOnShard(shard, .{ .boolean = hv.asBool() }) orelse return 6;
-        return 0;
+        out_value.* = api_value.putScalarOnShard(shard, .{ .boolean = hv.asBool() }) orelse return error.OutOfMemory;
+        return;
     }
     if (hv.isInt32()) {
-        out_value.* = api_value.putScalarOnShard(shard, .{ .number = @floatFromInt(hv.asInt32()) }) orelse return 6;
-        return 0;
+        out_value.* = api_value.putScalarOnShard(shard, .{ .number = @floatFromInt(hv.asInt32()) }) orelse return error.OutOfMemory;
+        return;
     }
     if (hv.isDouble()) {
-        out_value.* = api_value.putScalarOnShard(shard, .{ .number = hv.asFloat() }) orelse return 6;
-        return 0;
+        out_value.* = api_value.putScalarOnShard(shard, .{ .number = hv.asFloat() }) orelse return error.OutOfMemory;
+        return;
     }
     if (hv.isSso()) {
         var sso_buf: [6]u8 = undefined;
-        const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return 5;
+        const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return error.StaleValue;
         const str_val = switch (api_backend.newString(frame.ctx, slice)) {
             .ok => |v| v,
-            else => return 6,
+            else => return error.OutOfMemory,
         };
         out_value.* = api_value.putOwnedOnShard(shard, str_val) orelse {
             ActiveEngine.freeValue(frame.ctx, str_val);
-            return 6;
+            return error.OutOfMemory;
         };
-        return 0;
+        return;
     }
-    return 5;
+    return error.StaleValue;
 }
 
-pub fn localGlobal(scope: u64, out_global: *u64) c_int {
+pub fn localGlobal(scope: u64, out_global: *u64) ScopeError!void {
     out_global.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localGlobalWithFrame(frame, out_global);
 }
 
-inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) c_int {
+inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) ScopeError!void {
     out_global.* = 0;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const g = ActiveEngine.getGlobalObject(frame.ctx);
-        out_global.* = frame.pushBackendWithFlags(g, FLAG_OWNED | FLAG_IS_OBJ) orelse return 6;
-        return 0;
+        out_global.* = frame.pushBackendWithFlags(g, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory;
+        return;
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
         const m = @import("../backend/jsc.zig");
         const g = m.jsc.JSContextGetGlobalObject(@ptrCast(frame.ctx));
-        out_global.* = frame.pushBackendWithFlags(g, FLAG_IS_OBJ) orelse return 6;
-        return 0;
+        out_global.* = frame.pushBackendWithFlags(g, FLAG_IS_OBJ) orelse return error.OutOfMemory;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localNewObject(scope: u64, out_obj: *u64) c_int {
+pub fn localNewObject(scope: u64, out_obj: *u64) ScopeError!void {
     out_obj.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localNewObjectWithFrame(frame, out_obj);
 }
 
-inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) c_int {
+inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeError!void {
     out_obj.* = 0;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        return switch (api_backend.newObject(frame.ctx)) {
-            .ok => |v| blk: {
-                out_obj.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse break :blk 6;
-                break :blk 0;
-            },
-            .exception => |e| blk: {
+        switch (api_backend.newObject(frame.ctx)) {
+            .ok => |v| out_obj.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
+            .exception => |e| {
                 ActiveEngine.freeValue(frame.ctx, e);
-                break :blk 6;
+                return error.OutOfMemory;
             },
-            .out_of_memory => 6,
-        };
+            .out_of_memory => return error.OutOfMemory,
+        }
+        return;
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        if (api_backend.consumeConstructorFault()) return 6;
+        if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
-        const obj = m.jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return 6;
-        out_obj.* = frame.pushBackendWithFlags(obj, FLAG_IS_OBJ) orelse return 6;
-        return 0;
+        const obj = m.jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
+        out_obj.* = frame.pushBackendWithFlags(obj, FLAG_IS_OBJ) orelse return error.OutOfMemory;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localNewArray(scope: u64, out_arr: *u64) c_int {
+pub fn localNewArray(scope: u64, out_arr: *u64) ScopeError!void {
     out_arr.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localNewArrayWithFrame(frame, out_arr);
 }
 
-inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) c_int {
+inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeError!void {
     out_arr.* = 0;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        return switch (api_backend.newArray(frame.ctx, 0)) {
-            .ok => |v| blk: {
-                out_arr.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse break :blk 6;
-                break :blk 0;
-            },
-            .exception => |e| blk: {
+        switch (api_backend.newArray(frame.ctx, 0)) {
+            .ok => |v| out_arr.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
+            .exception => |e| {
                 ActiveEngine.freeValue(frame.ctx, e);
-                break :blk 6;
+                return error.OutOfMemory;
             },
-            .out_of_memory => 6,
-        };
+            .out_of_memory => return error.OutOfMemory,
+        }
+        return;
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        if (api_backend.consumeConstructorFault()) return 6;
+        if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         var exc: m.jsc.JSValueRef = null;
-        const arr = m.jsc.JSObjectMakeArray(@ptrCast(frame.ctx), 0, null, &exc) orelse return 6;
-        if (exc != null) return 6;
-        out_arr.* = frame.pushBackendWithFlags(arr, FLAG_IS_OBJ) orelse return 6;
-        return 0;
+        const arr = m.jsc.JSObjectMakeArray(@ptrCast(frame.ctx), 0, null, &exc) orelse return error.OutOfMemory;
+        if (exc != null) return error.OutOfMemory;
+        out_arr.* = frame.pushBackendWithFlags(arr, FLAG_IS_OBJ) orelse return error.OutOfMemory;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
 inline fn isAsciiSliceFast(bytes: []const u8) bool {
@@ -1454,66 +1477,62 @@ inline fn isAsciiSliceFast(bytes: []const u8) bool {
     return tail < 0x80;
 }
 
-pub fn localNewString(scope: u64, input: []const u8, out_local: *u64) c_int {
+pub fn localNewString(scope: u64, input: []const u8, out_local: *u64) ScopeError!void {
     out_local.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localNewStringWithFrame(frame, input, out_local);
 }
 
-inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_local: *u64) c_int {
+inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_local: *u64) ScopeError!void {
     out_local.* = 0;
     if (input.len <= 6) {
         // Inline UTF-8 SSO validates and encodes <=6 bytes directly without entering any frame or backend VM.
-        const sso = HyperValue.fromSso(input) orelse return 2;
+        const sso = HyperValue.fromSso(input) orelse return error.InvalidArgument;
         out_local.* = sso.raw;
-        return 0;
+        return;
     }
     const is_ascii = isAsciiSliceFast(input);
-    if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return 2;
+    if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const res = if (is_ascii) api_backend.newAsciiString(frame.ctx, input) else api_backend.newString(frame.ctx, input);
-        return switch (res) {
-            .ok => |v| blk: {
-                out_local.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_STR) orelse break :blk 6;
-                break :blk 0;
-            },
-            .exception => |e| blk: {
+        switch (res) {
+            .ok => |v| out_local.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_STR) orelse return error.OutOfMemory,
+            .exception => |e| {
                 ActiveEngine.freeValue(frame.ctx, e);
-                break :blk 6;
+                return error.OutOfMemory;
             },
-            .out_of_memory => 6,
-        };
+            .out_of_memory => return error.OutOfMemory,
+        }
+        return;
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        if (api_backend.consumeConstructorFault()) return 6;
+        if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
         const common = @import("../backend/jsc/common.zig");
-        const js_str = common.jsStringFromSlice(input) orelse return 6;
+        const js_str = common.jsStringFromSlice(input) orelse return error.OutOfMemory;
         out_local.* = frame.pushBackendWithFlags(@ptrFromInt(@intFromPtr(js_str)), FLAG_JSC_STRING_REF) orelse {
             @import("../backend/jsc.zig").jsc.JSStringRelease(js_str);
-            return 6;
+            return error.OutOfMemory;
         };
-        return 0;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localType(scope: u64, local_val: u64, out_kind: *c_int) c_int {
+pub fn localType(scope: u64, local_val: u64, out_kind: *c_int) ScopeError!void {
     out_kind.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
-    if (local_val == 0) return 5;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    if (local_val == 0) return error.StaleValue;
     if (decodeLocalSlot(local_val)) |decoded| {
-        const found = frame.resolveSlot(decoded) orelse return 5;
+        const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         const bv = found.val;
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             const m = @import("../backend/jsc.zig");
             const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
                 out_kind.* = 4;
-                return 0;
+                return;
             }
             const t = if ((found.flags & FLAG_IS_OBJ) != 0) m.jsc.kJSTypeObject else if ((found.flags & FLAG_IS_STR) != 0) m.jsc.kJSTypeString else m.jsc.JSValueGetType(ctx_ref, bv);
             out_kind.* = switch (t) {
@@ -1527,13 +1546,13 @@ pub fn localType(scope: u64, local_val: u64, out_kind: *c_int) c_int {
                 m.jsc.kJSTypeBigInt => 9,
                 else => 5,
             };
-            return 0;
+            return;
         }
         out_kind.* = if (ActiveEngine.isUndefined(frame.ctx, bv)) 0 else if (ActiveEngine.isNull(frame.ctx, bv)) 1 else if (ActiveEngine.isBool(frame.ctx, bv)) 2 else if (ActiveEngine.isNumber(frame.ctx, bv)) 3 else if (ActiveEngine.isString(frame.ctx, bv)) 4 else if (ActiveEngine.isArray(frame.ctx, bv)) 6 else if (ActiveEngine.isFunction(frame.ctx, bv)) 7 else if (ActiveEngine.isSymbol(frame.ctx, bv)) 8 else if (ActiveEngine.isBigInt(frame.ctx, bv)) 9 else 5;
-        return 0;
+        return;
     }
     const hv = HyperValue{ .raw = local_val };
-    if (!hv.isPrimitive()) return 5;
+    if (!hv.isPrimitive()) return error.StaleValue;
     if (hv.isUndefined()) {
         out_kind.* = 0;
     } else if (hv.isNull()) {
@@ -1544,90 +1563,84 @@ pub fn localType(scope: u64, local_val: u64, out_kind: *c_int) c_int {
         out_kind.* = 3;
     } else if (hv.isSso()) {
         var sso_buf: [6]u8 = undefined;
-        if (sso_api.copyValidatedSso(hv, &sso_buf) == null) return 5;
+        if (sso_api.copyValidatedSso(hv, &sso_buf) == null) return error.StaleValue;
         out_kind.* = 4;
-    } else return 5;
-    return 0;
+    } else return error.StaleValue;
 }
 
-pub fn localToBool(scope: u64, local_val: u64, out_flag: *bool) c_int {
+pub fn localToBool(scope: u64, local_val: u64, out_flag: *bool) ScopeError!void {
     out_flag.* = false;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localToBoolWithFrame(frame, local_val, out_flag);
 }
 
-inline fn localToBoolWithFrame(frame: *LocalFrame, local_val: u64, out_flag: *bool) c_int {
+inline fn localToBoolWithFrame(frame: *LocalFrame, local_val: u64, out_flag: *bool) ScopeError!void {
     out_flag.* = false;
-    if (local_val == 0) return 5;
+    if (local_val == 0) return error.StaleValue;
     if (decodeLocalSlot(local_val)) |decoded| {
-        const found = frame.resolveSlot(decoded) orelse return 5;
-        if ((found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF)) != 0) return 2;
-        if (!ActiveEngine.isBool(frame.ctx, found.val)) return 2;
-        out_flag.* = ActiveEngine.toBool(frame.ctx, found.val) orelse return 2;
-        return 0;
+        const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
+        if ((found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF)) != 0) return error.InvalidArgument;
+        if (!ActiveEngine.isBool(frame.ctx, found.val)) return error.InvalidArgument;
+        out_flag.* = ActiveEngine.toBool(frame.ctx, found.val) orelse return error.InvalidArgument;
+        return;
     }
     const hv = HyperValue{ .raw = local_val };
-    if (!hv.isPrimitive()) return 5;
-    if (!hv.isBool()) return 2;
+    if (!hv.isPrimitive()) return error.StaleValue;
+    if (!hv.isBool()) return error.InvalidArgument;
     out_flag.* = hv.asBool();
-    return 0;
 }
 
-pub fn localToNumber(scope: u64, local_val: u64, out_num: *f64) c_int {
+pub fn localToNumber(scope: u64, local_val: u64, out_num: *f64) ScopeError!void {
     out_num.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localToNumberWithFrame(frame, local_val, out_num);
 }
 
-inline fn localToNumberWithFrame(frame: *LocalFrame, local_val: u64, out_num: *f64) c_int {
+inline fn localToNumberWithFrame(frame: *LocalFrame, local_val: u64, out_num: *f64) ScopeError!void {
     out_num.* = 0;
-    if (local_val == 0) return 5;
+    if (local_val == 0) return error.StaleValue;
     if (decodeLocalSlot(local_val)) |decoded| {
-        const found = frame.resolveSlot(decoded) orelse return 5;
-        if ((found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF)) != 0) return 2;
-        if (!ActiveEngine.isNumber(frame.ctx, found.val)) return 2;
-        out_num.* = ActiveEngine.toFloat64(frame.ctx, found.val) orelse return 2;
-        return 0;
+        const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
+        if ((found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF)) != 0) return error.InvalidArgument;
+        if (!ActiveEngine.isNumber(frame.ctx, found.val)) return error.InvalidArgument;
+        out_num.* = ActiveEngine.toFloat64(frame.ctx, found.val) orelse return error.InvalidArgument;
+        return;
     }
     const hv = HyperValue{ .raw = local_val };
-    if (!hv.isPrimitive()) return 5;
-    if (!hv.isNumber()) return 2;
+    if (!hv.isPrimitive()) return error.StaleValue;
+    if (!hv.isNumber()) return error.InvalidArgument;
     out_num.* = hv.asFloat();
-    return 0;
 }
 
-pub fn localToUtf8Into(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+pub fn localToUtf8Into(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localToUtf8IntoWithFrame(frame, local_val, dst, capacity, out_len, out_exception);
 }
 
-inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
-    if (local_val == 0) return 5;
+    if (local_val == 0) return error.StaleValue;
     const hv = HyperValue{ .raw = local_val };
     if (hv.isSso()) {
         var sso_buf: [6]u8 = undefined;
-        const bytes = sso_api.copyValidatedSso(hv, &sso_buf) orelse return 5;
+        const bytes = sso_api.copyValidatedSso(hv, &sso_buf) orelse return error.StaleValue;
         out_len.* = bytes.len;
-        const out_ptr = dst orelse return 2;
-        if (capacity < bytes.len) return 2;
+        const out_ptr = dst orelse return error.InvalidArgument;
+        if (capacity < bytes.len) return error.InvalidArgument;
         if (bytes.len > 0) @memcpy(out_ptr[0..bytes.len], bytes);
-        return 0;
+        return;
     }
 
     const op = switch (resolveLocalOperandUtf8Pinned(frame, local_val)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, op);
 
@@ -1638,11 +1651,11 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
                     if (cached.len > 0) @memcpy(out_ptr[0..cached.len], cached);
                     out_len.* = cached.len;
                     frame.clearPendingUtf8();
-                    return 0;
+                    return;
                 }
             }
             out_len.* = cached.len;
-            return 2;
+            return error.InvalidArgument;
         }
         frame.clearPendingUtf8();
     }
@@ -1652,12 +1665,9 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
         const is_str = op.is_str or ActiveEngine.isString(frame.ctx, op.val);
         if (is_str) {
             const rc = m.c_api.jsbay_qjs_copy_utf8_into(op.val, dst, capacity, out_len);
-            if (rc >= 0) return rc;
+            if (rc >= 0) return statusToScopeError(rc);
         }
-        var op_exec: ?OpExecution = if (!is_str) switch (OpExecution.begin(frame, out_exception)) {
-            .ok => |v| v,
-            .err => |st| return st,
-        } else null;
+        var op_exec: ?OpExecution = if (!is_str) try OpExecution.begin(frame, out_exception) else null;
         defer if (op_exec) |*ox| ox.abortEarly();
         const str_val = if (is_str) op.val else m.qjs.JS_ToString(frame.ctx, op.val);
         if (m.c_api.jsIsException(str_val)) {
@@ -1666,43 +1676,43 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
             if (op_exec) |*ox| {
                 if (!ox.finishOkOrTeardown()) {
                     ActiveEngine.freeValue(frame.ctx, exc);
-                    return 4;
+                    return error.InstanceNotFound;
                 }
             } else if (frame.inst.isTeardownPendingAtomic()) {
                 ActiveEngine.freeValue(frame.ctx, exc);
-                return 4;
+                return error.InstanceNotFound;
             }
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
         defer if (!is_str) m.c_api.jsbay_qjs_JS_FreeValue(frame.ctx, str_val);
         if (op_exec) |*ox| {
-            if (!ox.finishOkOrTeardown()) return 4;
-        } else if (frame.inst.isTeardownPendingAtomic()) return 4;
+            if (!ox.finishOkOrTeardown()) return error.InstanceNotFound;
+        } else if (frame.inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
         var len: usize = 0;
         const cstr = m.qjs.JS_ToCStringLen(frame.ctx, &len, str_val) orelse {
             const exc = m.qjs.JS_GetException(frame.ctx);
             ActiveEngine.freeValue(frame.ctx, exc);
-            return 6;
+            return error.OutOfMemory;
         };
         defer m.qjs.JS_FreeCString(frame.ctx, cstr);
         return switch (api_backend.copyValidatedUtf8(dst, capacity, out_len, cstr[0..len])) {
-            .ok => 0,
-            .buffer_too_small => blk: {
+            .ok => {},
+            .buffer_too_small => {
                 if (!is_str and out_len.* > 0) {
-                    const cached = frame.allocator.alloc(u8, out_len.*) catch return 6;
+                    const cached = frame.allocator.alloc(u8, out_len.*) catch return error.OutOfMemory;
                     var cached_len: usize = 0;
                     if (api_backend.copyValidatedUtf8(cached.ptr, cached.len, &cached_len, cstr[0..len]) != .ok) {
                         frame.allocator.free(cached);
-                        break :blk 2;
+                        return error.InvalidArgument;
                     }
                     frame.pending_utf8_local = local_val;
                     frame.pending_utf8_bytes = cached[0..cached_len];
                     frame.has_cleanup = true;
                 }
-                break :blk 2;
+                return error.InvalidArgument;
             },
-            .invalid_argument => 2,
+            .invalid_argument => error.InvalidArgument,
         };
     }
 
@@ -1711,46 +1721,43 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
         const common = @import("../backend/jsc/common.zig");
         if (op.is_jsc_string_ref) {
             const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(op.val));
-            if (common.jsStringToUtf8Into(js_str, dst, capacity, out_len)) return 0;
-            return 2;
+            if (common.jsStringToUtf8Into(js_str, dst, capacity, out_len)) return;
+            return error.InvalidArgument;
         }
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         const is_str = op.is_str or (m.jsc.JSValueGetType(ctx_ref, op.val) == m.jsc.kJSTypeString);
-        var op_exec: ?OpExecution = if (!is_str) switch (OpExecution.begin(frame, out_exception)) {
-            .ok => |v| v,
-            .err => |st| return st,
-        } else null;
+        var op_exec: ?OpExecution = if (!is_str) try OpExecution.begin(frame, out_exception) else null;
         defer if (op_exec) |*ox| ox.abortEarly();
         var exc: m.jsc.JSValueRef = null;
         const js_str = m.jsc.JSValueToStringCopy(ctx_ref, op.val, &exc);
         if (exc != null) {
             if (op_exec) |*ox| {
                 ox.noteException();
-                if (!ox.finishOkOrTeardown()) return 4;
-            } else if (frame.inst.isTeardownPendingAtomic()) return 4;
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+                if (!ox.finishOkOrTeardown()) return error.InstanceNotFound;
+            } else if (frame.inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        const text = js_str orelse return 6;
+        const text = js_str orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(text);
         if (op_exec) |*ox| {
-            if (!ox.finishOkOrTeardown()) return 4;
-        } else if (frame.inst.isTeardownPendingAtomic()) return 4;
-        if (common.jsStringToUtf8Into(text, dst, capacity, out_len)) return 0;
+            if (!ox.finishOkOrTeardown()) return error.InstanceNotFound;
+        } else if (frame.inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
+        if (common.jsStringToUtf8Into(text, dst, capacity, out_len)) return;
         if (!is_str and out_len.* > 0 and (dst == null or capacity < out_len.*)) {
-            const cached = frame.allocator.alloc(u8, out_len.*) catch return 6;
+            const cached = frame.allocator.alloc(u8, out_len.*) catch return error.OutOfMemory;
             var cached_len: usize = 0;
             if (!common.jsStringToUtf8Into(text, cached.ptr, cached.len, &cached_len)) {
                 frame.allocator.free(cached);
-                return 2;
+                return error.InvalidArgument;
             }
             frame.pending_utf8_local = local_val;
             frame.pending_utf8_bytes = cached[0..cached_len];
             frame.has_cleanup = true;
         }
-        return 2;
+        return error.InvalidArgument;
     }
-    return 7;
+    return error.Unsupported;
 }
 
 fn jscCoerceObject(
@@ -1758,51 +1765,46 @@ fn jscCoerceObject(
     op_exec: *OpExecution,
     val: ActiveEngine.Value,
     out_exception: *u64,
-) union(enum) { ok: @import("../backend/jsc.zig").jsc.JSObjectRef, status: c_int } {
+) ScopeError!@import("../backend/jsc.zig").jsc.JSObjectRef {
     const m = @import("../backend/jsc.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
     var exc: m.jsc.JSValueRef = null;
     const coerced = m.jsc.JSValueToObject(ctx_ref, val, &exc);
     if (exc != null) {
         op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return .{ .status = 4 };
-        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return .{ .status = 6 };
-        return .{ .status = 1 };
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
+        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+        return error.Exception;
     }
     if (coerced == null) {
         op_exec.abortEarly();
-        return .{ .status = 6 };
+        return error.OutOfMemory;
     }
-    return .{ .ok = coerced };
+    return coerced;
 }
 
-pub fn localGetKey(scope: u64, object_local: u64, key_handle: u64, out_value: *u64, out_exception: *u64) c_int {
+pub fn localGetKey(scope: u64, object_local: u64, key_handle: u64, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    const op_flags = try checkScopeOperationalWithFlags(frame);
     return localGetKeyWithFrame(frame, op_flags, object_local, key_handle, out_value, out_exception);
 }
 
-inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, out_value: *u64, out_exception: *u64) c_int {
+inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return 5;
-    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return 5;
+    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
 
-    var op_exec = switch (OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -1812,14 +1814,14 @@ inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
             if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc) else ActiveEngine.freeValue(frame.ctx, raw);
-            return 4;
+            return error.InstanceNotFound;
         }
         if (caught_exc) |exc| {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        out_value.* = captureOwnedBackendResult(frame, raw) orelse return 6;
-        return 0;
+        out_value.* = captureOwnedBackendResult(frame, raw) orelse return error.OutOfMemory;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -1828,56 +1830,49 @@ inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
             @ptrCast(@constCast(obj_op.val))
-        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
-            .ok => |obj| obj,
-            .status => |st| return st,
-        };
+        else
+            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
         const js_str: m.jsc.JSStringRef = @ptrFromInt(key_pin.backend_key.jsc_str);
         const val = m.jsc.JSObjectGetProperty(ctx_ref, target, js_str, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        if (val == null) return 6;
-        out_value.* = captureOwnedBackendResult(frame, val) orelse return 6;
-        return 0;
+        if (val == null) return error.OutOfMemory;
+        out_value.* = captureOwnedBackendResult(frame, val) orelse return error.OutOfMemory;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localSetKey(scope: u64, object_local: u64, key_handle: u64, value_local: u64, out_exception: *u64) c_int {
+pub fn localSetKey(scope: u64, object_local: u64, key_handle: u64, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    const op_flags = try checkScopeOperationalWithFlags(frame);
     return localSetKeyWithFrame(frame, op_flags, object_local, key_handle, value_local, out_exception);
 }
 
-inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, value_local: u64, out_exception: *u64) c_int {
+inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return 5;
-    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return 5;
+    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
     var val_op = switch (resolveLocalOperandPinned(frame, value_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
 
-    var op_exec = switch (OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -1890,13 +1885,13 @@ inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
             if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc);
-            return 4;
+            return error.InstanceNotFound;
         }
         if (caught_exc) |exc| {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        return 0;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -1905,43 +1900,37 @@ inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
             @ptrCast(@constCast(obj_op.val))
-        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
-            .ok => |obj| obj,
-            .status => |st| return st,
-        };
+        else
+            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
         const js_str: m.jsc.JSStringRef = @ptrFromInt(key_pin.backend_key.jsc_str);
         m.jsc.JSObjectSetProperty(ctx_ref, target, js_str, val_op.val, 0, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        return 0;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *bool, out_exception: *u64) c_int {
+pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *bool, out_exception: *u64) ScopeError!void {
     out_has.* = false;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return 5;
-    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return 5;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
 
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -1954,14 +1943,14 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
             if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc);
-            return 4;
+            return error.InstanceNotFound;
         }
         if (caught_exc) |exc| {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
         out_has.* = res != 0;
-        return 0;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -1974,15 +1963,15 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
         const prop_val: m.jsc.JSValueRef = @ptrFromInt(key_pin.backend_key.jsc_val);
         const found = m.jsc.JSObjectHasPropertyForKey(ctx_ref, @ptrCast(@constCast(obj_op.val)), prop_val, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
         out_has.* = found;
-        return 0;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
 const INLINE_ARGS_CAP: usize = 8;
@@ -2018,14 +2007,14 @@ const ResolvedArgs = struct {
         self.heap_ops.deinit(self.frame.allocator);
     }
 
-    fn resolveInto(self: *ResolvedArgs, raw_args_opt: ?[*]const u64) c_int {
-        const raw_args = raw_args_opt orelse return 0;
+    fn resolveInto(self: *ResolvedArgs, raw_args_opt: ?[*]const u64) ScopeError!void {
+        const raw_args = raw_args_opt orelse return;
         if (self.argc <= INLINE_ARGS_CAP) {
             for (raw_args[0..self.argc], 0..) |raw_arg, idx| {
                 const arg_op = switch (resolveLocalOperandPinned(self.frame, raw_arg)) {
                     .ok => |v| v,
-                    .stale => return 5,
-                    .oom => return 6,
+                    .stale => return error.StaleValue,
+                    .oom => return error.OutOfMemory,
                 };
                 self.stack_vals[idx] = arg_op.val;
                 self.stack_ops[idx] = arg_op;
@@ -2035,24 +2024,23 @@ const ResolvedArgs = struct {
             for (raw_args[0..self.argc]) |raw_arg| {
                 const arg_op = switch (resolveLocalOperandPinned(self.frame, raw_arg)) {
                     .ok => |v| v,
-                    .stale => return 5,
-                    .oom => return 6,
+                    .stale => return error.StaleValue,
+                    .oom => return error.OutOfMemory,
                 };
                 self.heap_vals.append(self.frame.allocator, arg_op.val) catch {
                     freeOperand(self.frame.ctx, arg_op);
-                    return 6;
+                    return error.OutOfMemory;
                 };
                 self.heap_ops.append(self.frame.allocator, arg_op) catch {
                     _ = self.heap_vals.pop();
                     freeOperand(self.frame.ctx, arg_op);
-                    return 6;
+                    return error.OutOfMemory;
                 };
                 if (comptime @import("builtin").is_test) {
                     if (after_arg_resolved_hook_for_testing) |hook| hook(self.frame.instance_id, self.heap_ops.items.len);
                 }
             }
         }
-        return 0;
     }
 };
 
@@ -2064,13 +2052,11 @@ pub fn localCallFixed(
     args_fixed: [argc]u64,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    const op_flags = try checkScopeOperationalWithFlags(frame);
     return localCallFixedWithFrame(argc, frame, op_flags, fn_local, this_local, args_fixed, out_value, out_exception);
 }
 
@@ -2080,44 +2066,43 @@ inline fn resolveFixedArgToJsc(
     out_val: *@import("../backend/jsc.zig").jsc.JSValueRef,
     s_ops: []ResolvedOperand,
     pin_count: *usize,
-) c_int {
+) ScopeError!void {
     const jsc_val = @import("../backend/jsc/value.zig");
     if (comptime @sizeOf(usize) == 8) {
         if (jsc_val.hasVerifiedNanBox() and decodeLocalSlot(raw_arg) == null) {
             const hv = HyperValue{ .raw = raw_arg };
             if (hv.isInt32()) {
                 out_val.* = jsc_val.nanBoxInt32(hv.asInt32());
-                return 0;
+                return;
             }
             if (hv.isDouble()) {
                 out_val.* = jsc_val.nanBoxDouble(hv.asFloat());
-                return 0;
+                return;
             }
             if (hv.isUndefined()) {
                 out_val.* = jsc_val.NANBOX_UNDEFINED;
-                return 0;
+                return;
             }
             if (hv.isNull()) {
                 out_val.* = jsc_val.NANBOX_NULL;
-                return 0;
+                return;
             }
             if (hv.isBool()) {
                 out_val.* = if (hv.asBool()) jsc_val.NANBOX_TRUE else jsc_val.NANBOX_FALSE;
-                return 0;
+                return;
             }
         }
     }
     const arg_op = switch (resolveLocalOperandPinned(frame, raw_arg)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     out_val.* = arg_op.val;
     if (arg_op.pin_frame != null or arg_op.needs_free) {
         s_ops[pin_count.*] = arg_op;
         pin_count.* += 1;
     }
-    return 0;
 }
 
 inline fn resolveFixedArgToBackend(
@@ -2126,7 +2111,7 @@ inline fn resolveFixedArgToBackend(
     out_val: *ActiveEngine.Value,
     arg_ops: []ResolvedOperand,
     pin_count: *usize,
-) c_int {
+) ScopeError!void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
@@ -2134,38 +2119,37 @@ inline fn resolveFixedArgToBackend(
                 const hv = HyperValue{ .raw = raw_arg };
                 if (hv.isInt32()) {
                     out_val.* = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32());
-                    return 0;
+                    return;
                 }
                 if (hv.isDouble()) {
                     out_val.* = .{ .u = .{ .float64 = hv.asFloat() }, .tag = m.qjs.JS_TAG_FLOAT64 };
-                    return 0;
+                    return;
                 }
                 if (hv.isUndefined()) {
                     out_val.* = m.c_api.JS_UNDEFINED;
-                    return 0;
+                    return;
                 }
                 if (hv.isNull()) {
                     out_val.* = m.c_api.JS_NULL;
-                    return 0;
+                    return;
                 }
                 if (hv.isBool()) {
                     out_val.* = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool()));
-                    return 0;
+                    return;
                 }
             }
         }
     }
     const arg_op = switch (resolveLocalOperandPinned(frame, raw_arg)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     out_val.* = arg_op.val;
     if (arg_op.pin_frame != null or arg_op.needs_free) {
         arg_ops[pin_count.*] = arg_op;
         pin_count.* += 1;
     }
-    return 0;
 }
 
 inline fn defaultUndefinedBackendValue(ctx: ActiveEngine.Context) ActiveEngine.Value {
@@ -2189,14 +2173,14 @@ inline fn localCallFixedWithFrame(
     args_fixed: [argc]u64,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
 
     const fn_op = switch (resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, fn_op);
 
@@ -2205,8 +2189,8 @@ inline fn localCallFixedWithFrame(
         .{ .val = defaultUndefinedBackendValue(frame.ctx) }
     else switch (resolveLocalOperandPinned(frame, this_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer if (!this_is_undef) freeOperand(frame.ctx, this_op);
 
@@ -2229,8 +2213,7 @@ inline fn localCallFixedWithFrame(
                 }
             }
             inline for (0..argc) |idx| {
-                const rc = resolveFixedArgToJsc(frame, args_fixed[idx], &s_args[1 + idx], &s_ops, &pin_count);
-                if (rc != 0) return rc;
+                try resolveFixedArgToJsc(frame, args_fixed[idx], &s_args[1 + idx], &s_ops, &pin_count);
             }
             return executeJscCallWithFunctionCallFlags(frame, op_flags, fn_op, &s_args, out_value, out_exception);
         }
@@ -2251,38 +2234,35 @@ inline fn localCallFixedWithFrame(
         }
     }
     inline for (0..argc) |idx| {
-        const rc = resolveFixedArgToBackend(frame, args_fixed[idx], &arg_vals[idx], &arg_ops, &pin_count);
-        if (rc != 0) return rc;
+        try resolveFixedArgToBackend(frame, args_fixed[idx], &arg_vals[idx], &arg_ops, &pin_count);
     }
     return executeLocalCallFlags(frame, op_flags, 0, fn_op, this_op, this_is_undef, &arg_vals, out_value, out_exception);
 }
 
 pub const CALL_FLAG_SLOPPY_THIS: u32 = 1 << 0;
 
-pub fn localCall(scope: u64, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) c_int {
+pub fn localCall(scope: u64, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) ScopeError!void {
     return localCallWithBehaviorFlags(scope, fn_local, this_local, args, argc, 0, out_value, out_exception);
 }
 
-pub fn localCallWithBehaviorFlags(scope: u64, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, call_flags: u32, out_value: *u64, out_exception: *u64) c_int {
+pub fn localCallWithBehaviorFlags(scope: u64, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, call_flags: u32, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    if ((call_flags & ~CALL_FLAG_SLOPPY_THIS) != 0) return 2;
-    if (args == null and argc != 0) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
+    if ((call_flags & ~CALL_FLAG_SLOPPY_THIS) != 0) return error.InvalidArgument;
+    if (args == null and argc != 0) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    const op_flags = try checkScopeOperationalWithFlags(frame);
     return localCallWithFrame(frame, op_flags, call_flags, fn_local, this_local, args, argc, out_value, out_exception);
 }
 
-inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) c_int {
+inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
 
     const fn_op = switch (resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, fn_op);
     if (argc > 4) {
@@ -2295,8 +2275,8 @@ inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32,
         .{ .val = defaultUndefinedBackendValue(frame.ctx) }
     else switch (resolveLocalOperandPinned(frame, this_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer if (!this_is_undef) freeOperand(frame.ctx, this_op);
 
@@ -2317,8 +2297,7 @@ inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32,
             if (argc > 0) {
                 const raw_args = args.?;
                 for (raw_args[0..argc], 0..) |raw_arg, idx| {
-                    const rc = resolveFixedArgToJsc(frame, raw_arg, &s_args[1 + idx], &s_ops, &pin_count);
-                    if (rc != 0) return rc;
+                    try resolveFixedArgToJsc(frame, raw_arg, &s_args[1 + idx], &s_ops, &pin_count);
                 }
             }
             return executeJscCallWithFunctionCallFlags(frame, op_flags, fn_op, s_args[0 .. 1 + argc], out_value, out_exception);
@@ -2338,8 +2317,7 @@ inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32,
     if (argc > 0) {
         const raw_args = args.?;
         for (raw_args[0..argc], 0..) |raw_arg, idx| {
-            const rc = resolveFixedArgToBackend(frame, raw_arg, &arg_vals[idx], &arg_ops, &pin_count);
-            if (rc != 0) return rc;
+            try resolveFixedArgToBackend(frame, raw_arg, &arg_vals[idx], &arg_ops, &pin_count);
         }
     }
     return executeLocalCallFlags(frame, op_flags, call_flags, fn_op, this_op, this_is_undef, arg_vals[0..argc], out_value, out_exception);
@@ -2352,11 +2330,8 @@ inline fn executeJscCallWithFunctionCallFlags(
     s_args: []const @import("../backend/jsc.zig").jsc.JSValueRef,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
-    var op_exec = switch (OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+) ScopeError!void {
+    var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
     const m = @import("../backend/jsc.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
@@ -2364,18 +2339,17 @@ inline fn executeJscCallWithFunctionCallFlags(
         return finishTypeError(frame, &op_exec, "value is not callable", out_exception);
     }
     const target: m.jsc.JSObjectRef = @ptrCast(@constCast(fn_op.val));
-    const call_fn = frame.getJscCallFn() orelse return 6;
+    const call_fn = frame.getJscCallFn() orelse return error.OutOfMemory;
     var exc: m.jsc.JSValueRef = null;
     const ret = m.jsc.JSObjectCallAsFunction(ctx_ref, call_fn, target, s_args.len, s_args.ptr, &exc);
     if (exc != null) op_exec.noteException();
-    if (!op_exec.finishOkOrTeardown()) return 4;
+    if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
     if (exc != null) {
-        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-        return 1;
+        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+        return error.Exception;
     }
-    if (ret == null) return 6;
-    out_value.* = captureOwnedBackendResult(frame, ret) orelse return 6;
-    return 0;
+    if (ret == null) return error.OutOfMemory;
+    out_value.* = captureOwnedBackendResult(frame, ret) orelse return error.OutOfMemory;
 }
 
 noinline fn localCallManySlow(
@@ -2388,18 +2362,17 @@ noinline fn localCallManySlow(
     argc: usize,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     const this_op = switch (resolveLocalOperandPinned(frame, this_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, this_op);
 
     var resolved = ResolvedArgs{ .frame = frame, .argc = argc };
     defer resolved.deinit();
-    const resolve_status = resolved.resolveInto(args);
-    if (resolve_status != 0) return resolve_status;
+    try resolved.resolveInto(args);
     return executeLocalCallFlags(frame, op_flags, call_flags, fn_op, this_op, this_local == hyper_value.VAL_UNDEFINED.raw, resolved.slice(), out_value, out_exception);
 }
 
@@ -2413,11 +2386,8 @@ inline fn executeLocalCallFlags(
     call_args: []const ActiveEngine.Value,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
-    var op_exec = switch (OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+) ScopeError!void {
+    var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -2428,14 +2398,14 @@ inline fn executeLocalCallFlags(
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
             if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc) else ActiveEngine.freeValue(frame.ctx, raw);
-            return 4;
+            return error.InstanceNotFound;
         }
         if (caught_exc) |exc| {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        out_value.* = captureOwnedBackendResult(frame, raw) orelse return 6;
-        return 0;
+        out_value.* = captureOwnedBackendResult(frame, raw) orelse return error.OutOfMemory;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -2453,7 +2423,7 @@ inline fn executeLocalCallFlags(
         } else if (!this_is_undef and (this_op.is_obj or (this_op.val != null and m.jsc.JSValueIsObject(ctx_ref, this_op.val)))) {
             ret = m.jsc.JSObjectCallAsFunction(ctx_ref, target, @ptrCast(@constCast(this_op.val)), call_args.len, call_args.ptr, &exc);
         } else {
-            const call_fn = frame.getJscCallFn() orelse return 6;
+            const call_fn = frame.getJscCallFn() orelse return error.OutOfMemory;
             if (call_args.len <= 4) {
                 var s_args: [5]m.jsc.JSValueRef = undefined;
                 s_args[0] = this_op.val;
@@ -2469,7 +2439,7 @@ inline fn executeLocalCallFlags(
                     @memcpy(s_args[1 .. 1 + call_args.len], call_args);
                     break :blk s_args[0 .. 1 + call_args.len];
                 } else blk: {
-                    h_args.ensureTotalCapacityPrecise(frame.allocator, call_args.len + 1) catch return 6;
+                    h_args.ensureTotalCapacityPrecise(frame.allocator, call_args.len + 1) catch return error.OutOfMemory;
                     h_args.appendAssumeCapacity(this_op.val);
                     h_args.appendSliceAssumeCapacity(call_args);
                     break :blk h_args.items;
@@ -2478,43 +2448,38 @@ inline fn executeLocalCallFlags(
             }
         }
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        if (ret == null) return 6;
-        out_value.* = captureOwnedBackendResult(frame, ret) orelse return 6;
-        return 0;
+        if (ret == null) return error.OutOfMemory;
+        out_value.* = captureOwnedBackendResult(frame, ret) orelse return error.OutOfMemory;
+        return;
     }
 
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localGetIndex(scope: u64, object_local: u64, index: u32, out_value: *u64, out_exception: *u64) c_int {
+pub fn localGetIndex(scope: u64, object_local: u64, index: u32, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    var op_flags: u32 = 0;
-    const status = checkScopeOperationalWithFlags(frame, &op_flags);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    const op_flags = try checkScopeOperationalWithFlags(frame);
     return localGetIndexWithFrame(frame, op_flags, object_local, index, out_value, out_exception);
 }
 
-inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, index: u32, out_value: *u64, out_exception: *u64) c_int {
+inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, index: u32, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
 
-    var op_exec = switch (OpExecution.beginWithFlags(frame, op_flags, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -2524,14 +2489,14 @@ inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
             if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc) else ActiveEngine.freeValue(frame.ctx, raw);
-            return 4;
+            return error.InstanceNotFound;
         }
         if (caught_exc) |exc| {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        out_value.* = captureOwnedBackendResult(frame, raw) orelse return 6;
-        return 0;
+        out_value.* = captureOwnedBackendResult(frame, raw) orelse return error.OutOfMemory;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -2540,51 +2505,45 @@ inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
             @ptrCast(@constCast(obj_op.val))
-        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
-            .ok => |obj| obj,
-            .status => |st| return st,
-        };
+        else
+            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
         const val = m.jsc.JSObjectGetPropertyAtIndex(ctx_ref, target, index, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        if (val == null) return 6;
-        out_value.* = captureOwnedBackendResult(frame, val) orelse return 6;
-        return 0;
+        if (val == null) return error.OutOfMemory;
+        out_value.* = captureOwnedBackendResult(frame, val) orelse return error.OutOfMemory;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localSetIndex(scope: u64, object_local: u64, index: u32, value_local: u64, out_exception: *u64) c_int {
+pub fn localSetIndex(scope: u64, object_local: u64, index: u32, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localSetIndexWithFrame(frame, object_local, index, value_local, out_exception);
 }
 
-inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u32, value_local: u64, out_exception: *u64) c_int {
+inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u32, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
     var val_op = switch (resolveLocalOperandPinned(frame, value_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
 
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -2596,13 +2555,13 @@ inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
             if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc);
-            return 4;
+            return error.InstanceNotFound;
         }
         if (caught_exc) |exc| {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        return 0;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -2611,46 +2570,39 @@ inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
             @ptrCast(@constCast(obj_op.val))
-        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
-            .ok => |obj| obj,
-            .status => |st| return st,
-        };
+        else
+            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
         m.jsc.JSObjectSetPropertyAtIndex(ctx_ref, target, index, val_op.val, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        return 0;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) c_int {
+pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    if (args == null and argc != 0) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    if (args == null and argc != 0) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const fn_op = switch (resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, fn_op);
 
     var resolved = ResolvedArgs{ .frame = frame, .argc = argc };
     defer resolved.deinit();
-    const resolve_status = resolved.resolveInto(args);
-    if (resolve_status != 0) return resolve_status;
+    try resolved.resolveInto(args);
     const ctor_args = resolved.slice();
 
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -2661,14 +2613,14 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
             if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc) else ActiveEngine.freeValue(frame.ctx, raw);
-            return 4;
+            return error.InstanceNotFound;
         }
         if (caught_exc) |exc| {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        out_value.* = captureOwnedBackendResult(frame, raw) orelse return 6;
-        return 0;
+        out_value.* = captureOwnedBackendResult(frame, raw) orelse return error.OutOfMemory;
+        return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -2680,33 +2632,29 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         var exc: m.jsc.JSValueRef = null;
         const ret = m.jsc.JSObjectCallAsConstructor(ctx_ref, @ptrCast(@constCast(fn_op.val)), ctor_args.len, ctor_args.ptr, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        if (ret == null) return 6;
-        out_value.* = captureOwnedBackendResult(frame, ret) orelse return 6;
-        return 0;
+        if (ret == null) return error.OutOfMemory;
+        out_value.* = captureOwnedBackendResult(frame, ret) orelse return error.OutOfMemory;
+        return;
     }
-    return 7;
+    return error.Unsupported;
 }
 
-pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exception: *u64) c_int {
+pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
     const is_ascii_no_nul = if (comptime backend.isJscApiBackend(backend.active_backend))
         @import("../backend/jsc/common.zig").isAsciiNoNul(input)
     else
         isAsciiSliceFast(input);
-    if (!is_ascii_no_nul and !std.unicode.utf8ValidateSlice(input)) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    if (!is_ascii_no_nul and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
     const parsed = api_backend.parseJsonLocalClassified(frame.allocator, frame.ctx, input, is_ascii_no_nul);
@@ -2716,39 +2664,35 @@ pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exceptio
             .exception => |e| ActiveEngine.freeValue(frame.ctx, e),
             .out_of_memory => {},
         }
-        return 4;
+        return error.InstanceNotFound;
     }
-    return switch (parsed) {
-        .ok => |v| blk: {
-            out_value.* = captureOwnedBackendResult(frame, v) orelse break :blk 6;
-            break :blk 0;
+    switch (parsed) {
+        .ok => |v| out_value.* = captureOwnedBackendResult(frame, v) orelse return error.OutOfMemory,
+        .exception => |e| {
+            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+            return error.Exception;
         },
-        .exception => |e| blk: {
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse break :blk 6;
-            break :blk 1;
-        },
-        .out_of_memory => 6,
-    };
+        .out_of_memory => return error.OutOfMemory,
+    }
 }
 
-pub fn localToJsonInto(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+pub fn localToJsonInto(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localToJsonIntoWithFrame(frame, local_val, dst, capacity, out_len, out_exception);
 }
 
-inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
-    if (local_val == hyper_value.VAL_UNDEFINED.raw) return 2;
+    if (local_val == hyper_value.VAL_UNDEFINED.raw) return error.InvalidArgument;
 
     const val_op = switch (resolveLocalOperandImpl(frame, local_val, false, false)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
 
@@ -2759,19 +2703,16 @@ inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
                     if (cached.len > 0) @memcpy(out_ptr[0..cached.len], cached);
                     out_len.* = cached.len;
                     frame.clearPendingJson();
-                    return 0;
+                    return;
                 }
             }
             out_len.* = cached.len;
-            return 2;
+            return error.InvalidArgument;
         }
         frame.clearPendingJson();
     }
 
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
     const known_primitive = val_op.is_str or blk: {
@@ -2785,7 +2726,7 @@ inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
     if (!op_exec.finishOkOrTeardown()) {
         if (cached_retry) |buf| frame.allocator.free(buf);
         if (res == .exception) ActiveEngine.freeValue(frame.ctx, res.exception);
-        return 4;
+        return error.InstanceNotFound;
     }
     if (res == .buffer_too_small) {
         if (cached_retry) |buf| {
@@ -2794,42 +2735,38 @@ inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
             frame.pending_json_bytes = buf;
             frame.has_cleanup = true;
         }
-        return 2;
+        return error.InvalidArgument;
     }
     if (cached_retry) |buf| frame.allocator.free(buf);
-    return switch (res) {
-        .ok => 0,
-        .buffer_too_small, .invalid_argument => 2,
-        .out_of_memory => 6,
-        .exception => |e| blk: {
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse break :blk 6;
-            break :blk 1;
+    switch (res) {
+        .ok => {},
+        .buffer_too_small, .invalid_argument => return error.InvalidArgument,
+        .out_of_memory => return error.OutOfMemory,
+        .exception => |e| {
+            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+            return error.Exception;
         },
-    };
+    }
 }
 
-pub fn localNewArrayBuffer(scope: u64, data: ?[*]const u8, len: usize, out_value: *u64) c_int {
+pub fn localNewArrayBuffer(scope: u64, data: ?[*]const u8, len: usize, out_value: *u64) ScopeError!void {
     out_value.* = 0;
-    const bytes: []const u8 = if (data) |ptr| ptr[0..len] else if (len == 0) "" else return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const bytes: []const u8 = if (data) |ptr| ptr[0..len] else if (len == 0) "" else return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const val = @import("../backend/jsc/value.zig").newArrayBufferUnprotectedVal(frame.ctx, bytes) orelse return 6;
-        out_value.* = frame.pushBackendWithFlags(val, FLAG_IS_OBJ) orelse return 6;
-        return 0;
+        const val = @import("../backend/jsc/value.zig").newArrayBufferUnprotectedVal(frame.ctx, bytes) orelse return error.OutOfMemory;
+        out_value.* = frame.pushBackendWithFlags(val, FLAG_IS_OBJ) orelse return error.OutOfMemory;
+        return;
     }
-    return switch (api_backend.newArrayBuffer(frame.ctx, bytes)) {
-        .ok => |v| blk: {
-            out_value.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse break :blk 6;
-            break :blk 0;
-        },
-        .exception => |e| blk: {
+    switch (api_backend.newArrayBuffer(frame.ctx, bytes)) {
+        .ok => |v| out_value.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
+        .exception => |e| {
             ActiveEngine.freeValue(frame.ctx, e);
-            break :blk 6;
+            return error.OutOfMemory;
         },
-        .out_of_memory => 6,
-    };
+        .out_of_memory => return error.OutOfMemory,
+    }
 }
 
 pub const LocalBytesDeallocatorFn = ?*const fn (?*anyopaque, ?*anyopaque, usize) callconv(.c) void;
@@ -2842,7 +2779,7 @@ pub fn localNewArrayBufferNoCopy(
     deallocator: LocalBytesDeallocatorFn,
     user_data: ?*anyopaque,
     out_value: *u64,
-) c_int {
+) ScopeError!void {
     out_value.* = 0;
     if (len == 0) {
         if (deallocator) |dealloc| dealloc(user_data, bytes, 0);
@@ -2850,89 +2787,86 @@ pub fn localNewArrayBufferNoCopy(
     }
     if (bytes == null) {
         if (deallocator) |dealloc| dealloc(user_data, bytes, len);
-        return 2;
+        return error.InvalidArgument;
     }
     const frame = findActiveScope(scope) orelse {
         if (deallocator) |dealloc| dealloc(user_data, bytes, len);
-        return 5;
+        return error.StaleValue;
     };
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) {
+    checkScopeOperational(frame) catch |err| {
         if (deallocator) |dealloc| dealloc(user_data, bytes, len);
-        return status;
-    }
+        return err;
+    };
     const reserved = frame.reserveSlot() orelse {
         if (deallocator) |dealloc| dealloc(user_data, bytes, len);
-        return 6;
+        return error.OutOfMemory;
     };
     const byte_ptr: [*]u8 = @ptrCast(bytes.?);
     const fin: ?value_buffers.BufferFinalizer = if (deallocator) |d| @ptrCast(d) else null;
     if (value_buffers.newArrayBufferFromBytesInContext(frame.ctx, byte_ptr, len, fin, user_data)) |val| {
         out_value.* = frame.commitReservedSlot(reserved, val, FLAG_OWNED | FLAG_IS_OBJ);
-        return 0;
+        return;
     }
     frame.cancelReservedSlot(reserved);
-    return 6;
+    return error.OutOfMemory;
 }
 
-pub fn localCopyBufferInto(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+pub fn localCopyBufferInto(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localCopyBufferIntoWithFrame(frame, local_val, dst, capacity, out_len, out_exception);
 }
 
-inline fn localCopyBufferIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) c_int {
+inline fn localCopyBufferIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
     const val_op = switch (resolveLocalOperandImpl(frame, local_val, false, false)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
 
     switch (api_backend.copyBufferIntoWithKnownObj(frame.ctx, val_op.val, val_op.is_obj, dst, capacity, out_len)) {
-        .ok => return 0,
-        .buffer_too_small, .invalid_argument => return 2,
-        .out_of_memory => return 6,
+        .ok => {},
+        .buffer_too_small, .invalid_argument => return error.InvalidArgument,
+        .out_of_memory => return error.OutOfMemory,
         .exception => |e| {
             if (frame.inst.isTeardownPendingAtomic()) {
                 ActiveEngine.freeValue(frame.ctx, e);
-                return 4;
+                return error.InstanceNotFound;
             }
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse return 6;
-            return 1;
+            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+            return error.Exception;
         },
     }
 }
 
-pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBorrowFn, user_data: ?*anyopaque, out_exception: *u64) c_int {
+pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBorrowFn, user_data: ?*anyopaque, out_exception: *u64) ScopeError!c_int {
     out_exception.* = 0;
-    const cb = callback orelse return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
+    const cb = callback orelse return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const val_op = switch (resolveLocalOperandImpl(frame, local_val, false, false)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
 
     var borrowed = switch (api_backend.acquireBorrowedBuffer(frame.ctx, val_op.val, val_op.is_obj)) {
         .ok => |b| b,
-        .invalid_argument => return 2,
-        .out_of_memory => return 6,
+        .invalid_argument => return error.InvalidArgument,
+        .out_of_memory => return error.OutOfMemory,
         .exception => |e| {
             if (frame.inst.isTeardownPendingAtomic()) {
                 ActiveEngine.freeValue(frame.ctx, e);
-                return 4;
+                return error.InstanceNotFound;
             }
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse return 6;
-            return 1;
+            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+            return error.Exception;
         },
     };
     defer borrowed.deinit(frame.ctx);
@@ -2941,7 +2875,8 @@ pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBor
     defer borrow_guard.exit();
     const ptr: [*]const u8 = if (borrowed.bytes.len == 0) @ptrFromInt(@alignOf(u8)) else borrowed.bytes.ptr;
     const rc = cb(ptr, borrowed.bytes.len, user_data);
-    return if (rc == 1) 2 else rc;
+    if (rc == 1) return error.InvalidArgument;
+    return rc;
 }
 
 fn materializeForVmReturn(frame: *LocalFrame, raw_local: u64) union(enum) { ok: ActiveEngine.Value, invalid, oom } {
@@ -3135,7 +3070,7 @@ fn finishBackendResult(
     res: api_backend.Result,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     if (res == .exception) op_exec.noteException();
     if (!op_exec.finishOkOrTeardown()) {
         switch (res) {
@@ -3143,19 +3078,16 @@ fn finishBackendResult(
             .exception => |e| ActiveEngine.freeValue(frame.ctx, e),
             .out_of_memory => {},
         }
-        return 4;
+        return error.InstanceNotFound;
     }
-    return switch (res) {
-        .ok => |v| blk: {
-            out_value.* = captureProtectedBackendResult(frame, v) orelse break :blk 6;
-            break :blk 0;
+    switch (res) {
+        .ok => |v| out_value.* = captureProtectedBackendResult(frame, v) orelse return error.OutOfMemory,
+        .exception => |e| {
+            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+            return error.Exception;
         },
-        .exception => |e| blk: {
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse break :blk 6;
-            break :blk 1;
-        },
-        .out_of_memory => 6,
-    };
+        .out_of_memory => return error.OutOfMemory,
+    }
 }
 
 fn finishBackendBool(
@@ -3164,23 +3096,20 @@ fn finishBackendBool(
     res: api_backend.BoolResult,
     out_flag: *bool,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     if (res == .exception) op_exec.noteException();
     if (!op_exec.finishOkOrTeardown()) {
         if (res == .exception) ActiveEngine.freeValue(frame.ctx, res.exception);
-        return 4;
+        return error.InstanceNotFound;
     }
-    return switch (res) {
-        .ok => |flag| blk: {
-            out_flag.* = flag;
-            break :blk 0;
+    switch (res) {
+        .ok => |flag| out_flag.* = flag,
+        .exception => |e| {
+            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+            return error.Exception;
         },
-        .exception => |e| blk: {
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse break :blk 6;
-            break :blk 1;
-        },
-        .out_of_memory => 6,
-    };
+        .out_of_memory => return error.OutOfMemory,
+    }
 }
 
 fn noEmbeddedNul(bytes: []const u8) bool {
@@ -3196,17 +3125,16 @@ pub fn localEvaluate(
     out_cache_hit: ?*bool,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return 2;
-    if (!noEmbeddedNul(cache_dir) or !noEmbeddedNul(cache_version)) return 2;
-    if ((cache_dir.len == 0) != (cache_version.len == 0)) return 2;
+    if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return error.InvalidArgument;
+    if (!noEmbeddedNul(cache_dir) or !noEmbeddedNul(cache_version)) return error.InvalidArgument;
+    if ((cache_dir.len == 0) != (cache_version.len == 0)) return error.InvalidArgument;
     if (out_cache_hit) |hit| hit.* = false;
 
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     return localEvaluateWithFrame(frame, source, filename, cache_dir, cache_version, out_cache_hit, out_value, out_exception);
 }
 
@@ -3219,11 +3147,8 @@ inline fn localEvaluateWithFrame(
     out_cache_hit: ?*bool,
     out_value: *u64,
     out_exception: *u64,
-) c_int {
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+) ScopeError!void {
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
     debugger.noteScript(frame.instance_id, filename, source);
@@ -3233,57 +3158,49 @@ inline fn localEvaluateWithFrame(
     if (!op_exec.finishOkOrTeardown()) {
         if (result.value) |v| ActiveEngine.freeValue(frame.ctx, v);
         if (result.exception) |e| ActiveEngine.freeValue(frame.ctx, e);
-        return 4;
+        return error.InstanceNotFound;
     }
     if (out_cache_hit) |hit| hit.* = result.cache_hit;
-    if (result.out_of_memory) return 6;
+    if (result.out_of_memory) return error.OutOfMemory;
     if (result.exception) |exc| {
-        out_exception.* = captureProtectedBackendResult(frame, exc) orelse return 6;
-        return 1;
+        out_exception.* = captureProtectedBackendResult(frame, exc) orelse return error.OutOfMemory;
+        return error.Exception;
     }
     if (result.value) |val| {
-        out_value.* = captureProtectedBackendResult(frame, val) orelse return 6;
-        return 0;
+        out_value.* = captureProtectedBackendResult(frame, val) orelse return error.OutOfMemory;
+        return;
     }
-    return 6;
+    return error.OutOfMemory;
 }
 
-pub fn localNewError(scope: u64, message: []const u8, out_value: *u64) c_int {
+pub fn localNewError(scope: u64, message: []const u8, out_value: *u64) ScopeError!void {
     out_value.* = 0;
-    if (!std.unicode.utf8ValidateSlice(message)) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
-    return switch (api_backend.newError(frame.ctx, message)) {
-        .ok => |v| blk: {
-            out_value.* = captureProtectedBackendResult(frame, v) orelse break :blk 6;
-            break :blk 0;
-        },
-        .exception => |e| blk: {
+    if (!std.unicode.utf8ValidateSlice(message)) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    switch (api_backend.newError(frame.ctx, message)) {
+        .ok => |v| out_value.* = captureProtectedBackendResult(frame, v) orelse return error.OutOfMemory,
+        .exception => |e| {
             ActiveEngine.freeValue(frame.ctx, e);
-            break :blk 6;
+            return error.OutOfMemory;
         },
-        .out_of_memory => 6,
-    };
+        .out_of_memory => return error.OutOfMemory,
+    }
 }
 
-pub fn localNewStringUtf16(scope: u64, units_ptr: ?[*]const u16, len: usize, out_value: *u64) c_int {
+pub fn localNewStringUtf16(scope: u64, units_ptr: ?[*]const u16, len: usize, out_value: *u64) ScopeError!void {
     out_value.* = 0;
-    const units: []const u16 = if (units_ptr) |ptr| ptr[0..len] else if (len == 0) &.{} else return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
-    return switch (utf16_backend.newStringUtf16(frame.ctx, units)) {
-        .ok => |v| blk: {
-            out_value.* = captureProtectedBackendResult(frame, v) orelse break :blk 6;
-            break :blk 0;
-        },
-        .exception => |e| blk: {
+    const units: []const u16 = if (units_ptr) |ptr| ptr[0..len] else if (len == 0) &.{} else return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    switch (utf16_backend.newStringUtf16(frame.ctx, units)) {
+        .ok => |v| out_value.* = captureProtectedBackendResult(frame, v) orelse return error.OutOfMemory,
+        .exception => |e| {
             ActiveEngine.freeValue(frame.ctx, e);
-            break :blk 6;
+            return error.OutOfMemory;
         },
-        .out_of_memory => 6,
-    };
+        .out_of_memory => return error.OutOfMemory,
+    }
 }
 
 fn utf8ToOwnedUtf16(allocator: std.mem.Allocator, bytes: []const u8) ?[]u16 {
@@ -3301,35 +3218,50 @@ pub fn localToUtf16(
     out_data: *?[*]u16,
     out_len: *usize,
     out_exception: *u64,
-) c_int {
+) ScopeError!void {
     out_data.* = null;
     out_len.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, false);
-    if (status != 0) return status;
-    if (local_val == 0) return 5;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    if (local_val == 0) return error.StaleValue;
     const hv = HyperValue{ .raw = local_val };
     if (hv.isSso()) {
         var sso_buf: [6]u8 = undefined;
-        const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return 5;
-        const units = utf8ToOwnedUtf16(allocator, slice) orelse return 6;
+        const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return error.StaleValue;
+        const units = utf8ToOwnedUtf16(allocator, slice) orelse return error.OutOfMemory;
         out_data.* = units.ptr;
         out_len.* = units.len;
-        return 0;
+        return;
     }
     const op = switch (resolveLocalOperandUtf8Pinned(frame, local_val)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, op);
 
+    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (op.is_jsc_string_ref) {
+            const m = @import("../backend/jsc.zig");
+            const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(op.val));
+            const len = m.jsc.JSStringGetLength(js_str);
+            const units = allocator.alloc(u16, len) catch return error.OutOfMemory;
+            if (len > 0) {
+                const chars = m.jsc.JSStringGetCharactersPtr(js_str) orelse {
+                    allocator.free(units);
+                    return error.OutOfMemory;
+                };
+                @memcpy(units, chars[0..len]);
+            }
+            out_data.* = units.ptr;
+            out_len.* = len;
+            return;
+        }
+    }
+
     const is_str = op.is_str or ActiveEngine.isString(frame.ctx, op.val);
-    var op_exec: ?OpExecution = if (!is_str) switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    } else null;
+    var op_exec: ?OpExecution = if (!is_str) try OpExecution.begin(frame, out_exception) else null;
     defer if (op_exec) |*ox| ox.abortEarly();
 
     const result = utf16_backend.toUtf16(allocator, frame.ctx, op.val);
@@ -3343,247 +3275,207 @@ pub fn localToUtf16(
             .exception => |exc| ActiveEngine.freeValue(frame.ctx, exc),
             else => {},
         }
-        return 4;
+        return error.InstanceNotFound;
     }
-    return switch (result) {
-        .ok => |units| blk: {
+    switch (result) {
+        .ok => |units| {
             out_data.* = units.ptr;
             out_len.* = units.len;
-            break :blk 0;
         },
-        .exception => |exc| blk: {
-            out_exception.* = captureProtectedBackendResult(frame, exc) orelse break :blk 6;
-            break :blk 1;
+        .exception => |exc| {
+            out_exception.* = captureProtectedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         },
-        .out_of_memory => 6,
-        .invalid_argument => 2,
-    };
+        .out_of_memory => return error.OutOfMemory,
+        .invalid_argument => return error.InvalidArgument,
+    }
 }
 
-pub fn localGet(scope: u64, object_local: u64, key: []const u8, out_value: *u64, out_exception: *u64) c_int {
+pub fn localGet(scope: u64, object_local: u64, key: []const u8, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        if (api_backend.consumeKeyFault()) return 6;
+        if (api_backend.consumeKeyFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-        const js_str = common.jsStringFromSlice(key) orelse return 6;
+        const js_str = common.jsStringFromSlice(key) orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(js_str);
-        var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-            .ok => |v| v,
-            .err => |st| return st,
-        };
+        var op_exec = try OpExecution.begin(frame, out_exception);
         defer op_exec.abortEarly();
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
             @ptrCast(@constCast(obj_op.val))
-        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
-            .ok => |obj| obj,
-            .status => |st| return st,
-        };
+        else
+            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
         const val = m.jsc.JSObjectGetProperty(ctx_ref, target, js_str, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        if (val == null) return 6;
-        out_value.* = captureOwnedBackendResult(frame, val) orelse return 6;
-        return 0;
+        if (val == null) return error.OutOfMemory;
+        out_value.* = captureOwnedBackendResult(frame, val) orelse return error.OutOfMemory;
+        return;
     }
-    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return 6;
+    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return error.OutOfMemory;
     defer key_scratch.deinit(frame.allocator);
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     return finishBackendResult(frame, &op_exec, api_backend.get(frame.ctx, obj_op.val, key_scratch.slice()), out_value, out_exception);
 }
 
-pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64, out_exception: *u64) c_int {
+pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
     var val_op = switch (resolveLocalOperandPinned(frame, value_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        if (api_backend.consumeKeyFault()) return 6;
+        if (api_backend.consumeKeyFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
-        const js_str = common.jsStringFromSlice(key) orelse return 6;
+        const js_str = common.jsStringFromSlice(key) orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(js_str);
-        var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-            .ok => |v| v,
-            .err => |st| return st,
-        };
+        var op_exec = try OpExecution.begin(frame, out_exception);
         defer op_exec.abortEarly();
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
             @ptrCast(@constCast(obj_op.val))
-        else switch (jscCoerceObject(frame, &op_exec, obj_op.val, out_exception)) {
-            .ok => |obj| obj,
-            .status => |st| return st,
-        };
+        else
+            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
         m.jsc.JSObjectSetProperty(ctx_ref, target, js_str, val_op.val, 0, &exc);
         if (exc != null) op_exec.noteException();
-        if (!op_exec.finishOkOrTeardown()) return 4;
+        if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
-            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-            return 1;
+            out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+            return error.Exception;
         }
-        return 0;
+        return;
     }
-    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return 6;
+    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return error.OutOfMemory;
     defer key_scratch.deinit(frame.allocator);
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     const consumed_val = if (val_op.needs_free) val_op.val else ActiveEngine.dupValue(frame.ctx, val_op.val);
     val_op.needs_free = false;
     var dummy: u64 = 0;
-    const rc = finishBackendResult(frame, &op_exec, api_backend.set(frame.ctx, obj_op.val, key_scratch.slice(), consumed_val), &dummy, out_exception);
-    return rc;
+    return finishBackendResult(frame, &op_exec, api_backend.set(frame.ctx, obj_op.val, key_scratch.slice(), consumed_val), &dummy, out_exception);
 }
 
-pub fn localHas(scope: u64, object_local: u64, key: []const u8, out_has: *bool, out_exception: *u64) c_int {
+pub fn localHas(scope: u64, object_local: u64, key: []const u8, out_has: *bool, out_exception: *u64) ScopeError!void {
     out_has.* = false;
     out_exception.* = 0;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
-    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return 6;
+    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return error.OutOfMemory;
     defer key_scratch.deinit(frame.allocator);
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     return finishBackendBool(frame, &op_exec, api_backend.has(frame.ctx, obj_op.val, key_scratch.slice()), out_has, out_exception);
 }
 
-pub fn localDelete(scope: u64, object_local: u64, key: []const u8, out_deleted: *bool, out_exception: *u64) c_int {
+pub fn localDelete(scope: u64, object_local: u64, key: []const u8, out_deleted: *bool, out_exception: *u64) ScopeError!void {
     out_deleted.* = false;
     out_exception.* = 0;
-    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return 2;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    if (!std.unicode.utf8ValidateSlice(key) or !noEmbeddedNul(key)) return error.InvalidArgument;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
-    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return 6;
+    var key_scratch = LocalKeyScratch.init(frame.allocator, key) orelse return error.OutOfMemory;
     defer key_scratch.deinit(frame.allocator);
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     return finishBackendBool(frame, &op_exec, api_backend.delete(frame.ctx, obj_op.val, key_scratch.slice()), out_deleted, out_exception);
 }
 
-pub fn localDeleteKey(scope: u64, object_local: u64, key_handle: u64, out_deleted: *bool, out_exception: *u64) c_int {
+pub fn localDeleteKey(scope: u64, object_local: u64, key_handle: u64, out_deleted: *bool, out_exception: *u64) ScopeError!void {
     out_deleted.* = false;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return 5;
-    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return 5;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
+    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     return finishBackendBool(frame, &op_exec, api_backend.deleteKey(frame.ctx, obj_op.val, key_pin.backend_key), out_deleted, out_exception);
 }
 
-pub fn localKeys(scope: u64, object_local: u64, out_array: *u64, out_exception: *u64) c_int {
+pub fn localKeys(scope: u64, object_local: u64, out_array: *u64, out_exception: *u64) ScopeError!void {
     out_array.* = 0;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     return finishBackendResult(frame, &op_exec, api_backend.keys(frame.ctx, obj_op.val), out_array, out_exception);
 }
 
-pub fn localInstanceOf(scope: u64, value_local: u64, ctor_local: u64, out_result: *bool, out_exception: *u64) c_int {
+pub fn localInstanceOf(scope: u64, value_local: u64, ctor_local: u64, out_result: *bool, out_exception: *u64) ScopeError!void {
     out_result.* = false;
     out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return 5;
-    const status = checkScopeOperational(frame, true);
-    if (status != 0) return status;
+    const frame = findActiveScope(scope) orelse return error.StaleValue;
+    try checkScopeOperational(frame);
     const val_op = switch (resolveLocalOperandPinned(frame, value_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
     const ctor_op = switch (resolveLocalOperandPinned(frame, ctor_local)) {
         .ok => |v| v,
-        .stale => return 5,
-        .oom => return 6,
+        .stale => return error.StaleValue,
+        .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, ctor_op);
-    var op_exec = switch (OpExecution.begin(frame, out_exception)) {
-        .ok => |v| v,
-        .err => |st| return st,
-    };
+    var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     return finishBackendBool(frame, &op_exec, api_backend.instanceOf(frame.ctx, val_op.val, ctor_op.val), out_result, out_exception);
 }
@@ -3594,51 +3486,27 @@ noinline fn finishBatchOpFailure(
     caught_exc: ?ActiveEngine.Value,
     extra_raw: ?ActiveEngine.Value,
     out_exception: *u64,
-) c_int {
+) ScopeError {
     if (caught_exc != null) op_exec.noteException();
     if (!op_exec.finishOkOrTeardown()) {
         if (caught_exc) |exc| ActiveEngine.freeValue(frame.ctx, exc) else if (extra_raw) |raw| ActiveEngine.freeValue(frame.ctx, raw);
-        return 4;
+        return error.InstanceNotFound;
     }
     if (caught_exc) |exc| {
-        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return 6;
-        return 1;
+        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+        return error.Exception;
     }
-    return 0;
+    return error.InvalidArgument;
 }
 
 pub const zig_scope = struct {
-    pub const ScopeError = error{
-        Exception,
-        InvalidArgument,
-        WrongThread,
-        InstanceNotFound,
-        StaleValue,
-        OutOfMemory,
-        Unsupported,
-        LoopFailed,
-    };
-
+    pub const ScopeError = FrameError;
     pub const Local = u64;
     pub const Key = u64;
     pub const Persistent = u64;
     pub const undefined_local: Local = hyper_value.VAL_UNDEFINED.raw;
     pub const null_local: Local = hyper_value.VAL_NULL.raw;
-
-    pub fn statusToError(status: c_int) ScopeError!void {
-        return switch (status) {
-            0 => {},
-            1 => error.Exception,
-            2 => error.InvalidArgument,
-            3 => error.WrongThread,
-            4 => error.InstanceNotFound,
-            5 => error.StaleValue,
-            6 => error.OutOfMemory,
-            7 => error.Unsupported,
-            8 => error.LoopFailed,
-            else => error.InvalidArgument,
-        };
-    }
+    pub const statusToError = statusToScopeError;
 
     pub const Scope = struct {
         frame: *LocalFrame,
@@ -3648,136 +3516,156 @@ pub const zig_scope = struct {
             return self.frame.scope_id;
         }
 
-        inline fn finishValueCall(self: *Scope, status: c_int, out_val: u64, exc: u64) ScopeError!Local {
-            self.last_exception = exc;
-            try statusToError(status);
-            return out_val;
-        }
-
-        inline fn finishVoidCall(self: *Scope, status: c_int, exc: u64) ScopeError!void {
-            self.last_exception = exc;
-            return statusToError(status);
-        }
-
-        pub inline fn global(self: *Scope) ScopeError!Local {
+        pub inline fn global(self: *Scope) FrameError!Local {
             var out: u64 = 0;
-            try statusToError(localGlobalWithFrame(self.frame, &out));
+            try localGlobalWithFrame(self.frame, &out);
             return out;
         }
 
-        pub inline fn newObject(self: *Scope) ScopeError!Local {
+        pub inline fn newObject(self: *Scope) FrameError!Local {
             var out: u64 = 0;
-            try statusToError(localNewObjectWithFrame(self.frame, &out));
+            try localNewObjectWithFrame(self.frame, &out);
             return out;
         }
 
-        pub inline fn newArray(self: *Scope) ScopeError!Local {
+        pub inline fn newArray(self: *Scope) FrameError!Local {
             var out: u64 = 0;
-            try statusToError(localNewArrayWithFrame(self.frame, &out));
+            try localNewArrayWithFrame(self.frame, &out);
             return out;
         }
 
-        pub inline fn newString(self: *Scope, input: []const u8) ScopeError!Local {
+        pub inline fn newString(self: *Scope, input: []const u8) FrameError!Local {
             var out: u64 = 0;
-            try statusToError(localNewStringWithFrame(self.frame, input, &out));
+            try localNewStringWithFrame(self.frame, input, &out);
             return out;
         }
 
-        pub inline fn retain(self: *Scope, val: Local) ScopeError!Persistent {
+        pub inline fn retain(self: *Scope, val: Local) FrameError!Persistent {
             var out: u64 = 0;
-            try statusToError(localRetainWithFrame(self.frame, val, &out));
+            try localRetainWithFrame(self.frame, val, &out);
             return out;
         }
 
-        pub inline fn importValue(self: *Scope, val: Persistent) ScopeError!Local {
+        pub inline fn importValue(self: *Scope, val: Persistent) FrameError!Local {
             var out: u64 = 0;
-            try statusToError(localImportWithFrame(self.frame, val, &out));
+            try localImportWithFrame(self.frame, val, &out);
             return out;
         }
 
-        pub inline fn eval(self: *Scope, source: []const u8, filename: []const u8) ScopeError!Local {
+        pub inline fn eval(self: *Scope, source: []const u8, filename: []const u8) FrameError!Local {
+            self.last_exception = 0;
             if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return error.InvalidArgument;
-            try statusToError(checkScopeOperational(self.frame, true));
+            try checkScopeOperational(self.frame);
             var out: u64 = 0;
             var exc: u64 = 0;
-            const rc = localEvaluateWithFrame(self.frame, source, filename, "", "", null, &out, &exc);
-            return self.finishValueCall(rc, out, exc);
+            localEvaluateWithFrame(self.frame, source, filename, "", "", null, &out, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
+            return out;
         }
 
-        pub inline fn getKey(self: *Scope, obj: Local, key: Key) ScopeError!Local {
-            var op_flags: u32 = 0;
-            try statusToError(checkScopeOperationalWithFlags(self.frame, &op_flags));
+        pub inline fn getKey(self: *Scope, obj: Local, key: Key) FrameError!Local {
+            self.last_exception = 0;
+            const op_flags = try checkScopeOperationalWithFlags(self.frame);
             var out: u64 = 0;
             var exc: u64 = 0;
-            return self.finishValueCall(localGetKeyWithFrame(self.frame, op_flags, obj, key, &out, &exc), out, exc);
+            localGetKeyWithFrame(self.frame, op_flags, obj, key, &out, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
+            return out;
         }
 
-        pub inline fn setKey(self: *Scope, obj: Local, key: Key, val: Local) ScopeError!void {
-            var op_flags: u32 = 0;
-            try statusToError(checkScopeOperationalWithFlags(self.frame, &op_flags));
+        pub inline fn setKey(self: *Scope, obj: Local, key: Key, val: Local) FrameError!void {
+            self.last_exception = 0;
+            const op_flags = try checkScopeOperationalWithFlags(self.frame);
             var exc: u64 = 0;
-            return self.finishVoidCall(localSetKeyWithFrame(self.frame, op_flags, obj, key, val, &exc), exc);
+            localSetKeyWithFrame(self.frame, op_flags, obj, key, val, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
         }
 
-        pub inline fn getIndex(self: *Scope, obj: Local, index: u32) ScopeError!Local {
-            var op_flags: u32 = 0;
-            try statusToError(checkScopeOperationalWithFlags(self.frame, &op_flags));
+        pub inline fn getIndex(self: *Scope, obj: Local, index: u32) FrameError!Local {
+            self.last_exception = 0;
+            const op_flags = try checkScopeOperationalWithFlags(self.frame);
             var out: u64 = 0;
             var exc: u64 = 0;
-            return self.finishValueCall(localGetIndexWithFrame(self.frame, op_flags, obj, index, &out, &exc), out, exc);
+            localGetIndexWithFrame(self.frame, op_flags, obj, index, &out, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
+            return out;
         }
 
-        pub inline fn setIndex(self: *Scope, obj: Local, index: u32, val: Local) ScopeError!void {
-            try statusToError(checkScopeOperational(self.frame, true));
+        pub inline fn setIndex(self: *Scope, obj: Local, index: u32, val: Local) FrameError!void {
+            self.last_exception = 0;
+            try checkScopeOperational(self.frame);
             var exc: u64 = 0;
-            return self.finishVoidCall(localSetIndexWithFrame(self.frame, obj, index, val, &exc), exc);
+            localSetIndexWithFrame(self.frame, obj, index, val, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
         }
 
-        pub inline fn callFixed(self: *Scope, comptime argc: usize, func: Local, this_val: Local, args: [argc]Local) ScopeError!Local {
-            var op_flags: u32 = 0;
-            try statusToError(checkScopeOperationalWithFlags(self.frame, &op_flags));
+        pub inline fn callFixed(self: *Scope, comptime argc: usize, func: Local, this_val: Local, args: [argc]Local) FrameError!Local {
+            self.last_exception = 0;
+            const op_flags = try checkScopeOperationalWithFlags(self.frame);
             var out: u64 = 0;
             var exc: u64 = 0;
-            return self.finishValueCall(localCallFixedWithFrame(argc, self.frame, op_flags, func, this_val, args, &out, &exc), out, exc);
+            localCallFixedWithFrame(argc, self.frame, op_flags, func, this_val, args, &out, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
+            return out;
         }
 
-        pub inline fn call(self: *Scope, func: Local, this_val: Local, args: []const Local) ScopeError!Local {
-            var op_flags: u32 = 0;
-            try statusToError(checkScopeOperationalWithFlags(self.frame, &op_flags));
+        pub inline fn call(self: *Scope, func: Local, this_val: Local, args: []const Local) FrameError!Local {
+            self.last_exception = 0;
+            const op_flags = try checkScopeOperationalWithFlags(self.frame);
             var out: u64 = 0;
             var exc: u64 = 0;
             const ptr: ?[*]const u64 = if (args.len == 0) null else args.ptr;
-            return self.finishValueCall(localCallWithFrame(self.frame, op_flags, func, this_val, ptr, args.len, &out, &exc), out, exc);
+            localCallWithFrame(self.frame, op_flags, 0, func, this_val, ptr, args.len, &out, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
+            return out;
         }
 
-        pub inline fn toNumber(self: *Scope, val: Local) ScopeError!f64 {
+        pub inline fn toNumber(self: *Scope, val: Local) FrameError!f64 {
             var out: f64 = 0;
-            try statusToError(localToNumberWithFrame(self.frame, val, &out));
+            try localToNumberWithFrame(self.frame, val, &out);
             return out;
         }
 
-        pub inline fn toBool(self: *Scope, val: Local) ScopeError!bool {
+        pub inline fn toBool(self: *Scope, val: Local) FrameError!bool {
             var out: bool = false;
-            try statusToError(localToBoolWithFrame(self.frame, val, &out));
+            try localToBoolWithFrame(self.frame, val, &out);
             return out;
         }
 
-        pub inline fn toUtf8Into(self: *Scope, val: Local, dst: []u8) ScopeError!usize {
+        pub inline fn toUtf8Into(self: *Scope, val: Local, dst: []u8) FrameError!usize {
+            self.last_exception = 0;
             var len: usize = 0;
             var exc: u64 = 0;
-            const rc = localToUtf8IntoWithFrame(self.frame, val, dst.ptr, dst.len, &len, &exc);
-            self.last_exception = exc;
-            try statusToError(rc);
+            localToUtf8IntoWithFrame(self.frame, val, dst.ptr, dst.len, &len, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
             return len;
         }
 
-        pub inline fn toJsonInto(self: *Scope, val: Local, dst: []u8) ScopeError!usize {
-            try statusToError(checkScopeOperational(self.frame, false));
+        pub inline fn toJsonInto(self: *Scope, val: Local, dst: []u8) FrameError!usize {
+            self.last_exception = 0;
+            try checkScopeOperational(self.frame);
             var len: usize = 0;
             var exc: u64 = 0;
-            const rc = localToJsonIntoWithFrame(self.frame, val, dst.ptr, dst.len, &len, &exc);
-            self.last_exception = exc;
-            try statusToError(rc);
+            localToJsonIntoWithFrame(self.frame, val, dst.ptr, dst.len, &len, &exc) catch |err| {
+                self.last_exception = exc;
+                return err;
+            };
             return len;
         }
 
@@ -3846,3 +3734,13 @@ pub const plan_host = struct {
     pub const freeOperand = @import("local_scope.zig").freeOperand;
     pub const qjsInt32FromVal = @import("local_scope.zig").qjsInt32FromVal;
 };
+
+test "local_scope: token counter rejects exhaustion instead of wrapping" {
+    var counter = std.atomic.Value(u64).init(@as(u64, MAX_LOCAL_TOKEN) - 1);
+    var cur: u64 = 0;
+    var end: u64 = 0;
+    try std.testing.expectEqual(@as(?LocalToken, MAX_LOCAL_TOKEN - 1), allocLocalTokenFromCounter(&counter, &cur, &end));
+    try std.testing.expectEqual(@as(?LocalToken, MAX_LOCAL_TOKEN), allocLocalTokenFromCounter(&counter, &cur, &end));
+    try std.testing.expectEqual(@as(?LocalToken, null), allocLocalTokenFromCounter(&counter, &cur, &end));
+    try std.testing.expectEqual(@as(u64, MAX_LOCAL_TOKEN) + 1, counter.load(.monotonic));
+}

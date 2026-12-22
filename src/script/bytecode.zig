@@ -92,6 +92,15 @@ pub fn compile(
             if (out.bytes) |b| return .{ .bytes = b, .err = null, .err_is_heap = false };
             return .{ .bytes = null, .err = out.err, .err_is_heap = out.err_is_heap };
         },
+        .v8 => {
+            if (comptime !backend.isV8Backend(backend.active_backend)) {
+                return .{ .err = "bytecode cache is not supported on this backend", .err_is_heap = false };
+            }
+            const out = @import("../backend/v8.zig").v8CompileBytecode(ctx, source, filename);
+            if (out.bytes) |b| return .{ .bytes = b, .err = null, .err_is_heap = false };
+            return .{ .bytes = null, .err = out.err, .err_is_heap = out.err_is_heap };
+        },
+        .jsvm => return .{ .err = "bytecode cache is not supported on JSVM backend", .err_is_heap = false },
     }
 }
 
@@ -155,6 +164,13 @@ pub fn runBytecode(instance_id: i32, bytes: []const u8) types.EvalResult {
             }
             return @import("../backend/hermes.zig").hermesRunBytecode(ctx, bytes);
         },
+        .v8 => {
+            if (comptime !backend.isV8Backend(backend.active_backend)) {
+                return .{ .err = "bytecode cache is not supported on this backend", .err_is_heap = false };
+            }
+            return @import("../backend/v8.zig").v8RunBytecode(ctx, bytes);
+        },
+        .jsvm => return .{ .err = "bytecode cache is not supported on JSVM backend", .err_is_heap = false },
     }
 }
 

@@ -95,6 +95,8 @@ typedef enum {
     JSBAY_BACKEND_JSC = 3,
     JSBAY_BACKEND_ESCARGOT = 4,
     JSBAY_BACKEND_HERMES = 5,
+    JSBAY_BACKEND_JSVM = 6,
+    JSBAY_BACKEND_V8 = 7,
 } jsbay_backend_t;
 enum {
     JSBAY_CAP_HEAP_STACK_LIMIT = 1u << 0,           /* set_memory_limit / stack budget (QJS family) */
@@ -144,7 +146,7 @@ bool jsbay_engine_create_with_options(int instance_id, const jsbay_engine_create
 
 /* instance_id is supplied by the caller. Except generation-scoped submission/shutdown controls, request_interrupt, stop_loop, suspend, resume, is_suspended, list, snapshot, set/get_admission_class, resource_global_usage, and destroy, every API here runs on the owning thread, including release. Every output is cleared before work begins. On JSBAY_OK, out_value is non-zero and out_exception is zero; on JSBAY_EXCEPTION, out_value is zero and out_exception is a non-zero live thrown JS value (it need not be an Error); all other failures leave both outputs zero. */
 
-/* Process-wide build identity. No instance required; thread-safe. out must be non-NULL and struct_size must be at least sizeof(*out). On success the string pointers are library-owned NUL-terminated C strings that remain valid for the lifetime of the loaded library (do not free them). commit is "" when the build did not record a git revision. backend is the compile-time -Dbackend tag: "quickjs_ng", "quickjs", "jsc", "escargot", or "hermes". Returns false when out is NULL or struct_size is too small. */
+/* Process-wide build identity. No instance required; thread-safe. out must be non-NULL and struct_size must be at least sizeof(*out). On success the string pointers are library-owned NUL-terminated C strings that remain valid for the lifetime of the loaded library (do not free them). commit is "" when the build did not record a git revision. backend is the compile-time -Dbackend tag: "quickjs_ng", "quickjs", "jsc", "escargot", "hermes", "jsvm", or "v8". Returns false when out is NULL or struct_size is too small. */
 typedef struct {
     uint32_t struct_size;
     const char *version;

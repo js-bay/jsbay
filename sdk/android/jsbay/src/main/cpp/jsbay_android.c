@@ -2665,11 +2665,15 @@ static jdouble local_call_many_number(JNIEnv *e, jclass c, jobject engine, jlong
                                       jlong this_val, jdoubleArray args_arr, jint argc_per_call,
                                       jboolean sloppy_this) {
     (void)c;
-    if (!args_arr || argc_per_call < 0) {
+    if (!args_arr || argc_per_call <= 0) {
         raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
         return 0.0;
     }
     jsize len = (*e)->GetArrayLength(e, args_arr);
+    if (len % argc_per_call != 0) {
+        raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
+        return 0.0;
+    }
     jdouble stack_args[256];
     jdouble *buf = stack_args;
     if (len > 256) {

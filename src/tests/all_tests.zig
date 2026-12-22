@@ -34,12 +34,14 @@ comptime {
     _ = @import("engine_state_admission_tests.zig");
     _ = @import("engine_thread_value_tests.zig");
     _ = @import("engine_thread_boundary_tests.zig");
+    if (!spike or backend.isV8Backend(backend.active_backend)) {
+        _ = @import("execution_cpu_yield_runtime_tests.zig");
+    }
     if (!spike) {
         _ = @import("self_driven_loop_tests.zig");
         _ = @import("generation_scope_loop_failure_tests.zig");
         _ = @import("shutdown_race_tests.zig");
         _ = @import("execution_cpu_runtime_tests.zig");
-        _ = @import("execution_cpu_yield_runtime_tests.zig");
         _ = @import("internal_thread_safety_tests.zig");
         _ = @import("debugger_tests.zig");
         if (build_options.inspector_transport) {
@@ -86,8 +88,8 @@ comptime {
     _ = @import("bytecode_tests.zig");
     _ = @import("fuzz_tests.zig");
     _ = @import("boundary_regressions_tests.zig");
-    // Disk cache: Hermes .hbc + fingerprint store; Escargot has no bytecode blob — keep gated.
-    if (build_options.bytecode_cache and (!spike or backend.isHermesBackend(backend.active_backend))) {
+    // Disk cache: Hermes .hbc and V8 code cache; Escargot has no bytecode blob — keep gated.
+    if (build_options.bytecode_cache and (!spike or backend.isHermesBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend))) {
         _ = @import("cache_tests.zig");
     } else if (!spike) {
         _ = @import("cache_disabled_tests.zig");
@@ -106,23 +108,23 @@ comptime {
     // ESM: Escargot ModuleLoader; Hermes skips inside modules_tests.
     _ = @import("modules_tests.zig");
     _ = @import("modules_pack_tests.zig");
-    if (!spike) {
+    if (!spike or backend.isV8Backend(backend.active_backend)) {
         _ = @import("c_api_tests.zig");
-        _ = @import("generation_scope_tests.zig");
+        if (!spike) _ = @import("generation_scope_tests.zig");
         _ = @import("generation_interrupt_tests.zig");
         _ = @import("c_api_resource_tests.zig");
         _ = @import("c_api_boundary_tests.zig");
         _ = @import("c_api_alloc_tests.zig");
-        _ = @import("submission_tests.zig");
-        _ = @import("submission_drain_tests.zig");
+        if (!spike) _ = @import("submission_tests.zig");
+        if (!spike) _ = @import("submission_drain_tests.zig");
         _ = @import("runtime_boundary_tests.zig");
         _ = @import("borrowed_retain_tests.zig");
     }
-    // object_ops: Escargot full; Hermes imported (trap/exception paths must not ABRT).
-    if (!spike or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) {
+    // object_ops: Escargot full; Hermes/V8 imported (trap/exception paths must not ABRT).
+    if (!spike or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend)) {
         _ = @import("object_ops_tests.zig");
     }
-    if (!spike) {
+    if (!spike or backend.isV8Backend(backend.active_backend)) {
         _ = @import("runtime_control_tests.zig");
     }
     // buffers_tests: basic + finalizer in spike scope; advanced cases Skip inside the suite. Transfer: Escargot native; Hermes polyfill (detachArrayBuffer + copy). Tight-cap case still QJS-only Skip inside.
@@ -135,10 +137,15 @@ comptime {
         _ = @import("escargot_eval_boundary_tests.zig");
     }
     _ = @import("weakcb_tests.zig");
-    if (!spike) {
+    if (!spike or backend.isV8Backend(backend.active_backend)) {
         _ = @import("reference_lifetime_tests.zig");
+    }
+    if (!spike) {
         _ = @import("reference_boundary_tests.zig");
         _ = @import("value_contract_tests.zig");
+    }
+    if (backend.isV8Backend(backend.active_backend)) {
+        _ = @import("v8_regressions_tests.zig");
     }
     _ = @import("buffer_contract_tests.zig");
     if (!spike) {
@@ -150,9 +157,11 @@ comptime {
     _ = @import("rejection_tracker_tests.zig");
     _ = @import("rejection_tracker_boundary_tests.zig");
     if (!spike) _ = @import("rejection_tracker_recovery_tests.zig");
+    if (!spike or backend.isV8Backend(backend.active_backend)) {
+        _ = @import("finalizer_contract_tests.zig");
+    }
     if (!spike) {
         _ = @import("engine_thread_guard_tests.zig");
-        _ = @import("finalizer_contract_tests.zig");
     }
     _ = @import("nested_rejection_legacy_tests.zig");
     _ = @import("nested_rejection_tests.zig");
@@ -202,12 +211,14 @@ comptime {
     }
     // bind_sync / syncTrampoline ride on spikeInstall — import on spike too.
     _ = @import("native_sync_tests.zig");
+    if (!spike or backend.isV8Backend(backend.active_backend)) {
+        _ = @import("async_budget_tests.zig");
+    }
     if (!spike) {
         _ = @import("async_promise_tests.zig");
         _ = @import("async_cancel_admission_tests.zig");
         _ = @import("async_api_boundary_tests.zig");
         _ = @import("async_generation_failure_tests.zig");
-        _ = @import("async_budget_tests.zig");
         _ = @import("primjs_patch_semantics_tests.zig");
         _ = @import("async_bridge_tests.zig");
         _ = @import("resource_limit_tests.zig");

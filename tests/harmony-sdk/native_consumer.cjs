@@ -561,10 +561,47 @@ try {
     const g = scope.global()
     const recordFn = scope.evaluate('(function(p) { return p.x + p.y + (p.ok ? 1 : 0); })')
     expect(scope.recordCallNumber(recordFn, g, [kXRecord, kY, kOk], [10, 9, 1]) === 20, 'recordCallNumber returns 20')
+    const snapshotInput = new Float64Array([10, 9, 1])
+    const reentrantKeys = [kXRecord]
+    Object.defineProperty(reentrantKeys, 1, {
+      enumerable: true,
+      get() {
+        snapshotInput.fill(999)
+        return kY
+      },
+    })
+    Object.defineProperty(reentrantKeys, 2, { enumerable: true, value: kOk })
+    expect(scope.recordCallNumber(recordFn, g, reentrantKeys, snapshotInput) === 20, 'recordCallNumber snapshots Float64Array before reading keys')
     const rows = new Float64Array([10, 0, 0, 20, 10, 1, 30, 1, 0])
     expect(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], rows, 3, 3) === 31, 'recordCallManyNumber Float64Array returns 31')
     expect(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], [10, 0, 0, 20, 10, 1, 30, 1, 0], 3, 3) === 31, 'recordCallManyNumber array returns 31')
   })
+  let priorTurnMark = null
+  native.withTurn(turnEngine, scope => {
+    priorTurnMark = scope.mark()
+  })
+  native.withTurn(turnEngine, scope => {
+    expectStatus(() => scope.rewind(priorTurnMark), Status.INVALID_ARGUMENT, 'rewind rejects mark from previous turn')
+    const outerMark = scope.mark()
+    const m1 = scope.mark()
+    scope.rewind(outerMark)
+    expectStatus(() => scope.rewind(m1), Status.INVALID_ARGUMENT, 'rewind rejects superseded mark')
+    native.withTurn(turnEngine, inner => {
+      expectStatus(() => inner.rewind(outerMark), Status.INVALID_ARGUMENT, 'inner turn rewind rejects outer turn mark')
+    })
+    scope.rewind(outerMark)
+  })
+  const foreignMarkEngine = native.create(1009)
+  try {
+    native.withTurn(turnEngine, outerScope => {
+      const mOther = outerScope.mark()
+      native.withTurn(foreignMarkEngine, otherScope => {
+        expectStatus(() => otherScope.rewind(mOther), Status.INVALID_ARGUMENT, 'rewind rejects mark from another engine')
+      })
+    })
+  } finally {
+    native.close(foreignMarkEngine)
+  }
   native.releaseKey(turnEngine, kXRecord)
   native.close(turnEngine)
   expectStatus(() => escapedScope.global(), Status.INSTANCE_NOT_FOUND, 'escaped TurnScope after close reports InstanceNotFound')

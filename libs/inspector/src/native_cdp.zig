@@ -5,7 +5,9 @@ pub fn Module(comptime Host: type) type {
         const state_mod = @import("state.zig").Module(Host);
         const json_writer = @import("json_writer.zig").Module(Host);
         const InspectorState = state_mod.InspectorState;
-        const enabled = backend.active_backend == .hermes;
+        const is_hermes = backend.active_backend == .hermes;
+        const is_v8 = backend.active_backend == .v8;
+        const enabled = is_hermes or is_v8;
         const api = if (enabled) backend.ActiveEngineModule.c_api else struct {};
         const Callback = *const fn (?*anyopaque) callconv(.c) void;
 
@@ -13,6 +15,7 @@ pub fn Module(comptime Host: type) type {
 
         // The native bridge copies these decoded fields inside the sink. No JSON allocation or borrowed slice crosses the callback's lifetime.
         fn parseMessage(json: [*]const u8, len: usize, sink: *const fn (?*anyopaque, *const MessageInfo) callconv(.c) void, target: ?*anyopaque) callconv(.c) bool {
+            if (comptime !enabled) return false;
             const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, json[0..len], .{}) catch return false;
             defer parsed.deinit();
             if (parsed.value != .object) return false;
@@ -120,31 +123,49 @@ pub fn Module(comptime Host: type) type {
         pub fn start(state: *InspectorState) bool {
             if (comptime !enabled) return true;
             const ctx = Host.engine.getContext(state.instance_id) orelse return false;
-            state.native_debugger = api.hermes_inspector_start(ctx, state.instance_id, emit, close, enqueue, state, parseMessage, state.transport.maxMessageBytes(), state.transport.maxBacklogBytes()) orelse return false;
+            state.native_debugger = if (comptime is_v8)
+                api.v8_inspector_start(ctx, state.instance_id, emit, close, enqueue, state, parseMessage, state.transport.maxMessageBytes(), state.transport.maxBacklogBytes()) orelse return false
+            else
+                api.hermes_inspector_start(ctx, state.instance_id, emit, close, enqueue, state, parseMessage, state.transport.maxMessageBytes(), state.transport.maxBacklogBytes()) orelse return false;
             return true;
         }
 
         pub fn setDeliveryObserver(state: *InspectorState, observed: bool) void {
             if (comptime !enabled) return;
             if (state.native_debugger) |native| {
-                api.jsbay_hermes_inspector_set_delivery_observer(@ptrCast(native), observed);
+                if (comptime is_v8) {
+                    api.jsbay_v8_inspector_set_delivery_observer(@ptrCast(native), observed);
+                } else {
+                    api.jsbay_hermes_inspector_set_delivery_observer(@ptrCast(native), observed);
+                }
             }
         }
 
         pub fn sessionOpened(state: *InspectorState, session_id: u64) bool {
             if (comptime !enabled) return true;
-            return api.hermes_inspector_session_open(@ptrCast(state.native_debugger), session_id);
+            return if (comptime is_v8)
+                api.v8_inspector_session_open(@ptrCast(state.native_debugger), session_id)
+            else
+                api.hermes_inspector_session_open(@ptrCast(state.native_debugger), session_id);
         }
 
         pub fn sessionClosed(state: *InspectorState, session_id: u64) void {
             if (comptime !enabled) return;
-            api.hermes_inspector_session_close(@ptrCast(state.native_debugger), session_id);
+            if (comptime is_v8) {
+                api.v8_inspector_session_close(@ptrCast(state.native_debugger), session_id);
+            } else {
+                api.hermes_inspector_session_close(@ptrCast(state.native_debugger), session_id);
+            }
         }
 
         pub fn deliveryComplete(state: *InspectorState, session_id: u64, token: u64) void {
             if (comptime !enabled) return;
             if (state.native_debugger) |native| {
-                api.jsbay_hermes_inspector_delivery_complete(@ptrCast(native), session_id, token);
+                if (comptime is_v8) {
+                    api.jsbay_v8_inspector_delivery_complete(@ptrCast(native), session_id, token);
+                } else {
+                    api.jsbay_hermes_inspector_delivery_complete(@ptrCast(native), session_id, token);
+                }
             }
         }
 
@@ -152,7 +173,11 @@ pub fn Module(comptime Host: type) type {
             if (comptime !enabled) return false;
             // Keep every engine-owned object handle in the native agent's namespace, including values returned by paused-frame evaluation.
             if (!std.mem.startsWith(u8, method, "Runtime.") and !std.mem.startsWith(u8, method, "Debugger.") and !std.mem.startsWith(u8, method, "Profiler.") and !std.mem.startsWith(u8, method, "HeapProfiler.")) return false;
-            if (!api.hermes_inspector_message(@ptrCast(state.native_debugger), session_id, text.ptr, text.len)) {
+            const accepted = if (comptime is_v8)
+                api.v8_inspector_message(@ptrCast(state.native_debugger), session_id, text.ptr, text.len)
+            else
+                api.hermes_inspector_message(@ptrCast(state.native_debugger), session_id, text.ptr, text.len);
+            if (!accepted) {
                 json_writer.sendError(state, session_id, request_id, -32000, "Native debugger rejected the command");
             }
             return true;
@@ -160,7 +185,9 @@ pub fn Module(comptime Host: type) type {
 
         pub fn closeSessions(state: *InspectorState) void {
             if (comptime !enabled) return;
-            if (state.native_debugger) |native| api.hermes_inspector_close_sessions(@ptrCast(native));
+            if (state.native_debugger) |native| {
+                if (comptime is_v8) api.v8_inspector_close_sessions(@ptrCast(native)) else api.hermes_inspector_close_sessions(@ptrCast(native));
+            }
         }
 
         pub fn stop(state: *InspectorState) void {
@@ -168,7 +195,7 @@ pub fn Module(comptime Host: type) type {
             if (state.native_debugger) |native| {
                 closeSessions(state);
                 Host.dispatch.releaseTasksForOwner(state.instance_id, state);
-                api.hermes_inspector_stop(@ptrCast(native));
+                if (comptime is_v8) api.v8_inspector_stop(@ptrCast(native)) else api.hermes_inspector_stop(@ptrCast(native));
                 Host.dispatch.releaseTasksForOwner(state.instance_id, state);
                 state.native_debugger = null;
             }

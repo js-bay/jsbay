@@ -139,7 +139,7 @@ pub fn installLocalF64(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEng
 fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
     ensureInitialized(alloc);
     if (comptime backend.isJscApiBackend(backend.active_backend)) return jscInstall(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
-    if (comptime backend.isSpikeBackend(backend.active_backend)) {
+    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         if (callback) |cb| return spikeInstall(alloc, id, ctx, name, cb, user_data, finalize);
         return .out_of_memory;
     }
@@ -262,18 +262,32 @@ fn spikeThrow(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend
         return null;
     }
     if (comptime backend.active_backend == .hermes) @import("../backend/hermes/c_api.zig").hermes_throw(ctx, message);
+    if (comptime backend.active_backend == .jsvm) @import("../backend/jsvm/c_api.zig").jsvm_throw(ctx, message);
+    if (comptime backend.active_backend == .v8) @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
     return null;
 }
 
 fn spikeThrowValue(ctx: backend.ActiveEngine.Context, exception: backend.ActiveEngine.Value) backend.ActiveEngine.Value {
-    if (comptime backend.isSpikeBackend(backend.active_backend)) {
+    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         if (comptime backend.active_backend == .escargot) {
             @import("../backend/escargot/c_api.zig").escargot_throw_value(ctx, exception);
-        } else {
+        } else if (comptime backend.active_backend == .v8) {
+            const api = @import("../backend/v8/c_api.zig");
+            if (!api.v8_take_throw_value(ctx, exception)) {
+                backend.ActiveEngine.freeValue(ctx, exception);
+                api.v8_throw_static(ctx, "native callback exception transfer failed");
+            }
+        } else if (comptime backend.active_backend == .hermes) {
             const api = @import("../backend/hermes/c_api.zig");
             if (!api.hermes_take_throw_value(ctx, exception)) {
                 backend.ActiveEngine.freeValue(ctx, exception);
                 api.hermes_throw_static(ctx, "native callback exception transfer failed");
+            }
+        } else {
+            const api = @import("../backend/jsvm/c_api.zig");
+            if (!api.jsvm_take_throw_value(ctx, exception)) {
+                backend.ActiveEngine.freeValue(ctx, exception);
+                api.jsvm_throw_static(ctx, "native callback exception transfer failed");
             }
         }
         return null;
@@ -599,6 +613,7 @@ fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, bind
         heap_args = h;
         break :blk h;
     };
+    var coerced = false;
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const raw = argv[i];
@@ -612,10 +627,12 @@ fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, bind
                 continue;
             }
         }
+        coerced = true;
         var d: f64 = 0;
         if (m.qjs.JS_ToFloat64(ctx, &d, raw) < 0) return m.c_api.JS_EXCEPTION;
         args_slice[i] = d;
     }
+    if (coerced) if (bindingAbortCheck(binding)) |msg| return statusException(ctx, msg);
     var out_val: f64 = 0;
     const rc = f64_cb(binding.user_data, count, if (count == 0) null else args_slice.ptr, &out_val);
     if (rc == 0) {
@@ -720,6 +737,7 @@ fn dispatchJscF64(ctx: jsc.JSContextRef, argc: usize, argv: [*c]const jsc.JSValu
         heap_args = h;
         break :blk h;
     };
+    var coerced = false;
     var i: usize = 0;
     while (i < argc) : (i += 1) {
         const raw = argv[i];
@@ -736,6 +754,7 @@ fn dispatchJscF64(ctx: jsc.JSContextRef, argc: usize, argv: [*c]const jsc.JSValu
                 else => {},
             };
         }
+        coerced = true;
         var inner_exc: m.jsc.JSValueRef = null;
         const d = m.jsc.JSValueToNumber(ctx, raw, &inner_exc);
         if (inner_exc != null) {
@@ -744,6 +763,7 @@ fn dispatchJscF64(ctx: jsc.JSContextRef, argc: usize, argv: [*c]const jsc.JSValu
         }
         args_slice[i] = d;
     }
+    if (coerced) if (bindingAbortCheck(live)) |msg| return common.throwError(ctx, exception, std.mem.span(msg));
     var out_val: f64 = 0;
     const rc = f64_cb(live.user_data, argc, if (argc == 0) null else args_slice.ptr, &out_val);
     if (rc == 0) {

@@ -14,8 +14,8 @@ const c_api = @import("../c_api.zig");
 const cjs_tests = @import("cjs_tests.zig");
 
 test "cjs: sub-4KiB module hits on the second evaluate" {
-    // `__jsbay_cjsCache` is the QuickJS-family public surface for bytecode-cached CommonJS.
-    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend))
+    // `__jsbay_cjsCache` supports QuickJS-family and V8 backends for bytecode-cached CommonJS.
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend))
         return error.SkipZigTest;
 
     var ctx = cjs_tests.CjsLoaderCtx.init(testing.allocator);

@@ -41,6 +41,15 @@ const moduleConfig = JSON.parse(fs.readFileSync(path.join(template, 'entry/src/m
 moduleConfig.module.abilities = moduleConfig.module.abilities.filter(ability => ability.name === 'EntryAbility');
 moduleConfig.module.requestPermissions = [{ name: 'ohos.permission.INTERNET' }];
 writeJson('entry/src/main/module.json5', moduleConfig);
+writeJson('entry/build-profile.json5', {
+  apiType: 'stageMode',
+  buildOption: {
+    sourceOption: {
+      workers: ['./src/main/ets/workers/InspectorWorker.ets'],
+    },
+  },
+  targets: [{ name: 'default' }],
+});
 writeJson('package.json', { name: 'jsbay-inspector', version: '1.0.0', private: true });
 writeJson('oh-package.json5', { modelVersion: '5.0.0', name: 'jsbay-inspector', version: '1.0.0', dependencies: {} });
 writeJson('entry/oh-package.json5', { modelVersion: '5.0.0', name: 'entry', version: '1.0.0', dependencies: { '@js-bay/harmony': `file:${har}` } });

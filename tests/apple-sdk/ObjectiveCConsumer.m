@@ -206,6 +206,19 @@ int jsbay_objc_sdk_probe(void) {
         JSBayValue *noCopyBuffer = [engine arrayBufferValueNoCopy:noCopyData error:&error];
         Check([[noCopyBuffer dataValue:&error] isEqualToData:expectedBytes],
               @"no-copy buffer payload mismatch");
+        JSBayValue *mutateNoCopy =
+            [engine evaluate:@"(function(b) { var u = new Uint8Array(b); u[0] = 77; return u[0]; })"
+                    filename:@"mutate-nocopy.js"
+                       cache:nil
+                       error:&error];
+        JSBayValue *mutatedByte = [mutateNoCopy callWithThis:nil
+                                                   arguments:@[ noCopyBuffer ]
+                                                       error:&error];
+        double mutatedByteValue = 0;
+        Check([mutatedByte numberValue:&mutatedByteValue error:&error] && mutatedByteValue == 77,
+              @"mutable NSData copy allows JS typed-array writes");
+        Check(((const uint8_t *)noCopyData.bytes)[0] == inputBytes[0],
+              @"caller NSData bytes must stay unchanged after JS writes");
         Check([[[engine arrayBufferValueNoCopy:[NSData data]
                                          error:&error] dataValue:&error] length] == 0,
               @"empty no-copy buffer mismatch");

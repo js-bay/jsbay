@@ -64,6 +64,7 @@ struct TurnScopeGuard {
     Engine *engine;
     jsbay_scope_t prev_scope;
     uint64_t prev_gen;
+    uint64_t prev_mark_gen;
     size_t prev_base;
     size_t prev_marks_base;
     size_t prev_slots_size;
@@ -72,11 +73,12 @@ struct TurnScopeGuard {
 
     TurnScopeGuard(Engine *e, jsbay_scope_t scope, uint64_t gen)
         : engine(e), prev_scope(e->active_turn_scope), prev_gen(e->active_turn_gen),
-          prev_base(e->active_turn_base), prev_marks_base(e->active_marks_base),
-          prev_slots_size(e->turn_slots.size()), prev_marks_size(e->turn_marks.size()),
-          prev_global_slot(e->active_global_slot) {
+          prev_mark_gen(e->active_mark_gen), prev_base(e->active_turn_base),
+          prev_marks_base(e->active_marks_base), prev_slots_size(e->turn_slots.size()),
+          prev_marks_size(e->turn_marks.size()), prev_global_slot(e->active_global_slot) {
         e->active_turn_scope = scope;
         e->active_turn_gen = gen;
+        e->active_mark_gen = gen;
         e->active_turn_base = prev_slots_size;
         e->active_marks_base = prev_marks_size;
         e->active_global_slot = 0;
@@ -87,6 +89,7 @@ struct TurnScopeGuard {
         engine->turn_marks.resize(prev_marks_size);
         engine->active_turn_scope = prev_scope;
         engine->active_turn_gen = prev_gen;
+        engine->active_mark_gen = prev_mark_gen;
         engine->active_turn_base = prev_base;
         engine->active_marks_base = prev_marks_base;
         engine->active_global_slot = prev_global_slot;
@@ -544,7 +547,8 @@ static napi_value turnScopeRecordCallNumber(napi_env env, napi_callback_info inf
                 napi_ok ||
             ttype != napi_float64_array || ta_len != klen)
             return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
-        vals_ptr = static_cast<const double *>(raw);
+        if (klen > 0)
+            std::memcpy(vals_buf, raw, klen * sizeof(double));
     } else {
         if (napi_get_array_length(env, argv[3], &vlen) != napi_ok || vlen != klen)
             return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
@@ -1186,14 +1190,19 @@ static napi_value turnScopeMark(napi_env env, napi_callback_info info) {
     Engine *engine = requireActiveTurn(env, info, &argc, nullptr);
     if (!engine)
         return nullptr;
+    if (engine->turn_marks.size() > 0xFFFFU || engine->active_mark_gen == 0 ||
+        engine->active_mark_gen >= TURN_GEN_LIMIT)
+        return throwTurnStatus(env, JSBAY_OUT_OF_MEMORY);
     jsbay_scope_mark_t mark = 0;
     const jsbay_status_t st = jsbay_scope_mark(engine->active_turn_scope, &mark);
     if (st != JSBAY_OK)
         return throwTurnStatus(env, st);
-    const int32_t mark_id = static_cast<int32_t>(engine->turn_marks.size());
-    engine->turn_marks.push_back({mark, engine->turn_slots.size()});
+    const size_t mark_id = engine->turn_marks.size();
+    engine->turn_marks.push_back({engine->active_mark_gen, mark, engine->turn_slots.size()});
+    const uint64_t packed =
+        (engine->active_mark_gen << 16) | static_cast<uint64_t>(mark_id);
     napi_value out = nullptr;
-    napi_create_int32(env, mark_id, &out);
+    napi_create_double(env, static_cast<double>(packed), &out);
     return out;
 }
 
@@ -1203,29 +1212,37 @@ static napi_value turnScopeRewind(napi_env env, napi_callback_info info) {
     Engine *engine = requireActiveTurn(env, info, &argc, argv);
     if (!engine)
         return nullptr;
-    int32_t mark_id = -1;
-    if (argc < 1 || napi_get_value_int32(env, argv[0], &mark_id) != napi_ok || mark_id < 0 ||
-        static_cast<size_t>(mark_id) < engine->active_marks_base ||
-        static_cast<size_t>(mark_id) >= engine->turn_marks.size())
+    double raw_mark = -1.0;
+    if (argc < 1 || napi_get_value_double(env, argv[0], &raw_mark) != napi_ok ||
+        !std::isfinite(raw_mark) || std::floor(raw_mark) != raw_mark || raw_mark < 0.0 ||
+        raw_mark > 9007199254740991.0)
         return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
-    const auto entry = engine->turn_marks[static_cast<size_t>(mark_id)];
-    const jsbay_status_t st = jsbay_scope_rewind(engine->active_turn_scope, entry.first);
+    const uint64_t packed = static_cast<uint64_t>(raw_mark);
+    const uint64_t scope_gen = packed >> 16;
+    const size_t mark_id = static_cast<size_t>(packed & 0xFFFFU);
+    if (scope_gen == 0 || scope_gen != engine->active_mark_gen ||
+        mark_id < engine->active_marks_base || mark_id >= engine->turn_marks.size())
+        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    const auto entry = engine->turn_marks[mark_id];
+    if (entry.scope_gen != scope_gen)
+        return throwTurnStatus(env, JSBAY_INVALID_ARGUMENT);
+    const jsbay_status_t st = jsbay_scope_rewind(engine->active_turn_scope, entry.native_mark);
     if (st != JSBAY_OK)
         return throwTurnStatus(env, st);
-    if (entry.second < engine->turn_slots.size()) {
+    if (entry.slots_size < engine->turn_slots.size()) {
         uint64_t next_gen = 0;
         if (!allocTurnGen(&next_gen))
             return throwTurnStatus(env, JSBAY_OUT_OF_MEMORY);
         if (engine->active_global_slot != 0) {
             const size_t global_idx =
                 static_cast<size_t>(static_cast<uint64_t>(engine->active_global_slot) & 0xFFFFU);
-            if (global_idx >= entry.second)
+            if (global_idx >= entry.slots_size)
                 engine->active_global_slot = 0;
         }
-        engine->turn_slots.resize(entry.second);
+        engine->turn_slots.resize(entry.slots_size);
         engine->active_turn_gen = next_gen;
     }
-    engine->turn_marks.resize(static_cast<size_t>(mark_id) + 1);
+    engine->turn_marks.resize(mark_id + 1);
     return undefined(env);
 }
 

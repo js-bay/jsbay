@@ -18,6 +18,18 @@ fn rootBackendProtect(ctx: ActiveEngine.Context, cell: *RootCell) ?Local {
             const v = c.hermes_root_protect(ctx, @ptrCast(id));
             break :blk if (v == null) null else v;
         },
+        .jsvm => blk: {
+            const c = @import("../backend/jsvm/c_api.zig");
+            const id = cell.identity orelse break :blk null;
+            const v = c.jsvm_root_protect(ctx, @ptrCast(id));
+            break :blk v;
+        },
+        .v8 => blk: {
+            const c = @import("../backend/v8/c_api.zig");
+            const id = cell.identity orelse break :blk null;
+            const v = c.v8_root_protect(ctx, @ptrCast(id));
+            break :blk if (v == null) null else v;
+        },
     };
 }
 
@@ -25,7 +37,7 @@ fn rootBackendUnprotect(ctx: ActiveEngine.Context, v: Local) void {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.weak.jsbay_qjsRootUnprotect(ctx, v),
         .jsc => @import("../backend/jsc/weak.zig").jsbay_qjsRootUnprotect(ctx, v),
-        .escargot, .hermes => ActiveEngine.freeValue(ctx, v),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.freeValue(ctx, v),
     }
 }
 
@@ -34,6 +46,14 @@ fn rootBackendIdentityCreate(ctx: ActiveEngine.Context, v: Local) ?*anyopaque {
         .hermes => blk: {
             const c = @import("../backend/hermes/c_api.zig");
             break :blk @ptrCast(c.hermes_root_identity_create(ctx, v));
+        },
+        .jsvm => blk: {
+            const c = @import("../backend/jsvm/c_api.zig");
+            break :blk @ptrCast(c.jsvm_root_identity_create(ctx, v));
+        },
+        .v8 => blk: {
+            const c = @import("../backend/v8/c_api.zig");
+            break :blk @ptrCast(c.v8_root_identity_create(ctx, v));
         },
         else => null,
     };
@@ -44,6 +64,12 @@ fn rootBackendIdentityFree(ctx: ActiveEngine.Context, identity: ?*anyopaque) voi
     if (comptime backend.active_backend == .hermes) {
         const c = @import("../backend/hermes/c_api.zig");
         c.hermes_root_identity_free(ctx, @ptrCast(id));
+    } else if (comptime backend.active_backend == .jsvm) {
+        const c = @import("../backend/jsvm/c_api.zig");
+        c.jsvm_root_identity_free(ctx, @ptrCast(id));
+    } else if (comptime backend.active_backend == .v8) {
+        const c = @import("../backend/v8/c_api.zig");
+        c.v8_root_identity_free(ctx, @ptrCast(id));
     }
 }
 
@@ -96,7 +122,7 @@ pub const Rooted = struct {
             return Rooted{ .instance_id = instance_id, .cell = null };
         };
         const identity = rootBackendIdentityCreate(ctx, v);
-        if (comptime backend.active_backend == .hermes) {
+        if (comptime backend.active_backend == .hermes or backend.active_backend == .jsvm or backend.active_backend == .v8) {
             if (identity == null) {
                 inst.allocator.destroy(cell);
                 return Rooted{ .instance_id = instance_id, .cell = null };
@@ -149,7 +175,7 @@ pub const Rooted = struct {
         if (cell.root_count == 0 and cell.protected) {
             rootBackendUnprotect(cell.ctx, cell.val);
             cell.protected = false;
-            if (comptime backend.active_backend == .hermes) {
+            if (comptime backend.active_backend == .hermes or backend.active_backend == .jsvm or backend.active_backend == .v8) {
                 cell.val = ActiveEngine.undefinedValue();
             }
         }

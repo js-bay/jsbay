@@ -36,7 +36,7 @@ pub fn install(
     func: host_value.HostFn,
     user_data: ?*anyopaque,
 ) bool {
-    if (comptime !backend.isSpikeBackend(backend.active_backend)) return false;
+    if (comptime !backend.isSpikeBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend)) return false;
     // Escargot: refuse cross-thread install once the engine thread owns the Context.
     if (comptime backend.active_backend == .escargot) {
         const et = @import("../runtime/engine_thread.zig");
@@ -143,6 +143,13 @@ fn throwMsg(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend.A
     }
     if (comptime backend.active_backend == .hermes) {
         @import("../backend/hermes/c_api.zig").hermes_throw(ctx, message);
+        return null;
+    }
+    if (comptime backend.active_backend == .jsvm) {
+        @import("../backend/jsvm/c_api.zig").jsvm_throw(ctx, message);
+    }
+    if (comptime backend.active_backend == .v8) {
+        @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
         return null;
     }
     return null;

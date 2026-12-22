@@ -284,7 +284,7 @@ pub fn kindFromBackend(code: c_int) ?TypedArrayKind {
             if (code == jsc_mod.JSC_TA_BIG_UINT64) return .big_uint64;
             return null;
         },
-        .escargot, .hermes => {
+        .escargot, .hermes, .jsvm, .v8 => {
             // Bridge kind codes: 0=Int8 1=Uint8 2=Uint8C 3=Int16 4=Uint16 5=Int32 6=Uint32 7=Float32 8=Float64 9=BigInt64 10=BigUint64
             return switch (code) {
                 0 => .int8,
