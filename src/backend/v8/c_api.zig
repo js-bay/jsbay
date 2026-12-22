@@ -225,6 +225,11 @@ pub extern fn v8_get_external(ctx: ?*Context, v: Value) ?*anyopaque;
 pub extern fn v8_is_external(ctx: ?*Context, v: Value) bool;
 pub extern fn v8_weak_attach_finalizer(ctx: ?*Context, target: Value, user_data: ?*anyopaque, cb: WeakFinalizer) bool;
 
+pub const RootIdentity = opaque {};
+pub extern fn v8_root_identity_create(ctx: ?*Context, v: Value) ?*RootIdentity;
+pub extern fn v8_root_protect(ctx: ?*Context, id: ?*RootIdentity) Value;
+pub extern fn v8_root_identity_free(ctx: ?*Context, id: ?*RootIdentity) void;
+
 pub extern fn v8_host_object_create(ctx: ?*Context, instance_id: i32, user_data: ?*anyopaque, get_fn: ?HostGetFn, set_fn: ?HostSetFn, names_fn: ?HostNamesFn, finalize_fn: ?HostFinalizeFn) Value;
 pub extern fn v8_native_handle_create(ctx: ?*Context, handle_data: ?*anyopaque, call_fn: ?NativeFn, finalize: ?NhFinalize) Value;
 pub extern fn v8_native_handle_get(ctx: ?*Context, v: Value) ?*anyopaque;

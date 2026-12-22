@@ -48,9 +48,9 @@ const Host = struct {
         const self: *Host = @ptrCast(@alignCast(raw));
         if (std.mem.indexOf(u8, text, "\"id\":42") != null and std.mem.indexOf(u8, text, "\"error\"") != null) self.rejected.store(true, .seq_cst);
         if (std.mem.indexOf(u8, text, "\"id\":5") != null) self.response_5.store(true, .seq_cst);
-        if (self.auto_resume_loop) {
-            if (std.mem.indexOf(u8, text, "Debugger.paused") != null) {
-                self.paused_seen.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, text, "Debugger.paused") != null) {
+            self.paused_seen.store(true, .seq_cst);
+            if (self.auto_resume_loop) {
                 self.emit(.message, "{\"id\":901,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.__nativeLoopDone = true;\"}}");
                 self.emit(.message, "{\"id\":902,\"method\":\"Debugger.resume\"}");
             }
@@ -349,6 +349,45 @@ comptime {
 
                 try helpers.evalOk(id, "globalThis.__nativeLoopDone = false; __nativeLoopEntered(); while (!globalThis.__nativeLoopDone) {}");
                 try std.testing.expect(host.paused_seen.load(.seq_cst));
+            }
+
+            test "native CDP pause wakes cleanly when engine thread stops" {
+                if (comptime backend.active_backend != .v8) return;
+                const c_api = @import("../c_api.zig");
+                const engine_thread = @import("../runtime/engine_thread.zig");
+                const io = @import("../platform/io.zig");
+
+                const id = helpers.nextInstanceId();
+                try std.testing.expect(engine.create(id, .{}));
+                defer engine.destroy(id);
+
+                var host = Host{ .stop_marker = "", .auto_resume_loop = false };
+                var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
+                const handle = try inspector.startWithTransport(id, &transport, .{});
+                defer inspector.stop(handle);
+
+                host.emit(.session_opened, "");
+                host.emit(.message, "{\"id\":1,\"method\":\"Debugger.enable\"}");
+                for (0..32) |_| engine.runEventLoopOnce(id);
+
+                try std.testing.expect(engine_thread.threadStart(id));
+                const job = engine_thread.postScript(id, "debugger;", "pause-stop.js");
+                try std.testing.expect(job != 0);
+
+                var waited: u32 = 0;
+                while (!host.paused_seen.load(.seq_cst) and waited < 5_000) : (waited += 1) {
+                    io.sleepMs(1);
+                }
+                try std.testing.expect(host.paused_seen.load(.seq_cst));
+
+                // Stopping the engine thread while paused must wake runMessageLoopOnPause and join without deadlock.
+                engine_thread.threadStop(id);
+
+                var result: ?[*:0]u8 = null;
+                var err: ?[*:0]u8 = null;
+                _ = engine_thread.waitJob(id, job, 5_000, &result, &err);
+                c_api.test_only.freeCString(result);
+                c_api.test_only.freeCString(err);
             }
         };
     }

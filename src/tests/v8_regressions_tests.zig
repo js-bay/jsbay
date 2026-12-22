@@ -383,3 +383,58 @@ test "v8 regression: root.native_handle export creates handle and invokes method
     }
     try testing.expect(probe.finalized);
 }
+
+test "v8 regression: Rooted re-roots live values after unroot to zero and rejects collected objects" {
+    const reference = @import("../value/reference.zig");
+    const v8_c = @import("../backend/v8/c_api.zig");
+    const Probe = struct {
+        fn onCollect(ptr: ?*anyopaque) callconv(.c) void {
+            const flag: *bool = @ptrCast(@alignCast(ptr.?));
+            flag.* = true;
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+
+    try helpers.evalOk(id, "globalThis.__rr = { marker: 7 };");
+    var collected = false;
+    var rooted: reference.Rooted = undefined;
+    {
+        const global = ActiveEngine.getGlobalObject(ctx);
+        defer ActiveEngine.freeValue(ctx, global);
+        const obj = ActiveEngine.getPropertyVal(ctx, global, "__rr") orelse return error.MissingProp;
+        defer ActiveEngine.freeValue(ctx, obj);
+        try testing.expect(v8_c.v8_weak_attach_finalizer(ctx, obj, &collected, Probe.onCollect));
+        rooted = reference.Rooted.init(id, obj);
+        rooted.root();
+        rooted.unroot();
+    }
+    defer rooted.deinit();
+
+    try testing.expect(rooted.isEmpty());
+    try testing.expect(!collected);
+
+    // Re-rooting after count drops to zero must recover the still-live object from its weak identity.
+    rooted.root();
+    try testing.expect(!rooted.isEmpty());
+
+    try helpers.evalOk(id, "delete globalThis.__rr;");
+    for (0..6) |_| engine.runGc(id);
+    try testing.expect(!collected);
+
+    rooted.unroot();
+    try testing.expect(rooted.isEmpty());
+    for (0..6) |_| {
+        if (collected) break;
+        engine.runGc(id);
+    }
+    try testing.expect(collected);
+
+    // Once collected, re-rooting must stay empty rather than resurrecting a stale wrapper.
+    rooted.root();
+    try testing.expect(rooted.isEmpty());
+}

@@ -178,14 +178,15 @@ pub fn create(
                 c.jsbay_qjs_JS_FreeValue(ctx, len_val);
                 return null;
             }
-            var result: i32 = 0;
-            if (qjs.JS_ToInt32(ctx, &result, len_val) != 0) {
+            var d: f64 = 0;
+            if (qjs.JS_ToFloat64(ctx, &d, len_val) != 0) {
                 c.jsbay_qjs_JS_FreeValue(ctx, len_val);
                 return null;
             }
             c.jsbay_qjs_JS_FreeValue(ctx, len_val);
-            if (result < 0) return null;
-            return @intCast(result);
+            const tr = @trunc(d);
+            if (!std.math.isFinite(tr) or tr < 0 or tr > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return null;
+            return @intFromFloat(tr);
         }
 
         // ---- Function call ----

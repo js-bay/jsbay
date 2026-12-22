@@ -293,6 +293,13 @@ std::string v8ToStdString(v8::Isolate *isolate, v8::Local<v8::Value> val) {
 
 }  // namespace
 
+struct V8RootIdentity {
+    v8::Global<v8::Value> ref;
+    JsbayV8Context *ctx = nullptr;
+    V8RootIdentity *prev = nullptr;
+    V8RootIdentity *next = nullptr;
+};
+
 struct JsbayV8Runtime {
     v8::ArrayBuffer::Allocator *allocator = nullptr;
     v8::Isolate *isolate = nullptr;
@@ -303,6 +310,8 @@ struct JsbayV8Runtime {
     std::atomic<uint64_t> last_heap_size{0};
     std::atomic<bool> terminate_requested{false};
     std::mutex terminate_mu;
+    std::mutex active_inspector_mu;
+    JsbayV8Inspector *active_inspector = nullptr;
     std::mutex watchdog_mu;
     std::condition_variable watchdog_cv;
     std::thread watchdog_thread;
@@ -335,6 +344,7 @@ struct JsbayV8Context {
     std::mutex box_mu;
     V8ValBox *boxes_head = nullptr;
     WeakNode *weak_head = nullptr;
+    V8RootIdentity *root_id_head = nullptr;
     ExternalBox *ext_head = nullptr;
     NativeFnBox *fn_head = nullptr;
     HostObjBox *host_head = nullptr;
@@ -748,6 +758,11 @@ void weakNodeCallback(const v8::WeakCallbackInfo<WeakNode> &data) {
     WeakNode *node = data.GetParameter();
     node->weak.Reset();
     data.SetSecondPassCallback(weakNodePass2);
+}
+
+void rootIdentityWeakCallback(const v8::WeakCallbackInfo<V8RootIdentity> &data) {
+    V8RootIdentity *id = data.GetParameter();
+    id->ref.Reset();
 }
 
 void releaseNativeFnNode(NativeFnBox *box) {
@@ -1719,9 +1734,15 @@ extern "C" void v8_runtime_gc(JsbayV8Runtime *rt) {
 
 extern "C" void v8_runtime_terminate(JsbayV8Runtime *rt) {
     if (!rt || !rt->isolate) return;
-    std::lock_guard<std::mutex> tlock(rt->terminate_mu);
-    rt->terminate_requested.store(true, std::memory_order_release);
-    rt->isolate->TerminateExecution();
+    {
+        std::lock_guard<std::mutex> tlock(rt->terminate_mu);
+        rt->terminate_requested.store(true, std::memory_order_seq_cst);
+        rt->isolate->TerminateExecution();
+    }
+    std::lock_guard<std::mutex> ilock(rt->active_inspector_mu);
+    if (rt->active_inspector) {
+        v8_inspector_wake_pause(rt->active_inspector);
+    }
 }
 
 extern "C" void v8_runtime_cancel_terminate(JsbayV8Runtime *rt) {
@@ -1920,6 +1941,11 @@ extern "C" void v8_context_free(JsbayV8Context *c) {
         }
         {
             std::lock_guard<std::mutex> lock(c->box_mu);
+            while (V8RootIdentity *id = c->root_id_head) {
+                unlinkNode(c->root_id_head, id);
+                id->ctx = nullptr;
+                id->ref.Reset();
+            }
             while (V8ValBox *b = c->boxes_head) {
                 unlinkNode(c->boxes_head, b);
                 b->global.Reset();
@@ -2016,8 +2042,21 @@ v8::Isolate *v8_context_isolate(JsbayV8Context *c) {
 v8::Local<v8::Context> v8_context_local(JsbayV8Context *c) {
     return c->context.Get(c->rt->isolate);
 }
+JsbayV8Runtime *v8_context_runtime(JsbayV8Context *c) {
+    return c ? c->rt : nullptr;
+}
+bool v8_runtime_is_terminate_requested(JsbayV8Runtime *rt) {
+    return rt && rt->terminate_requested.load(std::memory_order_acquire);
+}
 void v8_context_set_inspector(JsbayV8Context *c, JsbayV8Inspector *inspector) {
-    if (c) c->inspector = inspector;
+    if (!c) return;
+    if (c->rt) {
+        std::lock_guard<std::mutex> lock(c->rt->active_inspector_mu);
+        c->rt->active_inspector = inspector;
+        c->inspector = inspector;
+    } else {
+        c->inspector = inspector;
+    }
 }
 JsbayV8Inspector *v8_context_get_inspector(JsbayV8Context *c) {
     return c ? c->inspector : nullptr;
@@ -2053,6 +2092,7 @@ extern "C" void jsbay_v8_inspector_delivery_complete(JsbayV8Inspector *, uint64_
 extern "C" void jsbay_v8_inspector_set_delivery_observer(JsbayV8Inspector *, bool) {}
 extern "C" void v8_inspector_close_sessions(JsbayV8Inspector *) {}
 extern "C" void v8_inspector_stop(JsbayV8Inspector *) {}
+void v8_inspector_wake_pause(JsbayV8Inspector *) {}
 #endif
 
 extern "C" V8EvalResult v8_eval(JsbayV8Context *c, const char *src, size_t src_len, const char *filename, size_t filename_len) {
@@ -3550,6 +3590,47 @@ extern "C" bool v8_weak_attach_finalizer(JsbayV8Context *c, V8Value target, void
     node->weak.Reset(c->rt->isolate, lv);
     node->weak.SetWeak(node, weakNodeCallback, v8::WeakCallbackType::kParameter);
     return true;
+}
+
+extern "C" V8RootIdentity *v8_root_identity_create(JsbayV8Context *c, V8Value v) {
+    if (!c || !c->rt || !v) return nullptr;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Value> lv = toLocal(c, v);
+    if (lv.IsEmpty()) return nullptr;
+    auto *id = new (std::nothrow) V8RootIdentity{};
+    if (!id) return nullptr;
+    id->ctx = c;
+    {
+        std::lock_guard<std::mutex> lock(c->box_mu);
+        linkNode(c->root_id_head, id);
+    }
+    id->ref.Reset(isolate, lv);
+    if (lv->IsObject()) {
+        id->ref.SetWeak(id, rootIdentityWeakCallback, v8::WeakCallbackType::kParameter);
+    }
+    return id;
+}
+
+extern "C" V8Value v8_root_protect(JsbayV8Context *c, V8RootIdentity *id) {
+    if (!c || !c->rt || !id || id->ref.IsEmpty()) return nullptr;
+    ScopeGuard guard(c);
+    v8::Local<v8::Value> lv = id->ref.Get(c->rt->isolate);
+    if (lv.IsEmpty()) return nullptr;
+    return retainLocal(c, lv);
+}
+
+extern "C" void v8_root_identity_free(JsbayV8Context *c, V8RootIdentity *id) {
+    if (!id) return;
+    if (c && id->ctx == c) {
+        std::lock_guard<std::mutex> lock(c->box_mu);
+        if (id->ctx == c) {
+            unlinkNode(c->root_id_head, id);
+            id->ctx = nullptr;
+        }
+    }
+    id->ref.Reset();
+    delete id;
 }
 
 extern "C" V8Value v8_host_object_create(JsbayV8Context *c, int32_t instance_id, void *user_data, V8HostGetFn get_fn, V8HostSetFn set_fn, V8HostNamesFn names_fn, V8HostFinalizeFn finalize_fn) {

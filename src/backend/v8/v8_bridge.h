@@ -248,6 +248,11 @@ bool v8_is_external(JsbayV8Context *ctx, V8Value v);
 typedef void (*V8WeakFinalizer)(void *user_data);
 bool v8_weak_attach_finalizer(JsbayV8Context *ctx, V8Value target, void *user_data, V8WeakFinalizer cb);
 
+typedef struct V8RootIdentity V8RootIdentity;
+V8RootIdentity *v8_root_identity_create(JsbayV8Context *ctx, V8Value v);
+V8Value v8_root_protect(JsbayV8Context *ctx, V8RootIdentity *id);
+void v8_root_identity_free(JsbayV8Context *ctx, V8RootIdentity *id);
+
 typedef struct V8HostValue {
     uint32_t tag;
     uint32_t reserved;
@@ -295,9 +300,12 @@ V8EvalResult v8_import_module(JsbayV8Context *ctx, const char *specifier);
 #include <v8.h>
 
 v8::Isolate *v8_context_isolate(JsbayV8Context *c);
+JsbayV8Runtime *v8_context_runtime(JsbayV8Context *c);
+bool v8_runtime_is_terminate_requested(JsbayV8Runtime *rt);
 v8::Local<v8::Context> v8_context_local(JsbayV8Context *c);
 void v8_context_set_inspector(JsbayV8Context *c, JsbayV8Inspector *inspector);
 JsbayV8Inspector *v8_context_get_inspector(JsbayV8Context *c);
+void v8_inspector_wake_pause(JsbayV8Inspector *inspector);
 void v8_context_set_console_forward(JsbayV8Context *c, void (*fn)(JsbayV8Inspector *, JsbayV8Context *, const V8Value *, size_t, int));
 void v8_inspector_pump_platform(JsbayV8Context *c);
 v8::Local<v8::Value> v8_value_to_local(JsbayV8Context *c, V8Value v);

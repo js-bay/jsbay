@@ -122,6 +122,7 @@ std::unordered_set<JsbayV8Inspector *> g_live_inspectors;
 
 struct JsbayV8Inspector {
     JsbayV8Context *context = nullptr;
+    JsbayV8Runtime *rt = nullptr;
     v8::Isolate *isolate = nullptr;
     int32_t instance_id = 0;
     V8InspectorEmitFn emit = nullptr;
@@ -492,10 +493,13 @@ public:
     }
 
     void runMessageLoopOnPause(int) override {
+        auto terminateRequested = [this] {
+            return insp_->rt && v8_runtime_is_terminate_requested(insp_->rt);
+        };
         int prev_depth = 0;
         {
             std::lock_guard<std::mutex> lock(insp_->cmd_mu);
-            if (insp_->stopped || insp_->closing) return;
+            if (insp_->stopped || insp_->closing || terminateRequested()) return;
             prev_depth = insp_->pause_depth;
             insp_->pause_depth = prev_depth + 1;
             insp_->quit_pause = false;
@@ -504,10 +508,10 @@ public:
             InboundCommand cmd;
             {
                 std::unique_lock<std::mutex> lock(insp_->cmd_mu);
-                insp_->pause_cv.wait(lock, [this] {
-                    return insp_->quit_pause || insp_->stopped || insp_->closing || !insp_->inbox.empty();
+                insp_->pause_cv.wait(lock, [this, &terminateRequested] {
+                    return insp_->quit_pause || insp_->stopped || insp_->closing || terminateRequested() || !insp_->inbox.empty();
                 });
-                if (insp_->quit_pause || insp_->stopped || insp_->closing) {
+                if (insp_->quit_pause || insp_->stopped || insp_->closing || terminateRequested()) {
                     insp_->quit_pause = false;
                     insp_->pause_depth = prev_depth;
                     return;
@@ -658,6 +662,7 @@ extern "C" JsbayV8Inspector *v8_inspector_start(
     auto *insp = candidate.get();
     insp->max_outbound_message_bytes = max_message_bytes != 0 ? max_message_bytes : kDefaultMaxOutboundMessageBytes;
     insp->max_outbound_backlog_bytes = max_backlog_bytes != 0 ? max_backlog_bytes : kDefaultMaxOutboundBacklogBytes;
+    insp->rt = v8_context_runtime(ctx);
 
     try {
         v8::Locker locker(isolate);
@@ -826,6 +831,12 @@ extern "C" void v8_inspector_close_sessions(JsbayV8Inspector *insp) {
         insp->quit_pause = true;
         insp->pause_cv.notify_all();
     }
+}
+
+void v8_inspector_wake_pause(JsbayV8Inspector *insp) {
+    if (!insp) return;
+    std::lock_guard<std::mutex> lock(insp->cmd_mu);
+    insp->pause_cv.notify_all();
 }
 
 extern "C" void v8_inspector_stop(JsbayV8Inspector *insp) {
