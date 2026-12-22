@@ -110,6 +110,7 @@ struct JsvmContext {
     JSVM_Ref ref_error_ctor;
     JSVM_Ref ref_type_error_ctor;
     JSVM_Ref ref_range_error_ctor;
+    JSVM_Ref ref_reference_error_ctor;
     JSVM_Ref ref_syntax_error_ctor;
     JSVM_Ref ref_uri_error_ctor;
     JSVM_Ref ref_eval_error_ctor;
@@ -600,6 +601,7 @@ static void capture_intrinsics(JsvmContext *ctx) {
         capture_ref(ctx->env, global, "Proxy", &ctx->ref_proxy_ctor);
         capture_ref(ctx->env, global, "TypeError", &ctx->ref_type_error_ctor);
         capture_ref(ctx->env, global, "RangeError", &ctx->ref_range_error_ctor);
+        capture_ref(ctx->env, global, "ReferenceError", &ctx->ref_reference_error_ctor);
         capture_ref(ctx->env, global, "SyntaxError", &ctx->ref_syntax_error_ctor);
         capture_ref(ctx->env, global, "URIError", &ctx->ref_uri_error_ctor);
         capture_ref(ctx->env, global, "EvalError", &ctx->ref_eval_error_ctor);
@@ -748,6 +750,7 @@ void jsvm_context_free(JsvmContext *ctx) {
         delete_ref_if_set(ctx->env, &ctx->ref_error_ctor);
         delete_ref_if_set(ctx->env, &ctx->ref_type_error_ctor);
         delete_ref_if_set(ctx->env, &ctx->ref_range_error_ctor);
+        delete_ref_if_set(ctx->env, &ctx->ref_reference_error_ctor);
         delete_ref_if_set(ctx->env, &ctx->ref_syntax_error_ctor);
         delete_ref_if_set(ctx->env, &ctx->ref_uri_error_ctor);
         delete_ref_if_set(ctx->env, &ctx->ref_eval_error_ctor);
@@ -2984,19 +2987,14 @@ JsvmValue jsvm_new_error(JsvmContext *ctx, int kind, const char *msg, size_t msg
         JSVM_Ref picked = NULL;
         if (kind == 1) picked = ctx->ref_type_error_ctor;
         else if (kind == 2) picked = ctx->ref_range_error_ctor;
+        else if (kind == 3) picked = ctx->ref_reference_error_ctor;
         else if (kind == 4) picked = ctx->ref_syntax_error_ctor;
         else if (kind == 5) picked = ctx->ref_uri_error_ctor;
         else if (kind == 6) picked = ctx->ref_eval_error_ctor;
         else if (kind == 8) picked = ctx->ref_aggregate_error_ctor;
         else if (kind == 0) picked = ctx->ref_error_ctor;
 
-        if (kind == 3) {
-            JSVM_Value g = NULL, ref_ctor = NULL;
-            if (OH_JSVM_GetGlobal(ctx->env, &g) == JSVM_OK && g &&
-                OH_JSVM_GetNamedProperty(ctx->env, g, "ReferenceError", &ref_ctor) == JSVM_OK && ref_ctor) {
-                (void)OH_JSVM_NewInstance(ctx->env, ref_ctor, 1, &jmsg, &jerr);
-            }
-        } else if (kind == 8 && picked) {
+        if (kind == 8 && picked) {
             JSVM_Value ctor = NULL, empty_arr = NULL;
             if (OH_JSVM_GetReferenceValue(ctx->env, picked, &ctor) == JSVM_OK && ctor &&
                 OH_JSVM_CreateArray(ctx->env, &empty_arr) == JSVM_OK && empty_arr) {
@@ -3111,9 +3109,11 @@ static void promise_set_state(JsvmContext *ctx, uint64_t key, int state, JsvmVal
     } else if (only_if_pending && e->state != 0) {
         return;
     }
+    JsvmValue dup = result ? jsvm_dup(ctx, result) : NULL;
+    if (result && !dup) return;
     e->state = state;
     if (e->result) jsvm_free_value(ctx, e->result);
-    e->result = result ? jsvm_dup(ctx, result) : NULL;
+    e->result = dup;
 }
 
 bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *out_resolve, JsvmValue *out_reject) {
@@ -3224,10 +3224,18 @@ static JSVM_Value promise_observer_trampoline(JSVM_Env env, JSVM_CallbackInfo in
         JsvmPromiseObserverBox *obs = (JsvmPromiseObserverBox *)data;
         if (obs->ctx && !obs->ctx->tearing_down) {
             JSVM_Value arg0 = (argc >= 1 && argv[0]) ? argv[0] : NULL;
-            if (!arg0) (void)OH_JSVM_GetUndefined(env, &arg0);
-            JsvmValue wrapped = arg0 ? wrap(obs->ctx, arg0) : NULL;
-            promise_set_state(obs->ctx, obs->identity, target_state, wrapped, true);
-            if (wrapped) jsvm_free_value(obs->ctx, wrapped);
+            if (!arg0 && OH_JSVM_GetUndefined(env, &arg0) != JSVM_OK) {
+                arg0 = NULL;
+            }
+            if (arg0) {
+                JsvmValue wrapped = wrap(obs->ctx, arg0);
+                if (wrapped) {
+                    promise_set_state(obs->ctx, obs->identity, target_state, wrapped, true);
+                    jsvm_free_value(obs->ctx, wrapped);
+                } else {
+                    clear_pending_js_exception(obs->ctx);
+                }
+            }
         }
     }
     JSVM_Value undef = NULL;
