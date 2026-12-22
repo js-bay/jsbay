@@ -1208,7 +1208,10 @@ void hostObjEnum(const v8::PropertyCallbackInfo<v8::Array> &info) {
     uint32_t out_i = 0;
     for (size_t pos : named) {
         const size_t len = lens ? lens[pos] : std::strlen(names[pos]);
-        (void)arr->Set(ctx, out_i++, newV8String(isolate, names[pos], len));
+        bool ok = false;
+        if (!arr->CreateDataProperty(ctx, out_i++, newV8String(isolate, names[pos], len)).To(&ok) || !ok) {
+            return;
+        }
     }
     info.GetReturnValue().Set(arr);
 }
@@ -1238,7 +1241,10 @@ void hostObjIndexedEnum(const v8::PropertyCallbackInfo<v8::Array> &info) {
     v8::Local<v8::Array> arr = v8::Array::New(isolate, static_cast<int>(indexed.size()));
     uint32_t out_i = 0;
     for (uint32_t idx : indexed) {
-        (void)arr->Set(ctx, out_i++, v8::Integer::NewFromUnsigned(isolate, idx));
+        bool ok = false;
+        if (!arr->CreateDataProperty(ctx, out_i++, v8::Integer::NewFromUnsigned(isolate, idx)).To(&ok) || !ok) {
+            return;
+        }
     }
     info.GetReturnValue().Set(arr);
 }
@@ -1497,6 +1503,17 @@ V8EvalResult evalBytecodeEnvelope(JsbayV8Context *c, const uint8_t *bytes, size_
     return out;
 }
 
+void markRejectedModulePromiseHandled(JsbayV8Context *c, v8::Isolate *isolate, v8::Local<v8::Promise> eval_prom) {
+    eval_prom->MarkAsHandled();
+    for (auto it = c->pending_rejections.begin(); it != c->pending_rejections.end(); ++it) {
+        if (!it->handled && !it->promise.IsEmpty() && it->promise.Get(isolate) == eval_prom) {
+            it->promise.Reset();
+            c->pending_rejections.erase(it);
+            break;
+        }
+    }
+}
+
 V8EvalResult finishModuleEval(JsbayV8Context *c, v8::Local<v8::Module> mod, const std::string &label) {
     V8EvalResult out{nullptr, 0, nullptr, 0};
     v8::Isolate *isolate = c->rt->isolate;
@@ -1518,6 +1535,7 @@ V8EvalResult finishModuleEval(JsbayV8Context *c, v8::Local<v8::Module> mod, cons
     }
     isolate->PerformMicrotaskCheckpoint();
     if (eval_ret->IsPromise() && eval_ret.As<v8::Promise>()->State() == v8::Promise::kRejected) {
+        // Keep the module promise in rejection tracking so modules_tests contract checks observe one unhandled rejection on top-level throws.
         std::string msg = v8ToStdString(isolate, eval_ret.As<v8::Promise>()->Result());
         if (msg.empty()) msg = "Module promise rejected";
         out.err = dupCppString(msg);
@@ -1641,14 +1659,7 @@ extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
             v8::Local<v8::Promise> eval_prom = eval_ret.As<v8::Promise>();
             const v8::Promise::PromiseState st = eval_prom->State();
             if (st == v8::Promise::kRejected) {
-                eval_prom->MarkAsHandled();
-                for (auto it = c->pending_rejections.begin(); it != c->pending_rejections.end(); ++it) {
-                    if (!it->handled && !it->promise.IsEmpty() && it->promise.Get(isolate) == eval_prom) {
-                        it->promise.Reset();
-                        c->pending_rejections.erase(it);
-                        break;
-                    }
-                }
+                markRejectedModulePromiseHandled(c, isolate, eval_prom);
                 (void)resolver->Reject(context, eval_prom->Result());
             } else if (st == v8::Promise::kPending) {
                 auto *hold = new (std::nothrow) DynamicImportHold();

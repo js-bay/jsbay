@@ -611,3 +611,37 @@ test "v8 regression: host object indexed property traps forward canonical indice
     );
     try testing.expectEqual(@as(f64, 42), state.slot0);
 }
+
+test "v8 regression: host object enumeration ignores Array.prototype setters" {
+    const host_object = @import("../value/host_object.zig");
+    const State = struct {
+        const keys = [_][]const u8{ "foo", "0" };
+        fn get(_: i32, _: ?*anyopaque, name: []const u8, out: *host_value.HostValue) ?[*:0]const u8 {
+            out.* = .{ .tag = host_value.tag_number, .reserved = 0, .number = if (std.mem.eql(u8, name, "0")) 1 else 2, .ptr = null, .len = 0 };
+            return null;
+        }
+        fn names(_: i32, _: ?*anyopaque, out_names: *[]const []const u8) void {
+            out_names.* = &keys;
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    var state = State{};
+    const ho = host_object.create(id, &state, .{
+        .get = &State.get,
+        .get_property_names = &State.names,
+    }) orelse return error.CreateHostObjectFailed;
+    const global = ActiveEngine.getGlobalObject(ctx);
+    defer ActiveEngine.freeValue(ctx, global);
+    ActiveEngine.setPropertyStr(ctx, global, "ho", ho);
+
+    try helpers.expectEvalEquals(
+        id,
+        "(() => { Object.defineProperty(Array.prototype, 0, { configurable: true, set() { throw new Error('setter-fired'); } }); try { return Object.keys(ho).join(',') + '|' + Reflect.ownKeys(ho).join(','); } finally { delete Array.prototype[0]; } })()",
+        "0,foo|0,foo",
+    );
+}
