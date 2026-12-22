@@ -65,13 +65,14 @@ test "c_api: instance capabilities follow the selected packed backend" {
 
         const primary = selected == backend.active_backend;
         const quickjs = backend.isQuickJsApiBackend(selected);
-        const interrupt = !backend.isSpikeBackend(selected);
+        const v8 = backend.isV8Backend(selected);
+        const interrupt = !backend.isSpikeBackend(selected) or v8;
         try testing.expectEqual(quickjs, (caps.flags & F.heap_stack_limit) != 0);
-        try testing.expectEqual(quickjs, (caps.flags & F.heap_usage_snapshot) != 0);
+        try testing.expectEqual(quickjs or v8, (caps.flags & F.heap_usage_snapshot) != 0);
         try testing.expectEqual(interrupt, (caps.flags & F.interrupt_deadline) != 0);
-        try testing.expectEqual(primary and quickjs, (caps.flags & F.explicit_bytecode) != 0);
-        try testing.expectEqual(primary and quickjs and build_options.bytecode_cache, (caps.flags & F.persistent_bytecode_cache) != 0);
-        try testing.expectEqual(primary and (backend.supportsDebugger(selected) or backend.isHermesBackend(selected)) and build_options.inspector, (caps.flags & F.cdp_source_debugger) != 0);
+        try testing.expectEqual(primary and (quickjs or v8), (caps.flags & F.explicit_bytecode) != 0);
+        try testing.expectEqual(primary and (quickjs or v8) and build_options.bytecode_cache, (caps.flags & F.persistent_bytecode_cache) != 0);
+        try testing.expectEqual(primary and (backend.supportsDebugger(selected) or backend.isHermesBackend(selected) or backend.isV8Backend(selected)) and build_options.inspector, (caps.flags & F.cdp_source_debugger) != 0);
         try testing.expectEqual(primary and selected == .jsc, (caps.flags & F.safari_web_inspector) != 0);
 
         const memory_limit_supported = c_api.jsbay_engine_set_memory_limit(id, 1024);

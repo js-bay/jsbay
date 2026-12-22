@@ -20,6 +20,7 @@ const CacheArtifact = identity_cache.Artifact;
 pub fn evaluate(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
     const result = switch (backend.active_backend) {
         .quickjs, .quickjs_ng => evaluateQuickJs(ctx, source, filename, cache_dir, version),
+        .v8 => evaluateV8(ctx, source, filename, cache_dir, version),
         .jsc => evaluateJsc(ctx, source, filename),
         .escargot, .hermes, .jsvm => evaluateSpike(ctx, source, filename),
     };
@@ -127,6 +128,62 @@ fn cacheFile(source: []const u8, filename: []const u8, cache_dir: []const u8, ve
     if (name_hash.len == 0) return null;
     defer gpa.free(name_hash);
     return cache.cachePath(gpa, cache_dir, version, source_hash, name_hash);
+}
+
+fn evaluateV8(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
+    defer {
+        if (!instance_map.isTeardownPending(ActiveEngine.instanceIdFromCtx(ctx))) ActiveEngine.processPendingJobs(ctx);
+    }
+    const v8_bytecode = @import("../backend/v8/bytecode.zig");
+    const v8_c = @import("../backend/v8/c_api.zig");
+    const v8_value = @import("../backend/v8/value.zig");
+    const alloc = v8_c.c_mem;
+    const path = cacheFile(source, filename, cache_dir, version);
+    defer if (path) |owned| alloc.free(owned);
+    if (path) |file| {
+        if (cache.readBytes(file)) |bytes| {
+            defer alloc.free(bytes);
+            const cached_res = v8_bytecode.v8RunBytecodeValue(ctx, bytes);
+            if (!cached_res.decode_failed) {
+                return v8Outcome(alloc, ctx, cached_res.value, cached_res.exception, cached_res.err_text, cached_res.out_of_memory, true);
+            }
+            if (cached_res.exception) |exc| v8_value.freeValue(ctx, exc);
+            if (cached_res.err_text) |e| alloc.free(e);
+            cache.deleteFile(file);
+        }
+    }
+    if (path) |file| {
+        const compiled = v8_bytecode.v8CompileBytecode(ctx, source, filename);
+        if (compiled.bytes) |bytes| {
+            defer std.c.free(bytes.ptr);
+            cache.writeBytes(file, bytes);
+            const res = v8_bytecode.v8RunBytecodeValue(ctx, bytes);
+            if (!res.decode_failed) {
+                return v8Outcome(alloc, ctx, res.value, res.exception, res.err_text, res.out_of_memory, false);
+            }
+            if (res.exception) |exc| v8_value.freeValue(ctx, exc);
+            if (res.err_text) |e| alloc.free(e);
+        } else if (compiled.err) |e| {
+            if (compiled.err_is_heap) alloc.free(@constCast(e));
+        }
+    }
+    const er = v8_value.evalValue(ctx, source, filename);
+    return v8Outcome(alloc, ctx, er.value, er.exception, er.err_text, false, false);
+}
+
+fn v8Outcome(alloc: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value, exception: ActiveEngine.Value, err_text: ?[]u8, oom: bool, hit: bool) Result {
+    if (oom) return .{ .out_of_memory = true, .cache_hit = hit };
+    const v8_value = @import("../backend/v8/value.zig");
+    if (exception != null) {
+        if (err_text) |e| alloc.free(e);
+        return .{ .exception = exception, .cache_hit = hit };
+    }
+    if (err_text) |e| {
+        defer alloc.free(e);
+        const synthesized = v8_value.newStringVal(ctx, e) orelse return .{ .out_of_memory = true, .cache_hit = hit };
+        return .{ .exception = synthesized, .cache_hit = hit };
+    }
+    return .{ .value = value, .cache_hit = hit };
 }
 
 fn evaluateSpike(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8) Result {
@@ -238,7 +295,7 @@ test "typed eval: cache preserves live exports and never repeats side effects" {
     for (0..2) |index| {
         const result = evaluate(ctx, source, "exports.js", directory, "v1");
         try testing.expect(result.exception == null and !result.out_of_memory);
-        try testing.expectEqual(persistent_cache and !backend.isJscApiBackend(backend.active_backend) and !backend.isSpikeBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and index == 1, result.cache_hit);
+        try testing.expectEqual(persistent_cache and !backend.isJscApiBackend(backend.active_backend) and !backend.isEscargotBackend(backend.active_backend) and !backend.isHermesBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and index == 1, result.cache_hit);
         const value = result.value orelse return error.ExpectedExports;
         defer ActiveEngine.freeValue(ctx, value);
         const number = ActiveEngine.getPropertyVal(ctx, value, "n") orelse return error.ExpectedCount;
@@ -272,7 +329,7 @@ test "typed eval: cache preserves live exports and never repeats side effects" {
     for (0..2) |index| {
         const result = evaluate(ctx, throwing, "throw-once.js", directory, "v1");
         try testing.expect(result.value == null and !result.out_of_memory);
-        try testing.expectEqual(!backend.isJscApiBackend(backend.active_backend) and !backend.isSpikeBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and index == 1, result.cache_hit);
+        try testing.expectEqual(!backend.isJscApiBackend(backend.active_backend) and !backend.isEscargotBackend(backend.active_backend) and !backend.isHermesBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and index == 1, result.cache_hit);
         const exception = result.exception orelse return error.ExpectedException;
         defer ActiveEngine.freeValue(ctx, exception);
         try testing.expectEqual(@as(f64, @floatFromInt(index + 1)), ActiveEngine.toFloat64(ctx, exception).?);
@@ -283,7 +340,7 @@ test "typed eval: exact dot and dotdot versions do not publish a cache artifact"
     // cachePath hyphen-joins version into a filename, so ".." would become <dir>/..-<fingerprint>-....bc rather than <dir>/../....; isSafeVersion rejects exact "." and ".." on the typed_eval path.
     const testing = std.testing;
     const engine = @import("../engine.zig");
-    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))
         return error.SkipZigTest;
 
     const id = @import("../tests/test_helpers.zig").nextInstanceId();

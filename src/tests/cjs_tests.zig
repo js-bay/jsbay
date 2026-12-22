@@ -258,7 +258,7 @@ test "cjs: compile+run round-trips a module body and returns module.exports" {
     ;
     const compiled = cjs.compileCommonJS(id, src, "entry.js");
     defer bytecode.freeCompileResult(compiled);
-    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) {
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) {
         try testing.expect(compiled.bytes == null or backend.isHermesBackend(backend.active_backend));
         if (backend.isJscApiBackend(backend.active_backend)) {
             try testing.expectEqualStrings("bytecode cache is not supported on JSC backend (use QuickJS)", compiled.err.?);
@@ -326,7 +326,7 @@ test "cjs: evalCachedCjs compiles first, caches hit second, misses on change" {
     const r2 = cjs.evalCachedCjs(id, src, "entry.js", cdir, kCjsVersion);
     defer freeCjsCacheResult(r2);
     try testing.expect(r2.err == null);
-    try testing.expectEqual(@import("build_options").bytecode_cache and backend.isQuickJsApiBackend(backend.active_backend), r2.cache_hit);
+    try testing.expectEqual(@import("build_options").bytecode_cache and (backend.isQuickJsApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend)), r2.cache_hit);
     try testing.expect(r2.result != null);
     try testing.expect(std.mem.indexOf(u8, r2.result.?, "\"n\":1") != null);
 }
@@ -408,7 +408,7 @@ test "cjs: JSC ignores an old bytecode cache and evaluates large source" {
 }
 
 test "cjs: runCommonJS transfers a heap decode error and empty bytecode stays a static failure" {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend)) return error.SkipZigTest;
     var ctx = CjsLoaderCtx.init(testing.allocator);
     defer ctx.deinit();
     const loader = types.ModuleLoader{ .vtable = &cjs_vtable, .user_data = &ctx };
@@ -458,7 +458,7 @@ test "cjs: global __jsbay_cjsCache returns live exports with caller require" {
     try testing.expect(cjs.install(id, &loader));
     defer cjs.uninstall(id);
 
-    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) {
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) {
         // No __jsbay_cjsCache on JSC/Escargot/Hermes (QJS bytecode helper). Fallback: Function wrapper + caller require.
         try helpers.expectEvalEquals(id, "typeof __jsbay_cjsCache", "undefined");
         try helpers.evalOk(id,
@@ -519,7 +519,7 @@ test "cjs: __jsbay_cjsCache returns object exports for repeated and distinct sou
     try testing.expect(cjs.install(id, &loader));
     defer cjs.uninstall(id);
 
-    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) {
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) {
         try helpers.expectEvalEquals(id, "typeof __jsbay_cjsCache", "undefined");
         const r = cjs.evalCachedCjs(id, "module.exports = { tag: 'spike' };", "s.js", "", kCjsVersion);
         defer freeCjsCacheResult(r);
@@ -700,7 +700,7 @@ test "cjs: cycles observe executing partial exports with the same identity" {
 }
 
 test "cjs: repeated bundle execution is fresh and keeps each injected require" {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend)) return error.SkipZigTest;
     var context = CjsLoaderCtx.init(testing.allocator);
     defer context.deinit();
     const loader = types.ModuleLoader{ .vtable = &cjs_vtable, .user_data = &context };
@@ -751,7 +751,7 @@ test "cjs: idle uninstall leaves native functions installed but reporting missin
 }
 
 test "cjs: throwing compiled wrappers execute once per call, never retry source" {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend)) return error.SkipZigTest;
     var ctx = CjsLoaderCtx.init(testing.allocator);
     defer ctx.deinit();
     const loader = types.ModuleLoader{ .vtable = &cjs_vtable, .user_data = &ctx };

@@ -194,6 +194,7 @@ pub fn state(instance_id: i32, value: Local) ?PromiseState {
         .escargot => return escargotPromiseState(ctx, value),
         .hermes => return hermesPromiseState(ctx, value),
         .jsvm => return jsvmPromiseState(ctx, value),
+        .v8 => return v8PromiseState(ctx, value),
     }
 }
 
@@ -208,6 +209,7 @@ pub fn result(instance_id: i32, value: Local) ?Local {
         .escargot => return escargotPromiseResult(ctx, value),
         .hermes => return hermesPromiseResult(ctx, value),
         .jsvm => return jsvmPromiseResult(ctx, value),
+        .v8 => return v8PromiseResult(ctx, value),
     }
 }
 
@@ -250,6 +252,11 @@ pub fn setRejectionTracker(instance_id: i32, tracker: ?RejectionTracker, userdat
             const c = @import("../backend/jsvm/c_api.zig");
             return c.jsvm_set_rejection_tracker(ctx, instance_id, tracker, userdata);
         },
+        .v8 => {
+            const ctx = ctxFor(instance_id) orelse return false;
+            const c = @import("../backend/v8/c_api.zig");
+            return c.v8_set_rejection_tracker(ctx, instance_id, tracker, userdata);
+        },
     }
 }
 
@@ -260,7 +267,7 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
         },
-        .jsc, .escargot, .hermes, .jsvm => return .unsupported,
+        .jsc, .escargot, .hermes, .jsvm, .v8 => return .unsupported,
     }
 }
 
@@ -280,6 +287,7 @@ fn backendCreate(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
         .escargot => return escargotCreate(instance_id, ctx),
         .hermes => return hermesCreate(instance_id, ctx),
         .jsvm => return jsvmCreate(instance_id, ctx),
+        .v8 => return v8Create(instance_id, ctx),
     }
 }
 
@@ -298,6 +306,10 @@ fn backendIsPromise(ctx: ActiveEngine.Context, value: Local) bool {
         .jsvm => {
             const c = @import("../backend/jsvm/c_api.zig");
             return c.jsvm_is_promise(ctx, value);
+        },
+        .v8 => {
+            const c = @import("../backend/v8/c_api.zig");
+            return c.v8_is_promise(ctx, value);
         },
     }
 }
@@ -564,12 +576,7 @@ fn hermesPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     return c.hermes_promise_result(ctx, value);
 }
 
-fn jsvmCreate(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
-    const c = @import("../backend/jsvm/c_api.zig");
-    var promise: c.Value = null;
-    var resolve: c.Value = null;
-    var reject: c.Value = null;
-    if (!c.jsvm_promise_create(ctx, &promise, &resolve, &reject)) return null;
+fn initDeferred(instance_id: i32, ctx: ActiveEngine.Context, promise: Local, resolve: Local, reject: Local) ?Deferred {
     var resolve_g = GlobalLocal.init(instance_id, resolve);
     var reject_g = GlobalLocal.init(instance_id, reject);
     var promise_keep = GlobalLocal.init(instance_id, promise);
@@ -591,6 +598,15 @@ fn jsvmCreate(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
     };
 }
 
+fn jsvmCreate(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
+    const c = @import("../backend/jsvm/c_api.zig");
+    var promise: c.Value = null;
+    var resolve: c.Value = null;
+    var reject: c.Value = null;
+    if (!c.jsvm_promise_create(ctx, &promise, &resolve, &reject)) return null;
+    return initDeferred(instance_id, ctx, promise, resolve, reject);
+}
+
 fn jsvmPromiseState(ctx: ActiveEngine.Context, value: Local) ?PromiseState {
     const c = @import("../backend/jsvm/c_api.zig");
     return switch (c.jsvm_promise_state(ctx, value)) {
@@ -606,4 +622,30 @@ fn jsvmPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     const st = c.jsvm_promise_state(ctx, value);
     if (st != 1 and st != 2) return null;
     return c.jsvm_promise_result(ctx, value);
+}
+
+fn v8Create(instance_id: i32, ctx: ActiveEngine.Context) ?Deferred {
+    const c = @import("../backend/v8/c_api.zig");
+    var promise: c.Value = null;
+    var resolve: c.Value = null;
+    var reject: c.Value = null;
+    if (!c.v8_promise_create(ctx, &promise, &resolve, &reject)) return null;
+    return initDeferred(instance_id, ctx, promise, resolve, reject);
+}
+
+fn v8PromiseState(ctx: ActiveEngine.Context, value: Local) ?PromiseState {
+    const c = @import("../backend/v8/c_api.zig");
+    return switch (c.v8_promise_state(ctx, value)) {
+        0 => .pending,
+        1 => .fulfilled,
+        2 => .rejected,
+        else => null,
+    };
+}
+
+fn v8PromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
+    const c = @import("../backend/v8/c_api.zig");
+    const st = c.v8_promise_state(ctx, value);
+    if (st != 1 and st != 2) return null;
+    return c.v8_promise_result(ctx, value);
 }

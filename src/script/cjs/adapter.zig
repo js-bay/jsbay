@@ -233,7 +233,7 @@ fn compileWrapper(
             // Protect so the caller can freeValue (JSValueUnprotect) symmetrically.
             return ActiveEngine.dupValue(ctx, raw);
         },
-        .escargot, .hermes, .jsvm => {
+        .escargot, .hermes, .jsvm, .v8 => {
             const r = ActiveEngine.evalValue(ctx, source, filename);
             defer if (r.err_text) |e| std.heap.c_allocator.free(e);
             if (r.exception) |ex| {
@@ -328,6 +328,40 @@ pub fn runCommonJS(instance_id: i32, bytes: []const u8, filename: []const u8) Cj
             ActiveEngine.freeValue(state.ctx, fn_val);
             return exportsToCjsCache(state, call);
         },
+        .v8 => {
+            if (bytes.len == 0) {
+                return .{ .err = "stale or corrupt bytecode", .err_is_heap = false, .decode_failed = true };
+            }
+            const v8_mod = @import("../../backend/v8.zig");
+            const v8_bc = @import("../../backend/v8/bytecode.zig");
+            const r = v8_bc.v8RunBytecodeValue(state.ctx, bytes);
+            if (r.out_of_memory) return .{ .err = "out of memory", .err_is_heap = false };
+            if (r.decode_failed or r.err_text != null) {
+                if (r.exception) |exc| ActiveEngine.freeValue(state.ctx, exc);
+                if (r.decode_failed and r.err_text == null) {
+                    return .{ .err = "stale or corrupt bytecode", .err_is_heap = false, .decode_failed = true };
+                }
+                return .{ .err = r.err_text, .err_is_heap = r.err_text != null, .decode_failed = r.decode_failed };
+            }
+            const fn_val = r.value orelse return .{ .err = "no function value", .err_is_heap = false };
+            if (!v8_mod.V8Backend.isFunction(state.ctx, fn_val)) {
+                ActiveEngine.freeValue(state.ctx, fn_val);
+                return .{ .err = "stale or corrupt bytecode", .err_is_heap = false, .decode_failed = true };
+            }
+            const call = runModuleFn(state, fn_val, filename, dirname) catch |e| {
+                discardCapturedException(state.ctx);
+                const msg = switch (e) {
+                    error.OutOfMemory => "out of memory",
+                    error.Compile => "failed to compile CJS wrapper",
+                    error.CallFailed => "CJS module threw during evaluation",
+                };
+                const heap = v8_mod.c_api_mod.c_mem.dupe(u8, msg) catch null;
+                ActiveEngine.freeValue(state.ctx, fn_val);
+                return .{ .err = heap orelse msg, .err_is_heap = heap != null };
+            };
+            ActiveEngine.freeValue(state.ctx, fn_val);
+            return exportsToCjsCache(state, call);
+        },
         .jsc => {
             return .{ .err = "runCommonJS not supported on JSC", .err_is_heap = false };
         },
@@ -374,7 +408,7 @@ pub fn evalCachedCjs(
 ) CjsCacheResult {
     if (!@import("build_options").bytecode_cache) return plainCjs(instance_id, source, filename);
     // JSC/Escargot have no QJS-shaped CJS bytecode replay; Hermes .hbc is a different format (hermesCompileBytecode / hermesRunBytecode). Bypass so stale or engine-native blobs cannot block plain require()/evalAsCjs.
-    if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))
         return plainCjs(instance_id, source, filename);
     // Callers already opted this named module into the cache, so modules of any size use it; only unsafe or disabled roots fall back to plain evaluation.
     if (!cache.isSafeVersion(version) or cache_dir.len == 0) return plainCjs(instance_id, source, filename);
@@ -463,7 +497,7 @@ fn registerGlobalRequire(ctx: ActiveEngine.Context) bool {
             jsc_mod.JscBackend.setProperty(jsc_ctx, global, "require", @ptrCast(fn_obj));
             return true;
         },
-        .escargot, .hermes, .jsvm => {
+        .escargot, .hermes, .jsvm, .v8 => {
             const fn_obj = ActiveEngine.makeNativeFunction(ctx, "require", &spikeRequireCb, null) orelse return false;
             const global = ActiveEngine.getGlobalObject(ctx);
             defer ActiveEngine.freeValue(ctx, global);
@@ -504,7 +538,7 @@ fn newNativeRequire(ctx: ActiveEngine.Context) ActiveEngine.Value {
             if (value != null) jsc_mod.jsc.JSValueProtect(ctx_ref, value);
             return value;
         },
-        .escargot, .hermes, .jsvm => return ActiveEngine.makeNativeFunction(ctx, "require", &spikeModuleRequireCb, null) orelse null,
+        .escargot, .hermes, .jsvm, .v8 => return ActiveEngine.makeNativeFunction(ctx, "require", &spikeModuleRequireCb, null) orelse null,
     }
 }
 
@@ -785,6 +819,14 @@ fn registerGlobalCjsCache(ctx: ActiveEngine.Context) bool {
         },
         .jsc => return false,
         .escargot, .hermes, .jsvm => return false,
+        .v8 => {
+            const global = ActiveEngine.getGlobalObject(ctx);
+            defer ActiveEngine.freeValue(ctx, global);
+            const fn_val = ActiveEngine.makeNativeFunction(ctx, "__jsbay_cjsCache", &v8CjsCacheCb, null);
+            if (fn_val == null) return false;
+            defer ActiveEngine.freeValue(ctx, fn_val);
+            return ActiveEngine.setProperty(ctx, global, "__jsbay_cjsCache", fn_val);
+        },
     }
 }
 
@@ -852,6 +894,151 @@ fn qjsCjsCacheCb(
     };
     // `exports_val` is duped by runCjsCacheBundledBody; hand to QJS via the return path so the JS caller owns the reference.
     return exports_val;
+}
+
+fn v8CjsCacheCb(
+    ctx: ?*@import("../../backend/v8/c_api.zig").Context,
+    _: ActiveEngine.Value,
+    args: ?[*]const ActiveEngine.Value,
+    argc: usize,
+    _: ?*anyopaque,
+) callconv(.c) ActiveEngine.Value {
+    if (argc < 1 or args == null) {
+        _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: source required");
+        return null;
+    }
+    const argv = args.?[0..argc];
+    const state = stateFromCtx(ctx) orelse {
+        _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: not installed");
+        return null;
+    };
+    const alloc = state.allocator;
+    if (!ActiveEngine.isString(ctx, argv[0])) {
+        _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: source must be a string");
+        return null;
+    }
+    const source = ActiveEngine.valueToStringAlloc(alloc, ctx, argv[0]) orelse {
+        _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: source must be a string");
+        return null;
+    };
+    defer alloc.free(source);
+
+    if (argc < 2 or !ActiveEngine.isFunction(ctx, argv[1])) {
+        _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: require function required");
+        return null;
+    }
+    const require_fn = ActiveEngine.dupValue(ctx, argv[1]);
+    defer ActiveEngine.freeValue(ctx, require_fn);
+
+    var filename_owned: ?[]u8 = null;
+    defer if (filename_owned) |f| alloc.free(f);
+    var filename: []const u8 = "<cjs>";
+    if (argc >= 3 and ActiveEngine.isString(ctx, argv[2])) {
+        filename_owned = ActiveEngine.valueToStringAlloc(alloc, ctx, argv[2]);
+        if (filename_owned) |f| filename = f;
+    }
+
+    var cache_dir_owned: ?[]u8 = null;
+    defer if (cache_dir_owned) |d| alloc.free(d);
+    var cache_dir: []const u8 = "";
+    if (argc >= 4 and ActiveEngine.isString(ctx, argv[3])) {
+        cache_dir_owned = ActiveEngine.valueToStringAlloc(alloc, ctx, argv[3]);
+        if (cache_dir_owned) |d| cache_dir = d;
+    }
+
+    return runCjsCacheBundledV8(state, source, require_fn, filename, cache_dir) catch |e| {
+        switch (e) {
+            error.OutOfMemory => _ = ActiveEngine.throwError(ctx, "out of memory"),
+            error.Compile, error.CompileFailed => _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: failed to compile module"),
+            error.CallFailed => {
+                if (state.pending_exception) |*prev| {
+                    var owned = prev.*;
+                    state.pending_exception = null;
+                    if (!spike_throw.throwSpikeException(ctx, &owned)) {
+                        owned.deinit();
+                        spike_throw.throwSpikeTransferFailure(ctx);
+                    }
+                } else {
+                    _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: call failed");
+                }
+            },
+        }
+        return null;
+    };
+}
+
+fn runV8WrapperFromBytes(state: *CjsState, bytes: []const u8, require_fn: ActiveEngine.Value, filename: []const u8) !?ActiveEngine.Value {
+    const v8_bc = @import("../../backend/v8/bytecode.zig");
+    const v8_c = @import("../../backend/v8/c_api.zig");
+    const r = v8_bc.v8RunBytecodeValue(state.ctx, bytes);
+    if (r.err_text) |e| v8_c.c_mem.free(e);
+    if (r.out_of_memory) return error.OutOfMemory;
+    if (r.decode_failed or r.exception != null or r.value == null) {
+        if (r.exception) |exc| ActiveEngine.freeValue(state.ctx, exc);
+        if (r.value) |v| ActiveEngine.freeValue(state.ctx, v);
+        return null;
+    }
+    const fnv = r.value.?;
+    if (!ActiveEngine.isFunction(state.ctx, fnv)) {
+        ActiveEngine.freeValue(state.ctx, fnv);
+        return null;
+    }
+    const invoked = wrapper_execution.invoke(state.ctx, fnv, .{ .borrowed = require_fn }, filename, dirnameOf(filename), null, captureException) catch |e| {
+        ActiveEngine.freeValue(state.ctx, fnv);
+        return e;
+    };
+    ActiveEngine.freeValue(state.ctx, fnv);
+    return invoked.exports;
+}
+
+fn runCjsCacheBundledV8(
+    state: *CjsState,
+    source: []const u8,
+    require_fn: ActiveEngine.Value,
+    filename: []const u8,
+    cache_dir: []const u8,
+) CjsCacheCbError!ActiveEngine.Value {
+    const v8_c = @import("../../backend/v8/c_api.zig");
+    const gpa = state.allocator;
+    const srckey = cache.sha256Hex(source);
+    if (srckey.len == 0) return error.OutOfMemory;
+    defer v8_c.c_mem.free(srckey);
+    const namekey = cache.sha256Hex(filename);
+    if (namekey.len == 0) return error.OutOfMemory;
+    defer v8_c.c_mem.free(namekey);
+    const inproc_key = compile_cache.makeKey(gpa, srckey, namekey) catch return error.OutOfMemory;
+    var inproc_key_owned = true;
+    defer if (inproc_key_owned) gpa.free(inproc_key);
+
+    var disk_path: ?[]u8 = null;
+    if (@import("build_options").bytecode_cache and cache_dir.len > 0 and cache.isSafeVersion(CJS_CACHE_VERSION)) {
+        disk_path = cache.cachePath(gpa, cache_dir, CJS_CACHE_VERSION, srckey, namekey);
+    }
+    defer if (disk_path) |p| gpa.free(p);
+
+    if (disk_path) |path| {
+        if (cache.readBytes(path)) |cached| {
+            defer v8_c.c_mem.free(cached);
+            if (try runV8WrapperFromBytes(state, cached, require_fn, filename)) |exports_val| {
+                return exports_val;
+            }
+            cache.deleteFile(path);
+        }
+    }
+    if (state.compiled.get(inproc_key)) |inproc| {
+        if (try runV8WrapperFromBytes(state, inproc, require_fn, filename)) |exports_val| {
+            return exports_val;
+        }
+    }
+    const compiled = compileCommonJS(state.instance_id, source, filename);
+    defer bytecode.freeCompileResult(compiled);
+    if (compiled.bytes == null) return error.CompileFailed;
+    const owned = state.compiled.memoize(inproc_key, compiled.bytes.?) catch return error.OutOfMemory;
+    inproc_key_owned = false;
+    if (disk_path) |path| {
+        cache.writeBytes(path, owned);
+    }
+    return (try runV8WrapperFromBytes(state, owned, require_fn, filename)) orelse error.CallFailed;
 }
 
 /// Compile + run a module body through the CJS cache, returning the pinned `module.exports` JS value (caller owns the returned reference).

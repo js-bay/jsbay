@@ -54,6 +54,39 @@ fn jscPollingControlsUnavailable(state: *const InterruptState) bool {
 
 pub const softRearmHermesStopAfterHost = hermes_watchdog.softRearmHermesStopAfterHost;
 const hermesTriggerTeardownTimeout = hermes_watchdog.hermesTriggerTeardownTimeout;
+const v8TriggerTerminate = hermes_watchdog.v8TriggerTerminate;
+const v8TriggerTeardownTerminate = hermes_watchdog.v8TriggerTeardownTerminate;
+const v8CancelTerminate = hermes_watchdog.v8CancelTerminate;
+const v8SyncDeadline = hermes_watchdog.v8SyncDeadline;
+const v8SetSampleWatch = hermes_watchdog.v8SetSampleWatch;
+
+/// Lock order whenever paired with registry_mutex: acquire v8_sync_mu BEFORE registry_mutex so C++ terminate/cancel never consumes a stale flag snapshot across concurrent requestStopInterrupt/clearInterrupt calls.
+var v8_sync_mu: sync.Mutex = .{};
+
+fn syncV8Control(instance_id: i32, sync_deadline: bool) void {
+    if (comptime !backend.isV8Backend(backend.active_backend)) return;
+    v8_sync_mu.lock();
+    defer v8_sync_mu.unlock();
+    registry_mutex.lock();
+    const state = registry.get(instance_id);
+    const ready = if (state) |s| isHandlerReady(s) else false;
+    const flags: u8 = if (ready) (@as(*const std.atomic.Value(u8), @ptrCast(&state.?.interrupt_requested))).load(.acquire) else 0;
+    registry_mutex.unlock();
+    if (!ready) return;
+    if ((flags & 7) != 0) {
+        v8TriggerTerminate(instance_id);
+    } else {
+        const rem = remainingEffectiveExecutionLimitMillis(instance_id);
+        if (rem == null or rem.? > 0) {
+            v8CancelTerminate(instance_id);
+        } else {
+            v8TriggerTerminate(instance_id);
+        }
+    }
+    if (sync_deadline) {
+        v8SyncDeadline(instance_id);
+    }
+}
 
 /// Request that the JS runtime interrupt execution on the next interrupt check. Thread-safe. Returns false if the instance was never init()'d or has been deinit()'d.
 ///
@@ -64,23 +97,31 @@ const hermesTriggerTeardownTimeout = hermes_watchdog.hermesTriggerTeardownTimeou
 /// Escargot/Hermes spikes: false — user interrupt must not be advertised as mid-script cancel.
 pub fn supportsMidScriptUserInterrupt() bool {
     return switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => true,
+        .quickjs, .quickjs_ng, .v8 => true,
         .jsc => @import("../backend/jsc/polling_config.zig").supportsInterrupt(),
         .escargot, .hermes, .jsvm => false,
     };
 }
 
-/// Request mid-script interrupt when the backend supports it. Returns true only when the instance exists **and** mid-script user interrupt is supported (bit armed). Escargot: always false (no Public hook). Hermes: always false for this API — mid-script abort is stop/destroy via `requestStopInterrupt` → `asyncTriggerTimeout` (sticky; softRearm/drain required).
+/// Request mid-script interrupt when the backend supports it. Returns true only when the instance exists **and** mid-script user interrupt is supported (bit armed). Escargot: always false (no Public hook). Hermes: always false for this API — mid-script abort is stop/destroy via `requestStopInterrupt` → `asyncTriggerTimeout` (sticky; softRearm/drain required). V8: arms interrupt bit and terminates active execution via `Isolate::TerminateExecution`.
 pub fn requestInterrupt(instance_id: i32) bool {
     registry_mutex.lock();
-    defer registry_mutex.unlock();
-    const state = registry.get(instance_id) orelse return false;
-    if (!isHandlerReady(state)) return false;
+    const state = registry.get(instance_id) orelse {
+        registry_mutex.unlock();
+        return false;
+    };
+    if (!isHandlerReady(state)) {
+        registry_mutex.unlock();
+        return false;
+    }
     const polling_enabled = if (state.backend_tag == .jsc) blk: {
         if (comptime backend.isPacked(.jsc)) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
         break :blk false;
     } else true;
-    if (!supportsMidScriptUserInterruptForState(state, polling_enabled)) return false;
+    if (!supportsMidScriptUserInterruptForState(state, polling_enabled)) {
+        registry_mutex.unlock();
+        return false;
+    }
     const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
     const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
     const cur_epoch = epoch_ptr.load(.monotonic);
@@ -88,6 +129,8 @@ pub fn requestInterrupt(instance_id: i32) bool {
     _ = target_ptr.fetchMax(target_epoch, .monotonic);
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = p.fetchOr(1, .monotonic);
+    registry_mutex.unlock();
+    syncV8Control(instance_id, false);
     return true;
 }
 
@@ -98,6 +141,8 @@ test "instance interrupt support follows the selected packed backend" {
     try std.testing.expect(supportsMidScriptUserInterruptForBackend(.jsc, true));
     try std.testing.expect(!supportsMidScriptUserInterruptForBackend(.escargot, true));
     try std.testing.expect(!supportsMidScriptUserInterruptForBackend(.hermes, true));
+    try std.testing.expect(!supportsMidScriptUserInterruptForBackend(.jsvm, true));
+    try std.testing.expect(supportsMidScriptUserInterruptForBackend(.v8, true));
 }
 
 test "reused instance ids use the backend saved with each interrupt state" {
@@ -448,11 +493,13 @@ pub fn clearInterrupt(instance_id: i32) bool {
     const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
     target_ptr.store(0, .monotonic);
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
-    _ = p.fetchAnd(~@as(u8, 1), .monotonic);
+    const remaining_flags = p.fetchAnd(~@as(u8, 1), .monotonic) & ~@as(u8, 1);
     registry_mutex.unlock();
     // Unwatch only — do not evaluate here (may race a live mid-script eval).
     // Sticky Timeout AsyncBreak from stop/destroy is drained in clearStopInterrupt after join.
     hermesWatchTimeLimit(instance_id, 0);
+    _ = remaining_flags;
+    syncV8Control(instance_id, true);
     return true;
 }
 
@@ -471,22 +518,35 @@ pub fn requestStopInterrupt(instance_id: i32) bool {
     _ = p.fetchOr(2, .monotonic);
     registry_mutex.unlock();
     hermesTriggerTimeout(instance_id);
+    syncV8Control(instance_id, false);
     return true;
 }
 
 pub fn requestTeardownInterrupt(instance_id: i32, generation: u64) bool {
     if (!requestStopInterrupt(instance_id)) return false;
     hermesTriggerTeardownTimeout(instance_id, generation);
+    if (comptime backend.isV8Backend(backend.active_backend)) {
+        v8_sync_mu.lock();
+        defer v8_sync_mu.unlock();
+        v8TriggerTeardownTerminate(instance_id, generation);
+    }
     return true;
 }
 
 /// A generation-scoped host shutdown is terminal for this runtime generation. Engine-thread stop/restart paths may clear their bit, so this uses a separate bit that is cleared only when runtime-control state is destroyed.
 pub fn requestShutdownCancel(instance_id: i32) bool {
     registry_mutex.lock();
-    defer registry_mutex.unlock();
-    const state = registry.get(instance_id) orelse return false;
-    if (!isHandlerReady(state)) return false;
+    const state = registry.get(instance_id) orelse {
+        registry_mutex.unlock();
+        return false;
+    };
+    if (!isHandlerReady(state)) {
+        registry_mutex.unlock();
+        return false;
+    }
     cancelShutdownState(state);
+    registry_mutex.unlock();
+    syncV8Control(instance_id, false);
     return true;
 }
 
@@ -507,15 +567,30 @@ fn refreshShutdown(state: *InterruptState, now: u64) void {
 pub fn beginShutdown(instance_id: i32, millis: u64) bool {
     if (millis == 0) return false;
     registry_mutex.lock();
-    defer registry_mutex.unlock();
-    const state = registry.get(instance_id) orelse return false;
-    if (!isHandlerReady(state)) return false;
+    const state = registry.get(instance_id) orelse {
+        registry_mutex.unlock();
+        return false;
+    };
+    if (!isHandlerReady(state)) {
+        registry_mutex.unlock();
+        return false;
+    }
     const now: u64 = @intCast(io.monotonicMilliseconds());
     refreshShutdown(state, now);
-    if (state.shutdown_phase != .open) return state.shutdown_phase == .closing or state.shutdown_phase == .sealed;
+    if (state.shutdown_phase != .open) {
+        const active = state.shutdown_phase == .closing or state.shutdown_phase == .sealed;
+        registry_mutex.unlock();
+        return active;
+    }
     const deadline: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     deadline.store(std.math.add(u64, now, millis) catch std.math.maxInt(u64), .monotonic);
     state.shutdown_phase = .closing;
+    registry_mutex.unlock();
+    if (comptime backend.isV8Backend(backend.active_backend)) {
+        v8_sync_mu.lock();
+        defer v8_sync_mu.unlock();
+        v8SyncDeadline(instance_id);
+    }
     return true;
 }
 
@@ -581,11 +656,13 @@ pub fn clearStopInterrupt(instance_id: i32) bool {
         return false;
     }
     const p: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
-    _ = p.fetchAnd(~@as(u8, 2), .monotonic);
+    const remaining_flags = p.fetchAnd(~@as(u8, 2), .monotonic) & ~@as(u8, 2);
     registry_mutex.unlock();
     // threadStop → requestStopInterrupt → asyncTriggerTimeout is sticky on Hermes.
     hermesWatchTimeLimit(instance_id, 0);
     hermesDrainAsyncTimeout(instance_id);
+    _ = remaining_flags;
+    syncV8Control(instance_id, true);
     return true;
 }
 
@@ -643,13 +720,23 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
 /// Enforcement precision varies by backend: QuickJS checks interrupts at bytecode safe points (every ~10,000 opcode ticks, sub-millisecond in compute loops); JavaScriptCore (JSC) relies on a watchdog timer checking thread CPU time at min(remaining, 50ms) intervals (clamped to >= 5ms).
 pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
     registry_mutex.lock();
-    defer registry_mutex.unlock();
-    const state = registry.get(instance_id) orelse return false;
-    if (!isHandlerReady(state)) return false;
-    if (millis != 0 and jscPollingControlsUnavailable(state)) return false;
+    const state = registry.get(instance_id) orelse {
+        registry_mutex.unlock();
+        return false;
+    };
+    if (!isHandlerReady(state)) {
+        registry_mutex.unlock();
+        return false;
+    }
+    if (millis != 0 and jscPollingControlsUnavailable(state)) {
+        registry_mutex.unlock();
+        return false;
+    }
     const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
     if (millis == 0) {
         p.store(0, .monotonic);
+        registry_mutex.unlock();
+        syncV8Control(instance_id, true);
         return true;
     }
     const now: u64 = @intCast(io.monotonicMilliseconds());
@@ -661,16 +748,26 @@ pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
     target_ptr.store(0, .monotonic);
     const req_ptr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     _ = req_ptr.fetchAnd(~@as(u8, 1), .monotonic);
+    registry_mutex.unlock();
+    syncV8Control(instance_id, true);
     return true;
 }
 
 /// Configure a deadline applied to each outer VM entry. Zero disables it; idle time never consumes this budget.
 pub fn setExecutionBudget(instance_id: i32, millis: u64) bool {
     registry_mutex.lock();
-    defer registry_mutex.unlock();
-    const state = registry.get(instance_id) orelse return false;
-    if (!isHandlerReady(state)) return false;
-    if (millis != 0 and jscPollingControlsUnavailable(state)) return false;
+    const state = registry.get(instance_id) orelse {
+        registry_mutex.unlock();
+        return false;
+    };
+    if (!isHandlerReady(state)) {
+        registry_mutex.unlock();
+        return false;
+    }
+    if (millis != 0 and jscPollingControlsUnavailable(state)) {
+        registry_mutex.unlock();
+        return false;
+    }
     state.budget_millis = millis;
     if (millis != 0) {
         const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
@@ -678,6 +775,8 @@ pub fn setExecutionBudget(instance_id: i32, millis: u64) bool {
         const req_ptr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
         _ = req_ptr.fetchAnd(~@as(u8, 1), .monotonic);
     }
+    registry_mutex.unlock();
+    syncV8Control(instance_id, true);
     return true;
 }
 
@@ -693,7 +792,9 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
         return false;
     }
     var short_budget_millis: u64 = 0;
+    var outer_entry = false;
     if (state.budget_depth == 0) {
+        outer_entry = true;
         const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
         const next_odd = if (cur % 2 == 0) cur + 1 else cur + 2;
@@ -713,17 +814,36 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
     if (short_budget_millis != 0) {
         armJscWatchdogShortLimit(instance_id, short_budget_millis);
     }
+    if (outer_entry) {
+        if (comptime backend.isV8Backend(backend.active_backend)) {
+            if (remainingEffectiveExecutionLimitMillis(instance_id) != null) {
+                v8_sync_mu.lock();
+                defer v8_sync_mu.unlock();
+                v8SyncDeadline(instance_id);
+            }
+            if (@import("../inspector/sample_hook.zig").load() != null) {
+                v8SetSampleWatch(instance_id, true);
+            }
+        }
+    }
     return true;
 }
 
 pub fn endExecutionBudget(instance_id: i32) void {
     registry_mutex.lock();
-    defer registry_mutex.unlock();
-    const state = registry.get(instance_id) orelse return;
-    if (!isHandlerReady(state)) return;
+    const state = registry.get(instance_id) orelse {
+        registry_mutex.unlock();
+        return;
+    };
+    if (!isHandlerReady(state)) {
+        registry_mutex.unlock();
+        return;
+    }
     std.debug.assert(state.budget_depth != 0);
     state.budget_depth -= 1;
+    var outer_exit = false;
     if (state.budget_depth == 0) {
+        outer_exit = true;
         const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
         const next_even = if (cur % 2 == 1) cur + 1 else cur + 2;
@@ -731,6 +851,13 @@ pub fn endExecutionBudget(instance_id: i32) void {
 
         const deadline_ptr: *std.atomic.Value(u64) = @ptrCast(&state.budget_deadline_ms);
         deadline_ptr.store(0, .monotonic);
+    }
+    registry_mutex.unlock();
+    if (outer_exit) {
+        if (comptime backend.isV8Backend(backend.active_backend)) {
+            v8SetSampleWatch(instance_id, false);
+            syncV8Control(instance_id, true);
+        }
     }
 }
 

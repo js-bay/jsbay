@@ -264,8 +264,8 @@ test "spike smoke: getMemoryUsage soft stats; setMemoryLimit rejected" {
     }.run);
 }
 
-test "spike smoke: Hermes create-time MaxHeapSize; setMemoryLimit still false" {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
+test "spike smoke: Hermes/V8 create-time MaxHeapSize; setMemoryLimit still false" {
+    if (comptime !(backend.isHermesBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend))) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     // 64 MiB create-time cap via EngineConfig (not runtime setMemoryLimit).
     try helpers.withEngine(id, .{ .max_heap_size = 64 * 1024 * 1024 }, struct {
@@ -273,15 +273,15 @@ test "spike smoke: Hermes create-time MaxHeapSize; setMemoryLimit still false" {
             try helpers.expectEvalEquals(instance_id, "1+1", "2");
             const usage = runtime_control.getMemoryUsage(instance_id) orelse return error.NoUsage;
             try testing.expect(usage.malloc_size > 0 or usage.memory_used_size > 0);
-            // Runtime setMemoryLimit remains unsupported on Hermes.
+            // Runtime setMemoryLimit remains unsupported on Hermes and V8.
             try testing.expect(!runtime_control.setMemoryLimit(instance_id, 1));
             try testing.expect(!runtime_control.setMemoryLimit(instance_id, 64 * 1024 * 1024));
         }
     }.run);
 }
 
-test "spike smoke: C ABI create_with_options MaxHeapSize; set_memory_limit false; request_interrupt false" {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
+test "spike smoke: C ABI create_with_options MaxHeapSize; set_memory_limit false; interrupt follows backend" {
+    if (comptime !(backend.isHermesBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend))) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     var opts = c_api.EngineCreateOptionsC{
         .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
@@ -294,6 +294,9 @@ test "spike smoke: C ABI create_with_options MaxHeapSize; set_memory_limit false
     defer engine.destroy(id);
     try helpers.expectEvalEquals(id, "2+2", "4");
     try testing.expect(!c_api.jsbay_engine_set_memory_limit(id, 1));
-    try testing.expect(!c_api.jsbay_engine_request_interrupt(id));
-    try testing.expect(!runtime_control.supportsMidScriptUserInterrupt());
+    try testing.expectEqual(backend.isV8Backend(backend.active_backend), c_api.jsbay_engine_request_interrupt(id));
+    try testing.expectEqual(backend.isV8Backend(backend.active_backend), runtime_control.supportsMidScriptUserInterrupt());
+    if (backend.isV8Backend(backend.active_backend)) {
+        try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
+    }
 }

@@ -230,6 +230,11 @@ fn deleteGlobalProperty(ctx: ActiveEngine.Context, global: ActiveEngine.Value, k
             const r = c.jsvm_delete_property(ctx, global, key.ptr);
             if (r.exception) |e| ActiveEngine.freeValue(ctx, e);
         },
+        .v8 => {
+            const c = @import("../backend/v8/c_api.zig");
+            const r = c.v8_delete_property(ctx, global, key.ptr);
+            if (r.exception) |e| ActiveEngine.freeValue(ctx, e);
+        },
     }
 }
 

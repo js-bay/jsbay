@@ -97,11 +97,16 @@ test "finalizer contract: a failed attach never invokes a freed dispatch" {
     if (!engine.create(id, .{})) return error.EngineCreateFailed;
     defer engine.destroy(id);
 
-    try helpers.evalOk(id, "globalThis.noFinalizerSlot = Object.preventExtensions({});");
     const ctx = engine.getContext(id) orelse return error.NoContext;
-    const global = ActiveEngine.getGlobalObject(ctx);
-    defer ActiveEngine.freeValue(ctx, global);
-    const target = ActiveEngine.getPropertyVal(ctx, global, "noFinalizerSlot") orelse return error.NoObj;
+    const target = if (comptime backend.isV8Backend(backend.active_backend))
+        // V8 attaches weak callbacks directly to handles, so preventExtensions succeeds; primitives still reject attachment.
+        ActiveEngine.newInt32Val(ctx, 42)
+    else blk: {
+        try helpers.evalOk(id, "globalThis.noFinalizerSlot = Object.preventExtensions({});");
+        const global = ActiveEngine.getGlobalObject(ctx);
+        defer ActiveEngine.freeValue(ctx, global);
+        break :blk ActiveEngine.getPropertyVal(ctx, global, "noFinalizerSlot") orelse return error.NoObj;
+    };
     try testing.expect(!weakcb.attachFinalizer(id, target, @ptrCast(&slot), countOnce));
     ActiveEngine.freeValue(ctx, target);
 

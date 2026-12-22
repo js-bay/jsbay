@@ -21,6 +21,7 @@ const native_handle = switch (backend.active_backend) {
     .escargot => @import("../backend/escargot/native_handle.zig"),
     .hermes => @import("../backend/hermes/native_handle.zig"),
     .jsvm => @import("../backend/jsvm/native_handle.zig"),
+    .v8 => @import("../backend/v8/native_handle.zig"),
 };
 
 const ActiveEngine = backend.ActiveEngine;
@@ -107,7 +108,7 @@ test "weakcb: finalizer fires for NativeHandle instance on teardown" {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => native_handle.init(instance.monoRuntime().?),
         .jsc => native_handle.init(),
-        .escargot, .hermes, .jsvm => native_handle.init(),
+        .escargot, .hermes, .jsvm, .v8 => native_handle.init(),
     }
 
     {
@@ -216,4 +217,34 @@ test "weakcb: engine destroy flushes pending finalizers" {
     engine.destroy(id);
 
     try testing.expect(g_counters.a.load(.seq_cst) >= 1);
+}
+
+test "native_handle: instance 0 uses configured allocator and propagates throws" {
+    if (comptime backend.active_backend != .v8) return;
+    if (instance_map.getInstance(0) != null) return error.UnexpectedInstanceZero;
+
+    const ThrowingCall = struct {
+        fn call(ctx: ActiveEngine.Context, _: ActiveEngine.Value, _: []const ActiveEngine.Value) ActiveEngine.Value {
+            return ActiveEngine.throwError(ctx, "nh-boom");
+        }
+        fn method(ctx: ActiveEngine.Context, _: ActiveEngine.Value, _: []const ActiveEngine.Value) ActiveEngine.Value {
+            return ActiveEngine.throwError(ctx, "nh-method-boom");
+        }
+    };
+
+    try testing.expect(engine.create(0, .{ .allocator = testing.allocator }));
+    defer engine.destroy(0);
+    native_handle.init();
+
+    const ctx = engine.getContext(0) orelse return error.NoContext;
+    const handle = native_handle.create(ctx, .{ .call_fn = ThrowingCall.call });
+    native_handle.setMethod(ctx, handle, "boomMethod", ThrowingCall.method);
+    {
+        const global = ActiveEngine.getGlobalObject(ctx);
+        defer ActiveEngine.freeValue(ctx, global);
+        ActiveEngine.setPropertyStr(ctx, global, "__nhThrow", handle);
+    }
+
+    try helpers.expectEvalEquals(0, "try { __nhThrow(); 'missed'; } catch (e) { String(e.message || e); }", "nh-boom");
+    try helpers.expectEvalEquals(0, "try { __nhThrow.boomMethod(); 'missed'; } catch (e) { String(e.message || e); }", "nh-method-boom");
 }

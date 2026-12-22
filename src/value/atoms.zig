@@ -56,6 +56,11 @@ pub fn newAtom(instance_id: i32, name: []const u8) ?Atom {
         .jsvm => {
             const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
             const handle = c_api.jsvm_atom_new(ctx, name.ptr, name.len) orelse return null;
+            return Atom{ .repr = @intCast(@intFromPtr(handle)) };
+        },
+        .v8 => {
+            const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
+            const handle = c_api.v8_atom_new(ctx, name.ptr, name.len) orelse return null;
             return Atom{ .repr = @intFromPtr(handle) };
         },
     }
@@ -119,6 +124,18 @@ pub fn atomToString(allocator: std.mem.Allocator, instance_id: i32, atom: Atom) 
             c_api.jsvm_free_bytes(@ptrCast(p));
             return out;
         },
+        .v8 => {
+            const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
+            const handle: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
+            var len: usize = 0;
+            const p = c_api.v8_atom_to_utf8_n(ctx, handle, &len) orelse return null;
+            const out = allocator.dupe(u8, p[0..len]) catch {
+                _ = std.c.free(p);
+                return null;
+            };
+            _ = std.c.free(p);
+            return out;
+        },
     }
 }
 
@@ -150,6 +167,11 @@ pub fn freeAtom(instance_id: i32, atom: Atom) void {
             const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
             const a: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
             c_api.jsvm_atom_free(a);
+        },
+        .v8 => {
+            const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
+            const a: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
+            c_api.v8_atom_free(a);
         },
     }
 }
@@ -220,6 +242,16 @@ pub fn getProperty(instance_id: i32, object: ActiveEngine.Value, atom: Atom) ?Ac
             }
             return val;
         },
+        .v8 => {
+            const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
+            const a: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
+            const val = c_api.v8_get_property_atom(ctx, object, a);
+            if (val == null or c_api.v8_is_undefined(val)) {
+                if (val != null) c_api.v8_free_value(ctx, val);
+                return null;
+            }
+            return val;
+        },
     }
 }
 
@@ -271,6 +303,12 @@ pub fn setProperty(
             const a: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
             return c_api.jsvm_set_property_atom(ctx, object, a, value);
         },
+        .v8 => {
+            const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
+            defer c_api.v8_free_value(ctx, value);
+            const a: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
+            return c_api.v8_set_property_atom(ctx, object, a, value);
+        },
     }
 }
 
@@ -314,6 +352,11 @@ pub fn hasProperty(instance_id: i32, object: ActiveEngine.Value, atom: Atom) boo
             const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
             const a: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
             return c_api.jsvm_has_property_atom(ctx, object, a);
+        },
+        .v8 => {
+            const c_api = @import("../backend.zig").ActiveEngineModule.c_api_mod;
+            const a: ?*anyopaque = @ptrFromInt(@as(usize, @intCast(atom.repr)));
+            return c_api.v8_has_property_atom(ctx, object, a);
         },
     }
 }

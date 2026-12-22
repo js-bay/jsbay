@@ -387,6 +387,7 @@ const TestPackedAltInstance = struct {
 };
 
 test "c_api: packed-alt fixture destroys instance when value registration fails" {
+    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     const instance_map = @import("runtime/instance_map.zig");
     const RejectedRegistration = struct {
         id: ?i32 = null,
@@ -408,6 +409,7 @@ test "c_api: packed-alt fixture destroys instance when value registration fails"
 }
 
 test "c_api: forced packed_alt typed value for the primary backend" {
+    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     var fixture = try TestPackedAltInstance.create();
     defer fixture.deinit();
     const id = fixture.id;
@@ -453,6 +455,7 @@ test "c_api: forced packed_alt typed value for the primary backend" {
 }
 
 test "c_api: forced packed_alt set/call/construct/new_* for the primary backend" {
+    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     var fixture = try TestPackedAltInstance.create();
     defer fixture.deinit();
     const id = fixture.id;
@@ -715,6 +718,7 @@ test "c_api: direct register call trampolines call_0 through call_4" {
 }
 
 test "c_api: forced packed_alt to_bool/has/delete/keys/instanceof/json/buffer/new_error" {
+    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     var fixture = try TestPackedAltInstance.create();
     defer fixture.deinit();
     const id = fixture.id;
@@ -854,6 +858,7 @@ test "c_api: packed-alt to_bool/has/json/buffer when real non-primary packed" {
 }
 
 test "c_api: packed-alt adversarial get exception / bind / empty options / destroy stale" {
+    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     var fixture = try TestPackedAltInstance.create();
     defer fixture.deinit();
     const id = fixture.id;
@@ -3941,7 +3946,7 @@ fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) 
         const buffers = switch (comptime backend.active_backend) {
             .quickjs => @import("backend/quickjs/buffers.zig"),
             .quickjs_ng => @import("backend/quickjs_ng/buffers.zig"),
-            .jsc, .escargot, .hermes, .jsvm => unreachable,
+            .jsc, .escargot, .hermes, .jsvm, .v8 => unreachable,
         };
         const freer = struct {
             fn f(_: ?*anyopaque, bytes: [*]u8, len: usize) callconv(.c) void {

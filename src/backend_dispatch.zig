@@ -79,11 +79,14 @@ pub const value_storage_size: usize = blk: {
     if (backend.active_backend == .jsvm) {
         m = @max(m, @sizeOf(backend.Engine(.jsvm).Value));
     }
+    if (backend.active_backend == .v8) {
+        m = @max(m, @sizeOf(backend.Engine(.v8).Value));
+    }
     break :blk m;
 };
 
 pub fn valueByteSize(tag: Backend) usize {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 return @sizeOf(backend.Engine(cand).Value);
@@ -107,7 +110,7 @@ fn storeValue(comptime E: type, value: E.Value, out: []u8) usize {
 }
 
 pub fn timerIsFunction(tag: Backend, ctx_addr: usize, callback_bytes: []const u8) bool {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 const E = backend.Engine(cand);
@@ -122,7 +125,7 @@ pub fn timerIsFunction(tag: Backend, ctx_addr: usize, callback_bytes: []const u8
 }
 
 pub fn timerDupValue(tag: Backend, ctx_addr: usize, callback_bytes: []const u8, out: []u8) ?usize {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 const E = backend.Engine(cand);
@@ -138,7 +141,7 @@ pub fn timerDupValue(tag: Backend, ctx_addr: usize, callback_bytes: []const u8, 
 }
 
 pub fn timerFreeValue(tag: Backend, ctx_addr: usize, callback_bytes: []const u8) void {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 const E = backend.Engine(cand);
@@ -152,7 +155,7 @@ pub fn timerFreeValue(tag: Backend, ctx_addr: usize, callback_bytes: []const u8)
 }
 
 pub fn timerStoreUndefined(tag: Backend, out: []u8) usize {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 const E = backend.Engine(cand);
@@ -166,7 +169,7 @@ pub fn timerStoreUndefined(tag: Backend, out: []u8) usize {
 }
 
 pub fn timerCallNoArgs(tag: Backend, ctx_addr: usize, callback_bytes: []const u8) ?[]const u8 {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 const E = backend.Engine(cand);
@@ -182,7 +185,7 @@ pub fn timerCallNoArgs(tag: Backend, ctx_addr: usize, callback_bytes: []const u8
 
 /// Timer callbacks use the asynchronous exception path so typed observers receive the original thrown value before diagnostics format it.
 pub fn timerCallNoArgsObserved(tag: Backend, ctx_addr: usize, callback_bytes: []const u8, instance_id: i32) ?[]const u8 {
-    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm }) |cand| {
+    inline for (.{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes, .jsvm, .v8 }) |cand| {
         if (cand == tag) {
             if (comptime multi_pack.isPacked(cand) or cand == backend.active_backend) {
                 const E = backend.Engine(cand);

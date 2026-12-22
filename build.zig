@@ -11,6 +11,7 @@ pub const Backend = enum {
     jsc,
     escargot,
     hermes,
+    v8,
     jsvm,
 };
 
@@ -22,6 +23,7 @@ pub const PackedBit = struct {
     pub const escargot: u32 = 1 << 3;
     pub const hermes: u32 = 1 << 4;
     pub const jsvm: u32 = 1 << 5;
+    pub const v8: u32 = 1 << 6;
 };
 
 fn backendBit(tag: Backend) u32 {
@@ -32,6 +34,7 @@ fn backendBit(tag: Backend) u32 {
         .escargot => PackedBit.escargot,
         .hermes => PackedBit.hermes,
         .jsvm => PackedBit.jsvm,
+        .v8 => PackedBit.v8,
     };
 }
 
@@ -52,7 +55,7 @@ fn resolveBackends(b: *std.Build, target: std.Target) ResolvedBackends {
     const os = target.os.tag;
     const ohos = target.abi == .ohos or target.abi == .ohoseabi;
     const backends_str = b.option([]const u8, "backends", "Comma-separated engines to pack into one artifact (e.g. quickjs_ng,jsc). Do not pass with -Dbackend.");
-    const backend_opt = b.option(Backend, "backend", "Single JS engine backend shorthand (quickjs_ng, quickjs, jsc, escargot, hermes, or jsvm). Do not pass with -Dbackends.");
+    const backend_opt = b.option(Backend, "backend", "Single JS engine backend shorthand (quickjs_ng, quickjs, jsc, escargot, hermes, jsvm, or v8). Do not pass with -Dbackends.");
 
     if (backends_str) |raw| {
         if (backend_opt != null) {
@@ -95,8 +98,8 @@ fn resolveBackends(b: *std.Build, target: std.Target) ResolvedBackends {
         }
         var bits: u32 = 0;
         for (buf[0..n]) |tag| {
-            if (tag == .escargot or tag == .hermes or tag == .jsvm) {
-                std.process.fatal("-Dbackends= cannot include single-backend engines escargot, hermes, or jsvm; use -Dbackend={s}", .{@tagName(tag)});
+            if (tag == .escargot or tag == .hermes or tag == .jsvm or tag == .v8) {
+                std.process.fatal("-Dbackends= cannot include single-backend engines escargot, hermes, jsvm, or v8; use -Dbackend={s}", .{@tagName(tag)});
             }
             if (tag == .jsc and os != .macos and os != .ios) {
                 std.process.fatal(
@@ -195,6 +198,10 @@ pub fn build(b: *std.Build) void {
 
     const escargot_install_opt = b.option([]const u8, "escargot-install", "Escargot install prefix (default vendor/escargot-install)");
     const hermes_install_opt = b.option([]const u8, "hermes-install", "Hermes install prefix (default vendor/hermes-install)");
+    const v8_install_opt = b.option([]const u8, "v8-install", "V8 install prefix (else JSBAY_V8_INSTALL or /opt/homebrew/opt/v8)");
+    const v8_compress_opt = b.option(bool, "v8-compress-pointers", "Override -DV8_COMPRESS_POINTERS when v8-gn.h is absent (default: 64-bit targets)");
+    const v8_cppgc_opt = b.option(bool, "v8-cppgc-microtask-queue", "Override -DV8_CPPGC_MICROTASK_QUEUE when v8-gn.h is absent (default: true)");
+    const v8_icu_opt = b.option([]const u8, "v8-icu-data", "Override path to V8 icudtl.dat (else JSBAY_V8_ICU_DATA_PATH or <v8-install>/libexec/icudtl.dat)");
     const libstdcxx_opt = b.option([]const u8, "libstdcxx", "Absolute path to libstdc++.a (else JSBAY_LIBSTDCXX); required for -Dbackend=escargot|hermes");
     const icu_lib_dir_opt = b.option([]const u8, "icu-lib-dir", "Directory with libicuuc/icui18n/icudata (else JSBAY_ICU_LIB_DIR); required for -Dbackend=hermes");
     const hermes_max_heap = b.option(u64, "hermes-max-heap", "Hermes create-time MaxHeapSize bytes (0=Hermes default 3GiB); EngineConfig.max_heap_size overrides") orelse 0;
@@ -217,13 +224,15 @@ pub fn build(b: *std.Build) void {
     const spike_icu_lib_dir: ?[]const u8 = icu_lib_dir_opt orelse b.graph.environ_map.get("JSBAY_ICU_LIB_DIR");
     const spike_escargot_install: []const u8 = escargot_install_opt orelse "vendor/escargot-install";
     const spike_hermes_install: []const u8 = hermes_install_opt orelse "vendor/hermes-install";
+    const v8_install: []const u8 = v8_install_opt orelse b.graph.environ_map.get("JSBAY_V8_INSTALL") orelse "/opt/homebrew/opt/v8";
+    const v8_cfg = resolveV8Config(b, v8_install, v8_compress_opt, v8_cppgc_opt, v8_icu_opt, target);
     if ((backend == .escargot or backend == .hermes) and spike_libstdcxx == null) {
         std.process.fatal("-Dbackend={s} needs -Dlibstdcxx=/path/to/libstdc++.a or JSBAY_LIBSTDCXX (g++ local-exec TLS; Zig must not use libc++)", .{@tagName(backend)});
     }
     if (backend == .hermes and spike_icu_lib_dir == null) {
         std.process.fatal("-Dbackend=hermes needs -Dicu-lib-dir=/path/to/icu/lib or JSBAY_ICU_LIB_DIR", .{});
     }
-    if (multi_pack and (backend == .escargot or backend == .hermes)) {
+    if (multi_pack and (backend == .escargot or backend == .hermes or backend == .v8)) {
         std.process.fatal("Spike backends cannot be the primary of a multi-pack build", .{});
     }
     if (backend == .escargot or backend == .hermes) {
@@ -268,7 +277,7 @@ pub fn build(b: *std.Build) void {
     const qjs_root: ?std.Build.LazyPath = if (qjs_family) |fam| switch (fam) {
         .quickjs_ng => preparePatchedQuickJsNg(b, tool),
         .quickjs => preparePatchedQuickJs(b, tool),
-        .jsc, .escargot, .hermes, .jsvm => null,
+        .jsc, .escargot, .hermes, .jsvm, .v8 => null,
     } else null;
 
     // Build options module passed to source code
@@ -369,7 +378,7 @@ pub fn build(b: *std.Build) void {
     build_support.applyAppleSysroot(b, lib_module, apple_sysroot);
 
     addPlatformCompatSources(b, lib_module);
-    addBackendSources(b, lib_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+    addBackendSources(b, lib_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
 
     build_support.linkMathLibrary(lib_module, os);
     const lib = b.addLibrary(.{
@@ -426,7 +435,7 @@ pub fn build(b: *std.Build) void {
     }
     build_support.applyAppleSysroot(b, test_module, apple_sysroot);
     addPlatformCompatSources(b, test_module);
-    addBackendSources(b, test_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
+    addBackendSources(b, test_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
 
     const unit_tests = b.addTest(.{
         .root_module = test_module,
@@ -544,17 +553,17 @@ pub fn build(b: *std.Build) void {
             break :blk m;
         } else null;
         for (packed_backends) |tag| switch (tag) {
-            .quickjs, .quickjs_ng => addOneBackendSources(b, fuzz_c_mod.?, tag, quickjs_gc_stress, os, qjs_root, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
+            .quickjs, .quickjs_ng => addOneBackendSources(b, fuzz_c_mod.?, tag, quickjs_gc_stress, os, qjs_root, inspector_enabled, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
             .jsc => {
                 if (os == .macos or os == .ios) {
-                    addOneBackendSources(b, fuzz_c_mod.?, tag, quickjs_gc_stress, os, qjs_root, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
+                    addOneBackendSources(b, fuzz_c_mod.?, tag, quickjs_gc_stress, os, qjs_root, inspector_enabled, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
                     fuzz_engine_mod.linkFramework("JavaScriptCore", .{});
                     fuzz_engine_mod.linkFramework("Foundation", .{});
                 } else {
                     fuzz_engine_mod.linkSystemLibrary("JavaScriptCore", .{});
                 }
             },
-            else => addOneBackendSources(b, fuzz_engine_mod, tag, quickjs_gc_stress, os, qjs_root, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
+            else => addOneBackendSources(b, fuzz_engine_mod, tag, quickjs_gc_stress, os, qjs_root, inspector_enabled, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
         };
         if (fuzz_c_mod) |m| fuzz_engine_mod.linkLibrary(b.addLibrary(.{ .name = "jsbay_fuzz_c", .root_module = m, .linkage = .static }));
         build_support.addFuzzSteps(b, fuzz_engine_mod, unit_tests.use_llvm, unit_tests.zig_lib_dir, test_filter, &.{ zev_tests, js_event_loop_tests, simd_utf_tests, bytecode_cache_tests, commonjs_tests, inspector_tests, transport_tests });
@@ -622,7 +631,7 @@ pub fn build(b: *std.Build) void {
         });
         wireImports(contract_module, contract_build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
         addPlatformCompatSources(b, contract_module);
-        addBackendSources(b, contract_module, packed_backends, false, os, qjs_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+        addBackendSources(b, contract_module, packed_backends, false, os, qjs_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
         contract_module.linkSystemLibrary("m", .{});
         const contract_library = b.addLibrary(.{ .name = "jsbay_debug_eval_contract", .root_module = contract_module, .linkage = .static });
         const consumer_module = b.createModule(.{ .target = target, .optimize = .debug, .link_libc = true });
@@ -650,7 +659,7 @@ pub fn build(b: *std.Build) void {
     });
     wireImports(conformance_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
     addPlatformCompatSources(b, conformance_module);
-    addBackendSources(b, conformance_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+    addBackendSources(b, conformance_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
     const conformance_library = b.addLibrary(.{
         .name = "jsbay_test262",
         .root_module = conformance_module,
@@ -707,7 +716,7 @@ pub fn build(b: *std.Build) void {
     wireImports(bench_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
 
     addPlatformCompatSources(b, bench_module);
-    addBackendSources(b, bench_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+    addBackendSources(b, bench_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
 
     const bench_exe = b.addExecutable(.{
         .name = b.fmt("bench-{s}", .{@tagName(backend)}),
@@ -764,7 +773,7 @@ pub fn build(b: *std.Build) void {
     wireImports(demo_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
 
     addPlatformCompatSources(b, demo_module);
-    addBackendSources(b, demo_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+    addBackendSources(b, demo_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
 
     const demo_exe = b.addExecutable(.{
         .name = b.fmt("inspector-demo-{s}", .{@tagName(backend)}),
@@ -784,10 +793,11 @@ pub fn build(b: *std.Build) void {
         cdp_test.addArtifactArg(demo_exe);
         const cdp_test_step = b.step("test-cdp", "Run CDP breakpoint, paused-frame evaluation, stepping and reconnect tests");
         cdp_test_step.dependOn(&cdp_test.step);
-        if (backend == .hermes) {
+        if (backend == .hermes or backend == .v8) {
             cdp_test.addArg("--typed-console");
             cdp_test.addArg("--native-debugger");
         }
+        if (backend == .v8) cdp_test.addArg("--v8-debugger");
         if (backend == .escargot) cdp_test.addArg("--line-breakpoints");
         cdp_test.addFileInput(b.path("tests/inspector/e2e.cjs"));
     }
@@ -809,6 +819,8 @@ pub fn build(b: *std.Build) void {
         if (backend == .escargot) {
             // The C-only consumer resolves the static bridge and its native dependencies.
             addEscargotSources(b, embed_module, spike_escargot_install, spike_libstdcxx.?, false);
+        } else if (backend == .v8) {
+            linkV8Libraries(b, embed_module, v8_cfg);
         }
         for (lib.root_module.include_dirs.items) |include| switch (include) {
             .framework_path => |p| embed_module.addFrameworkPath(p),
@@ -855,7 +867,7 @@ pub fn build(b: *std.Build) void {
         build_support.applyAppleSysroot(b, safari_module, apple_sysroot);
         safari_module.addImport("jsbay_tools", internal_tools_module);
         wireImports(safari_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, null);
-        addBackendSources(b, safari_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, false);
+        addBackendSources(b, safari_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
         safari_module.linkFramework("JavaScriptCore", .{});
         safari_module.linkFramework("Foundation", .{});
         safari_module.linkFramework("CoreFoundation", .{});
@@ -939,6 +951,52 @@ fn preparePatchedQuickJs(b: *std.Build, tool: *std.Build.Step.Compile) std.Build
     return out;
 }
 
+const V8Config = struct {
+    install_prefix: []const u8,
+    has_gn_header: bool,
+    has_monolith: bool,
+    compress_pointers: bool,
+    cppgc_microtask_queue: bool,
+    icu_data_path: []const u8,
+};
+
+fn v8PathExists(b: *std.Build, install_prefix: []const u8, rel: []const u8) bool {
+    const joined = std.fs.path.join(b.allocator, &.{ install_prefix, rel }) catch @panic("OOM");
+    const resolved = if (std.fs.path.isAbsolute(joined)) joined else b.root.joinString(b.allocator, joined) catch @panic("OOM");
+    std.Io.Dir.cwd().access(b.graph.io, resolved, .{}) catch return false;
+    return true;
+}
+
+fn resolveV8Config(
+    b: *std.Build,
+    install_prefix: []const u8,
+    compress_opt: ?bool,
+    cppgc_opt: ?bool,
+    icu_opt: ?[]const u8,
+    target: std.Build.ResolvedTarget,
+) V8Config {
+    const has_monolith = v8PathExists(b, install_prefix, "lib/libv8_monolith.a") or
+        v8PathExists(b, install_prefix, "libexec/libv8_monolith.a");
+    const icu_data_path: []const u8 = icu_opt orelse
+        b.graph.environ_map.get("JSBAY_V8_ICU_DATA_PATH") orelse blk: {
+        if (v8PathExists(b, install_prefix, "libexec/icudtl.dat")) {
+            break :blk b.fmt("{s}/libexec/icudtl.dat", .{install_prefix});
+        }
+        if (v8PathExists(b, install_prefix, "share/v8/icudtl.dat")) {
+            break :blk b.fmt("{s}/share/v8/icudtl.dat", .{install_prefix});
+        }
+        break :blk "";
+    };
+    return .{
+        .install_prefix = install_prefix,
+        .has_gn_header = v8PathExists(b, install_prefix, "include/v8-gn.h"),
+        .has_monolith = has_monolith,
+        .compress_pointers = compress_opt orelse (target.result.ptrBitWidth() == 64),
+        .cppgc_microtask_queue = cppgc_opt orelse true,
+        .icu_data_path = icu_data_path,
+    };
+}
+
 /// Adds every packed engine's sources (multi-pack) or the single selected backend.
 fn addBackendSources(
     b: *std.Build,
@@ -952,6 +1010,7 @@ fn addBackendSources(
     asan: bool,
     escargot_install: []const u8,
     hermes_install: []const u8,
+    v8_cfg: V8Config,
     libstdcxx: ?[]const u8,
     icu_lib_dir: ?[]const u8,
     escargot_eval_fault_tests: bool,
@@ -959,7 +1018,7 @@ fn addBackendSources(
     m.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
     m.addCMacro("JSBAY_HEAP_SNAPSHOT", if (heap_snapshot) "1" else "0");
     for (engines) |tag| {
-        addOneBackendSources(b, m, tag, quickjs_gc_stress, os, qjs_root, asan, escargot_install, hermes_install, libstdcxx, icu_lib_dir, escargot_eval_fault_tests);
+        addOneBackendSources(b, m, tag, quickjs_gc_stress, os, qjs_root, inspector_enabled, asan, escargot_install, hermes_install, v8_cfg, libstdcxx, icu_lib_dir, escargot_eval_fault_tests);
     }
 }
 
@@ -970,9 +1029,11 @@ fn addOneBackendSources(
     quickjs_gc_stress: bool,
     os: std.Target.Os.Tag,
     qjs_root: ?std.Build.LazyPath,
+    inspector_enabled: bool,
     asan: bool,
     escargot_install: []const u8,
     hermes_install: []const u8,
+    v8_cfg: V8Config,
     libstdcxx: ?[]const u8,
     icu_lib_dir: ?[]const u8,
     escargot_eval_fault_tests: bool,
@@ -998,6 +1059,7 @@ fn addOneBackendSources(
         .escargot => addEscargotSources(b, m, escargot_install, libstdcxx.?, escargot_eval_fault_tests),
         .hermes => addHermesSources(b, m, hermes_install, libstdcxx.?, icu_lib_dir.?),
         .jsvm => addJsvmSources(b, m),
+        .v8 => addV8Sources(b, m, v8_cfg, inspector_enabled),
     }
 }
 
@@ -1039,6 +1101,49 @@ fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []con
     m.linkSystemLibrary("m", .{});
     m.linkSystemLibrary("rt", .{});
     m.linkSystemLibrary("gcc_s", .{});
+}
+
+fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config) void {
+    const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(v8_cfg.install_prefix)) .{ .cwd_relative = v8_cfg.install_prefix } else b.path(v8_cfg.install_prefix);
+    m.addLibraryPath(install.path(b, "lib"));
+    m.addLibraryPath(install.path(b, "libexec"));
+    m.addRPath(install.path(b, "lib"));
+    m.addRPath(install.path(b, "libexec"));
+    if (v8_cfg.has_monolith) {
+        m.linkSystemLibrary("v8_monolith", .{});
+    } else {
+        m.linkSystemLibrary("v8", .{});
+        m.linkSystemLibrary("v8_libplatform", .{});
+        m.linkSystemLibrary("v8_libbase", .{});
+    }
+    m.link_libcpp = true;
+}
+
+fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector_enabled: bool) void {
+    const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(v8_cfg.install_prefix)) .{ .cwd_relative = v8_cfg.install_prefix } else b.path(v8_cfg.install_prefix);
+    m.addIncludePath(b.path("src/backend/v8"));
+    m.addIncludePath(install.path(b, "include"));
+    var cxx_flags_list: std.ArrayList([]const u8) = .empty;
+    cxx_flags_list.appendSlice(b.allocator, &.{ "-std=c++20", "-O2" }) catch @panic("OOM");
+    if (v8_cfg.has_gn_header) {
+        cxx_flags_list.append(b.allocator, "-DV8_GN_HEADER") catch @panic("OOM");
+    } else {
+        if (v8_cfg.cppgc_microtask_queue) {
+            cxx_flags_list.append(b.allocator, "-DV8_CPPGC_MICROTASK_QUEUE") catch @panic("OOM");
+        }
+        if (v8_cfg.compress_pointers) {
+            cxx_flags_list.append(b.allocator, "-DV8_COMPRESS_POINTERS") catch @panic("OOM");
+            cxx_flags_list.append(b.allocator, "-DV8_31BIT_SMIS_ON_64BIT_ARCH") catch @panic("OOM");
+        }
+    }
+    if (v8_cfg.icu_data_path.len > 0) {
+        cxx_flags_list.append(b.allocator, b.fmt("-DJSBAY_V8_ICU_DATA_PATH=\"{s}\"", .{v8_cfg.icu_data_path})) catch @panic("OOM");
+    }
+    m.addCSourceFile(.{ .file = b.path("src/backend/v8/v8_bridge.cpp"), .flags = cxx_flags_list.items });
+    if (inspector_enabled) {
+        m.addCSourceFile(.{ .file = b.path("src/backend/v8/v8_inspector.cpp"), .flags = cxx_flags_list.items });
+    }
+    linkV8Libraries(b, m, v8_cfg);
 }
 
 fn addHermesSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: []const u8, icu_lib_dir: []const u8) void {
@@ -1199,7 +1304,7 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
             hash.update(@embedFile("src/backend/quickjs_common/bytecode.zig"));
         },
         .jsc => {},
-        .escargot, .hermes, .jsvm => {},
+        .escargot, .hermes, .jsvm, .v8 => {},
     }
     const triple = target.zigTriple(b.allocator) catch @panic("out of memory");
     hash.update(b.fmt("\x00{s}\x00{s}\x00{s}\x00{s}\x00{}\x00{}\x00{}", .{

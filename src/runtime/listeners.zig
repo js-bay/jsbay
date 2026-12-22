@@ -149,7 +149,7 @@ pub const NamedListenerRegistry = struct {
                 }
             },
             .jsc => {},
-            .escargot, .hermes, .jsvm => {},
+            .escargot, .hermes, .jsvm, .v8 => {},
         }
     }
 };

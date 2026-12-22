@@ -1,6 +1,6 @@
-# Escargot / Hermes — production gaps vs QuickJS-NG / JSC
+# Escargot / Hermes — production gaps vs mainline backends
 
-The gaps below are ranked by their impact on embedding hosts. Escargot and Hermes remain experimental backends and are not production-ready; see the [capability matrix](capability.md) for current support.
+The gaps below are ranked by their impact on embedding hosts. Escargot and Hermes remain experimental backends and are not production-ready; see the [capability matrix](capability.md) for current support across all backends (`quickjs`, `quickjs_ng`, `jsc`, `jsvm`, `v8`, `escargot`, and `hermes`).
 
 ## Required before production use
 

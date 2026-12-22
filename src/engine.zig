@@ -116,6 +116,9 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
                 const max_heap: u64 = if (from_config != 0) from_config else from_build;
                 break :blk @import("backend/hermes/lifecycle.zig").newRuntimeWithMaxHeap(max_heap);
             }
+            if (comptime backend.isV8Backend(backend.active_backend)) {
+                break :blk @import("backend/v8/lifecycle.zig").newRuntimeWithMaxHeap(config.max_heap_size);
+            }
             if (comptime backend.isJsvmBackend(backend.active_backend)) {
                 break :blk @import("backend/jsvm/lifecycle.zig").newRuntimeWithMaxHeap(config.max_heap_size);
             }
@@ -148,6 +151,11 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
                 .hermes => {
                     if (comptime backend.isHermesBackend(backend.active_backend)) {
                         @import("backend/hermes.zig").installModuleLoader(ctx, ml);
+                    }
+                },
+                .v8 => {
+                    if (comptime backend.isV8Backend(backend.active_backend)) {
+                        @import("backend/v8.zig").installModuleLoader(ctx, ml);
                     }
                 },
                 .jsvm => {
@@ -339,6 +347,12 @@ pub fn evalModule(instance_id: i32, source: []const u8, filename: []const u8) Ev
             }
             break :blk @import("backend/hermes.zig").hermesEvalModule(ptrs.ctx, source, filename);
         },
+        .v8 => blk: {
+            if (comptime !backend.isV8Backend(backend.active_backend)) {
+                break :blk @as(EvalResult, .{ .result = null, .err = "ES modules not supported on this backend", .err_is_heap = false });
+            }
+            break :blk @import("backend/v8.zig").v8EvalModule(ptrs.ctx, source, filename);
+        },
         .jsvm => blk: {
             if (comptime !backend.isJsvmBackend(backend.active_backend)) {
                 break :blk @as(EvalResult, .{ .result = null, .err = "ES modules not supported on this backend", .err_is_heap = false });
@@ -388,6 +402,12 @@ pub fn importModule(instance_id: i32, entry_specifier: []const u8) EvalResult {
                 return .{ .result = null, .err = "ES modules not supported on this backend", .err_is_heap = false };
             }
             return @import("backend/hermes.zig").hermesImportModule(ptrs.ctx, entry_specifier);
+        },
+        .v8 => {
+            if (comptime !backend.isV8Backend(backend.active_backend)) {
+                return .{ .result = null, .err = "ES modules not supported on this backend", .err_is_heap = false };
+            }
+            return @import("backend/v8.zig").v8ImportModule(ptrs.ctx, entry_specifier);
         },
         .jsvm => {
             if (comptime !backend.isJsvmBackend(backend.active_backend)) {
@@ -697,7 +717,7 @@ pub fn runGc(instance_id: i32) void {
                 jsc_mod.JSSynchronousEdenCollectForDebugging(@ptrCast(m.ctx));
                 jsc_mod.JSSynchronousGarbageCollectForDebugging(@ptrCast(m.ctx));
             },
-            .escargot, .hermes, .jsvm => ActiveEngine.runGc(m.runtime),
+            .escargot, .hermes, .jsvm, .v8 => ActiveEngine.runGc(m.runtime),
         },
         .packed_alt => |a| @import("backend_dispatch.zig").runGcPacked(a.tag, .{
             .runtime_addr = a.runtime_addr,

@@ -14,11 +14,14 @@ const Host = struct {
     closed: std.atomic.Value(usize) = .init(0),
     rejected: std.atomic.Value(bool) = .init(false),
     response_5: std.atomic.Value(bool) = .init(false),
+    paused_seen: std.atomic.Value(bool) = .init(false),
+    auto_resume_loop: bool = false,
     closed_sessions: std.atomic.Value(usize) = .init(0),
     block_send: std.atomic.Value(bool) = .init(false),
     send_started: std.atomic.Value(bool) = .init(false),
     release_send: std.atomic.Value(bool) = .init(false),
     report_session_closed: bool = true,
+    max_message_bytes: ?usize = null,
 
     const vtable: inspector.Transport.VTable = .{
         .start = start,
@@ -26,6 +29,7 @@ const Host = struct {
         .send_text = send,
         .broadcast_text = broadcast,
         .close_session = closeSession,
+        .max_message_bytes = maxMessageBytes,
     };
 
     fn start(raw: *anyopaque, ctx: ?*anyopaque, handler: inspector.EventHandler) !void {
@@ -44,6 +48,13 @@ const Host = struct {
         const self: *Host = @ptrCast(@alignCast(raw));
         if (std.mem.indexOf(u8, text, "\"id\":42") != null and std.mem.indexOf(u8, text, "\"error\"") != null) self.rejected.store(true, .seq_cst);
         if (std.mem.indexOf(u8, text, "\"id\":5") != null) self.response_5.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, text, "Debugger.paused") != null) {
+            self.paused_seen.store(true, .seq_cst);
+            if (self.auto_resume_loop) {
+                self.emit(.message, "{\"id\":901,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.__nativeLoopDone = true;\"}}");
+                self.emit(.message, "{\"id\":902,\"method\":\"Debugger.resume\"}");
+            }
+        }
         if (self.block_send.load(.seq_cst)) {
             self.send_started.store(true, .seq_cst);
             while (!self.release_send.load(.seq_cst)) std.Thread.yield() catch {};
@@ -66,6 +77,11 @@ const Host = struct {
         const self: *Host = @ptrCast(@alignCast(raw));
         if (self.report_session_closed) self.handler.?(self.handler_ctx, .{ .kind = .session_closed, .session_id = session_id, .payload = "" });
         _ = self.closed_sessions.fetchAdd(1, .seq_cst);
+    }
+
+    fn maxMessageBytes(raw: *anyopaque) usize {
+        const self: *Host = @ptrCast(@alignCast(raw));
+        return self.max_message_bytes orelse inspector.Transport.default_max_message_bytes;
     }
 
     fn emit(self: *Host, kind: inspector.EventKind, text: []const u8) void {
@@ -133,19 +149,23 @@ fn stopDuringNativeSend(marker: []const u8, enable: ?[]const u8, expression: []c
 }
 
 comptime {
-    if (backend.active_backend == .hermes and @import("build_options").inspector) {
+    if ((backend.active_backend == .hermes or backend.active_backend == .v8) and @import("build_options").inspector) {
         _ = struct {
             test "native CDP rejection does not fall through to generic Runtime" {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
                 host.emit(.session_opened, "");
                 const state: *inspector.state.InspectorState = @ptrCast(@alignCast(handle));
-                backend.ActiveEngineModule.c_api.hermes_inspector_close_sessions(@ptrCast(state.native_debugger));
+                if (comptime backend.active_backend == .v8) {
+                    backend.ActiveEngineModule.c_api.v8_inspector_close_sessions(@ptrCast(state.native_debugger));
+                } else {
+                    backend.ActiveEngineModule.c_api.hermes_inspector_close_sessions(@ptrCast(state.native_debugger));
+                }
                 host.emit(.message, "{\"id\":42,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"globalThis.__nativeRoutingLeak = true\"}}");
                 engine.runEventLoopOnce(id);
                 try std.testing.expect(host.rejected.load(.seq_cst));
@@ -156,7 +176,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -169,7 +189,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -185,7 +205,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -223,7 +243,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -238,7 +258,7 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
@@ -257,14 +277,15 @@ comptime {
                 const id = helpers.nextInstanceId();
                 try std.testing.expect(engine.create(id, .{}));
                 defer engine.destroy(id);
-                var host = Host{ .stop_marker = "" };
+                var host = Host{ .stop_marker = "", .max_message_bytes = 4 * 1024 * 1024 };
                 var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
                 const handle = try inspector.startWithTransport(id, &transport, .{});
                 defer inspector.stop(handle);
                 host.emit(.session_opened, "");
                 host.emit(.message, "{\"id\":1,\"method\":\"Runtime.enable\"}");
                 for (0..16) |_| engine.runEventLoopOnce(id);
-                const command = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":2,\"method\":\"Runtime.callFunctionOn\",\"params\":{{\"executionContextId\":{d},\"functionDeclaration\":\"function() {{ globalThis.__nativeTeardownLeak = true; }}\"}}}}", .{id});
+                const context_id: i32 = if (comptime backend.active_backend == .v8) 1 else id;
+                const command = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":2,\"method\":\"Runtime.callFunctionOn\",\"params\":{{\"executionContextId\":{d},\"functionDeclaration\":\"function() {{ globalThis.__nativeTeardownLeak = true; }}\"}}}}", .{context_id});
                 defer std.testing.allocator.free(command);
                 host.emit(.message, command);
                 inspector.stop(handle);
@@ -281,6 +302,130 @@ comptime {
 
             test "native CDP host can synchronously stop from a paused event" {
                 try stopDuringNativeSend("Debugger.paused", "{\"id\":1,\"method\":\"Debugger.enable\"}", "debugger; 42");
+            }
+
+            test "native CDP Debugger.pause interrupts an active JS loop" {
+                if (comptime backend.active_backend != .v8) return;
+                const v8_val = @import("../backend/v8/value.zig");
+                const v8_c = @import("../backend/v8/c_api.zig");
+                const entered_state = struct {
+                    var entered = std.atomic.Value(bool).init(false);
+                    fn notify(_: ?*v8_c.Context, _: v8_val.Value, _: ?[*]const v8_val.Value, _: usize, _: ?*anyopaque) callconv(.c) v8_val.Value {
+                        entered.store(true, .seq_cst);
+                        return v8_val.undefinedValue();
+                    }
+                };
+                entered_state.entered.store(false, .seq_cst);
+
+                const id = helpers.nextInstanceId();
+                try std.testing.expect(engine.create(id, .{}));
+                defer engine.destroy(id);
+
+                const ctx = engine.getContext(id) orelse return error.NoContext;
+                const cb = v8_val.makeFunction(ctx, "__nativeLoopEntered", entered_state.notify, null);
+                {
+                    const global = v8_val.getGlobalObject(ctx);
+                    defer v8_val.freeValue(ctx, global);
+                    v8_val.setPropertyStr(ctx, global, "__nativeLoopEntered", cb);
+                }
+
+                var host = Host{ .stop_marker = "", .auto_resume_loop = true };
+                var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
+                const handle = try inspector.startWithTransport(id, &transport, .{});
+                defer inspector.stop(handle);
+
+                host.emit(.session_opened, "");
+                host.emit(.message, "{\"id\":1,\"method\":\"Debugger.enable\"}");
+                for (0..32) |_| engine.runEventLoopOnce(id);
+
+                const Worker = struct {
+                    fn run(h: *Host) void {
+                        while (!entered_state.entered.load(.seq_cst)) std.Thread.yield() catch {};
+                        h.emit(.message, "{\"id\":2,\"method\":\"Debugger.pause\"}");
+                    }
+                };
+                const thread = try std.Thread.spawn(.{}, Worker.run, .{&host});
+                defer thread.join();
+
+                try helpers.evalOk(id, "globalThis.__nativeLoopDone = false; __nativeLoopEntered(); while (!globalThis.__nativeLoopDone) {}");
+                try std.testing.expect(host.paused_seen.load(.seq_cst));
+            }
+
+            test "native CDP pause wakes cleanly when engine thread stops" {
+                if (comptime backend.active_backend != .v8) return;
+                const c_api = @import("../c_api.zig");
+                const engine_thread = @import("../runtime/engine_thread.zig");
+                const io = @import("../platform/io.zig");
+
+                const id = helpers.nextInstanceId();
+                try std.testing.expect(engine.create(id, .{}));
+                defer engine.destroy(id);
+
+                var host = Host{ .stop_marker = "", .auto_resume_loop = false };
+                var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
+                const handle = try inspector.startWithTransport(id, &transport, .{});
+                defer inspector.stop(handle);
+
+                host.emit(.session_opened, "");
+                host.emit(.message, "{\"id\":1,\"method\":\"Debugger.enable\"}");
+                for (0..32) |_| engine.runEventLoopOnce(id);
+
+                try std.testing.expect(engine_thread.threadStart(id));
+                const job = engine_thread.postScript(id, "debugger;", "pause-stop.js");
+                try std.testing.expect(job != 0);
+
+                var waited: u32 = 0;
+                while (!host.paused_seen.load(.seq_cst) and waited < 5_000) : (waited += 1) {
+                    io.sleepMs(1);
+                }
+                try std.testing.expect(host.paused_seen.load(.seq_cst));
+
+                // Stopping the engine thread while paused must wake runMessageLoopOnPause and join without deadlock.
+                engine_thread.threadStop(id);
+
+                var result: ?[*:0]u8 = null;
+                var err: ?[*:0]u8 = null;
+                _ = engine_thread.waitJob(id, job, 5_000, &result, &err);
+                c_api.test_only.freeCString(result);
+                c_api.test_only.freeCString(err);
+            }
+
+            test "native CDP pause wakes cleanly when execution deadline expires" {
+                if (comptime backend.active_backend != .v8) return;
+                const c_api = @import("../c_api.zig");
+                const engine_thread = @import("../runtime/engine_thread.zig");
+                const runtime_control = @import("../runtime/runtime_control.zig");
+
+                const id = helpers.nextInstanceId();
+                try std.testing.expect(engine.create(id, .{}));
+                defer engine.destroy(id);
+
+                var host = Host{ .stop_marker = "", .auto_resume_loop = false };
+                var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
+                const handle = try inspector.startWithTransport(id, &transport, .{});
+                defer inspector.stop(handle);
+
+                host.emit(.session_opened, "");
+                host.emit(.message, "{\"id\":1,\"method\":\"Debugger.enable\"}");
+                for (0..32) |_| engine.runEventLoopOnce(id);
+
+                try std.testing.expect(runtime_control.setExecutionTimeLimit(id, 50));
+                defer _ = runtime_control.setExecutionTimeLimit(id, 0);
+
+                try std.testing.expect(engine_thread.threadStart(id));
+                defer engine_thread.threadStop(id);
+                const job = engine_thread.postScript(id, "debugger;", "pause-deadline.js");
+                try std.testing.expect(job != 0);
+
+                var result: ?[*:0]u8 = null;
+                var err: ?[*:0]u8 = null;
+                try std.testing.expectEqual(engine_thread.status_exception, engine_thread.waitJob(id, job, 5_000, &result, &err));
+                defer {
+                    c_api.test_only.freeCString(result);
+                    c_api.test_only.freeCString(err);
+                }
+                try std.testing.expect(host.paused_seen.load(.seq_cst));
+                try std.testing.expect(err != null);
             }
         };
     }

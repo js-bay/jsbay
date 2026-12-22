@@ -65,7 +65,7 @@ pub fn newArrayBufferFromBytes(
             const v: ActiveEngine.Value = @ptrCast(obj);
             return v;
         },
-        .escargot, .hermes, .jsvm => return bridgeNewArrayBufferFromBytes(ctx, bytes, len, finalizer, user_data),
+        .escargot, .hermes, .jsvm, .v8 => return bridgeNewArrayBufferFromBytes(ctx, bytes, len, finalizer, user_data),
     }
 }
 
@@ -134,7 +134,7 @@ pub fn newUint8ArrayFromBytes(
             const v: ActiveEngine.Value = @ptrCast(obj);
             return v;
         },
-        .escargot, .hermes, .jsvm => {
+        .escargot, .hermes, .jsvm, .v8 => {
             const ab = bridgeNewArrayBufferFromBytes(ctx, bytes, len, finalizer, user_data) orelse return null;
             defer ActiveEngine.freeValue(ctx, ab);
             // kind 1 = Uint8Array; length is element count
@@ -198,6 +198,22 @@ pub fn getBufferView(instance_id: i32, value: ActiveEngine.Value) ?BufferView {
             }
             return null;
         },
+        .v8 => {
+            const eng = backend.ActiveEngine;
+            if (eng.isArrayBufferVal(ctx, value)) {
+                const slice = eng.getArrayBufferSliceVal(ctx, value) orelse return null;
+                return .{ .ptr = slice.ptr, .len = slice.len };
+            }
+            if (eng.isTypedArrayVal(ctx, value)) {
+                const info = eng.getTypedArrayBytesVal(ctx, value) orelse return null;
+                return .{ .ptr = info.bytes.ptr, .len = info.byte_length };
+            }
+            if (eng.isDataView(ctx, value)) {
+                const info = eng.dataViewInfo(ctx, value) orelse return null;
+                return .{ .ptr = info.bytes.ptr + info.byte_offset, .len = info.byte_length };
+            }
+            return null;
+        },
         .jsvm => {
             const jsvm = @import("../backend/jsvm.zig").JsvmBackend;
             if (jsvm.isArrayBufferVal(ctx, value)) {
@@ -258,6 +274,12 @@ fn bufferObjectKey(ctx: ActiveEngine.Context, value: ActiveEngine.Value) ?usize 
         .jsvm => {
             const c = @import("../backend/jsvm/c_api.zig");
             const id = c.jsvm_object_identity(ctx, value);
+            if (id == 0) return null;
+            return @intCast(id);
+        },
+        .v8 => {
+            const c = @import("../backend/v8/c_api.zig");
+            const id = c.v8_object_identity(ctx, value);
             if (id == 0) return null;
             return @intCast(id);
         },

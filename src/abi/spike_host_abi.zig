@@ -147,6 +147,9 @@ fn throwMsg(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend.A
     }
     if (comptime backend.active_backend == .jsvm) {
         @import("../backend/jsvm/c_api.zig").jsvm_throw(ctx, message);
+    }
+    if (comptime backend.active_backend == .v8) {
+        @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
         return null;
     }
     return null;
