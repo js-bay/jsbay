@@ -2175,15 +2175,61 @@ static void external_ab_finalize(JSVM_Env env, void *data, void *hint, bool copi
     free(box);
 }
 
+static void empty_ab_finalize(JSVM_Env env, void *finalizeData, void *finalizeHint) {
+    (void)env;
+    (void)finalizeHint;
+    JsvmBufferBox *box = (JsvmBufferBox *)finalizeData;
+    if (!box) return;
+    if (box->deleter) box->deleter(box->user_data);
+    free(box);
+}
+
 JsvmValue jsvm_new_array_buffer_no_copy(JsvmContext *ctx, uint8_t *bytes, size_t len, JsvmBufferDeleter deleter, void *user_data) {
     if (!ctx || !ctx->env) {
+        if (deleter) deleter(user_data);
+        return NULL;
+    }
+    if (len == 0) {
+        JSVM_HandleScope hs = NULL;
+        if (jsvm_open_scope(ctx, &hs)) {
+            void *data_ignored = NULL;
+            JSVM_Value ab = NULL;
+            if (OH_JSVM_CreateArraybuffer(ctx->env, 0, &data_ignored, &ab) == JSVM_OK && ab) {
+                JsvmBufferBox *box = NULL;
+                bool fin_ok = true;
+                if (deleter) {
+                    box = (JsvmBufferBox *)calloc(1, sizeof(JsvmBufferBox));
+                    if (!box || OH_JSVM_AddFinalizer(ctx->env, ab, box, empty_ab_finalize, NULL, NULL) != JSVM_OK) {
+                        free(box);
+                        box = NULL;
+                        fin_ok = false;
+                        clear_pending_js_exception(ctx);
+                    } else {
+                        box->deleter = deleter;
+                        box->user_data = user_data;
+                    }
+                }
+                if (fin_ok) {
+                    JsvmValue res = wrap(ctx, ab);
+                    if (res) {
+                        jsvm_close_scope(ctx, hs);
+                        return res;
+                    }
+                    if (box) box->deleter = NULL;
+                    clear_pending_js_exception(ctx);
+                }
+            } else {
+                clear_pending_js_exception(ctx);
+            }
+            jsvm_close_scope(ctx, hs);
+        }
         if (deleter) deleter(user_data);
         return NULL;
     }
     pthread_once(&g_ext_ab_once, resolve_ext_ab_fn);
     CreateAbExternalFn ext_ab_fn = g_ext_ab_fn;
 
-    if (ext_ab_fn && (((uintptr_t)bytes & 7u) == 0 || len == 0)) {
+    if (ext_ab_fn && (((uintptr_t)bytes & 7u) == 0)) {
         JSVM_HandleScope hs = NULL;
         if (jsvm_open_scope(ctx, &hs)) {
             JsvmBufferBox *box = (JsvmBufferBox *)calloc(1, sizeof(JsvmBufferBox));
@@ -3109,8 +3155,9 @@ static void promise_set_state(JsvmContext *ctx, uint64_t key, int state, JsvmVal
     } else if (only_if_pending && e->state != 0) {
         return;
     }
-    JsvmValue dup = result ? jsvm_dup(ctx, result) : NULL;
-    if (result && !dup) return;
+    JsvmValue norm = (state != 0 && result == NULL) ? JSVM_SENTINEL_UNDEF : result;
+    JsvmValue dup = norm ? jsvm_dup(ctx, norm) : NULL;
+    if (norm && !dup) return;
     e->state = state;
     if (e->result) jsvm_free_value(ctx, e->result);
     e->result = dup;

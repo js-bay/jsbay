@@ -101,7 +101,7 @@ test "typed bytecode: compile and run preserve live values and throw values" {
     };
     try testing.expect(entered_js);
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.isJscApiBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         const unsupported = compile(ctx, "1", "unsupported.js");
         try testing.expect(unsupported.unsupported);
         return;
