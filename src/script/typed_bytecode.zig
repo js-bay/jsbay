@@ -21,7 +21,7 @@ pub fn compile(ctx: ActiveEngine.Context, source: []const u8, filename: []const 
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => compileQuickJs(ctx, source, filename),
         .jsc => .{ .unsupported = true },
-        .escargot => .{ .unsupported = true },
+        .escargot, .jsvm => .{ .unsupported = true },
         .hermes => compileHermes(ctx, source, filename),
     };
 }
@@ -31,7 +31,7 @@ pub fn run(ctx: ActiveEngine.Context, bytes: []const u8) Result {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => runQuickJs(ctx, bytes),
         .jsc => .{ .unsupported = true },
-        .escargot => .{ .unsupported = true },
+        .escargot, .jsvm => .{ .unsupported = true },
         .hermes => runHermes(ctx, bytes),
     };
 }
@@ -101,7 +101,7 @@ test "typed bytecode: compile and run preserve live values and throw values" {
     };
     try testing.expect(entered_js);
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.isJscApiBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         const unsupported = compile(ctx, "1", "unsupported.js");
         try testing.expect(unsupported.unsupported);
         return;

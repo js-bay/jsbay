@@ -65,63 +65,41 @@ pub fn newArrayBufferFromBytes(
             const v: ActiveEngine.Value = @ptrCast(obj);
             return v;
         },
-        .escargot => {
-            const esc = @import("../backend/escargot.zig").EscargotBackend;
-            const Pack = struct {
-                fin: BufferFinalizer,
-                bytes: [*]u8,
-                len: usize,
-                user_data: ?*anyopaque,
-            };
-            const deleter_cb = struct {
-                fn call(ud: ?*anyopaque) callconv(.c) void {
-                    const pack: *Pack = @ptrCast(@alignCast(ud orelse return));
-                    pack.fin(pack.user_data, pack.bytes, pack.len);
-                    std.heap.c_allocator.destroy(pack);
-                }
-            }.call;
-            if (finalizer) |fin| {
-                const pack = std.heap.c_allocator.create(Pack) catch {
-                    fin(user_data, bytes, len);
-                    return null;
-                };
-                pack.* = .{ .fin = fin, .bytes = bytes, .len = len, .user_data = user_data };
-                const val = esc.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
-                if (val == null) return null; // bridge already ran deleter on failure
-                return val;
-            } else {
-                return esc.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
-            }
-        },
-        .hermes => {
-            const herm = @import("../backend/hermes.zig").HermesBackend;
-            const Pack = struct {
-                fin: BufferFinalizer,
-                bytes: [*]u8,
-                len: usize,
-                user_data: ?*anyopaque,
-            };
-            const deleter_cb = struct {
-                fn call(ud: ?*anyopaque) callconv(.c) void {
-                    const pack: *Pack = @ptrCast(@alignCast(ud orelse return));
-                    pack.fin(pack.user_data, pack.bytes, pack.len);
-                    std.heap.c_allocator.destroy(pack);
-                }
-            }.call;
-            if (finalizer) |fin| {
-                const pack = std.heap.c_allocator.create(Pack) catch {
-                    fin(user_data, bytes, len);
-                    return null;
-                };
-                pack.* = .{ .fin = fin, .bytes = bytes, .len = len, .user_data = user_data };
-                const val = herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
-                if (val == null) return null;
-                return val;
-            } else {
-                return herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
-            }
-        },
+        .escargot, .hermes, .jsvm => return bridgeNewArrayBufferFromBytes(ctx, bytes, len, finalizer, user_data),
     }
+}
+
+fn bridgeNewArrayBufferFromBytes(
+    ctx: ActiveEngine.Context,
+    bytes: [*]u8,
+    len: usize,
+    finalizer: ?BufferFinalizer,
+    user_data: ?*anyopaque,
+) ?ActiveEngine.Value {
+    const Pack = struct {
+        fin: BufferFinalizer,
+        bytes: [*]u8,
+        len: usize,
+        user_data: ?*anyopaque,
+    };
+    const deleter_cb = struct {
+        fn call(ud: ?*anyopaque) callconv(.c) void {
+            const pack: *Pack = @ptrCast(@alignCast(ud orelse return));
+            pack.fin(pack.user_data, pack.bytes, pack.len);
+            std.heap.c_allocator.destroy(pack);
+        }
+    }.call;
+    if (finalizer) |fin| {
+        const pack = std.heap.c_allocator.create(Pack) catch {
+            fin(user_data, bytes, len);
+            return null;
+        };
+        pack.* = .{ .fin = fin, .bytes = bytes, .len = len, .user_data = user_data };
+        const val = ActiveEngine.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
+        if (val == null) return null;
+        return val;
+    }
+    return ActiveEngine.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
 }
 
 /// Same as `newArrayBufferFromBytes` but returns a `Uint8Array` view over the underlying buffer. Convenience wrapper when the JS consumer wants typed access. Semantics and ownership match `newArrayBufferFromBytes`.
@@ -156,69 +134,11 @@ pub fn newUint8ArrayFromBytes(
             const v: ActiveEngine.Value = @ptrCast(obj);
             return v;
         },
-        .escargot => {
-            const esc = @import("../backend/escargot.zig").EscargotBackend;
-            // Build ArrayBuffer then Uint8Array view; finalizer owns the AB backing store.
-            const Pack = struct {
-                fin: BufferFinalizer,
-                bytes: [*]u8,
-                len: usize,
-                user_data: ?*anyopaque,
-            };
-            const deleter_cb = struct {
-                fn call(ud: ?*anyopaque) callconv(.c) void {
-                    const pack: *Pack = @ptrCast(@alignCast(ud orelse return));
-                    pack.fin(pack.user_data, pack.bytes, pack.len);
-                    std.heap.c_allocator.destroy(pack);
-                }
-            }.call;
-            const ab = blk: {
-                if (finalizer) |fin| {
-                    const pack = std.heap.c_allocator.create(Pack) catch {
-                        fin(user_data, bytes, len);
-                        return null;
-                    };
-                    pack.* = .{ .fin = fin, .bytes = bytes, .len = len, .user_data = user_data };
-                    break :blk esc.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
-                } else {
-                    break :blk esc.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
-                }
-            };
-            if (ab == null) return null;
-            defer esc.freeValue(ctx, ab);
+        .escargot, .hermes, .jsvm => {
+            const ab = bridgeNewArrayBufferFromBytes(ctx, bytes, len, finalizer, user_data) orelse return null;
+            defer ActiveEngine.freeValue(ctx, ab);
             // kind 1 = Uint8Array; length is element count
-            return esc.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
-        },
-        .hermes => {
-            const herm = @import("../backend/hermes.zig").HermesBackend;
-            const Pack = struct {
-                fin: BufferFinalizer,
-                bytes: [*]u8,
-                len: usize,
-                user_data: ?*anyopaque,
-            };
-            const deleter_cb = struct {
-                fn call(ud: ?*anyopaque) callconv(.c) void {
-                    const pack: *Pack = @ptrCast(@alignCast(ud orelse return));
-                    pack.fin(pack.user_data, pack.bytes, pack.len);
-                    std.heap.c_allocator.destroy(pack);
-                }
-            }.call;
-            const ab = blk: {
-                if (finalizer) |fin| {
-                    const pack = std.heap.c_allocator.create(Pack) catch {
-                        fin(user_data, bytes, len);
-                        return null;
-                    };
-                    pack.* = .{ .fin = fin, .bytes = bytes, .len = len, .user_data = user_data };
-                    break :blk herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], deleter_cb, pack);
-                } else {
-                    break :blk herm.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
-                }
-            };
-            if (ab == null) return null;
-            defer herm.freeValue(ctx, ab);
-            return herm.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
+            return ActiveEngine.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
         },
     }
 }
@@ -278,6 +198,26 @@ pub fn getBufferView(instance_id: i32, value: ActiveEngine.Value) ?BufferView {
             }
             return null;
         },
+        .jsvm => {
+            const jsvm = @import("../backend/jsvm.zig").JsvmBackend;
+            if (jsvm.isArrayBufferVal(ctx, value)) {
+                const slice = jsvm.getArrayBufferSliceVal(ctx, value) orelse return null;
+                return .{ .ptr = slice.ptr, .len = slice.len };
+            }
+            if (jsvm.isTypedArrayVal(ctx, value)) {
+                const info = jsvm.getTypedArrayBytesVal(ctx, value) orelse return null;
+                return .{ .ptr = info.bytes.ptr, .len = info.byte_length };
+            }
+            const c_api = @import("../backend/jsvm/c_api.zig");
+            if (c_api.jsvm_is_data_view(ctx, value)) {
+                var off: usize = 0;
+                var len: usize = 0;
+                var buflen: usize = 0;
+                const ptr = c_api.jsvm_data_view_data(ctx, value, &off, &len, &buflen) orelse return null;
+                return .{ .ptr = ptr + off, .len = len };
+            }
+            return null;
+        },
     }
 }
 
@@ -312,6 +252,12 @@ fn bufferObjectKey(ctx: ActiveEngine.Context, value: ActiveEngine.Value) ?usize 
             // Distinct retained jsi::Value wrappers must share one key for the same JS object.
             const c = @import("../backend/hermes/c_api.zig");
             const id = c.hermes_object_identity(ctx, value);
+            if (id == 0) return null;
+            return @intCast(id);
+        },
+        .jsvm => {
+            const c = @import("../backend/jsvm/c_api.zig");
+            const id = c.jsvm_object_identity(ctx, value);
             if (id == 0) return null;
             return @intCast(id);
         },

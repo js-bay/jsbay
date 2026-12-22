@@ -1113,6 +1113,31 @@ static bool bufferWindow(napi_env env, napi_value backing, void *raw, size_t off
     return base ? raw == static_cast<uint8_t *>(base) + offset : !raw && !offset && !length;
 }
 
+static size_t typedArrayElementWidth(napi_typedarray_type type) {
+    switch (type) {
+    case napi_int8_array:
+    case napi_uint8_array:
+    case napi_uint8_clamped_array:
+        return 1;
+    case napi_int16_array:
+    case napi_uint16_array:
+#ifdef NODE_API_HAS_FLOAT16_ARRAY
+    case napi_float16_array:
+#endif
+        return 2;
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_float32_array:
+        return 4;
+    case napi_float64_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
 static bool bytes(napi_env env, napi_value input, const uint8_t **data, size_t *len) {
     bool matches = false;
     void *raw = nullptr;
@@ -1126,20 +1151,7 @@ static bool bytes(napi_env env, napi_value input, const uint8_t **data, size_t *
         size_t count = 0;
         if (napi_get_typedarray_info(env, input, &type, &count, &raw, &backing, &offset) != napi_ok)
             return false;
-        size_t width =
-            type == napi_int8_array || type == napi_uint8_array || type == napi_uint8_clamped_array
-                ? 1
-            : type == napi_int16_array || type == napi_uint16_array
-#ifdef NODE_API_HAS_FLOAT16_ARRAY
-                    || type == napi_float16_array
-#endif
-                ? 2
-            : type == napi_int32_array || type == napi_uint32_array || type == napi_float32_array
-                ? 4
-            : type == napi_float64_array || type == napi_bigint64_array ||
-                    type == napi_biguint64_array
-                ? 8
-                : 0;
+        size_t width = typedArrayElementWidth(type);
         if (!width || count > SIZE_MAX / width)
             return false;
         if (!count && !validEmptyView(env, input, "typed"))

@@ -5,7 +5,8 @@ pub fn Module(comptime Host: type) type {
         const state_mod = @import("state.zig").Module(Host);
         const json_writer = @import("json_writer.zig").Module(Host);
         const InspectorState = state_mod.InspectorState;
-        const enabled = backend.active_backend == .hermes;
+        const is_hermes = backend.active_backend == .hermes;
+        const enabled = is_hermes;
         const api = if (enabled) backend.ActiveEngineModule.c_api else struct {};
         const Callback = *const fn (?*anyopaque) callconv(.c) void;
 
@@ -13,6 +14,7 @@ pub fn Module(comptime Host: type) type {
 
         // The native bridge copies these decoded fields inside the sink. No JSON allocation or borrowed slice crosses the callback's lifetime.
         fn parseMessage(json: [*]const u8, len: usize, sink: *const fn (?*anyopaque, *const MessageInfo) callconv(.c) void, target: ?*anyopaque) callconv(.c) bool {
+            if (comptime !enabled) return false;
             const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, json[0..len], .{}) catch return false;
             defer parsed.deinit();
             if (parsed.value != .object) return false;
@@ -160,7 +162,9 @@ pub fn Module(comptime Host: type) type {
 
         pub fn closeSessions(state: *InspectorState) void {
             if (comptime !enabled) return;
-            if (state.native_debugger) |native| api.hermes_inspector_close_sessions(@ptrCast(native));
+            if (state.native_debugger) |native| {
+                api.hermes_inspector_close_sessions(@ptrCast(native));
+            }
         }
 
         pub fn stop(state: *InspectorState) void {

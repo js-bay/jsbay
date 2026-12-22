@@ -11,7 +11,26 @@ if(NOT JSBAY_LIBRARY)
     message(FATAL_ERROR "Set JSBAY_LIBRARY to the target-specific libjsbay.a")
 endif()
 
+option(JSBAY_WITH_JSVM "Link OpenHarmony JSVM system library (libjsvm.so)" OFF)
+if(NOT JSBAY_WITH_JSVM AND DEFINED ENV{JSBAY_BACKEND} AND "$ENV{JSBAY_BACKEND}" STREQUAL "jsvm")
+    set(JSBAY_WITH_JSVM ON)
+endif()
+if(NOT JSBAY_WITH_JSVM AND CMAKE_NM)
+    execute_process(
+        COMMAND "${CMAKE_NM}" -u "${JSBAY_LIBRARY}"
+        OUTPUT_VARIABLE _jsbay_undef_syms
+        ERROR_QUIET
+    )
+    if(_jsbay_undef_syms MATCHES "OH_JSVM_")
+        set(JSBAY_WITH_JSVM ON)
+    endif()
+endif()
+
 add_library(jsbay_harmony SHARED src/main/cpp/jsbay_harmony.cpp)
 target_compile_features(jsbay_harmony PRIVATE cxx_std_17)
 target_include_directories(jsbay_harmony PRIVATE ${JSBAY_INCLUDE_DIR})
-target_link_libraries(jsbay_harmony PRIVATE ${JSBAY_LIBRARY} ace_napi.z)
+if(JSBAY_WITH_JSVM)
+    target_link_libraries(jsbay_harmony PRIVATE ${JSBAY_LIBRARY} ace_napi.z jsvm)
+else()
+    target_link_libraries(jsbay_harmony PRIVATE ${JSBAY_LIBRARY} ace_napi.z)
+endif()

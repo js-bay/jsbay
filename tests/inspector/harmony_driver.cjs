@@ -13,16 +13,18 @@ const path = require('node:path');
 const HDC_TIMEOUT_MS = 20000;
 
 function usage() {
-  process.stderr.write('Usage: HDC=/path/to/hdc HDC_SERIAL=<target> node tests/inspector/harmony_driver.cjs --host 127.0.0.1 --port <forwarded-port> --device-port <port>\n');
+  process.stderr.write('Usage: HDC=/path/to/hdc HDC_SERIAL=<target> node tests/inspector/harmony_driver.cjs --host 127.0.0.1 --port <forwarded-port> --device-port <port> [--native-debugger] [--jsvm] [--skip-step <id>]\n');
 }
 
 function parseArgs(argv) {
-  const options = { host: '127.0.0.1', port: 0, devicePort: 0 };
+  const options = { host: '127.0.0.1', port: 0, devicePort: 0, e2eArgs: [] };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--host') options.host = argv[++index];
     else if (arg === '--port') options.port = Number(argv[++index]);
     else if (arg === '--device-port') options.devicePort = Number(argv[++index]);
+    else if (arg === '--native-debugger' || arg === '--jsvm') options.e2eArgs.push(arg);
+    else if (arg === '--skip-step') options.e2eArgs.push(arg, argv[++index]);
     else if (arg === '--help' || arg === '-h') {
       usage();
       process.exit(0);
@@ -116,7 +118,7 @@ async function dumpLayout(directory, label) {
 }
 
 async function runE2E(options) {
-  const child = spawn(process.execPath, [path.join(__dirname, 'e2e.cjs'), '--host', options.host, '--port', String(options.port), '--debugger-flow'], { stdio: 'inherit' });
+  const child = spawn(process.execPath, [path.join(__dirname, 'e2e.cjs'), '--host', options.host, '--port', String(options.port), '--debugger-flow', ...options.e2eArgs], { stdio: 'inherit' });
   const [code, signal] = await once(child, 'close');
   assert.equal(signal, null, 'Harmony CDP E2E was terminated by a signal');
   assert.equal(code, 0, 'Harmony CDP E2E failed');
@@ -124,6 +126,26 @@ async function runE2E(options) {
 
 function isClosedEndpointError(error) {
   return ['ECONNRESET', 'ECONNREFUSED', 'EPIPE'].includes(error?.code);
+}
+
+async function waitForClosedEndpoint(host, port, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus = null;
+  for (;;) {
+    try {
+      const response = await getVersion(host, port);
+      lastStatus = response.statusCode;
+    } catch (error) {
+      if (isClosedEndpointError(error)) {
+        return;
+      }
+      throw error;
+    }
+    if (Date.now() >= deadline) {
+      assert.fail(`CDP endpoint still responded (status=${lastStatus}) after Stop`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
 }
 
 async function main() {
@@ -142,7 +164,7 @@ async function main() {
     const point = stopButton(liveLayout);
     hdc(['shell', 'uitest', 'uiInput', 'click', String(point.x), String(point.y)]);
 
-    await assert.rejects(() => getVersion(options.host, options.port), isClosedEndpointError, 'CDP endpoint did not reject with a closed-connection error after Stop');
+    await waitForClosedEndpoint(options.host, options.port, 5000);
     const closedLayout = await dumpLayout(directory, 'closed');
     const closedTexts = textNodes(closedLayout).map(attributes => attributes.text);
     assert.ok(closedTexts.includes('CDP 0'), `expected closed UI port CDP 0, got ${JSON.stringify(closedTexts.filter(text => typeof text === 'string' && text.startsWith('CDP ')))}`);

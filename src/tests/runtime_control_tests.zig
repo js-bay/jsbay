@@ -80,8 +80,8 @@ test "runtime_control: getMemoryUsage shape matches backend" {
                     try testing.expectEqual(@as(u64, 0), usage.malloc_size);
                     try testing.expectEqual(@as(u64, 0), usage.obj_count);
                 },
-                .escargot, .hermes => {
-                    // Soft GC stats (Escargot Memory::heapSize; Hermes getHeapInfo). Not QJS-shaped.
+                .escargot, .hermes, .jsvm => {
+                    // Soft GC stats (Escargot Memory::heapSize; Hermes getHeapInfo; JSVM getHeapStatistics). Not QJS-shaped.
                     try testing.expect(usage.malloc_size > 0 or usage.memory_used_size > 0);
                     try testing.expectEqual(@as(u64, 0), usage.obj_count);
                 },
@@ -97,7 +97,7 @@ test "runtime_control: getMemoryUsage shape matches backend" {
 test "runtime_control: memory limit is enforced by QuickJS and rejected by JSC" {
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
-            if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) {
+            if (backend.isJscApiBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
                 // JSC/Escargot/Hermes: no runtime-enforced per-instance heap cap. Returning false prevents hosts from assuming an unenforced limit protects an untrusted script.
                 try testing.expect(!rc.setMemoryLimit(id, 1));
                 return;

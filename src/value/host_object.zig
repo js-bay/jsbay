@@ -79,5 +79,9 @@ pub fn create(instance_id: i32, user_data: ?*anyopaque, callbacks: Callbacks) ?A
             const her = @import("../backend/hermes/host_object.zig");
             return her.create(ctx, instance_id, user_data, callbacks.get, callbacks.set, callbacks.get_property_names, callbacks.finalize);
         },
+        .jsvm => {
+            const jsvm_ho = @import("../backend/jsvm/host_object.zig");
+            return jsvm_ho.create(ctx, instance_id, user_data, callbacks.get, callbacks.set, callbacks.get_property_names, callbacks.finalize);
+        },
     }
 }

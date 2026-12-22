@@ -11,6 +11,7 @@ pub const Backend = enum {
     jsc,
     escargot,
     hermes,
+    jsvm,
 };
 
 /// Bitmask for build_options.packed_backend_bits (stable for Zig comptime).
@@ -20,6 +21,7 @@ pub const PackedBit = struct {
     pub const jsc: u32 = 1 << 2;
     pub const escargot: u32 = 1 << 3;
     pub const hermes: u32 = 1 << 4;
+    pub const jsvm: u32 = 1 << 5;
 };
 
 fn backendBit(tag: Backend) u32 {
@@ -29,6 +31,7 @@ fn backendBit(tag: Backend) u32 {
         .jsc => PackedBit.jsc,
         .escargot => PackedBit.escargot,
         .hermes => PackedBit.hermes,
+        .jsvm => PackedBit.jsvm,
     };
 }
 
@@ -45,9 +48,11 @@ const ResolvedBackends = struct {
 };
 
 /// Resolve pack set. `-Dbackends=` is the multi-pack selector (no implicit quickjs_ng). `-Dbackend=` remains the single-engine shorthand (default quickjs to match product builds).
-fn resolveBackends(b: *std.Build, os: std.Target.Os.Tag) ResolvedBackends {
+fn resolveBackends(b: *std.Build, target: std.Target) ResolvedBackends {
+    const os = target.os.tag;
+    const ohos = target.abi == .ohos or target.abi == .ohoseabi;
     const backends_str = b.option([]const u8, "backends", "Comma-separated engines to pack into one artifact (e.g. quickjs_ng,jsc). Do not pass with -Dbackend.");
-    const backend_opt = b.option(Backend, "backend", "Single JS engine backend shorthand (quickjs_ng, quickjs, jsc, escargot, or hermes). Do not pass with -Dbackends.");
+    const backend_opt = b.option(Backend, "backend", "Single JS engine backend shorthand (quickjs_ng, quickjs, jsc, escargot, hermes, or jsvm). Do not pass with -Dbackends.");
 
     if (backends_str) |raw| {
         if (backend_opt != null) {
@@ -62,7 +67,7 @@ fn resolveBackends(b: *std.Build, os: std.Target.Os.Tag) ResolvedBackends {
             const part = std.mem.trim(u8, part_raw, " \t");
             if (part.len == 0) continue;
             const tag = parseBackendName(part) orelse {
-                std.process.fatal("Unknown backend in -Dbackends=: '{s}' (expected quickjs_ng, quickjs, jsc, escargot, or hermes)", .{part});
+                std.process.fatal("Unknown backend in -Dbackends=: '{s}' (expected quickjs_ng, quickjs, jsc, escargot, hermes, or jsvm)", .{part});
             };
             // Dedup
             var dup = false;
@@ -90,14 +95,17 @@ fn resolveBackends(b: *std.Build, os: std.Target.Os.Tag) ResolvedBackends {
         }
         var bits: u32 = 0;
         for (buf[0..n]) |tag| {
-            if (tag == .escargot or tag == .hermes) {
-                std.process.fatal("-Dbackends= cannot include spike engines escargot or hermes; use -Dbackend=escargot or -Dbackend=hermes", .{});
+            if (tag == .escargot or tag == .hermes or tag == .jsvm) {
+                std.process.fatal("-Dbackends= cannot include single-backend engines escargot, hermes, or jsvm; use -Dbackend={s}", .{@tagName(tag)});
             }
             if (tag == .jsc and os != .macos and os != .ios) {
                 std.process.fatal(
                     \\-Dbackends=… includes 'jsc', which requires an Apple target (macOS/iOS) to link JavaScriptCore.framework.
                     \\This host OS cannot pack jsc. Use -Dbackends=quickjs_ng (or quickjs) here, or build on/for Apple with jsc included.
                 , .{});
+            }
+            if (tag == .jsvm and !ohos) {
+                std.process.fatal("-Dbackends= includes 'jsvm', which requires an OpenHarmony target (e.g. -Dtarget=aarch64-linux-ohos)", .{});
             }
             bits |= backendBit(tag);
         }
@@ -106,6 +114,9 @@ fn resolveBackends(b: *std.Build, os: std.Target.Os.Tag) ResolvedBackends {
     }
 
     const primary = backend_opt orelse .quickjs;
+    if (primary == .jsvm and !ohos) {
+        std.process.fatal("-Dbackend=jsvm requires an OpenHarmony target (e.g. -Dtarget=aarch64-linux-ohos)", .{});
+    }
     const list = b.allocator.dupe(Backend, &[_]Backend{primary}) catch @panic("OOM resolving -Dbackend=");
     return .{ .list = list, .primary = primary, .bits = backendBit(primary) };
 }
@@ -155,7 +166,7 @@ pub fn build(b: *std.Build) void {
     run_tool_tests.step.dependOn(&install_tool.step);
     b.step("test-tools", "Run repository-tool tests").dependOn(&run_tool_tests.step);
 
-    const resolved = resolveBackends(b, target.result.os.tag);
+    const resolved = resolveBackends(b, target.result);
     const backend = resolved.primary;
     const packed_backends = resolved.list;
     const packed_backend_bits = resolved.bits;
@@ -196,6 +207,10 @@ pub fn build(b: *std.Build) void {
     }
     if (fault_injection and apple_package) {
         std.process.fatal("-Dfault-injection=true must not be combined with -Dapple-package (product packaging)", .{});
+    }
+
+    if ((packed_backend_bits & PackedBit.jsvm) != 0 and ohos_sysroot == null) {
+        std.process.fatal("jsvm backend requires -Dohos-sysroot=/path/to/openharmony/native/sysroot", .{});
     }
 
     const spike_libstdcxx: ?[]const u8 = libstdcxx_opt orelse b.graph.environ_map.get("JSBAY_LIBSTDCXX");
@@ -253,7 +268,7 @@ pub fn build(b: *std.Build) void {
     const qjs_root: ?std.Build.LazyPath = if (qjs_family) |fam| switch (fam) {
         .quickjs_ng => preparePatchedQuickJsNg(b, tool),
         .quickjs => preparePatchedQuickJs(b, tool),
-        .jsc, .escargot, .hermes => null,
+        .jsc, .escargot, .hermes, .jsvm => null,
     } else null;
 
     // Build options module passed to source code
@@ -401,6 +416,14 @@ pub fn build(b: *std.Build) void {
     wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_box, cmph, simd_utf, debug_gate, qjs_mod);
     if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
 
+    if (ohos) {
+        if (ohos_sysroot) |sysroot| {
+            const triple = ohosLibTriple(target.result.cpu.arch);
+            test_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include/{s}", .{ sysroot, triple }) });
+            test_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sysroot}) });
+            test_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib/{s}", .{ sysroot, triple }) });
+        }
+    }
     build_support.applyAppleSysroot(b, test_module, apple_sysroot);
     addPlatformCompatSources(b, test_module);
     addBackendSources(b, test_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests);
@@ -974,7 +997,22 @@ fn addOneBackendSources(
         },
         .escargot => addEscargotSources(b, m, escargot_install, libstdcxx.?, escargot_eval_fault_tests),
         .hermes => addHermesSources(b, m, hermes_install, libstdcxx.?, icu_lib_dir.?),
+        .jsvm => addJsvmSources(b, m),
     }
+}
+
+fn addJsvmSources(b: *std.Build, m: *std.Build.Module) void {
+    m.addIncludePath(b.path("src/backend/jsvm"));
+    m.addCSourceFile(.{
+        .file = b.path("src/backend/jsvm/jsvm_bridge.c"),
+        .flags = &.{
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        },
+    });
+    m.linkSystemLibrary("jsvm", .{});
 }
 
 fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: []const u8, eval_fault_tests: bool) void {
@@ -1161,7 +1199,7 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
             hash.update(@embedFile("src/backend/quickjs_common/bytecode.zig"));
         },
         .jsc => {},
-        .escargot, .hermes => {},
+        .escargot, .hermes, .jsvm => {},
     }
     const triple = target.zigTriple(b.allocator) catch @panic("out of memory");
     hash.update(b.fmt("\x00{s}\x00{s}\x00{s}\x00{s}\x00{}\x00{}\x00{}", .{
