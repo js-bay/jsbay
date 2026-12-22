@@ -1299,6 +1299,7 @@ v8::MaybeLocal<v8::Module> moduleResolveCallback(
     v8::Local<v8::FixedArray>,
     v8::Local<v8::Module> referrer) {
     v8::Isolate *isolate = v8compat::contextIsolate(context);
+    try {
     auto *c = v8compat::getEmbedderPointer<JsbayV8Context>(context, isolate, 1);
     if (!c || !c->mod_resolve || !c->mod_load) {
         isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Module loader is not installed", 30)));
@@ -1353,6 +1354,10 @@ v8::MaybeLocal<v8::Module> moduleResolveCallback(
     lm.mod.Reset(isolate, mod);
     c->loaded_modules.push_back(std::move(lm));
     return mod;
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return {};
+    }
 }
 
 V8EvalResult evalSourceImpl(JsbayV8Context *c, const char *src, size_t src_len, const char *filename, size_t filename_len, bool keep_result) {
@@ -1524,42 +1529,47 @@ void markRejectedModulePromiseHandled(JsbayV8Context *c, v8::Isolate *isolate, v
     }
 }
 
+V8EvalResult makeModuleErrResult(const char *msg, size_t len) noexcept {
+    if (char *dup = static_cast<char *>(std::malloc(len + 1))) {
+        if (len > 0) std::memcpy(dup, msg, len);
+        dup[len] = '\0';
+        return {nullptr, 0, dup, len};
+    }
+    static constexpr char kOom[] = "Out of memory";
+    return {nullptr, 0, const_cast<char *>(kOom), std::numeric_limits<size_t>::max()};
+}
+
+V8EvalResult makeModuleOomResult() noexcept {
+    return makeModuleErrResult("Out of memory", 13);
+}
+
 V8EvalResult finishModuleEval(JsbayV8Context *c, v8::Local<v8::Module> mod, const std::string &label) {
-    V8EvalResult out{nullptr, 0, nullptr, 0};
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
     bool inst_ok = false;
     if (!mod->InstantiateModule(ctx, moduleResolveCallback).To(&inst_ok) || !inst_ok) {
         std::string msg = tc.HasCaught() ? formatTryCatch(c, tc, label.c_str()) : ("Module instantiation failed: " + label);
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
+        return makeModuleErrResult(msg.data(), msg.size());
     }
     v8::Local<v8::Value> eval_ret;
     if (!v8compat::moduleEvaluate(mod, ctx, &eval_ret)) {
         std::string msg = tc.HasCaught() ? formatTryCatch(c, tc, label.c_str()) : ("Module evaluation failed: " + label);
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
+        return makeModuleErrResult(msg.data(), msg.size());
     }
     isolate->PerformMicrotaskCheckpoint();
     if (eval_ret->IsPromise() && eval_ret.As<v8::Promise>()->State() == v8::Promise::kRejected) {
         // Keep the module promise in rejection tracking so modules_tests contract checks observe one unhandled rejection on top-level throws.
         std::string msg = v8ToStdString(isolate, eval_ret.As<v8::Promise>()->Result());
         if (msg.empty()) msg = "Module promise rejected";
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
+        return makeModuleErrResult(msg.data(), msg.size());
     }
     if (mod->GetStatus() == v8::Module::kErrored) {
         std::string msg = v8ToStdString(isolate, mod->GetException());
         if (msg.empty()) msg = "Module errored";
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
+        return makeModuleErrResult(msg.data(), msg.size());
     }
-    return out;
+    return {nullptr, 0, nullptr, 0};
 }
 
 }  // namespace
@@ -1598,6 +1608,7 @@ extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
         auto *c = v8compat::getEmbedderPointer<JsbayV8Context>(context, isolate, 1);
         v8::Local<v8::Promise::Resolver> resolver;
         if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) return {};
+        try {
         const std::string spec_str = v8ToStdString(isolate, specifier);
         if (!c || !c->mod_load) {
             (void)resolver->Reject(context, v8::Exception::Error(newV8String(isolate, ("Cannot load dynamic module: " + spec_str).data(), 28 + spec_str.size())));
@@ -1712,6 +1723,10 @@ extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
             (void)resolver->Resolve(context, mod->GetModuleNamespace());
         }
         return resolver->GetPromise();
+        } catch (...) {
+            (void)resolver->Reject(context, v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+            return resolver->GetPromise();
+        }
     });
     {
         v8::Locker locker(rt->isolate);
@@ -3963,88 +3978,80 @@ extern "C" void v8_uninstall_module_loader(JsbayV8Context *c) {
     c->failed_modules.clear();
 }
 extern "C" V8EvalResult v8_eval_module(JsbayV8Context *c, const char *src, size_t src_len, const char *filename, size_t filename_len) {
-    V8EvalResult out{nullptr, 0, nullptr, 0};
     if (!c || !c->rt || !c->rt->isolate) {
-        out.err = dupCppString("no context");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+        return makeModuleErrResult("no context", 10);
     }
-    ScopeGuard guard(c);
-    v8::Isolate *isolate = c->rt->isolate;
-    std::string fname(filename ? filename : "", filename_len);
-    if (fname.empty()) fname = "<module>";
-    v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()), true);
-    v8::ScriptCompiler::Source source(newV8String(isolate, src ? src : "", src_len), origin);
-    v8::TryCatch tc(isolate);
-    v8::Local<v8::Module> mod;
-    if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
-        std::string msg = formatTryCatch(c, tc, fname.c_str());
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
+    try {
+        ScopeGuard guard(c);
+        v8::Isolate *isolate = c->rt->isolate;
+        std::string fname(filename ? filename : "", filename_len);
+        if (fname.empty()) fname = "<module>";
+        v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()), true);
+        v8::ScriptCompiler::Source source(newV8String(isolate, src ? src : "", src_len), origin);
+        v8::TryCatch tc(isolate);
+        v8::Local<v8::Module> mod;
+        if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
+            std::string msg = formatTryCatch(c, tc, fname.c_str());
+            return makeModuleErrResult(msg.data(), msg.size());
+        }
+        LoadedModule lm;
+        lm.canonical_id = fname;
+        lm.mod.Reset(isolate, mod);
+        c->loaded_modules.push_back(std::move(lm));
+        return finishModuleEval(c, mod, fname);
+    } catch (...) {
+        return makeModuleOomResult();
     }
-    LoadedModule lm;
-    lm.canonical_id = fname;
-    lm.mod.Reset(isolate, mod);
-    c->loaded_modules.push_back(std::move(lm));
-    return finishModuleEval(c, mod, fname);
 }
 extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifier) {
-    V8EvalResult out{nullptr, 0, nullptr, 0};
     if (!c || !c->rt || !c->rt->isolate || !specifier) {
-        out.err = dupCppString("no context");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+        return makeModuleErrResult("no context", 10);
     }
     if (!c->mod_resolve || !c->mod_load) {
-        out.err = dupCppString("module loader is not installed");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+        return makeModuleErrResult("module loader is not installed", 30);
     }
-    ScopeGuard guard(c);
-    v8::Isolate *isolate = c->rt->isolate;
-    std::string canonical_id = specifier;
-    if (c->mod_resolve) {
-        if (char *resolved = c->mod_resolve(c->mod_user_data, "<entry>", specifier)) {
-            canonical_id.assign(resolved);
-            if (c->mod_free_resolved) c->mod_free_resolved(c->mod_user_data, resolved);
+    try {
+        ScopeGuard guard(c);
+        v8::Isolate *isolate = c->rt->isolate;
+        std::string canonical_id = specifier;
+        if (c->mod_resolve) {
+            if (char *resolved = c->mod_resolve(c->mod_user_data, "<entry>", specifier)) {
+                canonical_id.assign(resolved);
+                if (c->mod_free_resolved) c->mod_free_resolved(c->mod_user_data, resolved);
+            }
         }
-    }
 
-    auto fail_it = c->failed_modules.find(canonical_id);
-    if (fail_it != c->failed_modules.end()) {
-        out.err = dupCppString(fail_it->second);
-        out.err_len = fail_it->second.size();
-        return out;
-    }
-    for (const auto &entry : c->loaded_modules) {
-        if (entry.canonical_id == canonical_id) {
-            return finishModuleEval(c, entry.mod.Get(isolate), canonical_id);
+        auto fail_it = c->failed_modules.find(canonical_id);
+        if (fail_it != c->failed_modules.end()) {
+            return makeModuleErrResult(fail_it->second.data(), fail_it->second.size());
         }
+        for (const auto &entry : c->loaded_modules) {
+            if (entry.canonical_id == canonical_id) {
+                return finishModuleEval(c, entry.mod.Get(isolate), canonical_id);
+            }
+        }
+        const char *src_ptr = nullptr;
+        size_t src_len = 0;
+        if (!c->mod_load(c->mod_user_data, canonical_id.c_str(), &src_ptr, &src_len)) {
+            std::string msg = "Failed to load module: " + canonical_id;
+            c->failed_modules.emplace(canonical_id, msg);
+            return makeModuleErrResult(msg.data(), msg.size());
+        }
+        v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, canonical_id.data(), canonical_id.size()), true);
+        v8::ScriptCompiler::Source source(newV8String(isolate, src_ptr, src_len), origin);
+        v8::TryCatch tc(isolate);
+        v8::Local<v8::Module> mod;
+        if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
+            std::string msg = formatTryCatch(c, tc, canonical_id.c_str());
+            c->failed_modules.emplace(canonical_id, msg);
+            return makeModuleErrResult(msg.data(), msg.size());
+        }
+        LoadedModule lm;
+        lm.canonical_id = canonical_id;
+        lm.mod.Reset(isolate, mod);
+        c->loaded_modules.push_back(std::move(lm));
+        return finishModuleEval(c, mod, canonical_id);
+    } catch (...) {
+        return makeModuleOomResult();
     }
-    const char *src_ptr = nullptr;
-    size_t src_len = 0;
-    if (!c->mod_load(c->mod_user_data, canonical_id.c_str(), &src_ptr, &src_len)) {
-        std::string msg = "Failed to load module: " + canonical_id;
-        c->failed_modules.emplace(canonical_id, msg);
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
-    }
-    v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, canonical_id.data(), canonical_id.size()), true);
-    v8::ScriptCompiler::Source source(newV8String(isolate, src_ptr, src_len), origin);
-    v8::TryCatch tc(isolate);
-    v8::Local<v8::Module> mod;
-    if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
-        std::string msg = formatTryCatch(c, tc, canonical_id.c_str());
-        c->failed_modules.emplace(canonical_id, msg);
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
-    }
-    LoadedModule lm;
-    lm.canonical_id = canonical_id;
-    lm.mod.Reset(isolate, mod);
-    c->loaded_modules.push_back(std::move(lm));
-    return finishModuleEval(c, mod, canonical_id);
 }

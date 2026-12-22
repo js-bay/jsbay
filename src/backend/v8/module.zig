@@ -53,14 +53,24 @@ pub fn uninstallModuleLoader(ctx: Context) void {
     v8_uninstall_module_loader(ctx);
 }
 
-pub fn v8EvalModule(ctx: Context, source: []const u8, filename: []const u8) types.EvalResult {
-    const r = v8_eval_module(ctx, source.ptr, source.len, filename.ptr, filename.len);
+const err_oom_sentinel = std.math.maxInt(usize);
+
+fn toEvalResult(r: V8EvalResult, fallback_err: []const u8) types.EvalResult {
     if (r.err != null) {
-        const err = c_api.takeMallocSlice(r.err, r.err_len) orelse "module evaluation failed";
+        if (r.err_len == err_oom_sentinel) {
+            if (r.result) |p| std.c.free(p);
+            return .{ .result = null, .err = "Out of memory", .err_is_heap = false };
+        }
+        const err = c_api.takeMallocSlice(r.err, r.err_len) orelse fallback_err;
         if (r.result) |p| std.c.free(p);
         return .{ .result = null, .err = err, .err_is_heap = err.len > 0 };
     }
     return .{ .result = c_api.takeMallocSlice(r.result, r.result_len), .err = null };
+}
+
+pub fn v8EvalModule(ctx: Context, source: []const u8, filename: []const u8) types.EvalResult {
+    const r = v8_eval_module(ctx, source.ptr, source.len, filename.ptr, filename.len);
+    return toEvalResult(r, "module evaluation failed");
 }
 
 pub fn v8ImportModule(ctx: Context, specifier: []const u8) types.EvalResult {
@@ -69,10 +79,5 @@ pub fn v8ImportModule(ctx: Context, specifier: []const u8) types.EvalResult {
     };
     defer c_api.c_mem.free(spec_z);
     const r = v8_import_module(ctx, spec_z.ptr);
-    if (r.err != null) {
-        const err = c_api.takeMallocSlice(r.err, r.err_len) orelse "module import failed";
-        if (r.result) |p| std.c.free(p);
-        return .{ .result = null, .err = err, .err_is_heap = err.len > 0 };
-    }
-    return .{ .result = c_api.takeMallocSlice(r.result, r.result_len), .err = null };
+    return toEvalResult(r, "module import failed");
 }
