@@ -2030,14 +2030,26 @@ bool jsvm_map_foreach(JsvmContext *ctx, JsvmValue map, void *cb_ctx, JsvmMapForE
                         JSVM_Value pair = NULL;
                         if (OH_JSVM_GetNamedProperty(ctx->env, step, "value", &pair) == JSVM_OK && pair) {
                             JSVM_Value jk = NULL, jv = NULL;
-                            (void)OH_JSVM_GetElement(ctx->env, pair, 0, &jk);
-                            (void)OH_JSVM_GetElement(ctx->env, pair, 1, &jv);
+                            if (OH_JSVM_GetElement(ctx->env, pair, 0, &jk) != JSVM_OK || !jk ||
+                                OH_JSVM_GetElement(ctx->env, pair, 1, &jv) != JSVM_OK || !jv) {
+                                ok = false;
+                                break;
+                            }
                             JsvmValue wk = wrap(ctx, jk);
                             JsvmValue wv = wrap(ctx, jv);
+                            if (!wk || !wv) {
+                                if (wk) jsvm_free_value(ctx, wk);
+                                if (wv) jsvm_free_value(ctx, wv);
+                                ok = false;
+                                break;
+                            }
                             bool keep_going = cb(ctx, cb_ctx, wk, wv);
                             jsvm_free_value(ctx, wk);
                             jsvm_free_value(ctx, wv);
                             if (!keep_going) break;
+                        } else {
+                            ok = false;
+                            break;
                         }
                     }
                 }
@@ -2077,9 +2089,16 @@ bool jsvm_set_foreach(JsvmContext *ctx, JsvmValue set, void *cb_ctx, JsvmSetForE
                         JSVM_Value elem = NULL;
                         if (OH_JSVM_GetNamedProperty(ctx->env, step, "value", &elem) == JSVM_OK && elem) {
                             JsvmValue wv = wrap(ctx, elem);
+                            if (!wv) {
+                                ok = false;
+                                break;
+                            }
                             bool keep_going = cb(ctx, cb_ctx, wv);
                             jsvm_free_value(ctx, wv);
                             if (!keep_going) break;
+                        } else {
+                            ok = false;
+                            break;
                         }
                     }
                 }
