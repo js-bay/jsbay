@@ -950,3 +950,136 @@ test "v8 regression: arrayLength returns null on throwing or non-convertible len
         try testing.expectEqual(c.expected, value_mod.arrayLength(id, er.value));
     }
 }
+
+test "v8 regression: jsonStringifyResult treats null-backed undefined as invalid_argument" {
+    const api_backend = @import("../abi/api_backend.zig");
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    const res = api_backend.toJson(testing.allocator, ctx, ActiveEngine.undefinedValue());
+    switch (res) {
+        .invalid_argument => {},
+        .ok => |bytes| {
+            testing.allocator.free(bytes);
+            return error.UnexpectedOk;
+        },
+        .exception => |exc| {
+            ActiveEngine.freeValue(ctx, exc);
+            return error.UnexpectedException;
+        },
+        .out_of_memory => return error.UnexpectedOutOfMemory,
+    }
+}
+
+test "v8 regression: dynamic import preserves original SyntaxError across repeated imports" {
+    const LoaderCtx = struct {
+        fn resolve(_: ?*anyopaque, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) ?[*:0]u8 {
+            return null;
+        }
+        fn load(_: ?*anyopaque, canonical: [*:0]const u8, out: *types.ModuleLoadResult) callconv(.c) bool {
+            if (!std.mem.eql(u8, std.mem.span(canonical), "bad-syntax")) return false;
+            const src = "const x = ;";
+            out.* = .{ .source = src.ptr, .source_len = src.len };
+            return true;
+        }
+    };
+    const vtable: types.ModuleLoaderVTable = .{
+        .resolve = LoaderCtx.resolve,
+        .load = LoaderCtx.load,
+    };
+    const loader = types.ModuleLoader{ .vtable = &vtable, .user_data = null };
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .module_loader = &loader }));
+    defer engine.destroy(id);
+
+    try helpers.evalOk(
+        id,
+        \\globalThis.__res = 'pending';
+        \\(async () => {
+        \\  let e1, e2;
+        \\  try { await import('bad-syntax'); } catch (e) { e1 = e; }
+        \\  try { await import('bad-syntax'); } catch (e) { e2 = e; }
+        \\  globalThis.__res = `${e1.name}:${e2.name}:${e1 === e2}`;
+        \\})();
+        ,
+    );
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    ActiveEngine.processPendingJobs(ctx);
+    engine.runEventLoopOnce(id);
+    ActiveEngine.processPendingJobs(ctx);
+
+    try helpers.expectEvalEquals(id, "globalThis.__res", "SyntaxError:SyntaxError:true");
+}
+
+test "v8 regression: v8_new_string rejects lengths above V8 max without silent truncation" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    const v8c = backend.EngineModule(.v8).c_api;
+    const oversized = v8c.v8_new_string(ctx, "x", @as(usize, 1) << 30);
+    if (oversized != null) ActiveEngine.freeValue(ctx, oversized);
+    try testing.expect(oversized == null);
+}
+
+test "v8 regression: inspector inbound queue closes session on overflow" {
+    const v8c = backend.EngineModule(.v8).c_api;
+    const Probe = struct {
+        closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        closed_sid: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        fn emit(_: u64, _: [*]const u8, _: usize, _: u64, _: ?*anyopaque) callconv(.c) bool {
+            return true;
+        }
+        fn close(sid: u64, ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.closed_sid.store(sid, .seq_cst);
+            self.closed.store(true, .seq_cst);
+        }
+        fn enqueue(_: *const fn (?*anyopaque) callconv(.c) void, _: *const fn (?*anyopaque) callconv(.c) void, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) bool {
+            return true;
+        }
+        fn parse(_: [*]const u8, _: usize, _: v8c.InspectorInfoSink, _: ?*anyopaque) callconv(.c) bool {
+            return true;
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+
+    var probe = Probe{};
+    const insp = v8c.v8_inspector_start(ctx, id, Probe.emit, Probe.close, Probe.enqueue, &probe, Probe.parse, 0, 0) orelse return error.InspectorStartFailed;
+    defer v8c.v8_inspector_stop(insp);
+
+    try testing.expect(v8c.v8_inspector_session_open(insp, 77));
+    const msg = "{\"id\":1,\"method\":\"Runtime.enable\"}";
+    for (0..257) |_| {
+        _ = v8c.v8_inspector_message(insp, 77, msg.ptr, msg.len);
+    }
+
+    var spins: usize = 0;
+    while (!probe.closed.load(.seq_cst) and spins < 200) : (spins += 1) {
+        @import("../platform/io.zig").sleepMs(5);
+    }
+    try testing.expect(probe.closed.load(.seq_cst));
+    try testing.expectEqual(@as(u64, 77), probe.closed_sid.load(.seq_cst));
+    try testing.expect(!v8c.v8_inspector_message(insp, 77, msg.ptr, msg.len));
+
+    probe.closed.store(false, .seq_cst);
+    probe.closed_sid.store(0, .seq_cst);
+    const bounded = v8c.v8_inspector_start(ctx, id, Probe.emit, Probe.close, Probe.enqueue, &probe, Probe.parse, 64, 32) orelse return error.InspectorStartFailed;
+    defer v8c.v8_inspector_stop(bounded);
+    try testing.expect(v8c.v8_inspector_session_open(bounded, 88));
+    try testing.expect(v8c.v8_inspector_message(bounded, 88, msg.ptr, msg.len));
+    try testing.expect(v8c.v8_inspector_message(bounded, 88, msg.ptr, msg.len));
+    spins = 0;
+    while (!probe.closed.load(.seq_cst) and spins < 200) : (spins += 1) {
+        @import("../platform/io.zig").sleepMs(5);
+    }
+    try testing.expect(probe.closed.load(.seq_cst));
+    try testing.expectEqual(@as(u64, 88), probe.closed_sid.load(.seq_cst));
+}

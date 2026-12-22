@@ -3,6 +3,7 @@
 
 #include <v8-inspector.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -21,6 +22,7 @@
 
 namespace {
 
+constexpr size_t kMaxInboundMessages = 256;
 constexpr size_t kMaxOutboundMessages = 256;
 constexpr size_t kDefaultMaxOutboundMessageBytes = 64 << 20;
 constexpr size_t kDefaultMaxOutboundBacklogBytes = 8 << 20;
@@ -86,6 +88,14 @@ struct InboundCommand {
     Kind kind = Kind::Message;
     uint64_t session_id = 0;
     std::string json;
+    size_t charged_bytes = 0;
+    bool is_large = false;
+};
+
+struct InboundState {
+    size_t bytes = 0;
+    size_t messages = 0;
+    bool large_message_in_flight = false;
 };
 
 struct OutboundMessage {
@@ -140,6 +150,7 @@ struct JsbayV8Inspector {
     std::mutex cmd_mu;
     std::condition_variable pause_cv;
     std::deque<InboundCommand> inbox;
+    std::unordered_map<uint64_t, InboundState> inbound_sessions;
     bool drain_task_queued = false;
     int pause_depth = 0;
     bool quit_pause = false;
@@ -235,6 +246,17 @@ void terminalizeSession(JsbayV8Inspector *insp, uint64_t session_id) {
         }
         ++insp->terminal_generation;
         insp->terminal_pending = true;
+    }
+    {
+        std::lock_guard<std::mutex> clock(insp->cmd_mu);
+        for (auto it = insp->inbox.begin(); it != insp->inbox.end();) {
+            if (it->kind == InboundCommand::Kind::Message && it->session_id == session_id) {
+                it = insp->inbox.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        insp->inbound_sessions.erase(session_id);
     }
     insp->outbound_cv.notify_one();
 }
@@ -459,6 +481,14 @@ void runDrainTask(void *raw) {
             }
             cmd = std::move(insp->inbox.front());
             insp->inbox.pop_front();
+            if (cmd.kind == InboundCommand::Kind::Message) {
+                auto it = insp->inbound_sessions.find(cmd.session_id);
+                if (it != insp->inbound_sessions.end()) {
+                    if (it->second.messages > 0) it->second.messages -= 1;
+                    it->second.bytes -= std::min(it->second.bytes, cmd.charged_bytes);
+                    if (cmd.is_large) it->second.large_message_in_flight = false;
+                }
+            }
         }
         processOneCommand(insp, cmd);
     }
@@ -468,6 +498,7 @@ void cancelDrainTask(void *raw) {
     auto *insp = static_cast<JsbayV8Inspector *>(raw);
     std::lock_guard<std::mutex> lock(insp->cmd_mu);
     insp->inbox.clear();
+    insp->inbound_sessions.clear();
     insp->drain_task_queued = false;
 }
 
@@ -518,6 +549,14 @@ public:
                 }
                 cmd = std::move(insp_->inbox.front());
                 insp_->inbox.pop_front();
+                if (cmd.kind == InboundCommand::Kind::Message) {
+                    auto it = insp_->inbound_sessions.find(cmd.session_id);
+                    if (it != insp_->inbound_sessions.end()) {
+                        if (it->second.messages > 0) it->second.messages -= 1;
+                        it->second.bytes -= std::min(it->second.bytes, cmd.charged_bytes);
+                        if (cmd.is_large) it->second.large_message_in_flight = false;
+                    }
+                }
             }
             processOneCommand(insp_, cmd);
         }
@@ -751,17 +790,36 @@ extern "C" bool v8_inspector_message(JsbayV8Inspector *insp, uint64_t session_id
             if (it->second->terminal) return false;
         }
 
-        bool enqueue_failed = false;
+        bool close_session = false;
         {
             std::lock_guard<std::mutex> lock(insp->cmd_mu);
             if (insp->stopped || insp->closing) return false;
-            insp->inbox.push_back({InboundCommand::Kind::Message, session_id, std::string(json, len)});
-            if (!scheduleInboxDrain(insp)) {
-                insp->inbox.pop_back();
-                enqueue_failed = true;
+            const size_t max_msg = insp->max_outbound_message_bytes;
+            const size_t max_backlog = insp->max_outbound_backlog_bytes;
+            if (len > max_msg) {
+                close_session = true;
+            } else {
+                auto &st = insp->inbound_sessions[session_id];
+                const bool is_large = len > max_backlog;
+                const size_t charged = is_large ? 0 : len;
+                if (st.messages >= kMaxInboundMessages || charged > max_backlog || st.bytes > max_backlog - charged) {
+                    close_session = true;
+                } else if (is_large && st.large_message_in_flight) {
+                    close_session = true;
+                } else {
+                    insp->inbox.push_back({InboundCommand::Kind::Message, session_id, std::string(json, len), charged, is_large});
+                    if (!scheduleInboxDrain(insp)) {
+                        insp->inbox.pop_back();
+                        close_session = true;
+                    } else {
+                        st.messages += 1;
+                        st.bytes += charged;
+                        if (is_large) st.large_message_in_flight = true;
+                    }
+                }
             }
         }
-        if (enqueue_failed) {
+        if (close_session) {
             terminalizeSession(insp, session_id);
             return true;
         }
@@ -847,6 +905,7 @@ extern "C" void v8_inspector_stop(JsbayV8Inspector *insp) {
         insp->stopped = true;
         insp->quit_pause = true;
         insp->inbox.clear();
+        insp->inbound_sessions.clear();
     }
     insp->pause_cv.notify_all();
     {

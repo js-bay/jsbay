@@ -260,6 +260,11 @@ struct LoadedModule {
     v8::Global<v8::Module> mod;
 };
 
+struct FailedModule {
+    std::string message;
+    v8::Global<v8::Value> exception;
+};
+
 char *dupCStrLen(const char *s, size_t len) {
     char *out = static_cast<char *>(std::malloc(len + 1));
     if (!out) return nullptr;
@@ -286,10 +291,19 @@ char *dupV8StringUtf8(v8::Isolate *isolate, v8::Local<v8::String> str, size_t *o
     return buf;
 }
 
+bool tryNewV8String(v8::Isolate *isolate, const char *utf8, size_t len, v8::Local<v8::String> *out) {
+    if (!out) return false;
+    if (len == 0) {
+        *out = v8::String::Empty(isolate);
+        return true;
+    }
+    if (!utf8 || len > static_cast<size_t>(v8::String::kMaxLength)) return false;
+    return v8::String::NewFromUtf8(isolate, utf8, v8::NewStringType::kNormal, static_cast<int>(len)).ToLocal(out);
+}
+
 v8::Local<v8::String> newV8String(v8::Isolate *isolate, const char *utf8, size_t len) {
-    if (!utf8 || len == 0) return v8::String::Empty(isolate);
     v8::Local<v8::String> out;
-    if (v8::String::NewFromUtf8(isolate, utf8, v8::NewStringType::kNormal, static_cast<int>(len)).ToLocal(&out)) {
+    if (tryNewV8String(isolate, utf8, len, &out)) {
         return out;
     }
     return v8::String::Empty(isolate);
@@ -407,13 +421,14 @@ struct JsbayV8Context {
     bool has_pending_throw = false;
     v8::Global<v8::Value> pending_throw_value;
     std::string pending_throw_msg;
+    const char *pending_throw_static_msg = nullptr;
 
     void *mod_user_data = nullptr;
     V8ModResolveFn mod_resolve = nullptr;
     V8ModLoadFn mod_load = nullptr;
     V8ModFreeResolvedFn mod_free_resolved = nullptr;
     std::vector<LoadedModule> loaded_modules;
-    std::unordered_map<std::string, std::string> failed_modules;
+    std::unordered_map<std::string, FailedModule> failed_modules;
 };
 
 namespace {
@@ -1024,10 +1039,12 @@ void invokeNativeCallback(
         outer_throw_val.Reset(isolate, c->pending_throw_value.Get(isolate));
     }
     std::string outer_throw_msg = std::move(c->pending_throw_msg);
+    const char *outer_throw_static = c->pending_throw_static_msg;
 
     c->has_pending_throw = false;
     c->pending_throw_value.Reset();
     c->pending_throw_msg.clear();
+    c->pending_throw_static_msg = nullptr;
     c->native_call_depth += 1;
 
     V8Value ret = fn(c, this_wrapped, argc > 0 ? args_ptr : nullptr, static_cast<size_t>(argc), user_data);
@@ -1044,10 +1061,13 @@ void invokeNativeCallback(
             v8::Local<v8::Value> exc = c->pending_throw_value.Get(isolate);
             c->pending_throw_value.Reset();
             isolate->ThrowException(exc);
+        } else if (c->pending_throw_static_msg) {
+            isolate->ThrowException(v8::Exception::Error(newV8String(isolate, c->pending_throw_static_msg, std::strlen(c->pending_throw_static_msg))));
         } else {
             isolate->ThrowException(v8::Exception::Error(newV8String(isolate, c->pending_throw_msg.data(), c->pending_throw_msg.size())));
         }
         c->pending_throw_msg.clear();
+        c->pending_throw_static_msg = nullptr;
         v8_free_value(c, ret);
     }
 
@@ -1055,6 +1075,7 @@ void invokeNativeCallback(
         c->has_pending_throw = true;
         if (!outer_throw_val.IsEmpty()) c->pending_throw_value.Reset(isolate, outer_throw_val.Get(isolate));
         c->pending_throw_msg = std::move(outer_throw_msg);
+        c->pending_throw_static_msg = outer_throw_static;
     }
     if (threw) return;
 
@@ -1406,7 +1427,10 @@ v8::MaybeLocal<v8::Module> moduleResolveCallback(
 
     auto fail_it = c->failed_modules.find(canonical_id);
     if (fail_it != c->failed_modules.end()) {
-        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, fail_it->second.data(), fail_it->second.size())));
+        v8::Local<v8::Value> exc = !fail_it->second.exception.IsEmpty()
+            ? fail_it->second.exception.Get(isolate)
+            : v8::Exception::Error(newV8String(isolate, fail_it->second.message.data(), fail_it->second.message.size())).As<v8::Value>();
+        isolate->ThrowException(exc);
         return {};
     }
     for (const auto &entry : c->loaded_modules) {
@@ -1419,8 +1443,12 @@ v8::MaybeLocal<v8::Module> moduleResolveCallback(
     size_t src_len = 0;
     if (!c->mod_load(c->mod_user_data, canonical_id.c_str(), &src_ptr, &src_len)) {
         std::string msg = "Failed to load module: " + canonical_id;
-        c->failed_modules.emplace(canonical_id, msg);
-        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, msg.data(), msg.size())));
+        v8::Local<v8::Value> exc = v8::Exception::Error(newV8String(isolate, msg.data(), msg.size()));
+        FailedModule fm;
+        fm.message = msg;
+        fm.exception.Reset(isolate, exc);
+        c->failed_modules.emplace(canonical_id, std::move(fm));
+        isolate->ThrowException(exc);
         return {};
     }
     v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, canonical_id.data(), canonical_id.size()), true);
@@ -1428,7 +1456,10 @@ v8::MaybeLocal<v8::Module> moduleResolveCallback(
     v8::TryCatch tc(isolate);
     v8::Local<v8::Module> mod;
     if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
-        c->failed_modules.emplace(canonical_id, formatTryCatch(c, tc, canonical_id.c_str()));
+        FailedModule fm;
+        fm.message = formatTryCatch(c, tc, canonical_id.c_str());
+        if (tc.HasCaught()) fm.exception.Reset(isolate, tc.Exception());
+        c->failed_modules.emplace(canonical_id, std::move(fm));
         tc.ReThrow();
         return {};
     }
@@ -1694,7 +1725,10 @@ extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
         }
         auto fail_it = c->failed_modules.find(canonical_id);
         if (fail_it != c->failed_modules.end()) {
-            (void)resolver->Reject(context, v8::Exception::Error(newV8String(isolate, fail_it->second.data(), fail_it->second.size())));
+            v8::Local<v8::Value> exc = !fail_it->second.exception.IsEmpty()
+                ? fail_it->second.exception.Get(isolate)
+                : v8::Exception::Error(newV8String(isolate, fail_it->second.message.data(), fail_it->second.message.size())).As<v8::Value>();
+            (void)resolver->Reject(context, exc);
             return resolver->GetPromise();
         }
         v8::Local<v8::Module> mod;
@@ -1713,16 +1747,23 @@ extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
             if (!c->mod_load(c->mod_user_data, canonical_id.c_str(), &src_ptr, &src_len)) {
                 std::string msg = "Failed to load module '" + spec_str + "'";
                 if (canonical_id != spec_str) msg += " (" + canonical_id + ")";
-                c->failed_modules.emplace(canonical_id, msg);
-                (void)resolver->Reject(context, v8::Exception::Error(newV8String(isolate, msg.data(), msg.size())));
+                v8::Local<v8::Value> exc = v8::Exception::Error(newV8String(isolate, msg.data(), msg.size()));
+                FailedModule fm;
+                fm.message = msg;
+                fm.exception.Reset(isolate, exc);
+                c->failed_modules.emplace(canonical_id, std::move(fm));
+                (void)resolver->Reject(context, exc);
                 return resolver->GetPromise();
             }
             v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, canonical_id.data(), canonical_id.size()), true);
             v8::ScriptCompiler::Source source(newV8String(isolate, src_ptr, src_len), origin);
             if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
                 std::string msg = formatTryCatch(c, tc, canonical_id.c_str());
-                c->failed_modules.emplace(canonical_id, msg);
                 v8::Local<v8::Value> exc = tc.HasCaught() ? tc.Exception() : v8::Exception::Error(newV8String(isolate, msg.data(), msg.size())).As<v8::Value>();
+                FailedModule fm;
+                fm.message = msg;
+                fm.exception.Reset(isolate, exc);
+                c->failed_modules.emplace(canonical_id, std::move(fm));
                 (void)resolver->Reject(context, exc);
                 return resolver->GetPromise();
             }
@@ -1734,8 +1775,11 @@ extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
         bool inst_ok = false;
         if (!mod->InstantiateModule(context, moduleResolveCallback).To(&inst_ok) || !inst_ok) {
             std::string msg = tc.HasCaught() ? formatTryCatch(c, tc, canonical_id.c_str()) : ("Module instantiation failed: " + canonical_id);
-            c->failed_modules.emplace(canonical_id, msg);
             v8::Local<v8::Value> exc = tc.HasCaught() ? tc.Exception() : v8::Exception::Error(newV8String(isolate, msg.data(), msg.size())).As<v8::Value>();
+            FailedModule fm;
+            fm.message = msg;
+            fm.exception.Reset(isolate, exc);
+            c->failed_modules.emplace(canonical_id, std::move(fm));
             (void)resolver->Reject(context, exc);
             return resolver->GetPromise();
         }
@@ -2163,6 +2207,8 @@ extern "C" void v8_context_free(JsbayV8Context *c) {
         c->identity_buckets.clear();
         for (auto &lm : c->loaded_modules) lm.mod.Reset();
         c->loaded_modules.clear();
+        for (auto &fm : c->failed_modules) fm.second.exception.Reset();
+        c->failed_modules.clear();
         {
             std::lock_guard<std::mutex> lock(c->rejection_mu);
             for (auto &pr : c->pending_rejections) pr.promise.Reset();
@@ -2371,14 +2417,19 @@ extern "C" V8Value v8_new_float64(JsbayV8Context *c, double v) {
     return makeLazyNumberBox(c, v);
 }
 extern "C" V8Value v8_new_string(JsbayV8Context *c, const char *utf8, size_t len) {
-    if (!c || !c->rt) return nullptr;
+    if (!c || !c->rt || (len != 0 && !utf8)) return nullptr;
     ScopeGuard guard(c);
-    return retainLocal(c, newV8String(c->rt->isolate, utf8, len));
+    v8::Local<v8::String> out;
+    if (!tryNewV8String(c->rt->isolate, utf8, len, &out)) {
+        return nullptr;
+    }
+    return retainLocal(c, out);
 }
 extern "C" V8Value v8_new_string_utf16(JsbayV8Context *c, const uint16_t *utf16, size_t len) {
     if (!c || !c->rt || (len != 0 && !utf16)) return nullptr;
     ScopeGuard guard(c);
     if (len == 0) return retainLocal(c, v8::String::Empty(c->rt->isolate));
+    if (len > static_cast<size_t>(v8::String::kMaxLength)) return nullptr;
     v8::Local<v8::String> out;
     if (!v8::String::NewFromTwoByte(c->rt->isolate, utf16, v8::NewStringType::kNormal, static_cast<int>(len)).ToLocal(&out)) {
         return nullptr;
@@ -3270,7 +3321,14 @@ extern "C" void v8_throw(JsbayV8Context *c, const char *message) {
     if (!c) return;
     c->has_pending_throw = true;
     c->pending_throw_value.Reset();
-    c->pending_throw_msg = message ? message : "Error";
+    const char *msg = message ? message : "Error";
+    try {
+        c->pending_throw_msg = msg;
+        c->pending_throw_static_msg = nullptr;
+    } catch (...) {
+        c->pending_throw_msg.clear();
+        c->pending_throw_static_msg = "Out of memory";
+    }
 }
 extern "C" bool v8_take_throw_value(JsbayV8Context *c, V8Value exception) {
     if (!c || !c->rt) return false;
@@ -3278,11 +3336,16 @@ extern "C" bool v8_take_throw_value(JsbayV8Context *c, V8Value exception) {
     c->has_pending_throw = true;
     c->pending_throw_value.Reset(c->rt->isolate, toLocal(c, exception));
     c->pending_throw_msg.clear();
+    c->pending_throw_static_msg = nullptr;
     v8_free_value(c, exception);
     return true;
 }
 extern "C" void v8_throw_static(JsbayV8Context *c, const char *message) {
-    v8_throw(c, message);
+    if (!c) return;
+    c->has_pending_throw = true;
+    c->pending_throw_value.Reset();
+    c->pending_throw_msg.clear();
+    c->pending_throw_static_msg = message ? message : "Error";
 }
 
 struct V8AtomBox {
@@ -3428,7 +3491,7 @@ extern "C" V8OpResult v8_json_parse_result(JsbayV8Context *c, const char *utf8, 
 }
 extern "C" V8OpResult v8_json_stringify_result(JsbayV8Context *c, V8Value v) {
     V8OpResult out{nullptr, nullptr};
-    if (!c || !c->rt || !v || c->pristine_stringify.IsEmpty()) return out;
+    if (!c || !c->rt || c->pristine_stringify.IsEmpty()) return out;
     ScopeGuard guard(c);
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
@@ -4068,6 +4131,7 @@ extern "C" void v8_uninstall_module_loader(JsbayV8Context *c) {
     if (c->rt && c->rt->isolate) {
         v8::Locker locker(c->rt->isolate);
         for (auto &lm : c->loaded_modules) lm.mod.Reset();
+        for (auto &fm : c->failed_modules) fm.second.exception.Reset();
     }
     c->loaded_modules.clear();
     c->failed_modules.clear();
@@ -4118,7 +4182,7 @@ extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifie
 
         auto fail_it = c->failed_modules.find(canonical_id);
         if (fail_it != c->failed_modules.end()) {
-            return makeEvalErrResult(fail_it->second.data(), fail_it->second.size());
+            return makeEvalErrResult(fail_it->second.message.data(), fail_it->second.message.size());
         }
         for (const auto &entry : c->loaded_modules) {
             if (entry.canonical_id == canonical_id) {
@@ -4129,7 +4193,10 @@ extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifie
         size_t src_len = 0;
         if (!c->mod_load(c->mod_user_data, canonical_id.c_str(), &src_ptr, &src_len)) {
             std::string msg = "Failed to load module: " + canonical_id;
-            c->failed_modules.emplace(canonical_id, msg);
+            FailedModule fm;
+            fm.message = msg;
+            fm.exception.Reset(isolate, v8::Exception::Error(newV8String(isolate, msg.data(), msg.size())));
+            c->failed_modules.emplace(canonical_id, std::move(fm));
             return makeEvalErrResult(msg.data(), msg.size());
         }
         v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, canonical_id.data(), canonical_id.size()), true);
@@ -4138,7 +4205,10 @@ extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifie
         v8::Local<v8::Module> mod;
         if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
             std::string msg = formatTryCatch(c, tc, canonical_id.c_str());
-            c->failed_modules.emplace(canonical_id, msg);
+            FailedModule fm;
+            fm.message = msg;
+            if (tc.HasCaught()) fm.exception.Reset(isolate, tc.Exception());
+            c->failed_modules.emplace(canonical_id, std::move(fm));
             return makeEvalErrResult(msg.data(), msg.size());
         }
         LoadedModule lm;
