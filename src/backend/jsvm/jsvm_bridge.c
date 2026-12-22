@@ -32,6 +32,7 @@ struct JsvmValSlot {
 struct JsvmRuntime {
     JSVM_VM vm;
     JSVM_Env active_env;
+    JsvmContext *active_ctx;
     uint64_t max_heap_bytes;
 };
 
@@ -81,6 +82,10 @@ struct JsvmContext {
     JSVM_Env env;
     JSVM_VMScope vm_scope;
     JSVM_EnvScope env_scope;
+    pthread_mutex_t scope_mu;
+    bool scope_mu_ready;
+    uint32_t scope_depth;
+    bool lock_held;
     void *opaque;
     bool tearing_down;
 
@@ -124,6 +129,92 @@ static const JSVM_TypeTag NATIVE_HANDLE_TAG = {
 };
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+
+typedef JSVM_Status (*JsvmEnvLockFn)(JSVM_Env env);
+static JsvmEnvLockFn g_acquire_lock_fn = NULL;
+static JsvmEnvLockFn g_release_lock_fn = NULL;
+static pthread_once_t g_lock_once = PTHREAD_ONCE_INIT;
+
+static void resolve_lock_fns(void) {
+    g_acquire_lock_fn = (JsvmEnvLockFn)dlsym(RTLD_DEFAULT, "OH_JSVM_AcquireLock");
+    g_release_lock_fn = (JsvmEnvLockFn)dlsym(RTLD_DEFAULT, "OH_JSVM_ReleaseLock");
+}
+
+typedef void (*JsvmFinalizeAbFn)(JSVM_Env env, void *data, void *hint, bool copied);
+typedef JSVM_Status (*CreateAbExternalFn)(JSVM_Env env, void *externalData, size_t byteLength,
+                                          JsvmFinalizeAbFn finalizeCb, void *finalizeHint,
+                                          bool *copied, JSVM_Value *result);
+static CreateAbExternalFn g_ext_ab_fn = NULL;
+static pthread_once_t g_ext_ab_once = PTHREAD_ONCE_INIT;
+
+static void resolve_ext_ab_fn(void) {
+    g_ext_ab_fn = (CreateAbExternalFn)dlsym(RTLD_DEFAULT, "OH_JSVM_CreateArrayBufferFromExternalMemory");
+}
+
+static bool jsvm_enter_scope_only(JsvmContext *ctx) {
+    if (!ctx || !ctx->vm || !ctx->env) return false;
+    if (ctx->scope_mu_ready) pthread_mutex_lock(&ctx->scope_mu);
+    if (ctx->scope_depth == 0) {
+        pthread_once(&g_lock_once, resolve_lock_fns);
+        bool locked = false;
+        if (g_acquire_lock_fn) {
+            if (g_acquire_lock_fn(ctx->env) != JSVM_OK) {
+                if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
+                return false;
+            }
+            locked = true;
+        }
+        if (OH_JSVM_OpenVMScope(ctx->vm, &ctx->vm_scope) != JSVM_OK) {
+            if (locked && g_release_lock_fn) (void)g_release_lock_fn(ctx->env);
+            if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
+            return false;
+        }
+        if (OH_JSVM_OpenEnvScope(ctx->env, &ctx->env_scope) != JSVM_OK) {
+            (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+            ctx->vm_scope = NULL;
+            if (locked && g_release_lock_fn) (void)g_release_lock_fn(ctx->env);
+            if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
+            return false;
+        }
+        ctx->lock_held = locked;
+    }
+    ctx->scope_depth += 1;
+    return true;
+}
+
+static void jsvm_leave_scope_only(JsvmContext *ctx) {
+    if (!ctx || ctx->scope_depth == 0) return;
+    ctx->scope_depth -= 1;
+    if (ctx->scope_depth == 0) {
+        if (ctx->env && ctx->env_scope) {
+            (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
+            ctx->env_scope = NULL;
+        }
+        if (ctx->vm && ctx->vm_scope) {
+            (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+            ctx->vm_scope = NULL;
+        }
+        if (ctx->lock_held && g_release_lock_fn && ctx->env) {
+            (void)g_release_lock_fn(ctx->env);
+        }
+        ctx->lock_held = false;
+    }
+    if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
+}
+
+static bool jsvm_open_scope(JsvmContext *ctx, JSVM_HandleScope *out_hs) {
+    if (!jsvm_enter_scope_only(ctx)) return false;
+    if (OH_JSVM_OpenHandleScope(ctx->env, out_hs) != JSVM_OK) {
+        jsvm_leave_scope_only(ctx);
+        return false;
+    }
+    return true;
+}
+
+static void jsvm_close_scope(JsvmContext *ctx, JSVM_HandleScope hs) {
+    if (ctx && ctx->env && hs) (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_leave_scope_only(ctx);
+}
 
 static void do_jsvm_init(void) {
     JSVM_InitOptions opts;
@@ -353,10 +444,26 @@ void jsvm_runtime_free(JsvmRuntime *rt) {
 void jsvm_runtime_gc(JsvmRuntime *rt) {
     if (!rt || !rt->vm || !rt->active_env) return;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(rt->active_env, &hs) == JSVM_OK) {
-        (void)OH_JSVM_MemoryPressureNotification(rt->active_env, JSVM_MEMORY_PRESSURE_LEVEL_CRITICAL);
-        (void)OH_JSVM_MemoryPressureNotification(rt->active_env, JSVM_MEMORY_PRESSURE_LEVEL_NONE);
-        (void)OH_JSVM_CloseHandleScope(rt->active_env, hs);
+    if (rt->active_ctx) {
+        if (jsvm_open_scope(rt->active_ctx, &hs)) {
+            (void)OH_JSVM_MemoryPressureNotification(rt->active_env, JSVM_MEMORY_PRESSURE_LEVEL_CRITICAL);
+            (void)OH_JSVM_MemoryPressureNotification(rt->active_env, JSVM_MEMORY_PRESSURE_LEVEL_NONE);
+            jsvm_close_scope(rt->active_ctx, hs);
+        }
+        return;
+    }
+    JSVM_VMScope vs = NULL;
+    if (OH_JSVM_OpenVMScope(rt->vm, &vs) == JSVM_OK) {
+        JSVM_EnvScope es = NULL;
+        if (OH_JSVM_OpenEnvScope(rt->active_env, &es) == JSVM_OK) {
+            if (OH_JSVM_OpenHandleScope(rt->active_env, &hs) == JSVM_OK) {
+                (void)OH_JSVM_MemoryPressureNotification(rt->active_env, JSVM_MEMORY_PRESSURE_LEVEL_CRITICAL);
+                (void)OH_JSVM_MemoryPressureNotification(rt->active_env, JSVM_MEMORY_PRESSURE_LEVEL_NONE);
+                (void)OH_JSVM_CloseHandleScope(rt->active_env, hs);
+            }
+            (void)OH_JSVM_CloseEnvScope(rt->active_env, es);
+        }
+        (void)OH_JSVM_CloseVMScope(rt->vm, vs);
     }
 }
 
@@ -366,9 +473,23 @@ void jsvm_runtime_heap_stats(JsvmRuntime *rt, uint64_t *out_used, uint64_t *out_
     if (!rt || !rt->vm) return;
     JSVM_HeapStatistics stats;
     memset(&stats, 0, sizeof(stats));
-    if (OH_JSVM_GetHeapStatistics(rt->vm, &stats) == JSVM_OK) {
-        if (out_used) *out_used = (uint64_t)stats.usedHeapSize;
-        if (out_total) *out_total = (uint64_t)stats.totalHeapSize;
+    if (rt->active_ctx) {
+        if (jsvm_enter_scope_only(rt->active_ctx)) {
+            if (OH_JSVM_GetHeapStatistics(rt->vm, &stats) == JSVM_OK) {
+                if (out_used) *out_used = (uint64_t)stats.usedHeapSize;
+                if (out_total) *out_total = (uint64_t)stats.totalHeapSize;
+            }
+            jsvm_leave_scope_only(rt->active_ctx);
+        }
+        return;
+    }
+    JSVM_VMScope vs = NULL;
+    if (OH_JSVM_OpenVMScope(rt->vm, &vs) == JSVM_OK) {
+        if (OH_JSVM_GetHeapStatistics(rt->vm, &stats) == JSVM_OK) {
+            if (out_used) *out_used = (uint64_t)stats.usedHeapSize;
+            if (out_total) *out_total = (uint64_t)stats.totalHeapSize;
+        }
+        (void)OH_JSVM_CloseVMScope(rt->vm, vs);
     }
 }
 
@@ -466,29 +587,61 @@ JsvmContext *jsvm_context_new(JsvmRuntime *rt) {
     ctx->vm = rt->vm;
     ctx->next_identity = 1;
 
-    if (OH_JSVM_OpenVMScope(ctx->vm, &ctx->vm_scope) != JSVM_OK) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0) {
+        free(ctx);
+        return NULL;
+    }
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    bool mu_ok = pthread_mutex_init(&ctx->scope_mu, &attr) == 0;
+    pthread_mutexattr_destroy(&attr);
+    if (!mu_ok) {
+        free(ctx);
+        return NULL;
+    }
+    ctx->scope_mu_ready = true;
+
+    JSVM_VMScope init_vm_scope = NULL;
+    if (OH_JSVM_OpenVMScope(ctx->vm, &init_vm_scope) != JSVM_OK) {
+        pthread_mutex_destroy(&ctx->scope_mu);
         free(ctx);
         return NULL;
     }
     if (OH_JSVM_CreateEnv(ctx->vm, 0, NULL, &ctx->env) != JSVM_OK || !ctx->env) {
-        (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+        (void)OH_JSVM_CloseVMScope(ctx->vm, init_vm_scope);
+        pthread_mutex_destroy(&ctx->scope_mu);
         free(ctx);
         return NULL;
     }
-    if (OH_JSVM_OpenEnvScope(ctx->env, &ctx->env_scope) != JSVM_OK) {
+    JSVM_EnvScope init_env_scope = NULL;
+    if (OH_JSVM_OpenEnvScope(ctx->env, &init_env_scope) != JSVM_OK) {
         (void)OH_JSVM_DestroyEnv(ctx->env);
-        (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+        (void)OH_JSVM_CloseVMScope(ctx->vm, init_vm_scope);
+        pthread_mutex_destroy(&ctx->scope_mu);
         free(ctx);
         return NULL;
     }
+    ctx->vm_scope = init_vm_scope;
+    ctx->env_scope = init_env_scope;
+    ctx->scope_depth = 1;
     capture_intrinsics(ctx);
+    ctx->scope_depth = 0;
+    ctx->env_scope = NULL;
+    ctx->vm_scope = NULL;
+    (void)OH_JSVM_CloseEnvScope(ctx->env, init_env_scope);
+    (void)OH_JSVM_CloseVMScope(ctx->vm, init_vm_scope);
+
     rt->active_env = ctx->env;
+    rt->active_ctx = ctx;
     return ctx;
 }
 
 void jsvm_context_free(JsvmContext *ctx) {
     if (!ctx) return;
     if (ctx->rt && ctx->rt->active_env == ctx->env) ctx->rt->active_env = NULL;
+    if (ctx->rt && ctx->rt->active_ctx == ctx) ctx->rt->active_ctx = NULL;
+
+    bool in_scope = jsvm_enter_scope_only(ctx);
     clear_pending_throw_storage(ctx);
 
     /* Free tracked promise entries first while env is alive. */
@@ -534,11 +687,28 @@ void jsvm_context_free(JsvmContext *ctx) {
         delete_ref_if_set(ctx->env, &ctx->ref_promise_then);
         delete_ref_if_set(ctx->env, &ctx->ref_proxy_ctor);
 
-        if (ctx->env_scope) (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
+        if (in_scope && ctx->env_scope) {
+            (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
+            ctx->env_scope = NULL;
+        }
+        if (in_scope && ctx->lock_held && g_release_lock_fn) {
+            (void)g_release_lock_fn(ctx->env);
+            ctx->lock_held = false;
+        }
         (void)OH_JSVM_DestroyEnv(ctx->env);
+        ctx->env = NULL;
     }
-    if (ctx->vm && ctx->vm_scope) {
-        (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+    if (in_scope) {
+        if (ctx->vm && ctx->vm_scope) {
+            (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+            ctx->vm_scope = NULL;
+        }
+        ctx->scope_depth = 0;
+        if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
+    }
+    if (ctx->scope_mu_ready) {
+        ctx->scope_mu_ready = false;
+        pthread_mutex_destroy(&ctx->scope_mu);
     }
     free(ctx);
 }
@@ -591,7 +761,7 @@ JsvmEvalResult jsvm_eval(JsvmContext *ctx, const char *src, size_t src_len, cons
         return out;
     }
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) {
+    if (!jsvm_open_scope(ctx, &hs)) {
         out.err = dup_bytes_nul("Out of memory", 13);
         out.err_len = out.err ? 13 : 0;
         return out;
@@ -601,7 +771,7 @@ JsvmEvalResult jsvm_eval(JsvmContext *ctx, const char *src, size_t src_len, cons
     JSVM_Status st = compile_and_run_internal(ctx, src, src_len, filename, filename_len, &val);
     if (st != JSVM_OK || val == NULL) {
         out.err = take_exception_string(ctx, &out.err_len);
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return out;
     }
 
@@ -623,7 +793,7 @@ JsvmEvalResult jsvm_eval(JsvmContext *ctx, const char *src, size_t src_len, cons
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -640,7 +810,7 @@ JsvmValueResult jsvm_eval_value(JsvmContext *ctx, const char *src, size_t src_le
         return out;
     }
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) {
+    if (!jsvm_open_scope(ctx, &hs)) {
         out.err = dup_bytes_nul("Out of memory", 13);
         out.err_len = out.err ? 13 : 0;
         return out;
@@ -649,7 +819,7 @@ JsvmValueResult jsvm_eval_value(JsvmContext *ctx, const char *src, size_t src_le
     JSVM_Status st = compile_and_run_internal(ctx, src, src_len, filename, filename_len, &val);
     if (st != JSVM_OK || val == NULL) {
         capture_exception_value_and_text(ctx, &out.exception, &out.err, &out.err_len);
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return out;
     }
     out.value = wrap(ctx, val);
@@ -657,7 +827,7 @@ JsvmValueResult jsvm_eval_value(JsvmContext *ctx, const char *src, size_t src_le
         out.err = dup_bytes_nul("Out of memory", 13);
         out.err_len = out.err ? 13 : 0;
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -667,7 +837,10 @@ void jsvm_value_result_free_err(JsvmValueResult r) {
 
 void jsvm_process_pending_jobs(JsvmContext *ctx) {
     if (!ctx || !ctx->vm) return;
-    (void)OH_JSVM_PerformMicrotaskCheckpoint(ctx->vm);
+    if (jsvm_enter_scope_only(ctx)) {
+        (void)OH_JSVM_PerformMicrotaskCheckpoint(ctx->vm);
+        jsvm_leave_scope_only(ctx);
+    }
 }
 
 /* ---- Values & Refs ---- */
@@ -680,13 +853,13 @@ JsvmValue jsvm_dup(JsvmContext *ctx, JsvmValue v) {
     if (v->borrowed_weak) {
         if (!ctx || !ctx->env || ctx->tearing_down || !v->ref) return NULL;
         JSVM_HandleScope hs = NULL;
-        if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+        if (!jsvm_open_scope(ctx, &hs)) return NULL;
         JSVM_Value jv = NULL;
         JsvmValue res = NULL;
         if (OH_JSVM_GetReferenceValue(ctx->env, v->ref, &jv) == JSVM_OK && jv != NULL) {
             res = wrap(ctx, jv);
         }
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return res;
     }
     v->refcount += 1;
@@ -704,7 +877,10 @@ void jsvm_free_value(JsvmContext *ctx, JsvmValue v) {
         else if (ctx->slots_head == v) ctx->slots_head = v->next;
         if (v->next) v->next->prev = v->prev;
         if (!ctx->tearing_down && ctx->env && v->ref) {
-            (void)OH_JSVM_DeleteReference(ctx->env, v->ref);
+            if (jsvm_enter_scope_only(ctx)) {
+                (void)OH_JSVM_DeleteReference(ctx->env, v->ref);
+                jsvm_leave_scope_only(ctx);
+            }
         }
     }
     free(v);
@@ -713,95 +889,95 @@ void jsvm_free_value(JsvmContext *ctx, JsvmValue v) {
 JsvmValue jsvm_new_bool(JsvmContext *ctx, bool v) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_GetBoolean(ctx->env, v, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_int32(JsvmContext *ctx, int32_t v) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateInt32(ctx->env, v, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_float64(JsvmContext *ctx, double v) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateDouble(ctx->env, v, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_string(JsvmContext *ctx, const char *utf8, size_t len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (create_js_string_utf8(ctx->env, utf8, len, &jv) == JSVM_OK) res = wrap(ctx, jv);
     else clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_string_utf16(JsvmContext *ctx, const uint16_t *utf16, size_t len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     static const char16_t empty_u16 = 0;
     const char16_t *ptr = (utf16 && len > 0) ? (const char16_t *)utf16 : &empty_u16;
     if (OH_JSVM_CreateStringUtf16(ctx->env, ptr, len, &jv) == JSVM_OK) res = wrap(ctx, jv);
     else clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_object(JsvmContext *ctx) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateObject(ctx->env, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_array(JsvmContext *ctx, uint32_t len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateArrayWithLength(ctx->env, len, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 /* ---- Type predicates ---- */
 
 static bool query_typeof(JsvmContext *ctx, JsvmValue v, JSVM_ValueType *out_type) {
-    if (!ctx || !ctx->env || !v) return false;
-    if (v == JSVM_SENTINEL_UNDEF) { *out_type = JSVM_UNDEFINED; return true; }
+    if (!ctx || !ctx->env) return false;
+    if (!v || v == JSVM_SENTINEL_UNDEF) { *out_type = JSVM_UNDEFINED; return true; }
     if (v == JSVM_SENTINEL_NULL) { *out_type = JSVM_NULL; return true; }
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = unwrap(ctx, v, &jv) && OH_JSVM_Typeof(ctx->env, jv, out_type) == JSVM_OK;
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
@@ -847,38 +1023,38 @@ bool jsvm_is_object(JsvmContext *ctx, JsvmValue v) {
 bool jsvm_is_array(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsArray(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_is_function(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) {
         JSVM_ValueType t = JSVM_UNDEFINED;
         if (OH_JSVM_Typeof(ctx->env, jv, &t) == JSVM_OK && t == JSVM_FUNCTION) res = true;
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_is_constructor(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) {
         (void)OH_JSVM_IsConstructor(ctx->env, jv, &res);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -887,7 +1063,7 @@ bool jsvm_is_constructor(JsvmContext *ctx, JsvmValue v) {
 bool jsvm_to_bool(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || v == NULL || v == JSVM_SENTINEL_UNDEF || v == JSVM_SENTINEL_NULL) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) {
@@ -898,14 +1074,14 @@ bool jsvm_to_bool(JsvmContext *ctx, JsvmValue v) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_to_int32(JsvmContext *ctx, JsvmValue v, int32_t *out) {
     if (!ctx || !ctx->env || !out || v == NULL) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = false;
     if (unwrap(ctx, v, &jv)) {
@@ -916,14 +1092,14 @@ bool jsvm_to_int32(JsvmContext *ctx, JsvmValue v, int32_t *out) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_to_float64(JsvmContext *ctx, JsvmValue v, double *out) {
     if (!ctx || !ctx->env || !out || v == NULL) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = false;
     if (unwrap(ctx, v, &jv)) {
@@ -934,14 +1110,14 @@ bool jsvm_to_float64(JsvmContext *ctx, JsvmValue v, double *out) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_to_float64_or_throw(JsvmContext *ctx, JsvmValue v, double *out) {
     if (!ctx || !ctx->env || !out || v == NULL) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = false;
     if (unwrap(ctx, v, &jv)) {
@@ -963,30 +1139,30 @@ bool jsvm_to_float64_or_throw(JsvmContext *ctx, JsvmValue v, double *out) {
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 char *jsvm_value_to_utf8_n(JsvmContext *ctx, JsvmValue v, size_t *out_len) {
     if (out_len) *out_len = 0;
-    if (!ctx || !ctx->env || !v) return NULL;
+    if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     char *res = NULL;
     if (unwrap(ctx, v, &jv)) {
         res = jsvm_val_to_utf8_raw(ctx, jv, out_len);
         if (!res) clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 uint16_t *jsvm_value_to_utf16_n(JsvmContext *ctx, JsvmValue v, size_t *out_len) {
     if (out_len) *out_len = 0;
-    if (!ctx || !ctx->env || !v) return NULL;
+    if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     uint16_t *res = NULL;
     if (unwrap(ctx, v, &jv)) {
@@ -1013,7 +1189,7 @@ uint16_t *jsvm_value_to_utf16_n(JsvmContext *ctx, JsvmValue v, size_t *out_len) 
         }
         if (!res) clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -1021,7 +1197,7 @@ char *jsvm_json_stringify(JsvmContext *ctx, JsvmValue v, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!ctx || !ctx->env || !v || v == JSVM_SENTINEL_UNDEF) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     char *res = NULL;
     if (unwrap(ctx, v, &jv)) {
@@ -1046,14 +1222,14 @@ char *jsvm_json_stringify(JsvmContext *ctx, JsvmValue v, size_t *out_len) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_json_parse(JsvmContext *ctx, const char *utf8, size_t len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value js_str = NULL;
     JsvmValue res = NULL;
     if (create_js_string_utf8(ctx->env, utf8, len, &js_str) == JSVM_OK && js_str != NULL) {
@@ -1075,7 +1251,7 @@ JsvmValue jsvm_json_parse(JsvmContext *ctx, const char *utf8, size_t len) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -1084,18 +1260,18 @@ JsvmValue jsvm_json_parse(JsvmContext *ctx, const char *utf8, size_t len) {
 JsvmValue jsvm_get_global(JsvmContext *ctx) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value g = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_GetGlobal(ctx->env, &g) == JSVM_OK && g) res = wrap(ctx, g);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_get_property(JsvmContext *ctx, JsvmValue obj, const char *key) {
     if (!ctx || !ctx->env || !obj || !key || obj == JSVM_SENTINEL_UNDEF || obj == JSVM_SENTINEL_NULL) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jo = NULL;
     JsvmValue res = NULL;
     if (unwrap(ctx, obj, &jo)) {
@@ -1108,14 +1284,14 @@ JsvmValue jsvm_get_property(JsvmContext *ctx, JsvmValue obj, const char *key) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_set_property(JsvmContext *ctx, JsvmValue obj, const char *key, JsvmValue val) {
     if (!ctx || !ctx->env || !obj || !key || obj == JSVM_SENTINEL_UNDEF || obj == JSVM_SENTINEL_NULL) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL;
     JSVM_Value jv = NULL;
     JSVM_Value jk = NULL;
@@ -1125,14 +1301,14 @@ bool jsvm_set_property(JsvmContext *ctx, JsvmValue obj, const char *key, JsvmVal
         ok = OH_JSVM_SetProperty(ctx->env, jo, jk, jv) == JSVM_OK;
         if (!ok) clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_has_property(JsvmContext *ctx, JsvmValue obj, const char *key) {
     if (!ctx || !ctx->env || !obj || !key || obj == JSVM_SENTINEL_UNDEF || obj == JSVM_SENTINEL_NULL) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL;
     JSVM_Value jk = NULL;
     bool res = false;
@@ -1142,14 +1318,14 @@ bool jsvm_has_property(JsvmContext *ctx, JsvmValue obj, const char *key) {
             res = false;
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_get_index(JsvmContext *ctx, JsvmValue obj, uint32_t index) {
     if (!ctx || !ctx->env || !obj || obj == JSVM_SENTINEL_UNDEF || obj == JSVM_SENTINEL_NULL) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jo = NULL;
     JsvmValue res = NULL;
     if (unwrap(ctx, obj, &jo)) {
@@ -1160,14 +1336,14 @@ JsvmValue jsvm_get_index(JsvmContext *ctx, JsvmValue obj, uint32_t index) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_set_index(JsvmContext *ctx, JsvmValue obj, uint32_t index, JsvmValue val) {
     if (!ctx || !ctx->env || !obj || obj == JSVM_SENTINEL_UNDEF || obj == JSVM_SENTINEL_NULL) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL;
     JSVM_Value jv = NULL;
     bool ok = false;
@@ -1175,14 +1351,14 @@ bool jsvm_set_index(JsvmContext *ctx, JsvmValue obj, uint32_t index, JsvmValue v
         ok = OH_JSVM_SetElement(ctx->env, jo, index, jv) == JSVM_OK;
         if (!ok) clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_get_length(JsvmContext *ctx, JsvmValue obj, uint32_t *out_len) {
     if (!ctx || !ctx->env || !out_len || is_sentinel(obj)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL;
     bool ok = false;
     if (unwrap(ctx, obj, &jo)) {
@@ -1210,14 +1386,14 @@ bool jsvm_get_length(JsvmContext *ctx, JsvmValue obj, uint32_t *out_len) {
             if (!ok) clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_set_length(JsvmContext *ctx, JsvmValue obj, uint32_t length) {
     if (!ctx || !ctx->env || is_sentinel(obj)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL;
     bool ok = false;
     if (unwrap(ctx, obj, &jo)) {
@@ -1229,14 +1405,14 @@ bool jsvm_set_length(JsvmContext *ctx, JsvmValue obj, uint32_t length) {
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_define_data_property(JsvmContext *ctx, JsvmValue obj, const char *key, JsvmValue val, bool writable) {
     if (!ctx || !ctx->env || !key || is_sentinel(obj)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL;
     JSVM_Value jv = NULL;
     bool ok = false;
@@ -1252,7 +1428,7 @@ bool jsvm_define_data_property(JsvmContext *ctx, JsvmValue obj, const char *key,
             if (!ok) clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
@@ -1260,35 +1436,35 @@ bool jsvm_strict_equal(JsvmContext *ctx, JsvmValue a, JsvmValue b) {
     if (!ctx || !ctx->env || !a || !b) return false;
     if (is_sentinel(a) || is_sentinel(b)) return a == b;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value ja = NULL;
     JSVM_Value jb = NULL;
     bool eq = false;
     if (unwrap(ctx, a, &ja) && unwrap(ctx, b, &jb)) {
         (void)OH_JSVM_StrictEquals(ctx->env, ja, jb, &eq);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return eq;
 }
 
 JsvmValue jsvm_new_symbol(JsvmContext *ctx, const char *desc, size_t desc_len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value js_desc = NULL;
     JsvmValue res = NULL;
     if (create_js_string_utf8(ctx->env, desc, desc_len, &js_desc) == JSVM_OK) {
         JSVM_Value sym = NULL;
         if (OH_JSVM_CreateSymbol(ctx->env, js_desc, &sym) == JSVM_OK) res = wrap(ctx, sym);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_symbol_for(JsvmContext *ctx, const char *key, size_t key_len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jk = NULL;
     JsvmValue res = NULL;
     if (create_js_string_utf8(ctx->env, key, key_len, &jk) == JSVM_OK) {
@@ -1307,7 +1483,7 @@ JsvmValue jsvm_symbol_for(JsvmContext *ctx, const char *key, size_t key_len) {
         if (st == JSVM_OK && sym) res = wrap(ctx, sym);
         else clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -1316,13 +1492,13 @@ JsvmValue jsvm_call(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, cons
     if (out_err_len) *out_err_len = 0;
     if (!ctx || !ctx->env || is_sentinel(fn_val)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
 
     JSVM_Value jfn = NULL;
     JSVM_Value jthis = NULL;
     JsvmValue res = NULL;
     if (!unwrap(ctx, fn_val, &jfn) || !unwrap(ctx, this_val, &jthis)) {
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return NULL;
     }
 
@@ -1331,7 +1507,7 @@ JsvmValue jsvm_call(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, cons
     if (argc > 16) {
         jargs = (JSVM_Value *)malloc(argc * sizeof(JSVM_Value));
         if (!jargs) {
-            (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+            jsvm_close_scope(ctx, hs);
             return NULL;
         }
     }
@@ -1356,7 +1532,7 @@ JsvmValue jsvm_call(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, cons
         }
     }
     if (jargs != stack_args) free(jargs);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -1365,18 +1541,18 @@ JsvmValue jsvm_call(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, cons
 bool jsvm_is_date(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsDate(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_date_to_ms(JsvmContext *ctx, JsvmValue v, int64_t *out) {
     if (!ctx || !ctx->env || !out || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = false;
     if (unwrap(ctx, v, &jv)) {
@@ -1386,18 +1562,18 @@ bool jsvm_date_to_ms(JsvmContext *ctx, JsvmValue v, int64_t *out) {
             ok = true;
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 JsvmValue jsvm_new_date(JsvmContext *ctx, int64_t ms) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateDate(ctx->env, (double)ms, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -1409,101 +1585,101 @@ bool jsvm_is_bigint(JsvmContext *ctx, JsvmValue v) {
 JsvmValue jsvm_new_bigint_i64(JsvmContext *ctx, int64_t v) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateBigintInt64(ctx->env, v, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_bigint_u64(JsvmContext *ctx, uint64_t v) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateBigintUint64(ctx->env, v, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_bigint_to_i64(JsvmContext *ctx, JsvmValue v, int64_t *out) {
     if (!ctx || !ctx->env || !out || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = false;
     if (unwrap(ctx, v, &jv)) {
         bool lossless = false;
         if (OH_JSVM_GetValueBigintInt64(ctx->env, jv, out, &lossless) == JSVM_OK && lossless) ok = true;
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_bigint_to_u64(JsvmContext *ctx, JsvmValue v, uint64_t *out) {
     if (!ctx || !ctx->env || !out || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = false;
     if (unwrap(ctx, v, &jv)) {
         bool lossless = false;
         if (OH_JSVM_GetValueBigintUint64(ctx->env, jv, out, &lossless) == JSVM_OK && lossless) ok = true;
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_is_map(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsMap(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_is_set(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsSet(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_map(JsvmContext *ctx) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateMap(ctx->env, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_set(JsvmContext *ctx) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_CreateSet(ctx->env, &jv) == JSVM_OK) res = wrap(ctx, jv);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_map_set(JsvmContext *ctx, JsvmValue map, JsvmValue key, JsvmValue val) {
     if (!ctx || !ctx->env || is_sentinel(map)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jm = NULL;
     JSVM_Value jk = NULL;
     JSVM_Value jv = NULL;
@@ -1520,14 +1696,14 @@ bool jsvm_map_set(JsvmContext *ctx, JsvmValue map, JsvmValue key, JsvmValue val)
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_set_add(JsvmContext *ctx, JsvmValue set, JsvmValue val) {
     if (!ctx || !ctx->env || is_sentinel(set)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value js = NULL;
     JSVM_Value jv = NULL;
     bool ok = false;
@@ -1542,14 +1718,14 @@ bool jsvm_set_add(JsvmContext *ctx, JsvmValue set, JsvmValue val) {
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 static size_t collection_size(JsvmContext *ctx, JsvmValue v, bool want_map) {
     if (!ctx || !ctx->env || is_sentinel(v)) return 0;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return 0;
+    if (!jsvm_open_scope(ctx, &hs)) return 0;
     JSVM_Value jv = NULL;
     size_t out = 0;
     if (unwrap(ctx, v, &jv)) {
@@ -1566,7 +1742,7 @@ static size_t collection_size(JsvmContext *ctx, JsvmValue v, bool want_map) {
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -1577,7 +1753,7 @@ char *jsvm_map_to_json(JsvmContext *ctx, JsvmValue map, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!ctx || !ctx->env || is_sentinel(map)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jm = NULL;
     char *res = NULL;
     if (unwrap(ctx, map, &jm)) {
@@ -1620,7 +1796,7 @@ char *jsvm_map_to_json(JsvmContext *ctx, JsvmValue map, size_t *out_len) {
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -1628,7 +1804,7 @@ char *jsvm_set_to_json(JsvmContext *ctx, JsvmValue set, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!ctx || !ctx->env || is_sentinel(set)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value js = NULL;
     char *res = NULL;
     if (unwrap(ctx, set, &js)) {
@@ -1671,7 +1847,7 @@ char *jsvm_set_to_json(JsvmContext *ctx, JsvmValue set, size_t *out_len) {
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -1679,7 +1855,7 @@ JsvmValue jsvm_new_map_from_json(JsvmContext *ctx, const char *json, size_t len)
     JsvmValue parsed = jsvm_json_parse(ctx, json, len);
     if (!parsed) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) {
+    if (!jsvm_open_scope(ctx, &hs)) {
         jsvm_free_value(ctx, parsed);
         return NULL;
     }
@@ -1709,7 +1885,7 @@ JsvmValue jsvm_new_map_from_json(JsvmContext *ctx, const char *json, size_t len)
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     jsvm_free_value(ctx, parsed);
     return out;
 }
@@ -1718,7 +1894,7 @@ JsvmValue jsvm_new_set_from_json(JsvmContext *ctx, const char *json, size_t len)
     JsvmValue parsed = jsvm_json_parse(ctx, json, len);
     if (!parsed) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) {
+    if (!jsvm_open_scope(ctx, &hs)) {
         jsvm_free_value(ctx, parsed);
         return NULL;
     }
@@ -1744,7 +1920,7 @@ JsvmValue jsvm_new_set_from_json(JsvmContext *ctx, const char *json, size_t len)
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     jsvm_free_value(ctx, parsed);
     return out;
 }
@@ -1752,7 +1928,7 @@ JsvmValue jsvm_new_set_from_json(JsvmContext *ctx, const char *json, size_t len)
 bool jsvm_map_foreach(JsvmContext *ctx, JsvmValue map, void *cb_ctx, JsvmMapForEachFn cb) {
     if (!ctx || !ctx->env || !cb || is_sentinel(map) || !ctx->ref_map_entries) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jm = NULL;
     bool ok = false;
     if (unwrap(ctx, map, &jm)) {
@@ -1792,14 +1968,14 @@ bool jsvm_map_foreach(JsvmContext *ctx, JsvmValue map, void *cb_ctx, JsvmMapForE
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 bool jsvm_set_foreach(JsvmContext *ctx, JsvmValue set, void *cb_ctx, JsvmSetForEachFn cb) {
     if (!ctx || !ctx->env || !cb || is_sentinel(set) || !ctx->ref_set_values) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value js = NULL;
     bool ok = false;
     if (unwrap(ctx, set, &js)) {
@@ -1834,7 +2010,7 @@ bool jsvm_set_foreach(JsvmContext *ctx, JsvmValue set, void *cb_ctx, JsvmSetForE
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
@@ -1843,40 +2019,40 @@ bool jsvm_set_foreach(JsvmContext *ctx, JsvmValue set, void *cb_ctx, JsvmSetForE
 bool jsvm_is_array_buffer(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsArraybuffer(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_is_typed_array(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsTypedarray(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_is_data_view(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsDataview(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_array_buffer_copy(JsvmContext *ctx, const uint8_t *bytes, size_t len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     void *data = NULL;
     JSVM_Value ab = NULL;
     JsvmValue res = NULL;
@@ -1886,14 +2062,9 @@ JsvmValue jsvm_new_array_buffer_copy(JsvmContext *ctx, const uint8_t *bytes, siz
     } else {
         clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
-
-typedef void (*JsvmFinalizeAbFn)(JSVM_Env env, void *data, void *hint, bool copied);
-typedef JSVM_Status (*CreateAbExternalFn)(JSVM_Env env, void *externalData, size_t byteLength,
-                                          JsvmFinalizeAbFn finalizeCb, void *finalizeHint,
-                                          bool *copied, JSVM_Value *result);
 
 static void external_ab_finalize(JSVM_Env env, void *data, void *hint, bool copied) {
     (void)env;
@@ -1910,16 +2081,12 @@ JsvmValue jsvm_new_array_buffer_no_copy(JsvmContext *ctx, uint8_t *bytes, size_t
         if (deleter) deleter(user_data);
         return NULL;
     }
-    static CreateAbExternalFn ext_ab_fn = NULL;
-    static bool ext_ab_resolved = false;
-    if (!ext_ab_resolved) {
-        ext_ab_fn = (CreateAbExternalFn)dlsym(RTLD_DEFAULT, "OH_JSVM_CreateArrayBufferFromExternalMemory");
-        ext_ab_resolved = true;
-    }
+    pthread_once(&g_ext_ab_once, resolve_ext_ab_fn);
+    CreateAbExternalFn ext_ab_fn = g_ext_ab_fn;
 
     if (ext_ab_fn && (((uintptr_t)bytes & 7u) == 0 || len == 0)) {
         JSVM_HandleScope hs = NULL;
-        if (OH_JSVM_OpenHandleScope(ctx->env, &hs) == JSVM_OK) {
+        if (jsvm_open_scope(ctx, &hs)) {
             JsvmBufferBox *box = (JsvmBufferBox *)calloc(1, sizeof(JsvmBufferBox));
             if (box) {
                 box->deleter = deleter;
@@ -1932,7 +2099,7 @@ JsvmValue jsvm_new_array_buffer_no_copy(JsvmContext *ctx, uint8_t *bytes, size_t
                         /* Reject copy fallbacks so zero-copy ownership and host/JS shared visibility hold strictly. */
                         box->deleter = NULL;
                         clear_pending_js_exception(ctx);
-                        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+                        jsvm_close_scope(ctx, hs);
                         if (deleter) deleter(user_data);
                         return NULL;
                     }
@@ -1941,17 +2108,17 @@ JsvmValue jsvm_new_array_buffer_no_copy(JsvmContext *ctx, uint8_t *bytes, size_t
                         /* Disarm box deleter and fire it once now so wrap failure releases host ownership immediately without double free on later GC. */
                         box->deleter = NULL;
                         clear_pending_js_exception(ctx);
-                        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+                        jsvm_close_scope(ctx, hs);
                         if (deleter) deleter(user_data);
                         return NULL;
                     }
-                    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+                    jsvm_close_scope(ctx, hs);
                     return res;
                 }
                 clear_pending_js_exception(ctx);
                 free(box);
             }
-            (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+            jsvm_close_scope(ctx, hs);
         }
     }
 
@@ -1963,7 +2130,7 @@ uint8_t *jsvm_array_buffer_data(JsvmContext *ctx, JsvmValue ab, size_t *out_len)
     if (out_len) *out_len = 0;
     if (!ctx || !ctx->env || is_sentinel(ab)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jab = NULL;
     uint8_t *res = NULL;
     if (unwrap(ctx, ab, &jab)) {
@@ -1980,14 +2147,14 @@ uint8_t *jsvm_array_buffer_data(JsvmContext *ctx, JsvmValue ab, size_t *out_len)
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_typed_array(JsvmContext *ctx, JsvmValue ab, int kind, size_t byte_offset, size_t length) {
     if (!ctx || !ctx->env || is_sentinel(ab) || kind < 0 || kind > 10) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jab = NULL;
     JsvmValue res = NULL;
     if (unwrap(ctx, ab, &jab)) {
@@ -1998,7 +2165,7 @@ JsvmValue jsvm_new_typed_array(JsvmContext *ctx, JsvmValue ab, int kind, size_t 
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -2025,7 +2192,7 @@ uint8_t *jsvm_typed_array_data(JsvmContext *ctx, JsvmValue ta, size_t *byte_offs
     if (kind) *kind = 0;
     if (!ctx || !ctx->env || is_sentinel(ta)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jta = NULL;
     uint8_t *res = NULL;
     if (unwrap(ctx, ta, &jta)) {
@@ -2051,14 +2218,14 @@ uint8_t *jsvm_typed_array_data(JsvmContext *ctx, JsvmValue ta, size_t *byte_offs
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 JsvmValue jsvm_new_data_view(JsvmContext *ctx, JsvmValue ab, size_t byte_offset, size_t byte_length) {
     if (!ctx || !ctx->env || is_sentinel(ab)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jab = NULL;
     JsvmValue res = NULL;
     if (unwrap(ctx, ab, &jab)) {
@@ -2069,7 +2236,7 @@ JsvmValue jsvm_new_data_view(JsvmContext *ctx, JsvmValue ab, size_t byte_offset,
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -2079,7 +2246,7 @@ uint8_t *jsvm_data_view_data(JsvmContext *ctx, JsvmValue dv, size_t *byte_offset
     if (buffer_byte_length) *buffer_byte_length = 0;
     if (!ctx || !ctx->env || is_sentinel(dv)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jdv = NULL;
     uint8_t *res = NULL;
     if (unwrap(ctx, dv, &jdv)) {
@@ -2108,14 +2275,14 @@ uint8_t *jsvm_data_view_data(JsvmContext *ctx, JsvmValue dv, size_t *byte_offset
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 uint64_t jsvm_object_identity(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return 0;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return 0;
+    if (!jsvm_open_scope(ctx, &hs)) return 0;
     JSVM_Value jv = NULL;
     uint64_t id = 0;
     if (unwrap(ctx, v, &jv)) {
@@ -2153,7 +2320,7 @@ uint64_t jsvm_object_identity(JsvmContext *ctx, JsvmValue v) {
         if (id == 0) id = (uint64_t)(uintptr_t)v;
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return id;
 }
 
@@ -2262,11 +2429,11 @@ static JSVM_Value native_cb_trampoline(JSVM_Env env, JSVM_CallbackInfo info) {
 JsvmValue jsvm_make_function_ex(JsvmContext *ctx, const char *name, JsvmNativeFn fn_ptr, void *user_data, JsvmNativeDataFree free_ud) {
     if (!ctx || !ctx->env || !fn_ptr) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
 
     JsvmNativeCbBox *box = (JsvmNativeCbBox *)calloc(1, sizeof(JsvmNativeCbBox));
     if (!box) {
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return NULL;
     }
     box->ctx = ctx;
@@ -2299,7 +2466,7 @@ JsvmValue jsvm_make_function_ex(JsvmContext *ctx, const char *name, JsvmNativeFn
         free(box);
         clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -2363,7 +2530,7 @@ JsvmValue jsvm_get_property_atom(JsvmContext *ctx, JsvmValue obj, void *atom) {
     JsvmAtomBox *box = (JsvmAtomBox *)atom;
     if (!ctx || !ctx->env || !box || is_sentinel(obj)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jo = NULL, jk = NULL, jv = NULL;
     JsvmValue res = NULL;
     if (unwrap(ctx, obj, &jo) && create_js_string_utf8(ctx->env, box->utf8, box->len, &jk) == JSVM_OK &&
@@ -2372,7 +2539,7 @@ JsvmValue jsvm_get_property_atom(JsvmContext *ctx, JsvmValue obj, void *atom) {
     } else {
         clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -2380,7 +2547,7 @@ bool jsvm_set_property_atom(JsvmContext *ctx, JsvmValue obj, void *atom, JsvmVal
     JsvmAtomBox *box = (JsvmAtomBox *)atom;
     if (!ctx || !ctx->env || !box || is_sentinel(obj)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL, jv = NULL, jk = NULL;
     bool ok = false;
     if (unwrap(ctx, obj, &jo) && unwrap(ctx, val, &jv) &&
@@ -2388,7 +2555,7 @@ bool jsvm_set_property_atom(JsvmContext *ctx, JsvmValue obj, void *atom, JsvmVal
         ok = OH_JSVM_SetProperty(ctx->env, jo, jk, jv) == JSVM_OK;
         if (!ok) clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
@@ -2396,7 +2563,7 @@ bool jsvm_has_property_atom(JsvmContext *ctx, JsvmValue obj, void *atom) {
     JsvmAtomBox *box = (JsvmAtomBox *)atom;
     if (!ctx || !ctx->env || !box || is_sentinel(obj)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jo = NULL, jk = NULL;
     bool res = false;
     if (unwrap(ctx, obj, &jo) && create_js_string_utf8(ctx->env, box->utf8, box->len, &jk) == JSVM_OK) {
@@ -2405,7 +2572,7 @@ bool jsvm_has_property_atom(JsvmContext *ctx, JsvmValue obj, void *atom) {
             res = false;
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -2415,7 +2582,7 @@ JsvmOpResult jsvm_call_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this
     JsvmOpResult out = { NULL, NULL };
     if (!ctx || !ctx->env || !fn_val) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jfn = NULL, jthis = NULL;
     if (unwrap(ctx, fn_val, &jfn) && unwrap(ctx, this_val, &jthis)) {
         JSVM_Value stack_args[16];
@@ -2423,7 +2590,7 @@ JsvmOpResult jsvm_call_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this
         if (argc > 16) {
             jargs = (JSVM_Value *)malloc(argc * sizeof(JSVM_Value));
             if (!jargs) {
-                (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+                jsvm_close_scope(ctx, hs);
                 return out;
             }
         }
@@ -2442,7 +2609,7 @@ JsvmOpResult jsvm_call_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this
         }
         if (jargs != stack_args) free(jargs);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2450,7 +2617,7 @@ JsvmOpResult jsvm_get_property_result(JsvmContext *ctx, JsvmValue obj, const cha
     JsvmOpResult out = { NULL, NULL };
     if (!ctx || !ctx->env || !obj || !key) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL, jv = NULL;
     if (unwrap(ctx, obj, &jo) && create_js_string_utf8(ctx->env, key, strlen(key), &jk) == JSVM_OK) {
         if (OH_JSVM_GetProperty(ctx->env, jo, jk, &jv) == JSVM_OK && jv) {
@@ -2459,7 +2626,7 @@ JsvmOpResult jsvm_get_property_result(JsvmContext *ctx, JsvmValue obj, const cha
             out.exception = take_exception_wrapped(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2467,7 +2634,7 @@ JsvmOpResult jsvm_json_parse_result(JsvmContext *ctx, const char *utf8, size_t l
     JsvmOpResult out = { NULL, NULL };
     if (!ctx || !ctx->env) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value js_str = NULL;
     if (create_js_string_utf8(ctx->env, utf8, len, &js_str) == JSVM_OK) {
         JSVM_Value parsed = NULL;
@@ -2485,15 +2652,15 @@ JsvmOpResult jsvm_json_parse_result(JsvmContext *ctx, const char *utf8, size_t l
         if (st == JSVM_OK && parsed) out.value = wrap(ctx, parsed);
         else out.exception = take_exception_wrapped(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
 JsvmOpResult jsvm_json_stringify_result(JsvmContext *ctx, JsvmValue v) {
     JsvmOpResult out = { NULL, NULL };
-    if (!ctx || !ctx->env || !v) return out;
+    if (!ctx || !ctx->env) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jv = NULL;
     if (unwrap(ctx, v, &jv)) {
         JSVM_Value js_str = NULL;
@@ -2511,15 +2678,15 @@ JsvmOpResult jsvm_json_stringify_result(JsvmContext *ctx, JsvmValue v) {
         if (st == JSVM_OK && js_str) out.value = wrap(ctx, js_str);
         else out.exception = take_exception_wrapped(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
 JsvmOpResult jsvm_value_to_string_result(JsvmContext *ctx, JsvmValue v) {
     JsvmOpResult out = { NULL, NULL };
-    if (!ctx || !ctx->env || !v) return out;
+    if (!ctx || !ctx->env) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jv = NULL;
     if (unwrap(ctx, v, &jv)) {
         JSVM_Value str_val = NULL;
@@ -2529,7 +2696,7 @@ JsvmOpResult jsvm_value_to_string_result(JsvmContext *ctx, JsvmValue v) {
             out.exception = take_exception_wrapped(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2537,9 +2704,9 @@ JsvmOpResult jsvm_value_to_utf16_result(JsvmContext *ctx, JsvmValue v, uint16_t 
     JsvmOpResult out = { NULL, NULL };
     if (out_units) *out_units = NULL;
     if (out_len) *out_len = 0;
-    if (!ctx || !ctx->env || !v) return out;
+    if (!ctx || !ctx->env) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jv = NULL;
     if (unwrap(ctx, v, &jv)) {
         JSVM_Value str_val = NULL;
@@ -2566,7 +2733,7 @@ JsvmOpResult jsvm_value_to_utf16_result(JsvmContext *ctx, JsvmValue v, uint16_t 
             out.exception = take_exception_wrapped(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2574,7 +2741,7 @@ JsvmOpResult jsvm_set_property_result(JsvmContext *ctx, JsvmValue obj, const cha
     JsvmOpResult out = { NULL, NULL };
     if (!ctx || !ctx->env || !obj || !key) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL, jv = NULL;
     if (unwrap(ctx, obj, &jo) && unwrap(ctx, val, &jv) &&
         create_js_string_utf8(ctx->env, key, strlen(key), &jk) == JSVM_OK) {
@@ -2584,7 +2751,7 @@ JsvmOpResult jsvm_set_property_result(JsvmContext *ctx, JsvmValue obj, const cha
             out.exception = take_exception_wrapped(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2592,7 +2759,7 @@ JsvmOpResult jsvm_construct(JsvmContext *ctx, JsvmValue ctor, const JsvmValue *a
     JsvmOpResult out = { NULL, NULL };
     if (!ctx || !ctx->env || !ctor) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jctor = NULL;
     if (unwrap(ctx, ctor, &jctor)) {
         JSVM_Value stack_args[16];
@@ -2600,7 +2767,7 @@ JsvmOpResult jsvm_construct(JsvmContext *ctx, JsvmValue ctor, const JsvmValue *a
         if (argc > 16) {
             jargs = (JSVM_Value *)malloc(argc * sizeof(JSVM_Value));
             if (!jargs) {
-                (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+                jsvm_close_scope(ctx, hs);
                 return out;
             }
         }
@@ -2619,7 +2786,7 @@ JsvmOpResult jsvm_construct(JsvmContext *ctx, JsvmValue ctor, const JsvmValue *a
         }
         if (jargs != stack_args) free(jargs);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2627,7 +2794,7 @@ JsvmBoolOpResult jsvm_has_in(JsvmContext *ctx, JsvmValue obj, const char *key) {
     JsvmBoolOpResult out = { false, NULL };
     if (!ctx || !ctx->env || !obj || !key) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL;
     if (unwrap(ctx, obj, &jo) && create_js_string_utf8(ctx->env, key, strlen(key), &jk) == JSVM_OK) {
         bool res = false;
@@ -2637,7 +2804,7 @@ JsvmBoolOpResult jsvm_has_in(JsvmContext *ctx, JsvmValue obj, const char *key) {
             out.exception = take_exception_wrapped(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2645,7 +2812,7 @@ JsvmBoolOpResult jsvm_delete_property(JsvmContext *ctx, JsvmValue obj, const cha
     JsvmBoolOpResult out = { false, NULL };
     if (!ctx || !ctx->env || !obj || !key) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL;
     if (unwrap(ctx, obj, &jo) && create_js_string_utf8(ctx->env, key, strlen(key), &jk) == JSVM_OK) {
         bool res = false;
@@ -2655,7 +2822,7 @@ JsvmBoolOpResult jsvm_delete_property(JsvmContext *ctx, JsvmValue obj, const cha
             out.exception = take_exception_wrapped(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2663,7 +2830,7 @@ JsvmOpResult jsvm_own_keys(JsvmContext *ctx, JsvmValue obj) {
     JsvmOpResult out = { NULL, NULL };
     if (!ctx || !ctx->env || !obj) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL;
     if (unwrap(ctx, obj, &jo)) {
         JSVM_Value arr = NULL;
@@ -2683,7 +2850,7 @@ JsvmOpResult jsvm_own_keys(JsvmContext *ctx, JsvmValue obj) {
         if (st == JSVM_OK && arr) out.value = wrap(ctx, arr);
         else out.exception = take_exception_wrapped(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2691,7 +2858,7 @@ JsvmBoolOpResult jsvm_instance_of(JsvmContext *ctx, JsvmValue value, JsvmValue c
     JsvmBoolOpResult out = { false, NULL };
     if (!ctx || !ctx->env) return out;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
+    if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jv = NULL, jc = NULL;
     if (unwrap(ctx, value, &jv) && unwrap(ctx, ctor, &jc)) {
         bool res = false;
@@ -2701,7 +2868,7 @@ JsvmBoolOpResult jsvm_instance_of(JsvmContext *ctx, JsvmValue value, JsvmValue c
             out.exception = take_exception_wrapped(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -2710,7 +2877,7 @@ JsvmBoolOpResult jsvm_instance_of(JsvmContext *ctx, JsvmValue value, JsvmValue c
 JsvmValue jsvm_new_error(JsvmContext *ctx, int kind, const char *msg, size_t msg_len) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
 
     JSVM_Value jmsg = NULL;
     JsvmValue res = NULL;
@@ -2753,18 +2920,18 @@ JsvmValue jsvm_new_error(JsvmContext *ctx, int kind, const char *msg, size_t msg
         if (jerr) res = wrap(ctx, jerr);
         else clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_is_error(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsError(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -2854,12 +3021,12 @@ static void promise_set_state(JsvmContext *ctx, uint64_t key, int state, JsvmVal
 bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *out_resolve, JsvmValue *out_reject) {
     if (!ctx || !ctx->env || !out_promise || !out_resolve || !out_reject) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
 
     JSVM_Deferred deferred = NULL;
     JSVM_Value jpromise = NULL;
     if (OH_JSVM_CreatePromise(ctx->env, &deferred, &jpromise) != JSVM_OK || !deferred || !jpromise) {
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return false;
     }
 
@@ -2868,7 +3035,7 @@ bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *ou
     if (!box || !pair) {
         free(box);
         free(pair);
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return false;
     }
     box->deferred = deferred;
@@ -2885,20 +3052,20 @@ bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *ou
         free(box);
         free(pair);
         clear_pending_js_exception(ctx);
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return false;
     }
     if (OH_JSVM_AddFinalizer(ctx->env, jres_fn, pair, deferred_pair_finalize, NULL, NULL) != JSVM_OK) {
         free(box);
         free(pair);
         clear_pending_js_exception(ctx);
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return false;
     }
     pair->refs = 1;
     if (OH_JSVM_AddFinalizer(ctx->env, jrej_fn, pair, deferred_pair_finalize, NULL, NULL) != JSVM_OK) {
         clear_pending_js_exception(ctx);
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return false;
     }
     pair->refs = 2;
@@ -2906,7 +3073,7 @@ bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *ou
     JsvmValue wp = wrap(ctx, jpromise);
     JsvmValue wr = wrap(ctx, jres_fn);
     JsvmValue wj = wrap(ctx, jrej_fn);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     if (!wp || !wr || !wj) {
         jsvm_free_value(ctx, wp);
         jsvm_free_value(ctx, wr);
@@ -2926,11 +3093,11 @@ bool jsvm_promise_create(JsvmContext *ctx, JsvmValue *out_promise, JsvmValue *ou
 bool jsvm_is_promise(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool res = false;
     if (unwrap(ctx, v, &jv)) (void)OH_JSVM_IsPromise(ctx->env, jv, &res);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -2999,7 +3166,7 @@ void jsvm_promise_note_settled(JsvmContext *ctx, JsvmValue promise, int state, J
     }
 
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) {
+    if (!jsvm_open_scope(ctx, &hs)) {
         promise_set_state(ctx, key, 1, result, false);
         return;
     }
@@ -3050,7 +3217,7 @@ void jsvm_promise_note_settled(JsvmContext *ctx, JsvmValue promise, int state, J
         clear_pending_js_exception(ctx);
         promise_set_state(ctx, key, 1, result, false);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
 }
 
 void jsvm_promise_forget(JsvmContext *ctx, JsvmValue promise) {
@@ -3106,10 +3273,10 @@ static void external_finalize(JSVM_Env env, void *finalizeData, void *finalizeHi
 JsvmValue jsvm_new_external(JsvmContext *ctx, void *ptr, JsvmFinalizeFn fin) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JsvmExtBox *box = (JsvmExtBox *)calloc(1, sizeof(JsvmExtBox));
     if (!box) {
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return NULL;
     }
     box->ptr = ptr;
@@ -3125,14 +3292,14 @@ JsvmValue jsvm_new_external(JsvmContext *ctx, void *ptr, JsvmFinalizeFn fin) {
     } else {
         free(box);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 void *jsvm_get_external(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     void *ptr = NULL;
     if (unwrap(ctx, v, &jv)) {
@@ -3145,7 +3312,7 @@ void *jsvm_get_external(JsvmContext *ctx, JsvmValue v) {
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ptr;
 }
 
@@ -3171,7 +3338,7 @@ static void weak_cb_finalize(JSVM_Env env, void *finalizeData, void *finalizeHin
 bool jsvm_weak_attach_finalizer(JsvmContext *ctx, JsvmValue target, void *user_data, JsvmFinalizeFn fin) {
     if (!ctx || !ctx->env || !fin || is_sentinel(target)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool ok = false;
     if (unwrap(ctx, target, &jv)) {
@@ -3190,14 +3357,14 @@ bool jsvm_weak_attach_finalizer(JsvmContext *ctx, JsvmValue target, void *user_d
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return ok;
 }
 
 JsvmValue jsvm_new_proxy(JsvmContext *ctx, JsvmValue target, JsvmValue handler) {
     if (!ctx || !ctx->env || !ctx->ref_proxy_ctor) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jtarget = NULL, jhandler = NULL, proxy_ctor = NULL, jproxy = NULL;
     JsvmValue res = NULL;
     if (unwrap(ctx, target, &jtarget) && unwrap(ctx, handler, &jhandler) &&
@@ -3209,7 +3376,7 @@ JsvmValue jsvm_new_proxy(JsvmContext *ctx, JsvmValue target, JsvmValue handler) 
             clear_pending_js_exception(ctx);
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -3221,7 +3388,7 @@ typedef struct JsvmWeakRefBox {
 void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_data, JsvmFinalizeFn on_finalize) {
     if (!ctx || !ctx->env || is_sentinel(target)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmWeakRefBox *out = NULL;
     if (unwrap(ctx, target, &jv)) {
@@ -3241,7 +3408,7 @@ void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_dat
             }
         }
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return out;
 }
 
@@ -3249,13 +3416,13 @@ JsvmValue jsvm_weak_ref_get_live(JsvmContext *ctx, void *weak_ref) {
     JsvmWeakRefBox *box = (JsvmWeakRefBox *)weak_ref;
     if (!ctx || !ctx->env || ctx->tearing_down || !box || !box->weak_ref) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_GetReferenceValue(ctx->env, box->weak_ref, &jv) == JSVM_OK && jv != NULL) {
         res = &box->borrowed_slot;
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
@@ -3263,7 +3430,10 @@ void jsvm_weak_ref_release(JsvmContext *ctx, void *weak_ref) {
     JsvmWeakRefBox *box = (JsvmWeakRefBox *)weak_ref;
     if (!box) return;
     if (ctx && ctx->env && !ctx->tearing_down && box->weak_ref) {
-        (void)OH_JSVM_DeleteReference(ctx->env, box->weak_ref);
+        if (jsvm_enter_scope_only(ctx)) {
+            (void)OH_JSVM_DeleteReference(ctx->env, box->weak_ref);
+            jsvm_leave_scope_only(ctx);
+        }
     }
     free(box);
 }
@@ -3275,26 +3445,27 @@ struct JsvmRootIdentity {
 };
 
 JsvmRootIdentity *jsvm_root_identity_create(JsvmContext *ctx, JsvmValue v) {
-    if (!ctx || !ctx->env || !v) return NULL;
+    if (!ctx || !ctx->env) return NULL;
+    JsvmValue normalized = v ? v : JSVM_SENTINEL_UNDEF;
     JsvmRootIdentity *id = (JsvmRootIdentity *)calloc(1, sizeof(JsvmRootIdentity));
     if (!id) return NULL;
-    if (!is_sentinel(v)) {
+    if (!is_sentinel(normalized)) {
         JSVM_HandleScope hs = NULL;
-        if (OH_JSVM_OpenHandleScope(ctx->env, &hs) == JSVM_OK) {
+        if (jsvm_open_scope(ctx, &hs)) {
             JSVM_Value jv = NULL;
             JSVM_ValueType vt = JSVM_UNDEFINED;
-            if (unwrap(ctx, v, &jv) &&
+            if (unwrap(ctx, normalized, &jv) &&
                 OH_JSVM_Typeof(ctx->env, jv, &vt) == JSVM_OK &&
                 (vt == JSVM_OBJECT || vt == JSVM_FUNCTION) &&
                 OH_JSVM_CreateReference(ctx->env, jv, 0, &id->weak_ref) == JSVM_OK &&
                 id->weak_ref) {
                 id->is_weak = true;
             }
-            (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+            jsvm_close_scope(ctx, hs);
         }
     }
     if (!id->is_weak) {
-        id->strong = jsvm_dup(ctx, v);
+        id->strong = jsvm_dup(ctx, normalized);
         if (!id->strong) {
             free(id);
             return NULL;
@@ -3308,7 +3479,7 @@ JsvmValue jsvm_root_protect(JsvmContext *ctx, JsvmRootIdentity *id) {
     if (id->is_weak) {
         if (!id->weak_ref) return NULL;
         JSVM_HandleScope hs = NULL;
-        if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+        if (!jsvm_open_scope(ctx, &hs)) return NULL;
         JSVM_Value jv = NULL;
         JsvmValue res = NULL;
         if (OH_JSVM_GetReferenceValue(ctx->env, id->weak_ref, &jv) == JSVM_OK && jv != NULL) {
@@ -3318,7 +3489,7 @@ JsvmValue jsvm_root_protect(JsvmContext *ctx, JsvmRootIdentity *id) {
             }
         }
         clear_pending_js_exception(ctx);
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return res;
     }
     return id->strong ? jsvm_dup(ctx, id->strong) : NULL;
@@ -3328,7 +3499,10 @@ void jsvm_root_identity_free(JsvmContext *ctx, JsvmRootIdentity *id) {
     if (!id) return;
     if (id->is_weak) {
         if (ctx && ctx->env && !ctx->tearing_down && id->weak_ref) {
-            (void)OH_JSVM_DeleteReference(ctx->env, id->weak_ref);
+            if (jsvm_enter_scope_only(ctx)) {
+                (void)OH_JSVM_DeleteReference(ctx->env, id->weak_ref);
+                jsvm_leave_scope_only(ctx);
+            }
         }
     } else if (id->strong) {
         jsvm_free_value(ctx, id->strong);
@@ -3364,10 +3538,10 @@ static JSVM_Value nh_call_trampoline(JSVM_Env env, JSVM_CallbackInfo info) {
 JsvmValue jsvm_native_handle_create(JsvmContext *ctx, void *handle_data, JsvmNativeFn call_fn, JsvmFinalizeFn fin) {
     if (!ctx || !ctx->env) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JsvmNhBox *box = (JsvmNhBox *)calloc(1, sizeof(JsvmNhBox));
     if (!box) {
-        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+        jsvm_close_scope(ctx, hs);
         return NULL;
     }
     box->ctx = ctx;
@@ -3398,14 +3572,14 @@ JsvmValue jsvm_native_handle_create(JsvmContext *ctx, void *handle_data, JsvmNat
         free(box);
         clear_pending_js_exception(ctx);
     }
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 void *jsvm_native_handle_get(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return NULL;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     void *res = NULL;
     if (unwrap(ctx, v, &jv)) {
@@ -3419,21 +3593,21 @@ void *jsvm_native_handle_get(JsvmContext *ctx, JsvmValue v) {
         }
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return res;
 }
 
 bool jsvm_native_handle_is(JsvmContext *ctx, JsvmValue v) {
     if (!ctx || !ctx->env || is_sentinel(v)) return false;
     JSVM_HandleScope hs = NULL;
-    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return false;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
     bool match = false;
     if (unwrap(ctx, v, &jv)) {
         (void)OH_JSVM_CheckObjectTypeTag(ctx->env, jv, &NATIVE_HANDLE_TAG, &match);
     }
     clear_pending_js_exception(ctx);
-    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    jsvm_close_scope(ctx, hs);
     return match;
 }
 
