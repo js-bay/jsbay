@@ -25,6 +25,7 @@ namespace {
 constexpr size_t kMaxInboundMessages = 256;
 constexpr size_t kMaxTotalInboundMessages = 512;
 constexpr size_t kMaxOutboundMessages = 256;
+constexpr size_t kMaxTotalOutboundMessages = 512;
 constexpr size_t kDefaultMaxOutboundMessageBytes = 64 << 20;
 constexpr size_t kDefaultMaxOutboundBacklogBytes = 8 << 20;
 constexpr int kContextGroupId = 1;
@@ -112,6 +113,7 @@ struct OutboundState {
     size_t messages = 0;
     bool large_message_in_flight = false;
     uint64_t large_message_seq = 0;
+    size_t large_message_bytes = 0;
 };
 
 class InspectorChannel;
@@ -162,6 +164,8 @@ struct JsbayV8Inspector {
     std::condition_variable outbound_cv;
     std::deque<OutboundMessage> outbound;
     std::unordered_map<uint64_t, OutboundState> outbound_sessions;
+    size_t outbound_total_messages = 0;
+    size_t outbound_total_bytes = 0;
     uint64_t outbound_seq = 0;
     uint64_t terminal_generation = 0;
     bool terminal_pending = false;
@@ -200,15 +204,25 @@ std::optional<ParsedMessage> parseJsonInfo(JsbayV8Inspector *insp, const std::st
     return out;
 }
 
-void discardOutboundSession(JsbayV8Inspector *insp, uint64_t session_id) {
-    std::lock_guard<std::mutex> lock(insp->outbound_mu);
+void discardOutboundSessionLocked(JsbayV8Inspector *insp, uint64_t session_id) {
     auto st = insp->outbound_sessions.find(session_id);
     if (st == insp->outbound_sessions.end()) return;
     for (auto it = insp->outbound.begin(); it != insp->outbound.end();) {
-        if (it->session_id == session_id) it = insp->outbound.erase(it);
-        else ++it;
+        if (it->session_id == session_id) {
+            if (insp->outbound_total_messages > 0) insp->outbound_total_messages -= 1;
+            insp->outbound_total_bytes -= std::min(insp->outbound_total_bytes, it->json.size());
+            it = insp->outbound.erase(it);
+        } else {
+            ++it;
+        }
     }
+    insp->outbound_total_bytes -= std::min(insp->outbound_total_bytes, st->second.large_message_bytes);
     insp->outbound_sessions.erase(st);
+}
+
+void discardOutboundSession(JsbayV8Inspector *insp, uint64_t session_id) {
+    std::lock_guard<std::mutex> lock(insp->outbound_mu);
+    discardOutboundSessionLocked(insp, session_id);
 }
 
 std::optional<uint64_t> takeTerminalSession(JsbayV8Inspector *insp) {
@@ -239,14 +253,7 @@ void terminalizeSession(JsbayV8Inspector *insp, uint64_t session_id) {
     {
         std::lock_guard<std::mutex> olock(insp->outbound_mu);
         if (!insp->outbound_open) return;
-        auto st = insp->outbound_sessions.find(session_id);
-        if (st != insp->outbound_sessions.end()) {
-            for (auto it = insp->outbound.begin(); it != insp->outbound.end();) {
-                if (it->session_id == session_id) it = insp->outbound.erase(it);
-                else ++it;
-            }
-            insp->outbound_sessions.erase(st);
-        }
+        discardOutboundSessionLocked(insp, session_id);
         ++insp->terminal_generation;
         insp->terminal_pending = true;
     }
@@ -273,13 +280,15 @@ bool enqueueOutbound(JsbayV8Inspector *insp, uint64_t session_id, std::string js
         if (!insp->outbound_open) return false;
         const size_t max_msg = insp->max_outbound_message_bytes;
         const size_t max_backlog = insp->max_outbound_backlog_bytes;
-        if (json.size() > max_msg) {
+        const size_t max_total_bytes = std::max(max_msg, max_backlog);
+        const size_t total_charge = json.size();
+        if (total_charge > max_msg || total_charge > max_total_bytes || insp->outbound_total_messages >= kMaxTotalOutboundMessages || insp->outbound_total_bytes > max_total_bytes - total_charge) {
             close_session = true;
         }
         if (!close_session) {
             auto &st = insp->outbound_sessions[session_id];
-            const bool is_large = !is_fallback && json.size() > max_backlog;
-            const size_t charged = (is_fallback || is_large) ? 0 : json.size();
+            const bool is_large = !is_fallback && total_charge > max_backlog;
+            const size_t charged = (is_fallback || is_large) ? 0 : total_charge;
             if (st.messages >= kMaxOutboundMessages || charged > max_backlog || st.bytes > max_backlog - charged) {
                 close_session = true;
             } else if (is_large && st.large_message_in_flight) {
@@ -295,6 +304,8 @@ bool enqueueOutbound(JsbayV8Inspector *insp, uint64_t session_id, std::string js
                 insp->outbound.push_back({session_id, std::move(json), response_id, charged, token});
                 st.bytes += charged;
                 st.messages += 1;
+                insp->outbound_total_bytes += total_charge;
+                insp->outbound_total_messages += 1;
                 insp->outbound_cv.notify_one();
                 return true;
             }
@@ -328,17 +339,27 @@ void runOutboundSender(JsbayV8Inspector *insp) {
             }
             msg = std::move(insp->outbound.front());
             insp->outbound.pop_front();
+            if (insp->outbound_total_messages > 0) insp->outbound_total_messages -= 1;
             auto st = insp->outbound_sessions.find(msg.session_id);
             if (st != insp->outbound_sessions.end()) {
                 st->second.bytes -= msg.charged_bytes;
                 st->second.messages -= 1;
+                if (msg.delivery_token != 0 && st->second.large_message_seq == msg.delivery_token) {
+                    st->second.large_message_bytes = msg.json.size();
+                }
             }
         }
+        const size_t emitted_bytes = msg.json.size();
         const bool ok = insp->emit(msg.session_id, msg.json.data(), msg.json.size(), msg.delivery_token, insp->user_data);
-        if (msg.delivery_token != 0 && (!ok || !insp->delivery_observed.load())) {
+        if (msg.delivery_token == 0) {
+            std::lock_guard<std::mutex> lock(insp->outbound_mu);
+            insp->outbound_total_bytes -= std::min(insp->outbound_total_bytes, emitted_bytes);
+        } else if (!ok || !insp->delivery_observed.load()) {
             std::lock_guard<std::mutex> lock(insp->outbound_mu);
             auto st = insp->outbound_sessions.find(msg.session_id);
             if (st != insp->outbound_sessions.end() && st->second.large_message_seq == msg.delivery_token) {
+                insp->outbound_total_bytes -= std::min(insp->outbound_total_bytes, st->second.large_message_bytes);
+                st->second.large_message_bytes = 0;
                 st->second.large_message_in_flight = false;
             }
         }
@@ -929,6 +950,8 @@ extern "C" void v8_inspector_stop(JsbayV8Inspector *insp) {
         insp->outbound_open = false;
         insp->outbound.clear();
         insp->outbound_sessions.clear();
+        insp->outbound_total_messages = 0;
+        insp->outbound_total_bytes = 0;
     }
     insp->outbound_cv.notify_all();
     if (insp->outbound_sender.joinable()) {
@@ -968,6 +991,8 @@ extern "C" void jsbay_v8_inspector_delivery_complete(JsbayV8Inspector *insp, uin
     std::lock_guard<std::mutex> lock(insp->outbound_mu);
     auto st = insp->outbound_sessions.find(session_id);
     if (st != insp->outbound_sessions.end() && st->second.large_message_seq == delivery_token) {
+        insp->outbound_total_bytes -= std::min(insp->outbound_total_bytes, st->second.large_message_bytes);
+        st->second.large_message_bytes = 0;
         st->second.large_message_in_flight = false;
     }
 }

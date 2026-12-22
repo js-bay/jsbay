@@ -1118,3 +1118,105 @@ test "v8 regression: host object setter keeps non-string objects untyped without
     );
     try testing.expectEqual(host_value.tag_string, state.last_tag);
 }
+
+test "v8 regression: inspector outbound queue enforces total byte cap across sessions through delivery" {
+    const v8c = backend.EngineModule(.v8).c_api;
+    const OutProbe = struct {
+        drain_fn: ?*const fn (?*anyopaque) callconv(.c) void = null,
+        drain_data: ?*anyopaque = null,
+        emits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        last_sid: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        last_token: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        closed_sid: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+        fn emit(sid: u64, _: [*]const u8, _: usize, token: u64, ud: ?*anyopaque) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.last_sid.store(sid, .seq_cst);
+            self.last_token.store(token, .seq_cst);
+            _ = self.emits.fetchAdd(1, .seq_cst);
+            return true;
+        }
+        fn close(sid: u64, ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.closed_sid.store(sid, .seq_cst);
+            self.closed.store(true, .seq_cst);
+        }
+        fn enqueue(run: *const fn (?*anyopaque) callconv(.c) void, _: *const fn (?*anyopaque) callconv(.c) void, task_data: ?*anyopaque, ud: ?*anyopaque) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.drain_fn = run;
+            self.drain_data = task_data;
+            return true;
+        }
+        fn parse(json_ptr: [*]const u8, len: usize, sink: v8c.InspectorInfoSink, ud: ?*anyopaque) callconv(.c) bool {
+            const slice = json_ptr[0..len];
+            var info = std.mem.zeroes(v8c.InspectorMessageInfo);
+            if (std.mem.indexOf(u8, slice, "\"id\":1") != null) {
+                info.id = 1;
+                info.flags = 1;
+            }
+            if (std.mem.indexOf(u8, slice, "\"result\"") != null) {
+                info.flags |= 2;
+            }
+            sink(ud, &info);
+            return true;
+        }
+        fn drain(self: *@This()) void {
+            if (self.drain_fn) |f| {
+                const d = self.drain_data;
+                self.drain_fn = null;
+                self.drain_data = null;
+                f(d);
+            }
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+
+    var probe = OutProbe{};
+    const insp = v8c.v8_inspector_start(ctx, id, OutProbe.emit, OutProbe.close, OutProbe.enqueue, &probe, OutProbe.parse, 160, 80) orelse return error.InspectorStartFailed;
+    defer v8c.v8_inspector_stop(insp);
+    v8c.jsbay_v8_inspector_set_delivery_observer(insp, true);
+
+    try testing.expect(v8c.v8_inspector_session_open(insp, 1));
+    try testing.expect(v8c.v8_inspector_session_open(insp, 2));
+    try testing.expect(v8c.v8_inspector_session_open(insp, 3));
+
+    const req = "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\"}}";
+    try testing.expect(v8c.v8_inspector_message(insp, 1, req.ptr, req.len));
+    probe.drain();
+
+    var spins: usize = 0;
+    while (probe.emits.load(.seq_cst) < 1 and spins < 200) : (spins += 1) {
+        @import("../platform/io.zig").sleepMs(5);
+    }
+    try testing.expectEqual(@as(u32, 1), probe.emits.load(.seq_cst));
+    const held_token = probe.last_token.load(.seq_cst);
+    try testing.expect(held_token != 0);
+
+    try testing.expect(v8c.v8_inspector_message(insp, 2, req.ptr, req.len));
+    probe.drain();
+
+    spins = 0;
+    while (!probe.closed.load(.seq_cst) and spins < 200) : (spins += 1) {
+        @import("../platform/io.zig").sleepMs(5);
+    }
+    try testing.expect(probe.closed.load(.seq_cst));
+    try testing.expectEqual(@as(u64, 2), probe.closed_sid.load(.seq_cst));
+
+    v8c.jsbay_v8_inspector_delivery_complete(insp, 1, held_token);
+    probe.closed.store(false, .seq_cst);
+    try testing.expect(v8c.v8_inspector_message(insp, 3, req.ptr, req.len));
+    probe.drain();
+
+    spins = 0;
+    while (probe.emits.load(.seq_cst) < 2 and spins < 200) : (spins += 1) {
+        @import("../platform/io.zig").sleepMs(5);
+    }
+    try testing.expectEqual(@as(u32, 2), probe.emits.load(.seq_cst));
+    try testing.expectEqual(@as(u64, 3), probe.last_sid.load(.seq_cst));
+    try testing.expect(!probe.closed.load(.seq_cst));
+}
