@@ -1133,10 +1133,12 @@ void v8ToHostValue(v8::Isolate *isolate, v8::Local<v8::Value> val, V8HostValue *
         out->number = val->BooleanValue(isolate) ? 1.0 : 0.0;
         return;
     }
-    *str_storage = v8ToStdString(isolate, val);
-    out->tag = 2;
-    out->ptr = str_storage->data();
-    out->len = str_storage->size();
+    if (val->IsString()) {
+        *str_storage = v8ToStdString(isolate, val);
+        out->tag = 2;
+        out->ptr = str_storage->data();
+        out->len = str_storage->size();
+    }
 }
 
 bool hostObjGetByKey(v8::Isolate *isolate, v8::Local<v8::Object> holder, const char *key, size_t key_len, const v8::PropertyCallbackInfo<v8::Value> &info) {
@@ -3028,7 +3030,12 @@ extern "C" bool v8_map_foreach(JsbayV8Context *c, V8Value map, void *cb_ctx, V8M
             v8::Local<v8::Value> k, val;
             if (!flat->Get(ctx, i * 2).ToLocal(&k) || !flat->Get(ctx, i * 2 + 1).ToLocal(&val)) return false;
             V8Value kv = retainLocal(c, k);
+            if (!kv) return false;
             V8Value vv = retainLocal(c, val);
+            if (!vv) {
+                v8_free_value(c, kv);
+                return false;
+            }
             bool keep = cb(c, cb_ctx, kv, vv);
             v8_free_value(c, kv);
             v8_free_value(c, vv);
@@ -3049,6 +3056,7 @@ extern "C" bool v8_set_foreach(JsbayV8Context *c, V8Value set, void *cb_ctx, V8S
         v8::Local<v8::Value> val;
         if (!flat->Get(ctx, i).ToLocal(&val)) return false;
         V8Value vv = retainLocal(c, val);
+        if (!vv) return false;
         bool keep = cb(c, cb_ctx, vv);
         v8_free_value(c, vv);
         if (!keep) break;

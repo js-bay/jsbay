@@ -23,6 +23,7 @@
 namespace {
 
 constexpr size_t kMaxInboundMessages = 256;
+constexpr size_t kMaxTotalInboundMessages = 512;
 constexpr size_t kMaxOutboundMessages = 256;
 constexpr size_t kDefaultMaxOutboundMessageBytes = 64 << 20;
 constexpr size_t kDefaultMaxOutboundBacklogBytes = 8 << 20;
@@ -151,6 +152,8 @@ struct JsbayV8Inspector {
     std::condition_variable pause_cv;
     std::deque<InboundCommand> inbox;
     std::unordered_map<uint64_t, InboundState> inbound_sessions;
+    size_t inbound_total_messages = 0;
+    size_t inbound_total_bytes = 0;
     bool drain_task_queued = false;
     int pause_depth = 0;
     bool quit_pause = false;
@@ -251,6 +254,8 @@ void terminalizeSession(JsbayV8Inspector *insp, uint64_t session_id) {
         std::lock_guard<std::mutex> clock(insp->cmd_mu);
         for (auto it = insp->inbox.begin(); it != insp->inbox.end();) {
             if (it->kind == InboundCommand::Kind::Message && it->session_id == session_id) {
+                if (insp->inbound_total_messages > 0) insp->inbound_total_messages -= 1;
+                insp->inbound_total_bytes -= std::min(insp->inbound_total_bytes, it->json.size());
                 it = insp->inbox.erase(it);
             } else {
                 ++it;
@@ -482,6 +487,8 @@ void runDrainTask(void *raw) {
             cmd = std::move(insp->inbox.front());
             insp->inbox.pop_front();
             if (cmd.kind == InboundCommand::Kind::Message) {
+                if (insp->inbound_total_messages > 0) insp->inbound_total_messages -= 1;
+                insp->inbound_total_bytes -= std::min(insp->inbound_total_bytes, cmd.json.size());
                 auto it = insp->inbound_sessions.find(cmd.session_id);
                 if (it != insp->inbound_sessions.end()) {
                     if (it->second.messages > 0) it->second.messages -= 1;
@@ -499,6 +506,8 @@ void cancelDrainTask(void *raw) {
     std::lock_guard<std::mutex> lock(insp->cmd_mu);
     insp->inbox.clear();
     insp->inbound_sessions.clear();
+    insp->inbound_total_messages = 0;
+    insp->inbound_total_bytes = 0;
     insp->drain_task_queued = false;
 }
 
@@ -550,6 +559,8 @@ public:
                 cmd = std::move(insp_->inbox.front());
                 insp_->inbox.pop_front();
                 if (cmd.kind == InboundCommand::Kind::Message) {
+                    if (insp_->inbound_total_messages > 0) insp_->inbound_total_messages -= 1;
+                    insp_->inbound_total_bytes -= std::min(insp_->inbound_total_bytes, cmd.json.size());
                     auto it = insp_->inbound_sessions.find(cmd.session_id);
                     if (it != insp_->inbound_sessions.end()) {
                         if (it->second.messages > 0) it->second.messages -= 1;
@@ -796,7 +807,8 @@ extern "C" bool v8_inspector_message(JsbayV8Inspector *insp, uint64_t session_id
             if (insp->stopped || insp->closing) return false;
             const size_t max_msg = insp->max_outbound_message_bytes;
             const size_t max_backlog = insp->max_outbound_backlog_bytes;
-            if (len > max_msg) {
+            const size_t max_total_bytes = std::max(max_msg, max_backlog);
+            if (len > max_msg || len > max_total_bytes || insp->inbound_total_messages >= kMaxTotalInboundMessages || insp->inbound_total_bytes > max_total_bytes - len) {
                 close_session = true;
             } else {
                 auto &st = insp->inbound_sessions[session_id];
@@ -815,6 +827,8 @@ extern "C" bool v8_inspector_message(JsbayV8Inspector *insp, uint64_t session_id
                         st.messages += 1;
                         st.bytes += charged;
                         if (is_large) st.large_message_in_flight = true;
+                        insp->inbound_total_messages += 1;
+                        insp->inbound_total_bytes += len;
                     }
                 }
             }
@@ -906,6 +920,8 @@ extern "C" void v8_inspector_stop(JsbayV8Inspector *insp) {
         insp->quit_pause = true;
         insp->inbox.clear();
         insp->inbound_sessions.clear();
+        insp->inbound_total_messages = 0;
+        insp->inbound_total_bytes = 0;
     }
     insp->pause_cv.notify_all();
     {

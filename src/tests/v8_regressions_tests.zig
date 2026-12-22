@@ -1074,12 +1074,47 @@ test "v8 regression: inspector inbound queue closes session on overflow" {
     const bounded = v8c.v8_inspector_start(ctx, id, Probe.emit, Probe.close, Probe.enqueue, &probe, Probe.parse, 64, 32) orelse return error.InspectorStartFailed;
     defer v8c.v8_inspector_stop(bounded);
     try testing.expect(v8c.v8_inspector_session_open(bounded, 88));
+    try testing.expect(v8c.v8_inspector_session_open(bounded, 89));
     try testing.expect(v8c.v8_inspector_message(bounded, 88, msg.ptr, msg.len));
-    try testing.expect(v8c.v8_inspector_message(bounded, 88, msg.ptr, msg.len));
+    // A second session cannot exceed the inspector-wide byte budget even with an empty per-session backlog.
+    try testing.expect(v8c.v8_inspector_message(bounded, 89, msg.ptr, msg.len));
     spins = 0;
     while (!probe.closed.load(.seq_cst) and spins < 200) : (spins += 1) {
         @import("../platform/io.zig").sleepMs(5);
     }
     try testing.expect(probe.closed.load(.seq_cst));
-    try testing.expectEqual(@as(u64, 88), probe.closed_sid.load(.seq_cst));
+    try testing.expectEqual(@as(u64, 89), probe.closed_sid.load(.seq_cst));
+    try testing.expect(!v8c.v8_inspector_message(bounded, 89, msg.ptr, msg.len));
+}
+
+test "v8 regression: host object setter keeps non-string objects untyped without coercion" {
+    const host_object = @import("../value/host_object.zig");
+    const State = struct {
+        last_tag: u32 = 255,
+        fn set(_: i32, ud: ?*anyopaque, _: []const u8, val: host_value.HostValue) ?[*:0]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.last_tag = val.tag;
+            if (val.tag != host_value.tag_string) return "expected string";
+            return null;
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    var state = State{};
+    const ho = host_object.create(id, &state, .{ .set = &State.set }) orelse return error.OutOfMemory;
+    const global = ActiveEngine.getGlobalObject(ctx);
+    defer ActiveEngine.freeValue(ctx, global);
+    ActiveEngine.setPropertyStr(ctx, global, "hoStr", ho);
+    ActiveEngine.freeValue(ctx, ho);
+
+    try helpers.expectEvalEquals(
+        id,
+        "(() => { globalThis.__coerced = false; let r1 = false, r2 = false; try { hoStr.k = {}; } catch (_) { r1 = true; } try { hoStr.k = { toString() { globalThis.__coerced = true; throw new Error('boom'); } }; } catch (_) { r2 = true; } hoStr.k = 'ok'; return JSON.stringify([r1, r2, globalThis.__coerced]); })()",
+        "[true,true,false]",
+    );
+    try testing.expectEqual(host_value.tag_string, state.last_tag);
 }
