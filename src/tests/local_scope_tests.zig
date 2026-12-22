@@ -7,6 +7,7 @@ const engine_thread = @import("../runtime/engine_thread.zig");
 const hyper_value = @import("hyper_value");
 const io = @import("../platform/io.zig");
 const local_scope = @import("../abi/local_scope.zig");
+const runtime_control = @import("../runtime/runtime_control.zig");
 const helpers = @import("test_helpers.zig");
 
 const API_OK: c_int = 0;
@@ -1374,6 +1375,7 @@ const TurnInterruptProbe = struct {
 };
 
 test "c_api: with_turn breaks infinite JS loop on cross-thread interrupt and recovers cleanly after clear" {
+    if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);

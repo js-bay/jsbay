@@ -581,6 +581,39 @@ fn jscTurnTrampoline(
     return m.jsc.JSValueMakeUndefined(ctx_ref);
 }
 
+inline fn isBridgeLocalBackend() bool {
+    return backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend);
+}
+
+const BridgeTurnLaunch = struct {
+    inst: *instance_map.EngineInstance,
+    thread_state: *engine_thread.InstanceThreadState,
+    ctx: ActiveEngine.Context,
+    allocator: std.mem.Allocator,
+    turn_state: *TurnState,
+    callback: LocalScopeCallback,
+    user_data: ?*anyopaque,
+    cb_status: c_int = 4,
+    entered: bool = false,
+};
+
+threadlocal var active_bridge_turn: ?*BridgeTurnLaunch = null;
+
+fn bridgeTurnTrampoline(raw_launch: ?*anyopaque) callconv(.c) c_int {
+    const launch: *BridgeTurnLaunch = if (raw_launch) |p| @ptrCast(@alignCast(p)) else active_bridge_turn orelse return 4;
+    launch.entered = true;
+    launch.cb_status = runTurnScopeFrame(
+        launch.inst,
+        launch.thread_state,
+        launch.ctx,
+        launch.allocator,
+        launch.turn_state,
+        launch.callback,
+        launch.user_data,
+    );
+    return launch.cb_status;
+}
+
 fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
@@ -606,6 +639,20 @@ fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError {
         if (frame.inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
         const picked: m.jsc.JSValueRef = if (inner_exc != null) inner_exc else if (err_obj != null) @ptrCast(err_obj) else return error.OutOfMemory;
         out_exception.* = captureOwnedBackendResult(frame, picked) orelse return error.OutOfMemory;
+        return error.Exception;
+    }
+    if (comptime isBridgeLocalBackend()) {
+        const msg = "Execution interrupted";
+        const err_val: ActiveEngine.Value = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_new_error(frame.ctx, 0, msg.ptr, msg.len)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_new_error(frame.ctx, 0, msg.ptr, msg.len);
+        if (err_val == null) return error.OutOfMemory;
+        if (frame.inst.isTeardownPendingAtomic()) {
+            ActiveEngine.freeValue(frame.ctx, err_val);
+            return error.InstanceNotFound;
+        }
+        out_exception.* = captureOwnedBackendResult(frame, err_val) orelse return error.OutOfMemory;
         return error.Exception;
     }
     return error.Unsupported;
@@ -808,6 +855,30 @@ fn boxJscValue(frame: *LocalFrame, raw_val: ActiveEngine.Value) ?u64 {
     };
 }
 
+fn boxBridgeValue(frame: *LocalFrame, raw_val: ActiveEngine.Value, comptime owned: bool) ?u64 {
+    if (ActiveEngine.isUndefined(frame.ctx, raw_val)) {
+        if (owned) ActiveEngine.freeValue(frame.ctx, raw_val);
+        return hyper_value.VAL_UNDEFINED.raw;
+    }
+    if (ActiveEngine.isNull(frame.ctx, raw_val)) {
+        if (owned) ActiveEngine.freeValue(frame.ctx, raw_val);
+        return hyper_value.VAL_NULL.raw;
+    }
+    if (ActiveEngine.isBool(frame.ctx, raw_val)) {
+        const b = ActiveEngine.toBool(frame.ctx, raw_val) orelse false;
+        if (owned) ActiveEngine.freeValue(frame.ctx, raw_val);
+        return HyperValue.fromBool(b).raw;
+    }
+    if (ActiveEngine.isNumber(frame.ctx, raw_val)) {
+        const f = ActiveEngine.toFloat64(frame.ctx, raw_val) orelse 0;
+        if (owned) ActiveEngine.freeValue(frame.ctx, raw_val);
+        return HyperValue.fromFloat(f).raw;
+    }
+    const type_flags: u8 = if (ActiveEngine.isString(frame.ctx, raw_val)) FLAG_IS_STR else if (ActiveEngine.isObjectVal(frame.ctx, raw_val)) FLAG_IS_OBJ else 0;
+    const flags: u8 = type_flags | (if (owned) FLAG_OWNED else 0);
+    return frame.pushBackendWithFlags(raw_val, flags);
+}
+
 /// Convert an owned backend return value (JSObjectCallAsFunction / JSObjectGetProperty / QJS JSValue) into a Local without unnecessary boxing or JSC Protect.
 inline fn captureOwnedBackendResult(frame: *LocalFrame, raw_val: ActiveEngine.Value) ?u64 {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -815,6 +886,9 @@ inline fn captureOwnedBackendResult(frame: *LocalFrame, raw_val: ActiveEngine.Va
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
         return boxJscValue(frame, raw_val);
+    }
+    if (comptime isBridgeLocalBackend()) {
+        return boxBridgeValue(frame, raw_val, true);
     }
     _ = .{ frame, raw_val };
     return null;
@@ -840,6 +914,9 @@ fn captureProtectedBackendResult(frame: *LocalFrame, val: ActiveEngine.Value) ?u
             m.jsc.kJSTypeObject => frame.pushBackendWithFlags(val, FLAG_OWNED | FLAG_IS_OBJ),
             else => frame.pushBackendWithFlags(val, FLAG_OWNED),
         };
+    }
+    if (comptime isBridgeLocalBackend()) {
+        return boxBridgeValue(frame, val, true);
     }
     _ = .{ frame, val };
     return null;
@@ -877,6 +954,9 @@ pub inline fn boxBorrowedToLocal(frame: *LocalFrame, raw_val: ActiveEngine.Value
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
         return boxJscValue(frame, raw_val);
+    }
+    if (comptime isBridgeLocalBackend()) {
+        return boxBridgeValue(frame, raw_val, false);
     }
     _ = .{ frame, raw_val };
     return null;
@@ -1053,9 +1133,21 @@ noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_slot: 
     }
     if (hv.isUndefined()) return .{ .ok = .{ .val = ActiveEngine.undefinedValue(), .needs_free = false } };
     if (hv.isNull()) return .{ .ok = .{ .val = ActiveEngine.nullValue(), .needs_free = false } };
-    if (hv.isBool()) return .{ .ok = .{ .val = ActiveEngine.newBoolVal(frame.ctx, hv.asBool()), .needs_free = false } };
-    if (hv.isInt32()) return .{ .ok = .{ .val = ActiveEngine.newInt32Val(frame.ctx, hv.asInt32()), .needs_free = false } };
-    if (hv.isDouble()) return .{ .ok = .{ .val = ActiveEngine.newFloat64Val(frame.ctx, hv.asFloat()), .needs_free = false } };
+    if (hv.isBool()) {
+        const v = ActiveEngine.newBoolVal(frame.ctx, hv.asBool());
+        if (comptime isBridgeLocalBackend()) if (v == null) return .oom;
+        return .{ .ok = .{ .val = v, .needs_free = comptime isBridgeLocalBackend() } };
+    }
+    if (hv.isInt32()) {
+        const v = ActiveEngine.newInt32Val(frame.ctx, hv.asInt32());
+        if (comptime isBridgeLocalBackend()) if (v == null) return .oom;
+        return .{ .ok = .{ .val = v, .needs_free = comptime isBridgeLocalBackend() } };
+    }
+    if (hv.isDouble()) {
+        const v = ActiveEngine.newFloat64Val(frame.ctx, hv.asFloat());
+        if (comptime isBridgeLocalBackend()) if (v == null) return .oom;
+        return .{ .ok = .{ .val = v, .needs_free = comptime isBridgeLocalBackend() } };
+    }
     if (hv.isSso()) {
         var sso_buf: [6]u8 = undefined;
         const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return .stale;
@@ -1080,6 +1172,8 @@ noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_slot: 
                 ActiveEngine.freeValue(frame.ctx, exc);
                 return .oom;
             }
+        } else if (comptime isBridgeLocalBackend()) {
+            if (str_val == null) return .oom;
         }
         return .{ .ok = .{ .val = str_val, .needs_free = true, .is_str = true } };
     }
@@ -1206,6 +1300,30 @@ pub fn runAdmittedOuterTurn(
         }
         if (outer_exc != null) turn.terminated = true;
         break :blk launch.cb_status;
+    } else if (comptime isBridgeLocalBackend()) blk: {
+        var launch = BridgeTurnLaunch{
+            .inst = inst,
+            .thread_state = thread_state,
+            .ctx = ctx,
+            .allocator = allocator,
+            .turn_state = &turn,
+            .callback = callback,
+            .user_data = user_data,
+        };
+        const prev_launch = active_bridge_turn;
+        active_bridge_turn = &launch;
+        defer active_bridge_turn = prev_launch;
+        const turn_rc: c_int = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_turn_run(ctx, bridgeTurnTrampoline, &launch)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_turn_run(ctx, bridgeTurnTrampoline, &launch);
+        if (!launch.entered) {
+            if (inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
+            turn.terminated = true;
+            try statusToScopeError(turn_rc);
+            return error.InstanceNotFound;
+        }
+        break :blk launch.cb_status;
     } else runTurnScopeFrame(inst, thread_state, ctx, allocator, &turn, callback, user_data);
 
     if (turn.terminated or inst.isTeardownPendingAtomic()) {
@@ -1251,8 +1369,11 @@ pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) ScopeError!void {
     if (decodeLocalSlot(val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         const type_flags = found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF);
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
             const duped = ActiveEngine.dupValue(parent.ctx, found.val);
+            if (comptime isBridgeLocalBackend()) {
+                if (duped == null and !ActiveEngine.isUndefined(parent.ctx, found.val)) return error.OutOfMemory;
+            }
             out_escaped.* = parent.pushBackendWithFlags(duped, FLAG_OWNED | type_flags) orelse return error.OutOfMemory;
             return;
         }
@@ -1306,6 +1427,10 @@ inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_local:
             }
             if (comptime backend.isJscApiBackend(backend.active_backend)) {
                 out_local.* = boxJscValue(frame, bv) orelse return error.OutOfMemory;
+                return;
+            }
+            if (comptime isBridgeLocalBackend()) {
+                out_local.* = boxBridgeValue(frame, bv, false) orelse return error.OutOfMemory;
                 return;
             }
             return error.Unsupported;
@@ -1386,8 +1511,9 @@ pub fn localGlobal(scope: u64, out_global: *u64) ScopeError!void {
 
 inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) ScopeError!void {
     out_global.* = 0;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
         const g = ActiveEngine.getGlobalObject(frame.ctx);
+        if (comptime isBridgeLocalBackend()) if (g == null) return error.OutOfMemory;
         out_global.* = frame.pushBackendWithFlags(g, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory;
         return;
     }
@@ -1409,7 +1535,7 @@ pub fn localNewObject(scope: u64, out_obj: *u64) ScopeError!void {
 
 inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeError!void {
     out_obj.* = 0;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
         switch (api_backend.newObject(frame.ctx)) {
             .ok => |v| out_obj.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
             .exception => |e| {
@@ -1439,7 +1565,7 @@ pub fn localNewArray(scope: u64, out_arr: *u64) ScopeError!void {
 
 inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeError!void {
     out_arr.* = 0;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
         switch (api_backend.newArray(frame.ctx, 0)) {
             .ok => |v| out_arr.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
             .exception => |e| {
@@ -1494,7 +1620,7 @@ inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_loc
     }
     const is_ascii = isAsciiSliceFast(input);
     if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
         const res = if (is_ascii) api_backend.newAsciiString(frame.ctx, input) else api_backend.newString(frame.ctx, input);
         switch (res) {
             .ok => |v| out_local.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_STR) orelse return error.OutOfMemory,
@@ -1757,7 +1883,112 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
         }
         return error.InvalidArgument;
     }
+    if (comptime isBridgeLocalBackend()) {
+        return bridgeToUtf8Into(frame, local_val, op.val, op.is_str, dst, capacity, out_len, out_exception);
+    }
     return error.Unsupported;
+}
+
+inline fn bridgeStringCopyUtf8Into(ctx: ActiveEngine.Context, v: ActiveEngine.Value, dst: ?[*]u8, capacity: usize, out_len: *usize) c_int {
+    return if (comptime backend.isV8Backend(backend.active_backend))
+        @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, v, dst, capacity, out_len)
+    else
+        @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, v, dst, capacity, out_len);
+}
+
+fn bridgeToUtf8Into(
+    frame: *LocalFrame,
+    local_val: u64,
+    val: ActiveEngine.Value,
+    is_str_hint: bool,
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_exception: *u64,
+) ScopeError!void {
+    const is_str = is_str_hint or ActiveEngine.isString(frame.ctx, val);
+    if (is_str) {
+        const rc = bridgeStringCopyUtf8Into(frame.ctx, val, dst, capacity, out_len);
+        if (rc == 0) return;
+        if (rc >= 0) return statusToScopeError(rc);
+    }
+    var op_exec = try OpExecution.begin(frame, out_exception);
+    defer op_exec.abortEarly();
+    const str_res = if (comptime backend.isV8Backend(backend.active_backend))
+        @import("../backend/v8/c_api.zig").v8_value_to_string_result(frame.ctx, val)
+    else
+        @import("../backend/jsvm/c_api.zig").jsvm_value_to_string_result(frame.ctx, val);
+    if (str_res.exception != null) op_exec.noteException();
+    if (!op_exec.finishOkOrTeardown()) {
+        if (str_res.exception != null) ActiveEngine.freeValue(frame.ctx, str_res.exception) else ActiveEngine.freeValue(frame.ctx, str_res.value);
+        return error.InstanceNotFound;
+    }
+    if (str_res.exception != null) {
+        out_exception.* = captureOwnedBackendResult(frame, str_res.exception) orelse return error.OutOfMemory;
+        return error.Exception;
+    }
+    const str_val = str_res.value orelse return error.OutOfMemory;
+    defer ActiveEngine.freeValue(frame.ctx, str_val);
+    const rc = bridgeStringCopyUtf8Into(frame.ctx, str_val, dst, capacity, out_len);
+    if (rc == 0) return;
+    if (rc == 6) return error.OutOfMemory;
+    if ((rc == 2 or rc == -1) and out_len.* > 0 and (dst == null or capacity < out_len.*)) {
+        const cached = frame.allocator.alloc(u8, out_len.*) catch return error.OutOfMemory;
+        var cached_len: usize = 0;
+        const rc2 = bridgeStringCopyUtf8Into(frame.ctx, str_val, cached.ptr, cached.len, &cached_len);
+        if (rc2 != 0) {
+            frame.allocator.free(cached);
+            return if (rc2 == 6) error.OutOfMemory else error.InvalidArgument;
+        }
+        frame.pending_utf8_local = local_val;
+        frame.pending_utf8_bytes = cached[0..cached_len];
+        frame.has_cleanup = true;
+        return error.InvalidArgument;
+    }
+    return statusToScopeError(rc);
+}
+
+fn handleBridgeOpResult(
+    frame: *LocalFrame,
+    op_exec: *OpExecution,
+    res: anytype,
+    out_value: ?*u64,
+    out_exception: *u64,
+) ScopeError!void {
+    if (res.exception != null) op_exec.noteException();
+    if (!op_exec.finishOkOrTeardown()) {
+        if (res.exception != null) ActiveEngine.freeValue(frame.ctx, res.exception) else ActiveEngine.freeValue(frame.ctx, res.value);
+        return error.InstanceNotFound;
+    }
+    if (res.exception != null) {
+        out_exception.* = captureOwnedBackendResult(frame, res.exception) orelse return error.OutOfMemory;
+        return error.Exception;
+    }
+    if (res.value == null) return error.OutOfMemory;
+    if (out_value) |dst_val| {
+        dst_val.* = captureOwnedBackendResult(frame, res.value) orelse return error.OutOfMemory;
+    } else {
+        ActiveEngine.freeValue(frame.ctx, res.value);
+    }
+}
+
+fn handleBridgeBoolResult(
+    frame: *LocalFrame,
+    op_exec: *OpExecution,
+    res: anytype,
+    out_has: *bool,
+    out_exception: *u64,
+) ScopeError!void {
+    if (res.exception != null) op_exec.noteException();
+    if (!op_exec.finishOkOrTeardown()) {
+        if (res.exception != null) ActiveEngine.freeValue(frame.ctx, res.exception);
+        return error.InstanceNotFound;
+    }
+    if (res.exception != null) {
+        out_exception.* = captureOwnedBackendResult(frame, res.exception) orelse return error.OutOfMemory;
+        return error.Exception;
+    }
+    out_has.* = res.value;
 }
 
 fn jscCoerceObject(
@@ -1844,6 +2075,13 @@ inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         out_value.* = captureOwnedBackendResult(frame, val) orelse return error.OutOfMemory;
         return;
     }
+    if (comptime isBridgeLocalBackend()) {
+        const res = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_get_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_get_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr);
+        return handleBridgeOpResult(frame, &op_exec, res, out_value, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -1912,6 +2150,13 @@ inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         }
         return;
     }
+    if (comptime isBridgeLocalBackend()) {
+        const res = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_set_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr, val_op.val)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_set_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr, val_op.val);
+        return handleBridgeOpResult(frame, &op_exec, res, null, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -1970,6 +2215,16 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
         }
         out_has.* = found;
         return;
+    }
+    if (comptime isBridgeLocalBackend()) {
+        if (!obj_op.is_obj and !ActiveEngine.isObjectVal(frame.ctx, obj_op.val)) {
+            return finishTypeError(frame, &op_exec, "cannot use 'in' operator on non-object", out_exception);
+        }
+        const res = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr);
+        return handleBridgeBoolResult(frame, &op_exec, res, out_has, out_exception);
     }
     return error.Unsupported;
 }
@@ -2458,6 +2713,17 @@ inline fn executeLocalCallFlags(
         return;
     }
 
+    if (comptime isBridgeLocalBackend()) {
+        if (!fn_op.is_obj and !ActiveEngine.isFunction(frame.ctx, fn_op.val)) {
+            return finishTypeError(frame, &op_exec, "value is not callable", out_exception);
+        }
+        const res = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_call_result(frame.ctx, fn_op.val, this_op.val, if (call_args.len == 0) null else call_args.ptr, call_args.len)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_call_result(frame.ctx, fn_op.val, this_op.val, if (call_args.len == 0) null else call_args.ptr, call_args.len);
+        return handleBridgeOpResult(frame, &op_exec, res, out_value, out_exception);
+    }
+
     return error.Unsupported;
 }
 
@@ -2517,6 +2783,13 @@ inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local
         if (val == null) return error.OutOfMemory;
         out_value.* = captureOwnedBackendResult(frame, val) orelse return error.OutOfMemory;
         return;
+    }
+    if (comptime isBridgeLocalBackend()) {
+        const res = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_get_index_result(frame.ctx, obj_op.val, index)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_get_index_result(frame.ctx, obj_op.val, index);
+        return handleBridgeOpResult(frame, &op_exec, res, out_value, out_exception);
     }
     return error.Unsupported;
 }
@@ -2581,6 +2854,13 @@ inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u
         }
         return;
     }
+    if (comptime isBridgeLocalBackend()) {
+        const res = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_set_index_result(frame.ctx, obj_op.val, index, val_op.val)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_set_index_result(frame.ctx, obj_op.val, index, val_op.val);
+        return handleBridgeOpResult(frame, &op_exec, res, null, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -2640,6 +2920,16 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         if (ret == null) return error.OutOfMemory;
         out_value.* = captureOwnedBackendResult(frame, ret) orelse return error.OutOfMemory;
         return;
+    }
+    if (comptime isBridgeLocalBackend()) {
+        if ((!fn_op.is_obj and !ActiveEngine.isObjectVal(frame.ctx, fn_op.val)) or !ActiveEngine.isConstructor(frame.ctx, fn_op.val)) {
+            return finishTypeError(frame, &op_exec, "value is not a constructor", out_exception);
+        }
+        const res = if (comptime backend.isV8Backend(backend.active_backend))
+            @import("../backend/v8/c_api.zig").v8_construct(frame.ctx, fn_op.val, if (ctor_args.len == 0) null else ctor_args.ptr, ctor_args.len)
+        else
+            @import("../backend/jsvm/c_api.zig").jsvm_construct(frame.ctx, fn_op.val, if (ctor_args.len == 0) null else ctor_args.ptr, ctor_args.len);
+        return handleBridgeOpResult(frame, &op_exec, res, out_value, out_exception);
     }
     return error.Unsupported;
 }
@@ -2884,12 +3174,16 @@ fn materializeForVmReturn(frame: *LocalFrame, raw_local: u64) union(enum) { ok: 
     if (decodeLocalSlot(raw_local)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return .invalid;
         var val = found.val;
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
             if (found.owner_frame == frame and (found.flags & FLAG_OWNED) != 0) {
                 frame.clearSlotOwnedFlag(found.slot_idx);
                 return .{ .ok = val };
             }
-            return .{ .ok = ActiveEngine.dupValue(frame.ctx, val) };
+            const duped = ActiveEngine.dupValue(frame.ctx, val);
+            if (comptime isBridgeLocalBackend()) {
+                if (duped == null and !ActiveEngine.isUndefined(frame.ctx, val)) return .oom;
+            }
+            return .{ .ok = duped };
         }
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {

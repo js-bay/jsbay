@@ -76,6 +76,10 @@ pub fn evalDiscardingResult(ctx: Context, source: []const u8, filename: []const 
     return evalImpl(ctx, source, filename, false);
 }
 
+pub fn hasPendingCheckpointWork(_: Context) bool {
+    return true;
+}
+
 pub fn processPendingJobs(ctx: Context) void {
     c_api.jsvm_process_pending_jobs(ctx);
 }

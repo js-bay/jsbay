@@ -24,6 +24,7 @@ pub const JsvmBackend = struct {
     pub const heapStats = lifecycle.heapStats;
     pub const eval = lifecycle.eval;
     pub const evalDiscardingResult = lifecycle.evalDiscardingResult;
+    pub const hasPendingCheckpointWork = lifecycle.hasPendingCheckpointWork;
     pub const processPendingJobs = lifecycle.processPendingJobs;
 
     pub fn setContextOpaque(ctx: Context, ptr: ?*anyopaque) void {

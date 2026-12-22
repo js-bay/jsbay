@@ -46,6 +46,74 @@ inline fn checkStepAbort(
     return null;
 }
 
+const AbortBridgeCtx = struct {
+    frame: *ph.LocalFrame,
+    run_i: usize,
+    out_completed: ?*usize,
+};
+
+fn bridgeAbortCheck(raw: ?*anyopaque) callconv(.c) bool {
+    const ctx: *const AbortBridgeCtx = @ptrCast(@alignCast(raw orelse return true));
+    const cur_flags = ctx.frame.inst.op_flags.load(.acquire);
+    if (ctx.frame.reclaiming or (cur_flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or ctx.frame.inst.generation != ctx.frame.engine_generation) {
+        if (ctx.out_completed) |c| c.* = ctx.run_i;
+        return true;
+    }
+    if (ctx.frame.in_turn) {
+        const ts = ctx.frame.turn_state orelse {
+            if (ctx.out_completed) |c| c.* = ctx.run_i;
+            return true;
+        };
+        if (ts.terminated) {
+            if (ctx.out_completed) |c| c.* = ctx.run_i;
+            return true;
+        }
+        if ((cur_flags & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
+            if (ts.control_state) |ctrl| if (runtime_control.shouldAbortFast(ctrl)) {
+                if (ctx.out_completed) |c| c.* = ctx.run_i;
+                return true;
+            };
+        }
+    }
+    return false;
+}
+
+inline fn finishBridgeF64Result(
+    frame: *ph.LocalFrame,
+    op_exec: *ph.OpExecution,
+    status: c_int,
+    val: f64,
+    exc: ActiveEngine.Value,
+    run_i: usize,
+    out_completed: ?*usize,
+    out_value: ?*f64,
+    out_exception: *u64,
+) ScopeError!void {
+    switch (status) {
+        0 => {
+            if (out_value) |dst| dst.* = val;
+            return;
+        },
+        1 => {
+            if (exc != null) return ph.finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
+            op_exec.abortEarly();
+            return error.OutOfMemory;
+        },
+        2 => {
+            op_exec.abortEarly();
+            return error.InvalidArgument;
+        },
+        4 => {
+            if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+            return error.InstanceNotFound;
+        },
+        else => {
+            op_exec.abortEarly();
+            return error.OutOfMemory;
+        },
+    }
+}
+
 inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Value {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
@@ -297,6 +365,52 @@ pub fn localRecordCallManyF64(
     const sloppy = (call_flags & local_scope.CALL_FLAG_SLOPPY_THIS) != 0;
     const jsc_dispatch = try resolveJscCallDispatch(frame, &op_exec, fn_op, this_op, this_is_undef, sloppy, out_exception);
 
+    if (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+        var raw_keys: [MAX_RECORD_FIELDS]?*anyopaque = undefined;
+        for (pins[0..field_count], 0..) |pin, ki| raw_keys[ki] = pin.backend_key.ptr;
+        var run_i: usize = 0;
+        while (run_i < run_count) : (run_i += 1) {
+            if (run_i > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+            const row_vals = if (field_count == 0) &[_]f64{} else values_ptr.?[run_i * f64_stride ..][0..field_count];
+            const dst = if (run_i + 1 == run_count) out_last else null;
+            var abort_ctx = AbortBridgeCtx{ .frame = frame, .run_i = run_i, .out_completed = out_completed };
+            const r = if (comptime backend.isV8Backend(backend.active_backend))
+                @import("../backend/v8/c_api.zig").v8_record_call_f64_result(
+                    frame.ctx,
+                    fn_op.val,
+                    this_op.val,
+                    if (field_count == 0) null else &raw_keys,
+                    if (field_count == 0) null else row_vals.ptr,
+                    field_count,
+                    &bridgeAbortCheck,
+                    &abort_ctx,
+                    dst != null,
+                )
+            else
+                @import("../backend/jsvm/c_api.zig").jsvm_record_call_f64_result(
+                    frame.ctx,
+                    fn_op.val,
+                    this_op.val,
+                    if (field_count == 0) null else &raw_keys,
+                    if (field_count == 0) null else row_vals.ptr,
+                    field_count,
+                    &bridgeAbortCheck,
+                    &abort_ctx,
+                    dst != null,
+                );
+            finishBridgeF64Result(frame, &op_exec, r.status, r.value, r.exception, run_i, out_completed, dst, out_exception) catch |err| {
+                if (out_completed) |c| c.* = run_i;
+                return err;
+            };
+        }
+        if (!op_exec.finishOkOrTeardown()) {
+            if (out_completed) |c| c.* = run_count;
+            return error.InstanceNotFound;
+        }
+        if (out_completed) |c| c.* = run_count;
+        return;
+    }
+
     const active_pins = pins[0..field_count];
     var run_i: usize = 0;
     while (run_i < run_count) : (run_i += 1) {
@@ -360,6 +474,30 @@ pub fn localCallManyF64(
 
     const sloppy = (call_flags & local_scope.CALL_FLAG_SLOPPY_THIS) != 0;
     const jsc_dispatch = try resolveJscCallDispatch(frame, &op_exec, fn_op, this_op, this_is_undef, sloppy, out_exception);
+
+    if (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+        var call_i: usize = 0;
+        while (call_i < call_count) : (call_i += 1) {
+            if (call_i > 0) if (checkStepAbort(frame, call_i, out_completed, out_exception)) |abort_err| return abort_err;
+            const base = call_i * argc_per_call;
+            const dst = if (call_i + 1 == call_count) out_last else null;
+            const args_slice_ptr: ?[*]const f64 = if (argc_per_call == 0) null else args_ptr.? + base;
+            const r = if (comptime backend.isV8Backend(backend.active_backend))
+                @import("../backend/v8/c_api.zig").v8_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null)
+            else
+                @import("../backend/jsvm/c_api.zig").jsvm_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null);
+            finishBridgeF64Result(frame, &op_exec, r.status, r.value, r.exception, call_i, out_completed, dst, out_exception) catch |err| {
+                if (out_completed) |c| c.* = call_i;
+                return err;
+            };
+        }
+        if (!op_exec.finishOkOrTeardown()) {
+            if (out_completed) |c| c.* = call_count;
+            return error.InstanceNotFound;
+        }
+        if (out_completed) |c| c.* = call_count;
+        return;
+    }
 
     var call_i: usize = 0;
     while (call_i < call_count) : (call_i += 1) {

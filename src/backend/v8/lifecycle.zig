@@ -42,6 +42,10 @@ pub fn runGc(rt: Runtime) void {
     c_api.v8_runtime_gc(rt);
 }
 
+pub fn hasPendingCheckpointWork(_: Context) bool {
+    return true;
+}
+
 pub fn processPendingJobs(ctx: Context) void {
     if (ctx == null) return;
     if (!@import("../../runtime/scheduler_gate.zig").allows(@ptrCast(ctx))) return;

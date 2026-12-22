@@ -45,7 +45,17 @@ pub const InspectorInfoSink = *const fn (?*anyopaque, *const InspectorMessageInf
 pub const InspectorParseFn = *const fn ([*]const u8, usize, InspectorInfoSink, ?*anyopaque) callconv(.c) bool;
 
 pub const NativeFn = *const fn (ctx: ?*Context, this_val: Value, args: ?[*]const Value, argc: usize, user_data: ?*anyopaque) callconv(.c) Value;
+pub const F64HostFn = *const fn (user_data: ?*anyopaque, argc: usize, args: ?[*]const f64, out_value: *f64) callconv(.c) c_int;
+pub const AbortMsgFn = *const fn (abort_ctx: ?*anyopaque) callconv(.c) ?[*:0]const u8;
+pub const AbortBoolFn = *const fn (abort_ctx: ?*anyopaque) callconv(.c) bool;
+pub const TurnCallbackFn = *const fn (user_data: ?*anyopaque) callconv(.c) c_int;
 pub const NativeDataFree = *const fn (ctx: ?*Context, user_data: ?*anyopaque) callconv(.c) void;
+
+pub const F64CallResultC = extern struct {
+    status: c_int,
+    value: f64,
+    exception: Value,
+};
 pub const MapForEachCFn = *const fn (ctx: ?*Context, cb_ctx: ?*anyopaque, key: Value, val: Value) callconv(.c) bool;
 pub const SetForEachCFn = *const fn (ctx: ?*Context, cb_ctx: ?*anyopaque, val: Value) callconv(.c) bool;
 pub const BufferDeleter = *const fn (user_data: ?*anyopaque) callconv(.c) void;
@@ -188,9 +198,25 @@ pub extern fn v8_data_view_data(ctx: ?*Context, dv: Value, byte_offset: *usize, 
 
 pub extern fn v8_make_function(ctx: ?*Context, name: [*:0]const u8, fn_ptr: NativeFn, user_data: ?*anyopaque) Value;
 pub extern fn v8_make_function_ex(ctx: ?*Context, name: [*:0]const u8, fn_ptr: NativeFn, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
+pub extern fn v8_make_f64_function_ex(ctx: ?*Context, name: [*:0]const u8, f64_fn: F64HostFn, abort_fn: ?AbortMsgFn, abort_ctx: ?*anyopaque, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
 pub extern fn v8_throw(ctx: ?*Context, message: [*:0]const u8) void;
 pub extern fn v8_take_throw_value(ctx: ?*Context, exception: Value) bool;
 pub extern fn v8_throw_static(ctx: ?*Context, message: [*:0]const u8) void;
+
+pub extern fn v8_turn_run(ctx: ?*Context, cb: TurnCallbackFn, user_data: ?*anyopaque) c_int;
+pub extern fn v8_new_ascii_string(ctx: ?*Context, ascii: [*]const u8, len: usize) Value;
+pub extern fn v8_string_copy_utf8_into(ctx: ?*Context, v: Value, dst: ?[*]u8, capacity: usize, out_len: *usize) c_int;
+
+pub extern fn v8_key_create(ctx: ?*Context, utf8: [*]const u8, len: usize) ?*anyopaque;
+pub extern fn v8_key_free(ctx: ?*Context, key: ?*anyopaque) void;
+pub extern fn v8_get_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque) OpResult;
+pub extern fn v8_set_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque, val: Value) OpResult;
+pub extern fn v8_has_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque) BoolOpResult;
+pub extern fn v8_delete_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque) BoolOpResult;
+pub extern fn v8_get_index_result(ctx: ?*Context, obj: Value, index: u32) OpResult;
+pub extern fn v8_set_index_result(ctx: ?*Context, obj: Value, index: u32, val: Value) OpResult;
+pub extern fn v8_call_f64_result(ctx: ?*Context, fn_val: Value, this_val: Value, args_f64: ?[*]const f64, argc: usize, extract_result: bool) F64CallResultC;
+pub extern fn v8_record_call_f64_result(ctx: ?*Context, fn_val: Value, this_val: Value, keys: ?[*]const ?*anyopaque, values_f64: ?[*]const f64, field_count: usize, abort_fn: ?AbortBoolFn, abort_ctx: ?*anyopaque, extract_result: bool) F64CallResultC;
 
 pub extern fn v8_atom_new(ctx: ?*Context, utf8: [*]const u8, len: usize) ?*anyopaque;
 pub extern fn v8_atom_free(atom: ?*anyopaque) void;

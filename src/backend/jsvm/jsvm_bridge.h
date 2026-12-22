@@ -152,10 +152,36 @@ JsvmValue jsvm_new_data_view(JsvmContext *ctx, JsvmValue ab, size_t byte_offset,
 uint8_t *jsvm_data_view_data(JsvmContext *ctx, JsvmValue dv, size_t *byte_offset, size_t *byte_length, size_t *buffer_byte_length);
 uint64_t jsvm_object_identity(JsvmContext *ctx, JsvmValue v);
 
+typedef int (*JsvmF64HostFn)(void *user_data, size_t argc, const double *args, double *out_value);
+typedef const char *(*JsvmAbortMsgFn)(void *abort_ctx);
+typedef bool (*JsvmAbortBoolFn)(void *abort_ctx);
+typedef int (*JsvmTurnCallbackFn)(void *user_data);
+
+typedef struct {
+    int status;
+    double value;
+    JsvmValue exception;
+} JsvmF64CallResult;
+
 JsvmValue jsvm_make_function_ex(JsvmContext *ctx, const char *name, JsvmNativeFn fn_ptr, void *user_data, JsvmNativeDataFree free_ud);
+JsvmValue jsvm_make_f64_function_ex(JsvmContext *ctx, const char *name, JsvmF64HostFn f64_fn, JsvmAbortMsgFn abort_fn, void *abort_ctx, void *user_data, JsvmNativeDataFree free_ud);
 void jsvm_throw(JsvmContext *ctx, const char *message);
 bool jsvm_take_throw_value(JsvmContext *ctx, JsvmValue exception);
 void jsvm_throw_static(JsvmContext *ctx, const char *message);
+
+int jsvm_turn_run(JsvmContext *ctx, JsvmTurnCallbackFn cb, void *user_data);
+int jsvm_string_copy_utf8_into(JsvmContext *ctx, JsvmValue v, uint8_t *dst, size_t capacity, size_t *out_len);
+
+void *jsvm_key_create(JsvmContext *ctx, const char *utf8, size_t len);
+void jsvm_key_free(JsvmContext *ctx, void *key);
+JsvmOpResult jsvm_get_key_result(JsvmContext *ctx, JsvmValue obj, void *key);
+JsvmOpResult jsvm_set_key_result(JsvmContext *ctx, JsvmValue obj, void *key, JsvmValue val);
+JsvmBoolOpResult jsvm_has_key_result(JsvmContext *ctx, JsvmValue obj, void *key);
+JsvmBoolOpResult jsvm_delete_key_result(JsvmContext *ctx, JsvmValue obj, void *key);
+JsvmOpResult jsvm_get_index_result(JsvmContext *ctx, JsvmValue obj, uint32_t index);
+JsvmOpResult jsvm_set_index_result(JsvmContext *ctx, JsvmValue obj, uint32_t index, JsvmValue val);
+JsvmF64CallResult jsvm_call_f64_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, const double *args_f64, size_t argc, bool extract_result);
+JsvmF64CallResult jsvm_record_call_f64_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, void *const *keys, const double *values_f64, size_t field_count, JsvmAbortBoolFn abort_fn, void *abort_ctx, bool extract_result);
 
 void *jsvm_atom_new(JsvmContext *ctx, const char *utf8, size_t len);
 void jsvm_atom_free(void *atom);
