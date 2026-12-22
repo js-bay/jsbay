@@ -5,6 +5,7 @@
 //! Declarations used by the JSC backend are re-exported through `backend/jsc.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sync = @import("zev");
 const simd_utf = @import("simd_utf");
 
@@ -68,26 +69,154 @@ fn fastUtf8ToUtf16(dst: []jsc.JSChar, src: []const u8) !usize {
     return simd_utf.transcodeUtf8ToUtf16(dst, src);
 }
 
-pub fn jsStringFromSlice(s: []const u8) jsc.JSStringRef {
-    // JSStringCreateWithUTF8CString stops at the first 0. UTF-16 with an explicit length keeps embedded 0x00. JSC copies the units, so the temporary buffer does not outlive this call.
-    if (fail_next_typed_string_for_testing.swap(false, .acq_rel)) return null;
+pub fn isAsciiNoNul(s: []const u8) bool {
+    var i: usize = 0;
+    const vec_len: usize = 16;
+    if (s.len >= vec_len) {
+        const zero_vec: @Vector(vec_len, u8) = @splat(0);
+        const hi_vec: @Vector(vec_len, u8) = @splat(0x80);
+        while (i + vec_len <= s.len) : (i += vec_len) {
+            const chunk: @Vector(vec_len, u8) = s[i..][0..vec_len].*;
+            if (@reduce(.Or, (chunk == zero_vec) | (chunk >= hi_vec))) return false;
+        }
+    }
+    while (i < s.len) : (i += 1) {
+        const b = s[i];
+        if (b == 0 or b >= 0x80) return false;
+    }
+    return true;
+}
+
+fn jscTempAllocator() std.mem.Allocator {
+    return std.heap.c_allocator;
+}
+
+pub fn asciiNoNulJsStringWithAllocator(allocator: std.mem.Allocator, s: []const u8) jsc.JSStringRef {
     if (s.len == 0) {
         const dummy = [_]jsc.JSChar{0};
         return jsc.JSStringCreateWithCharacters(&dummy, 0);
     }
+    if (s.len < 4096) {
+        var cbuf: [4096]u8 = undefined;
+        @memcpy(cbuf[0..s.len], s);
+        cbuf[s.len] = 0;
+        return jsc.JSStringCreateWithUTF8CString(&cbuf);
+    }
+    const cbuf = allocator.allocSentinel(u8, s.len, 0) catch return null;
+    defer allocator.free(cbuf);
+    @memcpy(cbuf[0..s.len], s);
+    return jsc.JSStringCreateWithUTF8CString(cbuf.ptr);
+}
+
+pub fn jsStringFromKnownAsciiNoNulWithAllocator(allocator: std.mem.Allocator, s: []const u8) jsc.JSStringRef {
+    if (comptime builtin.is_test) {
+        if (fail_next_typed_string_for_testing.swap(false, .acq_rel)) return null;
+    }
+    return asciiNoNulJsStringWithAllocator(allocator, s);
+}
+
+pub fn jsStringFromKnownAsciiNoNul(s: []const u8) jsc.JSStringRef {
+    return jsStringFromKnownAsciiNoNulWithAllocator(jscTempAllocator(), s);
+}
+
+pub fn jsStringFromSliceWithAllocator(allocator: std.mem.Allocator, s: []const u8) jsc.JSStringRef {
+    // JSStringCreateWithUTF8CString preserves JSC's compact 8-bit backing for ASCII at any length; UTF-16 keeps embedded 0x00 and non-ASCII text.
+    if (comptime builtin.is_test) {
+        if (fail_next_typed_string_for_testing.swap(false, .acq_rel)) return null;
+    }
+    if (s.len == 0) {
+        const dummy = [_]jsc.JSChar{0};
+        return jsc.JSStringCreateWithCharacters(&dummy, 0);
+    }
+    if (isAsciiNoNul(s)) return asciiNoNulJsStringWithAllocator(allocator, s);
     if (s.len <= 1024) {
         var stack_buf: [1024]jsc.JSChar = undefined;
         const count = fastUtf8ToUtf16(&stack_buf, s) catch return null;
         return jsc.JSStringCreateWithCharacters(&stack_buf, count);
     }
-    const utf16 = std.heap.c_allocator.alloc(jsc.JSChar, s.len) catch return null;
-    defer std.heap.c_allocator.free(utf16);
+    const utf16 = allocator.alloc(jsc.JSChar, s.len) catch return null;
+    defer allocator.free(utf16);
     const count = fastUtf8ToUtf16(utf16, s) catch return null;
     return jsc.JSStringCreateWithCharacters(utf16.ptr, count);
 }
 
+pub fn jsStringFromSlice(s: []const u8) jsc.JSStringRef {
+    return jsStringFromSliceWithAllocator(jscTempAllocator(), s);
+}
+
 pub fn jsStringFromUtf16(s: []const u16) jsc.JSStringRef {
     return jsc.JSStringCreateWithCharacters(s.ptr, s.len);
+}
+
+pub fn utf16EncodedUtf8Len(units: []const u16) usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    const VEC_U16: usize = 16;
+    const ascii_mask: @Vector(VEC_U16, u16) = @splat(0x80);
+    while (i + VEC_U16 <= units.len) {
+        const chunk: @Vector(VEC_U16, u16) = units[i..][0..VEC_U16].*;
+        if (@reduce(.And, chunk < ascii_mask)) {
+            total += VEC_U16;
+            i += VEC_U16;
+            continue;
+        }
+        break;
+    }
+    while (i < units.len) : (i += 1) {
+        const u = units[i];
+        if (u < 0x80) {
+            total += 1;
+        } else if (u < 0x800) {
+            total += 2;
+        } else if (u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
+            total += 4;
+            i += 1;
+        } else {
+            total += 3;
+        }
+    }
+    return total;
+}
+
+inline fn copyAsciiUtf16ToUtf8(dst: [*]u8, units: []const u16) void {
+    var i: usize = 0;
+    const VEC_U16: usize = 16;
+    while (i + VEC_U16 <= units.len) : (i += VEC_U16) {
+        const chunk: @Vector(VEC_U16, u16) = units[i..][0..VEC_U16].*;
+        const narrowed: @Vector(VEC_U16, u8) = @truncate(chunk);
+        dst[i..][0..VEC_U16].* = narrowed;
+    }
+    while (i < units.len) : (i += 1) {
+        dst[i] = @truncate(units[i]);
+    }
+}
+
+/// Transcode a JSC string into caller-provided UTF-8 storage without allocating or partial writes on overflow.
+pub fn jsStringToUtf8Into(js_str: jsc.JSStringRef, dst: ?[*]u8, capacity: usize, out_len: *usize) bool {
+    out_len.* = 0;
+    if (js_str == null) return false;
+    const len = jsc.JSStringGetLength(js_str);
+    if (len == 0) return dst != null;
+    const chars_ptr = jsc.JSStringGetCharactersPtr(js_str) orelse return false;
+    const units: []const u16 = @ptrCast(chars_ptr[0..len]);
+    if (dst) |out_ptr| {
+        if (capacity >= len * 3) {
+            const written = simd_utf.transcodeUtf16ToUtf8(out_ptr[0..capacity], units) catch return false;
+            out_len.* = written;
+            return true;
+        }
+    }
+    const exact = utf16EncodedUtf8Len(units);
+    out_len.* = exact;
+    const out_ptr = dst orelse return false;
+    if (capacity < exact) return false;
+    if (exact == units.len) {
+        copyAsciiUtf16ToUtf8(out_ptr, units);
+        return true;
+    }
+    const written = simd_utf.transcodeUtf16ToUtf8(out_ptr[0..capacity], units) catch return false;
+    out_len.* = written;
+    return true;
 }
 
 var fail_next_typed_string_for_testing = std.atomic.Value(bool).init(false);
@@ -249,13 +378,33 @@ test "jsStringFromSlice stack fast-path and embedded null roundtrip" {
     defer std.testing.allocator.free(roundtrip_utf8.?);
     try std.testing.expectEqualStrings(utf8_sample, roundtrip_utf8.?);
 
-    // Heap fallback path (> 256 bytes)
+    // Medium (300B) and large (5000B) ASCII paths both keep exact length via UTF8CString
     var large_buf: [300]u8 = undefined;
     @memset(&large_buf, 'x');
     const s_large = jsStringFromSlice(&large_buf);
     try std.testing.expect(s_large != null);
     defer jsc.JSStringRelease(s_large);
     try std.testing.expectEqual(@as(usize, 300), jsc.JSStringGetLength(s_large));
+
+    var huge_buf: [5000]u8 = undefined;
+    @memset(&huge_buf, 'a');
+    const s_huge = jsStringFromSlice(&huge_buf);
+    try std.testing.expect(s_huge != null);
+    defer jsc.JSStringRelease(s_huge);
+    try std.testing.expectEqual(@as(usize, 5000), jsc.JSStringGetLength(s_huge));
+    const roundtrip_huge = jsStringToOwnedAlloc(std.testing.allocator, s_huge);
+    try std.testing.expect(roundtrip_huge != null);
+    defer std.testing.allocator.free(roundtrip_huge.?);
+    try std.testing.expectEqualStrings(&huge_buf, roundtrip_huge.?);
+
+    const ctx = jsc.JSGlobalContextCreateInGroup(null, null);
+    try std.testing.expect(ctx != null);
+    defer jsc.JSGlobalContextRelease(ctx);
+    const json_str = jsStringFromKnownAsciiNoNul("{\"ok\":true,\"n\":42}");
+    try std.testing.expect(json_str != null);
+    defer jsc.JSStringRelease(json_str);
+    const parsed_json = jsc.JSValueMakeFromJSONString(ctx, json_str);
+    try std.testing.expect(parsed_json != null and jsc.JSValueIsObject(ctx, parsed_json));
 
     // Invalid UTF-8 should safely return null
     const invalid_utf8 = [_]u8{ 0xFF, 0xFE, 0xFD };

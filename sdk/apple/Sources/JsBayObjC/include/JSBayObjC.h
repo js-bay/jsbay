@@ -57,11 +57,25 @@ typedef void (^JSBaySubmissionCompletion)(JSBaySubmissionStatus status, NSData *
 @class JSBayEngine;
 @class JSBayValue;
 @class JSBaySyncCompletion;
+@class JSBayTurnScope;
+@class JSBayPropertyKey;
 
 /// Runs on the Engine owner thread. Return a Value, or set error. To throw a JavaScript value, set an NSError whose userInfo has JSBayExceptionValueKey.
 typedef JSBayValue *_Nullable (^JSBayNativeCallback)(JSBayValue *thisValue,
                                                      NSArray<JSBayValue *> *arguments,
                                                      NSError *_Nullable *_Nullable error);
+
+/// Runs inside an active execution turn on the Engine owner thread using local values without persistent boxing.
+typedef uint64_t (^JSBayLocalCallback)(JSBayTurnScope *scope, uint64_t thisValue,
+                                       const uint64_t *_Nullable arguments, size_t argumentCount,
+                                       NSError *_Nullable *_Nullable error);
+
+/// Runs directly on the Engine owner thread with unboxed numeric arguments and return value.
+typedef BOOL (^JSBayNumberCallback)(const double *_Nullable arguments, size_t argumentCount,
+                                    double *outValue);
+
+/// Synchronous turn callback run inside [JSBayEngine withTurn:error:].
+typedef BOOL (^JSBayTurnBlock)(JSBayTurnScope *scope, NSError *_Nullable *_Nullable error);
 
 /// Runs on the owner thread. Completion is data-only and may be used later on any thread; it must not be passed JSBayValue instances after this block returns.
 typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *arguments,
@@ -113,6 +127,127 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
 - (BOOL)instanceOfConstructor:(JSBayValue *)constructor
                        result:(BOOL *)result
                         error:(NSError *_Nullable *_Nullable)error;
+@end
+
+@interface JSBayPropertyKey : NSObject
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@property(nonatomic, readonly) uint64_t rawHandle;
+- (BOOL)close:(NSError *_Nullable *_Nullable)error;
+@end
+
+@interface JSBayTurnScope : NSObject
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
++ (uint64_t)undefined;
++ (uint64_t)null;
++ (uint64_t)boolLocal:(BOOL)value;
++ (uint64_t)int32Local:(int32_t)value;
++ (uint64_t)numberLocal:(double)value;
++ (BOOL)isNumberLocal:(uint64_t)value output:(double *)output;
+- (BOOL)mark:(uint64_t *)output error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)rewindToMark:(uint64_t)mark error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)escapeValue:(uint64_t)value error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)importValue:(JSBayValue *)value error:(NSError *_Nullable *_Nullable)error;
+- (nullable JSBayValue *)retainLocal:(uint64_t)value error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)globalLocalWithError:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)evaluate:(NSString *)source
+            filename:(NSString *)filename
+               error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)newObjectWithError:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)newArrayWithError:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)newString:(NSString *)value error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)newError:(NSString *)message error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)newJson:(NSString *)text error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)newArrayBuffer:(NSData *)value error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)valueKindOfLocal:(uint64_t)value
+                  output:(JSBayValueKind *)output
+                   error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)boolValueOfLocal:(uint64_t)value
+                  output:(BOOL *)output
+                   error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)numberValueOfLocal:(uint64_t)value
+                    output:(double *)output
+                     error:(NSError *_Nullable *_Nullable)error;
+- (nullable NSString *)stringValueOfLocal:(uint64_t)value
+                                    error:(NSError *_Nullable *_Nullable)error;
+- (nullable NSString *)jsonValueOfLocal:(uint64_t)value error:(NSError *_Nullable *_Nullable)error;
+- (nullable NSData *)dataValueOfLocal:(uint64_t)value error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)getProperty:(NSString *)key
+               onObject:(uint64_t)object
+                  error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)getKey:(JSBayPropertyKey *)key
+          onObject:(uint64_t)object
+             error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)getIndex:(uint32_t)index
+            onObject:(uint64_t)object
+               error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)setValue:(uint64_t)value
+     forProperty:(NSString *)key
+        onObject:(uint64_t)object
+           error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)setValue:(uint64_t)value
+          forKey:(JSBayPropertyKey *)key
+        onObject:(uint64_t)object
+           error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)setValue:(uint64_t)value
+         atIndex:(uint32_t)index
+        onObject:(uint64_t)object
+           error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)hasProperty:(NSString *)key
+           onObject:(uint64_t)object
+             result:(BOOL *)result
+              error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)hasKey:(JSBayPropertyKey *)key
+      onObject:(uint64_t)object
+        result:(BOOL *)result
+         error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)deleteProperty:(NSString *)key
+              onObject:(uint64_t)object
+                result:(BOOL *)result
+                 error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)deleteKey:(JSBayPropertyKey *)key
+         onObject:(uint64_t)object
+           result:(BOOL *)result
+            error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)keysOfObject:(uint64_t)object error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)isLocal:(uint64_t)value
+    instanceOfConstructor:(uint64_t)constructor
+                   result:(BOOL *)result
+                    error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)callFunction:(uint64_t)function
+               thisValue:(uint64_t)thisValue
+               arguments:(const uint64_t *_Nullable)arguments
+                   count:(size_t)count
+                   error:(NSError *_Nullable *_Nullable)error;
+- (uint64_t)callFunctionWithDefaultThis:(uint64_t)function
+                              arguments:(const uint64_t *_Nullable)arguments
+                                  count:(size_t)count
+                                  error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)recordCallFunction:(uint64_t)function
+                 thisValue:(uint64_t)thisValue
+                      keys:(NSArray<JSBayPropertyKey *> *)keys
+                    values:(const double *_Nullable)values
+                sloppyThis:(BOOL)sloppyThis
+                 outResult:(double *)outResult
+                     error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)recordCallManyFunction:(uint64_t)function
+                     thisValue:(uint64_t)thisValue
+                          keys:(NSArray<JSBayPropertyKey *> *)keys
+                        values:(const double *_Nullable)values
+                      runCount:(size_t)runCount
+                     f64Stride:(size_t)f64Stride
+                    sloppyThis:(BOOL)sloppyThis
+                     outResult:(double *_Nullable)outResult
+                         error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)callManyFunction:(uint64_t)function
+               thisValue:(uint64_t)thisValue
+               arguments:(const double *_Nullable)arguments
+               callCount:(size_t)callCount
+             argcPerCall:(size_t)argcPerCall
+              sloppyThis:(BOOL)sloppyThis
+               outResult:(double *_Nullable)outResult
+                   error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @interface JSBayResourceLimits : NSObject
@@ -194,6 +329,9 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
                                      limits:(nullable JSBayResourceLimits *)limits
                      allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
                                       error:(NSError *_Nullable *_Nullable)error;
+- (nullable instancetype)initSynchronousWithIdentifier:(int32_t)identifier
+                                                limits:(nullable JSBayResourceLimits *)limits
+                                                 error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)close:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayValue *)evaluate:(NSString *)source
                          filename:(NSString *)filename
@@ -226,6 +364,15 @@ typedef void (^JSBayBytesDeallocator)(void *_Nullable bytes, NSUInteger length);
 - (nullable JSBayValue *)bind:(NSString *)name
                      callback:(JSBayNativeCallback)callback
                         error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)withTurn:(JSBayTurnBlock)block error:(NSError *_Nullable *_Nullable)error;
+- (nullable JSBayPropertyKey *)createKey:(NSString *)name
+                                   error:(NSError *_Nullable *_Nullable)error;
+- (nullable JSBayValue *)bindLocal:(NSString *)name
+                          callback:(JSBayLocalCallback)callback
+                             error:(NSError *_Nullable *_Nullable)error;
+- (nullable JSBayValue *)bindNumber:(NSString *)name
+                           callback:(JSBayNumberCallback)callback
+                              error:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayValue *)bindSync:(NSString *)name
               timeoutMilliseconds:(uint64_t)timeoutMilliseconds
                           starter:(JSBaySyncStarter)starter

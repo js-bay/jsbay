@@ -1,4 +1,4 @@
-//! HyperBox64: IEEE-754 Negative Quiet-NaN Value Engine with Inline SSO Strings.
+//! HyperValue64: IEEE-754 Negative Quiet-NaN Value Engine with Inline SSO Strings.
 //!
 //! Memory layout (64-bit IEEE-754 Negative Quiet-NaN):
 //! - [63:48] Tag (16 bits, strictly >= 0xFFF8 to guarantee Bit 51 is 1: Quiet NaN)

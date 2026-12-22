@@ -1,6 +1,6 @@
-# HyperBox
+# HyperValue
 
-HyperBox is a Zig library for tagged values and generational handle indexing. It is intended for runtimes and FFI bindings that need to store primitive values and track live handles.
+HyperValue is a Zig library for tagged values and generational handle indexing. It is intended for runtimes and FFI bindings that need to store primitive values and track live handles.
 
 ## Representation
 
@@ -11,7 +11,7 @@ HyperBox is a Zig library for tagged values and generational handle indexing. It
 
 ## Out of Scope
 
-HyperBox intentionally excludes application-level concerns:
+HyperValue intentionally excludes application-level concerns:
 
 - It does not contain string hashing, string dictionaries, or protocol atom dispatchers.
 - It does not contain event routing, bit-matrices, or scheduler tasks.
@@ -27,9 +27,9 @@ HyperBox intentionally excludes application-level concerns:
 
 ```zig
 const std = @import("std");
-const hyper_box = @import("hyper_box");
-const Value = hyper_box.Value;
-const GenerationalSlotMap = hyper_box.GenerationalSlotMap;
+const hyper_value = @import("hyper_value");
+const Value = hyper_value.Value;
+const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
 
 // Box and unbox primitives in registers
 const num = Value.fromInt32(42);

@@ -35,10 +35,10 @@ const Api = struct {
         }
     }
 
-    fn bind(id: i32, name: []const u8, callback: *const fn (i32, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int, userdata: ?*anyopaque) !void {
+    fn bind(id: i32, name: []const u8, callback: *const fn (u64, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int, userdata: ?*anyopaque) !void {
         var function: u64 = 0;
         var exception: u64 = 0;
-        try testing.expectEqual(API_OK, c_api.jsbay_engine_bind(
+        try testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(
             id,
             .{ .data = name.ptr, .len = name.len },
             callback,
@@ -53,27 +53,30 @@ const Api = struct {
 };
 
 const StopProbe = struct {
+    id: i32,
     calls: std.atomic.Value(usize) = .init(0),
 
-    fn stop(id: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn stop(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *StopProbe = @ptrCast(@alignCast(userdata.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
         out_exception.* = 0;
-        _ = c_api.jsbay_engine_stop_loop(id);
-        return c_api.jsbay_value_undefined(id, out_value);
+        _ = c_api.jsbay_engine_stop_loop(self.id);
+        out_value.* = 0xFFFA000000000000;
+        return 0;
     }
 };
 
 const DestroyFromHost = struct {
+    id: i32,
     entered: std.atomic.Value(bool) = .init(false),
     returned: std.atomic.Value(bool) = .init(false),
 
-    fn destroy(id: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn destroy(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *DestroyFromHost = @ptrCast(@alignCast(userdata.?));
         self.entered.store(true, .seq_cst);
         out_value.* = 0;
         out_exception.* = 0;
-        c_api.jsbay_engine_destroy(id);
+        c_api.jsbay_engine_destroy(self.id);
         self.returned.store(true, .seq_cst);
         return 0;
     }
@@ -112,7 +115,7 @@ test "shutdown race: ordered stop → run returns → inspector_stop → release
         try testing.expect(port != 0);
     }
 
-    var stop = StopProbe{};
+    var stop = StopProbe{ .id = id };
     try Api.bind(id, "__shutdownStop", StopProbe.stop, &stop);
     try Api.eval(id, "setTimeout(__shutdownStop, 1)");
 
@@ -153,12 +156,13 @@ test "shutdown race: foreign stop_loop ends run_loop then destroy is clean" {
         ready: zev.Waiter = .init,
         seen: std.atomic.Value(bool) = .init(false),
 
-        fn ping(id_: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn ping(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(userdata.?));
             self.seen.store(true, .seq_cst);
             self.ready.signal();
             out_exception.* = 0;
-            return c_api.jsbay_value_undefined(id_, out_value);
+            out_value.* = 0xFFFA000000000000;
+            return 0;
         }
     };
     var probe: Ready = .{};
@@ -195,11 +199,12 @@ test "shutdown race: foreign C destroy while run_loop active waits until runtime
     const Entered = struct {
         entered: std.atomic.Value(bool) = .init(false),
 
-        fn tick(id_: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn tick(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(userdata.?));
             self.entered.store(true, .seq_cst);
             out_exception.* = 0;
-            return c_api.jsbay_value_undefined(id_, out_value);
+            out_value.* = 0xFFFA000000000000;
+            return 0;
         }
     };
     var entered: Entered = .{};
@@ -263,7 +268,7 @@ test "shutdown race: deferred callback destroy; foreign C destroy waits until go
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
 
-    var dying: DestroyFromHost = .{};
+    var dying: DestroyFromHost = .{ .id = id };
     try Api.bind(id, "__destroyNow", DestroyFromHost.destroy, &dying);
     try Api.eval(id, "setTimeout(__destroyNow, 0)");
 
@@ -310,7 +315,7 @@ test "shutdown race: destroy from timer callback leaves stop/run inert before ho
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
 
-    var dying: DestroyFromHost = .{};
+    var dying: DestroyFromHost = .{ .id = id };
     try Api.bind(id, "__die", DestroyFromHost.destroy, &dying);
     try Api.eval(id, "setTimeout(__die, 0)");
 

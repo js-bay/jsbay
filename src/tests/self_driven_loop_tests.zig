@@ -18,35 +18,39 @@ const Api = struct {
         }
     }
 
-    fn bind(id: i32, name: []const u8, callback: *const fn (i32, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int, userdata: ?*anyopaque) !void {
+    fn bind(id: i32, name: []const u8, callback: *const fn (u64, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int, userdata: ?*anyopaque) !void {
         var function: u64 = 0;
         var exception: u64 = 0;
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = name.ptr, .len = name.len }, callback, userdata, null, &function, &exception));
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, callback, userdata, null, &function, &exception));
         defer _ = c_api.jsbay_value_release(function);
         try testing.expectEqual(@as(u64, 0), exception);
     }
 };
 
 const StopProbe = struct {
+    id: i32,
     calls: std.atomic.Value(usize) = .init(0),
 
-    fn stop(id: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn stop(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *StopProbe = @ptrCast(@alignCast(userdata.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
         out_exception.* = 0;
-        _ = c_api.jsbay_engine_stop_loop(id);
-        return c_api.jsbay_value_undefined(id, out_value);
+        _ = c_api.jsbay_engine_stop_loop(self.id);
+        out_value.* = 0xFFFA000000000000;
+        return 0;
     }
 };
 
 const ReentrantRunProbe = struct {
+    id: i32,
     status: c_int = -1,
 
-    fn run(id: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn run(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *@This() = @ptrCast(@alignCast(userdata.?));
-        self.status = c_api.jsbay_engine_run_loop(id);
+        self.status = c_api.jsbay_engine_run_loop(self.id);
         out_exception.* = 0;
-        return c_api.jsbay_value_undefined(id, out_value);
+        out_value.* = 0xFFFA000000000000;
+        return 0;
     }
 };
 
@@ -55,8 +59,8 @@ test "self-driven loop: run_loop rejects a native callback reentry and remains r
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    var reentrant = ReentrantRunProbe{};
-    var stop = StopProbe{};
+    var reentrant = ReentrantRunProbe{ .id = id };
+    var stop = StopProbe{ .id = id };
     try Api.bind(id, "__rejectReentrantLoop", ReentrantRunProbe.run, &reentrant);
     try Api.bind(id, "__stopReusableLoop", StopProbe.stop, &stop);
     try Api.eval(id, "__rejectReentrantLoop(); globalThis.__outerLoopCallContinued = 1");
@@ -72,7 +76,7 @@ test "self-driven loop: run_loop fires timers and can stop from a native callbac
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
-    var probe: StopProbe = .{};
+    var probe: StopProbe = .{ .id = id };
     try Api.bind(id, "__stopSelfDrivenLoop", StopProbe.stop, &probe);
     try Api.eval(id, "setTimeout(__stopSelfDrivenLoop, 1)");
 
@@ -85,7 +89,7 @@ const PostedStop = struct {
     post_now: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(usize) = .init(0),
 
-    fn readyCallback(_: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn readyCallback(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *PostedStop = @ptrCast(@alignCast(userdata.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
         self.post_now.store(true, .seq_cst);
@@ -130,14 +134,15 @@ test "self-driven loop: a foreign dispatch wakes an otherwise idle loop" {
 }
 
 const DestroyProbe = struct {
+    id: i32,
     calls: std.atomic.Value(usize) = .init(0),
 
-    fn destroy(id: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn destroy(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *DestroyProbe = @ptrCast(@alignCast(userdata.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
         out_value.* = 0;
         out_exception.* = 0;
-        c_api.jsbay_engine_destroy(id);
+        c_api.jsbay_engine_destroy(self.id);
         return 0;
     }
 };
@@ -145,7 +150,7 @@ const DestroyProbe = struct {
 test "self-driven loop: destroy from a timer callback leaves no running loop" {
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    var probe: DestroyProbe = .{};
+    var probe: DestroyProbe = .{ .id = id };
     try Api.bind(id, "__destroySelfDrivenLoop", DestroyProbe.destroy, &probe);
     try Api.eval(id, "setTimeout(__destroySelfDrivenLoop, 0)");
 
@@ -260,7 +265,7 @@ const RecordProbe = struct {
         self.changed.deinit();
     }
 
-    fn record(_: i32, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn record(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         const self: *RecordProbe = @ptrCast(@alignCast(userdata.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
         self.changed.signal();
@@ -346,8 +351,10 @@ test "self-driven loop: rejected platform wake is observable and still permits c
     try testing.expect(dispatch.postTask(id, .{ .ctx = &fixture, .run = Fixture.run }));
     try testing.expectEqual(@as(c_int, 8), c_api.jsbay_engine_loop_status(id));
     var value: u64 = 0;
-    try testing.expectEqual(@as(c_int, 8), c_api.jsbay_engine_global(id, &value));
+    var exc: u64 = 0;
+    try testing.expectEqual(@as(c_int, 8), c_api.jsbay_engine_evaluate(id, .{ .data = "1".ptr, .len = 1 }, .{ .data = "failed-loop.js".ptr, .len = 14 }, null, &value, &exc));
     try testing.expectEqual(@as(u64, 0), value);
+    try testing.expectEqual(@as(u64, 0), exc);
     try testing.expect(!fixture.ran);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_detach_loop(id));
     try testing.expect(fixture.cancelled);
@@ -395,7 +402,7 @@ test "self-driven loop: suspend and resume keep state and remain distinct from s
     try testing.expect(c_api.jsbay_engine_suspend(id));
     try testing.expect(c_api.jsbay_engine_is_suspended(id));
 
-    var stop = StopProbe{};
+    var stop = StopProbe{ .id = id };
     try Api.bind(id, "__stopAfterResume", StopProbe.stop, &stop);
     try Api.eval(id, "setTimeout(__stopAfterResume, 0)");
 
@@ -438,7 +445,7 @@ test "self-driven loop: attached suspend cancels Host schedule without detaching
     // Soft Host cancel must keep the loop healthy — hard cancel would latch LOOP_FAILED here.
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_loop_status(id));
 
-    var stop = StopProbe{};
+    var stop = StopProbe{ .id = id };
     try Api.bind(id, "__stopAfterAttachedResume", StopProbe.stop, &stop);
     try Api.eval(id, "setTimeout(__stopAfterAttachedResume, 0)");
     // Drain attached platform callbacks until stop runs (or timeout via schedule count bound).

@@ -212,33 +212,34 @@ static napi_value throwNodeValueFailure(napi_env env, const NodeValueLease &leas
     return nullptr;
 }
 
-static bool getNodeArgument(napi_env env, Engine *engine, napi_value input, jsbay_value_t *out,
-                            Value *temporary, std::vector<napi_value> *ancestors) {
+static bool getNodeLocalArgument(napi_env env, Engine *engine, jsbay_scope_t scope, napi_value input,
+                                 jsbay_local_t *out, std::vector<napi_value> *ancestors) {
     if (NodeValueState *state = unwrapNodeValue(env, input)) {
         if (state->engine != engine || !state->value) {
             throwText(env, state->engine ? "NodeValue belongs to a different Engine"
                                          : "NodeValue is closed");
             return false;
         }
-        auto status = jsbay_value_retain(state->value, &temporary->id);
+        auto status = jsbay_local_import(scope, state->value, out);
         if (status != JSBAY_OK) {
             throwStatus(env, status);
             return false;
         }
-        *out = temporary->id;
         return true;
     }
-    jsbay_value_t exception = 0;
-    auto status = nodeToValue(env, engine, input, &temporary->id, &exception, ancestors);
+    jsbay_local_t exception = 0;
+    auto status = nodeToLocal(env, engine, scope, input, out, &exception, ancestors);
     if (status != JSBAY_OK) {
-        napi_value error = conversionFailure(engine, status, exception);
+        jsbay_value_t persistent_ex = 0;
         if (exception)
-            jsbay_value_release(exception);
+            (void)jsbay_local_retain(scope, exception, &persistent_ex);
+        napi_value error = conversionFailure(engine, status, persistent_ex);
+        if (persistent_ex)
+            jsbay_value_release(persistent_ex);
         if (error)
             napi_throw(env, error);
         return false;
     }
-    *out = temporary->id;
     return true;
 }
 
@@ -250,7 +251,11 @@ static napi_value engineGlobalValue(napi_env env, napi_callback_info info) {
         return throwText(env, "could not initialize NodeValue");
     Operation operation(engine);
     jsbay_value_t value = 0;
-    auto status = jsbay_engine_global(engine->id, &value);
+    auto status = runInTurn(engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_global(scope, &local);
+        return st == JSBAY_OK ? jsbay_local_retain(scope, local, &value) : st;
+    });
     return status == JSBAY_OK ? makeNodeValue(engine, value) : throwStatus(env, status);
 }
 
@@ -262,8 +267,12 @@ static napi_value engineCreateNodeValue(napi_env env, napi_callback_info info, b
         return throwText(env, "could not initialize NodeValue");
     Operation operation(engine);
     jsbay_value_t value = 0;
-    auto status = array ? jsbay_value_new_array(engine->id, &value)
-                        : jsbay_value_new_object(engine->id, &value);
+    auto status = runInTurn(engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st =
+            array ? jsbay_local_new_array(scope, &local) : jsbay_local_new_object(scope, &local);
+        return st == JSBAY_OK ? jsbay_local_retain(scope, local, &value) : st;
+    });
     return status == JSBAY_OK ? makeNodeValue(engine, value) : throwStatus(env, status);
 }
 
@@ -352,8 +361,12 @@ static napi_value nodeValueType(napi_env env, napi_callback_info info) {
     if (!state)
         return nullptr;
     Operation operation(state->engine);
-    jsbay_value_kind_t kind;
-    auto status = jsbay_value_type(state->value, &kind);
+    jsbay_value_kind_t kind = JSBAY_VALUE_UNDEFINED;
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_import(scope, state->value, &local);
+        return st == JSBAY_OK ? jsbay_local_type(scope, local, &kind) : st;
+    });
     if (status != JSBAY_OK)
         return throwStatus(env, status);
     const char *name = nullptr;
@@ -440,7 +453,11 @@ static napi_value nodeValueToBool(napi_env env, napi_callback_info info) {
     if (!lease.ready(env))
         return nullptr;
     bool result = false;
-    auto status = jsbay_value_to_bool(lease.retained.id, &result);
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &local);
+        return st == JSBAY_OK ? jsbay_local_to_bool(scope, local, &result) : st;
+    });
     if (status != JSBAY_OK)
         return throwStatus(env, status);
     napi_value out;
@@ -458,14 +475,18 @@ static napi_value nodeValueToNumber(napi_env env, napi_callback_info info) {
     if (!lease.ready(env))
         return nullptr;
     double result = 0;
-    auto status = jsbay_value_to_number(lease.retained.id, &result);
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &local);
+        return st == JSBAY_OK ? jsbay_local_to_number(scope, local, &result) : st;
+    });
     if (status != JSBAY_OK)
         return throwStatus(env, status);
     napi_value out;
     return napi_create_double(env, result, &out) == napi_ok ? out : nullptr;
 }
 
-static napi_value nodeValueToString(napi_env env, napi_callback_info info) {
+static napi_value nodeValueToText(napi_env env, napi_callback_info info, bool json) {
     size_t count = 0;
     napi_value self;
     napi_get_cb_info(env, info, &count, nullptr, &self, nullptr);
@@ -475,52 +496,28 @@ static napi_value nodeValueToString(napi_env env, napi_callback_info info) {
     NodeValueLease lease(state);
     if (!lease.ready(env))
         return nullptr;
-    jsbay_bytes_t bytes{};
+    std::vector<uint8_t> bytes;
     Value exception;
-    auto status = jsbay_value_to_utf8(lease.retained.id, &bytes, &exception.id);
-    if (status != JSBAY_OK) {
-        jsbay_free_bytes(bytes);
+    auto status = extractLocalInto(
+        state->engine->id, lease.retained.id,
+        json ? jsbay_local_to_json_into : jsbay_local_to_utf8_into, &bytes, &exception.id);
+    if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
-    }
-    if (!lease.ready(env)) {
-        jsbay_free_bytes(bytes);
+    if (!lease.ready(env))
         return nullptr;
-    }
     napi_value out = nullptr;
-    if (napi_create_string_utf8(env, reinterpret_cast<const char *>(bytes.data), bytes.len, &out) !=
-        napi_ok)
+    const char *data = bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data());
+    if (napi_create_string_utf8(env, data, bytes.size(), &out) != napi_ok)
         out = nullptr;
-    jsbay_free_bytes(bytes);
     return out;
 }
 
+static napi_value nodeValueToString(napi_env env, napi_callback_info info) {
+    return nodeValueToText(env, info, false);
+}
+
 static napi_value nodeValueToJson(napi_env env, napi_callback_info info) {
-    size_t count = 0;
-    napi_value self;
-    napi_get_cb_info(env, info, &count, nullptr, &self, nullptr);
-    NodeValueState *state = requireNodeValue(env, self);
-    if (!state)
-        return nullptr;
-    NodeValueLease lease(state);
-    if (!lease.ready(env))
-        return nullptr;
-    jsbay_bytes_t bytes{};
-    Value exception;
-    auto status = jsbay_value_to_json(lease.retained.id, &bytes, &exception.id);
-    if (status != JSBAY_OK) {
-        jsbay_free_bytes(bytes);
-        return throwNodeValueFailure(env, lease, status, exception.id);
-    }
-    if (!lease.ready(env)) {
-        jsbay_free_bytes(bytes);
-        return nullptr;
-    }
-    napi_value out = nullptr;
-    if (napi_create_string_utf8(env, reinterpret_cast<const char *>(bytes.data), bytes.len, &out) !=
-        napi_ok)
-        out = nullptr;
-    jsbay_free_bytes(bytes);
-    return out;
+    return nodeValueToText(env, info, true);
 }
 
 static napi_value nodeValueCopyBuffer(napi_env env, napi_callback_info info) {
@@ -533,24 +530,20 @@ static napi_value nodeValueCopyBuffer(napi_env env, napi_callback_info info) {
     NodeValueLease lease(state);
     if (!lease.ready(env))
         return nullptr;
-    jsbay_bytes_t bytes{};
+    std::vector<uint8_t> bytes;
     Value exception;
-    auto status = jsbay_value_copy_buffer(lease.retained.id, &bytes, &exception.id);
-    if (status != JSBAY_OK) {
-        jsbay_free_bytes(bytes);
+    auto status = extractLocalInto(state->engine->id, lease.retained.id,
+                                   jsbay_local_copy_buffer_into, &bytes, &exception.id);
+    if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
-    }
-    if (!lease.ready(env)) {
-        jsbay_free_bytes(bytes);
+    if (!lease.ready(env))
         return nullptr;
-    }
     napi_value out = nullptr;
     void *copied = nullptr;
-    if (napi_create_arraybuffer(env, bytes.len, &copied, &out) != napi_ok)
+    if (napi_create_arraybuffer(env, bytes.size(), &copied, &out) != napi_ok)
         out = nullptr;
-    else if (bytes.len)
-        std::memcpy(copied, bytes.data, bytes.len);
-    jsbay_free_bytes(bytes);
+    else if (!bytes.empty())
+        std::memcpy(copied, bytes.data(), bytes.size());
     return out;
 }
 
@@ -570,7 +563,14 @@ static napi_value nodeValueGet(napi_env env, napi_callback_info info) {
     if (!lease.ready(env))
         return nullptr;
     Value value, exception;
-    auto status = jsbay_value_get(lease.retained.id, text(key), &value.id, &exception.id);
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0, out = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &local);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_get(scope, local, text(key), &out, &ex);
+        return retainOutcome(scope, st, out, ex, &value.id, &exception.id);
+    });
     if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
     if (!lease.ready(env))
@@ -592,14 +592,31 @@ static napi_value nodeValueSet(napi_env env, napi_callback_info info) {
     NodeValueLease lease(state);
     if (!lease.ready(env))
         return nullptr;
-    Value temporary, exception;
-    jsbay_value_t value = 0;
-    std::vector<napi_value> ancestors;
-    if (!getNodeArgument(env, engine, args[1], &value, &temporary, &ancestors))
+    Value exception;
+    bool thrown = false;
+    auto status = runInTurn(engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t target = 0, val = 0, ex = 0;
+        std::vector<napi_value> ancestors;
+        if (!getNodeLocalArgument(env, engine, scope, args[1], &val, &ancestors)) {
+            thrown = true;
+            return JSBAY_OK;
+        }
+        if (!lease.ready(env)) {
+            thrown = true;
+            return JSBAY_OK;
+        }
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &target);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_set(scope, target, text(key), val, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &exception.id);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
+    if (thrown)
         return nullptr;
-    if (!lease.ready(env))
-        return nullptr;
-    auto status = jsbay_value_set(lease.retained.id, text(key), value, &exception.id);
     if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
     if (!lease.ready(env))
@@ -622,7 +639,18 @@ static napi_value nodeValueHas(napi_env env, napi_callback_info info) {
         return nullptr;
     bool result = false;
     Value exception;
-    auto status = jsbay_value_has(lease.retained.id, text(key), &result, &exception.id);
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &local);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_has(scope, local, text(key), &result, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &exception.id);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
     if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
     if (!lease.ready(env))
@@ -646,7 +674,18 @@ static napi_value nodeValueDelete(napi_env env, napi_callback_info info) {
         return nullptr;
     bool result = false;
     Value exception;
-    auto status = jsbay_value_delete(lease.retained.id, text(key), &result, &exception.id);
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &local);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_delete(scope, local, text(key), &result, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &exception.id);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
     if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
     if (!lease.ready(env))
@@ -668,7 +707,14 @@ static napi_value nodeValueKeys(napi_env env, napi_callback_info info) {
     if (!lease.ready(env))
         return nullptr;
     Value result, exception;
-    auto status = jsbay_value_keys(lease.retained.id, &result.id, &exception.id);
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0, out = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &local);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_keys(scope, local, &out, &ex);
+        return retainOutcome(scope, st, out, ex, &result.id, &exception.id);
+    });
     if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
     if (!lease.ready(env))
@@ -697,8 +743,20 @@ static napi_value nodeValueInstanceOf(napi_env env, napi_callback_info info) {
         return throwStatus(env, retain_status);
     bool result = false;
     Value exception;
-    auto status =
-        jsbay_value_instance_of(lease.retained.id, retained_constructor.id, &result, &exception.id);
+    auto status = runInTurn(state->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0, ctor = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &local);
+        if (st == JSBAY_OK)
+            st = jsbay_local_import(scope, retained_constructor.id, &ctor);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_instance_of(scope, local, ctor, &result, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &exception.id);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
     if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
     if (!lease.ready(env))
@@ -706,27 +764,6 @@ static napi_value nodeValueInstanceOf(napi_env env, napi_callback_info info) {
     napi_value out;
     return napi_get_boolean(env, result, &out) == napi_ok ? out : nullptr;
 }
-
-struct NodeValueTemporaries {
-    std::vector<jsbay_value_t> values;
-    ~NodeValueTemporaries() {
-        for (jsbay_value_t value : values)
-            jsbay_value_release(value);
-    }
-    bool adopt(Value &value) {
-        if (!value.id)
-            return true;
-        try {
-            values.push_back(value.id);
-        } catch (...) {
-            jsbay_value_release(value.id);
-            value.id = 0;
-            return false;
-        }
-        value.id = 0;
-        return true;
-    }
-};
 
 static napi_value nodeValueInvoke(napi_env env, napi_callback_info info, bool construct) {
     size_t count = 0;
@@ -743,6 +780,8 @@ static napi_value nodeValueInvoke(napi_env env, napi_callback_info info, bool co
     }
     if (count && napi_get_cb_info(env, info, &count, args.data(), &self, nullptr) != napi_ok)
         return throwText(env, "could not read NodeValue arguments");
+    if (!construct && count == 0)
+        return throwText(env, "call requires an explicit thisValue");
     Engine *engine = state->engine;
     if (!initNodeValueClass(engine))
         return throwText(env, "could not initialize NodeValue");
@@ -750,62 +789,53 @@ static napi_value nodeValueInvoke(napi_env env, napi_callback_info info, bool co
     if (!lease.ready(env))
         return nullptr;
     Value result, exception;
-    std::vector<jsbay_value_t> values;
-    try {
-        values.reserve(construct || count == 0 ? count : count - 1);
-    } catch (...) {
-        return throwStatus(env, JSBAY_OUT_OF_MEMORY);
-    }
-    NodeValueTemporaries owned;
-    std::vector<napi_value> ancestors;
-    jsbay_value_t receiver = 0;
-    size_t first_argument = 0;
-    if (!construct) {
-        if (count == 0)
-            return throwText(env, "call requires an explicit thisValue");
-        Value *temporary = new (std::nothrow) Value{};
-        if (!temporary)
-            return throwStatus(env, JSBAY_OUT_OF_MEMORY);
-        if (!getNodeArgument(env, engine, args[0], &receiver, temporary, &ancestors)) {
-            delete temporary;
-            return nullptr;
-        }
-        if (temporary->id) {
-            if (!owned.adopt(*temporary)) {
-                delete temporary;
-                return throwStatus(env, JSBAY_OUT_OF_MEMORY);
+    bool thrown = false;
+    auto status = runInTurn(engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t target = 0, receiver = 0, lres = 0, lex = 0;
+        std::vector<jsbay_local_t> locals;
+        std::vector<napi_value> ancestors;
+        size_t first_argument = 0;
+        if (!construct) {
+            if (!getNodeLocalArgument(env, engine, scope, args[0], &receiver, &ancestors)) {
+                thrown = true;
+                return JSBAY_OK;
             }
-            delete temporary;
-        } else {
-            delete temporary;
+            if (!lease.ready(env)) {
+                thrown = true;
+                return JSBAY_OK;
+            }
+            first_argument = 1;
         }
-        if (!lease.ready(env))
-            return nullptr;
-        first_argument = 1;
-    }
-    for (size_t index = first_argument; index < count; ++index) {
-        Value temporary;
-        jsbay_value_t value = 0;
-        if (!getNodeArgument(env, engine, args[index], &value, &temporary, &ancestors))
-            return nullptr;
-        if (temporary.id && !owned.adopt(temporary))
-            return throwStatus(env, JSBAY_OUT_OF_MEMORY);
-        if (!lease.ready(env))
-            return nullptr;
         try {
-            values.push_back(value);
+            locals.reserve(count - first_argument);
         } catch (...) {
-            return throwStatus(env, JSBAY_OUT_OF_MEMORY);
+            return JSBAY_OUT_OF_MEMORY;
         }
-    }
-    if (!lease.ready(env))
+        for (size_t index = first_argument; index < count; ++index) {
+            jsbay_local_t item = 0;
+            if (!getNodeLocalArgument(env, engine, scope, args[index], &item, &ancestors)) {
+                thrown = true;
+                return JSBAY_OK;
+            }
+            if (!lease.ready(env)) {
+                thrown = true;
+                return JSBAY_OK;
+            }
+            locals.push_back(item);
+        }
+        jsbay_status_t st = jsbay_local_import(scope, lease.retained.id, &target);
+        if (st != JSBAY_OK)
+            return st;
+        st = construct
+                 ? jsbay_local_construct(scope, target, locals.empty() ? nullptr : locals.data(),
+                                         locals.size(), &lres, &lex)
+                 : jsbay_local_call(scope, target, receiver,
+                                    locals.empty() ? nullptr : locals.data(), locals.size(), &lres,
+                                    &lex);
+        return retainOutcome(scope, st, lres, lex, &result.id, &exception.id);
+    });
+    if (thrown)
         return nullptr;
-    auto status = construct ? jsbay_value_construct(lease.retained.id,
-                                                    values.empty() ? nullptr : values.data(),
-                                                    values.size(), &result.id, &exception.id)
-                            : jsbay_value_call(lease.retained.id, receiver,
-                                               values.empty() ? nullptr : values.data(),
-                                               values.size(), &result.id, &exception.id);
     if (status != JSBAY_OK)
         return throwNodeValueFailure(env, lease, status, exception.id);
     if (!lease.ready(env))

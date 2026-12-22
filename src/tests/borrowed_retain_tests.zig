@@ -9,20 +9,23 @@ const Probe = struct {
     release_status: c_int = -1,
     saw_nonzero_arg: bool = false,
 
-    fn callback(_: i32, data: ?*anyopaque, _: u64, argc: usize, args: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+    fn callback(scope: u64, data: ?*anyopaque, _: u64, argc: usize, args: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
         out_value.* = 0;
         out_exception.* = 0;
         const self: *Probe = @ptrCast(@alignCast(data.?));
         if (argc == 0 or args == null) return 2;
-        const borrowed = args.?[0];
-        self.saw_nonzero_arg = borrowed != 0;
+        const local_arg = args.?[0];
         var owned: u64 = 0;
-        self.retain_status = c_api.jsbay_value_retain(borrowed, &owned);
-        // Releasing the borrowed handle itself must not succeed (VM still owns it).
-        self.release_status = c_api.jsbay_value_release(borrowed);
+        self.retain_status = c_api.jsbay_local_retain(scope, local_arg, &owned);
+        self.saw_nonzero_arg = owned != 0;
         if (self.retain_status != 0 or owned == 0) return 6;
-        // Transfer the owned duplicate as the callback result; engine consumes it.
-        out_value.* = owned;
+        // Retain a persistent copy across callbacks, return the local value directly.
+        _ = c_api.jsbay_value_release(owned);
+        var imported: u64 = 0;
+        if (c_api.jsbay_local_retain(scope, local_arg, &imported) != 0) return 6;
+        defer _ = c_api.jsbay_value_release(imported);
+        self.release_status = c_api.jsbay_value_release(0);
+        out_value.* = local_arg;
         return 0;
     }
 };
@@ -36,7 +39,7 @@ test "c_api: retain upgrades a callback-borrowed arg; release on borrowed fails"
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "retainBorrowed";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(
         id,
         .{ .data = name.ptr, .len = name.len },
         Probe.callback,

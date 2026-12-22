@@ -9,6 +9,7 @@ import io.jsbay.Status
 import io.jsbay.SubmissionResult
 import io.jsbay.SubmissionStatus
 import io.jsbay.SyncCompletion
+import io.jsbay.TurnScope
 import io.jsbay.Value
 import io.jsbay.ValueKind
 import java.io.File
@@ -860,5 +861,93 @@ private fun runKotlinDedicatedThreadParityTests() {
     ) { "Kotlin dedicated lifecycle closed" }
     check(directInvokeDedicated.isClosed && !directInvokeDedicated.isClosing) {
         "Kotlin dedicated closed isClosed/isClosing"
+    }
+
+    Engine(7111).use { turnEngine ->
+        lateinit var escapedScope: TurnScope
+        turnEngine.createKey("sum").use { sumKey ->
+            turnEngine
+                .bindLocal("sumLocal") { scope, _, args ->
+                    var acc = 0.0
+                    for (a in args) acc += scope.numberValue(a)
+                    TurnScope.number(acc)
+                }.use { fn ->
+                    val retainedObj =
+                        turnEngine.withTurn { scope ->
+                            escapedScope = scope
+                            val mark = scope.mark()
+                            val obj = scope.newObject()
+                            scope.setKey(obj, sumKey, scope.evaluate("sumLocal(10, 20, 12)", "turn.js"))
+                            check(scope.hasKey(obj, sumKey)) { "Kotlin TurnScope hasKey" }
+                            check(scope.numberValue(scope.getKey(obj, sumKey)) == 42.0) { "Kotlin TurnScope getKey" }
+                            val negZeroBits = java.lang.Double.doubleToRawLongBits(-0.0)
+                            val negZeroLocal = TurnScope.number(-0.0)
+                            check(
+                                java.lang.Double.doubleToRawLongBits(
+                                    TurnScope.asNumber(negZeroLocal),
+                                ) == negZeroBits,
+                            ) {
+                                "Kotlin TurnScope negative zero sign"
+                            }
+                            scope.rewind(mark)
+                            val fresh = scope.newObject()
+                            scope.setKey(fresh, sumKey, TurnScope.int32(42))
+                            scope.retain(fresh)
+                        }
+                    retainedObj.use {
+                        turnEngine.withTurn { scope ->
+                            val localObj = scope.importValue(it)
+                            check(scope.numberValue(scope.getKey(localObj, sumKey)) == 42.0) {
+                                "Kotlin TurnScope importValue round-trip"
+                            }
+                        }
+                    }
+                    check(fn.kind() == ValueKind.FUNCTION) { "Kotlin bindLocal returns function Value" }
+                }
+        }
+        try {
+            escapedScope.newObject()
+            error("Kotlin escaped TurnScope rejects use after withTurn")
+        } catch (error: JsBayException) {
+            check(error.status == Status.STALE_VALUE) { "Kotlin escaped TurnScope status: ${error.status}" }
+        }
+        turnEngine.createKey("x").use { kX ->
+            turnEngine.createKey("y").use { kY ->
+                turnEngine.withTurn { scope ->
+                    val g = scope.global()
+                    val recordFn = scope.evaluate("(function(p) { return p.x + p.y; })", "record.js")
+                    val keys = arrayOf(kX, kY)
+                    val single = scope.recordCallNumber(recordFn, g, keys, doubleArrayOf(19.0, 23.0))
+                    check(single == 42.0) { "Kotlin recordCallNumber: $single" }
+                    val flat = doubleArrayOf(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+                    val many = scope.recordCallManyNumber(recordFn, g, keys, flat, 3, 2)
+                    check(many == 11.0) { "Kotlin recordCallManyNumber: $many" }
+                    val direct =
+                        java.nio.ByteBuffer
+                            .allocateDirect(6 * 8)
+                            .order(java.nio.ByteOrder.nativeOrder())
+                    direct.asDoubleBuffer().put(flat)
+                    val manyBuf = scope.recordCallManyNumber(recordFn, g, keys, direct, 3, 2)
+                    check(manyBuf == 11.0) { "Kotlin recordCallManyNumber DirectByteBuffer: $manyBuf" }
+                    val addTwoFn = scope.evaluate("(function(a, b) { return a + b; })", "add2.js")
+                    try {
+                        scope.callManyNumber(addTwoFn, g, doubleArrayOf(1.0, 2.0, 3.0), 0)
+                        error("Kotlin callManyNumber rejects non-positive argcPerCall")
+                    } catch (error: JsBayException) {
+                        check(
+                            error.status == Status.INVALID_ARGUMENT,
+                        ) { "Kotlin callManyNumber argc=0 status: ${error.status}" }
+                    }
+                    try {
+                        scope.callManyNumber(addTwoFn, g, doubleArrayOf(1.0, 2.0, 3.0), 2)
+                        error("Kotlin callManyNumber rejects non-divisible array length")
+                    } catch (error: JsBayException) {
+                        check(
+                            error.status == Status.INVALID_ARGUMENT,
+                        ) { "Kotlin callManyNumber odd len status: ${error.status}" }
+                    }
+                }
+            }
+        }
     }
 }

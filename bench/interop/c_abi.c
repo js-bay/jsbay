@@ -22,59 +22,86 @@ static int release_value(jsbay_value_t value) {
     return value != 0 && jsbay_value_release(value) != JSBAY_OK;
 }
 
-static jsbay_status_t add_one(int instance_id, void *user_data, jsbay_value_t self, size_t argc,
-                               const jsbay_value_t *args, jsbay_value_t *out_value,
-                               jsbay_value_t *out_exception) {
+static jsbay_status_t add_one(jsbay_scope_t scope, void *user_data, jsbay_local_t self, size_t argc,
+                              const jsbay_local_t *args, jsbay_local_t *out_value,
+                              jsbay_local_t *out_exception) {
+    (void)scope;
     (void)user_data;
     (void)self;
     (void)argc;
     (void)args;
-    *out_exception = 0;
-    return jsbay_value_new_number(instance_id, 42, out_value);
+    *out_exception = JSBAY_LOCAL_EMPTY;
+    *out_value = JSBAY_LOCAL_I32(42);
+    return JSBAY_OK;
+}
+
+struct eval_number_ctx {
+    const char *source;
+    int failed;
+};
+
+static jsbay_status_t eval_number_turn(jsbay_scope_t scope, void *user_data) {
+    struct eval_number_ctx *ctx = user_data;
+    jsbay_local_t value = JSBAY_LOCAL_EMPTY, exception = JSBAY_LOCAL_EMPTY;
+    double number = 0;
+    const jsbay_status_t status =
+        jsbay_local_evaluate(scope, (jsbay_utf8_t){(const uint8_t *)ctx->source, strlen(ctx->source)},
+                             TEXT("interop.js"), NULL, &value, &exception);
+    ctx->failed = status != JSBAY_OK || jsbay_local_to_number(scope, value, &number) != JSBAY_OK || number != 42;
+    return JSBAY_OK;
 }
 
 static int eval_number(int id, const char *source) {
-    jsbay_value_t value = 0, exception = 0;
-    double number = 0;
-    jsbay_status_t status =
-        jsbay_engine_evaluate(id, (jsbay_utf8_t){(const uint8_t *)source, strlen(source)},
-                               TEXT("interop.js"), NULL, &value, &exception);
-    if (status != JSBAY_OK || jsbay_value_to_number(value, &number) != JSBAY_OK ||
-        number != 42) {
-        (void)release_value(value);
-        (void)release_value(exception);
+    struct eval_number_ctx ctx = {source, 1};
+    if (jsbay_engine_with_turn(id, eval_number_turn, &ctx) != JSBAY_OK)
         return 1;
-    }
-    return release_value(value);
+    return ctx.failed;
+}
+
+static jsbay_status_t text_json_turn(jsbay_scope_t scope, void *user_data) {
+    int *failed = user_data;
+    jsbay_local_t value = JSBAY_LOCAL_EMPTY, exception = JSBAY_LOCAL_EMPTY;
+    uint8_t buf[128];
+    size_t len = 0;
+    const char expected[] = "{\"text\":\"public interop\",\"count\":42}";
+    *failed =
+        jsbay_local_evaluate(scope, TEXT("({text:'public interop', count:42})"),
+                             TEXT("text-json.js"), NULL, &value, &exception) != JSBAY_OK ||
+        jsbay_local_to_json_into(scope, value, buf, sizeof(buf), &len, &exception) != JSBAY_OK ||
+        len != sizeof(expected) - 1u ||
+        memcmp(buf, expected, sizeof(expected) - 1u) != 0;
+    return JSBAY_OK;
 }
 
 static int text_json(int id) {
-    jsbay_value_t value = 0, exception = 0;
-    jsbay_bytes_t bytes = {0};
-    const char expected[] = "{\"text\":\"public interop\",\"count\":42}";
-    const int failed =
-        jsbay_engine_evaluate(id, TEXT("({text:'public interop', count:42})"),
-                               TEXT("text-json.js"), NULL, &value, &exception) != JSBAY_OK ||
-        jsbay_value_to_json(value, &bytes, &exception) != JSBAY_OK ||
-        bytes.len != sizeof(expected) - 1u ||
-        memcmp(bytes.data, expected, sizeof(expected) - 1u) != 0;
-    jsbay_free_bytes(bytes);
-    if (release_value(value) || release_value(exception))
+    int failed = 1;
+    if (jsbay_engine_with_turn(id, text_json_turn, &failed) != JSBAY_OK)
         return 1;
     return failed;
 }
 
+struct buffer_copy_ctx {
+    const uint8_t *input;
+    int failed;
+};
+
+static jsbay_status_t buffer_copy_turn(jsbay_scope_t scope, void *user_data) {
+    struct buffer_copy_ctx *ctx = user_data;
+    jsbay_local_t value = JSBAY_LOCAL_EMPTY, exception = JSBAY_LOCAL_EMPTY;
+    uint8_t out[PAYLOAD_BYTES];
+    size_t out_len = 0;
+    ctx->failed =
+        jsbay_local_new_array_buffer(scope, ctx->input, PAYLOAD_BYTES, &value) != JSBAY_OK ||
+        jsbay_local_copy_buffer_into(scope, value, out, sizeof(out), &out_len, &exception) != JSBAY_OK ||
+        out_len != PAYLOAD_BYTES || memcmp(out, ctx->input, PAYLOAD_BYTES) != 0;
+    return JSBAY_OK;
+}
+
 static int buffer_copy(int id, const uint8_t *input) {
-    jsbay_value_t value = 0, exception = 0;
-    jsbay_bytes_t bytes = {0};
-    const int failed =
-        jsbay_value_new_array_buffer(id, input, PAYLOAD_BYTES, &value) != JSBAY_OK ||
-        jsbay_value_copy_buffer(value, &bytes, &exception) != JSBAY_OK ||
-        bytes.len != PAYLOAD_BYTES || memcmp(bytes.data, input, PAYLOAD_BYTES) != 0;
-    jsbay_free_bytes(bytes);
-    if (release_value(value) || release_value(exception))
+    struct buffer_copy_ctx ctx = {input, 1};
+    if (jsbay_engine_with_turn(id, buffer_copy_turn, &ctx) != JSBAY_OK)
         return 1;
-    return failed;
+    return ctx.failed;
 }
 
 static uint64_t measure_eval(int id) {
@@ -144,7 +171,7 @@ int main(void) {
     const int id = 899999;
     jsbay_value_t function = 0, exception = 0;
     if (!jsbay_engine_create(id, NULL, NULL) ||
-        jsbay_engine_bind(id, TEXT("benchCallback"), add_one, NULL, NULL, &function, &exception) !=
+        jsbay_engine_bind_local(id, TEXT("benchCallback"), add_one, NULL, NULL, &function, &exception) !=
             JSBAY_OK ||
         release_value(function))
         return 2;

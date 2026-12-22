@@ -294,8 +294,16 @@ public final class Value {
 
   public func kind() throws -> ValueKind {
     let engine = try usableEngine()
-    var raw = JSBAY_VALUE_UNDEFINED
-    try engine.requireOK(jsbay_value_type(handle, &raw))
+    let raw = try engine.runTurn { scope in
+      let local = try engine.importLocal(scope, handle)
+      var kind = JSBAY_VALUE_UNDEFINED
+      try engine.requireOK(jsbay_local_type(scope, local, &kind))
+      return kind
+    }
+    return try Value.mapKind(raw)
+  }
+
+  fileprivate static func mapKind(_ raw: jsbay_value_kind_t) throws -> ValueKind {
     switch raw.rawValue {
     case JSBAY_VALUE_UNDEFINED.rawValue: return .undefined
     case JSBAY_VALUE_NULL.rawValue: return .null
@@ -316,125 +324,171 @@ public final class Value {
 
   public func bool() throws -> Bool {
     let engine = try usableEngine()
-    var output = false
-    try engine.requireOK(jsbay_value_to_bool(handle, &output))
-    return output
+    return try engine.runTurn { scope in
+      let local = try engine.importLocal(scope, handle)
+      var output = false
+      try engine.requireOK(jsbay_local_to_bool(scope, local, &output))
+      return output
+    }
   }
 
   public func number() throws -> Double {
     let engine = try usableEngine()
-    var output = 0.0
-    try engine.requireOK(jsbay_value_to_number(handle, &output))
-    return output
+    return try engine.runTurn { scope in
+      let local = try engine.importLocal(scope, handle)
+      var output = 0.0
+      try engine.requireOK(jsbay_local_to_number(scope, local, &output))
+      return output
+    }
   }
 
-  public func string() throws -> String { try bytes(jsbay_value_to_utf8) }
-  public func json() throws -> String { try bytes(jsbay_value_to_json) }
+  public func string() throws -> String {
+    let engine = try usableEngine()
+    return try engine.runTurn { scope in
+      let local = try engine.importLocal(scope, handle)
+      return try engine.localString(scope, local, json: false)
+    }
+  }
+
+  public func json() throws -> String {
+    let engine = try usableEngine()
+    return try engine.runTurn { scope in
+      let local = try engine.importLocal(scope, handle)
+      return try engine.localString(scope, local, json: true)
+    }
+  }
+
   public func bytes() throws -> Data {
     let engine = try usableEngine()
-    var output = jsbay_bytes_t(data: nil, len: 0)
-    var exception: UInt64 = 0
-    let status = jsbay_value_copy_buffer(handle, &output, &exception)
-    try engine.voidResult(status, exception)
-    defer { if output.data != nil { jsbay_free_bytes(output) } }
-    if output.len == 0 { return Data() }
-    guard let data = output.data else { throw JsBayError.status(-1) }
-    return Data(bytes: data, count: output.len)
+    return try engine.runTurn { scope in
+      let local = try engine.importLocal(scope, handle)
+      return try engine.localBuffer(scope, local)
+    }
   }
 
   public func get(_ key: String) throws -> Value {
     let engine = try usableEngine()
-    return try engine.withUTF8(key) { key in
-      var value: UInt64 = 0
-      var exception: UInt64 = 0
-      let status = jsbay_value_get(handle, key, &value, &exception)
-      return try engine.valueResult(status, value, exception)
+    return try engine.withUTF8(key) { keyUTF8 in
+      try engine.runTurn { scope in
+        let local = try engine.importLocal(scope, handle)
+        var value: UInt64 = 0
+        var exception: UInt64 = 0
+        let status = jsbay_local_get(scope, local, keyUTF8, &value, &exception)
+        return try engine.retainLocalResult(scope, status, value, exception)
+      }
     }
   }
 
   public func set(_ key: String, to value: Value) throws {
     let engine = try usableEngine()
     try engine.requireSame(value)
-    try engine.withUTF8(key) { key in
-      var exception: UInt64 = 0
-      let status = jsbay_value_set(handle, key, value.handle, &exception)
-      try engine.voidResult(status, exception)
+    try engine.withUTF8(key) { keyUTF8 in
+      try engine.runTurn { scope in
+        let localTarget = try engine.importLocal(scope, handle)
+        let localValue = try engine.importLocal(scope, value.handle)
+        var exception: UInt64 = 0
+        let status = jsbay_local_set(scope, localTarget, keyUTF8, localValue, &exception)
+        try engine.checkTurnResult(scope, status, exception)
+      }
     }
   }
 
   public func call(this thisValue: Value? = nil, arguments: [Value] = []) throws -> Value {
     let engine = try usableEngine()
-    let receiver: Value
-    var temporaryReceiver: Value?
-    if let thisValue {
-      receiver = thisValue
-    } else {
-      let undefined = try engine.undefined()
-      temporaryReceiver = undefined
-      receiver = undefined
-    }
-    defer { try? temporaryReceiver?.close() }
-    try engine.requireSame(receiver)
+    if let thisValue { try engine.requireSame(thisValue) }
     for argument in arguments { try engine.requireSame(argument) }
-    let handles = arguments.map(\.handle)
-    var result: UInt64 = 0
-    var exception: UInt64 = 0
-    let status = handles.withUnsafeBufferPointer {
-      jsbay_value_call(handle, receiver.handle, $0.baseAddress, $0.count, &result, &exception)
+    return try engine.runTurn { scope in
+      let fnLocal = try engine.importLocal(scope, handle)
+      let thisLocal =
+        if let thisValue {
+          try engine.importLocal(scope, thisValue.handle)
+        } else {
+          TurnScope.undefined
+        }
+      var localArgs: [UInt64] = []
+      localArgs.reserveCapacity(arguments.count)
+      for argument in arguments {
+        try localArgs.append(engine.importLocal(scope, argument.handle))
+      }
+      var result: UInt64 = 0
+      var exception: UInt64 = 0
+      let status = localArgs.withUnsafeBufferPointer {
+        jsbay_local_call(scope, fnLocal, thisLocal, $0.baseAddress, $0.count, &result, &exception)
+      }
+      return try engine.retainLocalResult(scope, status, result, exception)
     }
-    return try engine.valueResult(status, result, exception)
   }
 
   public func construct(arguments: [Value] = []) throws -> Value {
     let engine = try usableEngine()
     for argument in arguments { try engine.requireSame(argument) }
-    let handles = arguments.map(\.handle)
-    var result: UInt64 = 0
-    var exception: UInt64 = 0
-    let status = handles.withUnsafeBufferPointer {
-      jsbay_value_construct(handle, $0.baseAddress, $0.count, &result, &exception)
+    return try engine.runTurn { scope in
+      let fnLocal = try engine.importLocal(scope, handle)
+      var localArgs: [UInt64] = []
+      localArgs.reserveCapacity(arguments.count)
+      for argument in arguments {
+        try localArgs.append(engine.importLocal(scope, argument.handle))
+      }
+      var result: UInt64 = 0
+      var exception: UInt64 = 0
+      let status = localArgs.withUnsafeBufferPointer {
+        jsbay_local_construct(scope, fnLocal, $0.baseAddress, $0.count, &result, &exception)
+      }
+      return try engine.retainLocalResult(scope, status, result, exception)
     }
-    return try engine.valueResult(status, result, exception)
   }
 
   public func has(_ key: String) throws -> Bool {
     let engine = try usableEngine()
-    return try engine.withUTF8(key) { key in
-      var found = false
-      var exception: UInt64 = 0
-      let status = jsbay_value_has(handle, key, &found, &exception)
-      try engine.voidResult(status, exception)
-      return found
+    return try engine.withUTF8(key) { keyUTF8 in
+      try engine.runTurn { scope in
+        let local = try engine.importLocal(scope, handle)
+        var found = false
+        var exception: UInt64 = 0
+        let status = jsbay_local_has(scope, local, keyUTF8, &found, &exception)
+        try engine.checkTurnResult(scope, status, exception)
+        return found
+      }
     }
   }
 
   public func delete(_ key: String) throws -> Bool {
     let engine = try usableEngine()
-    return try engine.withUTF8(key) { key in
-      var deleted = false
-      var exception: UInt64 = 0
-      let status = jsbay_value_delete(handle, key, &deleted, &exception)
-      try engine.voidResult(status, exception)
-      return deleted
+    return try engine.withUTF8(key) { keyUTF8 in
+      try engine.runTurn { scope in
+        let local = try engine.importLocal(scope, handle)
+        var deleted = false
+        var exception: UInt64 = 0
+        let status = jsbay_local_delete(scope, local, keyUTF8, &deleted, &exception)
+        try engine.checkTurnResult(scope, status, exception)
+        return deleted
+      }
     }
   }
 
   public func keys() throws -> Value {
     let engine = try usableEngine()
-    var array: UInt64 = 0
-    var exception: UInt64 = 0
-    let status = jsbay_value_keys(handle, &array, &exception)
-    return try engine.valueResult(status, array, exception)
+    return try engine.runTurn { scope in
+      let local = try engine.importLocal(scope, handle)
+      var array: UInt64 = 0
+      var exception: UInt64 = 0
+      let status = jsbay_local_keys(scope, local, &array, &exception)
+      return try engine.retainLocalResult(scope, status, array, exception)
+    }
   }
 
   public func instanceOf(_ constructor: Value) throws -> Bool {
     let engine = try usableEngine()
     try engine.requireSame(constructor)
-    var result = false
-    var exception: UInt64 = 0
-    let status = jsbay_value_instance_of(handle, constructor.handle, &result, &exception)
-    try engine.voidResult(status, exception)
-    return result
+    return try engine.runTurn { scope in
+      let targetLocal = try engine.importLocal(scope, handle)
+      let ctorLocal = try engine.importLocal(scope, constructor.handle)
+      var result = false
+      var exception: UInt64 = 0
+      let status = jsbay_local_instance_of(scope, targetLocal, ctorLocal, &result, &exception)
+      try engine.checkTurnResult(scope, status, exception)
+      return result
+    }
   }
 
   fileprivate func callbackHandle(for callbackEngine: Engine) throws -> UInt64 {
@@ -462,20 +516,6 @@ public final class Value {
     guard ownership == .borrowed else { return }
     ownership = .expiredBorrowed
     handle = 0
-  }
-
-  private func bytes(
-    _ function: (UInt64, UnsafeMutablePointer<jsbay_bytes_t>?, UnsafeMutablePointer<UInt64>?) ->
-      jsbay_status_t
-  ) throws -> String {
-    let engine = try usableEngine()
-    var output = jsbay_bytes_t(data: nil, len: 0)
-    var exception: UInt64 = 0
-    let status = function(handle, &output, &exception)
-    defer { if output.data != nil { jsbay_free_bytes(output) } }
-    try engine.voidResult(status, exception)
-    return String(
-      decoding: UnsafeBufferPointer(start: output.data, count: output.len), as: UTF8.self)
   }
 
   fileprivate func usableEngine() throws -> Engine {
@@ -620,10 +660,31 @@ public final class Engine {
   }
 
   public typealias NativeCallback = (Value, [Value]) throws -> Value
+  public typealias LocalCallback = (
+    _ scope: TurnScope, _ thisValue: UInt64, _ arguments: UnsafeBufferPointer<UInt64>
+  ) throws -> UInt64
   public typealias SyncStarter = (Value, [Value], SyncCompletion) -> Void
   fileprivate final class Binding {
+    weak var engine: Engine?
     let callback: NativeCallback
-    init(_ callback: @escaping NativeCallback) { self.callback = callback }
+    init(_ engine: Engine, _ callback: @escaping NativeCallback) {
+      self.engine = engine
+      self.callback = callback
+    }
+  }
+  fileprivate final class LocalBinding {
+    weak var engine: Engine?
+    let callback: LocalCallback
+    init(_ engine: Engine, _ callback: @escaping LocalCallback) {
+      self.engine = engine
+      self.callback = callback
+    }
+  }
+  fileprivate final class NumberBinding {
+    let callback: (UnsafeBufferPointer<Double>) throws -> Double
+    init(_ callback: @escaping (UnsafeBufferPointer<Double>) throws -> Double) {
+      self.callback = callback
+    }
   }
   fileprivate final class SyncBinding {
     let starter: SyncStarter
@@ -708,6 +769,7 @@ public final class Engine {
   public let id: Int32
   private let owner: pthread_t
   private let allowMainRunLoopAttach: Bool
+  private let synchronous: Bool
   private let generation: UInt64
   private var callbackScopes: [CallbackScope] = []
   private var loopBinding: UnsafeMutableRawPointer?
@@ -715,11 +777,11 @@ public final class Engine {
   fileprivate private(set) var isOpen = true
 
   public convenience init(id: Int32) throws {
-    try self.init(id: id, limits: nil, allowMainRunLoopAttach: false)
+    try self.init(id: id, limits: nil, allowMainRunLoopAttach: false, synchronous: false)
   }
 
   public convenience init(id: Int32, limits: ResourceLimits?) throws {
-    try self.init(id: id, limits: limits, allowMainRunLoopAttach: false)
+    try self.init(id: id, limits: limits, allowMainRunLoopAttach: false, synchronous: false)
   }
 
   /// Creates an engine on the calling thread and attaches the automatic CFRunLoop driver.
@@ -728,42 +790,52 @@ public final class Engine {
   /// create one engine per dedicated owner thread instead. Pass `allowMainRunLoopAttach: true` only when intentionally
   /// attaching there.
   public convenience init(id: Int32, allowMainRunLoopAttach: Bool) throws {
-    try self.init(id: id, limits: nil, allowMainRunLoopAttach: allowMainRunLoopAttach)
+    try self.init(
+      id: id, limits: nil, allowMainRunLoopAttach: allowMainRunLoopAttach, synchronous: false)
   }
 
-  public init(id: Int32, limits: ResourceLimits?, allowMainRunLoopAttach: Bool = false) throws {
+  public convenience init(id: Int32, synchronous: Bool) throws {
+    try self.init(id: id, limits: nil, allowMainRunLoopAttach: false, synchronous: synchronous)
+  }
+
+  public init(
+    id: Int32, limits: ResourceLimits?, allowMainRunLoopAttach: Bool = false,
+    synchronous: Bool = false
+  ) throws {
     self.id = id
     self.owner = pthread_self()
     self.allowMainRunLoopAttach = allowMainRunLoopAttach
-    if Engine.isCurrentMainRunLoop() && !allowMainRunLoopAttach {
+    self.synchronous = synchronous
+    if !synchronous && Engine.isCurrentMainRunLoop() && !allowMainRunLoopAttach {
       throw JsBayError.status(JsBayStatus.invalidArgument)
     }
-    let created: Bool
+    var result = jsbay_engine_create_result_t(
+      struct_size: UInt32(MemoryLayout<jsbay_engine_create_result_t>.size), flags: 0, generation: 0)
+    let createFlags: UInt32 = synchronous ? UInt32(JSBAY_CREATE_FLAG_SYNCHRONOUS) : 0
+    let createdStatus: jsbay_status_t
     if let limits {
-      created = try limits.withCLimits { jsbay_engine_create_with_limits(id, nil, nil, $0) }
+      createdStatus = try limits.withCLimits {
+        jsbay_engine_create_ex(id, nil, $0, createFlags, &result)
+      }
     } else {
-      created = jsbay_engine_create(id, nil, nil)
+      createdStatus = jsbay_engine_create_ex(id, nil, nil, createFlags, &result)
     }
-    guard created else {
-      throw JsBayError.status(JsBayStatus.invalidArgument)
+    guard createdStatus.rawValue == JSBAY_OK.rawValue else {
+      throw JsBayError.status(Int32(createdStatus.rawValue))
     }
-    var snapshot = jsbay_instance_snapshot_t()
-    snapshot.struct_size = UInt32(MemoryLayout<jsbay_instance_snapshot_t>.size)
-    guard jsbay_engine_snapshot(id, &snapshot) else {
-      jsbay_engine_destroy(id)
-      throw JsBayError.status(JsBayStatus.instanceNotFound)
+    self.generation = result.generation
+    if !synchronous {
+      let binding = LoopBinding(CFRunLoopGetCurrent(), id: id)
+      let pointer = Unmanaged.passRetained(binding).toOpaque()
+      let status = jsbay_engine_attach_loop(
+        id, jsbaySwiftLoopSchedule, jsbaySwiftLoopCancel, pointer)
+      guard status.rawValue == JSBAY_OK.rawValue else {
+        Unmanaged<LoopBinding>.fromOpaque(pointer).release()
+        jsbay_engine_destroy(id)
+        throw JsBayError.status(Int32(status.rawValue))
+      }
+      loopBinding = pointer
     }
-    self.generation = snapshot.generation
-    let binding = LoopBinding(CFRunLoopGetCurrent(), id: id)
-    let pointer = Unmanaged.passRetained(binding).toOpaque()
-    let status = jsbay_engine_attach_loop(
-      id, jsbaySwiftLoopSchedule, jsbaySwiftLoopCancel, pointer)
-    guard status.rawValue == JSBAY_OK.rawValue else {
-      Unmanaged<LoopBinding>.fromOpaque(pointer).release()
-      jsbay_engine_destroy(id)
-      throw JsBayError.status(Int32(status.rawValue))
-    }
-    loopBinding = pointer
     Engine.liveLock.lock()
     Engine.live[id] = WeakBox(self)
     Engine.liveLock.unlock()
@@ -792,7 +864,9 @@ public final class Engine {
         Unmanaged<LoopBinding>.fromOpaque(binding).release()
       }
     }
-    try requireOK(jsbay_engine_detach_loop(id))
+    if binding != nil {
+      try requireOK(jsbay_engine_detach_loop(id))
+    }
     jsbay_engine_destroy(id)
   }
 
@@ -841,45 +915,66 @@ public final class Engine {
     }
   }
 
-  public func global() throws -> Value { try simpleValue { jsbay_engine_global(id, $0) } }
-  public func undefined() throws -> Value { try simpleValue { jsbay_value_undefined(id, $0) } }
-  public func null() throws -> Value { try simpleValue { jsbay_value_null(id, $0) } }
+  public func global() throws -> Value {
+    try runTurn { scope in
+      var local: UInt64 = 0
+      try requireOK(jsbay_local_global(scope, &local))
+      return try retainLocal(scope, local)
+    }
+  }
+  public func undefined() throws -> Value {
+    try runTurn { scope in try retainLocal(scope, TurnScope.undefined) }
+  }
+  public func null() throws -> Value {
+    try runTurn { scope in try retainLocal(scope, TurnScope.null) }
+  }
   public func bool(_ input: Bool) throws -> Value {
-    try simpleValue { jsbay_value_new_bool(id, input, $0) }
+    try runTurn { scope in try retainLocal(scope, TurnScope.bool(input)) }
   }
   public func number(_ input: Double) throws -> Value {
-    try simpleValue { jsbay_value_new_number(id, input, $0) }
+    try runTurn { scope in try retainLocal(scope, TurnScope.number(input)) }
   }
   public func string(_ input: String) throws -> Value {
-    try withUTF8(input) { text in try simpleValue { jsbay_value_new_string(id, text, $0) } }
+    try withUTF8(input) { text in
+      try runTurn { scope in
+        var local: UInt64 = 0
+        try requireOK(jsbay_local_new_string(scope, text, &local))
+        return try retainLocal(scope, local)
+      }
+    }
   }
   public func arrayBuffer(_ input: Data) throws -> Value {
-    try simpleValue { out in
-      input.withUnsafeBytes { bytes in
-        jsbay_value_new_array_buffer(
-          id, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, out)
+    try runTurn { scope in
+      var local: UInt64 = 0
+      let status = input.withUnsafeBytes { bytes in
+        jsbay_local_new_array_buffer(
+          scope, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, &local)
       }
+      try requireOK(status)
+      return try retainLocal(scope, local)
     }
   }
   public func arrayBufferNoCopy(_ input: Data) throws -> Value {
     try requireOpen()
     guard !input.isEmpty else { return try arrayBuffer(input) }
-    let count = input.count
-    guard let fixed = malloc(count) else { throw JsBayError.status(JsBayStatus.outOfMemory) }
-    input.copyBytes(to: fixed.assumingMemoryBound(to: UInt8.self), count: count)
-    var out: UInt64 = 0
-    let status = jsbay_value_new_array_buffer_no_copy(
-      id,
-      fixed,
-      count,
-      { _, bytes, _ in
-        if let bytes { free(bytes) }
-      },
-      nil,
-      &out
-    )
-    try requireOK(status)
-    return ownedValue(out)
+    return try runTurn { scope in
+      let count = input.count
+      guard let fixed = malloc(count) else { throw JsBayError.status(JsBayStatus.outOfMemory) }
+      input.copyBytes(to: fixed.assumingMemoryBound(to: UInt8.self), count: count)
+      var local: UInt64 = 0
+      let status = jsbay_local_new_array_buffer_no_copy(
+        scope,
+        fixed,
+        count,
+        { _, bytes, _ in
+          if let bytes { free(bytes) }
+        },
+        nil,
+        &local
+      )
+      try requireOK(status)
+      return try retainLocal(scope, local)
+    }
   }
 
   public func arrayBufferNoCopy(
@@ -905,34 +1000,63 @@ public final class Engine {
       let dealloc: (@Sendable (UnsafeMutableRawPointer, Int) -> Void)?
       init(_ d: (@Sendable (UnsafeMutableRawPointer, Int) -> Void)?) { self.dealloc = d }
     }
-    let user: UnsafeMutableRawPointer? =
-      if let deallocator {
-        Unmanaged.passRetained(DeallocBox(deallocator)).toOpaque()
-      } else {
-        nil
+    var handedToNative = false
+    do {
+      return try runTurn { scope in
+        let user: UnsafeMutableRawPointer? =
+          if let deallocator {
+            Unmanaged.passRetained(DeallocBox(deallocator)).toOpaque()
+          } else {
+            nil
+          }
+        var local: UInt64 = 0
+        handedToNative = true
+        let status = jsbay_local_new_array_buffer_no_copy(
+          scope,
+          bytes,
+          count,
+          { userData, b, len in
+            guard let userData else { return }
+            let box = Unmanaged<DeallocBox>.fromOpaque(userData).takeRetainedValue()
+            if let b {
+              box.dealloc?(b, len)
+            }
+          },
+          user,
+          &local
+        )
+        try requireOK(status)
+        return try retainLocal(scope, local)
       }
-    var out: UInt64 = 0
-    let status = jsbay_value_new_array_buffer_no_copy(
-      id,
-      bytes,
-      count,
-      { userData, b, len in
-        guard let userData else { return }
-        let box = Unmanaged<DeallocBox>.fromOpaque(userData).takeRetainedValue()
-        if let b {
-          box.dealloc?(b, len)
-        }
-      },
-      user,
-      &out
-    )
-    try requireOK(status)
-    return ownedValue(out)
+    } catch {
+      if !handedToNative {
+        deallocator?(bytes, count)
+      }
+      throw error
+    }
   }
-  public func object() throws -> Value { try simpleValue { jsbay_value_new_object(id, $0) } }
-  public func array() throws -> Value { try simpleValue { jsbay_value_new_array(id, $0) } }
+  public func object() throws -> Value {
+    try runTurn { scope in
+      var local: UInt64 = 0
+      try requireOK(jsbay_local_new_object(scope, &local))
+      return try retainLocal(scope, local)
+    }
+  }
+  public func array() throws -> Value {
+    try runTurn { scope in
+      var local: UInt64 = 0
+      try requireOK(jsbay_local_new_array(scope, &local))
+      return try retainLocal(scope, local)
+    }
+  }
   public func error(_ message: String) throws -> Value {
-    try withUTF8(message) { text in try simpleValue { jsbay_value_new_error(id, text, $0) } }
+    try withUTF8(message) { text in
+      try runTurn { scope in
+        var local: UInt64 = 0
+        try requireOK(jsbay_local_new_error(scope, text, &local))
+        return try retainLocal(scope, local)
+      }
+    }
   }
 
   /// Creates a JavaScript primitive with one stable entry point for wrappers.
@@ -949,26 +1073,93 @@ public final class Engine {
   public func json(_ text: String) throws -> Value {
     try requireOpen()
     return try withUTF8(text) { text in
-      var value: UInt64 = 0
-      var exception: UInt64 = 0
-      return try valueResult(jsbay_value_new_json(id, text, &value, &exception), value, exception)
+      try runTurn { scope in
+        var local: UInt64 = 0
+        var exception: UInt64 = 0
+        let status = jsbay_local_new_json(scope, text, &local, &exception)
+        return try retainLocalResult(scope, status, local, exception)
+      }
+    }
+  }
+
+  public func createKey(_ name: String) throws -> PropertyKey {
+    try requireOpen()
+    var raw: UInt64 = 0
+    try withUTF8(name) { utf8 in
+      try requireOK(jsbay_key_create(id, utf8, &raw))
+    }
+    return PropertyKey(engine: self, rawKey: raw)
+  }
+
+  fileprivate func borrowTurnScope(_ rawScope: UInt64) -> TurnScope {
+    TurnScope(engine: self, scope: rawScope)
+  }
+
+  fileprivate func returnTurnScope(_ turnScope: TurnScope) {
+    turnScope.invalidate()
+  }
+
+  public func withTurn<T>(_ body: (TurnScope) throws -> T) throws -> T {
+    try runTurn { rawScope in
+      let turn = borrowTurnScope(rawScope)
+      defer { returnTurnScope(turn) }
+      return try body(turn)
     }
   }
 
   public func bind(_ name: String, _ callback: @escaping NativeCallback) throws -> Value {
     try requireOpen()
-    let pointer = Unmanaged.passRetained(Binding(callback)).toOpaque()
+    let pointer = Unmanaged.passRetained(Binding(self, callback)).toOpaque()
     var function: UInt64 = 0
     var exception: UInt64 = 0
     do {
       let value = try withUTF8(name) { name -> Value in
-        let status = jsbay_engine_bind(
+        let status = jsbay_engine_bind_local(
           id, name, jsbaySwiftCallback, pointer, jsbaySwiftFinalize, &function, &exception)
         return try valueResult(status, function, exception)
       }
       return value
     } catch {
       Unmanaged<Binding>.fromOpaque(pointer).release()
+      throw error
+    }
+  }
+
+  public func bindLocal(_ name: String, _ callback: @escaping LocalCallback) throws -> Value {
+    try requireOpen()
+    let pointer = Unmanaged.passRetained(LocalBinding(self, callback)).toOpaque()
+    var function: UInt64 = 0
+    var exception: UInt64 = 0
+    do {
+      let value = try withUTF8(name) { name -> Value in
+        let status = jsbay_engine_bind_local(
+          id, name, jsbaySwiftLocalCallback, pointer, jsbaySwiftLocalFinalize, &function, &exception
+        )
+        return try valueResult(status, function, exception)
+      }
+      return value
+    } catch {
+      Unmanaged<LocalBinding>.fromOpaque(pointer).release()
+      throw error
+    }
+  }
+
+  public func bindNumber(
+    _ name: String, _ callback: @escaping (UnsafeBufferPointer<Double>) throws -> Double
+  ) throws -> Value {
+    try requireOpen()
+    let pointer = Unmanaged.passRetained(NumberBinding(callback)).toOpaque()
+    var function: UInt64 = 0
+    var exception: UInt64 = 0
+    do {
+      return try withUTF8(name) { name -> Value in
+        let status = jsbay_engine_bind_local_f64(
+          id, name, jsbaySwiftNumberCallback, pointer, jsbaySwiftNumberFinalize, &function,
+          &exception)
+        return try valueResult(status, function, exception)
+      }
+    } catch {
+      Unmanaged<NumberBinding>.fromOpaque(pointer).release()
       throw error
     }
   }
@@ -1416,6 +1607,11 @@ public final class Engine {
     if let loopRestoreFailure { throw JsBayError.status(loopRestoreFailure) }
     try requireOK(jsbay_engine_loop_status(id))
   }
+  fileprivate func requireTurnOpen() throws {
+    guard isOpen else { throw JsBayError.engineClosed }
+    try requireOwner()
+    if let loopRestoreFailure { throw JsBayError.status(loopRestoreFailure) }
+  }
   fileprivate func requireOK(_ status: jsbay_status_t) throws {
     if status.rawValue != JSBAY_OK.rawValue { throw JsBayError.status(Int32(status.rawValue)) }
   }
@@ -1423,14 +1619,163 @@ public final class Engine {
     guard value.engine === self else { throw JsBayError.invalidValue }
     _ = try value.usableEngine()
   }
-  fileprivate func simpleValue(_ body: (UnsafeMutablePointer<UInt64>) -> jsbay_status_t) throws
-    -> Value
+  fileprivate func importLocal(_ scope: UInt64, _ persistent: UInt64) throws -> UInt64 {
+    var local: UInt64 = 0
+    try requireOK(jsbay_local_import(scope, persistent, &local))
+    return local
+  }
+  fileprivate func retainLocal(_ scope: UInt64, _ local: UInt64) throws -> Value {
+    var persistent: UInt64 = 0
+    try requireOK(jsbay_local_retain(scope, local, &persistent))
+    guard persistent != 0 else { throw JsBayError.status(-1) }
+    return ownedValue(persistent)
+  }
+  fileprivate func checkTurnResult(_ scope: UInt64, _ status: jsbay_status_t, _ exception: UInt64)
+    throws
   {
+    if status.rawValue == JSBAY_OK.rawValue && exception == 0 { return }
+    if status.rawValue == JSBAY_EXCEPTION.rawValue && exception != 0 {
+      var persistent: UInt64 = 0
+      try requireOK(jsbay_local_retain(scope, exception, &persistent))
+      throw JsException(ownedValue(persistent))
+    }
+    throw JsBayError.status(Int32(status.rawValue))
+  }
+  fileprivate func retainLocalResult(
+    _ scope: UInt64, _ status: jsbay_status_t, _ localValue: UInt64, _ exception: UInt64
+  ) throws -> Value {
+    try checkTurnResult(scope, status, exception)
+    return try retainLocal(scope, localValue)
+  }
+  fileprivate func localString(_ scope: UInt64, _ local: UInt64, json: Bool) throws -> String {
+    let fn:
+      (
+        UInt64, UInt64, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?,
+        UnsafeMutablePointer<UInt64>?
+      ) -> jsbay_status_t =
+        json ? jsbay_local_to_json_into : jsbay_local_to_utf8_into
+    return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { stack in
+      var needed = 0
+      var exception: UInt64 = 0
+      let status = fn(scope, local, stack.baseAddress, stack.count, &needed, &exception)
+      if status.rawValue == JSBAY_OK.rawValue && exception == 0 {
+        return needed == 0
+          ? ""
+          : String(
+            decoding: UnsafeBufferPointer(start: stack.baseAddress, count: needed), as: UTF8.self)
+      }
+      if status.rawValue == JSBAY_INVALID_ARGUMENT.rawValue && exception == 0
+        && needed > stack.count
+      {
+        return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: needed) { heap in
+          var exact = 0
+          let retry = fn(scope, local, heap.baseAddress, heap.count, &exact, &exception)
+          try checkTurnResult(scope, retry, exception)
+          return exact == 0
+            ? ""
+            : String(
+              decoding: UnsafeBufferPointer(start: heap.baseAddress, count: exact), as: UTF8.self)
+        }
+      }
+      try checkTurnResult(scope, status, exception)
+      return ""
+    }
+  }
+  fileprivate func localBuffer(_ scope: UInt64, _ local: UInt64) throws -> Data {
+    return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { stack in
+      var needed = 0
+      var exception: UInt64 = 0
+      let probe = jsbay_local_copy_buffer_into(
+        scope, local, stack.baseAddress, stack.count, &needed, &exception)
+      if probe.rawValue == JSBAY_OK.rawValue && exception == 0 {
+        return Data(bytes: stack.baseAddress!, count: needed)
+      }
+      if probe.rawValue == JSBAY_INVALID_ARGUMENT.rawValue && exception == 0 && needed > stack.count
+      {
+        guard let raw = malloc(needed) else {
+          throw JsBayError.status(JsBayStatus.outOfMemory)
+        }
+        var exact = 0
+        let fill = jsbay_local_copy_buffer_into(
+          scope, local, raw.assumingMemoryBound(to: UInt8.self), needed, &exact, &exception)
+        do {
+          try checkTurnResult(scope, fill, exception)
+        } catch {
+          free(raw)
+          throw error
+        }
+        return Data(bytesNoCopy: raw, count: exact, deallocator: .free)
+      }
+      try checkTurnResult(scope, probe, exception)
+      return Data()
+    }
+  }
+  fileprivate func extractLocalBytes(
+    _ scope: UInt64,
+    _ fn: (
+      UInt64, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?,
+      UnsafeMutablePointer<UInt64>?
+    ) -> jsbay_status_t
+  ) throws -> [UInt8] {
+    return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { stack in
+      var needed = 0
+      var exception: UInt64 = 0
+      var status = fn(scope, stack.baseAddress, stack.count, &needed, &exception)
+      if status.rawValue == JSBAY_OK.rawValue && exception == 0 {
+        return needed == 0
+          ? [] : Array(UnsafeBufferPointer(start: stack.baseAddress, count: needed))
+      }
+      if status.rawValue == JSBAY_INVALID_ARGUMENT.rawValue && exception == 0
+        && needed > stack.count
+      {
+        var heap = [UInt8](repeating: 0, count: needed)
+        var exact = 0
+        status = heap.withUnsafeMutableBufferPointer { buf in
+          fn(scope, buf.baseAddress, buf.count, &exact, &exception)
+        }
+        try checkTurnResult(scope, status, exception)
+        return exact == heap.count ? heap : Array(heap[..<exact])
+      }
+      try checkTurnResult(scope, status, exception)
+      return []
+    }
+  }
+  private struct TurnStateBox {
+    let body: (UInt64) -> Void
+  }
+  fileprivate func runTurn<T>(_ body: (UInt64) throws -> T) throws -> T {
     try requireOpen()
-    var raw: UInt64 = 0
-    try requireOK(body(&raw))
-    guard raw != 0 else { throw JsBayError.status(-1) }
-    return ownedValue(raw)
+    var result: Result<T, Error>?
+    return try withoutActuallyEscaping(body) { escapingBody in
+      let runner: (UInt64) -> Void = { scope in
+        do {
+          result = .success(try escapingBody(scope))
+        } catch {
+          result = .failure(error)
+        }
+      }
+      return try withoutActuallyEscaping(runner) { escapingRunner in
+        var box = TurnStateBox(body: escapingRunner)
+        let rawStatus = withUnsafeMutablePointer(to: &box) { ptr in
+          jsbay_engine_with_turn(
+            id,
+            { scope, userData in
+              guard let userData else { return JSBAY_INVALID_ARGUMENT }
+              userData.assumingMemoryBound(to: TurnStateBox.self).pointee.body(scope)
+              return JSBAY_OK
+            },
+            ptr
+          )
+        }
+        if let result {
+          let value = try result.get()
+          try requireOK(rawStatus)
+          return value
+        }
+        try requireOK(rawStatus)
+        throw JsBayError.status(-1)
+      }
+    }
   }
   fileprivate func ownedValue(_ handle: UInt64) -> Value {
     let value = Value(engine: self, handle: handle)
@@ -1448,15 +1793,9 @@ public final class Engine {
     }
     throw JsBayError.status(Int32(status.rawValue))
   }
-  fileprivate func voidResult(_ status: jsbay_status_t, _ exception: UInt64) throws {
-    if status.rawValue == JSBAY_OK.rawValue, exception == 0 { return }
-    if status.rawValue == JSBAY_EXCEPTION.rawValue, exception != 0 {
-      throw JsException(ownedValue(exception))
-    }
-    throw JsBayError.status(Int32(status.rawValue))
-  }
   fileprivate func withUTF8<T>(_ string: String, _ body: (jsbay_utf8_t) throws -> T) rethrows -> T {
-    try Array(string.utf8).withUnsafeBufferPointer { bytes in
+    var copy = string
+    return try copy.withUTF8 { bytes in
       try body(jsbay_utf8_t(data: bytes.baseAddress, len: bytes.count))
     }
   }
@@ -1474,66 +1813,666 @@ public final class Engine {
   fileprivate final class CallbackScope {
     private var owned: [Value] = []
     private var borrowed: [Value] = []
+    private var borrowedHandles: [UInt64] = []
     func trackOwned(_ value: Value) { owned.append(value) }
     func trackBorrowed(_ value: Value) { borrowed.append(value) }
+    func trackBorrowedHandle(_ handle: UInt64) { borrowedHandles.append(handle) }
     func close() {
       for value in borrowed { value.invalidateBorrowed() }
+      for handle in borrowedHandles { _ = jsbay_value_release(handle) }
       for value in owned { value.closeFromCallbackScope() }
+      borrowedHandles.removeAll()
       borrowed.removeAll()
       owned.removeAll()
     }
   }
 }
 
+public final class PropertyKey {
+  fileprivate weak var engine: Engine?
+  fileprivate var rawKey: UInt64
+
+  public var rawHandle: UInt64 { rawKey }
+
+  fileprivate init(engine: Engine, rawKey: UInt64) {
+    self.engine = engine
+    self.rawKey = rawKey
+  }
+
+  public func close() throws {
+    if rawKey == 0 { return }
+    guard let engine, engine.isOpen else {
+      rawKey = 0
+      return
+    }
+    try engine.requireOwner()
+    try engine.requireOK(jsbay_key_release(rawKey))
+    rawKey = 0
+  }
+}
+
+public final class TurnScope {
+  public static let undefined: UInt64 = 0xFFFA_0000_0000_0000
+  public static let null: UInt64 = 0xFFFA_0000_0000_0001
+  public static let falseValue: UInt64 = 0xFFF9_0000_0000_0000
+  public static let trueValue: UInt64 = 0xFFF9_0000_0000_0001
+  private static let intTag: UInt64 = 0xFFF8_0000_0000_0000
+  private static let tagMask: UInt64 = 0xFFFF_0000_0000_0000
+  private static let quietNaN: UInt64 = 0x7FF8_0000_0000_0000
+
+  public static func bool(_ value: Bool) -> UInt64 { value ? trueValue : falseValue }
+  public static func int32(_ value: Int32) -> UInt64 {
+    intTag | UInt64(UInt32(bitPattern: value))
+  }
+  public static func number(_ value: Double) -> UInt64 {
+    if value.isNaN { return quietNaN }
+    if value.bitPattern == 0 { return intTag }
+    if value != 0, let exact = Int32(exactly: value), Double(exact) == value { return int32(exact) }
+    return value.bitPattern
+  }
+  public static func asNumber(_ value: UInt64) -> Double? {
+    if (value &- 1) < (intTag &- 1) { return Double(bitPattern: value) }
+    if (value & tagMask) == intTag {
+      return Double(Int32(bitPattern: UInt32(truncatingIfNeeded: value)))
+    }
+    return nil
+  }
+
+  public unowned let engine: Engine
+  private var scope: UInt64
+
+  fileprivate init(engine: Engine, scope: UInt64) {
+    self.engine = engine
+    self.scope = scope
+  }
+
+  fileprivate func invalidate() { scope = 0 }
+
+  private func requireActive() throws -> UInt64 {
+    guard scope != 0 else { throw JsBayError.status(JsBayStatus.staleValue) }
+    try engine.requireTurnOpen()
+    return scope
+  }
+
+  public func mark() throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    try engine.requireOK(jsbay_scope_mark(active, &out))
+    return out
+  }
+
+  public func rewind(_ mark: UInt64) throws {
+    let active = try requireActive()
+    try engine.requireOK(jsbay_scope_rewind(active, mark))
+  }
+
+  public func escape(_ value: UInt64) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    try engine.requireOK(jsbay_scope_escape(active, value, &out))
+    return out
+  }
+
+  public func importValue(_ value: Value) throws -> UInt64 {
+    let active = try requireActive()
+    try engine.requireSame(value)
+    return try engine.importLocal(active, value.handle)
+  }
+
+  public func retain(_ value: UInt64) throws -> Value {
+    let active = try requireActive()
+    return try engine.retainLocal(active, value)
+  }
+
+  public func global() throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    try engine.requireOK(jsbay_local_global(active, &out))
+    return out
+  }
+
+  public func evaluate(_ source: String, filename: String = "eval.js") throws -> UInt64 {
+    let active = try requireActive()
+    return try engine.withUTF8(source) { src in
+      try engine.withUTF8(filename) { file in
+        var out: UInt64 = 0
+        var exception: UInt64 = 0
+        let status = jsbay_local_evaluate(active, src, file, nil, &out, &exception)
+        try engine.checkTurnResult(active, status, exception)
+        return out
+      }
+    }
+  }
+
+  public func newObject() throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    try engine.requireOK(jsbay_local_new_object(active, &out))
+    return out
+  }
+
+  public func newArray() throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    try engine.requireOK(jsbay_local_new_array(active, &out))
+    return out
+  }
+
+  public func newString(_ text: String) throws -> UInt64 {
+    let active = try requireActive()
+    return try engine.withUTF8(text) { utf8 in
+      var out: UInt64 = 0
+      try engine.requireOK(jsbay_local_new_string(active, utf8, &out))
+      return out
+    }
+  }
+
+  public func newError(_ message: String) throws -> UInt64 {
+    let active = try requireActive()
+    return try engine.withUTF8(message) { utf8 in
+      var out: UInt64 = 0
+      try engine.requireOK(jsbay_local_new_error(active, utf8, &out))
+      return out
+    }
+  }
+
+  public func newJson(_ text: String) throws -> UInt64 {
+    let active = try requireActive()
+    return try engine.withUTF8(text) { utf8 in
+      var out: UInt64 = 0
+      var exception: UInt64 = 0
+      let status = jsbay_local_new_json(active, utf8, &out, &exception)
+      try engine.checkTurnResult(active, status, exception)
+      return out
+    }
+  }
+
+  public func newArrayBuffer(_ data: Data) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    let status = data.withUnsafeBytes { bytes in
+      jsbay_local_new_array_buffer(
+        active, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, &out)
+    }
+    try engine.requireOK(status)
+    return out
+  }
+
+  public func kind(_ value: UInt64) throws -> ValueKind {
+    let active = try requireActive()
+    var raw = JSBAY_VALUE_UNDEFINED
+    try engine.requireOK(jsbay_local_type(active, value, &raw))
+    return try Value.mapKind(raw)
+  }
+
+  public func toBool(_ value: UInt64) throws -> Bool {
+    let active = try requireActive()
+    var out = false
+    try engine.requireOK(jsbay_local_to_bool(active, value, &out))
+    return out
+  }
+
+  public func toNumber(_ value: UInt64) throws -> Double {
+    let active = try requireActive()
+    var out = 0.0
+    try engine.requireOK(jsbay_local_to_number(active, value, &out))
+    return out
+  }
+
+  public func toString(_ value: UInt64) throws -> String {
+    let active = try requireActive()
+    return try engine.localString(active, value, json: false)
+  }
+
+  public func toJson(_ value: UInt64) throws -> String {
+    let active = try requireActive()
+    return try engine.localString(active, value, json: true)
+  }
+
+  public func copyBuffer(_ value: UInt64) throws -> Data {
+    let active = try requireActive()
+    return try engine.localBuffer(active, value)
+  }
+
+  private final class BufferBorrowBox {
+    let body: (UnsafeBufferPointer<UInt8>) throws -> Void
+    var error: Error?
+    init(_ body: @escaping (UnsafeBufferPointer<UInt8>) throws -> Void) { self.body = body }
+  }
+
+  public func withBufferBytes(
+    _ value: UInt64, _ body: (UnsafeBufferPointer<UInt8>) throws -> Void
+  ) throws {
+    let active = try requireActive()
+    try withoutActuallyEscaping(body) { escapingBody in
+      let box = BufferBorrowBox(escapingBody)
+      var exception: UInt64 = 0
+      let status = withExtendedLifetime(box) {
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        return jsbay_local_with_buffer_bytes(
+          active, value,
+          { bytes, len, userData in
+            guard let userData else { return JSBAY_INVALID_ARGUMENT }
+            let box = Unmanaged<BufferBorrowBox>.fromOpaque(userData).takeUnretainedValue()
+            do {
+              try box.body(UnsafeBufferPointer(start: bytes, count: len))
+              return JSBAY_OK
+            } catch {
+              box.error = error
+              return JSBAY_INVALID_ARGUMENT
+            }
+          },
+          ptr, &exception)
+      }
+      if let err = box.error { throw err }
+      try engine.checkTurnResult(active, status, exception)
+    }
+  }
+
+  public func get(_ object: UInt64, key: String) throws -> UInt64 {
+    let active = try requireActive()
+    return try engine.withUTF8(key) { utf8 in
+      var out: UInt64 = 0
+      var exception: UInt64 = 0
+      let status = jsbay_local_get(active, object, utf8, &out, &exception)
+      try engine.checkTurnResult(active, status, exception)
+      return out
+    }
+  }
+
+  public func get(_ object: UInt64, key: PropertyKey) throws -> UInt64 {
+    let active = try requireActive()
+    guard key.rawKey != 0, key.engine === engine else {
+      throw JsBayError.status(JsBayStatus.staleValue)
+    }
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = jsbay_local_get_key(active, object, key.rawKey, &out, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func get(_ object: UInt64, index: UInt32) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = jsbay_local_get_index(active, object, index, &out, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func set(_ object: UInt64, key: String, to value: UInt64) throws {
+    let active = try requireActive()
+    try engine.withUTF8(key) { utf8 in
+      var exception: UInt64 = 0
+      let status = jsbay_local_set(active, object, utf8, value, &exception)
+      try engine.checkTurnResult(active, status, exception)
+    }
+  }
+
+  public func set(_ object: UInt64, key: PropertyKey, to value: UInt64) throws {
+    let active = try requireActive()
+    guard key.rawKey != 0, key.engine === engine else {
+      throw JsBayError.status(JsBayStatus.staleValue)
+    }
+    var exception: UInt64 = 0
+    let status = jsbay_local_set_key(active, object, key.rawKey, value, &exception)
+    try engine.checkTurnResult(active, status, exception)
+  }
+
+  public func set(_ object: UInt64, index: UInt32, to value: UInt64) throws {
+    let active = try requireActive()
+    var exception: UInt64 = 0
+    let status = jsbay_local_set_index(active, object, index, value, &exception)
+    try engine.checkTurnResult(active, status, exception)
+  }
+
+  public func has(_ object: UInt64, key: String) throws -> Bool {
+    let active = try requireActive()
+    return try engine.withUTF8(key) { utf8 in
+      var found = false
+      var exception: UInt64 = 0
+      let status = jsbay_local_has(active, object, utf8, &found, &exception)
+      try engine.checkTurnResult(active, status, exception)
+      return found
+    }
+  }
+
+  public func has(_ object: UInt64, key: PropertyKey) throws -> Bool {
+    let active = try requireActive()
+    guard key.rawKey != 0, key.engine === engine else {
+      throw JsBayError.status(JsBayStatus.staleValue)
+    }
+    var found = false
+    var exception: UInt64 = 0
+    let status = jsbay_local_has_key(active, object, key.rawKey, &found, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return found
+  }
+
+  public func delete(_ object: UInt64, key: String) throws -> Bool {
+    let active = try requireActive()
+    return try engine.withUTF8(key) { utf8 in
+      var deleted = false
+      var exception: UInt64 = 0
+      let status = jsbay_local_delete(active, object, utf8, &deleted, &exception)
+      try engine.checkTurnResult(active, status, exception)
+      return deleted
+    }
+  }
+
+  public func delete(_ object: UInt64, key: PropertyKey) throws -> Bool {
+    let active = try requireActive()
+    guard key.rawKey != 0, key.engine === engine else {
+      throw JsBayError.status(JsBayStatus.staleValue)
+    }
+    var deleted = false
+    var exception: UInt64 = 0
+    let status = jsbay_local_delete_key(active, object, key.rawKey, &deleted, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return deleted
+  }
+
+  public func keys(_ object: UInt64) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = jsbay_local_keys(active, object, &out, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func instanceOf(_ value: UInt64, constructor: UInt64) throws -> Bool {
+    let active = try requireActive()
+    var matched = false
+    var exception: UInt64 = 0
+    let status = jsbay_local_instance_of(active, value, constructor, &matched, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return matched
+  }
+
+  public func call(_ function: UInt64, this thisValue: UInt64 = TurnScope.undefined) throws
+    -> UInt64
+  {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = jsbay_local_call_0(active, function, thisValue, &out, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func call(
+    _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, _ a0: UInt64
+  ) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = jsbay_local_call_1(active, function, thisValue, a0, &out, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func call(
+    _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, _ a0: UInt64, _ a1: UInt64
+  ) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = jsbay_local_call_2(active, function, thisValue, a0, a1, &out, &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func call(
+    _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, arguments: [UInt64]
+  ) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = arguments.withUnsafeBufferPointer {
+      jsbay_local_call(active, function, thisValue, $0.baseAddress, $0.count, &out, &exception)
+    }
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func callWithDefaultThis(_ function: UInt64) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = jsbay_local_call_with_flags(
+      active, function, TurnScope.undefined, nil, 0, UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS), &out,
+      &exception)
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func callWithDefaultThis(_ function: UInt64, _ a0: UInt64) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    var args = (a0)
+    let status = withUnsafePointer(to: &args) { ptr in
+      jsbay_local_call_with_flags(
+        active, function, TurnScope.undefined, ptr, 1, UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS), &out,
+        &exception)
+    }
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func callWithDefaultThis(_ function: UInt64, arguments: [UInt64]) throws -> UInt64 {
+    let active = try requireActive()
+    var out: UInt64 = 0
+    var exception: UInt64 = 0
+    let status = arguments.withUnsafeBufferPointer {
+      jsbay_local_call_with_flags(
+        active, function, TurnScope.undefined, $0.baseAddress, $0.count,
+        UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS), &out, &exception)
+    }
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func recordCall(
+    _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, keys: [PropertyKey],
+    values: [Double], sloppyThis: Bool = false
+  ) throws -> Double {
+    guard keys.count == values.count else {
+      throw JsBayError.status(JsBayStatus.invalidArgument)
+    }
+    let active = try requireActive()
+    return try withUnsafeTemporaryAllocation(of: UInt64.self, capacity: keys.count) { rawKeys in
+      for (i, key) in keys.enumerated() {
+        guard key.engine === engine, key.rawKey != 0 else {
+          throw JsBayError.status(JsBayStatus.staleValue)
+        }
+        rawKeys[i] = key.rawKey
+      }
+      var out = 0.0
+      var exception: UInt64 = 0
+      let flags = sloppyThis ? UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS) : 0
+      let status = values.withUnsafeBufferPointer { vp in
+        jsbay_local_record_call_f64(
+          active, function, thisValue, rawKeys.baseAddress, vp.baseAddress, keys.count, flags,
+          &out, &exception)
+      }
+      try engine.checkTurnResult(active, status, exception)
+      return out
+    }
+  }
+
+  public func callMany(
+    _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, args: [Double],
+    argcPerCall: Int, sloppyThis: Bool = false
+  ) throws -> Double {
+    guard argcPerCall >= 0 else {
+      throw JsBayError.status(JsBayStatus.invalidArgument)
+    }
+    let callCount = argcPerCall == 0 ? 0 : args.count / argcPerCall
+    let active = try requireActive()
+    var out = 0.0
+    var exception: UInt64 = 0
+    let flags = sloppyThis ? UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS) : 0
+    let status = args.withUnsafeBufferPointer { ap in
+      jsbay_local_call_many_f64(
+        active, function, thisValue, ap.baseAddress, callCount, argcPerCall, flags, &out, nil,
+        &exception)
+    }
+    try engine.checkTurnResult(active, status, exception)
+    return out
+  }
+
+  public func recordCallMany(
+    _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, keys: [PropertyKey],
+    values: [Double], runCount: Int, f64Stride: Int, sloppyThis: Bool = false
+  ) throws -> Double {
+    guard runCount >= 0, f64Stride >= keys.count else {
+      throw JsBayError.status(JsBayStatus.invalidArgument)
+    }
+    if runCount > 0, f64Stride > 0, values.count / f64Stride < runCount {
+      throw JsBayError.status(JsBayStatus.invalidArgument)
+    }
+    let active = try requireActive()
+    return try withUnsafeTemporaryAllocation(of: UInt64.self, capacity: keys.count) { rawKeys in
+      for (i, key) in keys.enumerated() {
+        guard key.engine === engine, key.rawKey != 0 else {
+          throw JsBayError.status(JsBayStatus.staleValue)
+        }
+        rawKeys[i] = key.rawKey
+      }
+      var out = 0.0
+      var exception: UInt64 = 0
+      let flags = sloppyThis ? UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS) : 0
+      let status = values.withUnsafeBufferPointer { vp in
+        jsbay_local_record_call_many_f64(
+          active, function, thisValue, rawKeys.baseAddress, keys.count, vp.baseAddress, runCount,
+          f64Stride, flags, &out, nil, &exception)
+      }
+      try engine.checkTurnResult(active, status, exception)
+      return out
+    }
+  }
+}
+
 private func jsbaySwiftCallback(
-  _ instance: Int32, _ userData: UnsafeMutableRawPointer?, _ thisHandle: UInt64, _ argc: Int,
+  _ scopeRaw: UInt64, _ userData: UnsafeMutableRawPointer?, _ thisLocal: UInt64, _ argc: Int,
   _ args: UnsafePointer<UInt64>?, _ outValue: UnsafeMutablePointer<UInt64>?,
   _ outException: UnsafeMutablePointer<UInt64>?
 ) -> jsbay_status_t {
   guard let userData, let outValue, let outException else { return JSBAY_INVALID_ARGUMENT }
   let retained = Unmanaged<Engine.Binding>.fromOpaque(userData).retain()
   defer { retained.release() }
+  let binding = retained.takeUnretainedValue()
   outValue.pointee = 0
   outException.pointee = 0
-  // The core guarantees this callback only while the engine exists. The temporary retain above also keeps the closure
-  // alive if close() is reentered.
-  guard let engine = Engine.lookup(instance), engine.isOpen else {
+  guard let engine = binding.engine, engine.isOpen else {
     return JSBAY_INSTANCE_NOT_FOUND
   }
-  let scope = engine.beginCallbackScope()
-  defer { engine.endCallbackScope(scope) }
+  let callbackScope = engine.beginCallbackScope()
+  defer { engine.endCallbackScope(callbackScope) }
+  var thisHandle: UInt64 = 0
+  let thisStatus = jsbay_local_retain(scopeRaw, thisLocal, &thisHandle)
+  guard thisStatus.rawValue == JSBAY_OK.rawValue else { return thisStatus }
+  callbackScope.trackBorrowedHandle(thisHandle)
   let thisValue = Value(engine: engine, handle: thisHandle, ownership: .borrowed)
-  scope.trackBorrowed(thisValue)
-  let values: [Value]
+  callbackScope.trackBorrowed(thisValue)
+  var values: [Value] = []
+  values.reserveCapacity(argc)
   if let args {
-    values = (0..<argc).map { index in
-      let value = Value(engine: engine, handle: args[index], ownership: .borrowed)
-      scope.trackBorrowed(value)
-      return value
+    for index in 0..<argc {
+      var argHandle: UInt64 = 0
+      let argStatus = jsbay_local_retain(scopeRaw, args[index], &argHandle)
+      guard argStatus.rawValue == JSBAY_OK.rawValue else { return argStatus }
+      callbackScope.trackBorrowedHandle(argHandle)
+      let value = Value(engine: engine, handle: argHandle, ownership: .borrowed)
+      callbackScope.trackBorrowed(value)
+      values.append(value)
     }
-  } else {
-    values = []
   }
   do {
-    outValue.pointee = try retained.takeUnretainedValue().callback(thisValue, values)
-      .callbackHandle(for: engine)
-    return JSBAY_OK
+    let result = try binding.callback(thisValue, values)
+    try engine.requireSame(result)
+    let importStatus = jsbay_local_import(scopeRaw, result.handle, outValue)
+    return importStatus
   } catch let error as JsException {
     do {
-      outException.pointee = try error.value.callbackHandle(for: engine)
-      return JSBAY_EXCEPTION
+      try engine.requireSame(error.value)
+      let importStatus = jsbay_local_import(scopeRaw, error.value.handle, outException)
+      return importStatus.rawValue == JSBAY_OK.rawValue ? JSBAY_EXCEPTION : importStatus
     } catch { return JSBAY_STALE_VALUE }
   } catch {
-    do {
-      outException.pointee = try engine.error(String(describing: error)).callbackHandle(for: engine)
-      return JSBAY_EXCEPTION
-    } catch { return JSBAY_OUT_OF_MEMORY }
+    let desc = String(describing: error)
+    let status = engine.withUTF8(desc) { utf8 in
+      jsbay_local_new_error(scopeRaw, utf8, outException)
+    }
+    return status.rawValue == JSBAY_OK.rawValue ? JSBAY_EXCEPTION : JSBAY_OUT_OF_MEMORY
   }
 }
 
 private func jsbaySwiftFinalize(_ userData: UnsafeMutableRawPointer?) {
   guard let userData else { return }
   Unmanaged<Engine.Binding>.fromOpaque(userData).release()
+}
+
+private func jsbaySwiftLocalCallback(
+  _ scopeRaw: UInt64, _ userData: UnsafeMutableRawPointer?, _ thisLocal: UInt64, _ argc: Int,
+  _ args: UnsafePointer<UInt64>?, _ outValue: UnsafeMutablePointer<UInt64>?,
+  _ outException: UnsafeMutablePointer<UInt64>?
+) -> jsbay_status_t {
+  guard let userData, let outValue, let outException else { return JSBAY_INVALID_ARGUMENT }
+  let retained = Unmanaged<Engine.LocalBinding>.fromOpaque(userData).retain()
+  defer { retained.release() }
+  let binding = retained.takeUnretainedValue()
+  outValue.pointee = 0
+  outException.pointee = 0
+  guard let engine = binding.engine, engine.isOpen else {
+    return JSBAY_INSTANCE_NOT_FOUND
+  }
+  let turn = engine.borrowTurnScope(scopeRaw)
+  defer { engine.returnTurnScope(turn) }
+  do {
+    let argBuffer = UnsafeBufferPointer(start: args, count: argc)
+    outValue.pointee = try binding.callback(turn, thisLocal, argBuffer)
+    return JSBAY_OK
+  } catch let error as JsException {
+    do {
+      try engine.requireSame(error.value)
+      let importStatus = jsbay_local_import(scopeRaw, error.value.handle, outException)
+      return importStatus.rawValue == JSBAY_OK.rawValue ? JSBAY_EXCEPTION : importStatus
+    } catch { return JSBAY_STALE_VALUE }
+  } catch {
+    let desc = String(describing: error)
+    let status = engine.withUTF8(desc) { utf8 in
+      jsbay_local_new_error(scopeRaw, utf8, outException)
+    }
+    return status.rawValue == JSBAY_OK.rawValue ? JSBAY_EXCEPTION : JSBAY_OUT_OF_MEMORY
+  }
+}
+
+private func jsbaySwiftLocalFinalize(_ userData: UnsafeMutableRawPointer?) {
+  guard let userData else { return }
+  Unmanaged<Engine.LocalBinding>.fromOpaque(userData).release()
+}
+
+private func jsbaySwiftNumberCallback(
+  _ userData: UnsafeMutableRawPointer?, _ argc: Int, _ args: UnsafePointer<Double>?,
+  _ outValue: UnsafeMutablePointer<Double>?
+) -> jsbay_status_t {
+  guard let userData, let outValue else { return JSBAY_INVALID_ARGUMENT }
+  let binding = Unmanaged<Engine.NumberBinding>.fromOpaque(userData).takeUnretainedValue()
+  do {
+    outValue.pointee = try binding.callback(UnsafeBufferPointer(start: args, count: argc))
+    return JSBAY_OK
+  } catch {
+    return JSBAY_INVALID_ARGUMENT
+  }
+}
+
+private func jsbaySwiftNumberFinalize(_ userData: UnsafeMutableRawPointer?) {
+  guard let userData else { return }
+  Unmanaged<Engine.NumberBinding>.fromOpaque(userData).release()
 }
 
 private func jsbaySwiftSyncStart(

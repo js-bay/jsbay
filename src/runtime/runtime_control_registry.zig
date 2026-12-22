@@ -8,6 +8,39 @@ pub const ShutdownStatus = struct { phase: ShutdownPhase, remaining_ms: u64 };
 
 pub const HandlerStatus = enum(u8) { installing, ready, removing, failed };
 
+pub const FAST_ABORT_INTERRUPT: u32 = 1 << 0;
+pub const FAST_ABORT_CANCELLED: u32 = 1 << 1;
+pub const FAST_ABORT_DEADLINE: u32 = 1 << 2;
+pub const FAST_ABORT_ANY: u32 = FAST_ABORT_INTERRUPT | FAST_ABORT_CANCELLED | FAST_ABORT_DEADLINE;
+pub const FAST_ENTER_BLOCK_BUDGET: u32 = 1 << 3;
+pub const FAST_ENTER_BLOCK_PHASE: u32 = 1 << 4;
+pub const FAST_ENTER_BLOCK_HANDLER: u32 = 1 << 5;
+pub const FAST_ENTER_BLOCK_MASK: u32 = FAST_ENTER_BLOCK_BUDGET | FAST_ENTER_BLOCK_PHASE | FAST_ENTER_BLOCK_HANDLER;
+
+/// Recompute the packed atomic summary word from InterruptState's fields under `registry_mutex` (or owner init).
+pub fn computeFastBits(state: *const InterruptState) u32 {
+    var bits: u32 = 0;
+    if (state.interrupt_requested != 0) bits |= FAST_ABORT_INTERRUPT;
+    if (state.shutdown_phase == .cancelled or state.shutdown_phase == .drained) bits |= FAST_ABORT_CANCELLED;
+    if (state.deadline_ms != 0 or state.budget_deadline_ms != 0 or state.shutdown_deadline_ms != 0) bits |= FAST_ABORT_DEADLINE;
+    if (state.budget_millis != 0) bits |= FAST_ENTER_BLOCK_BUDGET;
+    if (state.shutdown_phase != .open) bits |= FAST_ENTER_BLOCK_PHASE;
+    if (state.handler_status != .ready) bits |= FAST_ENTER_BLOCK_HANDLER;
+    return bits;
+}
+
+pub fn syncFastBitsLocked(state: *InterruptState) void {
+    const bits = computeFastBits(state);
+    @atomicStore(u32, &state.fast_abort_bits, bits, .release);
+    if (state.op_flags_ptr) |op_flags| {
+        if ((bits & FAST_ABORT_ANY) != 0) {
+            _ = op_flags.fetchOr(instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+        } else {
+            _ = op_flags.fetchAnd(~instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+        }
+    }
+}
+
 /// Per-instance state shared between public control calls and backend interrupt trampolines. Registry access is serialized; interrupt flags and deadlines use atomic access. Backend trampoline structs preserve their shared field prefix.
 pub const InterruptState = extern struct {
     /// Non-zero when an interrupt has been requested. Read by the trampoline on every interrupt check.
@@ -26,12 +59,16 @@ pub const InterruptState = extern struct {
     exec_epoch: u64 = 0,
     /// Monotonic target epoch for user interrupts (via fetchMax).
     interrupt_target: u64 = 0,
+    generation: u64 = 0,
+    cooperative: bool = false,
     /// Backend tag used by control-plane calls while holding registry_mutex.
     backend_tag: backend.BackendC = .primary,
-    generation: u64 = 0,
     handler_status: HandlerStatus = .ready,
     registration_waiters: usize = 0,
     active_handler_users: usize = 0,
+    /// Packed atomic summary of abort flags, deadlines, budget arming, phase, and handler status; kept strictly outside the backend trampoline prefix.
+    fast_abort_bits: u32 = 0,
+    op_flags_ptr: ?*std.atomic.Value(u32) = null,
 };
 
 fn assertTrampolinePrefix(comptime Shadow: type) void {
@@ -53,7 +90,7 @@ fn assertTrampolinePrefix(comptime Shadow: type) void {
             @compileError("backend interrupt state field offsets must match InterruptState");
         }
     }
-    if (@sizeOf(Shadow) != @offsetOf(InterruptState, "backend_tag")) {
+    if (@sizeOf(Shadow) != @offsetOf(InterruptState, "generation")) {
         @compileError("backend interrupt state must end at the InterruptState shared prefix");
     }
 }
@@ -164,11 +201,12 @@ pub fn initForInstanceWithHooks(
         .budget_millis = 0,
         .budget_deadline_ms = 0,
         .budget_depth = 0,
-        .exec_epoch = 0,
-        .interrupt_target = 0,
         .backend_tag = backend_tag,
         .generation = generation,
+        .cooperative = (inst.execution_policy == .cooperative),
         .handler_status = .installing,
+        .fast_abort_bits = FAST_ENTER_BLOCK_HANDLER,
+        .op_flags_ptr = &inst.op_flags,
     };
 
     registry_mutex.lock();
@@ -218,7 +256,9 @@ pub fn initForInstanceWithHooks(
 
     registry_mutex.lock();
     if (installed) {
-        state.handler_status = .ready;
+        @atomicStore(HandlerStatus, &state.handler_status, .ready, .release);
+        syncFastBitsLocked(state);
+        @atomicStore(?*InterruptState, &inst.control_state, state, .release);
         registry_condition.broadcast();
         registry_mutex.unlock();
         return true;
@@ -237,7 +277,11 @@ fn markRegistrationFailed(
     failure_hook: ?RegistrationFailureHook,
 ) void {
     registry_mutex.lock();
-    if (registry.get(instance_id) == state) state.handler_status = .failed;
+    if (registry.get(instance_id) == state) {
+        state.op_flags_ptr = null;
+        state.handler_status = .failed;
+        syncFastBitsLocked(state);
+    }
     registry_condition.broadcast();
     registry_mutex.unlock();
     if (failure_hook) |hook| hook(context);
@@ -272,7 +316,7 @@ fn installInterruptHandler(inst: *instance_map.EngineInstance, state: *Interrupt
                 const qjs_state: *qjs_mod.QjsInterruptState = @ptrCast(state);
                 qjs_mod.qjsInstallInterruptHandler(m.runtime, qjs_state);
             },
-            .jsc => {
+            .jsc => if (!state.cooperative) {
                 const jsc_mod = @import("../backend/jsc.zig");
                 const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(state);
                 // 50ms watchdog period — keeps requestInterrupt latency low without incurring meaningful overhead on normal scripts.
@@ -292,7 +336,7 @@ fn installInterruptHandler(inst: *instance_map.EngineInstance, state: *Interrupt
                         const qjs_state: *Mod.QjsInterruptState = @ptrCast(state);
                         const rt: E.Runtime = @ptrFromInt(a.runtime_addr);
                         Mod.qjsInstallInterruptHandler(rt, qjs_state);
-                    } else {
+                    } else if (!state.cooperative) {
                         const jsc_mod = @import("../backend/jsc.zig");
                         const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(state);
                         const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
@@ -343,9 +387,19 @@ pub fn deinitForInstanceWithWaitObserver(
         registry_mutex.unlock();
         return false;
     }
-    state.handler_status = .removing;
+    @atomicStore(HandlerStatus, &state.handler_status, .removing, .release);
+    state.op_flags_ptr = null;
+    syncFastBitsLocked(state);
+    if (@atomicLoad(?*InterruptState, &inst.control_state, .acquire) == state) {
+        @atomicStore(?*InterruptState, &inst.control_state, null, .release);
+    }
     while (state.active_handler_users != 0) registry_condition.wait(&registry_mutex);
     registry_mutex.unlock();
+
+    // Drain any fast-turn frames that read `inst.control_state` before uninstalling or freeing `InterruptState`.
+    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const drained_turn = @import("turn_directory.zig").enterExclusiveWait(instance_id, inst.generation, cur_tid);
+    defer if (drained_turn) @import("turn_directory.zig").leaveExclusive(instance_id, inst.generation);
 
     // Uninstall from the backend BEFORE freeing the state — otherwise the JS thread could read freed memory if it fires a check between takeState and here.
     {
@@ -355,7 +409,7 @@ pub fn deinitForInstanceWithWaitObserver(
                     const qjs_mod = @import("../backend.zig").ActiveEngineModule;
                     qjs_mod.qjsUninstallInterruptHandler(m.runtime);
                 },
-                .jsc => {
+                .jsc => if (!state.cooperative) {
                     const jsc_mod = @import("../backend/jsc.zig");
                     const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
                     jsc_mod.jscUninstallInterruptHandler(group);
@@ -371,7 +425,7 @@ pub fn deinitForInstanceWithWaitObserver(
                             const Mod = backend.EngineModule(cand);
                             const rt: E.Runtime = @ptrFromInt(a.runtime_addr);
                             Mod.qjsUninstallInterruptHandler(rt);
-                        } else {
+                        } else if (!state.cooperative) {
                             const jsc_mod = @import("../backend/jsc.zig");
                             const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
                             const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(ctx));
@@ -439,6 +493,7 @@ pub fn supportsMidScriptUserInterruptForBackend(tag: backend.BackendType, jsc_po
 }
 
 pub fn supportsMidScriptUserInterruptForState(state: *const InterruptState, jsc_polling_enabled: bool) bool {
+    if (state.cooperative) return false;
     const tag = backend.backendFromC(@backingInt(state.backend_tag)) orelse return false;
     return supportsMidScriptUserInterruptForBackend(tag, jsc_polling_enabled);
 }

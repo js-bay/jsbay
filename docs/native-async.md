@@ -29,19 +29,37 @@ Save this program as `native-async-example.c`. It queues a completed host result
 #define TEXT(value) ((jsbay_utf8_t){(const uint8_t *)(value), sizeof(value) - 1})
 static bool received = false;
 
-static jsbay_status_t finished(int id, void *data, jsbay_value_t receiver,
-                               size_t argc, const jsbay_value_t *args,
-                               jsbay_value_t *out, jsbay_value_t *exception) {
-    (void)data;
+static jsbay_status_t finished(jsbay_scope_t scope, void *data, jsbay_local_t receiver,
+                               size_t argc, const jsbay_local_t *args,
+                               jsbay_local_t *out, jsbay_local_t *exception) {
+    int id = *(int *)data;
     (void)receiver;
     jsbay_engine_stop_loop(id);
     if (argc != 1) return JSBAY_INVALID_ARGUMENT;
-    jsbay_bytes_t bytes = {0};
-    jsbay_status_t status = jsbay_value_to_utf8(args[0], &bytes, exception);
+    uint8_t buf[16] = {0};
+    size_t len = 0;
+    jsbay_status_t status = jsbay_local_to_utf8_into(scope, args[0], buf, sizeof(buf), &len, exception);
     if (status != JSBAY_OK) return status;
-    received = bytes.len == 5 && memcmp(bytes.data, "ready", 5) == 0;
-    jsbay_free_bytes(bytes);
-    return jsbay_value_undefined(id, out);
+    received = len == 5 && memcmp(buf, "ready", 5) == 0;
+    *out = JSBAY_LOCAL_UNDEFINED;
+    return JSBAY_OK;
+}
+
+struct setup_ctx {
+    jsbay_value_t promise;
+    int ok;
+};
+
+static jsbay_status_t publish_promise(jsbay_scope_t scope, void *user_data) {
+    struct setup_ctx *ctx = (struct setup_ctx *)user_data;
+    jsbay_local_t global = 0, promise = 0, exc = 0;
+    if (jsbay_local_global(scope, &global) != JSBAY_OK ||
+        jsbay_local_import(scope, ctx->promise, &promise) != JSBAY_OK ||
+        jsbay_local_set(scope, global, TEXT("nativeResult"), promise, &exc) != JSBAY_OK) {
+        return JSBAY_OK;
+    }
+    ctx->ok = 1;
+    return JSBAY_OK;
 }
 
 static jsbay_status_t complete_read(uint64_t request) {
@@ -50,16 +68,17 @@ static jsbay_status_t complete_read(uint64_t request) {
 }
 
 int main(void) {
-    const int id = 1;
+    int id = 1;
     uint64_t request = 0;
-    jsbay_value_t promise = 0, global = 0, function = 0, value = 0, exception = 0;
+    jsbay_value_t promise = 0, function = 0, value = 0, exception = 0;
+    struct setup_ctx setup = {0, 0};
     int result = 1;
     if (!jsbay_engine_create(id, NULL, NULL)) return result;
-    if (jsbay_engine_bind(id, TEXT("finished"), finished, NULL, NULL,
-                          &function, &exception) != JSBAY_OK) goto done;
+    if (jsbay_engine_bind_local(id, TEXT("finished"), finished, &id, NULL,
+                                &function, &exception) != JSBAY_OK) goto done;
     if (jsbay_promise_create(id, &request, &promise, &exception) != JSBAY_OK) goto done;
-    if (jsbay_engine_global(id, &global) != JSBAY_OK) goto done;
-    if (jsbay_value_set(global, TEXT("nativeResult"), promise, &exception) != JSBAY_OK) goto done;
+    setup.promise = promise;
+    if (jsbay_engine_with_turn(id, publish_promise, &setup) != JSBAY_OK || !setup.ok) goto done;
     if (jsbay_engine_evaluate(id, TEXT("nativeResult.then(finished); void 0"),
                               TEXT("app.js"), NULL, &value, &exception) != JSBAY_OK) goto done;
     if (complete_read(request) != JSBAY_OK) goto done;
@@ -70,7 +89,6 @@ done:
     if (value) jsbay_value_release(value);
     if (exception) jsbay_value_release(exception);
     if (function) jsbay_value_release(function);
-    if (global) jsbay_value_release(global);
     if (promise) jsbay_value_release(promise);
     jsbay_engine_destroy(id);
     return result;

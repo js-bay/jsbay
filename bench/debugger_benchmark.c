@@ -27,7 +27,6 @@ struct state {
     int instance_id;
     uint16_t port;
     jsbay_value_t function;
-    jsbay_value_t undefined_this;
 };
 
 static uint64_t now_ns(void) {
@@ -37,43 +36,77 @@ static uint64_t now_ns(void) {
     return (uint64_t)value.tv_sec * UINT64_C(1000000000) + (uint64_t)value.tv_nsec;
 }
 
-static int call_workload(struct state *state, unsigned calls, uint64_t *out_sum) {
+struct workload_turn_ctx {
+    jsbay_value_t function;
+    unsigned calls;
+    uint64_t sum;
+    int ok;
+};
+
+static jsbay_status_t call_workload_turn(jsbay_scope_t scope, void *user_data) {
+    struct workload_turn_ctx *ctx = user_data;
+    jsbay_local_t fn = JSBAY_LOCAL_EMPTY;
+    if (jsbay_local_import(scope, ctx->function, &fn) != JSBAY_OK) {
+        ctx->ok = 0;
+        return JSBAY_OK;
+    }
+    jsbay_scope_mark_t mark = 0;
+    if (jsbay_scope_mark(scope, &mark) != JSBAY_OK) {
+        ctx->ok = 0;
+        return JSBAY_OK;
+    }
     uint64_t sum = 0;
-    for (unsigned i = 0; i < calls; ++i) {
-        jsbay_value_t value = 0;
-        jsbay_value_t exception = 0;
+    for (unsigned i = 0; i < ctx->calls; ++i) {
+        jsbay_local_t value = JSBAY_LOCAL_EMPTY;
+        jsbay_local_t exception = JSBAY_LOCAL_EMPTY;
         double result = 0;
-        const int ok = jsbay_value_call(state->function, state->undefined_this, NULL, 0, &value,
-                                        &exception) == JSBAY_OK &&
-                       jsbay_value_to_number(value, &result) == JSBAY_OK && result == 499500;
-        if (value)
-            jsbay_value_release(value);
-        if (exception)
-            jsbay_value_release(exception);
-        if (!ok)
-            return 0;
+        const int ok = jsbay_local_call_0(scope, fn, JSBAY_LOCAL_UNDEFINED, &value, &exception) == JSBAY_OK &&
+                       jsbay_local_to_number(scope, value, &result) == JSBAY_OK && result == 499500;
+        (void)jsbay_scope_rewind(scope, mark);
+        if (!ok) {
+            ctx->ok = 0;
+            return JSBAY_OK;
+        }
         sum += (uint64_t)result;
     }
-    *out_sum = sum;
+    ctx->sum = sum;
+    ctx->ok = 1;
+    return JSBAY_OK;
+}
+
+static int call_workload(struct state *state, unsigned calls, uint64_t *out_sum) {
+    struct workload_turn_ctx ctx = {state->function, calls, 0, 0};
+    if (jsbay_engine_with_turn(state->instance_id, call_workload_turn, &ctx) != JSBAY_OK || !ctx.ok)
+        return 0;
+    *out_sum = ctx.sum;
     return 1;
 }
 
-static int condition_hits(struct state *state, uint64_t *out_hits) {
-    jsbay_value_t value = 0;
-    jsbay_value_t exception = 0;
+struct hits_turn_ctx {
+    uint64_t hits;
+    int ok;
+};
+
+static jsbay_status_t condition_hits_turn(jsbay_scope_t scope, void *user_data) {
+    struct hits_turn_ctx *ctx = user_data;
+    jsbay_local_t value = JSBAY_LOCAL_EMPTY;
+    jsbay_local_t exception = JSBAY_LOCAL_EMPTY;
     double hits = 0;
     const jsbay_status_t status =
-        jsbay_engine_evaluate(state->instance_id, TEXT("globalThis.__debugConditionHits || 0"),
-                              TEXT("debugger-benchmark-check.js"), NULL, &value, &exception);
-    const int ok =
-        status == JSBAY_OK && jsbay_value_to_number(value, &hits) == JSBAY_OK && hits >= 0;
-    if (value)
-        jsbay_value_release(value);
-    if (exception)
-        jsbay_value_release(exception);
-    if (!ok)
+        jsbay_local_evaluate(scope, TEXT("globalThis.__debugConditionHits || 0"),
+                             TEXT("debugger-benchmark-check.js"), NULL, &value, &exception);
+    if (status == JSBAY_OK && jsbay_local_to_number(scope, value, &hits) == JSBAY_OK && hits >= 0) {
+        ctx->hits = (uint64_t)hits;
+        ctx->ok = 1;
+    }
+    return JSBAY_OK;
+}
+
+static int condition_hits(struct state *state, uint64_t *out_hits) {
+    struct hits_turn_ctx ctx = {0, 0};
+    if (jsbay_engine_with_turn(state->instance_id, condition_hits_turn, &ctx) != JSBAY_OK || !ctx.ok)
         return 0;
-    *out_hits = (uint64_t)hits;
+    *out_hits = ctx.hits;
     return 1;
 }
 
@@ -94,8 +127,7 @@ static void *owner_main(void *opaque) {
     else if (!state->failed)
         inspector_started = 1;
     if (!state->failed &&
-        (jsbay_value_undefined(state->instance_id, &state->undefined_this) != JSBAY_OK ||
-         jsbay_engine_evaluate(
+        (jsbay_engine_evaluate(
              state->instance_id, (jsbay_utf8_t){(const uint8_t *)source, sizeof(source) - 1u},
              TEXT("debugger-benchmark.js"), NULL, &state->function, &exception) != JSBAY_OK ||
          !state->function))
@@ -146,8 +178,6 @@ static void *owner_main(void *opaque) {
 done:
     if (state->function)
         jsbay_value_release(state->function);
-    if (state->undefined_this)
-        jsbay_value_release(state->undefined_this);
     if (inspector_started)
         jsbay_engine_inspector_stop(state->instance_id);
     if (created)

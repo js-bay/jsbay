@@ -1,4 +1,4 @@
-//! HyperBox64 vs Baseline Value Engine Comprehensive Benchmark Suite.
+//! HyperValue64 vs Baseline Value Engine Comprehensive Benchmark Suite.
 //!
 //! Measures exact physical performance across:
 //! 1. Primitive Creation and Roundtrip (Int32, Double, Bool)
@@ -8,9 +8,9 @@
 //! 5. Memory Footprint and Allocation Reduction
 
 const std = @import("std");
-const hyper_box = @import("hyper_box");
-const HyperValue = hyper_box.Value;
-const GenerationalSlotMap = hyper_box.GenerationalSlotMap;
+const hyper_value = @import("hyper_value");
+const HyperValue = hyper_value.Value;
+const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
 
 const BaselineEntry = struct {
     instance_id: i32,
@@ -50,7 +50,7 @@ fn printRow(name: []const u8, iters: u64, elapsed_ns: u64) void {
 pub fn main() !void {
     const allocator = std.heap.page_allocator;
     std.debug.print("\n============================================================================================\n", .{});
-    std.debug.print("  HYPERBOX64 VALUE ENGINE & GENERATIONAL SLOT MAP BENCHMARK SUITE\n", .{});
+    std.debug.print("  HYPERVALUE64 VALUE ENGINE & GENERATIONAL SLOT MAP BENCHMARK SUITE\n", .{});
     std.debug.print("  Architecture: Apple Silicon ARM64 | Optimization: ReleaseFast | Clock: Monotonic\n", .{});
     std.debug.print("============================================================================================\n", .{});
 
@@ -78,7 +78,7 @@ pub fn main() !void {
         printRow("Baseline Tagged Union Int32", PRIM_ITERS, elapsed);
     }
 
-    // HyperBox64 Int32
+    // HyperValue64 Int32
     {
         var dummy_sum: i64 = 0;
         const start = getNs();
@@ -93,7 +93,7 @@ pub fn main() !void {
         }
         const elapsed = getNs() - start;
         std.mem.doNotOptimizeAway(dummy_sum);
-        printRow("HyperBox64 Int32 (Bit-Packed Quiet-NaN)", PRIM_ITERS, elapsed);
+        printRow("HyperValue64 Int32 (Bit-Packed Quiet-NaN)", PRIM_ITERS, elapsed);
     }
 
     // Baseline Double conversion
@@ -114,7 +114,7 @@ pub fn main() !void {
         printRow("Baseline Tagged Union Float64", PRIM_ITERS, elapsed);
     }
 
-    // HyperBox64 Double
+    // HyperValue64 Double
     {
         var dummy_sum: f64 = 0;
         const start = getNs();
@@ -129,10 +129,10 @@ pub fn main() !void {
         }
         const elapsed = getNs() - start;
         std.mem.doNotOptimizeAway(dummy_sum);
-        printRow("HyperBox64 Float64 (IEEE-754 Raw Unboxed)", PRIM_ITERS, elapsed);
+        printRow("HyperValue64 Float64 (IEEE-754 Raw Unboxed)", PRIM_ITERS, elapsed);
     }
 
-    // HyperBox64 Boolean Predicate
+    // HyperValue64 Boolean Predicate
     {
         var dummy_count: u64 = 0;
         const start = getNs();
@@ -147,7 +147,7 @@ pub fn main() !void {
         }
         const elapsed = getNs() - start;
         std.mem.doNotOptimizeAway(dummy_count);
-        printRow("HyperBox64 Boolean Predicate", PRIM_ITERS, elapsed);
+        printRow("HyperValue64 Boolean Predicate", PRIM_ITERS, elapsed);
     }
 
     // -------------------------------------------------------------------------
@@ -173,7 +173,7 @@ pub fn main() !void {
         printRow("Baseline Slice std.mem.eql (memcmp)", SSO_ITERS * 2, elapsed);
     }
 
-    // HyperBox64: ssoEquals (Single 64-bit integer compare in CPU register)
+    // HyperValue64: ssoEquals (Single 64-bit integer compare in CPU register)
     {
         var sso_vals: [test_keys.len]HyperValue = undefined;
         for (test_keys, 0..) |k, idx| {
@@ -191,7 +191,7 @@ pub fn main() !void {
         }
         const elapsed = getNs() - start;
         std.mem.doNotOptimizeAway(match_count);
-        printRow("HyperBox64 ssoEquals (u64 Register CMP)", SSO_ITERS * 2, elapsed);
+        printRow("HyperValue64 ssoEquals (u64 Register CMP)", SSO_ITERS * 2, elapsed);
     }
 
     // -------------------------------------------------------------------------
@@ -227,7 +227,7 @@ pub fn main() !void {
             slot_handles[i] = try slot_map.insert(1, i + 1, false);
         }
         const elapsed = getNs() - start;
-        printRow("HyperBox SlotMap.insert (FIFO Intrusive Pool)", HANDLE_COUNT, elapsed);
+        printRow("HyperValue SlotMap.insert (FIFO Intrusive Pool)", HANDLE_COUNT, elapsed);
     }
 
     // --- Benchmark 3B: Random / Mixed Lookups ---
@@ -262,7 +262,7 @@ pub fn main() !void {
         }
         const elapsed = getNs() - start;
         std.mem.doNotOptimizeAway(dummy_sum);
-        printRow("HyperBox SlotMap.get (O(1) Direct Index)", LOOKUP_ITERS, elapsed);
+        printRow("HyperValue SlotMap.get (O(1) Direct Index)", LOOKUP_ITERS, elapsed);
     }
 
     // --- Benchmark 3C: Detach & Teardown Throughput ---
@@ -311,7 +311,7 @@ pub fn main() !void {
             if (removed == null) break;
         }
         const elapsed = getNs() - start;
-        printRow("HyperBox detachFirstForInstance (O(1))", DROP_COUNT, elapsed);
+        printRow("HyperValue detachFirstForInstance (O(1))", DROP_COUNT, elapsed);
     }
 
     // -------------------------------------------------------------------------
@@ -339,7 +339,7 @@ pub fn main() !void {
         printRow("Baseline Retain (Mutex + HashMap)", LIFE_ITERS, elapsed);
     }
 
-    // HyperBox64: Primitive Bypass on Retain
+    // HyperValue64: Primitive Bypass on Retain
     {
         var dummy_out: u64 = 0;
         const start = getNs();
@@ -354,7 +354,7 @@ pub fn main() !void {
         }
         const elapsed = getNs() - start;
         std.mem.doNotOptimizeAway(dummy_out);
-        printRow("HyperBox64 Retain (Primitive Bypass)", LIFE_ITERS, elapsed);
+        printRow("HyperValue64 Retain (Primitive Bypass)", LIFE_ITERS, elapsed);
     }
 
     // -------------------------------------------------------------------------
@@ -362,16 +362,16 @@ pub fn main() !void {
     // -------------------------------------------------------------------------
     printHeader("5. Memory Footprint Analysis: 100,000 Primitive Values");
     const baseline_heap_bytes = 100_000 * (@sizeOf(u64) + @sizeOf(BaselineEntry) + 16);
-    const hyperbox_heap_bytes: usize = 0; // Completely unboxed in 64-bit value!
+    const hypervalue_heap_bytes: usize = 0; // Completely unboxed in 64-bit value!
 
     std.debug.print("Baseline Primitive Handle Memory:  {d:>8} KB (100,000 heap table entries)\n", .{baseline_heap_bytes / 1024});
-    std.debug.print("HyperBox64 Primitive Memory:       {d:>8} KB (0 heap allocations, 100% unboxed)\n", .{hyperbox_heap_bytes});
+    std.debug.print("HyperValue64 Primitive Memory:       {d:>8} KB (0 heap allocations, 100% unboxed)\n", .{hypervalue_heap_bytes});
     std.debug.print("Heap Memory Savings for Primitives:{d:>8.1}%\n", .{100.0});
 
     std.debug.print("\n=== Memory Footprint: 100,000 Heap Object Handles ===\n", .{});
     const baseline_cap_bytes = baseline_map.capacity() * (@sizeOf(u64) + @sizeOf(BaselineEntry) + @sizeOf(u8));
     const slot_map_bytes = slot_map.slots.capacity * @sizeOf(@TypeOf(slot_map.slots.items[0]));
     std.debug.print("Baseline AutoHashMap Capacity:     {d:>8} entries | Memory: {d:>6} KB\n", .{ baseline_map.capacity(), baseline_cap_bytes / 1024 });
-    std.debug.print("HyperBox SlotMap Capacity:         {d:>8} slots   | Memory: {d:>6} KB\n", .{ slot_map.slots.capacity, slot_map_bytes / 1024 });
+    std.debug.print("HyperValue SlotMap Capacity:         {d:>8} slots   | Memory: {d:>6} KB\n", .{ slot_map.slots.capacity, slot_map_bytes / 1024 });
     std.debug.print("============================================================================================\n\n", .{});
 }

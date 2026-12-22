@@ -64,23 +64,82 @@ const Fixture = struct {
         return value;
     }
 
+    fn evalToNumber(self: *Fixture, value: u64) !f64 {
+        const Ctx = struct {
+            value: u64,
+            number: f64 = 0,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                if (c_api.jsbay_local_import(scope, s.value, &lv) != api_ok) return 2;
+                return c_api.jsbay_local_to_number(scope, lv, &s.number);
+            }
+        };
+        var ctx = Ctx{ .value = value };
+        try testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        return ctx.number;
+    }
+
+    fn evalToBool(self: *Fixture, value: u64) !bool {
+        const Ctx = struct {
+            value: u64,
+            flag: bool = false,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 0;
+                if (c_api.jsbay_local_import(scope, s.value, &lv) != api_ok) return 2;
+                return c_api.jsbay_local_to_bool(scope, lv, &s.flag);
+            }
+        };
+        var ctx = Ctx{ .value = value };
+        try testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        return ctx.flag;
+    }
+
     fn expectAnswer(self: *Fixture) !void {
         const value = try self.evaluateOk("6 * 7");
         defer _ = c_api.jsbay_value_release(value);
-        var number: f64 = 0;
-        try testing.expectEqual(api_ok, c_api.jsbay_value_to_number(value, &number));
-        try testing.expectEqual(@as(f64, 42), number);
+        try testing.expectEqual(@as(f64, 42), try self.evalToNumber(value));
     }
 
-    fn textOf(self: *Fixture, comptime to_text: anytype, value: u64) ![]u8 {
-        _ = self;
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        var exception: u64 = 0;
-        try testing.expectEqual(api_ok, to_text(value, &bytes, &exception));
-        defer c_api.jsbay_free_bytes(bytes);
-        try testing.expectEqual(@as(u64, 0), exception);
-        const data = bytes.data orelse return error.NoBytes;
-        return testing.allocator.dupe(u8, data[0..bytes.len]);
+    const TextKind = enum { json, utf8 };
+
+    fn localTextStatus(scope: u64, comptime kind: TextKind, value: u64, buf: []u8, out_len: *usize, exception: *u64) c_int {
+        var lv: u64 = 0;
+        const st = c_api.jsbay_local_import(scope, value, &lv);
+        if (st != api_ok) return st;
+        return switch (kind) {
+            .json => c_api.jsbay_local_to_json_into(scope, lv, buf.ptr, buf.len, out_len, exception),
+            .utf8 => c_api.jsbay_local_to_utf8_into(scope, lv, buf.ptr, buf.len, out_len, exception),
+        };
+    }
+
+    fn textOf(self: *Fixture, comptime kind: TextKind, value: u64) ![]u8 {
+        const Ctx = struct {
+            value: u64,
+            out: []u8 = &.{},
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                var buf: [512 * 1024]u8 = undefined;
+                var out_len: usize = 0;
+                var exception: u64 = 0;
+                const st = localTextStatus(scope, kind, s.value, &buf, &out_len, &exception);
+                if (st != api_ok or exception != 0) {
+                    s.err = error.TestUnexpectedResult;
+                    return api_ok;
+                }
+                s.out = testing.allocator.dupe(u8, buf[0..out_len]) catch |e| {
+                    s.err = e;
+                    return api_ok;
+                };
+                return api_ok;
+            }
+        };
+        var ctx = Ctx{ .value = value };
+        try testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx));
+        if (ctx.err) |e| return e;
+        return ctx.out;
     }
 
     fn prepare(self: *Fixture) !void {
@@ -90,8 +149,8 @@ const Fixture = struct {
             \\   rows: Array.from({ length: 1500 }, (_, i) => ({ i, label: 'row-' + i, nested: { even: i % 2 === 0 } })) })
         );
         self.big_string = try self.evaluateOk("'h\\u00e9llo-\\u03ba\\u03cc\\u03c3\\u03bc\\u03bf\\u03c2-'.repeat(8000)");
-        self.expected_json = try self.textOf(c_api.jsbay_value_to_json, self.big_object);
-        self.expected_utf8 = try self.textOf(c_api.jsbay_value_to_utf8, self.big_string);
+        self.expected_json = try self.textOf(.json, self.big_object);
+        self.expected_utf8 = try self.textOf(.utf8, self.big_string);
         try testing.expect(self.expected_json.len > 40000);
         try testing.expect(self.expected_utf8.len > 100000);
     }
@@ -128,26 +187,33 @@ const Fixture = struct {
     }
 
     /// Text conversion under the cap. A success must be byte-identical to the unlimited result.
-    fn convertText(self: *Fixture, op: Op, comptime to_text: anytype, value: u64, expected: []const u8) !void {
-        // Poison the outputs: the API must clear them before doing any work.
-        var bytes: c_api.Bytes = .{ .data = @ptrFromInt(0x10), .len = 77 };
-        var exception: u64 = 0xbeef;
-        const status = to_text(value, &bytes, &exception);
-        defer if (exception != 0) {
-            _ = c_api.jsbay_value_release(exception);
+    fn convertText(self: *Fixture, op: Op, comptime kind: TextKind, value: u64, expected: []const u8) !void {
+        const scratch = try testing.allocator.alloc(u8, expected.len + 1024);
+        defer testing.allocator.free(scratch);
+        const Ctx = struct {
+            value: u64,
+            buf: []u8,
+            out_len: usize = 77,
+            exception: u64 = 0xbeef,
+            status: c_int = -1,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                s.status = localTextStatus(scope, kind, s.value, s.buf, &s.out_len, &s.exception);
+                return api_ok;
+            }
         };
+        var ctx = Ctx{ .value = value, .buf = scratch };
+        const turn_status = c_api.jsbay_engine_with_turn(self.id, Ctx.run, &ctx);
+        const status = if (turn_status != api_ok) turn_status else ctx.status;
         self.record(op, status);
         switch (status) {
             api_ok => {
-                defer c_api.jsbay_free_bytes(bytes);
-                try testing.expectEqual(@as(u64, 0), exception);
-                const data = bytes.data orelse return error.NoBytes;
-                try testing.expectEqualSlices(u8, expected, data[0..bytes.len]);
+                try testing.expectEqual(@as(u64, 0), ctx.exception);
+                try testing.expectEqualSlices(u8, expected, scratch[0..ctx.out_len]);
             },
             api_exception, api_out_of_memory => {
-                try testing.expectEqual(@as(?[*]u8, null), bytes.data);
-                try testing.expectEqual(@as(usize, 0), bytes.len);
-                if (status == api_exception) try testing.expect(exception != 0) else try testing.expectEqual(@as(u64, 0), exception);
+                try testing.expectEqual(@as(usize, 0), ctx.out_len);
+                if (status == api_exception) try testing.expect(ctx.exception != 0) else try testing.expectEqual(@as(u64, 0), ctx.exception);
             },
             else => {
                 std.debug.print("unexpected status {d} under memory limit\n", .{status});
@@ -170,25 +236,30 @@ const Fixture = struct {
         try expectPair(status, value, exception);
         if (status == api_ok) {
             if (expect_number) |want| {
-                var number: f64 = 0;
-                try testing.expectEqual(api_ok, c_api.jsbay_value_to_number(value, &number));
-                try testing.expectEqual(want, number);
+                try testing.expectEqual(want, try self.evalToNumber(value));
             }
         }
     }
 
     fn errorWithStack(self: *Fixture) !void {
         // Native constructor first: it only allocates an Error object.
-        var made: u64 = 0xdead;
-        const message = "constructed-under-limit";
-        const made_status = c_api.jsbay_value_new_error(self.id, .{ .data = message, .len = message.len }, &made);
+        const ErrCtx = struct {
+            made_status: c_int = -1,
+            made: u64 = 0xdead,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const s: *@This() = @ptrCast(@alignCast(raw.?));
+                const message = "constructed-under-limit";
+                s.made_status = c_api.jsbay_local_new_error(scope, .{ .data = message, .len = message.len }, &s.made);
+                return api_ok;
+            }
+        };
+        var err_ctx = ErrCtx{};
+        const turn_st = c_api.jsbay_engine_with_turn(self.id, ErrCtx.run, &err_ctx);
+        const made_status = if (turn_st != api_ok) turn_st else err_ctx.made_status;
         self.record(.error_stack, made_status);
         switch (made_status) {
-            api_ok => {
-                defer _ = c_api.jsbay_value_release(made);
-                try testing.expect(made != 0);
-            },
-            else => try testing.expectEqual(@as(u64, 0), made),
+            api_ok => try testing.expect(err_ctx.made != 0),
+            else => if (turn_st == api_ok) try testing.expectEqual(@as(u64, 0), err_ctx.made),
         }
 
         // Script-created Error captures a stack through several frames. Only the frame name is checked: whether the stack text also carries the message header differs per backend. The depth stays small because unoptimized QuickJS builds have a tight native stack budget.
@@ -211,16 +282,14 @@ const Fixture = struct {
         self.record(.error_stack, status);
         try expectPair(status, value, exception);
         if (status == api_ok) {
-            var flag = false;
-            try testing.expectEqual(api_ok, c_api.jsbay_value_to_bool(value, &flag));
-            try testing.expect(flag);
+            try testing.expect(try self.evalToBool(value));
         }
     }
 
     /// Runs every operation once under the current cap.
     fn runAll(self: *Fixture) !void {
-        try self.convertText(.to_json, c_api.jsbay_value_to_json, self.big_object, self.expected_json);
-        try self.convertText(.to_utf8, c_api.jsbay_value_to_utf8, self.big_string, self.expected_utf8);
+        try self.convertText(.to_json, .json, self.big_object, self.expected_json);
+        try self.convertText(.to_utf8, .utf8, self.big_string, self.expected_utf8);
         try self.errorWithStack();
         try self.evalUnderLimit(
             .array_build,
@@ -310,6 +379,6 @@ test "oom sweep: host APIs stay valid and the engine recovers at every memory he
     }
 
     // Same engine, same inputs: the unlimited results match the pre-sweep ones.
-    try fixture.convertText(.to_json, c_api.jsbay_value_to_json, fixture.big_object, fixture.expected_json);
-    try fixture.convertText(.to_utf8, c_api.jsbay_value_to_utf8, fixture.big_string, fixture.expected_utf8);
+    try fixture.convertText(.to_json, .json, fixture.big_object, fixture.expected_json);
+    try fixture.convertText(.to_utf8, .utf8, fixture.big_string, fixture.expected_utf8);
 }

@@ -8,6 +8,17 @@ internal object Native {
 
     external fun create(id: Int): Boolean
 
+    external fun createEx(
+        id: Int,
+        maxTimers: Long,
+        maxTsfnHandles: Long,
+        maxPendingCalls: Long,
+        maxPendingBytes: Long,
+        maxPendingTasks: Long,
+        hasLimits: Boolean,
+        synchronous: Boolean,
+    ): Long
+
     external fun createWithLimits(
         id: Int,
         maxTimers: Long,
@@ -149,65 +160,80 @@ internal object Native {
 
     external fun type(
         engine: Engine,
+        id: Int,
         value: Long,
     ): Int
 
     external fun number(
         engine: Engine,
+        id: Int,
         value: Long,
     ): Double
 
     external fun bool(
         engine: Engine,
+        id: Int,
         value: Long,
     ): Boolean
 
     external fun toUtf8(
         engine: Engine,
+        id: Int,
         value: Long,
     ): String
 
     external fun toJson(
         engine: Engine,
+        id: Int,
         value: Long,
     ): String
 
     external fun get(
+        id: Int,
         value: Long,
         key: String,
     ): LongArray
 
     external fun set(
         engine: Engine,
+        id: Int,
         objectValue: Long,
         key: String,
         value: Long,
     )
 
     external fun call(
+        id: Int,
         function: Long,
         thisValue: Long,
         args: LongArray,
     ): LongArray
 
     external fun construct(
+        id: Int,
         function: Long,
         args: LongArray,
     ): LongArray
 
     external fun has(
+        id: Int,
         value: Long,
         key: String,
     ): LongArray
 
     external fun delete(
+        id: Int,
         value: Long,
         key: String,
     ): LongArray
 
-    external fun keys(value: Long): LongArray
+    external fun keys(
+        id: Int,
+        value: Long,
+    ): LongArray
 
     external fun instanceOf(
+        id: Int,
         value: Long,
         constructor: Long,
     ): LongArray
@@ -281,6 +307,315 @@ internal object Native {
 
     external fun copyBuffer(
         engine: Engine,
+        id: Int,
         value: Long,
     ): ByteArray
+
+    external fun withTurn(
+        id: Int,
+        engine: Engine,
+        callback: TurnCallback<*>,
+    ): Any?
+
+    external fun keyCreate(
+        engine: Engine,
+        id: Int,
+        name: String,
+    ): Long
+
+    external fun keyRelease(key: Long)
+
+    external fun bindLocal(
+        id: Int,
+        name: String,
+        callback: LocalCallback,
+    ): LongArray
+
+    external fun scopeMark(
+        engine: Engine,
+        scope: Long,
+    ): Long
+
+    external fun scopeRewind(
+        engine: Engine,
+        scope: Long,
+        mark: Long,
+    )
+
+    external fun localImport(
+        engine: Engine,
+        scope: Long,
+        value: Long,
+    ): Long
+
+    external fun localRetain(
+        scope: Long,
+        value: Long,
+    ): LongArray
+
+    external fun localGlobal(
+        engine: Engine,
+        scope: Long,
+    ): Long
+
+    external fun localEvaluate(
+        engine: Engine,
+        scope: Long,
+        source: ByteArray,
+        filename: String,
+    ): Long
+
+    external fun localNewObject(
+        engine: Engine,
+        scope: Long,
+    ): Long
+
+    external fun localNewArray(
+        engine: Engine,
+        scope: Long,
+    ): Long
+
+    external fun localNewString(
+        engine: Engine,
+        scope: Long,
+        value: String,
+    ): Long
+
+    external fun localNewJson(
+        engine: Engine,
+        scope: Long,
+        value: String,
+    ): Long
+
+    external fun localNewError(
+        engine: Engine,
+        scope: Long,
+        message: String,
+    ): Long
+
+    external fun localNewArrayBuffer(
+        engine: Engine,
+        scope: Long,
+        data: ByteArray,
+    ): Long
+
+    external fun localType(
+        engine: Engine,
+        scope: Long,
+        local: Long,
+    ): Int
+
+    external fun localToBool(
+        engine: Engine,
+        scope: Long,
+        local: Long,
+    ): Boolean
+
+    external fun localToNumber(
+        engine: Engine,
+        scope: Long,
+        local: Long,
+    ): Double
+
+    external fun localToUtf8(
+        engine: Engine,
+        scope: Long,
+        local: Long,
+    ): String
+
+    external fun localToJson(
+        engine: Engine,
+        scope: Long,
+        local: Long,
+    ): String
+
+    external fun localCopyBuffer(
+        engine: Engine,
+        scope: Long,
+        local: Long,
+    ): ByteArray
+
+    external fun localGet(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: String,
+    ): Long
+
+    external fun localSet(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: String,
+        value: Long,
+    )
+
+    external fun localGetKey(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: Long,
+    ): Long
+
+    external fun localSetKey(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: Long,
+        value: Long,
+    )
+
+    external fun localHasKey(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: Long,
+    ): Boolean
+
+    external fun localDeleteKey(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: Long,
+    ): Boolean
+
+    external fun localHas(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: String,
+    ): Boolean
+
+    external fun localDelete(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        key: String,
+    ): Boolean
+
+    external fun localKeys(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+    ): Long
+
+    external fun localInstanceOf(
+        engine: Engine,
+        scope: Long,
+        value: Long,
+        constructor: Long,
+    ): Boolean
+
+    external fun localGetIndex(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        index: Int,
+    ): Long
+
+    external fun localSetIndex(
+        engine: Engine,
+        scope: Long,
+        obj: Long,
+        index: Int,
+        value: Long,
+    )
+
+    external fun localEvaluateStr(
+        engine: Engine,
+        scope: Long,
+        source: String,
+        filename: String,
+    ): Long
+
+    external fun localCall0(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+    ): Long
+
+    external fun localCall1(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+        arg0: Long,
+    ): Long
+
+    external fun localCall2(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+        arg0: Long,
+        arg1: Long,
+    ): Long
+
+    external fun localCall(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+        args: LongArray,
+    ): Long
+
+    external fun localCallWithDefaultThis(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        args: LongArray,
+    ): Long
+
+    external fun localRecordCallNumber(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+        keys: LongArray,
+        values: DoubleArray,
+        sloppyThis: Boolean,
+    ): Double
+
+    external fun localCallManyNumber(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+        args: DoubleArray,
+        argcPerCall: Int,
+        sloppyThis: Boolean,
+    ): Double
+
+    external fun localRecordCallManyNumber(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+        keys: LongArray,
+        values: DoubleArray,
+        runCount: Int,
+        f64Stride: Int,
+        sloppyThis: Boolean,
+    ): Double
+
+    external fun localRecordCallManyBuffer(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        thisValue: Long,
+        keys: LongArray,
+        f64Buffer: java.nio.ByteBuffer,
+        byteOffset: Int,
+        runCount: Int,
+        f64Stride: Int,
+        sloppyThis: Boolean,
+    ): Double
+
+    external fun localConstruct(
+        engine: Engine,
+        scope: Long,
+        function: Long,
+        args: LongArray,
+    ): Long
 }

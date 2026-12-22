@@ -87,15 +87,17 @@ test "c_api: instance capabilities follow the selected packed backend" {
     }
 }
 
-test "c_api: value API reports out of memory when engine thread state allocation fails" {
+fn noopTurn(_: u64, _: ?*anyopaque) callconv(.c) c_int {
+    return 0;
+}
+
+test "c_api: turn API reports out of memory when engine thread state allocation fails" {
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
     engine_thread_mod.failNextStateAllocationForTesting();
-    var output: u64 = 99;
-    try testing.expectEqual(@as(c_int, 6), c_api.jsbay_value_new_number(id, 42, &output));
-    try testing.expectEqual(@as(u64, 0), output);
+    try testing.expectEqual(@as(c_int, 6), c_api.jsbay_engine_with_turn(id, noopTurn, null));
 }
 
 test "c_api: evaluate reports out of memory when engine thread state allocation fails" {
@@ -111,7 +113,7 @@ test "c_api: evaluate reports out of memory when engine thread state allocation 
     try testing.expectEqual(@as(u64, 0), exception);
 }
 
-test "c_api: packed value reports out of memory when engine thread state allocation fails" {
+test "c_api: packed evaluate reports out of memory when engine thread state allocation fails" {
     if (!backend.multi_pack) return error.SkipZigTest;
     var available: [8]c_api.BackendC = undefined;
     const count = c_api.jsbay_available_backends(&available, available.len);
@@ -124,8 +126,10 @@ test "c_api: packed value reports out of memory when engine thread state allocat
 
         engine_thread_mod.failNextStateAllocationForTesting();
         var output: u64 = 99;
-        try testing.expectEqual(@as(c_int, 6), c_api.jsbay_value_new_number(id, 42, &output));
+        var exception: u64 = 99;
+        try testing.expectEqual(@as(c_int, 6), c_api.jsbay_engine_evaluate(id, .{ .data = "42", .len = 2 }, .{ .data = "packed_alloc.js", .len = 15 }, null, &output, &exception));
         try testing.expectEqual(@as(u64, 0), output);
+        try testing.expectEqual(@as(u64, 0), exception);
     }
 }
 

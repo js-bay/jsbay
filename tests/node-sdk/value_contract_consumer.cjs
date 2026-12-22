@@ -188,6 +188,164 @@ try {
   first.close()
   assert.throws(() => closedByEngine.type(), error => error && [5, 4].includes(error.status))
   closedByEngine.close()
+
+  // Verify 2nd-gen TurnScope, PropertyKey, u32 SMI slots, mark/rewind, and bindLocal.
+  const turnEngine = addon.Engine.create()
+  handles.push(turnEngine)
+  const kX = turnEngine.createKey('x')
+  const kY = turnEngine.createKey('y')
+  const kOk = turnEngine.createKey('ok')
+  const kSum = turnEngine.createKey('sum')
+  const kAddTouch = turnEngine.createKey('addTouch')
+  turnEngine.evaluate('globalThis.addTouch = function(e) { return e.x + e.y + (e.ok ? 1 : 0); }; void 0')
+  turnEngine.bindLocal('localInc', (scope, _self, nSlot) => {
+    const val = scope.toNumber(nSlot)
+    return scope.number(val + 10)
+  })
+  let escapedScope = null
+  let escapedSlot = -1
+  let retainedFromTurn = null
+  const turnSum = turnEngine.withTurn(scope => {
+    escapedScope = scope
+    const g = scope.global()
+    const obj = scope.newObject()
+    escapedSlot = obj
+    scope.setKeyNumber(obj, kX, 12.5)
+    scope.setKeyNumber(obj, kY, 7.5)
+    scope.setKeyBool(obj, kOk, true)
+    scope.setKeyString(obj, kSum, 'sum')
+    assert.equal(scope.toString(scope.getKey(obj, kSum)), 'sum')
+    const mark = scope.mark()
+    const tmp = scope.newObject()
+    assert.ok(tmp > 0)
+    scope.rewind(mark)
+    assert.throws(() => scope.getKey(tmp, kX), error => error && error.status === 5)
+    const reused = scope.newObject()
+    assert.notEqual(reused, tmp)
+    assert.throws(() => scope.getKey(tmp, kX), error => error && error.status === 5)
+    const callKeySum = scope.callKey(g, kAddTouch, obj)
+    assert.equal(scope.toNumber(callKeySum), 21)
+    const addTouch = scope.get(g, 'addTouch')
+    const sumSlot = scope.call1(addTouch, g, obj)
+    const incFn = scope.get(g, 'localInc')
+    const incSlot = scope.call1(incFn, scope.undefined, sumSlot)
+    retainedFromTurn = scope.retainValue(obj)
+    return scope.toNumber(incSlot)
+  })
+  assert.equal(turnSum, 31)
+  assert.equal(retainedFromTurn.get('x').toNumber(), 12.5)
+  retainedFromTurn.close()
+  assert.throws(() => escapedScope.global(), error => error && error.status === 5)
+  turnEngine.withTurn(scope => {
+    assert.throws(() => scope.getKey(escapedSlot, kX), error => error && error.status === 5)
+    assert.ok(Object.is(scope.toNumber(scope.number(-0)), -0), 'scope.number preserves -0')
+    const markBeforeGlobal = scope.mark()
+    const g1 = scope.global()
+    assert.equal(scope.global(), g1)
+    scope.rewind(markBeforeGlobal)
+    const g2 = scope.global()
+    assert.notEqual(g2, g1)
+    assert.equal(scope.toNumber(scope.callKey(g2, kAddTouch, scope.evaluate('({ x: 3, y: 4, ok: false })'))), 7)
+  })
+  const foreignKeyEngine = addon.Engine.create()
+  try {
+    const foreignKey = foreignKeyEngine.createKey('x')
+    turnEngine.withTurn(scope => {
+      const o = scope.newObject()
+      assert.throws(() => scope.getKey(o, foreignKey), error => error && [2, 5].includes(error.status))
+      assert.throws(() => scope.setKey(o, foreignKey, scope.number(1)), error => error && [2, 5].includes(error.status))
+      assert.throws(() => scope.setKeyNumber(o, foreignKey, 1), error => error && [2, 5].includes(error.status))
+      assert.throws(() => scope.callKey(scope.global(), foreignKey), error => error && [2, 5].includes(error.status))
+    })
+    turnEngine.withTurn(scopeA => {
+      foreignKeyEngine.withTurn(scopeB => {
+        const objA = scopeA.newObject()
+        const objB = scopeB.newObject()
+        scopeA.setKeyNumber(objA, kX, 11)
+        scopeB.setKeyNumber(objB, foreignKey, 22)
+        assert.throws(() => scopeB.toNumber(objA), error => error && error.status === 5)
+        assert.throws(() => scopeB.getKey(objA, foreignKey), error => error && error.status === 5)
+        assert.throws(() => scopeA.getKey(objB, kX), error => error && error.status === 5)
+      })
+    })
+    // Exceed 4095 rewinds on the same engine to confirm TurnSlot generations never recycle.
+    turnEngine.withTurn(scope => {
+      const m0 = scope.mark()
+      const firstObj = scope.newObject()
+      scope.setKeyNumber(firstObj, kX, 77)
+      scope.rewind(m0)
+      for (let i = 0; i < 4200; i++) {
+        const m = scope.mark()
+        const tmp = scope.newObject()
+        assert.ok(tmp > 0)
+        scope.rewind(m)
+      }
+      assert.throws(() => scope.getKey(firstObj, kX), error => error && error.status === 5)
+    })
+    assert.throws(() => turnEngine.releaseKey(foreignKey), error => error && [2, 5].includes(error.status))
+    foreignKeyEngine.withTurn(scope => {
+      const fo = scope.newObject()
+      scope.setKeyNumber(fo, foreignKey, 99)
+      assert.equal(scope.toNumber(scope.getKey(fo, foreignKey)), 99)
+    })
+    foreignKeyEngine.releaseKey(foreignKey)
+  } finally {
+    foreignKeyEngine.close()
+  }
+  turnEngine.releaseKey(kX)
+  turnEngine.withTurn(scope => {
+    const o = scope.newObject()
+    assert.throws(() => scope.getKey(o, kX), error => error && error.status === 5)
+  })
+  const kXRecord = turnEngine.createKey('x')
+  turnEngine.withTurn(scope => {
+    const g = scope.global()
+    const recordFn = scope.evaluate('(function(p) { return p.x + p.y + (p.ok ? 1 : 0); })')
+    assert.equal(scope.recordCallNumber(recordFn, g, [kXRecord, kY, kOk], [10, 9, 1]), 20)
+    const snapshotInput = new Float64Array([10, 9, 1])
+    const reentrantKeys = [kXRecord]
+    Object.defineProperty(reentrantKeys, 1, {
+      enumerable: true,
+      get() {
+        snapshotInput.fill(999)
+        return kY
+      },
+    })
+    Object.defineProperty(reentrantKeys, 2, { enumerable: true, value: kOk })
+    assert.equal(scope.recordCallNumber(recordFn, g, reentrantKeys, snapshotInput), 20)
+    const rows = new Float64Array([10, 0, 0, 20, 10, 1, 30, 1, 0])
+    assert.equal(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], rows, 3, 3), 31)
+    assert.equal(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], [10, 0, 0, 20, 10, 1, 30, 1, 0], 3, 3), 31)
+  })
+  let priorTurnMark = null
+  turnEngine.withTurn(scope => {
+    priorTurnMark = scope.mark()
+  })
+  turnEngine.withTurn(scope => {
+    assert.throws(() => scope.rewind(priorTurnMark), error => error && error.status === 2)
+    const outerMark = scope.mark()
+    const m1 = scope.mark()
+    scope.rewind(outerMark)
+    assert.throws(() => scope.rewind(m1), error => error && error.status === 2)
+    turnEngine.withTurn(inner => {
+      assert.throws(() => inner.rewind(outerMark), error => error && error.status === 2)
+    })
+    scope.rewind(outerMark)
+  })
+  const foreignMarkEngine = addon.Engine.create()
+  try {
+    turnEngine.withTurn(outerScope => {
+      const mOther = outerScope.mark()
+      foreignMarkEngine.withTurn(otherScope => {
+        assert.throws(() => otherScope.rewind(mOther), error => error && error.status === 2)
+      })
+    })
+  } finally {
+    foreignMarkEngine.close()
+  }
+  turnEngine.releaseKey(kXRecord)
+  turnEngine.close()
+  assert.throws(() => escapedScope.global(), error => error && [4, 5].includes(error.status))
 } finally {
   for (const handle of handles)
     handle.close()

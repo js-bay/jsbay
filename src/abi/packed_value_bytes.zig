@@ -3,7 +3,7 @@ const backend_dispatch = @import("../backend_dispatch.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const packed_api_value = @import("packed_api_value.zig");
 const sso_api = @import("sso_api.zig");
-const HyperValue = @import("hyper_box").Value;
+const HyperValue = @import("hyper_value").Value;
 
 pub const PackedDupResult = union(enum) {
     ok: usize,

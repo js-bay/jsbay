@@ -1,0 +1,235 @@
+//! Per-instance pre-interned property key table built on the standalone paged_slab directory.
+//!
+//! Property keys intern a QuickJS JSAtom or JSC JSStringRef once and attach it to a paged generational table bound to a single EngineInstance lifetime. Cross-thread staleness checks delegate to paged_slab without touching shard memory.
+
+const std = @import("std");
+const backend = @import("../backend.zig");
+const instance_map = @import("../runtime/instance_map.zig");
+const paged_slab = @import("paged_slab");
+const HandleCodec = @import("handle_codec.zig").HandleCodec;
+
+const ActiveEngine = backend.ActiveEngine;
+
+pub const KEY_KIND_BITS: u64 = @as(u64, 0b10) << 20;
+pub const KEY_KIND_MASK: u64 = @as(u64, 0b11) << 20;
+pub const MAX_KEY_PAGES: usize = 4096;
+pub const KEYS_PER_PAGE: usize = 64;
+pub const MAX_KEY_ROUTES: usize = 8192;
+pub const MAX_KEY_GEN: u26 = std.math.maxInt(u26);
+
+pub const DecodedKey = struct {
+    page_id: u14,
+    offset: u6,
+    generation: u26,
+};
+
+pub const ResolvedKeyMeta = struct {
+    instance_id: i32,
+    engine_generation: u64,
+    owner_thread_id: u64,
+    route_id: u16,
+    page_id: u14,
+    offset: u6,
+    generation: u26,
+};
+
+pub const BackendKey = struct {
+    atom: u32 = 0,
+    jsc_str: usize = 0,
+    jsc_val: usize = 0,
+};
+
+const KeyRouteMeta = struct {
+    instance_id: i32,
+    engine_generation: u64,
+    owner_thread_id: u64,
+};
+
+const Dir = paged_slab.Directory(BackendKey, KeyRouteMeta, .{
+    .max_pages = MAX_KEY_PAGES,
+    .max_routes = MAX_KEY_ROUTES,
+    .direct_route_cap = 0,
+    .gen_bits = 26,
+});
+
+const Codec = HandleCodec(Dir, 0b10, false);
+
+pub const KeyTable = Dir.Shard;
+
+pub const KeyPin = struct {
+    inner: Dir.Pin,
+    backend_key: BackendKey,
+
+    pub inline fn unpin(self: KeyPin, ctx: ActiveEngine.Context) void {
+        if (Dir.Shard.unpinShouldReclaim(self.inner)) |item| {
+            freeBackendKey(ctx, item.value);
+            self.inner.shard.finishReclaim(self.inner.page_id, self.inner.offset);
+        }
+    }
+};
+
+var init_mu: @import("zev").Mutex = .{};
+
+pub inline fn decodeKey(raw: u64) ?DecodedKey {
+    const d = Codec.decode(raw) orelse return null;
+    return .{
+        .page_id = @intCast(d.page_id),
+        .offset = d.offset,
+        .generation = d.generation,
+    };
+}
+
+fn isAsciiSlice(bytes: []const u8) bool {
+    for (bytes) |ch| {
+        if (ch >= 0x80) return false;
+    }
+    return true;
+}
+
+fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        const m = backend.ActiveEngineModule;
+        const c = m.c_api;
+        if (isAsciiSlice(name)) {
+            const atom = m.qjs.JS_NewAtomLen(ctx, name.ptr, name.len);
+            if (atom == 0) {
+                ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+                return null;
+            }
+            return .{ .atom = @intCast(atom) };
+        }
+        // QuickJS JS_NewAtomLen probes raw UTF-8 bytes directly and can alias Latin-1 atoms. Construct a proper JS string first for non-ASCII keys so JS_ValueToAtom canonicalizes UTF-16 code units.
+        const str_val = m.qjs.JS_NewStringLen(ctx, name.ptr, name.len);
+        if (c.jsIsException(str_val)) {
+            ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+            return null;
+        }
+        defer ActiveEngine.freeValue(ctx, str_val);
+        const atom = m.qjs.JS_ValueToAtom(ctx, str_val);
+        if (atom == 0) {
+            ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+            return null;
+        }
+        return .{ .atom = @intCast(atom) };
+    }
+    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        const m = @import("../backend/jsc.zig");
+        const common = @import("../backend/jsc/common.zig");
+        const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+        const js_str = common.jsStringFromSlice(name) orelse return null;
+        const prop_val = m.jsc.JSValueMakeString(ctx_ref, js_str);
+        if (prop_val == null) {
+            m.jsc.JSStringRelease(js_str);
+            return null;
+        }
+        m.jsc.JSValueProtect(ctx_ref, prop_val);
+        return .{
+            .jsc_str = @intFromPtr(js_str),
+            .jsc_val = @intFromPtr(prop_val),
+        };
+    }
+    _ = .{ ctx, name };
+    return null;
+}
+
+fn freeBackendKey(ctx: ActiveEngine.Context, bk: BackendKey) void {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (bk.atom != 0) backend.ActiveEngineModule.qjs.JS_FreeAtom(ctx, @intCast(bk.atom));
+        return;
+    }
+    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        const m = @import("../backend/jsc.zig");
+        const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+        if (bk.jsc_val != 0) m.jsc.JSValueUnprotect(ctx_ref, @ptrFromInt(bk.jsc_val));
+        if (bk.jsc_str != 0) m.jsc.JSStringRelease(@ptrFromInt(bk.jsc_str));
+        return;
+    }
+    _ = .{ ctx, bk };
+}
+
+pub fn tableFromOpaque(ptr: ?*anyopaque) ?*KeyTable {
+    return Dir.fromOpaque(ptr);
+}
+
+/// Return the instance's KeyTable, lazily allocating it on inst.allocator under its owner admission.
+pub fn ensureTableForInstance(inst: *instance_map.EngineInstance) ?*KeyTable {
+    if (tableFromOpaque(inst.property_keys)) |t| return t;
+    init_mu.lock();
+    defer init_mu.unlock();
+    if (tableFromOpaque(inst.property_keys)) |t| return t;
+    _ = Dir.ensureInitialized(inst.allocator);
+    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    const table = Dir.createShard(inst.allocator, inst.instance_id, .{
+        .instance_id = inst.instance_id,
+        .engine_generation = inst.generation,
+        .owner_thread_id = tid,
+    }) orelse return null;
+    inst.property_keys = table;
+    return table;
+}
+
+/// Create an interned key for an admitted primary-backend instance on its owner thread.
+pub fn createKey(table: *KeyTable, ctx: ActiveEngine.Context, name: []const u8) error{ OutOfMemory, Unsupported }!u64 {
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend)) {
+        return error.Unsupported;
+    }
+    const bk = allocBackendKey(ctx, name) orelse return error.OutOfMemory;
+    const ref = table.allocLive(bk, false) catch {
+        freeBackendKey(ctx, bk);
+        return error.OutOfMemory;
+    };
+    return Codec.encode(ref);
+}
+
+/// Validate key metadata across threads without touching table or page heap memory.
+pub fn resolveMetadata(raw: u64) ?ResolvedKeyMeta {
+    const d = Codec.decode(raw) orelse return null;
+    const m = Dir.resolveMetadata(d.ref) orelse return null;
+    return .{
+        .instance_id = m.meta.instance_id,
+        .engine_generation = m.meta.engine_generation,
+        .owner_thread_id = m.meta.owner_thread_id,
+        .route_id = m.route_id,
+        .page_id = @intCast(m.page_id),
+        .offset = m.offset,
+        .generation = @intCast(m.generation),
+    };
+}
+
+/// Pin an interned key in an already-admitted KeyTable for the duration of a property access.
+pub inline fn pinInTable(table: *KeyTable, key: u64) ?KeyPin {
+    const d = Codec.decode(key) orelse return null;
+    const p = table.pinLive(d.ref) orelse return null;
+    return .{
+        .inner = p,
+        .backend_key = p.value,
+    };
+}
+
+/// Release a live key on an already-admitted owner KeyTable, deferring backend cleanup if pinned.
+pub fn releaseInTable(table: *KeyTable, ctx: ActiveEngine.Context, key: u64) bool {
+    const d = Codec.decode(key) orelse return false;
+    return switch (table.beginRevoke(d.ref)) {
+        .not_found => false,
+        .deferred => true,
+        .reclaim => |item| blk: {
+            freeBackendKey(ctx, item.value);
+            table.finishReclaim(d.page_id, d.offset);
+            break :blk true;
+        },
+    };
+}
+
+fn destroyKeyPayload(ctx_opt: ?ActiveEngine.Context, bk: BackendKey, _: bool) void {
+    if (ctx_opt) |ctx| freeBackendKey(ctx, bk);
+}
+
+/// Release all interned property keys for an instance before freeContext / freeRuntime runs. Never allocates heap memory.
+pub fn dropInstance(instance_id: i32) void {
+    const inst = instance_map.getInstance(instance_id) orelse return;
+    const table = tableFromOpaque(inst.property_keys) orelse return;
+    inst.property_keys = null;
+    const ptrs = instance_map.getPtrs(instance_id);
+    const detached = Dir.detachShard(instance_id, table);
+    Dir.retireDetachedShard(detached, table.route_id, if (ptrs) |p| p.ctx else null, destroyKeyPayload);
+}

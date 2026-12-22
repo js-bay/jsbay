@@ -6,16 +6,28 @@ const std = @import("std");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const api_value = @import("api_value.zig");
+const local_scope = @import("local_scope.zig");
+const instance_map = @import("../runtime/instance_map.zig");
+const engine_thread = @import("../runtime/engine_thread.zig");
+const runtime_control = @import("../runtime/runtime_control.zig");
+const jsc_val_mod = @import("../backend/jsc/value.zig");
 const qjs = backend.ActiveEngineModule.qjs;
 const jsc = @import("../backend/jsc/jsc_c.zig");
 
 pub const Callback = *const fn (i32, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int;
+pub const LocalCallback = local_scope.LocalCallback;
+pub const LocalF64Callback = *const fn (?*anyopaque, usize, ?[*]const f64, *f64) callconv(.c) c_int;
 pub const Finalize = *const fn (?*anyopaque) callconv(.c) void;
 
 pub const Binding = struct {
     instance_id: i32,
     allocator: std.mem.Allocator,
-    callback: Callback,
+    shard: ?*api_value.ValueShard = null,
+    inst: ?*instance_map.EngineInstance = null,
+    thread_state: ?*engine_thread.InstanceThreadState = null,
+    callback: ?Callback = null,
+    local_callback: ?LocalCallback = null,
+    f64_callback: ?LocalF64Callback = null,
     user_data: ?*anyopaque,
     finalize: ?Finalize,
     name: [:0]u8,
@@ -23,9 +35,10 @@ pub const Binding = struct {
     committed: bool = false,
     aborted: bool = false,
     retired: bool = false,
+    slot_id: usize = 0,
     function_key: usize = 0,
+    vm_ctx: ?backend.ActiveEngine.Context = null,
     // JSC bindings own a root distinct from the caller-owned return Value.
-    jsc_ctx: ?backend.ActiveEngine.Context = null,
     jsc_root: ?backend.ActiveEngine.Value = null,
 };
 
@@ -33,10 +46,78 @@ pub const Installed = struct { function: backend.ActiveEngine.Value, binding: *B
 pub const InstallResult = union(enum) { installed: Installed, exception: backend.ActiveEngine.Value, out_of_memory };
 
 var mutex: sync.Mutex = .{};
+var initialized = std.atomic.Value(bool).init(false);
+var registry_allocator: ?std.mem.Allocator = null;
 var bindings: std.ArrayList(?*Binding) = .empty;
+var jsc_bindings: std.AutoHashMapUnmanaged(usize, *Binding) = .{};
+
+pub fn ensureInitialized(allocator: std.mem.Allocator) void {
+    if (initialized.load(.acquire)) return;
+    mutex.lock();
+    defer mutex.unlock();
+    if (registry_allocator == null) registry_allocator = allocator;
+    initialized.store(true, .release);
+}
+var binding_epoch = std.atomic.Value(u64).init(1);
 const INLINE_HANDLES_CAP: usize = 8;
-var jsc_mic_key: usize = 0;
-var jsc_mic_binding: ?Binding = null;
+const TL_CACHE_SIZE: usize = 64;
+
+threadlocal var tl_jsc_epoch: u64 = 0;
+threadlocal var tl_jsc_keys: [TL_CACHE_SIZE]usize = std.mem.zeroes([TL_CACHE_SIZE]usize);
+threadlocal var tl_jsc_bindings: [TL_CACHE_SIZE]*const Binding = undefined;
+
+threadlocal var tl_qjs_epoch: u64 = 0;
+threadlocal var tl_qjs_slots: [TL_CACHE_SIZE]usize = std.mem.zeroes([TL_CACHE_SIZE]usize);
+threadlocal var tl_qjs_bindings: [TL_CACHE_SIZE]*const Binding = undefined;
+
+fn lookupJscBinding(key: usize) ?*const Binding {
+    const epoch = binding_epoch.load(.acquire);
+    if (tl_jsc_epoch != epoch) {
+        @memset(&tl_jsc_keys, 0);
+        tl_jsc_epoch = epoch;
+    }
+    const idx = (key >> 4) & (TL_CACHE_SIZE - 1);
+    if (tl_jsc_keys[idx] == key) {
+        const cached = tl_jsc_bindings[idx];
+        if (cached.alive) return cached;
+    }
+    mutex.lock();
+    defer mutex.unlock();
+    const item = jsc_bindings.get(key) orelse return null;
+    if (!item.alive) return null;
+    if (binding_epoch.load(.acquire) == tl_jsc_epoch) {
+        tl_jsc_keys[idx] = key;
+        tl_jsc_bindings[idx] = item;
+    }
+    return item;
+}
+
+inline fn lookupQjsBindingPtr(slot: usize) ?*const Binding {
+    const epoch = binding_epoch.load(.acquire);
+    if (tl_qjs_epoch != epoch) {
+        @memset(&tl_qjs_slots, 0);
+        tl_qjs_epoch = epoch;
+    }
+    const tag = slot +% 1;
+    const idx = slot & (TL_CACHE_SIZE - 1);
+    if (tag != 0 and tl_qjs_slots[idx] == tag) {
+        const cached = tl_qjs_bindings[idx];
+        if (cached.alive) return cached;
+    }
+    mutex.lock();
+    defer mutex.unlock();
+    const item = (if (slot < bindings.items.len) bindings.items[slot] else null) orelse return null;
+    if (!item.alive) return null;
+    if (tag != 0 and binding_epoch.load(.acquire) == tl_qjs_epoch) {
+        tl_qjs_slots[idx] = tag;
+        tl_qjs_bindings[idx] = item;
+    }
+    return item;
+}
+
+fn lookupQjsBinding(slot: usize) ?Binding {
+    return if (lookupQjsBindingPtr(slot)) |item| item.* else null;
+}
 
 fn statusException(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend.ActiveEngine.Value {
     _ = backend.ActiveEngineModule.qjs.JS_ThrowTypeError(ctx, message);
@@ -44,12 +125,26 @@ fn statusException(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) ba
 }
 
 pub fn install(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
-    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscInstall(alloc, id, ctx, name, callback, user_data, finalize);
+    return installImpl(alloc, id, ctx, name, callback, null, null, user_data, finalize);
+}
+
+pub fn installLocal(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, local_callback: LocalCallback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
+    return installImpl(alloc, id, ctx, name, null, local_callback, null, user_data, finalize);
+}
+
+pub fn installLocalF64(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, f64_callback: LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
+    return installImpl(alloc, id, ctx, name, null, null, f64_callback, user_data, finalize);
+}
+
+fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
+    ensureInitialized(alloc);
+    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscInstall(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
     if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
-        return spikeInstall(alloc, id, ctx, name, callback, user_data, finalize);
+        if (callback) |cb| return spikeInstall(alloc, id, ctx, name, cb, user_data, finalize);
+        return .out_of_memory;
     }
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
-        _ = .{ alloc, id, ctx, name, callback, user_data, finalize };
+        _ = .{ alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize };
         return .out_of_memory;
     }
     const m = backend.ActiveEngineModule;
@@ -58,7 +153,20 @@ pub fn install(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
         alloc.free(name_z);
         return .out_of_memory;
     };
-    binding.* = .{ .instance_id = id, .allocator = alloc, .callback = callback, .user_data = user_data, .finalize = finalize, .name = name_z };
+    binding.* = .{
+        .instance_id = id,
+        .allocator = alloc,
+        .shard = api_value.shardForInstance(id),
+        .inst = instance_map.getInstance(id),
+        .thread_state = engine_thread.threadStateForFastPath(id),
+        .callback = callback,
+        .local_callback = local_callback,
+        .f64_callback = f64_callback,
+        .user_data = user_data,
+        .finalize = finalize,
+        .name = name_z,
+        .vm_ctx = ctx,
+    };
     mutex.lock();
     const slot = bindings.items.len;
     if (slot > std.math.maxInt(i32)) {
@@ -67,7 +175,9 @@ pub fn install(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
         alloc.destroy(binding);
         return .out_of_memory;
     }
-    bindings.append(std.heap.c_allocator, binding) catch {
+    const reg_alloc = registry_allocator orelse alloc;
+    binding.slot_id = slot;
+    bindings.append(reg_alloc, binding) catch {
         mutex.unlock();
         alloc.free(name_z);
         alloc.destroy(binding);
@@ -75,14 +185,19 @@ pub fn install(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
     };
     mutex.unlock();
 
-    const data = m.c_api.jsbay_qjs_JS_NewInt32(ctx, @intCast(slot));
-    if (m.c_api.jsIsException(data)) {
-        m.c_api.jsbay_qjs_JS_FreeValue(ctx, m.qjs.JS_GetException(ctx));
-        kill(slot);
-        return .out_of_memory;
-    }
-    defer m.c_api.jsbay_qjs_JS_FreeValue(ctx, data);
-    const function = m.c_api.jsbay_qjs_JS_NewCFunctionData(ctx, &trampoline, name_z.ptr, 0, data);
+    // QuickJS stores the magic parameter in int16_t; fall back to closure func_data above INT16_MAX.
+    const function = if ((local_callback != null or f64_callback != null) and slot <= std.math.maxInt(i16))
+        m.c_api.jsbay_qjs_JS_NewCFunctionMagic(ctx, &localMagicTrampoline, name_z.ptr, 0, m.qjs.JS_CFUNC_generic_magic, @intCast(slot))
+    else blk: {
+        const data = m.c_api.jsbay_qjs_JS_NewInt32(ctx, @intCast(slot));
+        if (m.c_api.jsIsException(data)) {
+            m.c_api.jsbay_qjs_JS_FreeValue(ctx, m.qjs.JS_GetException(ctx));
+            kill(slot);
+            return .out_of_memory;
+        }
+        defer m.c_api.jsbay_qjs_JS_FreeValue(ctx, data);
+        break :blk m.c_api.jsbay_qjs_JS_NewCFunctionData(ctx, &trampoline, name_z.ptr, 0, data);
+    };
     if (m.c_api.jsIsException(function)) {
         m.c_api.jsbay_qjs_JS_FreeValue(ctx, m.qjs.JS_GetException(ctx));
         kill(slot);
@@ -118,7 +233,7 @@ pub fn install(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
 
 fn releaseJscRoot(binding: *Binding) void {
     if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
-    const ctx = binding.jsc_ctx orelse return;
+    const ctx = binding.vm_ctx orelse return;
     const root = binding.jsc_root orelse return;
     binding.jsc_root = null;
     @import("../backend/jsc.zig").jsc.JSValueUnprotect(@ptrCast(ctx), root);
@@ -136,7 +251,8 @@ fn addBinding(binding: *Binding) ?usize {
     defer mutex.unlock();
     const slot = bindings.items.len;
     if (slot > std.math.maxInt(i32)) return null;
-    bindings.append(std.heap.c_allocator, binding) catch return null;
+    const reg_alloc = registry_allocator orelse binding.allocator;
+    bindings.append(reg_alloc, binding) catch return null;
     return slot;
 }
 
@@ -186,7 +302,7 @@ fn spikeInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Con
         alloc.free(name_z);
         return .out_of_memory;
     };
-    binding.* = .{ .instance_id = id, .allocator = alloc, .callback = callback, .user_data = user_data, .finalize = finalize, .name = name_z };
+    binding.* = .{ .instance_id = id, .allocator = alloc, .shard = api_value.shardForInstance(id), .callback = callback, .user_data = user_data, .finalize = finalize, .name = name_z };
     const slot = addBinding(binding) orelse {
         alloc.free(name_z);
         alloc.destroy(binding);
@@ -276,29 +392,26 @@ fn spikeTrampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEn
     }
     var result: u64 = 0;
     var thrown: u64 = 0;
-    const rc = binding.callback(binding.instance_id, binding.user_data, borrowed_this, argc, if (argc == 0) null else handles_slice.ptr, &result, &thrown);
+    const rc = binding.callback.?(binding.instance_id, binding.user_data, borrowed_this, argc, if (argc == 0) null else handles_slice.ptr, &result, &thrown);
     if (rc == 0 and result != 0 and thrown == 0) {
-        const owned = api_value.takeOwnedOrSynthesize(binding.instance_id, result) orelse return spikeThrow(ctx, "invalid native callback result");
-        if (owned.instance_id != binding.instance_id) {
-            api_value.freeTaken(owned);
-            return spikeThrow(ctx, "native callback returned foreign value");
+        switch (api_value.takeOwnedForCallback(binding.instance_id, ctx, result)) {
+            .ok => |owned| return owned.value,
+            .foreign => return spikeThrow(ctx, "native callback returned foreign value"),
+            .invalid => return spikeThrow(ctx, "invalid native callback result"),
         }
-        return owned.value;
     }
     if (rc == 1 and result == 0 and thrown != 0) {
-        const owned = api_value.takeOwnedOrSynthesize(binding.instance_id, thrown) orelse return spikeThrow(ctx, "invalid native callback exception");
-        if (owned.instance_id != binding.instance_id) {
-            api_value.freeTaken(owned);
-            return spikeThrow(ctx, "native callback returned foreign exception");
+        switch (api_value.takeOwnedForCallback(binding.instance_id, ctx, thrown)) {
+            .ok => |owned| return spikeThrowValue(ctx, owned.value),
+            .foreign => return spikeThrow(ctx, "native callback returned foreign exception"),
+            .invalid => return spikeThrow(ctx, "invalid native callback exception"),
         }
-        // Transfer the owned exception into the spike bridge pending-throw slot (value, not string).
-        return spikeThrowValue(ctx, owned.value);
     }
     // destroy-during-trap returns INVALID_ARGUMENT with empty outs — surface as a throw; caller APIs see a dead instance.
     return spikeThrow(ctx, "native callback returned invalid status");
 }
 
-fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
+fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
     const m = @import("../backend/jsc.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const name_z = alloc.dupeSentinel(u8, name, 0) catch return .out_of_memory;
@@ -317,13 +430,42 @@ fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Conte
     };
     // The binding table must root the function independently of the Value returned to the C caller. A released public handle must not make an escaped global function collectible or let its address be reused.
     m.jsc.JSValueProtect(ctx_ref, function);
-    binding.* = .{ .instance_id = id, .allocator = alloc, .callback = callback, .user_data = user_data, .finalize = finalize, .name = name_z, .function_key = @intFromPtr(function), .jsc_ctx = ctx, .jsc_root = function };
-    _ = addBinding(binding) orelse {
+    binding.* = .{
+        .instance_id = id,
+        .allocator = alloc,
+        .shard = api_value.shardForInstance(id),
+        .inst = instance_map.getInstance(id),
+        .thread_state = engine_thread.threadStateForFastPath(id),
+        .callback = callback,
+        .local_callback = local_callback,
+        .f64_callback = f64_callback,
+        .user_data = user_data,
+        .finalize = finalize,
+        .name = name_z,
+        .function_key = @intFromPtr(function),
+        .vm_ctx = ctx,
+        .jsc_root = function,
+    };
+    mutex.lock();
+    const jsc_slot = bindings.items.len;
+    const jsc_reg_ok = blk: {
+        if (jsc_slot > std.math.maxInt(i32)) break :blk false;
+        const reg_alloc = registry_allocator orelse alloc;
+        bindings.append(reg_alloc, binding) catch break :blk false;
+        jsc_bindings.put(reg_alloc, binding.function_key, binding) catch {
+            _ = bindings.pop();
+            break :blk false;
+        };
+        binding.slot_id = jsc_slot;
+        break :blk true;
+    };
+    mutex.unlock();
+    if (!jsc_reg_ok) {
         releaseJscRoot(binding);
         alloc.free(name_z);
         alloc.destroy(binding);
         return .out_of_memory;
-    };
+    }
     const global = m.jsc.JSContextGetGlobalObject(ctx_ref);
     var exception: m.jsc.JSValueRef = null;
     m.jsc.JSObjectSetProperty(ctx_ref, global, js_name, function, 0, &exception);
@@ -363,10 +505,8 @@ pub fn commit(binding: *Binding) void {
 /// Failed C API binding does not transfer user_data. Leave any function that escaped through an accessor as a tombstone so it rejects safely.
 pub fn abort(binding: *Binding) void {
     mutex.lock();
-    if (jsc_mic_key == binding.function_key) {
-        jsc_mic_key = 0;
-        jsc_mic_binding = null;
-    }
+    _ = binding_epoch.fetchAdd(1, .seq_cst);
+    if (binding.function_key != 0) _ = jsc_bindings.remove(binding.function_key);
     if (binding.retired) {
         mutex.unlock();
         binding.allocator.free(binding.name);
@@ -383,23 +523,16 @@ pub fn abort(binding: *Binding) void {
 }
 
 fn copy(slot: usize) ?Binding {
-    mutex.lock();
-    defer mutex.unlock();
-    const binding = if (slot < bindings.items.len) bindings.items[slot] else null;
-    const live = binding orelse return null;
-    if (!live.alive) return null;
-    return live.*;
+    return lookupQjsBinding(slot);
 }
 
 fn kill(slot: usize) void {
     mutex.lock();
+    _ = binding_epoch.fetchAdd(1, .seq_cst);
     const binding = if (slot < bindings.items.len) bindings.items[slot] else null;
     if (slot < bindings.items.len) bindings.items[slot] = null;
     if (binding) |item| {
-        if (jsc_mic_key == item.function_key) {
-            jsc_mic_key = 0;
-            jsc_mic_binding = null;
-        }
+        if (item.function_key != 0) _ = jsc_bindings.remove(item.function_key);
     }
     mutex.unlock();
     if (binding) |item| destroyBinding(item, false);
@@ -407,10 +540,8 @@ fn kill(slot: usize) void {
 
 fn killFunction(key: usize) void {
     mutex.lock();
-    if (jsc_mic_key == key) {
-        jsc_mic_key = 0;
-        jsc_mic_binding = null;
-    }
+    _ = binding_epoch.fetchAdd(1, .seq_cst);
+    _ = jsc_bindings.remove(key);
     var retired: ?*Binding = null;
     for (bindings.items) |*entry| {
         const binding = entry.* orelse continue;
@@ -425,15 +556,8 @@ fn killFunction(key: usize) void {
 }
 
 pub fn dropInstance(id: i32) void {
-    // Detach one binding at a time so teardown never allocates.  A finalizer is arbitrary host code and therefore always runs after releasing the registry lock.
-    mutex.lock();
-    if (jsc_mic_binding) |b| {
-        if (b.instance_id == id) {
-            jsc_mic_key = 0;
-            jsc_mic_binding = null;
-        }
-    }
-    mutex.unlock();
+    // Detach one binding at a time so teardown never allocates. A finalizer is arbitrary host code and therefore always runs after releasing the registry lock.
+    _ = binding_epoch.fetchAdd(1, .seq_cst);
     while (true) {
         mutex.lock();
         var retired: ?*Binding = null;
@@ -442,7 +566,8 @@ pub fn dropInstance(id: i32) void {
             const binding = entry.* orelse continue;
             if (binding.instance_id != id) continue;
             entry.* = null;
-            // An accessor can request destroy while install() is still waiting to publish its function handle.  The caller will shortly abort that provisional binding, so preserve its allocation until then.
+            if (binding.function_key != 0) _ = jsc_bindings.remove(binding.function_key);
+            // An accessor can request destroy while install() is still waiting to publish its function handle. The caller will shortly abort that provisional binding, so preserve its allocation until then.
             if (!binding.committed and !binding.aborted) {
                 binding.alive = false;
                 binding.retired = true;
@@ -462,116 +587,263 @@ pub fn dropInstance(id: i32) void {
     }
 }
 
+inline fn bindingAbortCheck(binding: *const Binding) ?[*:0]const u8 {
+    if (binding.inst) |inst| {
+        const flags = inst.op_flags.load(.acquire);
+        if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) return "native binding is gone";
+        if ((flags & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
+            if (inst.control_state) |ctrl| if (runtime_control.shouldAbortFast(ctrl)) return "execution interrupted";
+        }
+    }
+    return null;
+}
+
+fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, binding: *const Binding) qjs.JSValue {
+    const m = backend.ActiveEngineModule;
+    if (bindingAbortCheck(binding)) |msg| return statusException(ctx, msg);
+    const f64_cb = binding.f64_callback orelse return statusException(ctx, "native binding is gone");
+    const count: usize = if (argc > 0) @intCast(argc) else 0;
+    var stack_args: [INLINE_HANDLES_CAP]f64 = undefined;
+    var heap_args: ?[]f64 = null;
+    defer if (heap_args) |h| binding.allocator.free(h);
+    const args_slice = if (count <= INLINE_HANDLES_CAP)
+        stack_args[0..count]
+    else blk: {
+        const h = binding.allocator.alloc(f64, count) catch return m.qjs.JS_ThrowOutOfMemory(ctx);
+        heap_args = h;
+        break :blk h;
+    };
+    var coerced = false;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const raw = argv[i];
+        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+            if (raw.tag == m.qjs.JS_TAG_INT) {
+                args_slice[i] = @floatFromInt(local_scope.plan_host.qjsInt32FromVal(raw));
+                continue;
+            }
+            if (raw.tag == m.qjs.JS_TAG_FLOAT64) {
+                args_slice[i] = raw.u.float64;
+                continue;
+            }
+        }
+        coerced = true;
+        var d: f64 = 0;
+        if (m.qjs.JS_ToFloat64(ctx, &d, raw) < 0) return m.c_api.JS_EXCEPTION;
+        args_slice[i] = d;
+    }
+    if (coerced) if (bindingAbortCheck(binding)) |msg| return statusException(ctx, msg);
+    var out_val: f64 = 0;
+    const rc = f64_cb(binding.user_data, count, if (count == 0) null else args_slice.ptr, &out_val);
+    if (rc == 0) {
+        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+            return .{ .u = .{ .float64 = out_val }, .tag = m.qjs.JS_TAG_FLOAT64 };
+        }
+        return m.qjs.JS_NewFloat64(ctx, out_val);
+    }
+    return statusException(ctx, "native f64 callback failed");
+}
+
+inline fn dispatchQjsLocal(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, binding: *const Binding) qjs.JSValue {
+    if (binding.f64_callback != null) return dispatchQjsF64(ctx, argc, argv, binding);
+    const m = backend.ActiveEngineModule;
+    const local_cb = binding.local_callback orelse return statusException(ctx, "native binding is gone");
+    const count: usize = if (argc > 0) @intCast(argc) else 0;
+    const arg_slice: []const backend.ActiveEngine.Value = if (count == 0 or argv == null) &[_]backend.ActiveEngine.Value{} else argv[0..count];
+    return switch (local_scope.runLocalCallbackBound(ctx, binding.instance_id, binding.allocator, binding.shard, binding.inst, binding.thread_state, local_cb, binding.user_data, this_value, arg_slice)) {
+        .ok => |val| val,
+        .exception => |exc| m.qjs.JS_Throw(ctx, exc),
+        .error_message => |msg| statusException(ctx, msg),
+    };
+}
+
+fn localMagicTrampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, magic: c_int) callconv(.c) qjs.JSValue {
+    const m = backend.ActiveEngineModule;
+    if (magic < 0) return m.c_api.JS_EXCEPTION;
+    const binding = lookupQjsBindingPtr(@intCast(magic)) orelse return statusException(ctx, "native binding is gone");
+    if (binding.vm_ctx != ctx) return statusException(ctx, "native binding is gone");
+    return dispatchQjsLocal(ctx, this_value, argc, argv, binding);
+}
+
 fn trampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, _: c_int, func_data: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
     const m = backend.ActiveEngineModule;
     var slot_i64: i64 = 0;
     if (m.qjs.JS_ToInt64(ctx, &slot_i64, func_data[0]) < 0 or slot_i64 < 0) return m.c_api.JS_EXCEPTION;
-    const binding = copy(@intCast(slot_i64)) orelse return statusException(ctx, "native binding is gone");
+    const binding = lookupQjsBindingPtr(@intCast(slot_i64)) orelse return statusException(ctx, "native binding is gone");
+    if (binding.vm_ctx != ctx) return statusException(ctx, "native binding is gone");
     const count: usize = if (argc > 0) @intCast(argc) else 0;
-    const borrowed_this = api_value.putBorrowed(binding.instance_id, this_value) orelse return m.qjs.JS_ThrowOutOfMemory(ctx);
-    defer api_value.revokeBorrowed(borrowed_this);
+    if (binding.local_callback != null or binding.f64_callback != null) {
+        return dispatchQjsLocal(ctx, this_value, argc, argv, binding);
+    }
+    const cb = binding.callback orelse return statusException(ctx, "native binding is gone");
+    const borrowed_this = if (binding.shard) |shard|
+        api_value.putBorrowedOnShard(shard, this_value) orelse return m.qjs.JS_ThrowOutOfMemory(ctx)
+    else
+        api_value.putBorrowed(binding.instance_id, this_value) orelse return m.qjs.JS_ThrowOutOfMemory(ctx);
+    defer if (binding.shard) |shard| api_value.revokeBorrowedOnShard(shard, borrowed_this) else api_value.revokeBorrowed(borrowed_this);
     var stack_handles: [INLINE_HANDLES_CAP]u64 = undefined;
     var heap_handles: ?[]u64 = null;
-    defer if (heap_handles) |h| std.heap.c_allocator.free(h);
+    defer if (heap_handles) |h| binding.allocator.free(h);
     const handles_slice = if (count <= INLINE_HANDLES_CAP)
         stack_handles[0..count]
     else blk: {
-        const h = std.heap.c_allocator.alloc(u64, count) catch return m.qjs.JS_ThrowOutOfMemory(ctx);
+        const h = binding.allocator.alloc(u64, count) catch return m.qjs.JS_ThrowOutOfMemory(ctx);
         heap_handles = h;
         break :blk h;
     };
     var borrowed_count: usize = 0;
-    defer for (handles_slice[0..borrowed_count]) |handle| api_value.revokeBorrowed(handle);
+    defer for (handles_slice[0..borrowed_count]) |handle| {
+        if (binding.shard) |shard| api_value.revokeBorrowedOnShard(shard, handle) else api_value.revokeBorrowed(handle);
+    };
     while (borrowed_count < count) : (borrowed_count += 1) {
-        const handle = api_value.putBorrowed(binding.instance_id, argv[borrowed_count]) orelse return m.qjs.JS_ThrowOutOfMemory(ctx);
+        const handle = if (binding.shard) |shard|
+            api_value.putBorrowedOnShard(shard, argv[borrowed_count]) orelse return m.qjs.JS_ThrowOutOfMemory(ctx)
+        else
+            api_value.putBorrowed(binding.instance_id, argv[borrowed_count]) orelse return m.qjs.JS_ThrowOutOfMemory(ctx);
         handles_slice[borrowed_count] = handle;
     }
     var result: u64 = 0;
     var exception: u64 = 0;
-    const rc = binding.callback(binding.instance_id, binding.user_data, borrowed_this, count, if (count == 0) null else handles_slice.ptr, &result, &exception);
+    const rc = cb(binding.instance_id, binding.user_data, borrowed_this, count, if (count == 0) null else handles_slice.ptr, &result, &exception);
     if (rc == 0 and result != 0 and exception == 0) {
-        const value = api_value.takeOwnedOrSynthesize(binding.instance_id, result) orelse return statusException(ctx, "invalid native callback result");
-        if (value.instance_id != binding.instance_id) {
-            api_value.freeTaken(value);
-            return statusException(ctx, "native callback returned foreign value");
+        switch (api_value.takeOwnedForCallback(binding.instance_id, ctx, result)) {
+            .ok => |value| return value.value,
+            .foreign => return statusException(ctx, "native callback returned foreign value"),
+            .invalid => return statusException(ctx, "invalid native callback result"),
         }
-        return value.value;
     }
     if (rc == 1 and result == 0 and exception != 0) {
-        const thrown = api_value.takeOwnedOrSynthesize(binding.instance_id, exception) orelse return statusException(ctx, "invalid native callback exception");
-        if (thrown.instance_id != binding.instance_id) {
-            api_value.freeTaken(thrown);
-            return statusException(ctx, "native callback returned foreign exception");
+        switch (api_value.takeOwnedForCallback(binding.instance_id, ctx, exception)) {
+            .ok => |thrown| return m.qjs.JS_Throw(ctx, thrown.value),
+            .foreign => return statusException(ctx, "native callback returned foreign exception"),
+            .invalid => return statusException(ctx, "invalid native callback exception"),
         }
-        return m.qjs.JS_Throw(ctx, thrown.value);
     }
     return statusException(ctx, "native callback returned invalid status");
+}
+
+fn dispatchJscF64(ctx: jsc.JSContextRef, argc: usize, argv: [*c]const jsc.JSValueRef, exception: [*c]jsc.JSValueRef, live: *const Binding) jsc.JSValueRef {
+    const m = @import("../backend/jsc.zig");
+    const common = @import("../backend/jsc/common.zig");
+    if (bindingAbortCheck(live)) |msg| return common.throwError(ctx, exception, std.mem.span(msg));
+    const f64_cb = live.f64_callback orelse return common.throwError(ctx, exception, "native binding is gone");
+    var stack_args: [INLINE_HANDLES_CAP]f64 = undefined;
+    var heap_args: ?[]f64 = null;
+    defer if (heap_args) |h| live.allocator.free(h);
+    const args_slice = if (argc <= INLINE_HANDLES_CAP)
+        stack_args[0..argc]
+    else blk: {
+        const h = live.allocator.alloc(f64, argc) catch return common.throwError(ctx, exception, "out of memory");
+        heap_args = h;
+        break :blk h;
+    };
+    var coerced = false;
+    var i: usize = 0;
+    while (i < argc) : (i += 1) {
+        const raw = argv[i];
+        if ((comptime @sizeOf(usize) == 8) and jsc_val_mod.hasVerifiedNanBox()) {
+            if (jsc_val_mod.decodeVerifiedPrimitive(raw)) |prim| switch (prim) {
+                .int32 => |iv| {
+                    args_slice[i] = @floatFromInt(iv);
+                    continue;
+                },
+                .float64 => |dv| {
+                    args_slice[i] = dv;
+                    continue;
+                },
+                else => {},
+            };
+        }
+        coerced = true;
+        var inner_exc: m.jsc.JSValueRef = null;
+        const d = m.jsc.JSValueToNumber(ctx, raw, &inner_exc);
+        if (inner_exc != null) {
+            exception.* = inner_exc;
+            return m.jsc.JSValueMakeUndefined(ctx);
+        }
+        args_slice[i] = d;
+    }
+    if (coerced) if (bindingAbortCheck(live)) |msg| return common.throwError(ctx, exception, std.mem.span(msg));
+    var out_val: f64 = 0;
+    const rc = f64_cb(live.user_data, argc, if (argc == 0) null else args_slice.ptr, &out_val);
+    if (rc == 0) {
+        if ((comptime @sizeOf(usize) == 8) and jsc_val_mod.hasVerifiedNanBox()) return jsc_val_mod.nanBoxDouble(out_val);
+        return m.jsc.JSValueMakeNumber(ctx, out_val);
+    }
+    return common.throwError(ctx, exception, "native f64 callback failed");
 }
 
 fn jscTrampoline(ctx: jsc.JSContextRef, function: jsc.JSObjectRef, this_value: jsc.JSObjectRef, argc: usize, argv: [*c]const jsc.JSValueRef, exception: [*c]jsc.JSValueRef) callconv(.c) jsc.JSValueRef {
     const m = @import("../backend/jsc.zig");
     const common = @import("../backend/jsc/common.zig");
     const key = @intFromPtr(function orelse return common.throwError(ctx, exception, "native binding is gone"));
-    var binding: ?Binding = null;
-    mutex.lock();
-    if (jsc_mic_key == key) {
-        if (jsc_mic_binding) |b| {
-            if (b.alive) binding = b;
-        }
+    const live = lookupJscBinding(key) orelse return common.throwError(ctx, exception, "native binding is gone");
+    const ctx_ptr: backend.ActiveEngine.Context = @ptrCast(@constCast(ctx));
+    if (live.vm_ctx != ctx_ptr) return common.throwError(ctx, exception, "native binding is gone");
+    if (live.f64_callback != null) return dispatchJscF64(ctx, argc, argv, exception, live);
+    if (live.local_callback) |local_cb| {
+        const raw_args: [*c]const jsc.JSValueRef = argv;
+        const arg_slice: []const backend.ActiveEngine.Value = if (argc == 0 or raw_args == null) &[_]backend.ActiveEngine.Value{} else raw_args[0..argc];
+        return switch (local_scope.runLocalCallbackBound(ctx_ptr, live.instance_id, live.allocator, live.shard, live.inst, live.thread_state, local_cb, live.user_data, this_value, arg_slice)) {
+            .ok => |val| val,
+            .exception => |exc| blk: {
+                exception.* = exc;
+                break :blk m.jsc.JSValueMakeUndefined(ctx);
+            },
+            .error_message => |msg| common.throwError(ctx, exception, std.mem.span(msg)),
+        };
     }
-    if (binding == null) {
-        for (bindings.items) |entry| {
-            const item = entry orelse continue;
-            if (item.function_key == key and item.alive) {
-                binding = item.*;
-                jsc_mic_key = key;
-                jsc_mic_binding = binding;
-                break;
-            }
-        }
-    }
-    mutex.unlock();
-    const live = binding orelse return common.throwError(ctx, exception, "native binding is gone");
-    const borrowed_this = api_value.putBorrowed(live.instance_id, this_value) orelse return common.throwError(ctx, exception, "out of memory");
-    defer api_value.revokeBorrowed(borrowed_this);
+    const cb = live.callback orelse return common.throwError(ctx, exception, "native binding is gone");
+    const borrowed_this = if (live.shard) |shard|
+        api_value.putBorrowedOnShard(shard, this_value) orelse return common.throwError(ctx, exception, "out of memory")
+    else
+        api_value.putBorrowed(live.instance_id, this_value) orelse return common.throwError(ctx, exception, "out of memory");
+    defer if (live.shard) |shard| api_value.revokeBorrowedOnShard(shard, borrowed_this) else api_value.revokeBorrowed(borrowed_this);
     var stack_handles: [INLINE_HANDLES_CAP]u64 = undefined;
     var heap_handles: ?[]u64 = null;
-    defer if (heap_handles) |h| std.heap.c_allocator.free(h);
+    defer if (heap_handles) |h| live.allocator.free(h);
     const handles_slice = if (argc <= INLINE_HANDLES_CAP)
         stack_handles[0..argc]
     else blk: {
-        const h = std.heap.c_allocator.alloc(u64, argc) catch return common.throwError(ctx, exception, "out of memory");
+        const h = live.allocator.alloc(u64, argc) catch return common.throwError(ctx, exception, "out of memory");
         heap_handles = h;
         break :blk h;
     };
     var borrowed_count: usize = 0;
-    defer for (handles_slice[0..borrowed_count]) |handle| api_value.revokeBorrowed(handle);
+    defer for (handles_slice[0..borrowed_count]) |handle| {
+        if (live.shard) |shard| api_value.revokeBorrowedOnShard(shard, handle) else api_value.revokeBorrowed(handle);
+    };
     while (borrowed_count < argc) : (borrowed_count += 1) {
-        const handle = api_value.putBorrowed(live.instance_id, argv[borrowed_count]) orelse return common.throwError(ctx, exception, "out of memory");
+        const handle = if (live.shard) |shard|
+            api_value.putBorrowedOnShard(shard, argv[borrowed_count]) orelse return common.throwError(ctx, exception, "out of memory")
+        else
+            api_value.putBorrowed(live.instance_id, argv[borrowed_count]) orelse return common.throwError(ctx, exception, "out of memory");
         handles_slice[borrowed_count] = handle;
     }
     var result: u64 = 0;
     var thrown: u64 = 0;
-    const rc = live.callback(live.instance_id, live.user_data, borrowed_this, argc, if (argc == 0) null else handles_slice.ptr, &result, &thrown);
+    const rc = cb(live.instance_id, live.user_data, borrowed_this, argc, if (argc == 0) null else handles_slice.ptr, &result, &thrown);
     if (rc == 0 and result != 0 and thrown == 0) {
-        const owned = api_value.takeOwnedOrSynthesize(live.instance_id, result) orelse return common.throwError(ctx, exception, "invalid native callback result");
-        if (owned.instance_id != live.instance_id) {
-            api_value.freeTaken(owned);
-            return common.throwError(ctx, exception, "native callback returned foreign value");
+        switch (api_value.takeOwnedForCallback(live.instance_id, ctx_ptr, result)) {
+            .ok => |owned| {
+                const raw = common.liftValue(ctx, owned.value);
+                backend.ActiveEngine.freeValue(ctx_ptr, owned.value);
+                return raw;
+            },
+            .foreign => return common.throwError(ctx, exception, "native callback returned foreign value"),
+            .invalid => return common.throwError(ctx, exception, "invalid native callback result"),
         }
-        const raw = common.liftValue(ctx, owned.value);
-        backend.ActiveEngine.freeValue(@ptrCast(@constCast(ctx)), owned.value);
-        return raw;
     }
     if (rc == 1 and result == 0 and thrown != 0) {
-        const owned = api_value.takeOwnedOrSynthesize(live.instance_id, thrown) orelse return common.throwError(ctx, exception, "invalid native callback exception");
-        if (owned.instance_id != live.instance_id) {
-            api_value.freeTaken(owned);
-            return common.throwError(ctx, exception, "native callback returned foreign exception");
+        switch (api_value.takeOwnedForCallback(live.instance_id, ctx_ptr, thrown)) {
+            .ok => |owned| {
+                exception.* = common.liftValue(ctx, owned.value);
+                backend.ActiveEngine.freeValue(ctx_ptr, owned.value);
+                return m.jsc.JSValueMakeUndefined(ctx);
+            },
+            .foreign => return common.throwError(ctx, exception, "native callback returned foreign exception"),
+            .invalid => return common.throwError(ctx, exception, "invalid native callback exception"),
         }
-        exception.* = common.liftValue(ctx, owned.value);
-        backend.ActiveEngine.freeValue(@ptrCast(@constCast(ctx)), owned.value);
-        return m.jsc.JSValueMakeUndefined(ctx);
     }
     return common.throwError(ctx, exception, "native callback returned invalid status");
 }

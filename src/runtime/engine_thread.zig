@@ -8,6 +8,35 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+threadlocal var tl_borrow_top: ?*BufferBorrowGuard = null;
+
+pub const BufferBorrowGuard = struct {
+    instance_id: i32,
+    prev: ?*BufferBorrowGuard = null,
+
+    pub fn enter(self: *BufferBorrowGuard) void {
+        self.prev = tl_borrow_top;
+        tl_borrow_top = self;
+    }
+
+    pub fn exit(self: *BufferBorrowGuard) void {
+        tl_borrow_top = self.prev;
+    }
+};
+
+pub inline fn isBufferBorrowActive(instance_id: i32) bool {
+    const top = tl_borrow_top orelse return false;
+    return isBufferBorrowActiveSlow(top, instance_id);
+}
+
+noinline fn isBufferBorrowActiveSlow(top: *BufferBorrowGuard, instance_id: i32) bool {
+    var cur: ?*BufferBorrowGuard = top;
+    while (cur) |node| : (cur = node.prev) {
+        if (node.instance_id == instance_id) return true;
+    }
+    return false;
+}
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const api_backend = @import("../abi/api_backend.zig");
@@ -159,8 +188,18 @@ fn claimDestroyOwner(state: *State, owner: DestroyOwner) bool {
     ) == null;
 }
 
+threadlocal var tl_current_tid: u64 = 0;
+
+pub inline fn currentThreadIdFast() u64 {
+    const cached = tl_current_tid;
+    if (cached != 0) return cached;
+    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    tl_current_tid = tid;
+    return tid;
+}
+
 fn currentThreadId() u64 {
-    return @as(u64, std.Thread.getCurrentId());
+    return currentThreadIdFast();
 }
 
 fn isEngineThread(state: *State) bool {
@@ -179,7 +218,23 @@ pub fn isEngineThreadForGeneration(instance_id: i32, generation: u64) bool {
     return generation_thread.isEngineThreadForGeneration(instance_id, generation, retain, release, isEngineThread);
 }
 
-fn teardownClaimed(state: *State) bool {
+pub const InstanceThreadState = State;
+
+pub fn leaseStatePtr(lease: EvalLease) ?*State {
+    return lease.state;
+}
+
+pub fn canUseFastFrame(state: *const State) bool {
+    return !state.yielded.load(.acquire) and !state.exclusive_eval.load(.acquire) and !teardownClaimed(state);
+}
+
+pub fn threadStateForFastPath(instance_id: i32) ?*State {
+    g_mu.lock();
+    defer g_mu.unlock();
+    return g_states.get(instance_id);
+}
+
+fn teardownClaimed(state: *const State) bool {
     return state.destroy_owner.load(.seq_cst) != @backingInt(DestroyOwner.none);
 }
 
@@ -289,6 +344,8 @@ pub fn threadStart(instance_id: i32) bool {
     if (comptime backend.active_backend == .escargot) {
         if (@import("../abi/spike_host_abi.zig").hasBindings(instance_id)) return false;
     }
+    // Check active eval before acquiring the destroy gate so re-entrant threadStart cannot wait behind its own caller frame.
+    if (isEvalActiveOnCurrentThread(instance_id)) return false;
     state_admission_hook.run();
     const gate = destroyGate(instance_id);
     var gate_lease: DestroyGateLease = undefined;
@@ -308,10 +365,16 @@ pub fn threadStart(instance_id: i32) bool {
         return false;
     }
     // A pre-start eval/capture owns the same context even though no engine thread has been published yet. Do not expose started/running until it has left the context.
+    if (isEvalActiveOnCurrentThread(instance_id)) {
+        state.life_mu.unlock();
+        return false;
+    }
+    turn_directory.enterThreadActiveWait(instance_id, state.generation);
     state.external_eval_mu.lock();
     if (instance_map.isTeardownPending(instance_id)) {
         state.external_eval_mu.unlock();
         state.life_mu.unlock();
+        turn_directory.leaveThreadActive(instance_id, state.generation);
         return false;
     }
     state.stopping.store(false, .seq_cst);
@@ -319,6 +382,7 @@ pub fn threadStart(instance_id: i32) bool {
     const thread = std.Thread.spawn(.{ .stack_size = 128 * 1024 * 1024 }, threadMain, .{state}) catch {
         state.external_eval_mu.unlock();
         state.life_mu.unlock();
+        turn_directory.leaveThreadActive(instance_id, state.generation);
         return false;
     };
     state.thread = thread;
@@ -479,7 +543,37 @@ pub const EvalLease = struct {
     restore_yielded: bool = false,
     tls_slot: u8 = 0,
     tracked_eval: bool = false,
+    turn_exclusive: bool = false,
+    turn_exclusive_gen: u64 = 0,
 };
+
+const turn_directory = @import("turn_directory.zig");
+
+pub const FastEvalNode = struct {
+    instance_id: i32,
+    prev: ?*FastEvalNode,
+};
+
+threadlocal var tl_fast_eval_head: ?*FastEvalNode = null;
+
+pub inline fn pushFastEval(node: *FastEvalNode, instance_id: i32) bool {
+    const outermost = !isEvalActiveOnCurrentThread(instance_id);
+    node.* = .{ .instance_id = instance_id, .prev = tl_fast_eval_head };
+    tl_fast_eval_head = node;
+    return outermost;
+}
+
+pub inline fn popFastEval(node: *FastEvalNode) void {
+    tl_fast_eval_head = node.prev;
+}
+
+pub inline fn hasFastEvalOnCurrentThread(instance_id: i32) bool {
+    var cur = tl_fast_eval_head;
+    while (cur) |node| : (cur = node.prev) {
+        if (node.instance_id == instance_id) return true;
+    }
+    return false;
+}
 
 const EvalDepth = struct {
     instance_id: i32 = 0,
@@ -487,18 +581,26 @@ const EvalDepth = struct {
 };
 
 threadlocal var tls_eval_depths: [64]EvalDepth = @splat(.{});
+threadlocal var tl_slow_eval_count: u32 = 0;
 
 fn registerEval(instance_id: i32) ?u8 {
+    if (tl_slow_eval_count == 0) {
+        tls_eval_depths[0] = .{ .instance_id = instance_id, .depth = 1 };
+        tl_slow_eval_count = 1;
+        return 0;
+    }
     var free_slot: ?usize = null;
     for (&tls_eval_depths, 0..) |*entry, index| {
         if (entry.depth != 0 and entry.instance_id == instance_id) {
             entry.depth += 1;
+            tl_slow_eval_count += 1;
             return @intCast(index);
         }
         if (entry.depth == 0 and free_slot == null) free_slot = index;
     }
     const index = free_slot orelse return null;
     tls_eval_depths[index] = .{ .instance_id = instance_id, .depth = 1 };
+    tl_slow_eval_count += 1;
     return @intCast(index);
 }
 
@@ -506,6 +608,8 @@ fn unregisterEval(lease: EvalLease) bool {
     if (!lease.tracked_eval) return false;
     const entry = &tls_eval_depths[lease.tls_slot];
     std.debug.assert(entry.instance_id == lease.state.?.instance_id and entry.depth > 0);
+    std.debug.assert(tl_slow_eval_count > 0);
+    tl_slow_eval_count -= 1;
     entry.depth -= 1;
     if (entry.depth == 0) {
         entry.instance_id = 0;
@@ -516,6 +620,8 @@ fn unregisterEval(lease: EvalLease) bool {
 
 /// True while this thread is inside a JS API entry for the given instance, including all nested eval/capture calls. Engine destruction uses this to defer freeing a runtime from inside a native callback.
 pub fn isEvalActiveOnCurrentThread(instance_id: i32) bool {
+    if (hasFastEvalOnCurrentThread(instance_id)) return true;
+    if (tl_slow_eval_count == 0) return false;
     for (tls_eval_depths) |entry| {
         if (entry.depth != 0 and entry.instance_id == instance_id) return true;
     }
@@ -526,6 +632,22 @@ pub fn isEvalActiveOnCurrentThread(instance_id: i32) bool {
 pub fn forEachEvalActiveOnCurrentThread(cb: *const fn (i32) void) void {
     var seen: [64]i32 = undefined;
     var n: usize = 0;
+    var fast_cur = tl_fast_eval_head;
+    while (fast_cur) |node| : (fast_cur = node.prev) {
+        var dup = false;
+        for (seen[0..n]) |id| {
+            if (id == node.instance_id) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (n < seen.len) {
+            seen[n] = node.instance_id;
+            n += 1;
+        }
+        cb(node.instance_id);
+    }
     for (tls_eval_depths) |entry| {
         if (entry.depth == 0) continue;
         var dup = false;
@@ -657,14 +779,17 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
         return .{ .allowed = false };
     }
 
-    const needs_gate = !owner;
+    const needs_gate = !owner and !hasFastEvalOnCurrentThread(instance_id);
     var outermost = false;
     var gated = false;
+    var turn_exclusive = false;
     if (needs_gate) {
         if (state.external_eval_owner.load(.seq_cst) == thread_id) {
             state.external_eval_depth += 1;
             gated = true;
         } else {
+            // Drain fast turns BEFORE locking external_eval_mu so a fast-turn callback calling evaluate() cannot form an AB-BA deadlock.
+            turn_exclusive = turn_directory.enterExclusiveWait(instance_id, state.generation, thread_id);
             state.external_eval_mu.lock();
             const still_running = state.running.load(.seq_cst);
             if (state.exclusive_eval.load(.seq_cst) or
@@ -673,6 +798,7 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
                 (still_running and (!state.yielded.load(.seq_cst) or state.stopping.load(.seq_cst))))
             {
                 state.external_eval_mu.unlock();
+                if (turn_exclusive) turn_directory.leaveExclusive(instance_id, state.generation);
                 release(state);
                 return .{ .allowed = false };
             }
@@ -688,6 +814,7 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
         if (gated) {
             state.external_eval_depth -= 1;
             if (outermost) {
+                if (turn_exclusive) turn_directory.leaveExclusive(instance_id, state.generation);
                 state.external_eval_owner.store(0, .seq_cst);
                 state.external_eval_mu.unlock();
             }
@@ -700,6 +827,7 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
         if (gated) {
             state.external_eval_depth -= 1;
             if (outermost) {
+                if (turn_exclusive) turn_directory.leaveExclusive(instance_id, state.generation);
                 state.external_eval_owner.store(0, .seq_cst);
                 state.external_eval_mu.unlock();
             }
@@ -714,6 +842,8 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
         .outermost = outermost,
         .tls_slot = tls_slot,
         .tracked_eval = true,
+        .turn_exclusive = turn_exclusive,
+        .turn_exclusive_gen = state.generation,
     };
     // Transport-side disconnects can fail to allocate a dispatch queue. Apply their retained reconciliation request before any newly admitted JS work (and therefore before a Promise job can observe an obsolete hook).
     if (comptime @import("build_options").inspector) {
@@ -731,14 +861,19 @@ pub fn endEval(lease: EvalLease) void {
 /// End a JS entry and report whether it consumed a deferred destroy request after leaving this instance's outermost active eval frame.
 pub fn endEvalAndTakeDeferred(lease: EvalLease) ?u64 {
     const state = lease.state orelse return null;
-    const outermost_eval = unregisterEval(lease);
+    const prev_was_registered = lease.tracked_eval;
+    _ = prev_was_registered;
+    const removed_from_tls = unregisterEval(lease);
+    const outermost_eval = removed_from_tls and !hasFastEvalOnCurrentThread(state.instance_id);
     if (lease.exclusive) {
         if (lease.restore_yielded) state.yielded.store(true, .seq_cst);
         state.exclusive_eval.store(false, .seq_cst);
+        if (lease.turn_exclusive) turn_directory.leaveExclusive(state.instance_id, lease.turn_exclusive_gen);
         state.external_eval_mu.unlock();
     } else if (lease.gated) {
         state.external_eval_depth -= 1;
         if (lease.outermost) {
+            if (lease.turn_exclusive) turn_directory.leaveExclusive(state.instance_id, lease.turn_exclusive_gen);
             state.external_eval_owner.store(0, .seq_cst);
             state.external_eval_mu.unlock();
         }
@@ -798,7 +933,7 @@ pub fn beginExclusiveTeardown(instance_id: i32) EvalLease {
         return .{ .allowed = false };
     }
     const thread_id = currentThreadId();
-    if (state.external_eval_owner.load(.seq_cst) == thread_id) {
+    if (state.external_eval_owner.load(.seq_cst) == thread_id or hasFastEvalOnCurrentThread(instance_id)) {
         // Inspector may drain retired values after an eval has returned but before the outer foreign EvalLease is released. That caller already owns the JSC gate, so this nested lease only retains State.
         return .{ .state = state };
     }
@@ -811,6 +946,7 @@ pub fn beginExclusiveTeardown(instance_id: i32) EvalLease {
     // Close the admission gate before waiting for any foreign evaluation already holding the mutex. This also fences calls after threadStop, where an existing foreign EvalLease may still hold the context.
     state.exclusive_eval.store(true, .seq_cst);
     const restore_yielded = state.yielded.swap(false, .seq_cst);
+    const turn_exclusive = turn_directory.enterExclusiveWait(instance_id, state.generation, null);
     state.external_eval_mu.lock();
     return .{
         .state = state,
@@ -818,6 +954,8 @@ pub fn beginExclusiveTeardown(instance_id: i32) EvalLease {
         .outermost = true,
         .exclusive = true,
         .restore_yielded = restore_yielded,
+        .turn_exclusive = turn_exclusive,
+        .turn_exclusive_gen = state.generation,
     };
 }
 
@@ -920,6 +1058,7 @@ fn resumeBackend(instance_id: i32) void {
 /// `weakcb` installs this so `processPendingJobs` can run deferred finalizers without a container-level import cycle.
 var deferred_drain_mu: sync.Mutex = .{};
 var deferred_drain: ?*const fn (instance_id: i32, generation: u64) void = null;
+var deferred_pending_count = std.atomic.Value(usize).init(0);
 
 pub fn setDeferredDrain(f: *const fn (instance_id: i32, generation: u64) void) void {
     deferred_drain_mu.lock();
@@ -927,11 +1066,25 @@ pub fn setDeferredDrain(f: *const fn (instance_id: i32, generation: u64) void) v
     deferred_drain = f;
 }
 
+pub fn noteDeferredQueued() void {
+    _ = deferred_pending_count.fetchAdd(1, .release);
+}
+
+pub fn noteDeferredConsumed() void {
+    _ = deferred_pending_count.fetchSub(1, .release);
+}
+
+pub fn hasPendingDeferredDrain() bool {
+    return deferred_pending_count.load(.acquire) != 0;
+}
+
 pub fn runDeferredDrain(instance_id: i32) void {
+    if (!hasPendingDeferredDrain()) return;
     generation_thread.runDeferredDrain(instance_id, instance_map.generationOf, runDeferredDrainGeneration);
 }
 
 pub fn runDeferredDrainGeneration(instance_id: i32, generation: u64) void {
+    if (!hasPendingDeferredDrain()) return;
     deferred_drain_mu.lock();
     const f = deferred_drain;
     deferred_drain_mu.unlock();
@@ -1269,6 +1422,7 @@ pub fn beforeDestroyClaimed(instance_id: i32, generation: u64) void {
         enterTeardownOwner(&owner_lease, instance_id, generation);
         defer leaveTeardownOwner(&owner_lease);
         instance_map.waitForControlOps(instance_id);
+        turn_directory.waitAndClearOnDestroy(instance_id, generation);
         releaseHostBindings(instance_id);
         freeRuntimeArmedForGeneration(instance_id, generation);
         return;
@@ -1306,6 +1460,7 @@ fn finishBeforeDestroyClaimed(instance_id: i32, generation: u64, state: *State, 
         waitGenerationGone(instance_id, generation);
         return;
     }
+    turn_directory.waitAndClearOnDestroy(instance_id, generation);
     thread_wait.waitRefsDrain(owned, builtin.is_test);
     thread_jobs.freeJobs(owned, freeJob);
     owned.jobs.deinit();
@@ -1386,6 +1541,7 @@ fn shutdown(state: *State) void {
     state.joining = false;
     _ = @import("runtime_control.zig").clearStopInterrupt(state.instance_id);
     state.running.store(false, .seq_cst);
+    turn_directory.leaveThreadActive(state.instance_id, state.generation);
     state.life_mu.unlock();
     notify(state);
 }
@@ -1442,6 +1598,7 @@ fn finishStoppedThread(state: *State) void {
     state.running.store(false, .seq_cst);
     // Publish that the old owner is gone before another caller can acquire life_mu and start a replacement thread.
     state.thread_id.store(0, .seq_cst);
+    turn_directory.leaveThreadActive(state.instance_id, state.generation);
     state.life_mu.unlock();
     if (handle) |thread| thread.detach();
     release(state);
@@ -1478,6 +1635,7 @@ fn finishDeferredDestroy(state: *State) void {
     if (hook) |callback| callback(hook_data);
     // Serialize destroy callers through State detachment, but release the bucketed gate before waiting for references that may themselves initiate teardown.
     unlockGenerationDestroyGate(&destroy_gate_lease);
+    turn_directory.waitAndClearOnDestroy(instance_id, generation);
     thread_wait.waitRefsDrain(state, builtin.is_test);
 
     thread_jobs.freeJobs(state, freeJob);

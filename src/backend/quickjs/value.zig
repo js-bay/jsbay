@@ -25,6 +25,7 @@ pub const undefinedValue = shared.undefinedValue;
 pub const nullValue = shared.nullValue;
 pub const dupValue = shared.dupValue;
 pub const freeValue = shared.freeValue;
+pub const tryFreeNonFinal = shared.tryFreeNonFinal;
 pub const isFunction = shared.isFunction;
 pub const isUndefined = shared.isUndefined;
 pub const isNull = shared.isNull;

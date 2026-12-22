@@ -57,6 +57,11 @@ pub fn create(
         var error_observers: ?std.AutoHashMap(i32, ErrorObserver) = null;
         var installed_rts: ?std.AutoHashMap(*qjs.JSRuntime, u8) = null;
         var pending_by_instance: ?std.AutoHashMap(i32, std.ArrayList(Pending)) = null;
+        var queued_rejection_count = std.atomic.Value(usize).init(0);
+
+        pub fn hasAnyQueuedRejections() bool {
+            return queued_rejection_count.load(.acquire) != 0;
+        }
 
         /// Tracks flushing contexts on this thread. Frames live on active flush stacks, so nesting has no fixed limit.
         const FlushFrame = struct {
@@ -171,6 +176,7 @@ pub fn create(
                 c.jsbay_qjs_JS_FreeValue(ctx, reason);
                 return;
             };
+            _ = queued_rejection_count.fetchAdd(1, .release);
             rejection_lock.unlock();
         }
 
@@ -182,6 +188,7 @@ pub fn create(
             while (i < queue.items.len) : (i += 1) {
                 if (samePromise(queue.items[i].promise, promise)) {
                     const item = queue.swapRemove(i);
+                    _ = queued_rejection_count.fetchSub(1, .release);
                     if (queue.items.len == 0) {
                         var removed = pendingMap().fetchRemove(instance_id).?;
                         removed.value.deinit(std.heap.c_allocator);
@@ -196,6 +203,7 @@ pub fn create(
             rejection_lock.lock();
             defer rejection_lock.unlock();
             const entry = pendingMap().fetchRemove(instance_id) orelse return null;
+            _ = queued_rejection_count.fetchSub(entry.value.items.len, .release);
             return entry.value;
         }
 
@@ -230,12 +238,13 @@ pub fn create(
                 freeQueue(ctx, queue);
                 return;
             };
+            _ = queued_rejection_count.fetchAdd(tail_len, .release);
             queue.* = .empty;
             rejection_lock.unlock();
         }
 
         /// Drop a pending exception left by a microtask or by user code that threw while the reason was turned into text. `JS_GetException` yields `JS_UNINITIALIZED` when empty; that value must not be freed.
-        fn clearPendingException(ctx: ?*qjs.JSContext) void {
+        pub fn clearPendingException(ctx: ?*qjs.JSContext) void {
             if (ctx == null) return;
             const exc = qjs.JS_GetException(ctx);
             if (exc.tag != qjs.JS_TAG_UNINITIALIZED and !c.jsIsNull(exc)) {
@@ -365,6 +374,7 @@ pub fn create(
         /// Tell the host about rejections that survived this microtask drain.
         pub fn flushPendingRejections(ctx: ?*qjs.JSContext) void {
             if (ctx == null) return;
+            if (!hasAnyQueuedRejections()) return;
             const id = instanceIdFromCtx(ctx);
             if (shouldDeferPendingRejections(id)) return;
             if (isFlushing(ctx)) return;

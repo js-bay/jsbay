@@ -242,13 +242,20 @@ test "native sync: completion cancel and finish races keep the engine usable" {
 }
 
 fn evalNumber(id: i32, source: []const u8) !f64 {
-    var value: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception));
-    defer _ = c_api.jsbay_value_release(value);
-    var number: f64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_number(value, &number));
-    return number;
+    const Ctx = struct {
+        source: []const u8,
+        number: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var value: u64 = 0;
+            var exception: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = self.source.ptr, .len = self.source.len }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception) != 0) return 2;
+            return c_api.jsbay_local_to_number(scope, value, &self.number);
+        }
+    };
+    var ctx = Ctx{ .source = source };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    return ctx.number;
 }
 
 fn evalException(id: i32, source: []const u8) !void {
@@ -356,32 +363,57 @@ test "native sync: UTF8_STRING BYTES and explicit JSON payload OK exception and 
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_sync(id, .{ .data = "syncPayload".ptr, .len = 11 }, &payloadStart, &probe, null, 80, &function, &exception));
     defer _ = c_api.jsbay_value_release(function);
 
-    probe.mode = .string_ok;
-    var value: u64 = 0;
-    exception = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = "syncPayload()".ptr, .len = 13 }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception));
     {
-        defer _ = c_api.jsbay_value_release(value);
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        var ex: u64 = 0;
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_utf8(value, &bytes, &ex));
-        defer c_api.jsbay_free_bytes(bytes);
-        try testing.expectEqualStrings("hello", bytes.data.?[0..bytes.len]);
+        const ReadUtf8 = struct {
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                var v: u64 = 0;
+                var ex: u64 = 0;
+                var buf: [64]u8 = undefined;
+                var out_len: usize = 0;
+                if (c_api.jsbay_local_evaluate(scope, .{ .data = "syncPayload()".ptr, .len = 13 }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &v, &ex) != 0 or
+                    c_api.jsbay_local_to_utf8_into(scope, v, &buf, buf.len, &out_len, &ex) != 0)
+                {
+                    self.err = error.TestUnexpectedResult;
+                    return 0;
+                }
+                testing.expectEqualStrings("hello", buf[0..out_len]) catch |e| {
+                    self.err = e;
+                };
+                return 0;
+            }
+        };
+        var r = ReadUtf8{};
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, ReadUtf8.run, &r));
+        if (r.err) |e| return e;
     }
 
     probe.mode = .bytes_ok;
-    value = 0;
-    exception = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = "syncPayload()".ptr, .len = 13 }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception));
     {
-        defer _ = c_api.jsbay_value_release(value);
-        var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-        var ex: u64 = 0;
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_copy_buffer(value, &bytes, &ex));
-        defer c_api.jsbay_free_bytes(bytes);
-        try testing.expectEqual(@as(usize, 4), bytes.len);
-        try testing.expectEqual(@as(u8, 1), bytes.data.?[0]);
-        try testing.expectEqual(@as(u8, 0xff), bytes.data.?[3]);
+        const ReadBuf = struct {
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                var v: u64 = 0;
+                var ex: u64 = 0;
+                var buf: [16]u8 = undefined;
+                var out_len: usize = 0;
+                if (c_api.jsbay_local_evaluate(scope, .{ .data = "syncPayload()".ptr, .len = 13 }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &v, &ex) != 0 or
+                    c_api.jsbay_local_copy_buffer_into(scope, v, &buf, buf.len, &out_len, &ex) != 0)
+                {
+                    self.err = error.TestUnexpectedResult;
+                    return 0;
+                }
+                if (out_len != 4 or buf[0] != 1 or buf[3] != 0xff) {
+                    self.err = error.TestUnexpectedResult;
+                }
+                return 0;
+            }
+        };
+        var r = ReadBuf{};
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, ReadBuf.run, &r));
+        if (r.err) |e| return e;
     }
 
     probe.mode = .json_ok;

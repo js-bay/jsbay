@@ -21,6 +21,15 @@ const field_count = @typeInfo(Intrinsics).@"struct".field_names.len;
 
 var by_context = std.AutoHashMap(usize, Intrinsics).init(std.heap.c_allocator);
 var mutex: sync.Mutex = .{};
+var cache_epoch = std.atomic.Value(u64).init(1);
+
+const CacheSlot = struct {
+    ctx: usize = 0,
+    entry: ?Intrinsics = null,
+};
+
+threadlocal var tl_cache_epoch: u64 = 0;
+threadlocal var tl_cache_slots: [4]CacheSlot = .{ .{}, .{}, .{}, .{} };
 
 // Sloppy-mode helpers on purpose: `delete` on a non-configurable property must report false instead of throwing, matching non-strict `delete o[k]`.
 const source =
@@ -67,6 +76,7 @@ pub fn capture(ctx: Context) bool {
         unprotectAll(ctx_ref, &functions);
         return false;
     };
+    _ = cache_epoch.fetchAdd(1, .release);
     return true;
 }
 
@@ -77,6 +87,7 @@ fn unprotectAll(ctx_ref: jsc.JSContextRef, functions: []const jsc.JSObjectRef) v
 pub fn release(ctx: Context) void {
     mutex.lock();
     const entry = by_context.fetchRemove(@intFromPtr(ctx));
+    if (entry != null) _ = cache_epoch.fetchAdd(1, .release);
     mutex.unlock();
     const removed = entry orelse return;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
@@ -84,7 +95,30 @@ pub fn release(ctx: Context) void {
 }
 
 pub fn get(ctx: Context) ?Intrinsics {
+    const cur_epoch = cache_epoch.load(.acquire);
+    const key = @intFromPtr(ctx);
+    if (tl_cache_epoch == cur_epoch) {
+        inline for (0..4) |idx| {
+            if (tl_cache_slots[idx].ctx == key) {
+                const hit = tl_cache_slots[idx].entry;
+                if (idx > 0) {
+                    var j: usize = idx;
+                    while (j > 0) : (j -= 1) tl_cache_slots[j] = tl_cache_slots[j - 1];
+                    tl_cache_slots[0] = .{ .ctx = key, .entry = hit };
+                }
+                return hit;
+            }
+        }
+    }
     mutex.lock();
-    defer mutex.unlock();
-    return by_context.get(@intFromPtr(ctx));
+    const found = by_context.get(key);
+    mutex.unlock();
+    if (tl_cache_epoch != cur_epoch) {
+        tl_cache_slots = .{ .{}, .{}, .{}, .{} };
+        tl_cache_epoch = cur_epoch;
+    }
+    var j: usize = 3;
+    while (j > 0) : (j -= 1) tl_cache_slots[j] = tl_cache_slots[j - 1];
+    tl_cache_slots[0] = .{ .ctx = key, .entry = found };
+    return found;
 }

@@ -195,6 +195,12 @@ pub const Scope = struct {
 };
 
 pub fn begin(ledger: *Ledger) Scope {
+    if (active == null and
+        ledger.measurement_users.load(.acquire) == 0 and
+        ledger.pending_measurement_disables.load(.acquire) == 0)
+    {
+        return .{};
+    }
     var has_active_ledger = false;
     var scan = active;
     while (scan) |current| : (scan = current.previous) {

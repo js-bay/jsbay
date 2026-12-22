@@ -3,8 +3,8 @@
 //! Provides O(1) insertion, O(1) lookup with ABA generation validation, and O(1) removal. All active entries are stored in a contiguous array with an intrusive FIFO free list to minimize generation recycling wrap-around.
 
 const std = @import("std");
-const hyper_box64 = @import("hyper_box64.zig");
-const Value = hyper_box64.Value;
+const hyper_value64 = @import("hyper_value64.zig");
+const Value = hyper_value64.Value;
 
 pub const SENTINEL_FREE: u32 = 0xFFFF_FFFF;
 pub const MAX_SLOTS: usize = @as(usize, 1) << 20;

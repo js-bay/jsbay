@@ -19,6 +19,7 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 @property(nonatomic, strong) NSMutableArray<JSBayCallbackScope *> *scopes;
 - (nullable JSBayValue *)ownedValue:(uint64_t)handle;
 - (BOOL)requireOpen:(NSError **)error;
+- (BOOL)requireTurnOpen:(NSError **)error;
 - (BOOL)requireOpenCrossThread:(NSError **)error;
 - (BOOL)requireSame:(JSBayValue *)value error:(NSError **)error;
 - (nullable JSBayValue *)valueResult:(jsbay_status_t)status
@@ -28,6 +29,8 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 - (BOOL)voidResult:(jsbay_status_t)status exception:(uint64_t)exception error:(NSError **)error;
 - (JSBayCallbackScope *)beginCallbackScope;
 - (void)endCallbackScope:(JSBayCallbackScope *)scope;
+- (JSBayTurnScope *)borrowTurnScope:(jsbay_scope_t)scope;
+- (void)returnTurnScope:(JSBayTurnScope *)turnScope;
 @end
 
 @interface JSBaySubmissionBinding : NSObject
@@ -80,8 +83,10 @@ static void JSBaySubmissionComplete(int instanceID, uint64_t generation,
 @interface JSBayCallbackScope : NSObject
 @property(nonatomic, strong) NSMutableArray<JSBayValue *> *owned;
 @property(nonatomic, strong) NSMutableArray<JSBayValue *> *borrowed;
+@property(nonatomic, strong) NSMutableArray<NSNumber *> *borrowedHandles;
 - (void)trackOwned:(JSBayValue *)value;
 - (void)trackBorrowed:(JSBayValue *)value;
+- (void)trackBorrowedHandle:(uint64_t)handle;
 - (void)close;
 @end
 
@@ -91,6 +96,19 @@ static void JSBaySubmissionComplete(int instanceID, uint64_t generation,
 @end
 static NSError *JSBayStatusError(jsbay_status_t status);
 @implementation JSBayBinding
+@end
+
+@interface JSBayLocalBinding : NSObject
+@property(nonatomic, weak) JSBayEngine *engine;
+@property(nonatomic, copy) JSBayLocalCallback callback;
+@end
+@implementation JSBayLocalBinding
+@end
+
+@interface JSBayNumberBinding : NSObject
+@property(nonatomic, copy) JSBayNumberCallback callback;
+@end
+@implementation JSBayNumberBinding
 @end
 
 @interface JSBaySyncBinding : NSObject
@@ -345,7 +363,41 @@ NSString *JSBayDescribeAndCloseException(NSError *exception, NSError **error) {
     }
     return @"JavaScript exception";
 }
-static BOOL JSBayUTF8(NSString *string, NSData **storage, jsbay_utf8_t *output, NSError **error) {
+static BOOL JSBayUTF8Buffered(NSString *string, uint8_t *stackBuf, size_t stackCap,
+                              NSData **storage, jsbay_utf8_t *output, NSError **error) {
+    if (!string) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
+    NSUInteger charLen = string.length;
+    if (charLen == 0) {
+        *storage = nil;
+        *output = (jsbay_utf8_t){.data = NULL, .len = 0};
+        return YES;
+    }
+    const char *cstr = CFStringGetCStringPtr((__bridge CFStringRef)string, kCFStringEncodingUTF8);
+    if (cstr && (NSUInteger)strlen(cstr) == charLen) {
+        *storage = nil;
+        *output = (jsbay_utf8_t){.data = (const uint8_t *)cstr, .len = (size_t)charLen};
+        return YES;
+    }
+    if (stackBuf && charLen <= stackCap) {
+        NSUInteger used = 0;
+        NSRange rem = NSMakeRange(0, 0);
+        if ([string getBytes:stackBuf
+                     maxLength:stackCap
+                    usedLength:&used
+                      encoding:NSUTF8StringEncoding
+                       options:0
+                         range:NSMakeRange(0, charLen)
+                remainingRange:&rem] &&
+            rem.length == 0) {
+            *storage = nil;
+            *output = (jsbay_utf8_t){.data = stackBuf, .len = (size_t)used};
+            return YES;
+        }
+    }
     NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
     if (!data) {
         if (error)
@@ -357,6 +409,17 @@ static BOOL JSBayUTF8(NSString *string, NSData **storage, jsbay_utf8_t *output, 
     }
     *storage = data;
     *output = (jsbay_utf8_t){.data = data.bytes, .len = data.length};
+    return YES;
+}
+static BOOL JSBayUTF8(NSString *string, NSData **storage, jsbay_utf8_t *output, NSError **error) {
+    uint8_t stack[512];
+    if (!JSBayUTF8Buffered(string, stack, sizeof(stack), storage, output, error))
+        return NO;
+    if (!*storage && output->data == stack) {
+        NSData *copied = [NSData dataWithBytes:stack length:output->len];
+        *storage = copied;
+        *output = (jsbay_utf8_t){.data = copied.bytes, .len = copied.length};
+    }
     return YES;
 }
 static NSLock *JSBayEngineStateLock(void) {
@@ -384,6 +447,7 @@ static NSLock *JSBayEngineStateLock(void) {
     if ((self = [super init])) {
         _owned = [NSMutableArray array];
         _borrowed = [NSMutableArray array];
+        _borrowedHandles = [NSMutableArray array];
     }
     return self;
 }
@@ -393,15 +457,187 @@ static NSLock *JSBayEngineStateLock(void) {
 - (void)trackBorrowed:(JSBayValue *)value {
     [_borrowed addObject:value];
 }
+- (void)trackBorrowedHandle:(uint64_t)handle {
+    [_borrowedHandles addObject:@(handle)];
+}
 - (void)close {
     for (JSBayValue *value in _borrowed)
         [value invalidateBorrowed];
+    for (NSNumber *boxed in _borrowedHandles)
+        (void)jsbay_value_release(boxed.unsignedLongLongValue);
     for (JSBayValue *value in _owned)
         [value closeFromCallbackScope];
+    [_borrowedHandles removeAllObjects];
     [_borrowed removeAllObjects];
     [_owned removeAllObjects];
 }
 @end
+
+typedef BOOL (^JSBayRawTurnBlock)(jsbay_scope_t scope, NSError **error);
+typedef struct {
+    __unsafe_unretained JSBayRawTurnBlock block;
+    CFTypeRef capturedError;
+    BOOL ok;
+} JSBayRawTurnContext;
+
+static jsbay_status_t JSBayRawTurnTrampoline(jsbay_scope_t scope, void *userData) {
+    JSBayRawTurnContext *ctx = (JSBayRawTurnContext *)userData;
+    @autoreleasepool {
+        NSError *inner = nil;
+        ctx->ok = ctx->block(scope, &inner);
+        if (!ctx->ok && inner && !ctx->capturedError)
+            ctx->capturedError = CFBridgingRetain(inner);
+    }
+    return JSBAY_OK;
+}
+
+static BOOL JSBayRunTurn(JSBayEngine *engine, NSError **error, JSBayRawTurnBlock block) {
+    if (![engine requireOpen:error])
+        return NO;
+    JSBayRawTurnContext ctx = {.block = block, .capturedError = NULL, .ok = NO};
+    jsbay_status_t status = jsbay_engine_with_turn(engine.identifier, JSBayRawTurnTrampoline, &ctx);
+    NSError *captured = ctx.capturedError ? CFBridgingRelease(ctx.capturedError) : nil;
+    if (status != JSBAY_OK) {
+        if (error)
+            *error = JSBayStatusError(status);
+        return NO;
+    }
+    if (!ctx.ok) {
+        if (error)
+            *error = captured ?: JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL JSBayTurnCheck(JSBayEngine *engine, jsbay_scope_t scope, jsbay_status_t status,
+                           jsbay_local_t exception, NSError **error) {
+    if (status == JSBAY_OK && !exception)
+        return YES;
+    if (status == JSBAY_EXCEPTION && exception) {
+        jsbay_value_t retained = 0;
+        jsbay_status_t rs = jsbay_local_retain(scope, exception, &retained);
+        if (rs == JSBAY_OK && retained) {
+            if (error)
+                *error = [NSError
+                    errorWithDomain:JSBayErrorDomain
+                               code:JSBAY_EXCEPTION
+                           userInfo:@{JSBayExceptionValueKey : [engine ownedValue:retained]}];
+        } else if (error) {
+            *error = JSBayStatusError(rs);
+        }
+        return NO;
+    }
+    if (error)
+        *error = JSBayStatusError(status);
+    return NO;
+}
+
+static JSBayValue *JSBayTurnRetainValue(JSBayEngine *engine, jsbay_scope_t scope,
+                                        jsbay_status_t status, jsbay_local_t value,
+                                        jsbay_local_t exception, NSError **error) {
+    if (!JSBayTurnCheck(engine, scope, status, exception, error))
+        return nil;
+    jsbay_value_t retained = 0;
+    jsbay_status_t rs = jsbay_local_retain(scope, value, &retained);
+    if (rs != JSBAY_OK || !retained) {
+        if (error)
+            *error = JSBayStatusError(rs);
+        return nil;
+    }
+    return [engine ownedValue:retained];
+}
+
+typedef jsbay_status_t (*JSBayLocalIntoFn)(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst,
+                                           size_t cap, size_t *outLen, jsbay_local_t *outException);
+
+static NSData *JSBayTurnExtractBytes(JSBayEngine *engine, jsbay_scope_t scope, jsbay_local_t value,
+                                     JSBayLocalIntoFn fn, NSError **error) {
+    uint8_t stack[4096];
+    size_t needed = 0;
+    jsbay_local_t exception = 0;
+    jsbay_status_t s = fn(scope, value, stack, sizeof(stack), &needed, &exception);
+    if (s == JSBAY_OK && !exception)
+        return [NSData dataWithBytes:stack length:needed];
+    if (s == JSBAY_INVALID_ARGUMENT && !exception && needed > sizeof(stack)) {
+        NSMutableData *buf = [NSMutableData dataWithLength:needed];
+        if (!buf) {
+            if (error)
+                *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
+            return nil;
+        }
+        size_t exact = 0;
+        s = fn(scope, value, buf.mutableBytes, needed, &exact, &exception);
+        if (!JSBayTurnCheck(engine, scope, s, exception, error))
+            return nil;
+        if (exact != needed)
+            buf.length = exact;
+        return buf;
+    }
+    (void)JSBayTurnCheck(engine, scope, s, exception, error);
+    return nil;
+}
+
+static NSString *JSBayTurnExtractUTF8String(JSBayEngine *engine, jsbay_scope_t scope,
+                                            jsbay_local_t value, JSBayLocalIntoFn fn,
+                                            NSError **error) {
+    uint8_t stack[4096];
+    size_t needed = 0;
+    jsbay_local_t exception = 0;
+    jsbay_status_t s = fn(scope, value, stack, sizeof(stack), &needed, &exception);
+    if (s == JSBAY_OK && !exception) {
+        NSString *result = [[NSString alloc] initWithBytes:stack
+                                                    length:needed
+                                                  encoding:NSUTF8StringEncoding];
+        if (!result && error)
+            *error = [NSError
+                errorWithDomain:JSBayErrorDomain
+                           code:JSBAY_INVALID_ARGUMENT
+                       userInfo:@{NSLocalizedDescriptionKey : @"js-bay returned invalid UTF-8"}];
+        return result;
+    }
+    if (s == JSBAY_INVALID_ARGUMENT && !exception && needed > sizeof(stack)) {
+        uint8_t *heap = malloc(needed);
+        if (!heap) {
+            if (error)
+                *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
+            return nil;
+        }
+        size_t exact = 0;
+        s = fn(scope, value, heap, needed, &exact, &exception);
+        NSString *result = nil;
+        if (JSBayTurnCheck(engine, scope, s, exception, error)) {
+            result = [[NSString alloc] initWithBytes:heap
+                                              length:exact
+                                            encoding:NSUTF8StringEncoding];
+            if (!result && error)
+                *error =
+                    [NSError errorWithDomain:JSBayErrorDomain
+                                        code:JSBAY_INVALID_ARGUMENT
+                                    userInfo:@{
+                                        NSLocalizedDescriptionKey : @"js-bay returned invalid UTF-8"
+                                    }];
+        }
+        free(heap);
+        return result;
+    }
+    (void)JSBayTurnCheck(engine, scope, s, exception, error);
+    return nil;
+}
+
+static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
+    if (!data)
+        return nil;
+    NSString *result = [[NSString alloc] initWithBytes:data.bytes
+                                                length:data.length
+                                              encoding:NSUTF8StringEncoding];
+    if (!result && error)
+        *error = [NSError
+            errorWithDomain:JSBayErrorDomain
+                       code:JSBAY_INVALID_ARGUMENT
+                   userInfo:@{NSLocalizedDescriptionKey : @"js-bay returned invalid UTF-8"}];
+    return result;
+}
 
 @implementation JSBayValue
 - (instancetype)initWithEngine:(JSBayEngine *)engine
@@ -503,60 +739,79 @@ static NSLock *JSBayEngineStateLock(void) {
 - (BOOL)valueKind:(JSBayValueKind *)output error:(NSError **)error {
     if (!output || ![self usable:error])
         return NO;
-    jsbay_value_kind_t kind = JSBAY_VALUE_UNDEFINED;
-    jsbay_status_t status = jsbay_value_type(_handle, &kind);
-    if (status != JSBAY_OK) {
-        if (error)
-            *error = JSBayStatusError(status);
+    __block JSBayValueKind result = JSBayValueKindUndefined;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t local = 0;
+            jsbay_status_t status = jsbay_local_import(scope, _handle, &local);
+            if (!JSBayTurnCheck(_engine, scope, status, 0, outError))
+                return NO;
+            jsbay_value_kind_t kind = JSBAY_VALUE_UNDEFINED;
+            status = jsbay_local_type(scope, local, &kind);
+            if (!JSBayTurnCheck(_engine, scope, status, 0, outError))
+                return NO;
+            result = (JSBayValueKind)kind;
+            return YES;
+        }))
         return NO;
-    }
-    *output = (JSBayValueKind)kind;
+    *output = result;
     return YES;
 }
 - (BOOL)boolValue:(BOOL *)output error:(NSError **)error {
-    if (![self usable:error])
+    if (!output || ![self usable:error])
         return NO;
-    bool value = false;
-    jsbay_status_t s = jsbay_value_to_bool(_handle, &value);
-    if (s != JSBAY_OK) {
-        if (error)
-            *error = JSBayStatusError(s);
+    __block BOOL result = NO;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t local = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &local);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            bool value = false;
+            s = jsbay_local_to_bool(scope, local, &value);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            result = value ? YES : NO;
+            return YES;
+        }))
         return NO;
-    }
-    *output = value;
+    *output = result;
     return YES;
 }
 - (BOOL)numberValue:(double *)output error:(NSError **)error {
-    if (![self usable:error])
+    if (!output || ![self usable:error])
         return NO;
-    double value = 0;
-    jsbay_status_t s = jsbay_value_to_number(_handle, &value);
-    if (s != JSBAY_OK) {
-        if (error)
-            *error = JSBayStatusError(s);
+    __block double result = 0;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t local = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &local);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            double value = 0;
+            s = jsbay_local_to_number(scope, local, &value);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            result = value;
+            return YES;
+        }))
         return NO;
-    }
-    *output = value;
+    *output = result;
     return YES;
 }
 - (nullable NSString *)text:(BOOL)json error:(NSError **)error {
     if (![self usable:error])
         return nil;
-    jsbay_bytes_t bytes = {0};
-    uint64_t exception = 0;
-    jsbay_status_t s = json ? jsbay_value_to_json(_handle, &bytes, &exception)
-                            : jsbay_value_to_utf8(_handle, &bytes, &exception);
-    if (![_engine voidResult:s exception:exception error:error])
+    __block NSString *result = nil;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t local = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &local);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            NSData *data = JSBayTurnExtractBytes(
+                _engine, scope, local, json ? jsbay_local_to_json_into : jsbay_local_to_utf8_into,
+                outError);
+            result = JSBayDataToUTF8String(data, outError);
+            return result != nil;
+        }))
         return nil;
-    NSString *result = [[NSString alloc] initWithBytes:bytes.data
-                                                length:bytes.len
-                                              encoding:NSUTF8StringEncoding];
-    jsbay_free_bytes(bytes);
-    if (!result && error)
-        *error = [NSError
-            errorWithDomain:JSBayErrorDomain
-                       code:JSBAY_INVALID_ARGUMENT
-                   userInfo:@{NSLocalizedDescriptionKey : @"js-bay returned invalid UTF-8"}];
     return result;
 }
 - (NSString *)stringValue:(NSError **)error {
@@ -568,14 +823,18 @@ static NSLock *JSBayEngineStateLock(void) {
 - (NSData *)dataValue:(NSError **)error {
     if (![self usable:error])
         return nil;
-    jsbay_bytes_t bytes = {0};
-    uint64_t exception = 0;
-    jsbay_status_t status = jsbay_value_copy_buffer(_handle, &bytes, &exception);
-    if (![_engine voidResult:status exception:exception error:error])
+    __block NSData *result = nil;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t local = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &local);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            result = JSBayTurnExtractBytes(_engine, scope, local, jsbay_local_copy_buffer_into,
+                                           outError);
+            return result != nil;
+        }))
         return nil;
-    NSData *data = [NSData dataWithBytes:bytes.data length:bytes.len];
-    jsbay_free_bytes(bytes);
-    return data;
+    return result;
 }
 - (nullable JSBayValue *)valueForKey:(NSString *)key error:(NSError **)error {
     if (![self usable:error])
@@ -584,11 +843,19 @@ static NSLock *JSBayEngineStateLock(void) {
     jsbay_utf8_t utf8;
     if (!JSBayUTF8(key, &data, &utf8, error))
         return nil;
-    uint64_t value = 0, exception = 0;
-    return [_engine valueResult:jsbay_value_get(_handle, utf8, &value, &exception)
-                          value:value
-                      exception:exception
-                          error:error];
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t target = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &target);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            jsbay_local_t val = 0, ex = 0;
+            s = jsbay_local_get(scope, target, utf8, &val, &ex);
+            result = JSBayTurnRetainValue(_engine, scope, s, val, ex, outError);
+            return result != nil;
+        }))
+        return nil;
+    return result;
 }
 - (BOOL)setValue:(JSBayValue *)value forKey:(NSString *)key error:(NSError **)error {
     if (![self usable:error] || ![_engine requireSame:value error:error])
@@ -597,51 +864,60 @@ static NSLock *JSBayEngineStateLock(void) {
     jsbay_utf8_t utf8;
     if (!JSBayUTF8(key, &data, &utf8, error))
         return NO;
-    uint64_t exception = 0;
-    return [_engine voidResult:jsbay_value_set(_handle, utf8, value.handle, &exception)
-                     exception:exception
-                         error:error];
+    return JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+        jsbay_local_t target = 0, localVal = 0;
+        jsbay_status_t s = jsbay_local_import(scope, _handle, &target);
+        if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+            return NO;
+        s = jsbay_local_import(scope, value.handle, &localVal);
+        if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+            return NO;
+        jsbay_local_t ex = 0;
+        s = jsbay_local_set(scope, target, utf8, localVal, &ex);
+        return JSBayTurnCheck(_engine, scope, s, ex, outError);
+    });
 }
 - (nullable JSBayValue *)callWithThis:(JSBayValue *)thisValue
                             arguments:(NSArray<JSBayValue *> *)arguments
                                 error:(NSError **)error {
     if (![self usable:error])
         return nil;
-    JSBayValue *receiver = thisValue;
-    JSBayValue *temporary = nil;
-    if (!receiver) {
-        temporary = [_engine undefinedValue:error];
-        if (!temporary)
+    if (thisValue && ![_engine requireSame:thisValue error:error])
+        return nil;
+    for (JSBayValue *arg in arguments)
+        if (![_engine requireSame:arg error:error])
             return nil;
-        receiver = temporary;
+    NSUInteger count = arguments.count;
+    jsbay_local_t *handles = count ? calloc(count, sizeof(jsbay_local_t)) : NULL;
+    if (count && !handles) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
+        return nil;
     }
-    @try {
-        if (![_engine requireSame:receiver error:error])
-            return nil;
-        for (JSBayValue *arg in arguments)
-            if (![_engine requireSame:arg error:error])
-                return nil;
-        NSUInteger count = arguments.count;
-        uint64_t *handles = count ? calloc(count, sizeof(uint64_t)) : NULL;
-        if (count && !handles) {
-            if (error)
-                *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
-            return nil;
+    __block JSBayValue *result = nil;
+    JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+        jsbay_local_t fn = 0;
+        jsbay_status_t s = jsbay_local_import(scope, _handle, &fn);
+        if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+            return NO;
+        jsbay_local_t recv = JSBAY_LOCAL_UNDEFINED;
+        if (thisValue) {
+            s = jsbay_local_import(scope, thisValue.handle, &recv);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
         }
-        for (NSUInteger i = 0; i < count; i++)
-            handles[i] = arguments[i].handle;
-        uint64_t value = 0, exception = 0;
-        JSBayValue *result =
-            [_engine valueResult:jsbay_value_call(_handle, receiver.handle, handles, count, &value,
-                                                  &exception)
-                           value:value
-                       exception:exception
-                           error:error];
-        free(handles);
-        return result;
-    } @finally {
-        [temporary close:nil];
-    }
+        for (NSUInteger i = 0; i < count; i++) {
+            s = jsbay_local_import(scope, arguments[i].handle, &handles[i]);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+        }
+        jsbay_local_t val = 0, ex = 0;
+        s = jsbay_local_call(scope, fn, recv, handles, count, &val, &ex);
+        result = JSBayTurnRetainValue(_engine, scope, s, val, ex, outError);
+        return result != nil;
+    });
+    free(handles);
+    return result;
 }
 - (nullable JSBayValue *)constructWithArguments:(NSArray<JSBayValue *> *)arguments
                                           error:(NSError **)error {
@@ -651,51 +927,77 @@ static NSLock *JSBayEngineStateLock(void) {
         if (![_engine requireSame:arg error:error])
             return nil;
     NSUInteger count = arguments.count;
-    uint64_t *handles = count ? calloc(count, sizeof(uint64_t)) : NULL;
+    jsbay_local_t *handles = count ? calloc(count, sizeof(jsbay_local_t)) : NULL;
     if (count && !handles) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
         return nil;
     }
-    for (NSUInteger i = 0; i < count; i++)
-        handles[i] = arguments[i].handle;
-    uint64_t value = 0, exception = 0;
-    JSBayValue *result =
-        [_engine valueResult:jsbay_value_construct(_handle, handles, count, &value, &exception)
-                       value:value
-                   exception:exception
-                       error:error];
+    __block JSBayValue *result = nil;
+    JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+        jsbay_local_t fn = 0;
+        jsbay_status_t s = jsbay_local_import(scope, _handle, &fn);
+        if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+            return NO;
+        for (NSUInteger i = 0; i < count; i++) {
+            s = jsbay_local_import(scope, arguments[i].handle, &handles[i]);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+        }
+        jsbay_local_t val = 0, ex = 0;
+        s = jsbay_local_construct(scope, fn, handles, count, &val, &ex);
+        result = JSBayTurnRetainValue(_engine, scope, s, val, ex, outError);
+        return result != nil;
+    });
     free(handles);
     return result;
 }
 - (BOOL)hasKey:(NSString *)key result:(BOOL *)result error:(NSError **)error {
-    if (![self usable:error])
+    if (!result || ![self usable:error])
         return NO;
     NSData *data;
     jsbay_utf8_t utf8;
     if (!JSBayUTF8(key, &data, &utf8, error))
         return NO;
-    bool found = false;
-    uint64_t exception = 0;
-    if (![_engine voidResult:jsbay_value_has(_handle, utf8, &found, &exception)
-                   exception:exception
-                       error:error])
+    __block BOOL found = NO;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t obj = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &obj);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            bool out = false;
+            jsbay_local_t ex = 0;
+            s = jsbay_local_has(scope, obj, utf8, &out, &ex);
+            if (!JSBayTurnCheck(_engine, scope, s, ex, outError))
+                return NO;
+            found = out ? YES : NO;
+            return YES;
+        }))
         return NO;
     *result = found;
     return YES;
 }
 - (BOOL)deleteKey:(NSString *)key result:(BOOL *)result error:(NSError **)error {
-    if (![self usable:error])
+    if (!result || ![self usable:error])
         return NO;
     NSData *data;
     jsbay_utf8_t utf8;
     if (!JSBayUTF8(key, &data, &utf8, error))
         return NO;
-    bool deleted = false;
-    uint64_t exception = 0;
-    if (![_engine voidResult:jsbay_value_delete(_handle, utf8, &deleted, &exception)
-                   exception:exception
-                       error:error])
+    __block BOOL deleted = NO;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t obj = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &obj);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            bool out = false;
+            jsbay_local_t ex = 0;
+            s = jsbay_local_delete(scope, obj, utf8, &out, &ex);
+            if (!JSBayTurnCheck(_engine, scope, s, ex, outError))
+                return NO;
+            deleted = out ? YES : NO;
+            return YES;
+        }))
         return NO;
     *result = deleted;
     return YES;
@@ -703,112 +1005,713 @@ static NSLock *JSBayEngineStateLock(void) {
 - (nullable JSBayValue *)keysWithError:(NSError **)error {
     if (![self usable:error])
         return nil;
-    uint64_t array = 0, exception = 0;
-    return [_engine valueResult:jsbay_value_keys(_handle, &array, &exception)
-                          value:array
-                      exception:exception
-                          error:error];
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t obj = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &obj);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            jsbay_local_t arr = 0, ex = 0;
+            s = jsbay_local_keys(scope, obj, &arr, &ex);
+            result = JSBayTurnRetainValue(_engine, scope, s, arr, ex, outError);
+            return result != nil;
+        }))
+        return nil;
+    return result;
 }
 - (BOOL)instanceOfConstructor:(JSBayValue *)constructor
                        result:(BOOL *)result
                         error:(NSError **)error {
-    if (![self usable:error] || ![_engine requireSame:constructor error:error])
+    if (!result || ![self usable:error] || ![_engine requireSame:constructor error:error])
         return NO;
-    bool matched = false;
-    uint64_t exception = 0;
-    if (![_engine
-            voidResult:jsbay_value_instance_of(_handle, constructor.handle, &matched, &exception)
-             exception:exception
-                 error:error])
+    __block BOOL matched = NO;
+    if (!JSBayRunTurn(_engine, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t target = 0, ctor = 0;
+            jsbay_status_t s = jsbay_local_import(scope, _handle, &target);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            s = jsbay_local_import(scope, constructor.handle, &ctor);
+            if (!JSBayTurnCheck(_engine, scope, s, 0, outError))
+                return NO;
+            bool out = false;
+            jsbay_local_t ex = 0;
+            s = jsbay_local_instance_of(scope, target, ctor, &out, &ex);
+            if (!JSBayTurnCheck(_engine, scope, s, ex, outError))
+                return NO;
+            matched = out ? YES : NO;
+            return YES;
+        }))
         return NO;
     *result = matched;
     return YES;
 }
 @end
 
-static jsbay_status_t JSBayThrownCallbackException(int instance, NSException *exception,
-                                                   uint64_t *outException) {
+@interface JSBayPropertyKey ()
+@property(nonatomic, weak) JSBayEngine *engine;
+@property(nonatomic) jsbay_key_t rawKey;
+- (instancetype)initWithEngine:(JSBayEngine *)engine rawKey:(jsbay_key_t)rawKey;
+@end
+
+@implementation JSBayPropertyKey
+- (uint64_t)rawHandle {
+    return _rawKey;
+}
+- (instancetype)initWithEngine:(JSBayEngine *)engine rawKey:(jsbay_key_t)rawKey {
+    if ((self = [super init])) {
+        _engine = engine;
+        _rawKey = rawKey;
+    }
+    return self;
+}
+- (BOOL)close:(NSError **)error {
+    if (!_rawKey)
+        return YES;
+    if (!_engine || !_engine.open) {
+        _rawKey = 0;
+        return YES;
+    }
+    if (![_engine requireOpen:error])
+        return NO;
+    jsbay_status_t s = jsbay_key_release(_rawKey);
+    if (s != JSBAY_OK) {
+        if (error)
+            *error = JSBayStatusError(s);
+        return NO;
+    }
+    _rawKey = 0;
+    return YES;
+}
+@end
+
+@interface JSBayTurnScope ()
+@property(nonatomic, weak) JSBayEngine *engine;
+@property(nonatomic) jsbay_scope_t rawScope;
+- (instancetype)initWithEngine:(JSBayEngine *)engine rawScope:(jsbay_scope_t)rawScope;
+- (void)invalidate;
+@end
+
+@implementation JSBayTurnScope
+- (instancetype)initWithEngine:(JSBayEngine *)engine rawScope:(jsbay_scope_t)rawScope {
+    if ((self = [super init])) {
+        _engine = engine;
+        _rawScope = rawScope;
+    }
+    return self;
+}
+- (void)invalidate {
+    _rawScope = 0;
+}
+- (BOOL)requireActive:(NSError **)error {
+    if (!_rawScope) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_STALE_VALUE);
+        return NO;
+    }
+    return [_engine requireTurnOpen:error];
+}
++ (uint64_t)undefined {
+    return JSBAY_LOCAL_UNDEFINED;
+}
++ (uint64_t)null {
+    return JSBAY_LOCAL_NULL;
+}
++ (uint64_t)boolLocal:(BOOL)value {
+    return JSBAY_LOCAL_BOOL(value);
+}
++ (uint64_t)int32Local:(int32_t)value {
+    return JSBAY_LOCAL_I32(value);
+}
++ (uint64_t)numberLocal:(double)value {
+    return JSBAY_LOCAL_F64(value);
+}
++ (BOOL)isNumberLocal:(uint64_t)value output:(double *)output {
+    if (JSBAY_LOCAL_IS_NUMBER(value)) {
+        if (output)
+            *output = JSBAY_LOCAL_AS_F64(value);
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)mark:(uint64_t *)output error:(NSError **)error {
+    if (!output || ![self requireActive:error])
+        return NO;
+    return JSBayTurnCheck(_engine, _rawScope, jsbay_scope_mark(_rawScope, output), 0, error);
+}
+- (BOOL)rewindToMark:(uint64_t)mark error:(NSError **)error {
+    if (![self requireActive:error])
+        return NO;
+    return JSBayTurnCheck(_engine, _rawScope, jsbay_scope_rewind(_rawScope, mark), 0, error);
+}
+- (uint64_t)escapeValue:(uint64_t)value error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_scope_escape(_rawScope, value, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (uint64_t)importValue:(JSBayValue *)value error:(NSError **)error {
+    if (![self requireActive:error] || ![_engine requireSame:value error:error])
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_local_import(_rawScope, value.handle, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (nullable JSBayValue *)retainLocal:(uint64_t)value error:(NSError **)error {
+    if (![self requireActive:error])
+        return nil;
+    return JSBayTurnRetainValue(_engine, _rawScope, JSBAY_OK, value, 0, error);
+}
+- (uint64_t)globalLocalWithError:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_local_global(_rawScope, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (uint64_t)evaluate:(NSString *)source filename:(NSString *)filename error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    uint8_t srcStack[1024], fileStack[256];
+    NSData *sd = nil, *fd = nil;
+    jsbay_utf8_t su, fu;
+    if (!JSBayUTF8Buffered(source, srcStack, sizeof(srcStack), &sd, &su, error) ||
+        !JSBayUTF8Buffered(filename, fileStack, sizeof(fileStack), &fd, &fu, error))
+        return 0;
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s = jsbay_local_evaluate(_rawScope, su, fu, NULL, &out, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (uint64_t)newObjectWithError:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_local_new_object(_rawScope, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (uint64_t)newArrayWithError:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_local_new_array(_rawScope, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (uint64_t)newString:(NSString *)value error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    uint8_t stack[512];
+    NSData *d = nil;
+    jsbay_utf8_t u;
+    if (!JSBayUTF8Buffered(value, stack, sizeof(stack), &d, &u, error))
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_local_new_string(_rawScope, u, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (uint64_t)newError:(NSString *)message error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    uint8_t stack[512];
+    NSData *d = nil;
+    jsbay_utf8_t u;
+    if (!JSBayUTF8Buffered(message, stack, sizeof(stack), &d, &u, error))
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_local_new_error(_rawScope, u, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (uint64_t)newJson:(NSString *)text error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    uint8_t stack[1024];
+    NSData *d = nil;
+    jsbay_utf8_t u;
+    if (!JSBayUTF8Buffered(text, stack, sizeof(stack), &d, &u, error))
+        return 0;
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s = jsbay_local_new_json(_rawScope, u, &out, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (uint64_t)newArrayBuffer:(NSData *)value error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0;
+    jsbay_status_t s = jsbay_local_new_array_buffer(_rawScope, value.bytes, value.length, &out);
+    return JSBayTurnCheck(_engine, _rawScope, s, 0, error) ? out : 0;
+}
+- (BOOL)valueKindOfLocal:(uint64_t)value output:(JSBayValueKind *)output error:(NSError **)error {
+    if (!output || ![self requireActive:error])
+        return NO;
+    jsbay_value_kind_t k = JSBAY_VALUE_UNDEFINED;
+    if (!JSBayTurnCheck(_engine, _rawScope, jsbay_local_type(_rawScope, value, &k), 0, error))
+        return NO;
+    *output = (JSBayValueKind)k;
+    return YES;
+}
+- (BOOL)boolValueOfLocal:(uint64_t)value output:(BOOL *)output error:(NSError **)error {
+    if (!output || ![self requireActive:error])
+        return NO;
+    bool b = false;
+    if (!JSBayTurnCheck(_engine, _rawScope, jsbay_local_to_bool(_rawScope, value, &b), 0, error))
+        return NO;
+    *output = b ? YES : NO;
+    return YES;
+}
+- (BOOL)numberValueOfLocal:(uint64_t)value output:(double *)output error:(NSError **)error {
+    if (!output || ![self requireActive:error])
+        return NO;
+    return JSBayTurnCheck(_engine, _rawScope, jsbay_local_to_number(_rawScope, value, output), 0,
+                          error);
+}
+- (nullable NSString *)stringValueOfLocal:(uint64_t)value error:(NSError **)error {
+    if (![self requireActive:error])
+        return nil;
+    return JSBayTurnExtractUTF8String(_engine, _rawScope, value, jsbay_local_to_utf8_into, error);
+}
+- (nullable NSString *)jsonValueOfLocal:(uint64_t)value error:(NSError **)error {
+    if (![self requireActive:error])
+        return nil;
+    return JSBayTurnExtractUTF8String(_engine, _rawScope, value, jsbay_local_to_json_into, error);
+}
+- (nullable NSData *)dataValueOfLocal:(uint64_t)value error:(NSError **)error {
+    if (![self requireActive:error])
+        return nil;
+    return JSBayTurnExtractBytes(_engine, _rawScope, value, jsbay_local_copy_buffer_into, error);
+}
+- (uint64_t)getProperty:(NSString *)key onObject:(uint64_t)object error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    uint8_t stack[256];
+    NSData *d = nil;
+    jsbay_utf8_t u;
+    if (!JSBayUTF8Buffered(key, stack, sizeof(stack), &d, &u, error))
+        return 0;
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s = jsbay_local_get(_rawScope, object, u, &out, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (uint64_t)getKey:(JSBayPropertyKey *)key onObject:(uint64_t)object error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    if (!key || !key.rawKey || key.engine != _engine) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_STALE_VALUE);
+        return 0;
+    }
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s = jsbay_local_get_key(_rawScope, object, key.rawKey, &out, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (uint64_t)getIndex:(uint32_t)index onObject:(uint64_t)object error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s = jsbay_local_get_index(_rawScope, object, index, &out, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (BOOL)setValue:(uint64_t)value
+     forProperty:(NSString *)key
+        onObject:(uint64_t)object
+           error:(NSError **)error {
+    if (![self requireActive:error])
+        return NO;
+    uint8_t stack[256];
+    NSData *d = nil;
+    jsbay_utf8_t u;
+    if (!JSBayUTF8Buffered(key, stack, sizeof(stack), &d, &u, error))
+        return NO;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_set(_rawScope, object, u, value, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
+}
+- (BOOL)setValue:(uint64_t)value
+          forKey:(JSBayPropertyKey *)key
+        onObject:(uint64_t)object
+           error:(NSError **)error {
+    if (![self requireActive:error])
+        return NO;
+    if (!key || !key.rawKey || key.engine != _engine) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_STALE_VALUE);
+        return NO;
+    }
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_set_key(_rawScope, object, key.rawKey, value, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
+}
+- (BOOL)setValue:(uint64_t)value
+         atIndex:(uint32_t)index
+        onObject:(uint64_t)object
+           error:(NSError **)error {
+    if (![self requireActive:error])
+        return NO;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_set_index(_rawScope, object, index, value, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
+}
+- (BOOL)hasProperty:(NSString *)key
+           onObject:(uint64_t)object
+             result:(BOOL *)result
+              error:(NSError **)error {
+    if (!result || ![self requireActive:error])
+        return NO;
+    uint8_t stack[256];
+    NSData *d = nil;
+    jsbay_utf8_t u;
+    if (!JSBayUTF8Buffered(key, stack, sizeof(stack), &d, &u, error))
+        return NO;
+    bool out = false;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_has(_rawScope, object, u, &out, &ex);
+    if (!JSBayTurnCheck(_engine, _rawScope, s, ex, error))
+        return NO;
+    *result = out ? YES : NO;
+    return YES;
+}
+- (BOOL)hasKey:(JSBayPropertyKey *)key
+      onObject:(uint64_t)object
+        result:(BOOL *)result
+         error:(NSError **)error {
+    if (!result || ![self requireActive:error])
+        return NO;
+    if (!key || !key.rawKey || key.engine != _engine) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_STALE_VALUE);
+        return NO;
+    }
+    bool out = false;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_has_key(_rawScope, object, key.rawKey, &out, &ex);
+    if (!JSBayTurnCheck(_engine, _rawScope, s, ex, error))
+        return NO;
+    *result = out ? YES : NO;
+    return YES;
+}
+- (BOOL)deleteProperty:(NSString *)key
+              onObject:(uint64_t)object
+                result:(BOOL *)result
+                 error:(NSError **)error {
+    if (!result || ![self requireActive:error])
+        return NO;
+    uint8_t stack[256];
+    NSData *d = nil;
+    jsbay_utf8_t u;
+    if (!JSBayUTF8Buffered(key, stack, sizeof(stack), &d, &u, error))
+        return NO;
+    bool out = false;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_delete(_rawScope, object, u, &out, &ex);
+    if (!JSBayTurnCheck(_engine, _rawScope, s, ex, error))
+        return NO;
+    *result = out ? YES : NO;
+    return YES;
+}
+- (BOOL)deleteKey:(JSBayPropertyKey *)key
+         onObject:(uint64_t)object
+           result:(BOOL *)result
+            error:(NSError **)error {
+    if (!result || ![self requireActive:error])
+        return NO;
+    if (!key || !key.rawKey || key.engine != _engine) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_STALE_VALUE);
+        return NO;
+    }
+    bool out = false;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_delete_key(_rawScope, object, key.rawKey, &out, &ex);
+    if (!JSBayTurnCheck(_engine, _rawScope, s, ex, error))
+        return NO;
+    *result = out ? YES : NO;
+    return YES;
+}
+- (uint64_t)keysOfObject:(uint64_t)object error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s = jsbay_local_keys(_rawScope, object, &out, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (BOOL)isLocal:(uint64_t)value
+    instanceOfConstructor:(uint64_t)constructor
+                   result:(BOOL *)result
+                    error:(NSError **)error {
+    if (!result || ![self requireActive:error])
+        return NO;
+    bool out = false;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_instance_of(_rawScope, value, constructor, &out, &ex);
+    if (!JSBayTurnCheck(_engine, _rawScope, s, ex, error))
+        return NO;
+    *result = out ? YES : NO;
+    return YES;
+}
+- (uint64_t)callFunction:(uint64_t)function
+               thisValue:(uint64_t)thisValue
+               arguments:(const uint64_t *)arguments
+                   count:(size_t)count
+                   error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s;
+    switch (count) {
+    case 0:
+        s = jsbay_local_call_0(_rawScope, function, thisValue, &out, &ex);
+        break;
+    case 1:
+        s = jsbay_local_call_1(_rawScope, function, thisValue, arguments[0], &out, &ex);
+        break;
+    case 2:
+        s = jsbay_local_call_2(_rawScope, function, thisValue, arguments[0], arguments[1], &out,
+                               &ex);
+        break;
+    case 3:
+        s = jsbay_local_call_3(_rawScope, function, thisValue, arguments[0], arguments[1],
+                               arguments[2], &out, &ex);
+        break;
+    case 4:
+        s = jsbay_local_call_4(_rawScope, function, thisValue, arguments[0], arguments[1],
+                               arguments[2], arguments[3], &out, &ex);
+        break;
+    default:
+        s = jsbay_local_call(_rawScope, function, thisValue, arguments, count, &out, &ex);
+        break;
+    }
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (uint64_t)callFunctionWithDefaultThis:(uint64_t)function
+                              arguments:(const uint64_t *)arguments
+                                  count:(size_t)count
+                                  error:(NSError **)error {
+    if (![self requireActive:error])
+        return 0;
+    jsbay_local_t out = 0, ex = 0;
+    jsbay_status_t s =
+        jsbay_local_call_with_flags(_rawScope, function, [JSBayTurnScope undefined], arguments,
+                                    count, JSBAY_CALL_FLAG_SLOPPY_THIS, &out, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
+}
+- (BOOL)recordCallFunction:(uint64_t)function
+                 thisValue:(uint64_t)thisValue
+                      keys:(NSArray<JSBayPropertyKey *> *)keys
+                    values:(const double *)values
+                sloppyThis:(BOOL)sloppyThis
+                 outResult:(double *)outResult
+                     error:(NSError **)error {
+    if (![self requireActive:error])
+        return NO;
+    size_t count = keys ? keys.count : 0;
+    if (count > 16 || (count > 0 && !values)) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
+    uint64_t keyHandles[16];
+    for (size_t i = 0; i < count; ++i) {
+        JSBayPropertyKey *k = keys[i];
+        if (!k || !k.rawKey || k.engine != _engine) {
+            if (error)
+                *error = JSBayStatusError(JSBAY_STALE_VALUE);
+            return NO;
+        }
+        keyHandles[i] = k.rawKey;
+    }
+    jsbay_local_t ex = 0;
+    uint32_t flags = sloppyThis ? JSBAY_CALL_FLAG_SLOPPY_THIS : 0u;
+    jsbay_status_t s =
+        jsbay_local_record_call_f64(_rawScope, function, thisValue, count ? keyHandles : NULL,
+                                    values, count, flags, outResult, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
+}
+- (BOOL)callManyFunction:(uint64_t)function
+               thisValue:(uint64_t)thisValue
+               arguments:(const double *)arguments
+               callCount:(size_t)callCount
+             argcPerCall:(size_t)argcPerCall
+              sloppyThis:(BOOL)sloppyThis
+               outResult:(double *)outResult
+                   error:(NSError **)error {
+    if (![self requireActive:error])
+        return NO;
+    jsbay_local_t ex = 0;
+    uint32_t flags = sloppyThis ? JSBAY_CALL_FLAG_SLOPPY_THIS : 0u;
+    jsbay_status_t s =
+        jsbay_local_call_many_f64(_rawScope, function, thisValue, arguments, callCount, argcPerCall,
+                                  flags, outResult, NULL, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
+}
+- (BOOL)recordCallManyFunction:(uint64_t)function
+                     thisValue:(uint64_t)thisValue
+                          keys:(NSArray<JSBayPropertyKey *> *)keys
+                        values:(const double *)values
+                      runCount:(size_t)runCount
+                     f64Stride:(size_t)f64Stride
+                    sloppyThis:(BOOL)sloppyThis
+                     outResult:(double *)outResult
+                         error:(NSError **)error {
+    if (![self requireActive:error])
+        return NO;
+    size_t count = keys ? keys.count : 0;
+    if (count > 16 || f64Stride < count || (runCount > 0 && count > 0 && !values)) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
+    uint64_t keyHandles[16];
+    for (size_t i = 0; i < count; ++i) {
+        JSBayPropertyKey *k = keys[i];
+        if (!k || !k.rawKey || k.engine != _engine) {
+            if (error)
+                *error = JSBayStatusError(JSBAY_STALE_VALUE);
+            return NO;
+        }
+        keyHandles[i] = k.rawKey;
+    }
+    double localOut = 0.0;
+    jsbay_local_t ex = 0;
+    uint32_t flags = sloppyThis ? JSBAY_CALL_FLAG_SLOPPY_THIS : 0u;
+    jsbay_status_t s = jsbay_local_record_call_many_f64(
+        _rawScope, function, thisValue, count ? keyHandles : NULL, count, values, runCount,
+        f64Stride, flags, outResult ? outResult : &localOut, NULL, &ex);
+    return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
+}
+@end
+
+static jsbay_status_t JSBayThrownCallbackException(jsbay_scope_t scope, NSException *exception,
+                                                   jsbay_local_t *outException) {
     static const uint8_t fallback[] = "Objective-C callback threw";
     *outException = 0;
     @try {
         NSString *message = exception.reason ?: exception.name ?: @"Objective-C callback threw";
         NSData *data = [message dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
         if (data) {
-            jsbay_status_t status = jsbay_value_new_error(
-                instance, (jsbay_utf8_t){.data = data.bytes, .len = data.length}, outException);
+            jsbay_status_t status = jsbay_local_new_error(
+                scope, (jsbay_utf8_t){.data = data.bytes, .len = data.length}, outException);
             if (status == JSBAY_OK && *outException)
                 return JSBAY_EXCEPTION;
         }
     } @catch (__unused NSException *diagnosticFailure) {
         // Formatting an Objective-C exception must not cross the C callback ABI either.
     }
-    jsbay_status_t status = jsbay_value_new_error(
-        instance, (jsbay_utf8_t){.data = fallback, .len = sizeof(fallback) - 1}, outException);
+    jsbay_status_t status = jsbay_local_new_error(
+        scope, (jsbay_utf8_t){.data = fallback, .len = sizeof(fallback) - 1}, outException);
     return status == JSBAY_OK && *outException ? JSBAY_EXCEPTION : JSBAY_OUT_OF_MEMORY;
 }
 
-static jsbay_status_t JSBayHostCallback(int instance, void *userData, uint64_t thisHandle,
-                                        size_t argc, const uint64_t *args, uint64_t *outValue,
-                                        uint64_t *outException) {
+static jsbay_status_t JSBayHostCallback(jsbay_scope_t scope, void *userData,
+                                        jsbay_local_t thisLocal, size_t argc,
+                                        const jsbay_local_t *args, jsbay_local_t *outValue,
+                                        jsbay_local_t *outException) {
     JSBayBinding *binding = (__bridge JSBayBinding *)userData;
     CFRetain((__bridge CFTypeRef)binding);
     *outValue = 0;
     *outException = 0;
     @try {
         JSBayEngine *engine = binding.engine;
-        if (!engine.open || engine.identifier != instance)
+        if (!engine || !engine.open)
             return JSBAY_INSTANCE_NOT_FOUND;
-        JSBayCallbackScope *scope = [engine beginCallbackScope];
+        JSBayCallbackScope *cbScope = [engine beginCallbackScope];
         @try {
+            jsbay_value_t thisHandle = 0;
+            jsbay_status_t rs = jsbay_local_retain(scope, thisLocal, &thisHandle);
+            if (rs != JSBAY_OK)
+                return rs;
+            [cbScope trackBorrowedHandle:thisHandle];
             JSBayValue *thisValue = [[JSBayValue alloc] initWithEngine:engine
                                                                 handle:thisHandle
                                                               borrowed:YES];
-            [scope trackBorrowed:thisValue];
+            [cbScope trackBorrowed:thisValue];
             NSMutableArray *values = [NSMutableArray array];
             for (size_t i = 0; i < argc; i++) {
+                jsbay_value_t argHandle = 0;
+                rs = jsbay_local_retain(scope, args[i], &argHandle);
+                if (rs != JSBAY_OK)
+                    return rs;
+                [cbScope trackBorrowedHandle:argHandle];
                 JSBayValue *v = [[JSBayValue alloc] initWithEngine:engine
-                                                            handle:args[i]
+                                                            handle:argHandle
                                                           borrowed:YES];
-                [scope trackBorrowed:v];
+                [cbScope trackBorrowed:v];
                 [values addObject:v];
             }
             NSError *error = nil;
             JSBayValue *result = binding.callback(thisValue, values, &error);
             if (result) {
-                uint64_t handle = [result callbackHandleForEngine:engine error:&error];
-                if (handle) {
-                    *outValue = handle;
-                    return JSBAY_OK;
-                }
-                return JSBAY_STALE_VALUE;
+                if (![engine requireSame:result error:nil])
+                    return JSBAY_STALE_VALUE;
+                return jsbay_local_import(scope, result.handle, outValue);
             }
             JSBayValue *exception = error.userInfo[JSBayExceptionValueKey];
             if (exception) {
-                uint64_t handle = [exception callbackHandleForEngine:engine error:&error];
-                if (handle) {
-                    *outException = handle;
-                    return JSBAY_EXCEPTION;
-                }
-                return JSBAY_STALE_VALUE;
+                if (![engine requireSame:exception error:nil])
+                    return JSBAY_STALE_VALUE;
+                jsbay_status_t is = jsbay_local_import(scope, exception.handle, outException);
+                return is == JSBAY_OK ? JSBAY_EXCEPTION : is;
             }
-            JSBayValue *native =
-                [engine errorValue:error.localizedDescription ?: @"Native callback failed"
-                             error:nil];
-            uint64_t handle = [native callbackHandleForEngine:engine error:nil];
-            if (handle) {
-                *outException = handle;
-                return JSBAY_EXCEPTION;
-            }
-            return JSBAY_OUT_OF_MEMORY;
+            NSString *msg = error.localizedDescription ?: @"Native callback failed";
+            NSData *msgData = [msg dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+            jsbay_utf8_t u = {.data = msgData.bytes, .len = msgData.length};
+            jsbay_status_t es = jsbay_local_new_error(scope, u, outException);
+            return es == JSBAY_OK && *outException ? JSBAY_EXCEPTION : JSBAY_OUT_OF_MEMORY;
         } @finally {
-            [engine endCallbackScope:scope];
+            [engine endCallbackScope:cbScope];
         }
     } @catch (NSException *exception) {
-        return JSBayThrownCallbackException(instance, exception, outException);
+        return JSBayThrownCallbackException(scope, exception, outException);
     } @finally {
         CFRelease((__bridge CFTypeRef)binding);
     }
 }
+
+static jsbay_status_t JSBayHostLocalCallback(jsbay_scope_t scope, void *userData,
+                                             jsbay_local_t thisLocal, size_t argc,
+                                             const jsbay_local_t *args, jsbay_local_t *outValue,
+                                             jsbay_local_t *outException) {
+    JSBayLocalBinding *binding = (__bridge JSBayLocalBinding *)userData;
+    CFRetain((__bridge CFTypeRef)binding);
+    *outValue = 0;
+    *outException = 0;
+    @try {
+        JSBayEngine *engine = binding.engine;
+        if (!engine || !engine.open)
+            return JSBAY_INSTANCE_NOT_FOUND;
+        JSBayTurnScope *turnScope = [engine borrowTurnScope:scope];
+        @try {
+            NSError *error = nil;
+            uint64_t ret = binding.callback(turnScope, thisLocal, args, argc, &error);
+            if (ret) {
+                *outValue = ret;
+                return JSBAY_OK;
+            }
+            JSBayValue *exception = error.userInfo[JSBayExceptionValueKey];
+            if (exception) {
+                if (![engine requireSame:exception error:nil])
+                    return JSBAY_STALE_VALUE;
+                jsbay_status_t is = jsbay_local_import(scope, exception.handle, outException);
+                return is == JSBAY_OK ? JSBAY_EXCEPTION : is;
+            }
+            NSString *msg = error.localizedDescription ?: @"Native callback failed";
+            NSData *msgData = [msg dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+            jsbay_utf8_t u = {.data = msgData.bytes, .len = msgData.length};
+            jsbay_status_t es = jsbay_local_new_error(scope, u, outException);
+            return es == JSBAY_OK && *outException ? JSBAY_EXCEPTION : JSBAY_OUT_OF_MEMORY;
+        } @finally {
+            [engine returnTurnScope:turnScope];
+        }
+    } @catch (NSException *exception) {
+        return JSBayThrownCallbackException(scope, exception, outException);
+    } @finally {
+        CFRelease((__bridge CFTypeRef)binding);
+    }
+}
+
+static jsbay_status_t JSBayHostNumberCallback(void *userData, size_t argc, const double *args,
+                                              double *outValue) {
+    JSBayNumberBinding *binding = (__bridge JSBayNumberBinding *)userData;
+    return binding.callback(args, argc, outValue) ? JSBAY_OK : JSBAY_INVALID_ARGUMENT;
+}
+
 static void JSBayHostFinalize(void *userData) {
     CFBridgingRelease(userData);
 }
@@ -986,50 +1889,68 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
                             limits:(JSBayResourceLimits *)limits
             allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
                              error:(NSError **)error {
+    return [self initWithIdentifier:identifier
+                             limits:limits
+             allowMainRunLoopAttach:allowMainRunLoopAttach
+                        synchronous:NO
+                              error:error];
+}
+- (instancetype)initSynchronousWithIdentifier:(int32_t)identifier
+                                       limits:(JSBayResourceLimits *)limits
+                                        error:(NSError **)error {
+    return [self initWithIdentifier:identifier
+                             limits:limits
+             allowMainRunLoopAttach:NO
+                        synchronous:YES
+                              error:error];
+}
+- (instancetype)initWithIdentifier:(int32_t)identifier
+                            limits:(JSBayResourceLimits *)limits
+            allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
+                       synchronous:(BOOL)synchronous
+                             error:(NSError **)error {
     if (!(self = [super init]))
         return nil;
     _identifier = identifier;
     _owner = pthread_self();
     _allowMainRunLoopAttach = allowMainRunLoopAttach;
     _scopes = [NSMutableArray array];
-    if (CFEqual(CFRunLoopGetCurrent(), CFRunLoopGetMain()) && !allowMainRunLoopAttach) {
+    if (!synchronous && CFEqual(CFRunLoopGetCurrent(), CFRunLoopGetMain()) &&
+        !allowMainRunLoopAttach) {
         if (error)
             *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
         return nil;
     }
-    bool created = false;
+    jsbay_engine_create_result_t result = {.struct_size = sizeof(result)};
+    uint32_t createFlags = synchronous ? JSBAY_CREATE_FLAG_SYNCHRONOUS : 0u;
+    jsbay_status_t createdStatus;
     if (limits) {
         jsbay_resource_limits_t c_limits = [limits cLimits];
-        created = jsbay_engine_create_with_limits(identifier, NULL, NULL, &c_limits);
+        createdStatus = jsbay_engine_create_ex(identifier, NULL, &c_limits, createFlags, &result);
     } else {
-        created = jsbay_engine_create(identifier, NULL, NULL);
+        createdStatus = jsbay_engine_create_ex(identifier, NULL, NULL, createFlags, &result);
     }
-    if (!created) {
+    if (createdStatus != JSBAY_OK) {
         if (error)
-            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+            *error = JSBayStatusError(createdStatus);
         return nil;
     }
-    jsbay_instance_snapshot_t snapshot = {.struct_size = sizeof(snapshot)};
-    if (!jsbay_engine_snapshot(identifier, &snapshot)) {
-        jsbay_engine_destroy(identifier);
-        if (error)
-            *error = JSBayStatusError(JSBAY_INSTANCE_NOT_FOUND);
-        return nil;
+    _generation = result.generation;
+    if (!synchronous) {
+        JSBayLoopBinding *binding = [[JSBayLoopBinding alloc] initWithRunLoop:CFRunLoopGetCurrent()
+                                                                   identifier:identifier];
+        void *user = (void *)CFBridgingRetain(binding);
+        jsbay_status_t attached =
+            jsbay_engine_attach_loop(identifier, JSBayLoopSchedule, JSBayLoopCancel, user);
+        if (attached != JSBAY_OK) {
+            CFBridgingRelease(user);
+            jsbay_engine_destroy(identifier);
+            if (error)
+                *error = JSBayStatusError(attached);
+            return nil;
+        }
+        _loopUserData = user;
     }
-    _generation = snapshot.generation;
-    JSBayLoopBinding *binding = [[JSBayLoopBinding alloc] initWithRunLoop:CFRunLoopGetCurrent()
-                                                               identifier:identifier];
-    void *user = (void *)CFBridgingRetain(binding);
-    jsbay_status_t attached =
-        jsbay_engine_attach_loop(identifier, JSBayLoopSchedule, JSBayLoopCancel, user);
-    if (attached != JSBAY_OK) {
-        CFBridgingRelease(user);
-        jsbay_engine_destroy(identifier);
-        if (error)
-            *error = JSBayStatusError(attached);
-        return nil;
-    }
-    _loopUserData = user;
     _open = YES;
     return self;
 }
@@ -1041,6 +1962,24 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
     if (!isOpen) {
         if (error)
             *error = JSBayStatusError(JSBAY_INSTANCE_NOT_FOUND);
+        return NO;
+    }
+    return YES;
+}
+- (BOOL)requireTurnOpen:(NSError **)error {
+    if (!_open) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INSTANCE_NOT_FOUND);
+        return NO;
+    }
+    if (!pthread_equal(_owner, pthread_self())) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_WRONG_THREAD);
+        return NO;
+    }
+    if (_loopRestoreFailure != JSBAY_OK) {
+        if (error)
+            *error = JSBayStatusError(_loopRestoreFailure);
         return NO;
     }
     return YES;
@@ -1093,7 +2032,7 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
     _loopUserData = NULL;
     [lock unlock];
 
-    jsbay_status_t status = jsbay_engine_detach_loop(_identifier);
+    jsbay_status_t status = loopUser ? jsbay_engine_detach_loop(_identifier) : JSBAY_OK;
     if (loopUser) {
         [(__bridge JSBayLoopBinding *)loopUser shutdown];
         CFBridgingRelease(loopUser);
@@ -1144,45 +2083,35 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
         *error = JSBayStatusError(status);
     return NO;
 }
-- (JSBayValue *)simple:(jsbay_status_t (*)(int, uint64_t *))function error:(NSError **)error {
-    if (![self requireOpen:error])
+- (JSBayValue *)localZeroArg:(jsbay_status_t (*)(jsbay_scope_t, jsbay_local_t *))fn
+                       error:(NSError **)error {
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t local = 0;
+            jsbay_status_t s = fn(scope, &local);
+            result = JSBayTurnRetainValue(self, scope, s, local, 0, outError);
+            return result != nil;
+        }))
         return nil;
-    uint64_t value = 0;
-    jsbay_status_t s = function(_identifier, &value);
-    if (s != JSBAY_OK || !value) {
-        if (error)
-            *error = JSBayStatusError(s);
-        return nil;
-    }
-    return [self ownedValue:value];
+    return result;
 }
-- (JSBayValue *)evaluate:(NSString *)source
-                filename:(NSString *)filename
-                   cache:(JSBayCacheOptions *)cache
-                   error:(NSError **)error {
-    if (![self requireOpen:error])
+- (JSBayValue *)retainImmediate:(jsbay_local_t)local error:(NSError **)error {
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            result = JSBayTurnRetainValue(self, scope, JSBAY_OK, local, 0, outError);
+            return result != nil;
+        }))
         return nil;
-    NSData *sourceData;
-    jsbay_utf8_t sourceText;
-    if (!JSBayUTF8(source, &sourceData, &sourceText, error))
-        return nil;
-    return [self evaluateUTF8Data:sourceData filename:filename cache:cache error:error];
+    return result;
 }
-- (JSBayValue *)evaluateUTF8Data:(NSData *)source
-                        filename:(NSString *)filename
-                           cache:(JSBayCacheOptions *)cache
-                           error:(NSError **)error {
-    if (![self requireOpen:error])
-        return nil;
-    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+- (JSBayValue *)evaluateUTF8Bytes:(jsbay_utf8_t)sourceUTF8
+                         filename:(NSString *)filename
+                            cache:(JSBayCacheOptions *)cache
+                            error:(NSError **)error {
     NSData *filenameData, *directoryData, *versionData;
-    jsbay_utf8_t sourceUTF8 = {sourceData.bytes, sourceData.length};
     jsbay_utf8_t filenameUTF8, directoryUTF8, versionUTF8;
-    if (!sourceData || !JSBayUTF8(filename, &filenameData, &filenameUTF8, error)) {
-        if (!sourceData && error)
-            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+    if (!JSBayUTF8(filename, &filenameData, &filenameUTF8, error))
         return nil;
-    }
     uint64_t value = 0, exception = 0;
     BOOL hit = NO;
     jsbay_engine_evaluate_options_t options, *optionPtr = NULL;
@@ -1201,83 +2130,94 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
         cache.didHit = hit;
     return [self valueResult:status value:value exception:exception error:error];
 }
+- (JSBayValue *)evaluate:(NSString *)source
+                filename:(NSString *)filename
+                   cache:(JSBayCacheOptions *)cache
+                   error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    uint8_t srcStack[1024];
+    NSData *sourceData = nil;
+    jsbay_utf8_t sourceText;
+    if (!JSBayUTF8Buffered(source, srcStack, sizeof(srcStack), &sourceData, &sourceText, error))
+        return nil;
+    return [self evaluateUTF8Bytes:sourceText filename:filename cache:cache error:error];
+}
+- (JSBayValue *)evaluateUTF8Data:(NSData *)source
+                        filename:(NSString *)filename
+                           cache:(JSBayCacheOptions *)cache
+                           error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    if (!source) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return nil;
+    }
+    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+    jsbay_utf8_t sourceUTF8 = {sourceData.bytes, sourceData.length};
+    return [self evaluateUTF8Bytes:sourceUTF8 filename:filename cache:cache error:error];
+}
 - (JSBayValue *)globalValue:(NSError **)error {
-    return [self simple:jsbay_engine_global error:error];
+    return [self localZeroArg:jsbay_local_global error:error];
 }
 - (JSBayValue *)undefinedValue:(NSError **)error {
-    return [self simple:jsbay_value_undefined error:error];
+    return [self retainImmediate:JSBAY_LOCAL_UNDEFINED error:error];
 }
 - (JSBayValue *)nullValue:(NSError **)error {
-    return [self simple:jsbay_value_null error:error];
+    return [self retainImmediate:JSBAY_LOCAL_NULL error:error];
 }
 - (JSBayValue *)objectValue:(NSError **)error {
-    return [self simple:jsbay_value_new_object error:error];
+    return [self localZeroArg:jsbay_local_new_object error:error];
 }
 - (JSBayValue *)arrayValue:(NSError **)error {
-    return [self simple:jsbay_value_new_array error:error];
+    return [self localZeroArg:jsbay_local_new_array error:error];
 }
 - (JSBayValue *)boolValue:(BOOL)x error:(NSError **)e {
-    if (![self requireOpen:e])
-        return nil;
-    uint64_t v = 0;
-    jsbay_status_t s = jsbay_value_new_bool(_identifier, x, &v);
-    if (s == JSBAY_OK)
-        return [self ownedValue:v];
-    if (e)
-        *e = JSBayStatusError(s);
-    return nil;
+    return [self retainImmediate:JSBAY_LOCAL_BOOL(x) error:e];
 }
 - (JSBayValue *)numberValue:(double)x error:(NSError **)e {
-    if (![self requireOpen:e])
-        return nil;
-    uint64_t v = 0;
-    jsbay_status_t s = jsbay_value_new_number(_identifier, x, &v);
-    if (s == JSBAY_OK)
-        return [self ownedValue:v];
-    if (e)
-        *e = JSBayStatusError(s);
-    return nil;
+    return [self retainImmediate:JSBAY_LOCAL_F64(x) error:e];
 }
 - (JSBayValue *)stringValue:(NSString *)x error:(NSError **)e {
-    return [self stringLike:x function:jsbay_value_new_string error:e];
+    return [self stringLike:x function:jsbay_local_new_string error:e];
 }
 - (JSBayValue *)errorValue:(NSString *)x error:(NSError **)e {
-    return [self stringLike:x function:jsbay_value_new_error error:e];
+    return [self stringLike:x function:jsbay_local_new_error error:e];
 }
 - (JSBayValue *)stringLike:(NSString *)x
-                  function:(jsbay_status_t (*)(int, jsbay_utf8_t, uint64_t *))fn
+                  function:(jsbay_status_t (*)(jsbay_scope_t, jsbay_utf8_t, jsbay_local_t *))fn
                      error:(NSError **)e {
-    if (![self requireOpen:e])
-        return nil;
     NSData *d;
     jsbay_utf8_t text;
     if (!JSBayUTF8(x, &d, &text, e))
         return nil;
-    uint64_t v = 0;
-    jsbay_status_t s = fn(_identifier, text, &v);
-    if (s == JSBAY_OK)
-        return [self ownedValue:v];
-    if (e)
-        *e = JSBayStatusError(s);
-    return nil;
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(self, e, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t v = 0;
+            jsbay_status_t s = fn(scope, text, &v);
+            result = JSBayTurnRetainValue(self, scope, s, v, 0, outError);
+            return result != nil;
+        }))
+        return nil;
+    return result;
 }
 - (JSBayValue *)arrayBufferValue:(NSData *)input error:(NSError **)error {
-    if (![self requireOpen:error])
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t v = 0;
+            jsbay_status_t s = jsbay_local_new_array_buffer(scope, input.bytes, input.length, &v);
+            result = JSBayTurnRetainValue(self, scope, s, v, 0, outError);
+            return result != nil;
+        }))
         return nil;
-    uint64_t value = 0;
-    jsbay_status_t status =
-        jsbay_value_new_array_buffer(_identifier, input.bytes, input.length, &value);
-    if (status == JSBAY_OK)
-        return [self ownedValue:value];
-    if (error)
-        *error = JSBayStatusError(status);
-    return nil;
+    return result;
 }
-static void JSBayMallocFreeDeallocator(void *userData, void *bytes, size_t len) {
-    (void)userData;
+static void JSBayCFReleaseDeallocator(void *userData, void *bytes, size_t len) {
+    (void)bytes;
     (void)len;
-    if (bytes)
-        free(bytes);
+    if (userData)
+        CFRelease(userData);
 }
 - (JSBayValue *)arrayBufferValueNoCopy:(NSData *)input error:(NSError **)error {
     if (![self requireOpen:error])
@@ -1289,21 +2229,25 @@ static void JSBayMallocFreeDeallocator(void *userData, void *bytes, size_t len) 
     }
     if (input.length == 0)
         return [self arrayBufferValue:input error:error];
-    void *fixed = malloc(input.length);
-    if (!fixed) {
+    NSMutableData *mutableCopy = [input mutableCopy];
+    if (!mutableCopy || mutableCopy.length != input.length || !mutableCopy.mutableBytes) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
         return nil;
     }
-    memcpy(fixed, input.bytes, input.length);
-    uint64_t value = 0;
-    jsbay_status_t status = jsbay_value_new_array_buffer_no_copy(
-        _identifier, fixed, input.length, JSBayMallocFreeDeallocator, NULL, &value);
-    if (status == JSBAY_OK)
-        return [self ownedValue:value];
-    if (error)
-        *error = JSBayStatusError(status);
-    return nil;
+    void *bytes = mutableCopy.mutableBytes;
+    const NSUInteger len = mutableCopy.length;
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            void *retained = (void *)CFBridgingRetain(mutableCopy);
+            jsbay_local_t v = 0;
+            jsbay_status_t s = jsbay_local_new_array_buffer_no_copy(
+                scope, bytes, len, JSBayCFReleaseDeallocator, retained, &v);
+            result = JSBayTurnRetainValue(self, scope, s, v, 0, outError);
+            return result != nil;
+        }))
+        return nil;
+    return result;
 }
 static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t len) {
     if (userData) {
@@ -1332,29 +2276,38 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
             *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
         return nil;
     }
-    void *user = deallocator ? (void *)CFBridgingRetain([deallocator copy]) : NULL;
-    uint64_t value = 0;
-    jsbay_status_t status = jsbay_value_new_array_buffer_no_copy(
-        _identifier, bytes, length, deallocator ? JSBayBlockDeallocatorTrampoline : NULL, user,
-        &value);
-    if (status == JSBAY_OK)
-        return [self ownedValue:value];
-    if (error)
-        *error = JSBayStatusError(status);
-    return nil;
+    __block BOOL handedToNative = NO;
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            void *user = deallocator ? (void *)CFBridgingRetain([deallocator copy]) : NULL;
+            handedToNative = YES;
+            jsbay_local_t v = 0;
+            jsbay_status_t s = jsbay_local_new_array_buffer_no_copy(
+                scope, bytes, length, deallocator ? JSBayBlockDeallocatorTrampoline : NULL, user,
+                &v);
+            result = JSBayTurnRetainValue(self, scope, s, v, 0, outError);
+            return result != nil;
+        })) {
+        if (!handedToNative && deallocator)
+            deallocator(bytes, length);
+        return nil;
+    }
+    return result;
 }
 - (JSBayValue *)jsonValue:(NSString *)x error:(NSError **)e {
-    if (![self requireOpen:e])
-        return nil;
     NSData *d;
     jsbay_utf8_t text;
     if (!JSBayUTF8(x, &d, &text, e))
         return nil;
-    uint64_t v = 0, ex = 0;
-    return [self valueResult:jsbay_value_new_json(_identifier, text, &v, &ex)
-                       value:v
-                   exception:ex
-                       error:e];
+    __block JSBayValue *result = nil;
+    if (!JSBayRunTurn(self, e, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+            jsbay_local_t v = 0, ex = 0;
+            jsbay_status_t s = jsbay_local_new_json(scope, text, &v, &ex);
+            result = JSBayTurnRetainValue(self, scope, s, v, ex, outError);
+            return result != nil;
+        }))
+        return nil;
+    return result;
 }
 - (JSBayValue *)bind:(NSString *)name
             callback:(JSBayNativeCallback)callback
@@ -1370,8 +2323,90 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     b.callback = callback;
     void *user = (void *)CFBridgingRetain(b);
     uint64_t f = 0, ex = 0;
-    jsbay_status_t s =
-        jsbay_engine_bind(_identifier, text, JSBayHostCallback, user, JSBayHostFinalize, &f, &ex);
+    jsbay_status_t s = jsbay_engine_bind_local(_identifier, text, JSBayHostCallback, user,
+                                               JSBayHostFinalize, &f, &ex);
+    if (s != JSBAY_OK) {
+        CFBridgingRelease(user);
+        return [self valueResult:s value:f exception:ex error:error];
+    }
+    return [self ownedValue:f];
+}
+- (JSBayTurnScope *)borrowTurnScope:(jsbay_scope_t)scope {
+    return [[JSBayTurnScope alloc] initWithEngine:self rawScope:scope];
+}
+- (void)returnTurnScope:(JSBayTurnScope *)turnScope {
+    [turnScope invalidate];
+}
+- (BOOL)withTurn:(JSBayTurnBlock)block error:(NSError **)error {
+    if (!block) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
+    return JSBayRunTurn(self, error, ^BOOL(jsbay_scope_t scope, NSError **outError) {
+        JSBayTurnScope *turnScope = [self borrowTurnScope:scope];
+        BOOL ok = NO;
+        @try {
+            ok = block(turnScope, outError);
+        } @finally {
+            [self returnTurnScope:turnScope];
+        }
+        return ok;
+    });
+}
+- (nullable JSBayPropertyKey *)createKey:(NSString *)name error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    NSData *d;
+    jsbay_utf8_t text;
+    if (!JSBayUTF8(name, &d, &text, error))
+        return nil;
+    jsbay_key_t raw = 0;
+    jsbay_status_t s = jsbay_key_create(_identifier, text, &raw);
+    if (s != JSBAY_OK || !raw) {
+        if (error)
+            *error = JSBayStatusError(s);
+        return nil;
+    }
+    return [[JSBayPropertyKey alloc] initWithEngine:self rawKey:raw];
+}
+- (nullable JSBayValue *)bindLocal:(NSString *)name
+                          callback:(JSBayLocalCallback)callback
+                             error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    NSData *d;
+    jsbay_utf8_t text;
+    if (!JSBayUTF8(name, &d, &text, error))
+        return nil;
+    JSBayLocalBinding *b = [JSBayLocalBinding new];
+    b.engine = self;
+    b.callback = callback;
+    void *user = (void *)CFBridgingRetain(b);
+    uint64_t f = 0, ex = 0;
+    jsbay_status_t s = jsbay_engine_bind_local(_identifier, text, JSBayHostLocalCallback, user,
+                                               JSBayHostFinalize, &f, &ex);
+    if (s != JSBAY_OK) {
+        CFBridgingRelease(user);
+        return [self valueResult:s value:f exception:ex error:error];
+    }
+    return [self ownedValue:f];
+}
+- (nullable JSBayValue *)bindNumber:(NSString *)name
+                           callback:(JSBayNumberCallback)callback
+                              error:(NSError **)error {
+    if (![self requireOpen:error])
+        return nil;
+    NSData *d;
+    jsbay_utf8_t text;
+    if (!JSBayUTF8(name, &d, &text, error))
+        return nil;
+    JSBayNumberBinding *b = [JSBayNumberBinding new];
+    b.callback = callback;
+    void *user = (void *)CFBridgingRetain(b);
+    uint64_t f = 0, ex = 0;
+    jsbay_status_t s = jsbay_engine_bind_local_f64(_identifier, text, JSBayHostNumberCallback, user,
+                                                   JSBayHostFinalize, &f, &ex);
     if (s != JSBAY_OK) {
         CFBridgingRelease(user);
         return [self valueResult:s value:f exception:ex error:error];
@@ -1594,33 +2629,14 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         return NO;
     return jsbay_engine_set_memory_limit(_identifier, x);
 }
-- (BOOL)postScript:(NSString *)source
-          filename:(NSString *)filename
-        completion:(JSBaySubmissionCompletion)completion
-             error:(NSError **)error {
-    if (![self requireOpenCrossThread:error])
-        return NO;
-    NSData *sourceData;
-    jsbay_utf8_t sourceText;
-    if (!JSBayUTF8(source, &sourceData, &sourceText, error))
-        return NO;
-    return [self postScriptUTF8Data:sourceData filename:filename completion:completion error:error];
-}
-- (BOOL)postScriptUTF8Data:(NSData *)source
-                  filename:(NSString *)filename
-                completion:(JSBaySubmissionCompletion)completion
-                     error:(NSError **)error {
-    if (![self requireOpenCrossThread:error])
-        return NO;
-    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+- (BOOL)postScriptUTF8Bytes:(jsbay_utf8_t)sourceText
+                   filename:(NSString *)filename
+                 completion:(JSBaySubmissionCompletion)completion
+                      error:(NSError **)error {
     NSData *filenameData;
-    jsbay_utf8_t sourceText = {sourceData.bytes, sourceData.length};
     jsbay_utf8_t filenameText;
-    if (!sourceData || !JSBayUTF8(filename, &filenameData, &filenameText, error)) {
-        if (!sourceData && error)
-            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+    if (!JSBayUTF8(filename, &filenameData, &filenameText, error))
         return NO;
-    }
     void *user =
         completion ? (void *)CFBridgingRetain([[JSBaySubmissionBinding alloc] init]) : NULL;
     if (completion)
@@ -1630,6 +2646,40 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     if (!accepted && user)
         CFBridgingRelease(user);
     return accepted;
+}
+- (BOOL)postScript:(NSString *)source
+          filename:(NSString *)filename
+        completion:(JSBaySubmissionCompletion)completion
+             error:(NSError **)error {
+    if (![self requireOpenCrossThread:error])
+        return NO;
+    uint8_t srcStack[1024];
+    NSData *sourceData = nil;
+    jsbay_utf8_t sourceText;
+    if (!JSBayUTF8Buffered(source, srcStack, sizeof(srcStack), &sourceData, &sourceText, error))
+        return NO;
+    return [self postScriptUTF8Bytes:sourceText
+                            filename:filename
+                          completion:completion
+                               error:error];
+}
+- (BOOL)postScriptUTF8Data:(NSData *)source
+                  filename:(NSString *)filename
+                completion:(JSBaySubmissionCompletion)completion
+                     error:(NSError **)error {
+    if (![self requireOpenCrossThread:error])
+        return NO;
+    if (!source) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
+        return NO;
+    }
+    __attribute__((objc_precise_lifetime)) NSData *sourceData = source;
+    jsbay_utf8_t sourceText = {sourceData.bytes, sourceData.length};
+    return [self postScriptUTF8Bytes:sourceText
+                            filename:filename
+                          completion:completion
+                               error:error];
 }
 - (BOOL)postFenceSealingShutdown:(BOOL)sealShutdown
                       completion:(JSBaySubmissionCompletion)completion

@@ -167,10 +167,15 @@ pub fn libraryCapabilityFlags() u32 {
 
 /// Derive capabilities for an instance using the selected backend and primary-only public API limits.
 pub fn capabilityFlagsFor(tag: BackendType, primary: bool) u32 {
+    return capabilityFlagsForInstance(tag, primary, false);
+}
+
+/// Derive instance capabilities including per-instance cooperative execution policy.
+pub fn capabilityFlagsForInstance(tag: BackendType, primary: bool, cooperative: bool) u32 {
     var flags: u32 = 0;
-    // Interrupt + execution deadline only when mid-script requestInterrupt is real (QJS interrupt handler / JSC time-limit / V8 TerminateExecution). Escargot/Hermes/JSVM refuse requestInterrupt — clear CAP_INTERRUPT_DEADLINE so capability discovery matches runtime_control.supportsMidScriptUserInterrupt.
-    const interrupt_supported = (!isSpikeBackend(tag) and tag != .jsvm and (tag != .jsc or
-        @import("backend/jsc/polling_config.zig").supportsInterrupt())) or isV8Backend(tag);
+    // Interrupt + execution deadline only when mid-script requestInterrupt is real (QJS interrupt handler / JSC time-limit / V8 TerminateExecution). Escargot/Hermes/JSVM and cooperative instances refuse requestInterrupt — clear CAP_INTERRUPT_DEADLINE so capability discovery matches runtime_control.supportsMidScriptUserInterrupt.
+    const interrupt_supported = !cooperative and ((!isSpikeBackend(tag) and tag != .jsvm and (tag != .jsc or
+        @import("backend/jsc/polling_config.zig").supportsInterrupt())) or isV8Backend(tag));
     if (interrupt_supported) {
         flags |= CapabilityFlags.interrupt_deadline;
     }

@@ -12,34 +12,46 @@ static jsbay_value_t undefined_this;
 extern bool jsbay_test262_watch(int instance_id);
 extern size_t jsbay_test262_unhandled(void);
 
-static void diagnostic(jsbay_value_t value) {
-    jsbay_bytes_t text = {0};
-    jsbay_value_t exception = 0;
-    if (jsbay_value_to_utf8(value, &text, &exception) == JSBAY_OK) {
-        fwrite(text.data, 1, text.len, stderr);
+static void diagnostic_local(jsbay_scope_t scope, jsbay_local_t value) {
+    uint8_t stack[4096];
+    size_t len = 0;
+    jsbay_local_t ex = 0;
+    jsbay_status_t s = jsbay_local_to_utf8_into(scope, value, stack, sizeof(stack), &len, &ex);
+    if (s == JSBAY_OK && !ex) {
+        fwrite(stack, 1, len, stderr);
         fputc('\n', stderr);
-        jsbay_free_bytes(text);
+        return;
     }
-    if (exception)
-        jsbay_value_release(exception);
+    if (s == JSBAY_INVALID_ARGUMENT && !ex && len > sizeof(stack)) {
+        uint8_t *heap = malloc(len);
+        if (heap) {
+            size_t exact = 0;
+            if (jsbay_local_to_utf8_into(scope, value, heap, len, &exact, &ex) == JSBAY_OK && !ex) {
+                fwrite(heap, 1, exact, stderr);
+                fputc('\n', stderr);
+            }
+            free(heap);
+        }
+    }
 }
 
-static jsbay_status_t done(int id, void *data, jsbay_value_t self, size_t argc,
-                            const jsbay_value_t *args, jsbay_value_t *out,
-                            jsbay_value_t *error) {
+static jsbay_status_t done(jsbay_scope_t scope, void *data, jsbay_local_t self, size_t argc,
+                           const jsbay_local_t *args, jsbay_local_t *out,
+                           jsbay_local_t *error) {
     (void)data;
     (void)self;
     (void)error;
     done_count++;
-    (void)jsbay_engine_stop_loop(id);
+    (void)jsbay_engine_stop_loop(262);
     if (argc) {
         jsbay_value_kind_t kind;
-        if (jsbay_value_type(args[0], &kind) != JSBAY_OK || kind != JSBAY_VALUE_UNDEFINED) {
+        if (jsbay_local_type(scope, args[0], &kind) != JSBAY_OK || kind != JSBAY_VALUE_UNDEFINED) {
             done_failed = 1;
-            diagnostic(args[0]);
+            diagnostic_local(scope, args[0]);
         }
     }
-    return jsbay_value_undefined(id, out);
+    *out = JSBAY_LOCAL_UNDEFINED;
+    return JSBAY_OK;
 }
 
 /* Reused across Test262 files so the runner avoids per-file malloc. */
@@ -72,6 +84,40 @@ static uint8_t *ensure_source_buf(size_t need) {
     return source_buf;
 }
 
+struct run_file_ctx {
+    const uint8_t *source;
+    size_t size;
+    const char *path;
+    const char *expected;
+    int result;
+};
+
+static jsbay_status_t run_file_turn(jsbay_scope_t scope, void *user_data) {
+    struct run_file_ctx *ctx = (struct run_file_ctx *)user_data;
+    jsbay_local_t value = 0, exception = 0;
+    jsbay_status_t status = jsbay_local_evaluate(
+        scope, (jsbay_utf8_t){ctx->source, ctx->size}, TEXT(ctx->path), NULL, &value, &exception);
+    int result = 1;
+    if (ctx->expected[0]) {
+        if (status == JSBAY_EXCEPTION && exception) {
+            jsbay_local_t checker = 0, type_name = 0, nested = 0, checked = 0;
+            if (jsbay_local_import(scope, type_check, &checker) == JSBAY_OK &&
+                jsbay_local_new_string(scope, TEXT(ctx->expected), &type_name) == JSBAY_OK) {
+                bool matches = false;
+                if (jsbay_local_call_2(scope, checker, JSBAY_LOCAL_UNDEFINED, exception, type_name,
+                                       &checked, &nested) == JSBAY_OK &&
+                    jsbay_local_to_bool(scope, checked, &matches) == JSBAY_OK && matches)
+                    result = 0;
+            }
+        }
+    } else if (status == JSBAY_OK)
+        result = 0;
+    if (result && exception)
+        diagnostic_local(scope, exception);
+    ctx->result = result;
+    return JSBAY_OK;
+}
+
 static int run_file(int id, const char *path, const char *expected) {
     FILE *file = fopen(path, "rb");
     if (!file)
@@ -94,36 +140,27 @@ static int run_file(int id, const char *path, const char *expected) {
     fclose(file);
     if (!read_ok)
         return 2;
-    jsbay_value_t value = 0, exception = 0;
-    jsbay_status_t status = jsbay_engine_evaluate(id, (jsbay_utf8_t){source, (size_t)size},
-                                                    TEXT(path), NULL, &value, &exception);
-    int result = 1;
-    if (expected[0]) {
-        if (status == JSBAY_EXCEPTION && exception) {
-            jsbay_value_t type_name = 0, nested = 0, checked = 0;
-            if (jsbay_value_new_string(id, TEXT(expected), &type_name) == JSBAY_OK) {
-                jsbay_value_t args[] = {exception, type_name};
-                bool matches = false;
-                if (jsbay_value_call(type_check, undefined_this, args, 2, &checked, &nested) ==
-                        JSBAY_OK &&
-                    jsbay_value_to_bool(checked, &matches) == JSBAY_OK && matches)
-                    result = 0;
-                jsbay_value_release(type_name);
-            }
-            if (checked)
-                jsbay_value_release(checked);
-            if (nested)
-                jsbay_value_release(nested);
-        }
-    } else if (status == JSBAY_OK)
-        result = 0;
-    if (result && exception)
-        diagnostic(exception);
-    if (value)
-        jsbay_value_release(value);
-    if (exception)
-        jsbay_value_release(exception);
-    return result;
+    struct run_file_ctx ctx = {source, (size_t)size, path, expected, 1};
+    if (jsbay_engine_with_turn(id, run_file_turn, &ctx) != JSBAY_OK)
+        return 2;
+    return ctx.result;
+}
+
+struct phase_check_ctx {
+    const char *expected_phase;
+    int result;
+};
+
+static jsbay_status_t phase_check_turn(jsbay_scope_t scope, void *user_data) {
+    struct phase_check_ctx *ctx = (struct phase_check_ctx *)user_data;
+    jsbay_local_t marker = 0, nested = 0;
+    bool entered = true;
+    if (jsbay_local_evaluate(scope, TEXT("typeof globalThis.__jsbayTest262Entered !== 'undefined'"),
+                             TEXT("phase-check.js"), NULL, &marker, &nested) == JSBAY_OK &&
+        jsbay_local_to_bool(scope, marker, &entered) == JSBAY_OK &&
+        entered == (strcmp(ctx->expected_phase, "runtime") == 0))
+        ctx->result = 0;
+    return JSBAY_OK;
 }
 
 int main(int argc, char **argv) {
@@ -148,11 +185,10 @@ int main(int argc, char **argv) {
         "const apply=Reflect.apply,hasInstance=Function.prototype[Symbol.hasInstance];"
         "return function(value,name){const C=types[name];return typeof "
         "C==='function'&&apply(hasInstance,C,[value]);};})()";
-    if (jsbay_value_undefined(id, &undefined_this) != JSBAY_OK ||
-        jsbay_engine_evaluate(id, TEXT(checker_source), TEXT("error-type-check.js"), NULL,
-                               &type_check, &exception) != JSBAY_OK)
+    if (jsbay_engine_evaluate(id, TEXT(checker_source), TEXT("error-type-check.js"), NULL,
+                              &type_check, &exception) != JSBAY_OK)
         goto cleanup;
-    if (jsbay_engine_bind(id, TEXT("$DONE"), done, NULL, NULL, &function, &exception) != JSBAY_OK)
+    if (jsbay_engine_bind_local(id, TEXT("$DONE"), done, NULL, NULL, &function, &exception) != JSBAY_OK)
         goto cleanup;
     jsbay_value_release(function);
     result = run_file(id, argv[1], "");
@@ -162,18 +198,9 @@ int main(int argc, char **argv) {
     if (result)
         goto cleanup;
     if (argv[5][0]) {
-        jsbay_value_t marker = 0, nested = 0;
-        bool entered = true;
-        if (jsbay_engine_evaluate(id,
-                                   TEXT("typeof globalThis.__jsbayTest262Entered !== 'undefined'"),
-                                   TEXT("phase-check.js"), NULL, &marker, &nested) != JSBAY_OK ||
-            jsbay_value_to_bool(marker, &entered) != JSBAY_OK ||
-            entered != (strcmp(argv[5], "runtime") == 0))
+        struct phase_check_ctx pctx = {argv[5], 1};
+        if (jsbay_engine_with_turn(id, phase_check_turn, &pctx) != JSBAY_OK || pctx.result)
             result = 1;
-        if (marker)
-            jsbay_value_release(marker);
-        if (nested)
-            jsbay_value_release(nested);
         if (result)
             goto cleanup;
     }

@@ -310,15 +310,16 @@ test "listeners: callRetained on missing name returns null" {
 
 test "listeners: callRetained survives a native callback that destroys its registered instance" {
     const Probe = struct {
+        id: i32,
         registry: *listeners.NamedListenerRegistry,
         ctx: ActiveEngine.Context,
-        fn callback(instance_id: i32, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn callback(_: u64, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(data.?));
             out_value.* = 0;
             out_exception.* = 0;
             // The registry is an external retained JS-value owner. Release its callback root before teardown so this contract isolates the host helper's lifetime, rather than leaking a fixture root.
             self.registry.remove(self.ctx, "destroy");
-            engine.destroy(instance_id);
+            engine.destroy(self.id);
             return 4;
         }
     };
@@ -327,11 +328,12 @@ test "listeners: callRetained survives a native callback that destroys its regis
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     const ctx = engine.getContext(id) orelse return error.NoContext;
     var registry = listeners.NamedListenerRegistry{};
-    var probe = Probe{ .registry = &registry, .ctx = ctx };
+    var probe = Probe{ .id = id, .registry = &registry, .ctx = ctx };
     var native: u64 = 0;
     var exception: u64 = 0;
     const native_name = "__listener_destroy_from_callback__";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = native_name.ptr, .len = native_name.len }, Probe.callback, &probe, null, &native, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = native_name.ptr, .len = native_name.len }, Probe.callback, &probe, null, &native, &exception));
+    defer _ = c_api.jsbay_value_release(native);
 
     const callback = try installFn(ctx, "__listener_lifetime_handler__", "(() => __listener_destroy_from_callback__())");
     try testing.expect(registry.set(ctx, "destroy", callback));

@@ -1,4 +1,4 @@
-//! Public C ABI contract for jsbay_value_copy_buffer. The cases here intentionally use only the exported C API: the returned bytes must be an independent copy of a live ArrayBuffer/View window.
+//! Public C ABI contract for jsbay_local_copy_buffer_into. The cases here intentionally use only the exported C API: the returned bytes must be an independent copy of a live ArrayBuffer/View window.
 
 const std = @import("std");
 const testing = std.testing;
@@ -27,26 +27,73 @@ fn evaluateDiscard(id: i32, source: []const u8) !void {
     try evaluate(id, source, &value);
 }
 
-fn expectNumber(value: u64, expected: f64) !void {
-    var actual: f64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_to_number(value, &actual));
-    try testing.expectEqual(expected, actual);
+fn expectNumber(id: i32, value: u64, expected: f64) !void {
+    const Ctx = struct {
+        value: u64,
+        actual: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.value, &lv) != ok) return 2;
+            return c_api.jsbay_local_to_number(scope, lv, &self.actual);
+        }
+    };
+    var ctx = Ctx{ .value = value };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    try testing.expectEqual(expected, ctx.actual);
 }
 
-fn expectBytes(value: u64, expected: []const u8) !void {
-    var bytes = c_api.Bytes{ .data = null, .len = 0 };
-    var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_copy_buffer(value, &bytes, &exception));
-    defer c_api.jsbay_free_bytes(bytes);
-    try testing.expectEqual(@as(u64, 0), exception);
-    try testing.expectEqualSlices(u8, expected, bytes.data.?[0..bytes.len]);
+fn expectBytes(id: i32, value: u64, expected: []const u8) !void {
+    const Ctx = struct {
+        value: u64,
+        expected: []const u8,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.value, &lv) != ok) {
+                self.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            var buf: [256]u8 = undefined;
+            var out_len: usize = 0;
+            var exception: u64 = 99;
+            const st = c_api.jsbay_local_copy_buffer_into(scope, lv, &buf, buf.len, &out_len, &exception);
+            if (st != ok or exception != 0) {
+                self.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            testing.expectEqualSlices(u8, self.expected, buf[0..out_len]) catch |e| {
+                self.err = e;
+            };
+            return ok;
+        }
+    };
+    var ctx = Ctx{ .value = value, .expected = expected };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    if (ctx.err) |e| return e;
 }
 
-fn expectInvalid(value: u64) !void {
-    var bytes = c_api.Bytes{ .data = @ptrFromInt(1), .len = 99 };
-    var exception: u64 = 99;
-    try testing.expectEqual(invalid, c_api.jsbay_value_copy_buffer(value, &bytes, &exception));
-    try testing.expect(bytes.data == null and bytes.len == 0 and exception == 0);
+fn expectInvalid(id: i32, value: u64) !void {
+    const Ctx = struct {
+        value: u64,
+        status: c_int = -1,
+        out_len: usize = 99,
+        exception: u64 = 99,
+        canary: [4]u8 = .{ 0xaa, 0xbb, 0xcc, 0xdd },
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.value, &lv) != ok) return 2;
+            self.status = c_api.jsbay_local_copy_buffer_into(scope, lv, &self.canary, self.canary.len, &self.out_len, &self.exception);
+            return ok;
+        }
+    };
+    var ctx = Ctx{ .value = value };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    try testing.expectEqual(invalid, ctx.status);
+    try testing.expect(ctx.out_len == 0 and ctx.exception == 0);
+    try testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb, 0xcc, 0xdd }, &ctx.canary);
 }
 
 fn expectEvalNumber(id: i32, source: []const u8, expected: f64) !void {
@@ -55,7 +102,7 @@ fn expectEvalNumber(id: i32, source: []const u8, expected: f64) !void {
         if (value != 0) _ = c_api.jsbay_value_release(value);
     }
     try evaluate(id, source, &value);
-    try expectNumber(value, expected);
+    try expectNumber(id, value, expected);
 }
 
 fn expectTransferCopy(setup: []const u8, selected: []const u8, expected: []const u8, comptime assert_detached: bool) !void {
@@ -70,11 +117,21 @@ fn expectTransferCopy(setup: []const u8, selected: []const u8, expected: []const
     try evaluateDiscard(id, setup);
     try evaluate(id, selected, &value);
 
-    var bytes = c_api.Bytes{ .data = null, .len = 0 };
-    defer c_api.jsbay_free_bytes(bytes);
-    var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_copy_buffer(value, &bytes, &exception));
-    try testing.expectEqual(@as(u64, 0), exception);
+    const CopyCtx = struct {
+        value: u64,
+        buf: [64]u8 = undefined,
+        out_len: usize = 0,
+        exception: u64 = 99,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.value, &lv) != ok) return 2;
+            return c_api.jsbay_local_copy_buffer_into(scope, lv, &self.buf, self.buf.len, &self.out_len, &self.exception);
+        }
+    };
+    var copy_ctx = CopyCtx{ .value = value };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, CopyCtx.run, &copy_ctx));
+    try testing.expectEqual(@as(u64, 0), copy_ctx.exception);
 
     const transfer_assertion = if (assert_detached)
         // Hermes polyfill sets detached via WeakSet but leaves byteLength; Escargot/QJS clear both.
@@ -82,7 +139,7 @@ fn expectTransferCopy(setup: []const u8, selected: []const u8, expected: []const
     else
         "if(new Uint8Array(moved).join(',')!=='1,2,3,4')throw new Error('transfer failed');";
     try evaluateDiscard(id, "globalThis.moved=ab.transfer();" ++ transfer_assertion ++ "new Uint8Array(moved).set([9,9,9,9]);");
-    try testing.expectEqualSlices(u8, expected, bytes.data.?[0..bytes.len]);
+    try testing.expectEqualSlices(u8, expected, copy_ctx.buf[0..copy_ctx.out_len]);
     try expectEvalNumber(id, "40+2", 42);
 }
 
@@ -129,14 +186,14 @@ test "C copy buffer follows resizable TypedArray windows across shrink and grow"
     try evaluate(id, "fixed", &fixed);
     try evaluate(id, "tracking", &tracking);
     try evaluate(id, "end", &end);
-    try expectInvalid(fixed);
-    try expectInvalid(tracking);
-    try expectBytes(end, "");
+    try expectInvalid(id, fixed);
+    try expectInvalid(id, tracking);
+    try expectBytes(id, end, "");
 
     try evaluateDiscard(id, "rab.resize(8);");
     try expectEvalNumber(id, "tracking.byteLength", 6);
-    try expectBytes(fixed, &.{ 0, 0 });
-    try expectBytes(tracking, &.{ 0, 0, 0, 0, 0, 0 });
+    try expectBytes(id, fixed, &.{ 0, 0 });
+    try expectBytes(id, tracking, &.{ 0, 0, 0, 0, 0, 0 });
     try expectEvalNumber(id, "40+2", 42);
 }
 
@@ -168,10 +225,10 @@ test "C copy buffer rounds tracking multi-byte TypedArrays down to whole element
     try evaluate(id, "u32tracking", &u32_tracking);
     try evaluate(id, "u32fixed", &u32_fixed);
 
-    try expectBytes(u16_tracking, &.{ 3, 4, 5, 6, 7, 0 });
-    try expectBytes(u16_fixed, &.{ 3, 4, 5, 6 });
-    try expectBytes(u32_tracking, &.{ 5, 6, 7, 8, 0, 0, 0, 0 });
-    try expectBytes(u32_fixed, &.{ 5, 6, 7, 8 });
+    try expectBytes(id, u16_tracking, &.{ 3, 4, 5, 6, 7, 0 });
+    try expectBytes(id, u16_fixed, &.{ 3, 4, 5, 6 });
+    try expectBytes(id, u32_tracking, &.{ 5, 6, 7, 8, 0, 0, 0, 0 });
+    try expectBytes(id, u32_fixed, &.{ 5, 6, 7, 8 });
     try expectEvalNumber(id, "u16tracking.byteLength*100+u32tracking.byteLength", 608);
     try expectEvalNumber(id, "40+2", 42);
 }
@@ -206,15 +263,15 @@ test "C copy buffer follows resizable DataView windows and detached empty state"
     try evaluate(id, "end", &end);
     try evaluate(id, "empty", &empty);
     try evaluate(id, "detached", &detached);
-    try expectInvalid(fixed);
-    try expectInvalid(tracking);
-    try expectBytes(end, "");
-    try expectBytes(empty, "");
-    try expectInvalid(detached);
+    try expectInvalid(id, fixed);
+    try expectInvalid(id, tracking);
+    try expectBytes(id, end, "");
+    try expectBytes(id, empty, "");
+    try expectInvalid(id, detached);
 
     try evaluateDiscard(id, "rab.resize(8);");
-    try expectBytes(fixed, &.{ 0, 0 });
-    try expectBytes(tracking, &.{ 0, 0, 0, 0, 0, 0 });
+    try expectBytes(id, fixed, &.{ 0, 0 });
+    try expectBytes(id, tracking, &.{ 0, 0, 0, 0, 0, 0 });
     try expectEvalNumber(id, "40+2", 42);
 }
 
@@ -248,9 +305,9 @@ test "C copy buffer does not invoke JavaScript getters or constructors" {
     try evaluate(id, "ab", &ab);
     try evaluate(id, "ta", &ta);
     try evaluate(id, "dv", &dv);
-    try expectBytes(ab, &.{ 1, 2, 3, 4 });
-    try expectBytes(ta, &.{ 2, 3 });
-    try expectBytes(dv, &.{ 3, 4 });
+    try expectBytes(id, ab, &.{ 1, 2, 3, 4 });
+    try expectBytes(id, ta, &.{ 2, 3 });
+    try expectBytes(id, dv, &.{ 3, 4 });
     try expectEvalNumber(id, "calls", 0);
     try expectEvalNumber(id, "40+2", 42);
 }

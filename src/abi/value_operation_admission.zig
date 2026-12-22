@@ -36,6 +36,10 @@ pub fn runBeforeBackendEnterHookForTesting() void {
     hook(data);
 }
 
+pub inline fn hasActiveHooksForTesting() bool {
+    return builtin.is_test and (before_owner_check_hook_for_testing != null or before_backend_enter_hook_for_testing != null);
+}
+
 pub fn ownerAdmissionFailureStatus(id: i32, wrong_thread: c_int, instance_not_found: c_int) c_int {
     if (instance_map.isTeardownPending(id) or instance_map.getPtrs(id) == null) return instance_not_found;
     return wrong_thread;

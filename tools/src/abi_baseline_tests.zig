@@ -1,19 +1,19 @@
-//! Unit tests for the v0.1.4 ABI baseline and c_allocator ratchet checks.
+//! Unit tests for the ABI baseline and c_allocator ratchet checks.
 const std = @import("std");
 const abi_baseline = @import("abi_baseline.zig");
 
-test "v0.1.4 root exports and c_allocator baseline hold on repository" {
+test "ABI root exports and c_allocator baseline hold on repository" {
     const testing = std.testing;
     try abi_baseline.checkRootExports(testing.allocator, testing.io);
     try abi_baseline.checkAllocatorRatchet(testing.allocator, testing.io);
 }
 
-test "v0.1.4 baseline checks reject dropped symbol, dropped export, namespace mismatch, and c_allocator bypasses" {
+test "ABI baseline checks reject dropped symbol, dropped export, namespace mismatch, and c_allocator bypasses" {
     const testing = std.testing;
     var symbols = std.StringHashMap(void).init(testing.allocator);
     defer symbols.deinit();
     for (abi_baseline.baseline_c_symbols) |sym| {
-        if (!std.mem.eql(u8, sym, "jsbay_value_undefined")) try symbols.put(sym, {});
+        if (!std.mem.eql(u8, sym, "jsbay_value_retain")) try symbols.put(sym, {});
     }
     try testing.expectError(error.PolicyFailure, abi_baseline.checkBaselineHeaders(&symbols));
 

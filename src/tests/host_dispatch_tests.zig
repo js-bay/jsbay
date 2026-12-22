@@ -236,10 +236,12 @@ test "dispatch: stress emit 1000 times — no leaks or crashes" {
 
 test "host: emitJson survives a native callback that destroys its registered instance" {
     const Destroy = struct {
-        fn callback(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        id: i32,
+        fn callback(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(user_data.?));
             out_value.* = 0;
             out_exception.* = 0;
-            engine.destroy(instance_id);
+            engine.destroy(self.id);
             return 4;
         }
     };
@@ -247,10 +249,12 @@ test "host: emitJson survives a native callback that destroys its registered ins
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     const ctx = engine.getContext(id) orelse return error.NoContext;
+    var state = Destroy{ .id = id };
     var native: u64 = 0;
     var exception: u64 = 0;
     const native_name = "__host_destroy_from_callback__";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = native_name.ptr, .len = native_name.len }, Destroy.callback, null, null, &native, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = native_name.ptr, .len = native_name.len }, Destroy.callback, &state, null, &native, &exception));
+    defer _ = c_api.jsbay_value_release(native);
     try installScript(ctx, "globalThis.__host_lifetime_handler__ = () => __host_destroy_from_callback__();");
 
     try testing.expect(!host.global(ctx, "__host_lifetime_handler__").emitJson("{}"));

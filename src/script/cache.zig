@@ -102,7 +102,7 @@ pub fn evalCachedWithFingerprint(instance_id: i32, source: []const u8, filename:
             deleteFile(path);
         } else {
             // Runtime exception from the cached run: keep the cache, hand the exception through unchanged.
-            if (result_str) |r| std.heap.c_allocator.free(@constCast(r));
+            if (result_str) |r| gpa.free(@constCast(r));
             return .{ .result = null, .err = err, .err_is_heap = err_is_heap, .cache_hit = true };
         }
     }

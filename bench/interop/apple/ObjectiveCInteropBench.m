@@ -12,95 +12,134 @@ static uint64_t TicksToNanoseconds(uint64_t ticks) {
     mach_timebase_info(&info);
     return ticks * info.numer / info.denom;
 }
-static BOOL Number(JSBayEngine *engine, NSString *source, NSError **error) {
-    JSBayValue *value = [engine evaluate:source filename:@"interop.js" cache:nil error:error];
-    if (!value)
+static BOOL Number(JSBayTurnScope *scope, NSString *source, NSError **error) {
+    uint64_t mark = 0;
+    if (![scope mark:&mark error:error])
         return NO;
+    uint64_t value = [scope evaluate:source filename:@"interop.js" error:error];
+    if (!value) {
+        (void)[scope rewindToMark:mark error:nil];
+        return NO;
+    }
     double output = 0;
-    BOOL ok = [value numberValue:&output error:error] && output == 42;
-    NSError *closeError = nil;
-    if (![value close:&closeError]) {
+    BOOL ok = ([JSBayTurnScope isNumberLocal:value output:&output] ||
+               [scope numberValueOfLocal:value output:&output error:error]) &&
+              output == 42;
+    NSError *rewindError = nil;
+    if (![scope rewindToMark:mark error:&rewindError]) {
         if (error && !*error)
-            *error = closeError;
+            *error = rewindError;
         return NO;
     }
     return ok;
 }
 static uint64_t Measure(JSBayEngine *engine, NSString *source, NSError **error) {
-    for (NSUInteger i = 0; i < kWarmup; ++i)
-        if (!Number(engine, source, error))
-            return 0;
-    uint64_t start = Now();
-    for (NSUInteger i = 0; i < kIterations; ++i)
-        if (!Number(engine, source, error))
-            return 0;
-    return TicksToNanoseconds(Now() - start);
+    __block uint64_t elapsed = 0;
+    BOOL ok = [engine
+        withTurn:^BOOL(JSBayTurnScope *scope, NSError **turnError) {
+            for (NSUInteger i = 0; i < kWarmup; ++i)
+                if (!Number(scope, source, turnError))
+                    return NO;
+            uint64_t start = Now();
+            for (NSUInteger i = 0; i < kIterations; ++i)
+                if (!Number(scope, source, turnError))
+                    return NO;
+            elapsed = TicksToNanoseconds(Now() - start);
+            return YES;
+        }
+           error:error];
+    return ok ? elapsed : 0;
 }
 static void SetInvalidResult(NSError **error) {
     if (error && !*error)
         *error = [NSError errorWithDomain:NSCocoaErrorDomain code:1 userInfo:nil];
 }
-static BOOL TextJSON(JSBayEngine *engine, NSError **error) {
-    JSBayValue *value = [engine evaluate:@"({text:'public interop',count:42})"
-                                filename:@"text-json.js"
-                                   cache:nil
-                                   error:error];
-    NSString *json = value ? [value jsonValue:error] : nil;
-    NSError *closeError = nil;
-    BOOL closed = value ? [value close:&closeError] : NO;
+static BOOL TextJSON(JSBayTurnScope *scope, NSError **error) {
+    uint64_t mark = 0;
+    if (![scope mark:&mark error:error])
+        return NO;
+    uint64_t value =
+        [scope evaluate:@"({text:'public interop',count:42})" filename:@"text-json.js" error:error];
+    NSString *json = value ? [scope jsonValueOfLocal:value error:error] : nil;
+    NSError *rewindError = nil;
+    BOOL rewound = [scope rewindToMark:mark error:&rewindError];
 #if defined(JSBAY_INTEROP_FAULT_EMPTY_JSON)
     json = nil;
 #endif
-    if (!closed && error && !*error)
-        *error = closeError;
-    if (!json || ![json isEqualToString:@"{\"text\":\"public interop\",\"count\":42}"] || !closed) {
+    if (!rewound && error && !*error)
+        *error = rewindError;
+    if (!json || ![json isEqualToString:@"{\"text\":\"public interop\",\"count\":42}"] || !rewound) {
         SetInvalidResult(error);
         return NO;
     }
     return YES;
 }
-static BOOL BufferCopy(JSBayEngine *engine, NSData *input, NSError **error) {
-    JSBayValue *value = [engine arrayBufferValue:input error:error];
-    NSData *copy = value ? [value dataValue:error] : nil;
-    NSError *closeError = nil;
-    BOOL closed = value ? [value close:&closeError] : NO;
+static BOOL BufferCopy(JSBayTurnScope *scope, NSData *input, NSError **error) {
+    uint64_t mark = 0;
+    if (![scope mark:&mark error:error])
+        return NO;
+    uint64_t value = [scope newArrayBuffer:input error:error];
+    NSData *copy = value ? [scope dataValueOfLocal:value error:error] : nil;
+    NSError *rewindError = nil;
+    BOOL rewound = [scope rewindToMark:mark error:&rewindError];
 #if defined(JSBAY_INTEROP_FAULT_WRONG_BUFFER)
     copy = [NSData data];
 #endif
-    if (!closed && error && !*error)
-        *error = closeError;
-    if (!copy || ![copy isEqualToData:input] || !closed) {
+    if (!rewound && error && !*error)
+        *error = rewindError;
+    if (!copy || ![copy isEqualToData:input] || !rewound) {
         SetInvalidResult(error);
         return NO;
     }
     return YES;
 }
 static uint64_t MeasureTextJSON(JSBayEngine *engine, NSError **error) {
-    for (NSUInteger i = 0; i < kWarmup; ++i)
-        if (!TextJSON(engine, error))
-            return 0;
-    uint64_t start = Now();
-    for (NSUInteger i = 0; i < kIterations; ++i)
-        if (!TextJSON(engine, error))
-            return 0;
-    return TicksToNanoseconds(Now() - start);
+    __block uint64_t elapsed = 0;
+    BOOL ok = [engine
+        withTurn:^BOOL(JSBayTurnScope *scope, NSError **turnError) {
+            for (NSUInteger i = 0; i < kWarmup; ++i)
+                if (!TextJSON(scope, turnError))
+                    return NO;
+            uint64_t start = Now();
+            for (NSUInteger i = 0; i < kIterations; ++i)
+                if (!TextJSON(scope, turnError))
+                    return NO;
+            elapsed = TicksToNanoseconds(Now() - start);
+            return YES;
+        }
+           error:error];
+    return ok ? elapsed : 0;
 }
 static uint64_t MeasureBuffer(JSBayEngine *engine, NSData *input, NSError **error) {
-    for (NSUInteger i = 0; i < kWarmup; ++i)
-        if (!BufferCopy(engine, input, error))
-            return 0;
-    uint64_t start = Now();
-    for (NSUInteger i = 0; i < kIterations; ++i)
-        if (!BufferCopy(engine, input, error))
-            return 0;
-    return TicksToNanoseconds(Now() - start);
+    __block uint64_t elapsed = 0;
+    BOOL ok = [engine
+        withTurn:^BOOL(JSBayTurnScope *scope, NSError **turnError) {
+            for (NSUInteger i = 0; i < kWarmup; ++i)
+                if (!BufferCopy(scope, input, turnError))
+                    return NO;
+            uint64_t start = Now();
+            for (NSUInteger i = 0; i < kIterations; ++i)
+                if (!BufferCopy(scope, input, turnError))
+                    return NO;
+            elapsed = TicksToNanoseconds(Now() - start);
+            return YES;
+        }
+           error:error];
+    return ok ? elapsed : 0;
+}
+static BOOL LifecycleEval(JSBayEngine *engine, NSError **error) {
+    return [engine
+        withTurn:^BOOL(JSBayTurnScope *scope, NSError **turnError) {
+            return Number(scope, @"42", turnError);
+        }
+           error:error];
 }
 static uint64_t Lifecycle(NSError **error) {
     for (NSUInteger i = 0; i < kWarmup; ++i) {
         JSBayEngine *engine = [[JSBayEngine alloc] initWithIdentifier:(int32_t)(1600000 + i)
                                               allowMainRunLoopAttach:YES
                                                                 error:error];
-        if (!engine || !Number(engine, @"42", error) || ![engine close:error])
+        if (!engine || !LifecycleEval(engine, error) || ![engine close:error])
             return 0;
     }
     uint64_t start = Now();
@@ -108,7 +147,7 @@ static uint64_t Lifecycle(NSError **error) {
         JSBayEngine *engine = [[JSBayEngine alloc] initWithIdentifier:(int32_t)(1600100 + i)
                                               allowMainRunLoopAttach:YES
                                                                 error:error];
-        if (!engine || !Number(engine, @"42", error) || ![engine close:error])
+        if (!engine || !LifecycleEval(engine, error) || ![engine close:error])
             return 0;
     }
     return TicksToNanoseconds(Now() - start);
@@ -118,14 +157,18 @@ int main(void) {
         NSError *error = nil;
         JSBayEngine *engine = [[JSBayEngine alloc] initWithIdentifier:1500001 allowMainRunLoopAttach:YES error:&error];
         JSBayValue *binding =
-            [engine bind:@"benchCallback"
-                callback:^JSBayValue *(JSBayValue *selfValue, NSArray<JSBayValue *> *arguments,
-                                       NSError **callbackError) {
-                    (void)selfValue;
-                    (void)arguments;
-                    return [engine numberValue:42 error:callbackError];
-                }
-                   error:&error];
+            [engine bindLocal:@"benchCallback"
+                     callback:^uint64_t(JSBayTurnScope *scope, uint64_t selfValue,
+                                        const uint64_t *arguments, size_t argumentCount,
+                                        NSError **callbackError) {
+                         (void)scope;
+                         (void)selfValue;
+                         (void)arguments;
+                         (void)argumentCount;
+                         (void)callbackError;
+                         return [JSBayTurnScope int32Local:42];
+                     }
+                        error:&error];
         if (!engine || !binding) {
             NSLog(@"Objective-C interop setup failed: engine=%@ binding=%@ error=%@", engine, binding, error);
             return 2;
