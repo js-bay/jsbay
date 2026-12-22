@@ -903,7 +903,6 @@ fn v8CjsCacheCb(
     argc: usize,
     _: ?*anyopaque,
 ) callconv(.c) ActiveEngine.Value {
-    const v8_c = @import("../../backend/v8/c_api.zig");
     if (argc < 1 or args == null) {
         _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: source required");
         return null;
@@ -913,15 +912,16 @@ fn v8CjsCacheCb(
         _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: not installed");
         return null;
     };
+    const alloc = state.allocator;
     if (!ActiveEngine.isString(ctx, argv[0])) {
         _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: source must be a string");
         return null;
     }
-    const source = ActiveEngine.valueToStringAlloc(v8_c.c_mem, ctx, argv[0]) orelse {
+    const source = ActiveEngine.valueToStringAlloc(alloc, ctx, argv[0]) orelse {
         _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: source must be a string");
         return null;
     };
-    defer v8_c.c_mem.free(source);
+    defer alloc.free(source);
 
     if (argc < 2 or !ActiveEngine.isFunction(ctx, argv[1])) {
         _ = ActiveEngine.throwError(ctx, "__jsbay_cjsCache: require function required");
@@ -931,18 +931,18 @@ fn v8CjsCacheCb(
     defer ActiveEngine.freeValue(ctx, require_fn);
 
     var filename_owned: ?[]u8 = null;
-    defer if (filename_owned) |f| v8_c.c_mem.free(f);
+    defer if (filename_owned) |f| alloc.free(f);
     var filename: []const u8 = "<cjs>";
     if (argc >= 3 and ActiveEngine.isString(ctx, argv[2])) {
-        filename_owned = ActiveEngine.valueToStringAlloc(v8_c.c_mem, ctx, argv[2]);
+        filename_owned = ActiveEngine.valueToStringAlloc(alloc, ctx, argv[2]);
         if (filename_owned) |f| filename = f;
     }
 
     var cache_dir_owned: ?[]u8 = null;
-    defer if (cache_dir_owned) |d| v8_c.c_mem.free(d);
+    defer if (cache_dir_owned) |d| alloc.free(d);
     var cache_dir: []const u8 = "";
     if (argc >= 4 and ActiveEngine.isString(ctx, argv[3])) {
-        cache_dir_owned = ActiveEngine.valueToStringAlloc(v8_c.c_mem, ctx, argv[3]);
+        cache_dir_owned = ActiveEngine.valueToStringAlloc(alloc, ctx, argv[3]);
         if (cache_dir_owned) |d| cache_dir = d;
     }
 

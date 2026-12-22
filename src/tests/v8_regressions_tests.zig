@@ -667,46 +667,46 @@ test "v8 regression: NativeArgs.mapToJson ignores Array.prototype setters" {
     );
 }
 
+const CountingAllocator = struct {
+    allocs: usize = 0,
+    child: std.mem.Allocator,
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.allocs += 1;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 test "v8 regression: console formatting routes scratch storage through the instance allocator" {
-    const Counting = struct {
-        allocs: usize = 0,
-        child: std.mem.Allocator,
-
-        fn allocator(self: *@This()) std.mem.Allocator {
-            return .{
-                .ptr = self,
-                .vtable = &.{
-                    .alloc = allocFn,
-                    .resize = resizeFn,
-                    .remap = remapFn,
-                    .free = freeFn,
-                },
-            };
-        }
-
-        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.allocs += 1;
-            return self.child.rawAlloc(len, alignment, ret_addr);
-        }
-
-        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.child.rawResize(memory, alignment, new_len, ret_addr);
-        }
-
-        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
-        }
-
-        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.child.rawFree(memory, alignment, ret_addr);
-        }
-    };
-
-    var counting = Counting{ .child = std.testing.allocator };
+    var counting = CountingAllocator{ .child = std.testing.allocator };
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{ .allocator = counting.allocator() }));
     defer engine.destroy(id);
@@ -715,4 +715,34 @@ test "v8 regression: console formatting routes scratch storage through the insta
     const before_console = counting.allocs;
     try helpers.evalOk(id, "console.log('console-alloc-probe', { nested: 123 }, 'extra-part-padding-0123456789');");
     try testing.expect(counting.allocs > before_console);
+}
+
+test "v8 regression: CJS cache callback uses instance allocator for scratch strings" {
+    const cjs = @import("../script/cjs/adapter.zig");
+    const EmptyLoader = struct {
+        fn resolve(_: ?*anyopaque, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) ?[*:0]u8 {
+            return null;
+        }
+        fn load(_: ?*anyopaque, _: [*:0]const u8, _: *types.ModuleLoadResult) callconv(.c) bool {
+            return false;
+        }
+    };
+    const vtable: types.ModuleLoaderVTable = .{
+        .resolve = EmptyLoader.resolve,
+        .load = EmptyLoader.load,
+    };
+    const loader = types.ModuleLoader{ .vtable = &vtable, .user_data = null };
+    var counting = CountingAllocator{ .child = std.testing.allocator };
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = counting.allocator() }));
+    defer engine.destroy(id);
+    try testing.expect(cjs.install(id, &loader));
+
+    const before_cb = counting.allocs;
+    try helpers.expectEvalEquals(
+        id,
+        "__jsbay_cjsCache('module.exports = { v: 77 };', require, 'mod-a.js', '').v",
+        "77",
+    );
+    try testing.expect(counting.allocs > before_cb);
 }

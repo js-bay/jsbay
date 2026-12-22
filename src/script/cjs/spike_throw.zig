@@ -17,6 +17,8 @@ pub fn throwSpikeException(ctx: ActiveEngine.Context, exception: *OwnedValue) bo
     if (comptime backend.active_backend == .v8) {
         const api = @import("../../backend/v8/c_api.zig");
         if (!api.v8_take_throw_value(ctx, exception.borrow())) return false;
+        _ = exception.release();
+        return true;
     }
     if (comptime backend.active_backend == .jsvm) {
         const api = @import("../../backend/jsvm/c_api.zig");
