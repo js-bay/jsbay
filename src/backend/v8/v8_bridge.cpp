@@ -1360,77 +1360,81 @@ v8::MaybeLocal<v8::Module> moduleResolveCallback(
     }
 }
 
-V8EvalResult evalSourceImpl(JsbayV8Context *c, const char *src, size_t src_len, const char *filename, size_t filename_len, bool keep_result) {
-    V8EvalResult out{nullptr, 0, nullptr, 0};
-    if (!c || !c->rt || !c->rt->isolate) {
-        out.err = dupCppString("no context");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+V8EvalResult makeEvalErrResult(const char *msg, size_t len) noexcept {
+    if (char *dup = static_cast<char *>(std::malloc(len + 1))) {
+        if (len > 0) std::memcpy(dup, msg, len);
+        dup[len] = '\0';
+        return {nullptr, 0, dup, len};
     }
-    ScopeGuard guard(c);
-    v8::Isolate *isolate = c->rt->isolate;
-    v8::Local<v8::Context> ctx = c->context.Get(isolate);
-    std::string fname(filename ? filename : "", filename_len);
-    if (fname.empty()) fname = "<eval>";
+    static constexpr char kOom[] = "Out of memory";
+    return {nullptr, 0, const_cast<char *>(kOom), std::numeric_limits<size_t>::max()};
+}
 
-    v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
-    v8::Local<v8::String> code = newV8String(isolate, src ? src : "", src_len);
-    v8::TryCatch tc(isolate);
-    v8::Local<v8::Script> script;
-    if (!v8::Script::Compile(ctx, code, &origin).ToLocal(&script)) {
-        std::string msg = formatTryCatch(c, tc, fname.c_str());
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
+V8EvalResult makeEvalOomResult() noexcept {
+    return makeEvalErrResult("Out of memory", 13);
+}
+
+V8EvalResult evalSourceImpl(JsbayV8Context *c, const char *src, size_t src_len, const char *filename, size_t filename_len, bool keep_result) {
+    if (!c || !c->rt || !c->rt->isolate) {
+        return makeEvalErrResult("no context", 10);
     }
-    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
-        out.err = dupCppString("Script execution terminated");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
-    }
-    v8::Local<v8::Value> result;
-    if (!script->Run(ctx).ToLocal(&result)) {
-        std::string msg = (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire))
-            ? std::string("Script execution terminated")
-            : formatTryCatch(c, tc, fname.c_str());
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
-    }
-    if (!keep_result || result->IsUndefined() || result->IsNull()) {
-        return out;
-    }
-    if (result->IsObject()) {
-        v8::Local<v8::Value> json_args[1] = {result};
-        v8::Local<v8::Value> jsoned;
-        if (!c->pristine_stringify.IsEmpty() && c->pristine_stringify.Get(isolate)->Call(ctx, v8::Undefined(isolate), 1, json_args).ToLocal(&jsoned) && jsoned->IsString()) {
-            std::string s = v8ToStdString(isolate, jsoned);
-            out.result = dupCppString(s);
-            out.result_len = s.size();
-            return out;
+    try {
+        ScopeGuard guard(c);
+        v8::Isolate *isolate = c->rt->isolate;
+        v8::Local<v8::Context> ctx = c->context.Get(isolate);
+        std::string fname(filename ? filename : "", filename_len);
+        if (fname.empty()) fname = "<eval>";
+
+        v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
+        v8::Local<v8::String> code = newV8String(isolate, src ? src : "", src_len);
+        v8::TryCatch tc(isolate);
+        v8::Local<v8::Script> script;
+        if (!v8::Script::Compile(ctx, code, &origin).ToLocal(&script)) {
+            std::string msg = formatTryCatch(c, tc, fname.c_str());
+            return makeEvalErrResult(msg.data(), msg.size());
         }
+        if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            return makeEvalErrResult("Script execution terminated", 27);
+        }
+        v8::Local<v8::Value> result;
+        if (!script->Run(ctx).ToLocal(&result)) {
+            std::string msg = (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire))
+                ? std::string("Script execution terminated")
+                : formatTryCatch(c, tc, fname.c_str());
+            return makeEvalErrResult(msg.data(), msg.size());
+        }
+        if (!keep_result || result->IsUndefined() || result->IsNull()) {
+            return {nullptr, 0, nullptr, 0};
+        }
+        if (result->IsObject()) {
+            v8::Local<v8::Value> json_args[1] = {result};
+            v8::Local<v8::Value> jsoned;
+            if (!c->pristine_stringify.IsEmpty() && c->pristine_stringify.Get(isolate)->Call(ctx, v8::Undefined(isolate), 1, json_args).ToLocal(&jsoned) && jsoned->IsString()) {
+                std::string s = v8ToStdString(isolate, jsoned);
+                char *buf = dupCppString(s);
+                if (!buf) return makeEvalOomResult();
+                return {buf, s.size(), nullptr, 0};
+            }
+        }
+        std::string s = v8ToStdString(isolate, result);
+        char *buf = dupCppString(s);
+        if (!buf) return makeEvalOomResult();
+        return {buf, s.size(), nullptr, 0};
+    } catch (...) {
+        return makeEvalOomResult();
     }
-    std::string s = v8ToStdString(isolate, result);
-    out.result = dupCppString(s);
-    out.result_len = s.size();
-    return out;
 }
 
 V8EvalResult evalBytecodeEnvelope(JsbayV8Context *c, const uint8_t *bytes, size_t len, bool keep_result, int *out_decode_failed, V8Value *out_val) {
-    V8EvalResult out{nullptr, 0, nullptr, 0};
     if (out_decode_failed) *out_decode_failed = 0;
     if (out_val) *out_val = nullptr;
     if (!c || !c->rt || !c->rt->isolate) {
         if (out_decode_failed) *out_decode_failed = 1;
-        out.err = dupCppString("no context");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+        return makeEvalErrResult("no context", 10);
     }
     if (!bytes || len < 20 || std::memcmp(bytes, "JBV8", 4) != 0) {
         if (out_decode_failed) *out_decode_failed = 1;
-        out.err = dupCppString("invalid V8 code cache header");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+        return makeEvalErrResult("invalid V8 code cache header", 28);
     }
     uint32_t ver_tag = 0, fn_len = 0, src_len = 0, cache_len = 0;
     std::memcpy(&ver_tag, bytes + 4, 4);
@@ -1439,83 +1443,80 @@ V8EvalResult evalBytecodeEnvelope(JsbayV8Context *c, const uint8_t *bytes, size_
     std::memcpy(&cache_len, bytes + 16, 4);
     if (ver_tag != v8::ScriptCompiler::CachedDataVersionTag()) {
         if (out_decode_failed) *out_decode_failed = 1;
-        out.err = dupCppString("incompatible V8 code cache version tag");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+        return makeEvalErrResult("incompatible V8 code cache version tag", 38);
     }
     const size_t total = 20 + static_cast<size_t>(fn_len) + static_cast<size_t>(src_len) + static_cast<size_t>(cache_len);
     if (total != len || cache_len == 0) {
         if (out_decode_failed) *out_decode_failed = 1;
-        out.err = dupCppString("corrupt V8 code cache length");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
+        return makeEvalErrResult("corrupt V8 code cache length", 28);
     }
-    const char *fn_ptr = reinterpret_cast<const char *>(bytes + 20);
-    const char *src_ptr = fn_ptr + fn_len;
-    const uint8_t *cache_ptr = reinterpret_cast<const uint8_t *>(src_ptr + src_len);
-    std::string fname(fn_ptr, fn_len);
+    try {
+        const char *fn_ptr = reinterpret_cast<const char *>(bytes + 20);
+        const char *src_ptr = fn_ptr + fn_len;
+        const uint8_t *cache_ptr = reinterpret_cast<const uint8_t *>(src_ptr + src_len);
+        std::string fname(fn_ptr, fn_len);
 
-    ScopeGuard guard(c);
-    v8::Isolate *isolate = c->rt->isolate;
-    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+        ScopeGuard guard(c);
+        v8::Isolate *isolate = c->rt->isolate;
+        v8::Local<v8::Context> ctx = c->context.Get(isolate);
 
-    auto *cached = new v8::ScriptCompiler::CachedData(cache_ptr, static_cast<int>(cache_len), v8::ScriptCompiler::CachedData::BufferNotOwned);
-    v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
-    v8::ScriptCompiler::Source source(newV8String(isolate, src_ptr, src_len), origin, cached);
-    v8::TryCatch tc(isolate);
-    v8::Local<v8::Script> script;
-    if (!v8::ScriptCompiler::Compile(ctx, &source, v8::ScriptCompiler::kConsumeCodeCache).ToLocal(&script)) {
-        if (cached->rejected && out_decode_failed) *out_decode_failed = 1;
-        if (out_val && !tc.Exception().IsEmpty()) {
-            *out_val = retainLocal(c, tc.Exception());
+        auto *cached = new v8::ScriptCompiler::CachedData(cache_ptr, static_cast<int>(cache_len), v8::ScriptCompiler::CachedData::BufferNotOwned);
+        v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
+        v8::ScriptCompiler::Source source(newV8String(isolate, src_ptr, src_len), origin, cached);
+        v8::TryCatch tc(isolate);
+        v8::Local<v8::Script> script;
+        if (!v8::ScriptCompiler::Compile(ctx, &source, v8::ScriptCompiler::kConsumeCodeCache).ToLocal(&script)) {
+            if (cached->rejected && out_decode_failed) *out_decode_failed = 1;
+            if (out_val && !tc.Exception().IsEmpty()) {
+                *out_val = retainLocal(c, tc.Exception());
+            }
+            std::string msg = formatTryCatch(c, tc, fname.c_str());
+            return makeEvalErrResult(msg.data(), msg.size());
         }
-        std::string msg = formatTryCatch(c, tc, fname.c_str());
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
-    }
-    if (cached->rejected) {
-        if (out_decode_failed) *out_decode_failed = 1;
-        out.err = dupCppString("rejected V8 code cache");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
-    }
-    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
-        out.err = dupCppString("Script execution terminated");
-        out.err_len = out.err ? std::strlen(out.err) : 0;
-        return out;
-    }
-    v8::Local<v8::Value> result;
-    if (!script->Run(ctx).ToLocal(&result)) {
-        if (out_val && !tc.Exception().IsEmpty()) {
-            *out_val = retainLocal(c, tc.Exception());
+        if (cached->rejected) {
+            if (out_decode_failed) *out_decode_failed = 1;
+            return makeEvalErrResult("rejected V8 code cache", 22);
         }
-        std::string msg = (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire))
-            ? std::string("Script execution terminated")
-            : formatTryCatch(c, tc, fname.c_str());
-        out.err = dupCppString(msg);
-        out.err_len = msg.size();
-        return out;
-    }
-    if (out_val) {
-        *out_val = retainLocal(c, result);
-        return out;
-    }
-    if (!keep_result || result->IsUndefined() || result->IsNull()) return out;
-    if (result->IsObject()) {
-        v8::Local<v8::Value> json_args[1] = {result};
-        v8::Local<v8::Value> jsoned;
-        if (!c->pristine_stringify.IsEmpty() && c->pristine_stringify.Get(isolate)->Call(ctx, v8::Undefined(isolate), 1, json_args).ToLocal(&jsoned) && jsoned->IsString()) {
-            std::string s = v8ToStdString(isolate, jsoned);
-            out.result = dupCppString(s);
-            out.result_len = s.size();
-            return out;
+        if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            return makeEvalErrResult("Script execution terminated", 27);
         }
+        v8::Local<v8::Value> result;
+        if (!script->Run(ctx).ToLocal(&result)) {
+            if (out_val && !tc.Exception().IsEmpty()) {
+                *out_val = retainLocal(c, tc.Exception());
+            }
+            std::string msg = (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire))
+                ? std::string("Script execution terminated")
+                : formatTryCatch(c, tc, fname.c_str());
+            return makeEvalErrResult(msg.data(), msg.size());
+        }
+        if (out_val) {
+            *out_val = retainLocal(c, result);
+            if (!*out_val) return makeEvalOomResult();
+            return {nullptr, 0, nullptr, 0};
+        }
+        if (!keep_result || result->IsUndefined() || result->IsNull()) return {nullptr, 0, nullptr, 0};
+        if (result->IsObject()) {
+            v8::Local<v8::Value> json_args[1] = {result};
+            v8::Local<v8::Value> jsoned;
+            if (!c->pristine_stringify.IsEmpty() && c->pristine_stringify.Get(isolate)->Call(ctx, v8::Undefined(isolate), 1, json_args).ToLocal(&jsoned) && jsoned->IsString()) {
+                std::string s = v8ToStdString(isolate, jsoned);
+                char *buf = dupCppString(s);
+                if (!buf) return makeEvalOomResult();
+                return {buf, s.size(), nullptr, 0};
+            }
+        }
+        std::string s = v8ToStdString(isolate, result);
+        char *buf = dupCppString(s);
+        if (!buf) return makeEvalOomResult();
+        return {buf, s.size(), nullptr, 0};
+    } catch (...) {
+        if (out_val && *out_val) {
+            v8_free_value(c, *out_val);
+            *out_val = nullptr;
+        }
+        return makeEvalOomResult();
     }
-    std::string s = v8ToStdString(isolate, result);
-    out.result = dupCppString(s);
-    out.result_len = s.size();
-    return out;
 }
 
 void markRejectedModulePromiseHandled(JsbayV8Context *c, v8::Isolate *isolate, v8::Local<v8::Promise> eval_prom) {
@@ -1529,20 +1530,6 @@ void markRejectedModulePromiseHandled(JsbayV8Context *c, v8::Isolate *isolate, v
     }
 }
 
-V8EvalResult makeModuleErrResult(const char *msg, size_t len) noexcept {
-    if (char *dup = static_cast<char *>(std::malloc(len + 1))) {
-        if (len > 0) std::memcpy(dup, msg, len);
-        dup[len] = '\0';
-        return {nullptr, 0, dup, len};
-    }
-    static constexpr char kOom[] = "Out of memory";
-    return {nullptr, 0, const_cast<char *>(kOom), std::numeric_limits<size_t>::max()};
-}
-
-V8EvalResult makeModuleOomResult() noexcept {
-    return makeModuleErrResult("Out of memory", 13);
-}
-
 V8EvalResult finishModuleEval(JsbayV8Context *c, v8::Local<v8::Module> mod, const std::string &label) {
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
@@ -1550,24 +1537,24 @@ V8EvalResult finishModuleEval(JsbayV8Context *c, v8::Local<v8::Module> mod, cons
     bool inst_ok = false;
     if (!mod->InstantiateModule(ctx, moduleResolveCallback).To(&inst_ok) || !inst_ok) {
         std::string msg = tc.HasCaught() ? formatTryCatch(c, tc, label.c_str()) : ("Module instantiation failed: " + label);
-        return makeModuleErrResult(msg.data(), msg.size());
+        return makeEvalErrResult(msg.data(), msg.size());
     }
     v8::Local<v8::Value> eval_ret;
     if (!v8compat::moduleEvaluate(mod, ctx, &eval_ret)) {
         std::string msg = tc.HasCaught() ? formatTryCatch(c, tc, label.c_str()) : ("Module evaluation failed: " + label);
-        return makeModuleErrResult(msg.data(), msg.size());
+        return makeEvalErrResult(msg.data(), msg.size());
     }
     isolate->PerformMicrotaskCheckpoint();
     if (eval_ret->IsPromise() && eval_ret.As<v8::Promise>()->State() == v8::Promise::kRejected) {
         // Keep the module promise in rejection tracking so modules_tests contract checks observe one unhandled rejection on top-level throws.
         std::string msg = v8ToStdString(isolate, eval_ret.As<v8::Promise>()->Result());
         if (msg.empty()) msg = "Module promise rejected";
-        return makeModuleErrResult(msg.data(), msg.size());
+        return makeEvalErrResult(msg.data(), msg.size());
     }
     if (mod->GetStatus() == v8::Module::kErrored) {
         std::string msg = v8ToStdString(isolate, mod->GetException());
         if (msg.empty()) msg = "Module errored";
-        return makeModuleErrResult(msg.data(), msg.size());
+        return makeEvalErrResult(msg.data(), msg.size());
     }
     return {nullptr, 0, nullptr, 0};
 }
@@ -2232,7 +2219,7 @@ extern "C" V8EvalResult v8_eval_discarding_result(JsbayV8Context *c, const char 
 }
 extern "C" void v8_eval_result_free(V8EvalResult r) {
     std::free(r.result);
-    std::free(r.err);
+    if (r.err_len != std::numeric_limits<size_t>::max()) std::free(r.err);
 }
 
 extern "C" V8ValueResult v8_eval_value(JsbayV8Context *c, const char *src, size_t src_len, const char *filename, size_t filename_len) {
@@ -2241,35 +2228,44 @@ extern "C" V8ValueResult v8_eval_value(JsbayV8Context *c, const char *src, size_
         out.err = dupCppString("no context");
         return out;
     }
-    ScopeGuard guard(c);
-    v8::Isolate *isolate = c->rt->isolate;
-    v8::Local<v8::Context> ctx = c->context.Get(isolate);
-    std::string fname(filename ? filename : "", filename_len);
-    if (fname.empty()) fname = "<eval>";
+    try {
+        ScopeGuard guard(c);
+        v8::Isolate *isolate = c->rt->isolate;
+        v8::Local<v8::Context> ctx = c->context.Get(isolate);
+        std::string fname(filename ? filename : "", filename_len);
+        if (fname.empty()) fname = "<eval>";
 
-    v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
-    v8::Local<v8::String> code = newV8String(isolate, src ? src : "", src_len);
-    v8::TryCatch tc(isolate);
-    v8::Local<v8::Script> script;
-    if (!v8::Script::Compile(ctx, code, &origin).ToLocal(&script)) {
-        if (!tc.Exception().IsEmpty()) out.value = retainLocal(c, tc.Exception());
-        out.err = dupCppString(formatTryCatch(c, tc, fname.c_str()));
+        v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
+        v8::Local<v8::String> code = newV8String(isolate, src ? src : "", src_len);
+        v8::TryCatch tc(isolate);
+        v8::Local<v8::Script> script;
+        if (!v8::Script::Compile(ctx, code, &origin).ToLocal(&script)) {
+            if (!tc.Exception().IsEmpty()) out.value = retainLocal(c, tc.Exception());
+            out.err = dupCppString(formatTryCatch(c, tc, fname.c_str()));
+            return out;
+        }
+        if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            out.err = dupCppString("Script execution terminated");
+            return out;
+        }
+        v8::Local<v8::Value> result;
+        if (!script->Run(ctx).ToLocal(&result)) {
+            if (!tc.Exception().IsEmpty()) out.value = retainLocal(c, tc.Exception());
+            out.err = dupCppString((tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire))
+                ? std::string("Script execution terminated")
+                : formatTryCatch(c, tc, fname.c_str()));
+            return out;
+        }
+        out.value = retainLocal(c, result);
+        return out;
+    } catch (...) {
+        if (out.value) {
+            v8_free_value(c, out.value);
+            out.value = nullptr;
+        }
+        out.err = dupCppString("Out of memory");
         return out;
     }
-    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
-        out.err = dupCppString("Script execution terminated");
-        return out;
-    }
-    v8::Local<v8::Value> result;
-    if (!script->Run(ctx).ToLocal(&result)) {
-        if (!tc.Exception().IsEmpty()) out.value = retainLocal(c, tc.Exception());
-        out.err = dupCppString((tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire))
-            ? std::string("Script execution terminated")
-            : formatTryCatch(c, tc, fname.c_str()));
-        return out;
-    }
-    out.value = retainLocal(c, result);
-    return out;
 }
 
 extern "C" void v8_value_result_free_err(V8ValueResult r) {
@@ -2739,7 +2735,9 @@ extern "C" bool v8_bigint_to_i64_ctx(JsbayV8Context *c, V8Value v, int64_t *out)
     v8::Local<v8::Value> lv = toLocal(c, v);
     if (!lv->IsBigInt()) return false;
     bool lossless = false;
-    *out = lv.As<v8::BigInt>()->Int64Value(&lossless);
+    const int64_t val = lv.As<v8::BigInt>()->Int64Value(&lossless);
+    if (!lossless) return false;
+    *out = val;
     return true;
 }
 extern "C" bool v8_bigint_to_u64_ctx(JsbayV8Context *c, V8Value v, uint64_t *out) {
@@ -2748,7 +2746,9 @@ extern "C" bool v8_bigint_to_u64_ctx(JsbayV8Context *c, V8Value v, uint64_t *out
     v8::Local<v8::Value> lv = toLocal(c, v);
     if (!lv->IsBigInt()) return false;
     bool lossless = false;
-    *out = lv.As<v8::BigInt>()->Uint64Value(&lossless);
+    const uint64_t val = lv.As<v8::BigInt>()->Uint64Value(&lossless);
+    if (!lossless) return false;
+    *out = val;
     return true;
 }
 
@@ -3905,46 +3905,54 @@ extern "C" V8CompileResult v8_compile_bytecode(JsbayV8Context *c, const char *sr
         out.err = dupCppString("no context");
         return out;
     }
-    ScopeGuard guard(c);
-    v8::Isolate *isolate = c->rt->isolate;
-    v8::Local<v8::Context> ctx = c->context.Get(isolate);
-    std::string fname(filename ? filename : "", filename_len);
-    if (fname.empty()) fname = "<eval>";
+    try {
+        ScopeGuard guard(c);
+        v8::Isolate *isolate = c->rt->isolate;
+        v8::Local<v8::Context> ctx = c->context.Get(isolate);
+        std::string fname(filename ? filename : "", filename_len);
+        if (fname.empty()) fname = "<eval>";
 
-    v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
-    v8::ScriptCompiler::Source source(newV8String(isolate, src ? src : "", src_len), origin);
-    v8::TryCatch tc(isolate);
-    v8::Local<v8::Script> script;
-    if (!v8::ScriptCompiler::Compile(ctx, &source).ToLocal(&script)) {
-        out.err = dupCppString(formatTryCatch(c, tc, fname.c_str()));
+        v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, fname.data(), fname.size()));
+        v8::ScriptCompiler::Source source(newV8String(isolate, src ? src : "", src_len), origin);
+        v8::TryCatch tc(isolate);
+        v8::Local<v8::Script> script;
+        if (!v8::ScriptCompiler::Compile(ctx, &source).ToLocal(&script)) {
+            out.err = dupCppString(formatTryCatch(c, tc, fname.c_str()));
+            return out;
+        }
+        std::unique_ptr<v8::ScriptCompiler::CachedData> cached(v8::ScriptCompiler::CreateCodeCache(script->GetUnboundScript()));
+        if (!cached || cached->length <= 0) {
+            out.err = dupCppString("CreateCodeCache returned empty");
+            return out;
+        }
+        const uint32_t ver_tag = v8::ScriptCompiler::CachedDataVersionTag();
+        const uint32_t fn_len = static_cast<uint32_t>(fname.size());
+        const uint32_t s_len = static_cast<uint32_t>(src_len);
+        const uint32_t c_len = static_cast<uint32_t>(cached->length);
+        const size_t total = 20 + static_cast<size_t>(fn_len) + static_cast<size_t>(s_len) + static_cast<size_t>(c_len);
+        auto *buf = static_cast<uint8_t *>(std::malloc(total));
+        if (!buf) {
+            out.err = dupCppString("out of memory");
+            return out;
+        }
+        std::memcpy(buf, "JBV8", 4);
+        std::memcpy(buf + 4, &ver_tag, 4);
+        std::memcpy(buf + 8, &fn_len, 4);
+        std::memcpy(buf + 12, &s_len, 4);
+        std::memcpy(buf + 16, &c_len, 4);
+        if (fn_len > 0) std::memcpy(buf + 20, fname.data(), fn_len);
+        if (s_len > 0 && src) std::memcpy(buf + 20 + fn_len, src, s_len);
+        std::memcpy(buf + 20 + fn_len + s_len, cached->data, c_len);
+        out.bytes = buf;
+        out.len = total;
         return out;
-    }
-    std::unique_ptr<v8::ScriptCompiler::CachedData> cached(v8::ScriptCompiler::CreateCodeCache(script->GetUnboundScript()));
-    if (!cached || cached->length <= 0) {
-        out.err = dupCppString("CreateCodeCache returned empty");
-        return out;
-    }
-    const uint32_t ver_tag = v8::ScriptCompiler::CachedDataVersionTag();
-    const uint32_t fn_len = static_cast<uint32_t>(fname.size());
-    const uint32_t s_len = static_cast<uint32_t>(src_len);
-    const uint32_t c_len = static_cast<uint32_t>(cached->length);
-    const size_t total = 20 + static_cast<size_t>(fn_len) + static_cast<size_t>(s_len) + static_cast<size_t>(c_len);
-    auto *buf = static_cast<uint8_t *>(std::malloc(total));
-    if (!buf) {
+    } catch (...) {
+        std::free(out.bytes);
+        out.bytes = nullptr;
+        out.len = 0;
         out.err = dupCppString("out of memory");
         return out;
     }
-    std::memcpy(buf, "JBV8", 4);
-    std::memcpy(buf + 4, &ver_tag, 4);
-    std::memcpy(buf + 8, &fn_len, 4);
-    std::memcpy(buf + 12, &s_len, 4);
-    std::memcpy(buf + 16, &c_len, 4);
-    if (fn_len > 0) std::memcpy(buf + 20, fname.data(), fn_len);
-    if (s_len > 0 && src) std::memcpy(buf + 20 + fn_len, src, s_len);
-    std::memcpy(buf + 20 + fn_len + s_len, cached->data, c_len);
-    out.bytes = buf;
-    out.len = total;
-    return out;
 }
 extern "C" V8EvalResult v8_run_bytecode_ex(JsbayV8Context *ctx, const uint8_t *bytes, size_t len, int *out_decode_failed) {
     return evalBytecodeEnvelope(ctx, bytes, len, true, out_decode_failed, nullptr);
@@ -3952,9 +3960,11 @@ extern "C" V8EvalResult v8_run_bytecode_ex(JsbayV8Context *ctx, const uint8_t *b
 extern "C" V8ValueResult v8_run_bytecode_value(JsbayV8Context *ctx, const uint8_t *bytes, size_t len, int *out_decode_failed) {
     V8Value val = nullptr;
     V8EvalResult r = evalBytecodeEnvelope(ctx, bytes, len, true, out_decode_failed, &val);
-    V8ValueResult out{val, r.err};
     std::free(r.result);
-    return out;
+    if (r.err && r.err_len == std::numeric_limits<size_t>::max()) {
+        return {val, nullptr};
+    }
+    return {val, r.err};
 }
 
 extern "C" void v8_install_module_loader(JsbayV8Context *c, void *user_data, V8ModResolveFn resolve, V8ModLoadFn load, V8ModFreeResolvedFn free_resolved) {
@@ -3979,7 +3989,7 @@ extern "C" void v8_uninstall_module_loader(JsbayV8Context *c) {
 }
 extern "C" V8EvalResult v8_eval_module(JsbayV8Context *c, const char *src, size_t src_len, const char *filename, size_t filename_len) {
     if (!c || !c->rt || !c->rt->isolate) {
-        return makeModuleErrResult("no context", 10);
+        return makeEvalErrResult("no context", 10);
     }
     try {
         ScopeGuard guard(c);
@@ -3992,7 +4002,7 @@ extern "C" V8EvalResult v8_eval_module(JsbayV8Context *c, const char *src, size_
         v8::Local<v8::Module> mod;
         if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
             std::string msg = formatTryCatch(c, tc, fname.c_str());
-            return makeModuleErrResult(msg.data(), msg.size());
+            return makeEvalErrResult(msg.data(), msg.size());
         }
         LoadedModule lm;
         lm.canonical_id = fname;
@@ -4000,15 +4010,15 @@ extern "C" V8EvalResult v8_eval_module(JsbayV8Context *c, const char *src, size_
         c->loaded_modules.push_back(std::move(lm));
         return finishModuleEval(c, mod, fname);
     } catch (...) {
-        return makeModuleOomResult();
+        return makeEvalOomResult();
     }
 }
 extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifier) {
     if (!c || !c->rt || !c->rt->isolate || !specifier) {
-        return makeModuleErrResult("no context", 10);
+        return makeEvalErrResult("no context", 10);
     }
     if (!c->mod_resolve || !c->mod_load) {
-        return makeModuleErrResult("module loader is not installed", 30);
+        return makeEvalErrResult("module loader is not installed", 30);
     }
     try {
         ScopeGuard guard(c);
@@ -4023,7 +4033,7 @@ extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifie
 
         auto fail_it = c->failed_modules.find(canonical_id);
         if (fail_it != c->failed_modules.end()) {
-            return makeModuleErrResult(fail_it->second.data(), fail_it->second.size());
+            return makeEvalErrResult(fail_it->second.data(), fail_it->second.size());
         }
         for (const auto &entry : c->loaded_modules) {
             if (entry.canonical_id == canonical_id) {
@@ -4035,7 +4045,7 @@ extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifie
         if (!c->mod_load(c->mod_user_data, canonical_id.c_str(), &src_ptr, &src_len)) {
             std::string msg = "Failed to load module: " + canonical_id;
             c->failed_modules.emplace(canonical_id, msg);
-            return makeModuleErrResult(msg.data(), msg.size());
+            return makeEvalErrResult(msg.data(), msg.size());
         }
         v8::ScriptOrigin origin = v8compat::makeScriptOrigin(isolate, newV8String(isolate, canonical_id.data(), canonical_id.size()), true);
         v8::ScriptCompiler::Source source(newV8String(isolate, src_ptr, src_len), origin);
@@ -4044,7 +4054,7 @@ extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifie
         if (!v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod)) {
             std::string msg = formatTryCatch(c, tc, canonical_id.c_str());
             c->failed_modules.emplace(canonical_id, msg);
-            return makeModuleErrResult(msg.data(), msg.size());
+            return makeEvalErrResult(msg.data(), msg.size());
         }
         LoadedModule lm;
         lm.canonical_id = canonical_id;
@@ -4052,6 +4062,6 @@ extern "C" V8EvalResult v8_import_module(JsbayV8Context *c, const char *specifie
         c->loaded_modules.push_back(std::move(lm));
         return finishModuleEval(c, mod, canonical_id);
     } catch (...) {
-        return makeModuleOomResult();
+        return makeEvalOomResult();
     }
 }

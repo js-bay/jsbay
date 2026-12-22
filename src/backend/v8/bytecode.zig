@@ -76,5 +76,6 @@ pub fn v8RunBytecodeValue(ctx: Context, bytes: []const u8) ValueRunOut {
         } else @as([*]u8, @ptrCast(e))[0..span.len];
         return .{ .value = null, .exception = r.value, .err_text = err_text, .decode_failed = decode_failed != 0 };
     }
+    if (r.value == null) return .{ .out_of_memory = true, .decode_failed = decode_failed != 0 };
     return .{ .value = r.value, .exception = null, .err_text = null, .decode_failed = false };
 }

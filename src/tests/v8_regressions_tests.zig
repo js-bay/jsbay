@@ -746,3 +746,34 @@ test "v8 regression: CJS cache callback uses instance allocator for scratch stri
     );
     try testing.expect(counting.allocs > before_cb);
 }
+
+test "v8 regression: BigInt overflow returns null instead of truncating" {
+    const value_mod = @import("../value/root.zig");
+    const Handler = struct {
+        fn checkI64(_: i32, args: value_mod.NativeArgs) value_mod.NativeResult {
+            if (args.toBigIntI64(0)) |v| {
+                return .{ .big_int_i64 = v };
+            }
+            return .null_val;
+        }
+        fn checkU64(_: i32, args: value_mod.NativeArgs) value_mod.NativeResult {
+            if (args.toBigIntU64(0)) |v| {
+                return .{ .big_int_u64 = v };
+            }
+            return .null_val;
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    value_mod.registerFunction(id, null, "checkBiI64", &Handler.checkI64);
+    value_mod.registerFunction(id, null, "checkBiU64", &Handler.checkU64);
+
+    try helpers.expectEvalEquals(
+        id,
+        "(() => JSON.stringify([checkBiI64(9223372036854775808n) === null, checkBiI64(-9223372036854775809n) === null, checkBiI64(9223372036854775807n) === 9223372036854775807n, checkBiI64(-9223372036854775808n) === -9223372036854775808n, checkBiU64(18446744073709551616n) === null, checkBiU64(-1n) === null, checkBiU64(18446744073709551615n) === 18446744073709551615n]))()",
+        "[true,true,true,true,true,true,true]",
+    );
+}

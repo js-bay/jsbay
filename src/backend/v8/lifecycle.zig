@@ -54,16 +54,26 @@ pub fn processPendingJobs(ctx: Context) void {
     @import("../../runtime/engine_thread.zig").runDeferredDrain(instance_id);
 }
 
-pub fn eval(ctx: Context, script: []const u8, filename: []const u8) types.EvalResult {
-    const raw = c_api.v8_eval(ctx, script.ptr, script.len, filename.ptr, filename.len);
-    const result = c_api.takeMallocSlice(raw.result, raw.result_len);
+const err_oom_sentinel = std.math.maxInt(usize);
+
+fn toEvalResult(raw: c_api.EvalResultC, discard_result: bool) types.EvalResult {
+    const result = if (discard_result) blk: {
+        if (raw.result) |r| std.c.free(r);
+        break :blk null;
+    } else c_api.takeMallocSlice(raw.result, raw.result_len);
+    if (raw.err != null and raw.err_len == err_oom_sentinel) {
+        return .{ .result = result, .err = "Out of memory", .err_is_heap = false };
+    }
     const err = c_api.takeMallocSlice(raw.err, raw.err_len);
     return .{ .result = result, .err = err, .err_is_heap = if (err) |e| e.len > 0 else false };
 }
 
+pub fn eval(ctx: Context, script: []const u8, filename: []const u8) types.EvalResult {
+    const raw = c_api.v8_eval(ctx, script.ptr, script.len, filename.ptr, filename.len);
+    return toEvalResult(raw, false);
+}
+
 pub fn evalDiscardingResult(ctx: Context, script: []const u8, filename: []const u8) types.EvalResult {
     const raw = c_api.v8_eval_discarding_result(ctx, script.ptr, script.len, filename.ptr, filename.len);
-    if (raw.result) |r| std.c.free(r);
-    const err = c_api.takeMallocSlice(raw.err, raw.err_len);
-    return .{ .result = null, .err = err, .err_is_heap = if (err) |e| e.len > 0 else false };
+    return toEvalResult(raw, true);
 }
