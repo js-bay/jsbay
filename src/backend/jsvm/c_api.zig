@@ -185,6 +185,7 @@ pub extern fn jsvm_get_external(ctx: ?*Context, v: Value) ?*anyopaque;
 pub extern fn jsvm_is_external(ctx: ?*Context, v: Value) bool;
 
 pub extern fn jsvm_weak_attach_finalizer(ctx: ?*Context, target: Value, user_data: ?*anyopaque, fin: ?FinalizeFn) bool;
+pub extern fn jsvm_new_proxy(ctx: ?*Context, target: Value, handler: Value) Value;
 pub extern fn jsvm_weak_ref_create(ctx: ?*Context, target: Value, watcher_data: ?*anyopaque, on_finalize: ?FinalizeFn) ?*anyopaque;
 pub extern fn jsvm_weak_ref_get_live(ctx: ?*Context, weak_ref: ?*anyopaque) Value;
 pub extern fn jsvm_weak_ref_release(ctx: ?*Context, weak_ref: ?*anyopaque) void;

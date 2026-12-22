@@ -12,7 +12,7 @@ pub const NamesFn = *const fn (instance_id: i32, user_data: ?*anyopaque, out_nam
 pub const FinalizeFn = *const fn (user_data: ?*anyopaque) void;
 
 const proxy_factory_source =
-    \\(function(target, getFn, setFn, keysFn, hasSet) {
+    \\(function(getFn, setFn, keysFn, hasSet) {
     \\  function parseIndex(s) {
     \\    if (s.length === 0 || s.length > 10) return -1;
     \\    if (s === '0') return 0;
@@ -25,7 +25,7 @@ const proxy_factory_source =
     \\    }
     \\    return n < 4294967295 ? n : -1;
     \\  }
-    \\  return new Proxy(target, {
+    \\  return {
     \\    get: function(t, prop) {
     \\      if (typeof prop === 'symbol') return undefined;
     \\      return getFn(prop);
@@ -56,7 +56,7 @@ const proxy_factory_source =
     \\      for (var j = 0; j < rest.length; j++) out.push(rest[j]);
     \\      return out;
     \\    }
-    \\  });
+    \\  };
     \\})
 ;
 
@@ -73,6 +73,7 @@ const Box = struct {
 
 fn releaseBoxRef(box: *Box) void {
     if (box.refs.fetchSub(1, .acq_rel) == 1) {
+        if (box.finalize_fn) |fin| fin(box.user_data);
         const allocator = box.allocator;
         allocator.destroy(box);
     }
@@ -80,10 +81,6 @@ fn releaseBoxRef(box: *Box) void {
 
 fn onTargetFinalize(ud: ?*anyopaque) callconv(.c) void {
     const box: *Box = @ptrCast(@alignCast(ud orelse return));
-    if (box.finalize_fn) |fin| {
-        box.finalize_fn = null;
-        fin(box.user_data);
-    }
     releaseBoxRef(box);
 }
 
@@ -258,6 +255,8 @@ pub fn create(
     const global = value_mod.getGlobalObject(ctx) orelse return null;
     defer value_mod.freeValue(ctx, global);
 
-    var args = [_]value_mod.Value{ target, get_js, set_js, keys_js, has_set };
-    return value_mod.callFunction(ctx, ev.value, global, &args);
+    var args = [_]value_mod.Value{ get_js, set_js, keys_js, has_set };
+    const handler = value_mod.callFunction(ctx, ev.value, global, &args) orelse return null;
+    defer value_mod.freeValue(ctx, handler);
+    return c_api.jsvm_new_proxy(ctx, target, handler);
 }

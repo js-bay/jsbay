@@ -111,6 +111,7 @@ struct JsvmContext {
     JSVM_Ref ref_wm_get;
     JSVM_Ref ref_wm_set;
     JSVM_Ref ref_promise_then;
+    JSVM_Ref ref_proxy_ctor;
 
     JsvmPromiseEntry *promises;
     uint64_t next_identity;
@@ -404,6 +405,7 @@ static void capture_intrinsics(JsvmContext *ctx) {
             capture_ref(ctx->env, sym_ctor, "for", &ctx->ref_symbol_for);
         }
         capture_ref(ctx->env, global, "Error", &ctx->ref_error_ctor);
+        capture_ref(ctx->env, global, "Proxy", &ctx->ref_proxy_ctor);
         capture_ref(ctx->env, global, "TypeError", &ctx->ref_type_error_ctor);
         capture_ref(ctx->env, global, "RangeError", &ctx->ref_range_error_ctor);
         capture_ref(ctx->env, global, "SyntaxError", &ctx->ref_syntax_error_ctor);
@@ -530,6 +532,7 @@ void jsvm_context_free(JsvmContext *ctx) {
         delete_ref_if_set(ctx->env, &ctx->ref_wm_get);
         delete_ref_if_set(ctx->env, &ctx->ref_wm_set);
         delete_ref_if_set(ctx->env, &ctx->ref_promise_then);
+        delete_ref_if_set(ctx->env, &ctx->ref_proxy_ctor);
 
         if (ctx->env_scope) (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
         (void)OH_JSVM_DestroyEnv(ctx->env);
@@ -1887,12 +1890,13 @@ JsvmValue jsvm_new_array_buffer_copy(JsvmContext *ctx, const uint8_t *bytes, siz
     return res;
 }
 
-typedef void (*JsvmFinalizeAbFn)(void *data, void *hint, bool copied);
+typedef void (*JsvmFinalizeAbFn)(JSVM_Env env, void *data, void *hint, bool copied);
 typedef JSVM_Status (*CreateAbExternalFn)(JSVM_Env env, void *externalData, size_t byteLength,
                                           JsvmFinalizeAbFn finalizeCb, void *finalizeHint,
                                           bool *copied, JSVM_Value *result);
 
-static void external_ab_finalize(void *data, void *hint, bool copied) {
+static void external_ab_finalize(JSVM_Env env, void *data, void *hint, bool copied) {
+    (void)env;
     (void)data;
     (void)copied;
     JsvmBufferBox *box = (JsvmBufferBox *)hint;
@@ -2677,7 +2681,7 @@ JsvmOpResult jsvm_own_keys(JsvmContext *ctx, JsvmValue obj) {
 
 JsvmBoolOpResult jsvm_instance_of(JsvmContext *ctx, JsvmValue value, JsvmValue ctor) {
     JsvmBoolOpResult out = { false, NULL };
-    if (!ctx || !ctx->env || !value || !ctor) return out;
+    if (!ctx || !ctx->env) return out;
     JSVM_HandleScope hs = NULL;
     if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return out;
     JSVM_Value jv = NULL, jc = NULL;
@@ -3180,6 +3184,25 @@ bool jsvm_weak_attach_finalizer(JsvmContext *ctx, JsvmValue target, void *user_d
     }
     (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
     return ok;
+}
+
+JsvmValue jsvm_new_proxy(JsvmContext *ctx, JsvmValue target, JsvmValue handler) {
+    if (!ctx || !ctx->env || !ctx->ref_proxy_ctor) return NULL;
+    JSVM_HandleScope hs = NULL;
+    if (OH_JSVM_OpenHandleScope(ctx->env, &hs) != JSVM_OK) return NULL;
+    JSVM_Value jtarget = NULL, jhandler = NULL, proxy_ctor = NULL, jproxy = NULL;
+    JsvmValue res = NULL;
+    if (unwrap(ctx, target, &jtarget) && unwrap(ctx, handler, &jhandler) &&
+        OH_JSVM_GetReferenceValue(ctx->env, ctx->ref_proxy_ctor, &proxy_ctor) == JSVM_OK && proxy_ctor) {
+        JSVM_Value argv[2] = { jtarget, jhandler };
+        if (OH_JSVM_NewInstance(ctx->env, proxy_ctor, 2, argv, &jproxy) == JSVM_OK && jproxy) {
+            res = wrap(ctx, jproxy);
+        } else {
+            clear_pending_js_exception(ctx);
+        }
+    }
+    (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+    return res;
 }
 
 typedef struct JsvmWeakRefBox {

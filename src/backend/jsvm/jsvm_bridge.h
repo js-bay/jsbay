@@ -191,6 +191,7 @@ void *jsvm_get_external(JsvmContext *ctx, JsvmValue v);
 bool jsvm_is_external(JsvmContext *ctx, JsvmValue v);
 
 bool jsvm_weak_attach_finalizer(JsvmContext *ctx, JsvmValue target, void *user_data, JsvmFinalizeFn fin);
+JsvmValue jsvm_new_proxy(JsvmContext *ctx, JsvmValue target, JsvmValue handler);
 void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_data, JsvmFinalizeFn on_finalize);
 JsvmValue jsvm_weak_ref_get_live(JsvmContext *ctx, void *weak_ref);
 void jsvm_weak_ref_release(JsvmContext *ctx, void *weak_ref);
