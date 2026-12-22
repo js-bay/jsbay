@@ -145,7 +145,7 @@ V8Value v8_call(JsbayV8Context *ctx, V8Value fn, V8Value this_val, const V8Value
 void v8_process_pending_jobs(JsbayV8Context *ctx);
 
 V8Value v8_get_index(JsbayV8Context *ctx, V8Value obj, uint32_t index);
-uint32_t v8_get_length(JsbayV8Context *ctx, V8Value obj);
+bool v8_get_length(JsbayV8Context *ctx, V8Value obj, uint32_t *out_len);
 bool v8_set_index(JsbayV8Context *ctx, V8Value obj, uint32_t index, V8Value val);
 bool v8_set_length(JsbayV8Context *ctx, V8Value obj, uint32_t length);
 bool v8_define_data_property(JsbayV8Context *ctx, V8Value obj, const char *key, V8Value val, bool writable);

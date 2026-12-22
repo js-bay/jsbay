@@ -156,7 +156,9 @@ pub fn getLength(ctx: Context, obj: Value) ?u32 {
     if (obj == null) return null;
     if (c_api.v8_is_null(obj) or c_api.v8_is_undefined(obj)) return null;
     if (!c_api.v8_is_object(obj) and !c_api.v8_is_string(obj)) return null;
-    return c_api.v8_get_length(ctx, obj);
+    var len: u32 = 0;
+    if (!c_api.v8_get_length(ctx, obj, &len)) return null;
+    return len;
 }
 pub fn callFunction(ctx: Context, fn_val: Value, this_val: Value, args: []const Value) ?Value {
     var err: ?[*:0]u8 = null;

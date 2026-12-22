@@ -701,9 +701,10 @@ void flushPendingRejections(JsbayV8Context *c) {
         }
         reg_gen = c->rejection_generation;
     }
-    auto items = std::move(c->pending_rejections);
-    c->pending_rejections.clear();
-    for (auto &item : items) {
+    // Pop one item at a time so remaining pending entries stay searchable if an earlier callback re-enters JS and handles a sibling promise.
+    while (!c->pending_rejections.empty()) {
+        JsbayV8Context::PendingRejection item = std::move(c->pending_rejections.front());
+        c->pending_rejections.erase(c->pending_rejections.begin());
         V8RejectionTrackerFn fn = nullptr;
         int32_t instance_id = 0;
         void *ud = nullptr;
@@ -721,16 +722,25 @@ void flushPendingRejections(JsbayV8Context *c) {
                         rn->ctx = c;
                         rn->promise.Reset(isolate, item.promise.Get(isolate));
                         rn->promise.SetWeak(rn, reportedRejectionWeakCallback, v8::WeakCallbackType::kParameter);
-                        c->reported_rejections.push_back(rn);
+                        try {
+                            c->reported_rejections.push_back(rn);
+                        } catch (...) {
+                            rn->ctx = nullptr;
+                            rn->promise.Reset();
+                            delete rn;
+                        }
                     }
                 }
             }
         }
         item.promise.Reset();
-        if (!active) break;
+        if (!active) {
+            for (auto &leftover : c->pending_rejections) leftover.promise.Reset();
+            c->pending_rejections.clear();
+            break;
+        }
         fn(instance_id, item.handled, item.reason.data(), item.reason.size(), ud);
     }
-    for (auto &leftover : items) leftover.promise.Reset();
 }
 
 void releaseExternalNode(ExternalBox *box) {
@@ -2686,20 +2696,30 @@ extern "C" V8Value v8_get_index(JsbayV8Context *c, V8Value obj, uint32_t index) 
     if (!lv.As<v8::Object>()->Get(ctx, index).ToLocal(&val)) return nullptr;
     return retainLocal(c, val);
 }
-extern "C" uint32_t v8_get_length(JsbayV8Context *c, V8Value obj) {
-    if (!c || !c->rt || !obj || obj == kNullSentinel) return 0;
+extern "C" bool v8_get_length(JsbayV8Context *c, V8Value obj, uint32_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!c || !c->rt || !obj || obj == kNullSentinel || !out_len) return false;
     ScopeGuard guard(c);
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::Local<v8::Value> lv = toLocal(c, obj);
-    if (lv->IsString()) return static_cast<uint32_t>(lv.As<v8::String>()->Length());
-    if (!lv->IsObject()) return 0;
+    if (lv->IsString()) {
+        *out_len = static_cast<uint32_t>(lv.As<v8::String>()->Length());
+        return true;
+    }
+    if (!lv->IsObject()) return false;
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> len_val;
-    if (!lv.As<v8::Object>()->Get(ctx, newV8String(isolate, "length", 6)).ToLocal(&len_val)) return 0;
-    uint32_t u = 0;
-    if (!len_val->Uint32Value(ctx).To(&u)) return 0;
-    return u;
+    if (!lv.As<v8::Object>()->Get(ctx, newV8String(isolate, "length", 6)).ToLocal(&len_val)) return false;
+    if (len_val->IsUndefined()) return false;
+    double d = 0.0;
+    if (!len_val->NumberValue(ctx).To(&d)) return false;
+    const double tr = std::trunc(d);
+    if (!std::isfinite(tr) || tr < 0.0 || tr > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    *out_len = static_cast<uint32_t>(tr);
+    return true;
 }
 extern "C" bool v8_set_index(JsbayV8Context *c, V8Value obj, uint32_t index, V8Value val) {
     if (!c || !c->rt || !obj || obj == kNullSentinel) return false;

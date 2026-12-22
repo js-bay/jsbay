@@ -896,3 +896,57 @@ test "v8 regression: heap memory usage keeps used heap within total reserved all
     try testing.expect(snap.memory_used_size > 0);
     try testing.expect(snap.malloc_size >= snap.memory_used_size);
 }
+
+test "v8 regression: tracker callback catching sibling pending promise cancels unhandled report" {
+    const Tracker = struct {
+        unhandled: u32 = 0,
+        fn onReject(id: i32, handled: bool, _: [*]const u8, _: usize, userdata: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (!handled) {
+                self.unhandled += 1;
+                helpers.evalOk(id, "if (globalThis.__sib2) { globalThis.__sib2.catch(() => {}); globalThis.__sib2 = null; }") catch {};
+            }
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    var tracker = Tracker{};
+    try testing.expect(promise_mod.setRejectionTracker(id, &Tracker.onReject, &tracker));
+    defer _ = promise_mod.setRejectionTracker(id, null, null);
+
+    try helpers.evalOk(id, "Promise.reject('first'); globalThis.__sib2 = Promise.reject('second');");
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    ActiveEngine.processPendingJobs(ctx);
+    engine.runEventLoopOnce(id);
+    ActiveEngine.processPendingJobs(ctx);
+
+    try testing.expectEqual(@as(u32, 1), tracker.unhandled);
+}
+
+test "v8 regression: arrayLength returns null on throwing or non-convertible length" {
+    const value_mod = @import("../value/root.zig");
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    const cases = [_]struct { expr: []const u8, expected: ?u32 }{
+        .{ .expr = "({ get length() { throw new Error('len-boom'); } })", .expected = null },
+        .{ .expr = "({ length: Symbol('bad') })", .expected = null },
+        .{ .expr = "({ length: NaN })", .expected = null },
+        .{ .expr = "({ length: -1 })", .expected = null },
+        .{ .expr = "({})", .expected = null },
+        .{ .expr = "({ length: 0 })", .expected = 0 },
+        .{ .expr = "[10, 20, 30]", .expected = 3 },
+    };
+    for (cases) |c| {
+        const er = ActiveEngine.evalValue(ctx, c.expr, "len.js");
+        if (er.err_text) |t| std.heap.c_allocator.free(t);
+        if (er.exception != null) ActiveEngine.freeValue(ctx, er.exception);
+        defer if (er.value != null) ActiveEngine.freeValue(ctx, er.value);
+        try testing.expectEqual(c.expected, value_mod.arrayLength(id, er.value));
+    }
+}

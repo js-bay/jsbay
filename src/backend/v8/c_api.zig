@@ -143,7 +143,7 @@ pub extern fn v8_call(ctx: ?*Context, fn_val: Value, this_val: Value, args: ?[*]
 pub extern fn v8_process_pending_jobs(ctx: ?*Context) void;
 
 pub extern fn v8_get_index(ctx: ?*Context, obj: Value, index: u32) Value;
-pub extern fn v8_get_length(ctx: ?*Context, obj: Value) u32;
+pub extern fn v8_get_length(ctx: ?*Context, obj: Value, out_len: *u32) bool;
 pub extern fn v8_set_index(ctx: ?*Context, obj: Value, index: u32, val: Value) bool;
 pub extern fn v8_set_length(ctx: ?*Context, obj: Value, length: u32) bool;
 pub extern fn v8_define_data_property(ctx: ?*Context, obj: Value, key: [*:0]const u8, val: Value, writable: bool) bool;
