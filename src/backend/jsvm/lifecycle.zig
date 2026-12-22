@@ -79,3 +79,13 @@ pub fn evalDiscardingResult(ctx: Context, source: []const u8, filename: []const 
 pub fn processPendingJobs(ctx: Context) void {
     c_api.jsvm_process_pending_jobs(ctx);
 }
+
+pub fn suspendJsOwner(ctx: Context) void {
+    if (ctx == null) return;
+    c_api.jsvm_context_suspend_owner(ctx);
+}
+
+pub fn resumeJsOwner(ctx: Context) void {
+    if (ctx == null) return;
+    c_api.jsvm_context_resume_owner(ctx);
+}

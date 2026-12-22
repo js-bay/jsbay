@@ -49,6 +49,8 @@ pub extern fn jsvm_context_new(rt: ?*Runtime) ?*Context;
 pub extern fn jsvm_context_free(ctx: ?*Context) void;
 pub extern fn jsvm_context_set_opaque(ctx: ?*Context, opaque_ptr: ?*anyopaque) void;
 pub extern fn jsvm_context_get_opaque(ctx: ?*Context) ?*anyopaque;
+pub extern fn jsvm_context_suspend_owner(ctx: ?*Context) void;
+pub extern fn jsvm_context_resume_owner(ctx: ?*Context) void;
 
 pub extern fn jsvm_free_bytes(ptr: ?*anyopaque) void;
 

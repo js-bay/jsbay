@@ -83,8 +83,13 @@ struct JsvmContext {
     JSVM_VMScope vm_scope;
     JSVM_EnvScope env_scope;
     pthread_mutex_t scope_mu;
-    bool scope_mu_ready;
+    pthread_cond_t scope_cv;
+    bool scope_sync_ready;
+    bool scope_busy;
+    pthread_t scope_owner;
     uint32_t scope_depth;
+    bool suspended;
+    uint32_t suspended_depth;
     bool lock_held;
     void *opaque;
     bool tearing_down;
@@ -151,55 +156,87 @@ static void resolve_ext_ab_fn(void) {
     g_ext_ab_fn = (CreateAbExternalFn)dlsym(RTLD_DEFAULT, "OH_JSVM_CreateArrayBufferFromExternalMemory");
 }
 
+static bool jsvm_acquire_vm_env_locked(JsvmContext *ctx) {
+    pthread_once(&g_lock_once, resolve_lock_fns);
+    bool locked = false;
+    if (g_acquire_lock_fn) {
+        if (g_acquire_lock_fn(ctx->env) != JSVM_OK) return false;
+        locked = true;
+    }
+    if (OH_JSVM_OpenVMScope(ctx->vm, &ctx->vm_scope) != JSVM_OK) {
+        if (locked && g_release_lock_fn) (void)g_release_lock_fn(ctx->env);
+        return false;
+    }
+    if (OH_JSVM_OpenEnvScope(ctx->env, &ctx->env_scope) != JSVM_OK) {
+        (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+        ctx->vm_scope = NULL;
+        if (locked && g_release_lock_fn) (void)g_release_lock_fn(ctx->env);
+        return false;
+    }
+    ctx->lock_held = locked;
+    return true;
+}
+
+static void jsvm_release_vm_env_locked(JsvmContext *ctx) {
+    if (ctx->env && ctx->env_scope) {
+        (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
+        ctx->env_scope = NULL;
+    }
+    if (ctx->vm && ctx->vm_scope) {
+        (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
+        ctx->vm_scope = NULL;
+    }
+    if (ctx->lock_held && g_release_lock_fn && ctx->env) {
+        (void)g_release_lock_fn(ctx->env);
+    }
+    ctx->lock_held = false;
+}
+
 static bool jsvm_enter_scope_only(JsvmContext *ctx) {
     if (!ctx || !ctx->vm || !ctx->env) return false;
-    if (ctx->scope_mu_ready) pthread_mutex_lock(&ctx->scope_mu);
-    if (ctx->scope_depth == 0) {
-        pthread_once(&g_lock_once, resolve_lock_fns);
-        bool locked = false;
-        if (g_acquire_lock_fn) {
-            if (g_acquire_lock_fn(ctx->env) != JSVM_OK) {
-                if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
-                return false;
-            }
-            locked = true;
-        }
-        if (OH_JSVM_OpenVMScope(ctx->vm, &ctx->vm_scope) != JSVM_OK) {
-            if (locked && g_release_lock_fn) (void)g_release_lock_fn(ctx->env);
-            if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
-            return false;
-        }
-        if (OH_JSVM_OpenEnvScope(ctx->env, &ctx->env_scope) != JSVM_OK) {
-            (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
-            ctx->vm_scope = NULL;
-            if (locked && g_release_lock_fn) (void)g_release_lock_fn(ctx->env);
-            if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
-            return false;
-        }
-        ctx->lock_held = locked;
+    if (!ctx->scope_sync_ready) {
+        if (ctx->scope_depth == 0 && !jsvm_acquire_vm_env_locked(ctx)) return false;
+        ctx->scope_depth += 1;
+        return true;
     }
-    ctx->scope_depth += 1;
+    pthread_mutex_lock(&ctx->scope_mu);
+    pthread_t self = pthread_self();
+    while (ctx->scope_busy && !pthread_equal(ctx->scope_owner, self)) {
+        pthread_cond_wait(&ctx->scope_cv, &ctx->scope_mu);
+    }
+    if (!ctx->scope_busy) {
+        if (!jsvm_acquire_vm_env_locked(ctx)) {
+            pthread_mutex_unlock(&ctx->scope_mu);
+            return false;
+        }
+        ctx->scope_busy = true;
+        ctx->scope_owner = self;
+        ctx->scope_depth = 1;
+    } else {
+        ctx->scope_depth += 1;
+    }
+    pthread_mutex_unlock(&ctx->scope_mu);
     return true;
 }
 
 static void jsvm_leave_scope_only(JsvmContext *ctx) {
-    if (!ctx || ctx->scope_depth == 0) return;
-    ctx->scope_depth -= 1;
-    if (ctx->scope_depth == 0) {
-        if (ctx->env && ctx->env_scope) {
-            (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
-            ctx->env_scope = NULL;
-        }
-        if (ctx->vm && ctx->vm_scope) {
-            (void)OH_JSVM_CloseVMScope(ctx->vm, ctx->vm_scope);
-            ctx->vm_scope = NULL;
-        }
-        if (ctx->lock_held && g_release_lock_fn && ctx->env) {
-            (void)g_release_lock_fn(ctx->env);
-        }
-        ctx->lock_held = false;
+    if (!ctx) return;
+    if (!ctx->scope_sync_ready) {
+        if (ctx->scope_depth == 0) return;
+        ctx->scope_depth -= 1;
+        if (ctx->scope_depth == 0) jsvm_release_vm_env_locked(ctx);
+        return;
     }
-    if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
+    pthread_mutex_lock(&ctx->scope_mu);
+    if (ctx->scope_depth > 0) {
+        ctx->scope_depth -= 1;
+        if (ctx->scope_depth == 0) {
+            jsvm_release_vm_env_locked(ctx);
+            ctx->scope_busy = false;
+            pthread_cond_broadcast(&ctx->scope_cv);
+        }
+    }
+    pthread_mutex_unlock(&ctx->scope_mu);
 }
 
 static bool jsvm_open_scope(JsvmContext *ctx, JSVM_HandleScope *out_hs) {
@@ -214,6 +251,40 @@ static bool jsvm_open_scope(JsvmContext *ctx, JSVM_HandleScope *out_hs) {
 static void jsvm_close_scope(JsvmContext *ctx, JSVM_HandleScope hs) {
     if (ctx && ctx->env && hs) (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
     jsvm_leave_scope_only(ctx);
+}
+
+void jsvm_context_suspend_owner(JsvmContext *ctx) {
+    if (!ctx || !ctx->scope_sync_ready) return;
+    pthread_mutex_lock(&ctx->scope_mu);
+    pthread_t self = pthread_self();
+    if (ctx->scope_busy && pthread_equal(ctx->scope_owner, self) && !ctx->suspended) {
+        ctx->suspended_depth = ctx->scope_depth;
+        ctx->suspended = true;
+        jsvm_release_vm_env_locked(ctx);
+        ctx->scope_depth = 0;
+        ctx->scope_busy = false;
+        pthread_cond_broadcast(&ctx->scope_cv);
+    }
+    pthread_mutex_unlock(&ctx->scope_mu);
+}
+
+void jsvm_context_resume_owner(JsvmContext *ctx) {
+    if (!ctx || !ctx->scope_sync_ready) return;
+    pthread_mutex_lock(&ctx->scope_mu);
+    if (!ctx->suspended) {
+        pthread_mutex_unlock(&ctx->scope_mu);
+        return;
+    }
+    while (ctx->scope_busy) {
+        pthread_cond_wait(&ctx->scope_cv, &ctx->scope_mu);
+    }
+    (void)jsvm_acquire_vm_env_locked(ctx);
+    ctx->scope_busy = true;
+    ctx->scope_owner = pthread_self();
+    ctx->scope_depth = ctx->suspended_depth;
+    ctx->suspended_depth = 0;
+    ctx->suspended = false;
+    pthread_mutex_unlock(&ctx->scope_mu);
 }
 
 static void do_jsvm_init(void) {
@@ -587,28 +658,27 @@ JsvmContext *jsvm_context_new(JsvmRuntime *rt) {
     ctx->vm = rt->vm;
     ctx->next_identity = 1;
 
-    pthread_mutexattr_t attr;
-    if (pthread_mutexattr_init(&attr) != 0) {
+    if (pthread_mutex_init(&ctx->scope_mu, NULL) != 0) {
         free(ctx);
         return NULL;
     }
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-    bool mu_ok = pthread_mutex_init(&ctx->scope_mu, &attr) == 0;
-    pthread_mutexattr_destroy(&attr);
-    if (!mu_ok) {
+    if (pthread_cond_init(&ctx->scope_cv, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->scope_mu);
         free(ctx);
         return NULL;
     }
-    ctx->scope_mu_ready = true;
+    ctx->scope_sync_ready = true;
 
     JSVM_VMScope init_vm_scope = NULL;
     if (OH_JSVM_OpenVMScope(ctx->vm, &init_vm_scope) != JSVM_OK) {
+        pthread_cond_destroy(&ctx->scope_cv);
         pthread_mutex_destroy(&ctx->scope_mu);
         free(ctx);
         return NULL;
     }
     if (OH_JSVM_CreateEnv(ctx->vm, 0, NULL, &ctx->env) != JSVM_OK || !ctx->env) {
         (void)OH_JSVM_CloseVMScope(ctx->vm, init_vm_scope);
+        pthread_cond_destroy(&ctx->scope_cv);
         pthread_mutex_destroy(&ctx->scope_mu);
         free(ctx);
         return NULL;
@@ -617,15 +687,19 @@ JsvmContext *jsvm_context_new(JsvmRuntime *rt) {
     if (OH_JSVM_OpenEnvScope(ctx->env, &init_env_scope) != JSVM_OK) {
         (void)OH_JSVM_DestroyEnv(ctx->env);
         (void)OH_JSVM_CloseVMScope(ctx->vm, init_vm_scope);
+        pthread_cond_destroy(&ctx->scope_cv);
         pthread_mutex_destroy(&ctx->scope_mu);
         free(ctx);
         return NULL;
     }
     ctx->vm_scope = init_vm_scope;
     ctx->env_scope = init_env_scope;
+    ctx->scope_busy = true;
+    ctx->scope_owner = pthread_self();
     ctx->scope_depth = 1;
     capture_intrinsics(ctx);
     ctx->scope_depth = 0;
+    ctx->scope_busy = false;
     ctx->env_scope = NULL;
     ctx->vm_scope = NULL;
     (void)OH_JSVM_CloseEnvScope(ctx->env, init_env_scope);
@@ -704,10 +778,11 @@ void jsvm_context_free(JsvmContext *ctx) {
             ctx->vm_scope = NULL;
         }
         ctx->scope_depth = 0;
-        if (ctx->scope_mu_ready) pthread_mutex_unlock(&ctx->scope_mu);
+        ctx->scope_busy = false;
     }
-    if (ctx->scope_mu_ready) {
-        ctx->scope_mu_ready = false;
+    if (ctx->scope_sync_ready) {
+        ctx->scope_sync_ready = false;
+        pthread_cond_destroy(&ctx->scope_cv);
         pthread_mutex_destroy(&ctx->scope_mu);
     }
     free(ctx);
@@ -1079,7 +1154,7 @@ bool jsvm_to_bool(JsvmContext *ctx, JsvmValue v) {
 }
 
 bool jsvm_to_int32(JsvmContext *ctx, JsvmValue v, int32_t *out) {
-    if (!ctx || !ctx->env || !out || v == NULL) return false;
+    if (!ctx || !ctx->env || !out) return false;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
@@ -1097,7 +1172,7 @@ bool jsvm_to_int32(JsvmContext *ctx, JsvmValue v, int32_t *out) {
 }
 
 bool jsvm_to_float64(JsvmContext *ctx, JsvmValue v, double *out) {
-    if (!ctx || !ctx->env || !out || v == NULL) return false;
+    if (!ctx || !ctx->env || !out) return false;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
@@ -1115,7 +1190,7 @@ bool jsvm_to_float64(JsvmContext *ctx, JsvmValue v, double *out) {
 }
 
 bool jsvm_to_float64_or_throw(JsvmContext *ctx, JsvmValue v, double *out) {
-    if (!ctx || !ctx->env || !out || v == NULL) return false;
+    if (!ctx || !ctx->env || !out) return false;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value jv = NULL;
@@ -1433,8 +1508,10 @@ bool jsvm_define_data_property(JsvmContext *ctx, JsvmValue obj, const char *key,
 }
 
 bool jsvm_strict_equal(JsvmContext *ctx, JsvmValue a, JsvmValue b) {
-    if (!ctx || !ctx->env || !a || !b) return false;
-    if (is_sentinel(a) || is_sentinel(b)) return a == b;
+    if (!ctx || !ctx->env) return false;
+    JsvmValue na = a ? a : JSVM_SENTINEL_UNDEF;
+    JsvmValue nb = b ? b : JSVM_SENTINEL_UNDEF;
+    if (is_sentinel(na) || is_sentinel(nb)) return na == nb;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return false;
     JSVM_Value ja = NULL;
@@ -2580,7 +2657,8 @@ bool jsvm_has_property_atom(JsvmContext *ctx, JsvmValue obj, void *atom) {
 
 JsvmOpResult jsvm_call_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, const JsvmValue *args, size_t argc) {
     JsvmOpResult out = { NULL, NULL };
-    if (!ctx || !ctx->env || !fn_val) return out;
+    if (!ctx || !ctx->env) return out;
+    if (argc > 0 && !args) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jfn = NULL, jthis = NULL;
@@ -2615,7 +2693,7 @@ JsvmOpResult jsvm_call_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this
 
 JsvmOpResult jsvm_get_property_result(JsvmContext *ctx, JsvmValue obj, const char *key) {
     JsvmOpResult out = { NULL, NULL };
-    if (!ctx || !ctx->env || !obj || !key) return out;
+    if (!ctx || !ctx->env || !key) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL, jv = NULL;
@@ -2739,7 +2817,7 @@ JsvmOpResult jsvm_value_to_utf16_result(JsvmContext *ctx, JsvmValue v, uint16_t 
 
 JsvmOpResult jsvm_set_property_result(JsvmContext *ctx, JsvmValue obj, const char *key, JsvmValue val) {
     JsvmOpResult out = { NULL, NULL };
-    if (!ctx || !ctx->env || !obj || !key) return out;
+    if (!ctx || !ctx->env || !key) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL, jv = NULL;
@@ -2757,7 +2835,8 @@ JsvmOpResult jsvm_set_property_result(JsvmContext *ctx, JsvmValue obj, const cha
 
 JsvmOpResult jsvm_construct(JsvmContext *ctx, JsvmValue ctor, const JsvmValue *args, size_t argc) {
     JsvmOpResult out = { NULL, NULL };
-    if (!ctx || !ctx->env || !ctor) return out;
+    if (!ctx || !ctx->env) return out;
+    if (argc > 0 && !args) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jctor = NULL;
@@ -2792,7 +2871,7 @@ JsvmOpResult jsvm_construct(JsvmContext *ctx, JsvmValue ctor, const JsvmValue *a
 
 JsvmBoolOpResult jsvm_has_in(JsvmContext *ctx, JsvmValue obj, const char *key) {
     JsvmBoolOpResult out = { false, NULL };
-    if (!ctx || !ctx->env || !obj || !key) return out;
+    if (!ctx || !ctx->env || !key) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL;
@@ -2810,7 +2889,7 @@ JsvmBoolOpResult jsvm_has_in(JsvmContext *ctx, JsvmValue obj, const char *key) {
 
 JsvmBoolOpResult jsvm_delete_property(JsvmContext *ctx, JsvmValue obj, const char *key) {
     JsvmBoolOpResult out = { false, NULL };
-    if (!ctx || !ctx->env || !obj || !key) return out;
+    if (!ctx || !ctx->env || !key) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL, jk = NULL;
@@ -2828,7 +2907,7 @@ JsvmBoolOpResult jsvm_delete_property(JsvmContext *ctx, JsvmValue obj, const cha
 
 JsvmOpResult jsvm_own_keys(JsvmContext *ctx, JsvmValue obj) {
     JsvmOpResult out = { NULL, NULL };
-    if (!ctx || !ctx->env || !obj) return out;
+    if (!ctx || !ctx->env) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
     JSVM_Value jo = NULL;

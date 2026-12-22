@@ -886,7 +886,11 @@ fn suspendBackend(instance_id: i32) void {
             @import("../backend.zig").ActiveEngineModule.lifecycle.suspendJsOwner(ctx);
         },
         .jsc => {},
-        .escargot, .hermes, .jsvm => {},
+        .escargot, .hermes => {},
+        .jsvm => {
+            const ctx = engine.getContext(instance_id) orelse return;
+            @import("../backend/jsvm/lifecycle.zig").suspendJsOwner(ctx);
+        },
     }
 }
 
@@ -897,7 +901,11 @@ fn resumeBackend(instance_id: i32) void {
             @import("../backend.zig").ActiveEngineModule.lifecycle.resumeJsOwner(ctx);
         },
         .jsc => {},
-        .escargot, .hermes, .jsvm => {},
+        .escargot, .hermes => {},
+        .jsvm => {
+            const ctx = engine.getContext(instance_id) orelse return;
+            @import("../backend/jsvm/lifecycle.zig").resumeJsOwner(ctx);
+        },
     }
 }
 

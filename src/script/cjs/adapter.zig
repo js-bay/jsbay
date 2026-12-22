@@ -235,9 +235,14 @@ fn compileWrapper(
         },
         .escargot, .hermes, .jsvm => {
             const r = ActiveEngine.evalValue(ctx, source, filename);
-            if (r.err_text) |e| {
-                std.heap.c_allocator.free(e);
-                if (r.exception) |ex| ActiveEngine.freeValue(ctx, ex);
+            defer if (r.err_text) |e| std.heap.c_allocator.free(e);
+            if (r.exception) |ex| {
+                ActiveEngine.freeValue(ctx, ex);
+                if (r.value) |v| ActiveEngine.freeValue(ctx, v);
+                return error.Compile;
+            }
+            if (r.err_text != null) {
+                if (r.value) |v| ActiveEngine.freeValue(ctx, v);
                 return error.Compile;
             }
             return r.value orelse return error.Compile;
