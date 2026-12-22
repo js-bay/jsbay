@@ -968,8 +968,18 @@ void invokeNativeCallback(
     V8Value *args_ptr = args_buf.data;
     for (int i = 0; i < argc; ++i) {
         args_ptr[i] = borrowLocal(c, info[i]);
+        if (!args_ptr[i]) {
+            for (int j = 0; j < i; ++j) releaseBorrowedValue(c, args_ptr[j]);
+            isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+            return;
+        }
     }
     V8Value this_wrapped = borrowLocal(c, info.This());
+    if (!this_wrapped) {
+        for (int i = 0; i < argc; ++i) releaseBorrowedValue(c, args_ptr[i]);
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return;
+    }
 
     const bool outer_has_throw = c->has_pending_throw;
     v8::Global<v8::Value> outer_throw_val;
@@ -2787,9 +2797,10 @@ extern "C" char *v8_map_to_json(JsbayV8Context *c, V8Value map) {
         v8::Local<v8::Array> pair = v8::Array::New(isolate, 2);
         v8::Local<v8::Value> k, val;
         if (!flat->Get(ctx, i * 2).ToLocal(&k) || !flat->Get(ctx, i * 2 + 1).ToLocal(&val)) return nullptr;
-        (void)pair->Set(ctx, 0, k);
-        (void)pair->Set(ctx, 1, val);
-        (void)outer->Set(ctx, i, pair);
+        bool ok = false;
+        if (!pair->CreateDataProperty(ctx, 0, k).To(&ok) || !ok) return nullptr;
+        if (!pair->CreateDataProperty(ctx, 1, val).To(&ok) || !ok) return nullptr;
+        if (!outer->CreateDataProperty(ctx, i, pair).To(&ok) || !ok) return nullptr;
     }
     v8::Local<v8::Value> args[1] = {outer};
     v8::TryCatch tc(isolate);

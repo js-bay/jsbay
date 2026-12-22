@@ -2,6 +2,7 @@
 const std = @import("std");
 const types = @import("../../types.zig");
 const console_tap = @import("../../inspector/console_tap.zig");
+const instance_map = @import("../../runtime/instance_map.zig");
 const console_format = @import("../console_format.zig");
 const console_log = @import("../console_log.zig");
 const c_api = @import("c_api.zig");
@@ -10,41 +11,49 @@ const value_mod = @import("value.zig");
 const Context = value_mod.Context;
 const Value = value_mod.Value;
 
-fn appendPart(buf: *std.ArrayList(u8), part: []const u8) void {
-    buf.ensureUnusedCapacity(c_api.c_mem, part.len) catch return;
+fn appendPart(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), part: []const u8) !void {
+    try buf.ensureUnusedCapacity(alloc, part.len);
     buf.appendSliceAssumeCapacity(part);
 }
 
 fn instanceIdFromCtx(ctx: Context) i32 {
-    const p = c_api.v8_context_get_opaque(ctx) orelse return 0;
-    return @bitCast(@as(u32, @truncate(@intFromPtr(p))));
+    if (c_api.v8_context_get_opaque(ctx)) |p| {
+        return @bitCast(@as(u32, @truncate(@intFromPtr(p))));
+    }
+    return instance_map.findByContextAddr(@intFromPtr(ctx)) orelse 0;
+}
+
+fn instanceAllocator(id: i32) std.mem.Allocator {
+    if (instance_map.getInstance(id)) |inst| return inst.allocator;
+    return c_api.c_mem;
 }
 
 fn consoleImpl(ctx: ?*c_api.Context, args: ?[*]const Value, argc: usize, level: types.LogLevel) Value {
     const c = ctx orelse return null;
+    const id = instanceIdFromCtx(c);
+    const alloc = instanceAllocator(id);
     var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(c_api.c_mem);
+    defer buf.deinit(alloc);
 
     var i: usize = 0;
     while (i < argc) : (i += 1) {
-        if (i > 0) appendPart(&buf, " ");
+        if (i > 0) appendPart(alloc, &buf, " ") catch return value_mod.undefinedValue();
         const val = args.?[i];
         if (c_api.v8_is_object(val) and !c_api.v8_is_string(val)) {
-            if (value_mod.jsonStringifyVal(c, val)) |s| {
-                defer c_api.c_mem.free(@constCast(s));
-                appendPart(&buf, s);
+            if (c_api.v8_json_stringify(c, val)) |p| {
+                defer std.c.free(p);
+                appendPart(alloc, &buf, std.mem.span(p)) catch return value_mod.undefinedValue();
             } else {
-                appendPart(&buf, "[object Object]");
+                appendPart(alloc, &buf, "[object Object]") catch return value_mod.undefinedValue();
             }
-        } else if (value_mod.valueToStringAlloc(c_api.c_mem, c, val)) |s| {
-            defer c_api.c_mem.free(s);
-            appendPart(&buf, s);
+        } else if (value_mod.valueToStringAlloc(alloc, c, val)) |s| {
+            defer alloc.free(s);
+            appendPart(alloc, &buf, s) catch return value_mod.undefinedValue();
         }
     }
 
-    const id = instanceIdFromCtx(c);
-    const c_msg = console_format.finishMessage(c_api.c_mem, &buf) catch return null;
-    defer c_api.c_mem.free(c_msg);
+    const c_msg = console_format.finishMessage(alloc, &buf) catch return value_mod.undefinedValue();
+    defer alloc.free(c_msg);
 
     console_log.deliver(id, level, c_msg.ptr);
     console_tap.fire(id, level, c_msg.ptr);

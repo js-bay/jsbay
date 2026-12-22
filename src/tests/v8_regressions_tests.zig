@@ -645,3 +645,74 @@ test "v8 regression: host object enumeration ignores Array.prototype setters" {
         "0,foo|0,foo",
     );
 }
+
+test "v8 regression: NativeArgs.mapToJson ignores Array.prototype setters" {
+    const value_mod = @import("../value/root.zig");
+    const Handler = struct {
+        fn stringifyMap(_: i32, args: value_mod.NativeArgs) value_mod.NativeResult {
+            const json = args.mapToJson(0) orelse return .{ .err = std.heap.c_allocator.dupe(u8, "mapToJson failed") catch "" };
+            return .{ .string = json };
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    value_mod.registerFunction(id, null, "mapToJsonHost", &Handler.stringifyMap);
+    try helpers.expectEvalEquals(
+        id,
+        "(() => { Object.defineProperty(Array.prototype, 0, { configurable: true, set() { throw new Error('setter-fired'); } }); try { return mapToJsonHost(new Map([['a', 1], ['b', 2]])); } finally { delete Array.prototype[0]; } })()",
+        "[[\"a\",1],[\"b\",2]]",
+    );
+}
+
+test "v8 regression: console formatting routes scratch storage through the instance allocator" {
+    const Counting = struct {
+        allocs: usize = 0,
+        child: std.mem.Allocator,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var counting = Counting{ .child = std.testing.allocator };
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = counting.allocator() }));
+    defer engine.destroy(id);
+
+    try helpers.evalOk(id, "1 + 1");
+    const before_console = counting.allocs;
+    try helpers.evalOk(id, "console.log('console-alloc-probe', { nested: 123 }, 'extra-part-padding-0123456789');");
+    try testing.expect(counting.allocs > before_console);
+}
