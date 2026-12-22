@@ -389,6 +389,44 @@ comptime {
                 c_api.test_only.freeCString(result);
                 c_api.test_only.freeCString(err);
             }
+
+            test "native CDP pause wakes cleanly when execution deadline expires" {
+                if (comptime backend.active_backend != .v8) return;
+                const c_api = @import("../c_api.zig");
+                const engine_thread = @import("../runtime/engine_thread.zig");
+                const runtime_control = @import("../runtime/runtime_control.zig");
+
+                const id = helpers.nextInstanceId();
+                try std.testing.expect(engine.create(id, .{}));
+                defer engine.destroy(id);
+
+                var host = Host{ .stop_marker = "", .auto_resume_loop = false };
+                var transport = inspector.Transport{ .ctx = &host, .vtable = &Host.vtable };
+                const handle = try inspector.startWithTransport(id, &transport, .{});
+                defer inspector.stop(handle);
+
+                host.emit(.session_opened, "");
+                host.emit(.message, "{\"id\":1,\"method\":\"Debugger.enable\"}");
+                for (0..32) |_| engine.runEventLoopOnce(id);
+
+                try std.testing.expect(runtime_control.setExecutionTimeLimit(id, 50));
+                defer _ = runtime_control.setExecutionTimeLimit(id, 0);
+
+                try std.testing.expect(engine_thread.threadStart(id));
+                defer engine_thread.threadStop(id);
+                const job = engine_thread.postScript(id, "debugger;", "pause-deadline.js");
+                try std.testing.expect(job != 0);
+
+                var result: ?[*:0]u8 = null;
+                var err: ?[*:0]u8 = null;
+                try std.testing.expectEqual(engine_thread.status_exception, engine_thread.waitJob(id, job, 5_000, &result, &err));
+                defer {
+                    c_api.test_only.freeCString(result);
+                    c_api.test_only.freeCString(err);
+                }
+                try std.testing.expect(host.paused_seen.load(.seq_cst));
+                try std.testing.expect(err != null);
+            }
         };
     }
 }

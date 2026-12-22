@@ -286,6 +286,11 @@ using PropSetterTraits = CallbackTraits<decltype(v8::NamedPropertyHandlerConfigu
 using PropSetterRet = typename PropSetterTraits::Ret;
 using PropSetterInfo = typename PropSetterTraits::LastInfo;
 using PropHandlerData = decltype(v8::NamedPropertyHandlerConfiguration::data);
+using IndexedGetterRet = typename CallbackTraits<decltype(v8::IndexedPropertyHandlerConfiguration::getter)>::Ret;
+using IndexedSetterTraits = CallbackTraits<decltype(v8::IndexedPropertyHandlerConfiguration::setter)>;
+using IndexedSetterRet = typename IndexedSetterTraits::Ret;
+using IndexedSetterInfo = typename IndexedSetterTraits::LastInfo;
+using IndexedHandlerData = decltype(v8::IndexedPropertyHandlerConfiguration::data);
 
 template <typename InspectorPtr, typename ChannelPtr, typename StringViewT>
 inline auto connectInspector(InspectorPtr insp, int group_id, ChannelPtr channel, const StringViewT &state) {

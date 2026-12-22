@@ -551,3 +551,63 @@ test "v8 regression: callFunction with more than eight arguments forwards all ar
     defer std.heap.c_allocator.free(s);
     try testing.expectEqualStrings("10:1:10", s);
 }
+
+test "v8 regression: host object indexed property traps forward canonical indices and keys" {
+    const host_object = @import("../value/host_object.zig");
+    const State = struct {
+        slot0: f64 = 17,
+        foo: f64 = 5,
+        const keys = [_][]const u8{ "foo", "0" };
+
+        fn get(_: i32, ud: ?*anyopaque, name: []const u8, out: *host_value.HostValue) ?[*:0]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            if (std.mem.eql(u8, name, "0")) {
+                out.* = .{ .tag = host_value.tag_number, .reserved = 0, .number = self.slot0, .ptr = null, .len = 0 };
+            } else if (std.mem.eql(u8, name, "foo")) {
+                out.* = .{ .tag = host_value.tag_number, .reserved = 0, .number = self.foo, .ptr = null, .len = 0 };
+            } else {
+                host_value.clear(out);
+            }
+            return null;
+        }
+
+        fn set(_: i32, ud: ?*anyopaque, name: []const u8, val: host_value.HostValue) ?[*:0]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            if (val.tag != host_value.tag_number) return "expected number";
+            if (std.mem.eql(u8, name, "0")) {
+                self.slot0 = val.number;
+            } else if (std.mem.eql(u8, name, "foo")) {
+                self.foo = val.number;
+            } else {
+                return "unknown key";
+            }
+            return null;
+        }
+
+        fn names(_: i32, _: ?*anyopaque, out_names: *[]const []const u8) void {
+            out_names.* = &keys;
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    var state = State{};
+    const ho = host_object.create(id, &state, .{
+        .get = &State.get,
+        .set = &State.set,
+        .get_property_names = &State.names,
+    }) orelse return error.CreateHostObjectFailed;
+    const global = ActiveEngine.getGlobalObject(ctx);
+    defer ActiveEngine.freeValue(ctx, global);
+    ActiveEngine.setPropertyStr(ctx, global, "ho", ho);
+
+    try helpers.expectEvalEquals(
+        id,
+        "(() => { const a = ho[0]; const b = ho['0']; const has0 = (0 in ho) && ('0' in ho); ho[0] = 42; const keys = Object.keys(ho).join(','); return `${a}:${b}:${has0}:${ho['0']}:${ho.foo}:${keys}`; })()",
+        "17:17:true:42:5:0,foo",
+    );
+    try testing.expectEqual(@as(f64, 42), state.slot0);
+}
