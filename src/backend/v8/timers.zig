@@ -73,9 +73,10 @@ fn jsClearTimer(ctx: ?*c_api.Context, _: Value, args: ?[*]const Value, argc: usi
 fn jsReportUncaughtMicrotask(ctx: ?*c_api.Context, _: Value, args: ?[*]const Value, argc: usize, _: ?*anyopaque) callconv(.c) Value {
     const c = ctx orelse return null;
     if (argc > 0 and args != null) {
-        if (value_mod.valueToStringAlloc(c_api.c_mem, c, args.?[0])) |message| {
-            defer c_api.c_mem.free(message);
-            @import("../../inspector/root.zig").exceptions.reportUncaught(instanceIdFromCtx(c), message, "");
+        const alloc = c_api.contextAllocator(c);
+        if (value_mod.valueToStringAlloc(alloc, c, args.?[0])) |message| {
+            defer alloc.free(message);
+            @import("../../inspector/root.zig").exceptions.reportUncaught(c_api.contextInstanceId(c), message, "");
         }
     }
     return value_mod.undefinedValue();

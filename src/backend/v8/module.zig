@@ -53,17 +53,11 @@ pub fn uninstallModuleLoader(ctx: Context) void {
     v8_uninstall_module_loader(ctx);
 }
 
-const err_oom_sentinel = std.math.maxInt(usize);
-
 fn toEvalResult(r: V8EvalResult, fallback_err: []const u8) types.EvalResult {
     if (r.err != null) {
-        if (r.err_len == err_oom_sentinel) {
-            if (r.result) |p| std.c.free(p);
-            return .{ .result = null, .err = "Out of memory", .err_is_heap = false };
-        }
-        const err = c_api.takeMallocSlice(r.err, r.err_len) orelse fallback_err;
         if (r.result) |p| std.c.free(p);
-        return .{ .result = null, .err = err, .err_is_heap = err.len > 0 };
+        const decoded = c_api.decodeEvalError(r.err, r.err_len, fallback_err);
+        return .{ .result = null, .err = decoded.slice, .err_is_heap = decoded.is_heap };
     }
     return .{ .result = c_api.takeMallocSlice(r.result, r.result_len), .err = null };
 }
@@ -74,10 +68,11 @@ pub fn v8EvalModule(ctx: Context, source: []const u8, filename: []const u8) type
 }
 
 pub fn v8ImportModule(ctx: Context, specifier: []const u8) types.EvalResult {
-    const spec_z = c_api.c_mem.dupeSentinel(u8, specifier, 0) catch {
+    const alloc = c_api.contextAllocator(@ptrCast(ctx));
+    const spec_z = alloc.dupeSentinel(u8, specifier, 0) catch {
         return .{ .result = null, .err = "Failed to allocate specifier", .err_is_heap = false };
     };
-    defer c_api.c_mem.free(spec_z);
+    defer alloc.free(spec_z);
     const r = v8_import_module(ctx, spec_z.ptr);
     return toEvalResult(r, "module import failed");
 }

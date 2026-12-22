@@ -49,9 +49,9 @@ pub fn v8RunBytecode(ctx: Context, bytes: []const u8) types.EvalResult {
     var decode_failed: c_int = 0;
     const r = v8_run_bytecode_ex(ctx, if (bytes.len > 0) bytes.ptr else @as([*]const u8, @ptrFromInt(1)), bytes.len, &decode_failed);
     if (r.err != null) {
-        const err = c_api.takeMallocSlice(r.err, r.err_len) orelse "bytecode run failed";
         if (r.result) |p| std.c.free(p);
-        return .{ .result = null, .err = err, .err_is_heap = err.len > 0, .decode_failed = decode_failed != 0 };
+        const decoded = c_api.decodeEvalError(r.err, r.err_len, "bytecode run failed");
+        return .{ .result = null, .err = decoded.slice, .err_is_heap = decoded.is_heap, .decode_failed = decode_failed != 0 };
     }
     return .{ .result = c_api.takeMallocSlice(r.result, r.result_len), .err = null, .decode_failed = false };
 }

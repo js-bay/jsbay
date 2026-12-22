@@ -2,7 +2,6 @@
 const std = @import("std");
 const types = @import("../../types.zig");
 const console_tap = @import("../../inspector/console_tap.zig");
-const instance_map = @import("../../runtime/instance_map.zig");
 const console_format = @import("../console_format.zig");
 const console_log = @import("../console_log.zig");
 const c_api = @import("c_api.zig");
@@ -16,22 +15,10 @@ fn appendPart(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), part: []const u
     buf.appendSliceAssumeCapacity(part);
 }
 
-fn instanceIdFromCtx(ctx: Context) i32 {
-    if (c_api.v8_context_get_opaque(ctx)) |p| {
-        return @bitCast(@as(u32, @truncate(@intFromPtr(p))));
-    }
-    return instance_map.findByContextAddr(@intFromPtr(ctx)) orelse 0;
-}
-
-fn instanceAllocator(id: i32) std.mem.Allocator {
-    if (instance_map.getInstance(id)) |inst| return inst.allocator;
-    return c_api.c_mem;
-}
-
 fn consoleImpl(ctx: ?*c_api.Context, args: ?[*]const Value, argc: usize, level: types.LogLevel) Value {
     const c = ctx orelse return null;
-    const id = instanceIdFromCtx(c);
-    const alloc = instanceAllocator(id);
+    const id = c_api.contextInstanceId(c);
+    const alloc = c_api.contextAllocator(c);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
 

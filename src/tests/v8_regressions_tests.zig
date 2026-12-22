@@ -777,3 +777,33 @@ test "v8 regression: BigInt overflow returns null instead of truncating" {
         "[true,true,true,true,true,true,true]",
     );
 }
+
+test "v8 regression: importModule uses instance allocator for specifier scratch storage" {
+    const ModLoader = struct {
+        fn resolve(_: ?*anyopaque, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) ?[*:0]u8 {
+            return null;
+        }
+        fn load(_: ?*anyopaque, canonical: [*:0]const u8, out: *types.ModuleLoadResult) callconv(.c) bool {
+            if (!std.mem.eql(u8, std.mem.span(canonical), "mod-entry-spec")) return false;
+            const src = "globalThis.__imp_ok = 88;";
+            out.* = .{ .source = src.ptr, .source_len = src.len };
+            return true;
+        }
+    };
+    const vtable: types.ModuleLoaderVTable = .{
+        .resolve = ModLoader.resolve,
+        .load = ModLoader.load,
+    };
+    const loader = types.ModuleLoader{ .vtable = &vtable, .user_data = null };
+    var counting = CountingAllocator{ .child = std.testing.allocator };
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = counting.allocator(), .module_loader = &loader }));
+    defer engine.destroy(id);
+
+    const before_imp = counting.allocs;
+    const imp = engine.importModule(id, "mod-entry-spec");
+    defer helpers.freeEvalResult(imp);
+    try testing.expect(imp.err == null);
+    try testing.expect(counting.allocs > before_imp);
+    try helpers.expectEvalEquals(id, "globalThis.__imp_ok", "88");
+}

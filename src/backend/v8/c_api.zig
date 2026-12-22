@@ -291,3 +291,29 @@ pub fn takeMallocSlice(ptr: ?[*]u8, len: usize) ?[]u8 {
     }
     return p[0..len];
 }
+
+pub const err_oom_sentinel = std.math.maxInt(usize);
+
+/// Decode an error slice returned alongside `V8EvalResult`, treating `err_oom_sentinel` as static non-heap storage.
+pub fn decodeEvalError(err_ptr: ?[*]u8, err_len: usize, fallback: []const u8) struct { slice: []const u8, is_heap: bool } {
+    if (err_ptr != null and err_len == err_oom_sentinel) {
+        return .{ .slice = "Out of memory", .is_heap = false };
+    }
+    const err = takeMallocSlice(err_ptr, err_len) orelse fallback;
+    return .{ .slice = err, .is_heap = err.len > 0 };
+}
+
+pub fn contextInstanceId(ctx: ?*Context) i32 {
+    const c = ctx orelse return 0;
+    if (v8_context_get_opaque(c)) |p| {
+        return @bitCast(@as(u32, @truncate(@intFromPtr(p))));
+    }
+    return @import("../../runtime/instance_map.zig").findByContextAddr(@intFromPtr(c)) orelse 0;
+}
+
+pub fn contextAllocator(ctx: ?*Context) std.mem.Allocator {
+    const c = ctx orelse return c_mem;
+    const instance_id = contextInstanceId(c);
+    if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst| return inst.allocator;
+    return c_mem;
+}
