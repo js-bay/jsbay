@@ -1356,7 +1356,7 @@ test "c_api: get_memory_usage and run_gc are owner-thread observability hooks" {
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => try testing.expect(usage.obj_count > 0 or usage.malloc_size > 0),
         .jsc => {},
-        .escargot, .hermes, .v8 => {},
+        .escargot, .hermes, .jsvm, .v8 => {},
     }
 }
 
@@ -1393,6 +1393,7 @@ test "c_api: library_backend and capabilities match compile-time backend" {
         .jsc => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.jsc)), tag),
         .escargot => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.escargot)), tag),
         .hermes => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.hermes)), tag),
+        .jsvm => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.jsvm)), tag),
         .v8 => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.v8)), tag),
     }
 
@@ -1406,8 +1407,8 @@ test "c_api: library_backend and capabilities match compile-time backend" {
     try std.testing.expectEqual(backend.libraryCapabilityFlags(), caps.flags);
 
     const F = c_api.CapabilityFlags;
-    // Interrupt/deadline exist for QJS/JSC/V8 mid-script cancel; Escargot/Hermes refuse requestInterrupt so the bit stays clear.
-    if (backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) {
+    // Interrupt/deadline exist for QJS/JSC/V8 mid-script cancel; Escargot/Hermes/JSVM refuse requestInterrupt so the bit stays clear.
+    if (backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         try std.testing.expect((caps.flags & F.interrupt_deadline) == 0);
     } else {
         try std.testing.expect((caps.flags & F.interrupt_deadline) != 0);
@@ -1424,12 +1425,12 @@ test "c_api: library_backend and capabilities match compile-time backend" {
         try std.testing.expect((caps.flags & F.safari_web_inspector) == 0);
     } else {
         try std.testing.expect((caps.flags & F.heap_stack_limit) == 0);
-        try std.testing.expect((caps.flags & F.heap_usage_snapshot) == 0);
+        try std.testing.expectEqual(backend.active_backend == .jsvm, (caps.flags & F.heap_usage_snapshot) != 0);
         try std.testing.expect((caps.flags & F.explicit_bytecode) == 0);
         try std.testing.expect((caps.flags & F.persistent_bytecode_cache) == 0);
         try std.testing.expectEqual(backend.active_backend == .jsc, (caps.flags & F.safari_web_inspector) != 0);
     }
-    if (backend.active_backend != .jsc and @import("build_options").inspector) {
+    if (backend.active_backend != .jsc and backend.active_backend != .jsvm and @import("build_options").inspector) {
         try std.testing.expect((caps.flags & F.cdp_source_debugger) != 0);
     } else {
         try std.testing.expect((caps.flags & F.cdp_source_debugger) == 0);

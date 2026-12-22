@@ -41,6 +41,11 @@ pub fn runGc(instance_id: i32) bool {
                     @import("../backend/hermes.zig").HermesBackend.runGc(m.runtime);
                 }
             },
+            .jsvm => {
+                if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                    @import("../backend/jsvm.zig").JsvmBackend.runGc(m.runtime);
+                }
+            },
             .v8 => {
                 if (comptime backend.isV8Backend(backend.active_backend)) {
                     @import("../backend/v8.zig").V8Backend.runGc(m.runtime);
@@ -66,7 +71,7 @@ pub fn setMemoryLimit(instance_id: i32, bytes: u64) bool {
                 qjs_mod.qjsSetMemoryLimit(m.runtime, @intCast(bytes));
                 return true;
             },
-            .jsc, .escargot, .hermes, .v8 => return false,
+            .jsc, .escargot, .hermes, .jsvm, .v8 => return false,
         },
         .packed_alt => |a| {
             if (!backend.isQuickJsApiBackend(a.tag)) return false;
@@ -152,6 +157,11 @@ pub fn noteIdle(instance_id: i32) bool {
             .hermes => {
                 if (comptime backend.isHermesBackend(backend.active_backend)) {
                     @import("../backend/hermes.zig").HermesBackend.runGc(m.runtime);
+                }
+            },
+            .jsvm => {
+                if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                    @import("../backend/jsvm.zig").JsvmBackend.runGc(m.runtime);
                 }
             },
             .v8 => {
@@ -247,6 +257,17 @@ pub fn getMemoryUsage(instance_id: i32) ?MemoryUsage {
                         .malloc_size = hermes.hermes_runtime_allocated_bytes(m.runtime),
                         .memory_used_size = hermes.hermes_runtime_heap_size(m.runtime),
                     };
+                }
+                return .{};
+            },
+            .jsvm => {
+                if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                    if (@import("../backend/jsvm.zig").JsvmBackend.heapStats(m.runtime)) |st| {
+                        return .{
+                            .malloc_size = st.total,
+                            .memory_used_size = st.used,
+                        };
+                    }
                 }
                 return .{};
             },

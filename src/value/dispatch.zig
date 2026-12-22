@@ -50,7 +50,7 @@ pub fn newTypedArrayFromBytes(ctx: ActiveEngine.Context, kind: TypedArrayKind, b
             defer ActiveEngine.freeValue(ctx, ab);
             return ActiveEngine.newTypedArrayFromBufferVal(ctx, code, ab);
         },
-        .escargot, .hermes, .v8 => {
+        .escargot, .hermes, .jsvm, .v8 => {
             // Bridge kind codes: 0=Int8 1=Uint8 2=Uint8C 3=Int16 4=Uint16 5=Int32 6=Uint32 7=Float32 8=Float64 9=BigInt64 10=BigUint64
             const code: c_int = switch (kind) {
                 .int8 => 0,
@@ -275,7 +275,7 @@ pub fn strictEquals(instance_id: i32, a: ActiveEngine.Value, b: ActiveEngine.Val
             const ctx_ref: jsc_mod.jsc.JSContextRef = @ptrCast(ctx);
             return @import("../backend/jsc/weak.zig").jsbay_qjsStrictEqual(ctx_ref, a, b);
         },
-        .escargot, .hermes, .v8 => ActiveEngine.strictEqual(ctx, a, b),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.strictEqual(ctx, a, b),
     };
 }
 
@@ -289,7 +289,7 @@ pub fn isConstructor(instance_id: i32, v: ActiveEngine.Value) bool {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.value.isConstructor(ctx, v),
         .jsc => @import("../backend/jsc/value.zig").isConstructor(ctx, v),
-        .escargot, .hermes, .v8 => ActiveEngine.isConstructor(ctx, v),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.isConstructor(ctx, v),
     };
 }
 
@@ -299,7 +299,7 @@ pub fn newArray(instance_id: i32, len: u32) ?ActiveEngine.Value {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.value.newArray(ctx, len),
         .jsc => @import("../backend/jsc/value.zig").newArray(ctx, len),
-        .escargot, .hermes, .v8 => ActiveEngine.newArray(ctx, len),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.newArray(ctx, len),
     };
 }
 
@@ -309,7 +309,7 @@ pub fn arrayGet(instance_id: i32, arr: ActiveEngine.Value, index: u32) ?ActiveEn
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.value.arrayGet(ctx, arr, index),
         .jsc => @import("../backend/jsc/value.zig").arrayGet(ctx, arr, index),
-        .escargot, .hermes, .v8 => ActiveEngine.getIndexKeepUndefined(ctx, arr, index),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.getIndexKeepUndefined(ctx, arr, index),
     };
 }
 
@@ -319,7 +319,7 @@ pub fn arraySet(instance_id: i32, arr: ActiveEngine.Value, index: u32, val: Acti
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.value.arraySet(ctx, arr, index, val),
         .jsc => @import("../backend/jsc/value.zig").arraySet(ctx, arr, index, val),
-        .escargot, .hermes, .v8 => ActiveEngine.setIndex(ctx, arr, index, val),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.setIndex(ctx, arr, index, val),
     };
 }
 
@@ -335,7 +335,7 @@ pub fn arrayClear(instance_id: i32, arr: ActiveEngine.Value) bool {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.value.arrayClear(ctx, arr),
         .jsc => @import("../backend/jsc/value.zig").arrayClear(ctx, arr),
-        .escargot, .hermes, .v8 => ActiveEngine.setLength(ctx, arr, 0),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.setLength(ctx, arr, 0),
     };
 }
 
@@ -351,6 +351,6 @@ pub fn defineDataProperty(
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.value.defineDataProperty(ctx, obj, key, val, writable),
         .jsc => @import("../backend/jsc/value.zig").defineDataProperty(ctx, obj, key, val, writable),
-        .escargot, .hermes, .v8 => ActiveEngine.defineDataProperty(ctx, obj, key, val, writable),
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.defineDataProperty(ctx, obj, key, val, writable),
     };
 }

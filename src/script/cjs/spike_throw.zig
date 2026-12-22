@@ -17,6 +17,10 @@ pub fn throwSpikeException(ctx: ActiveEngine.Context, exception: *OwnedValue) bo
     if (comptime backend.active_backend == .v8) {
         const api = @import("../../backend/v8/c_api.zig");
         if (!api.v8_take_throw_value(ctx, exception.borrow())) return false;
+    }
+    if (comptime backend.active_backend == .jsvm) {
+        const api = @import("../../backend/jsvm/c_api.zig");
+        if (!api.jsvm_take_throw_value(ctx, exception.borrow())) return false;
         _ = exception.release();
         return true;
     }
@@ -28,6 +32,8 @@ pub fn throwSpikeTransferFailure(ctx: ActiveEngine.Context) void {
         @import("../../backend/hermes/c_api.zig").hermes_throw_static(ctx, "require: failed to transfer module exception");
     } else if (comptime backend.active_backend == .v8) {
         @import("../../backend/v8/c_api.zig").v8_throw_static(ctx, "require: failed to transfer module exception");
+    } else if (comptime backend.active_backend == .jsvm) {
+        @import("../../backend/jsvm/c_api.zig").jsvm_throw_static(ctx, "require: failed to transfer module exception");
     } else {
         _ = ActiveEngine.throwError(ctx, "require: failed to transfer module exception");
     }

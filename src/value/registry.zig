@@ -75,11 +75,12 @@ fn BackendWrapper(comptime handler: NativeHandler) type {
         .jsc => JscWrapper(handler),
         .escargot => SpikeWrapper(handler, .escargot),
         .hermes => SpikeWrapper(handler, .hermes),
+        .jsvm => SpikeWrapper(handler, .jsvm),
         .v8 => SpikeWrapper(handler, .v8),
     };
 }
 
-fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot, hermes, v8 }) type {
+fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot, hermes, jsvm, v8 }) type {
     const c_api = backend.ActiveEngineModule.c_api_mod;
     return struct {
         fn callback(ctx: ?*c_api.Context, this_val: c_api.Value, args_ptr: ?[*]const c_api.Value, argc: usize, _: ?*anyopaque) callconv(.c) c_api.Value {
@@ -99,6 +100,7 @@ fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot
             return switch (which) {
                 .escargot => c_api.escargot_null(),
                 .hermes => c_api.hermes_null(),
+                .jsvm => c_api.jsvm_null(),
                 .v8 => c_api.v8_null(),
             };
         }
@@ -107,6 +109,7 @@ fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot
             return switch (which) {
                 .escargot => c_api.escargot_undefined(),
                 .hermes => c_api.hermes_undefined(),
+                .jsvm => c_api.jsvm_undefined(),
                 .v8 => c_api.v8_undefined(),
             };
         }
@@ -118,27 +121,33 @@ fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot
                 .boolean => |v| return switch (which) {
                     .escargot => c_api.escargot_new_bool(v),
                     .hermes => c_api.hermes_new_bool(ctx, v),
+                    .jsvm => c_api.jsvm_new_bool(ctx, v),
                     .v8 => c_api.v8_new_bool(ctx, v),
                 },
                 .number => |v| return switch (which) {
                     .escargot => c_api.escargot_new_float64(v),
                     .hermes => c_api.hermes_new_float64(ctx, v),
+                    .jsvm => c_api.jsvm_new_float64(ctx, v),
                     .v8 => c_api.v8_new_float64(ctx, v),
                 },
                 .string => |s| {
                     defer std.heap.c_allocator.free(@constCast(s));
+                    const ptr: [*]const u8 = if (s.len > 0) s.ptr else @as([*]const u8, @ptrCast(""));
                     return switch (which) {
                         .escargot => c_api.escargot_new_string(ctx, s.ptr, s.len),
                         .hermes => c_api.hermes_new_string(ctx, s.ptr, s.len),
-                        .v8 => c_api.v8_new_string(ctx, s.ptr, s.len),
+                        .jsvm => c_api.jsvm_new_string(ctx, ptr, s.len),
+                        .v8 => c_api.v8_new_string(ctx, ptr, s.len),
                     };
                 },
                 .json => |s| {
                     defer std.heap.c_allocator.free(@constCast(s));
+                    const ptr: [*]const u8 = if (s.len > 0) s.ptr else @as([*]const u8, @ptrCast(""));
                     const parsed = switch (which) {
                         .escargot => c_api.escargot_json_parse(ctx, s.ptr, s.len),
                         .hermes => c_api.hermes_json_parse(ctx, s.ptr, s.len),
-                        .v8 => c_api.v8_json_parse(ctx, s.ptr, s.len),
+                        .jsvm => c_api.jsvm_json_parse(ctx, ptr, s.len),
+                        .v8 => c_api.v8_json_parse(ctx, ptr, s.len),
                     };
                     return parsed orelse nullVal();
                 },
@@ -151,6 +160,7 @@ fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot
                     switch (which) {
                         .escargot => c_api.escargot_throw(ctx, @ptrCast(&buf)),
                         .hermes => c_api.hermes_throw(ctx, @ptrCast(&buf)),
+                        .jsvm => c_api.jsvm_throw(ctx, @ptrCast(&buf)),
                         .v8 => c_api.v8_throw(ctx, @ptrCast(&buf)),
                     }
                     return null;

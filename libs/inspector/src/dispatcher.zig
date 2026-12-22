@@ -278,7 +278,7 @@ pub fn Module(comptime Host: type) type {
             const domains = switch (backend.active_backend) {
                 .quickjs_ng => if (build_options.heap_snapshot) &protocol_domains.quickjs_ng else &protocol_domains.quickjs_ng_no_heap,
                 .quickjs => if (build_options.heap_snapshot) &protocol_domains.quickjs else &protocol_domains.quickjs_no_heap,
-                .jsc => &protocol_domains.jsc,
+                .jsc, .jsvm => &protocol_domains.jsc,
                 .hermes, .v8 => &protocol_domains.hermes,
                 .escargot => &protocol_domains.escargot,
             };

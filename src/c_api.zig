@@ -3946,7 +3946,7 @@ fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) 
         const buffers = switch (comptime backend.active_backend) {
             .quickjs => @import("backend/quickjs/buffers.zig"),
             .quickjs_ng => @import("backend/quickjs_ng/buffers.zig"),
-            .jsc, .escargot, .hermes, .v8 => unreachable,
+            .jsc, .escargot, .hermes, .jsvm, .v8 => unreachable,
         };
         const freer = struct {
             fn f(_: ?*anyopaque, bytes: [*]u8, len: usize) callconv(.c) void {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and stage a distributable Harmony SDK 12 HAR on a configured DevEco host.
-# Optional env: QUICKJS_BACKEND / JSBAY_BACKEND (quickjs|quickjs_ng, default quickjs) — selects the staged asset name suffix.
+# Optional env: QUICKJS_BACKEND / JSBAY_BACKEND (quickjs|quickjs_ng|jsvm, default quickjs) — selects the staged asset name suffix.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,9 +11,9 @@ harmony_toolchain_resolve
 : "${JSBAY_LIBRARY:?set JSBAY_LIBRARY to a matching aarch64-linux-ohos libjsbay.a}"
 backend=${QUICKJS_BACKEND:-${JSBAY_BACKEND:-quickjs}}
 case "$backend" in
-  quickjs_ng|quickjs) ;;
+  quickjs_ng|quickjs|jsvm) ;;
   *)
-    echo "QUICKJS_BACKEND must be quickjs or quickjs_ng (got: $backend)" >&2
+    echo "QUICKJS_BACKEND / JSBAY_BACKEND must be quickjs, quickjs_ng, or jsvm (got: $backend)" >&2
     exit 2
     ;;
 esac

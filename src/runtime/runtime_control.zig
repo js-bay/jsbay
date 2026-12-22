@@ -99,7 +99,7 @@ pub fn supportsMidScriptUserInterrupt() bool {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng, .v8 => true,
         .jsc => @import("../backend/jsc/polling_config.zig").supportsInterrupt(),
-        .escargot, .hermes => false,
+        .escargot, .hermes, .jsvm => false,
     };
 }
 
@@ -141,6 +141,7 @@ test "instance interrupt support follows the selected packed backend" {
     try std.testing.expect(supportsMidScriptUserInterruptForBackend(.jsc, true));
     try std.testing.expect(!supportsMidScriptUserInterruptForBackend(.escargot, true));
     try std.testing.expect(!supportsMidScriptUserInterruptForBackend(.hermes, true));
+    try std.testing.expect(!supportsMidScriptUserInterruptForBackend(.jsvm, true));
     try std.testing.expect(supportsMidScriptUserInterruptForBackend(.v8, true));
 }
 

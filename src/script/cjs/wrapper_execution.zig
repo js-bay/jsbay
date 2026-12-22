@@ -54,7 +54,7 @@ fn callWrapper(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []
         jsc.JSValueProtect(ctx_ref, result);
         return result;
     }
-    if (comptime backend.isSpikeBackend(backend.active_backend)) {
+    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         if (comptime backend.active_backend == .escargot) {
             const api = @import("../../backend/escargot/c_api.zig");
             const result = api.escargot_call_result(ctx, function, ActiveEngine.undefinedValue(), if (args.len == 0) null else args.ptr, args.len);
@@ -63,9 +63,13 @@ fn callWrapper(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []
             const api = @import("../../backend/v8/c_api.zig");
             const result = api.v8_call_result(ctx, function, ActiveEngine.undefinedValue(), if (args.len == 0) null else args.ptr, args.len);
             return consumeSpikeResult(ctx, result, exception_sink);
-        } else {
+        } else if (comptime backend.active_backend == .hermes) {
             const api = @import("../../backend/hermes/c_api.zig");
             const result = api.hermes_call_result(ctx, function, ActiveEngine.undefinedValue(), if (args.len == 0) null else args.ptr, args.len);
+            return consumeSpikeResult(ctx, result, exception_sink);
+        } else {
+            const api = @import("../../backend/jsvm/c_api.zig");
+            const result = api.jsvm_call_result(ctx, function, ActiveEngine.undefinedValue(), if (args.len == 0) null else args.ptr, args.len);
             return consumeSpikeResult(ctx, result, exception_sink);
         }
     }
@@ -147,7 +151,7 @@ pub fn readFinalExports(
         jsc.JSValueProtect(ctx_ref, val);
         return val;
     }
-    if (comptime backend.isSpikeBackend(backend.active_backend)) {
+    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
         const key: [:0]const u8 = "exports";
         if (comptime backend.active_backend == .escargot) {
             const result = @import("../../backend/escargot/c_api.zig").escargot_get_property_result(ctx, module_obj, key.ptr);
@@ -155,8 +159,11 @@ pub fn readFinalExports(
         } else if (comptime backend.active_backend == .v8) {
             const result = @import("../../backend/v8/c_api.zig").v8_get_property_result(ctx, module_obj, key.ptr);
             return consumeSpikeResult(ctx, result, exception_sink);
-        } else {
+        } else if (comptime backend.active_backend == .hermes) {
             const result = @import("../../backend/hermes/c_api.zig").hermes_get_property_result(ctx, module_obj, key.ptr);
+            return consumeSpikeResult(ctx, result, exception_sink);
+        } else {
+            const result = @import("../../backend/jsvm/c_api.zig").jsvm_get_property_result(ctx, module_obj, key.ptr);
             return consumeSpikeResult(ctx, result, exception_sink);
         }
     }

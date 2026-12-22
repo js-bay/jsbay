@@ -15,6 +15,7 @@ pub fn Module(comptime Host: type) type {
 
         // The native bridge copies these decoded fields inside the sink. No JSON allocation or borrowed slice crosses the callback's lifetime.
         fn parseMessage(json: [*]const u8, len: usize, sink: *const fn (?*anyopaque, *const MessageInfo) callconv(.c) void, target: ?*anyopaque) callconv(.c) bool {
+            if (comptime !enabled) return false;
             const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, json[0..len], .{}) catch return false;
             defer parsed.deinit();
             if (parsed.value != .object) return false;

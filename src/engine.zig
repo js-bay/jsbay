@@ -119,6 +119,9 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
             if (comptime backend.isV8Backend(backend.active_backend)) {
                 break :blk @import("backend/v8/lifecycle.zig").newRuntimeWithMaxHeap(config.max_heap_size);
             }
+            if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                break :blk @import("backend/jsvm/lifecycle.zig").newRuntimeWithMaxHeap(config.max_heap_size);
+            }
             break :blk ActiveEngine.newRuntime();
         } orelse return error.RuntimeInitFailed;
         errdefer ActiveEngine.freeRuntime(runtime);
@@ -153,6 +156,11 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
                 .v8 => {
                     if (comptime backend.isV8Backend(backend.active_backend)) {
                         @import("backend/v8.zig").installModuleLoader(ctx, ml);
+                    }
+                },
+                .jsvm => {
+                    if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                        @import("backend/jsvm.zig").installModuleLoader(ctx, ml);
                     }
                 },
             }
@@ -345,6 +353,12 @@ pub fn evalModule(instance_id: i32, source: []const u8, filename: []const u8) Ev
             }
             break :blk @import("backend/v8.zig").v8EvalModule(ptrs.ctx, source, filename);
         },
+        .jsvm => blk: {
+            if (comptime !backend.isJsvmBackend(backend.active_backend)) {
+                break :blk @as(EvalResult, .{ .result = null, .err = "ES modules not supported on this backend", .err_is_heap = false });
+            }
+            break :blk @import("backend/jsvm.zig").jsvmEvalModule(ptrs.ctx, source, filename);
+        },
     };
     @import("runtime/js_scheduler.zig").checkpointAfterExecution(&execution, ptrs.ctx);
     return result;
@@ -394,6 +408,12 @@ pub fn importModule(instance_id: i32, entry_specifier: []const u8) EvalResult {
                 return .{ .result = null, .err = "ES modules not supported on this backend", .err_is_heap = false };
             }
             return @import("backend/v8.zig").v8ImportModule(ptrs.ctx, entry_specifier);
+        },
+        .jsvm => {
+            if (comptime !backend.isJsvmBackend(backend.active_backend)) {
+                return .{ .result = null, .err = "ES modules not supported on this backend", .err_is_heap = false };
+            }
+            return @import("backend/jsvm.zig").jsvmImportModule(ptrs.ctx, entry_specifier);
         },
     }
 }
@@ -697,7 +717,7 @@ pub fn runGc(instance_id: i32) void {
                 jsc_mod.JSSynchronousEdenCollectForDebugging(@ptrCast(m.ctx));
                 jsc_mod.JSSynchronousGarbageCollectForDebugging(@ptrCast(m.ctx));
             },
-            .escargot, .hermes, .v8 => ActiveEngine.runGc(m.runtime),
+            .escargot, .hermes, .jsvm, .v8 => ActiveEngine.runGc(m.runtime),
         },
         .packed_alt => |a| @import("backend_dispatch.zig").runGcPacked(a.tag, .{
             .runtime_addr = a.runtime_addr,

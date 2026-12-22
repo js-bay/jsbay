@@ -279,7 +279,7 @@ fn installInterruptHandler(inst: *instance_map.EngineInstance, state: *Interrupt
                 const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
                 jsc_mod.jscInstallInterruptHandler(group, jsc_state);
             },
-            .escargot, .hermes, .v8 => {},
+            .escargot, .hermes, .jsvm, .v8 => {},
         },
         .packed_alt => |a| {
             // Dispatch by the instance backend so non-primary packs get interrupt/time-limit handlers too.
@@ -360,7 +360,7 @@ pub fn deinitForInstanceWithWaitObserver(
                     const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
                     jsc_mod.jscUninstallInterruptHandler(group);
                 },
-                .escargot, .hermes, .v8 => {},
+                .escargot, .hermes, .jsvm, .v8 => {},
             },
             .packed_alt => |a| {
                 inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
@@ -434,7 +434,7 @@ pub fn supportsMidScriptUserInterruptForBackend(tag: backend.BackendType, jsc_po
     return switch (tag) {
         .quickjs, .quickjs_ng, .v8 => true,
         .jsc => jsc_polling_enabled,
-        .escargot, .hermes => false,
+        .escargot, .hermes, .jsvm => false,
     };
 }
 
