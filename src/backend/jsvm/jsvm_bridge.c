@@ -1937,6 +1937,14 @@ JsvmValue jsvm_new_array_buffer_no_copy(JsvmContext *ctx, uint8_t *bytes, size_t
                         return NULL;
                     }
                     JsvmValue res = wrap(ctx, ab);
+                    if (!res) {
+                        /* Disarm box deleter and fire it once now so wrap failure releases host ownership immediately without double free on later GC. */
+                        box->deleter = NULL;
+                        clear_pending_js_exception(ctx);
+                        (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
+                        if (deleter) deleter(user_data);
+                        return NULL;
+                    }
                     (void)OH_JSVM_CloseHandleScope(ctx->env, hs);
                     return res;
                 }
@@ -2304,10 +2312,10 @@ void jsvm_throw(JsvmContext *ctx, const char *message) {
 }
 
 bool jsvm_take_throw_value(JsvmContext *ctx, JsvmValue exception) {
-    if (!ctx || !exception) return false;
+    if (!ctx) return false;
     clear_pending_throw_storage(ctx);
     ctx->has_pending_throw = true;
-    ctx->pending_throw_val = exception;
+    ctx->pending_throw_val = exception ? exception : JSVM_SENTINEL_UNDEF;
     return true;
 }
 
