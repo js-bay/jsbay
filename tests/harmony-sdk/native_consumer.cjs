@@ -140,10 +140,48 @@ function checkObjectOperations(engine) {
   })
 }
 
+const { mkdtempSync, rmSync } = require('node:fs')
+const cacheDirectory = mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'jsbay-byte-cache-'))
 const engine = native.create(1001)
 let escaped
 let borrowed
 try {
+  for (const source of [Buffer.from('40+2'), new Uint8Array([255, 52, 48, 43, 50, 255]).subarray(1, 5), new DataView(new Uint8Array([255, 52, 48, 43, 50, 255]).buffer, 1, 4)]) {
+    evaluated(engine, source, 'bytes.js', value => expect(native.toNumber(value) === 42, 'UTF-8 source window'))
+  }
+  for (const source of [new ArrayBuffer(0), new Uint8Array(0), new DataView(new ArrayBuffer(0))]) {
+    release(native.evaluate(engine, source, 'empty.js'))
+  }
+  for (const source of [Buffer.from([255]), Buffer.from([226, 130])]) {
+    expectStatus(() => native.evaluate(engine, source, 'invalid.js'), Status.INVALID_ARGUMENT, 'invalid UTF-8 source')
+    expect(!native.postScript(engine, source, 'invalid-post.js'), 'invalid UTF-8 submission rejected')
+  }
+  expectJsError(() => native.evaluate(engine, Buffer.from('40+2\0@'), 'nul.js'), 'SyntaxError', 'NUL must not truncate source')
+  for (const Type of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]) {
+    const padded = new Uint8Array(24).fill(255)
+    padded.set(Buffer.from('40+2    '), 8)
+    const source = new Type(padded.buffer, 8, 8 / Type.BYTES_PER_ELEMENT)
+    evaluated(engine, source, 'typed-bytes.js', value => expect(native.toNumber(value) === 42, Type.name))
+  }
+  const resizable = new ArrayBuffer(8, { maxByteLength: 16 })
+  const outOfBounds = new Uint8Array(resizable, 4, 4)
+  const outOfBoundsData = new DataView(resizable, 4, 4)
+  resizable.resize(2)
+  for (const source of [outOfBounds, outOfBoundsData]) {
+    expectThrow(() => native.evaluate(engine, source, 'bounds.js'), 'out-of-bounds source rejected')
+    expectThrow(() => native.postScript(engine, source, 'bounds.js'), 'out-of-bounds submission rejected')
+  }
+  const detached = new ArrayBuffer(4)
+  const view = new Uint8Array(detached)
+  structuredClone(detached, { transfer: [detached] })
+  for (const source of [detached, view, {}]) {
+    expectThrow(() => native.evaluate(engine, source, 'detached.js'), 'invalid buffer rejected')
+    expectThrow(() => native.postScript(engine, source, 'detached.js'), 'invalid submission buffer rejected')
+  }
+  for (const source of ['40+2', Buffer.from('40+2'), '40+2']) {
+    const value = native.evaluate(engine, source, 'byte-cache.js', cacheDirectory, 'v1')
+    try { expect(native.toNumber(value) === 42, 'cache source parity') } finally { release(value) }
+  }
   const binding = native.bind(engine, 'scopeProbe', (_this, input) => {
     borrowed = input
     escaped = native.retain(input)
@@ -382,6 +420,12 @@ try {
     clearTimeout(autoTimer)
     autoTimer = setTimeout(() => native.runLoopTask(loopEngine, generation), delay)
   })
+  const postedSource = Buffer.from('globalThis.bytePosted = 42')
+  expect(native.postScript(loopEngine, postedSource, 'byte-post.js', outcome => {
+    expect(outcome.status === 0, 'byte submission completes after caller mutation')
+    evaluated(loopEngine, 'bytePosted', 'posted-result.js', value => expect(native.toNumber(value) === 42, 'byte submission copy'))
+  }), 'byte submission accepted')
+  postedSource.fill(255)
   let completeAutomatic
   const automaticDone = new Promise(resolve => { completeAutomatic = resolve })
   const automaticWatchdog = setTimeout(() => { throw new Error('automatic loop did not execute timer') }, 5000)
@@ -420,5 +464,6 @@ try {
   console.log('harmony Node N-API consumer: PASS')
 } finally {
   if (escaped) { try { release(escaped) } catch (_) {} }
-  try { native.close(engine) } catch (_) {}
+  try { native.close(engine)
+  rmSync(cacheDirectory, { recursive: true, force: true }) } catch (_) {}
 }

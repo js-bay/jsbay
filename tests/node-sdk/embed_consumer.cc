@@ -7,6 +7,7 @@
 #include "jsbay_node_embed.h"
 
 namespace {
+int host_instance_marker = 0;
 struct State {
     napi_env env = nullptr;
     napi_ref engine = nullptr;
@@ -328,6 +329,19 @@ napi_value stats(napi_env env, napi_callback_info) {
 }
 napi_value init(napi_env env, napi_value exports) {
     napi_value value;
+    napi_set_instance_data(env, &host_instance_marker, nullptr, nullptr);
+    napi_create_function(
+        env, "hostInstanceDataIntact", NAPI_AUTO_LENGTH,
+        [](napi_env env, napi_callback_info) -> napi_value {
+            void *data = nullptr;
+            const bool intact =
+                napi_get_instance_data(env, &data) == napi_ok && data == &host_instance_marker;
+            napi_value result;
+            napi_get_boolean(env, intact, &result);
+            return result;
+        },
+        nullptr, &value);
+    napi_set_named_property(env, exports, "hostInstanceDataIntact", value);
     napi_create_function(env, "createCoreEngineBeforeEmbedded", NAPI_AUTO_LENGTH,
                          createCoreEngineBeforeEmbedded, nullptr, &value);
     napi_set_named_property(env, exports, "createCoreEngineBeforeEmbedded", value);

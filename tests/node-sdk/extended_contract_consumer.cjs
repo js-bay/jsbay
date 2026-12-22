@@ -330,12 +330,16 @@ async function generationControlsAcrossWorker() {
 async function submissionsFenceAndShutdown() {
   const engine = Engine.create({ instanceId: 17104 })
   try {
-    const submissionPromise = engine.postScript('globalThis.posted = 40 + 2', 'posted.js')
+    const source = Buffer.from('globalThis.posted = 40 + 2')
+    const submissionPromise = engine.postScript(source, 'posted.js')
+    source.fill(255)
     const fencePromise = engine.postFence()
     const [submission, fence] = await Promise.all([submissionPromise, fencePromise])
     assert.deepEqual(submission, { status: 'completed', error: null })
     assert.deepEqual(fence, { status: 'completed', error: null }, 'fence waits for the earlier submission checkpoint')
     assert.equal(engine.evaluate('posted'), 42)
+    assert.equal((await engine.postScript(Buffer.alloc(0))).status, 'completed')
+    assert.equal((await engine.postScript(Buffer.from('40+2\0@'))).status, 'exception', 'submitted source is not truncated at NUL')
     const failed = await engine.postScript('throw new Error("posted failure")', 'posted-error.js')
     assert.equal(failed.status, 'exception')
     assert.match(failed.error, /posted failure/)
@@ -364,6 +368,31 @@ async function cachePauseAndGc() {
     assert.equal(engine.evaluate('6 * 7', 'cache.js', options), 42)
     if (Engine.capabilities().bytecodeCache) {
       assert.equal(engine.lastCacheHit(), true, 'the next matching evaluation reports a cache hit')
+    }
+
+    assert.equal(engine.evaluate(Buffer.from('6 * 7'), 'cache.js', options), 42)
+    assert.equal(engine.lastCacheHit(), Engine.capabilities().bytecodeCache, 'bytes reuse the string cache entry')
+    const cachedValue = engine.evaluateValue(Buffer.from('6 * 7'), 'cache.js', options)
+    try { assert.equal(cachedValue.toNumber(), 42) } finally { cachedValue.close() }
+    assert.equal(await engine.evaluateAsync(Buffer.from('6 * 7'), 'cache.js', options), 42)
+    assert.equal(engine.evaluate('6 * 7', 'cache.js', options), 42)
+    assert.equal(engine.lastCacheHit(), Engine.capabilities().bytecodeCache, 'strings reuse the byte cache entry')
+    for (const method of ['evaluate', 'evaluateValue', 'evaluateAsync']) {
+      const source = new Uint8Array([52, 48, 43, 50])
+      const detachingOptions = {
+        get cacheDir() { structuredClone(source.buffer, { transfer: [source.buffer] }); return cacheDir },
+        cacheVersion: 'getter-v1'
+      }
+      assert.throws(() => engine[method](source, 'getter.js', detachingOptions), /source|buffer/i)
+      const mutable = Buffer.from('40+2')
+      const mutatingOptions = {
+        get cacheDir() { mutable.set(Buffer.from('20+3')); return cacheDir },
+        cacheVersion: 'getter-v1'
+      }
+      const result = await engine[method](mutable, 'mutated.js', mutatingOptions)
+      if (method === 'evaluateValue') {
+        try { assert.equal(result.toNumber(), 23) } finally { result.close() }
+      } else { assert.equal(result, 23) }
     }
 
     assert.equal(engine.isSuspended(), false)

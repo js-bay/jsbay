@@ -1029,46 +1029,156 @@ static void requestClose(Engine *engine) {
     if (engine->active_operations == 0)
         finishClose(engine);
 }
-static bool bytes(napi_env env, napi_value input, const uint8_t **data, size_t *size) {
-    bool array_buffer = false, typed = false, buffer = false, data_view = false;
-    if (napi_is_dataview(env, input, &data_view) == napi_ok && data_view) {
-        void *raw = nullptr;
-        napi_value backing;
-        size_t offset = 0;
-        if (napi_get_dataview_info(env, input, size, &raw, &backing, &offset) != napi_ok)
-            return false;
-        *data = static_cast<const uint8_t *>(raw);
+struct BufferValidation {
+    napi_env env;
+    napi_ref reference;
+    BufferValidation *next;
+};
+static thread_local BufferValidation *buffer_validations = nullptr;
+
+static BufferValidation *findBufferValidation(napi_env env) {
+    for (auto *entry = buffer_validations; entry; entry = entry->next) {
+        if (entry->env == env)
+            return entry;
+    }
+    return nullptr;
+}
+
+static void releaseBufferValidation(void *data) {
+    auto *entry = static_cast<BufferValidation *>(data);
+    auto **cursor = &buffer_validations;
+    while (*cursor && *cursor != entry)
+        cursor = &(*cursor)->next;
+    if (*cursor)
+        *cursor = entry->next;
+    napi_delete_reference(entry->env, entry->reference);
+    delete entry;
+}
+
+static bool initBufferValidation(napi_env env) {
+    if (findBufferValidation(env))
         return true;
+    napi_value global, typed, view, object, prototype, values, descriptor, getter, key, validators;
+    napi_ref reference = nullptr;
+    if (napi_get_global(env, &global) != napi_ok ||
+        napi_get_named_property(env, global, "Uint8Array", &typed) != napi_ok ||
+        napi_get_named_property(env, typed, "prototype", &prototype) != napi_ok ||
+        napi_get_named_property(env, prototype, "values", &values) != napi_ok ||
+        napi_get_named_property(env, global, "DataView", &view) != napi_ok ||
+        napi_get_named_property(env, view, "prototype", &prototype) != napi_ok ||
+        napi_get_named_property(env, global, "Object", &object) != napi_ok ||
+        napi_get_named_property(env, object, "getOwnPropertyDescriptor", &getter) != napi_ok ||
+        napi_create_string_utf8(env, "byteLength", NAPI_AUTO_LENGTH, &key) != napi_ok)
+        return false;
+    napi_value args[] = {prototype, key};
+    if (napi_call_function(env, object, getter, 2, args, &descriptor) != napi_ok ||
+        napi_get_named_property(env, descriptor, "get", &getter) != napi_ok ||
+        napi_create_object(env, &validators) != napi_ok ||
+        napi_set_named_property(env, validators, "typed", values) != napi_ok ||
+        napi_set_named_property(env, validators, "view", getter) != napi_ok ||
+        napi_create_reference(env, validators, 1, &reference) != napi_ok)
+        return false;
+    auto *entry = new (std::nothrow) BufferValidation{env, reference, buffer_validations};
+    if (!entry) {
+        napi_delete_reference(env, reference);
+        return false;
     }
-    if (napi_is_buffer(env, input, &buffer) == napi_ok && buffer) {
-        void *raw = nullptr;
-        return napi_get_buffer_info(env, input, &raw, size) == napi_ok &&
-               ((*data = static_cast<const uint8_t *>(raw)), true);
+    if (napi_add_env_cleanup_hook(env, releaseBufferValidation, entry) != napi_ok) {
+        napi_delete_reference(env, reference);
+        delete entry;
+        return false;
     }
-    if (napi_is_arraybuffer(env, input, &array_buffer) == napi_ok && array_buffer) {
-        void *raw = nullptr;
-        return napi_get_arraybuffer_info(env, input, &raw, size) == napi_ok &&
-               ((*data = static_cast<const uint8_t *>(raw)), true);
-    }
-    if (napi_is_typedarray(env, input, &typed) == napi_ok && typed) {
+    buffer_validations = entry;
+    return true;
+}
+
+static bool validEmptyView(napi_env env, napi_value input, const char *kind) {
+    // N-API reports zero length for both empty and out-of-bounds resizable views. Captured intrinsics validate the view without calling user properties.
+    auto *entry = findBufferValidation(env);
+    napi_value validators, method, result;
+    return entry && napi_get_reference_value(env, entry->reference, &validators) == napi_ok &&
+           napi_get_named_property(env, validators, kind, &method) == napi_ok &&
+           napi_call_function(env, input, method, 0, nullptr, &result) == napi_ok;
+}
+
+static bool bufferWindow(napi_env env, napi_value backing, void *raw, size_t offset,
+                         size_t length) {
+    bool detached = false;
+    void *base = nullptr;
+    size_t capacity = 0;
+    if (napi_is_detached_arraybuffer(env, backing, &detached) != napi_ok || detached ||
+        napi_get_arraybuffer_info(env, backing, &base, &capacity) != napi_ok || offset > capacity ||
+        length > capacity - offset)
+        return false;
+    return base ? raw == static_cast<uint8_t *>(base) + offset : !raw && !offset && !length;
+}
+
+static bool bytes(napi_env env, napi_value input, const uint8_t **data, size_t *len) {
+    bool matches = false;
+    void *raw = nullptr;
+    size_t offset = 0;
+    napi_value backing = input;
+    if (napi_is_arraybuffer(env, input, &matches) == napi_ok && matches) {
+        if (napi_get_arraybuffer_info(env, input, &raw, len) != napi_ok)
+            return false;
+    } else if (napi_is_typedarray(env, input, &matches) == napi_ok && matches) {
         napi_typedarray_type type;
-        size_t count = 0, offset = 0;
-        void *raw = nullptr;
-        napi_value backing;
+        size_t count = 0;
         if (napi_get_typedarray_info(env, input, &type, &count, &raw, &backing, &offset) != napi_ok)
             return false;
-        const size_t width =
+        size_t width =
             type == napi_int8_array || type == napi_uint8_array || type == napi_uint8_clamped_array
                 ? 1
-            : type == napi_int16_array || type == napi_uint16_array ? 2
+            : type == napi_int16_array || type == napi_uint16_array
+#ifdef NODE_API_HAS_FLOAT16_ARRAY
+                    || type == napi_float16_array
+#endif
+                ? 2
             : type == napi_int32_array || type == napi_uint32_array || type == napi_float32_array
                 ? 4
-                : 8;
-        *data = static_cast<const uint8_t *>(raw);
-        *size = count * width;
+            : type == napi_float64_array || type == napi_bigint64_array ||
+                    type == napi_biguint64_array
+                ? 8
+                : 0;
+        if (!width || count > SIZE_MAX / width)
+            return false;
+        if (!count && !validEmptyView(env, input, "typed"))
+            return false;
+        *len = count * width;
+    } else if (napi_is_dataview(env, input, &matches) == napi_ok && matches) {
+        if (napi_get_dataview_info(env, input, len, &raw, &backing, &offset) != napi_ok ||
+            (!*len && !validEmptyView(env, input, "view")))
+            return false;
+    } else {
+        return false;
+    }
+    if (!bufferWindow(env, backing, raw, offset, *len))
+        return false;
+    *data = static_cast<const uint8_t *>(raw);
+    return true;
+}
+
+static bool readSource(napi_env env, napi_value input, std::string *storage, jsbay_utf8_t *source) {
+    napi_valuetype type;
+    if (napi_typeof(env, input, &type) != napi_ok)
+        return false;
+    if (type == napi_string) {
+        if (!string(env, input, storage))
+            return false;
+        *source = text(*storage);
         return true;
     }
-    return false;
+    const uint8_t *data = nullptr;
+    size_t length = 0;
+    if (!bytes(env, input, &data, &length))
+        return false;
+    // Guest execution can reenter the host and detach or resize the caller's buffer.
+    if (length)
+        storage->assign(reinterpret_cast<const char *>(data), length);
+    else
+        storage->clear();
+    *source = text(*storage);
+    return true;
 }
 
 static bool sameValue(napi_env env, napi_value left, napi_value right) {
@@ -1611,7 +1721,7 @@ static napi_value evaluateValue(napi_env env, napi_callback_info info) {
     napi_valuetype filename_type = napi_undefined;
     if (count > 1)
         napi_typeof(env, args[1], &filename_type);
-    if (!requireEngine(env, engine) || count < 1 || !string(env, args[0], &source) ||
+    if (!requireEngine(env, engine) || count < 1 ||
         (filename_type != napi_undefined && !string(env, args[1], &filename)))
         return throwText(env, "evaluateValue requires source and optional filename");
     Operation operation(engine);
@@ -1640,8 +1750,11 @@ static napi_value evaluateValue(napi_env env, napi_callback_info info) {
     }
     if (engine->closed)
         return throwText(env, "JsBay engine closed");
+    jsbay_utf8_t source_bytes{};
+    if (!readSource(env, args[0], &source, &source_bytes))
+        return throwText(env, "source must be a string or valid byte buffer");
     Value result, exception;
-    const auto status = jsbay_engine_evaluate(engine->id, text(source), text(filename),
+    const auto status = jsbay_engine_evaluate(engine->id, source_bytes, text(filename),
                                               options.cache_dir.len ? &options : nullptr,
                                               &result.id, &exception.id);
     if (status != JSBAY_OK) {
@@ -1926,7 +2039,7 @@ static napi_value evaluate(napi_env env, napi_callback_info info) {
     napi_valuetype filename_type = napi_undefined;
     if (count > 1)
         napi_typeof(env, args[1], &filename_type);
-    if (!requireEngine(env, engine) || count < 1 || !string(env, args[0], &source) ||
+    if (!requireEngine(env, engine) || count < 1 ||
         (filename_type != napi_undefined && !string(env, args[1], &filename)))
         return throwText(env, "evaluate requires source and optional filename");
     Operation operation(engine);
@@ -1958,9 +2071,12 @@ static napi_value evaluate(napi_env env, napi_callback_info info) {
     }
     if (engine->closed)
         return throwText(env, "JsBay engine closed");
+    jsbay_utf8_t source_bytes{};
+    if (!readSource(env, args[0], &source, &source_bytes))
+        return throwText(env, "source must be a string or valid byte buffer");
     jsbay_value_t value = 0, exception = 0;
     const jsbay_status_t status =
-        jsbay_engine_evaluate(engine->id, text(source), text(filename),
+        jsbay_engine_evaluate(engine->id, source_bytes, text(filename),
                               options.cache_dir.len ? &options : nullptr, &value, &exception);
     if (status != JSBAY_OK) {
         napi_value reason = guestFailure(engine, status, exception);
@@ -2086,7 +2202,7 @@ static napi_value evaluateAsync(napi_env env, napi_callback_info info) {
     napi_valuetype filename_type = napi_undefined;
     if (count > 1)
         napi_typeof(env, args[1], &filename_type);
-    if (!requireEngine(env, engine) || count < 1 || !string(env, args[0], &source) ||
+    if (!requireEngine(env, engine) || count < 1 ||
         (filename_type != napi_undefined && !string(env, args[1], &filename)))
         return throwText(env, "evaluateAsync requires source and optional filename");
     Operation operation(engine);
@@ -2117,12 +2233,15 @@ static napi_value evaluateAsync(napi_env env, napi_callback_info info) {
     }
     if (engine->closed)
         return throwText(env, "JsBay engine closed");
+    jsbay_utf8_t source_bytes{};
+    if (!readSource(env, args[0], &source, &source_bytes))
+        return throwText(env, "source must be a string or valid byte buffer");
     napi_deferred deferred;
     napi_value promise;
     if (napi_create_promise(env, &deferred, &promise) != napi_ok)
         return nullptr;
     Value result, exception, normalized;
-    auto status = jsbay_engine_evaluate(engine->id, text(source), text(filename),
+    auto status = jsbay_engine_evaluate(engine->id, source_bytes, text(filename),
                                         options.cache_dir.len ? &options : nullptr, &result.id,
                                         &exception.id);
     if (status == JSBAY_OK && !engine->closed)
@@ -2487,14 +2606,17 @@ static napi_value postScript(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &count, args, &self, nullptr);
     Engine *engine = unwrap(env, self);
     std::string source, filename = "<node>";
-    if (!requireEngine(env, engine) || count < 1 || count > 2 || !string(env, args[0], &source) ||
+    if (!requireEngine(env, engine) || count < 1 || count > 2 ||
         (count == 2 && !string(env, args[1], &filename)))
         return throwText(env, "postScript requires source and optional filename");
+    jsbay_utf8_t source_bytes{};
+    if (!readSource(env, args[0], &source, &source_bytes))
+        return throwText(env, "source must be a string or valid byte buffer");
     SubmissionState *state = nullptr;
     napi_value promise = createSubmissionPromise(env, &state);
     if (!promise)
         return nullptr;
-    if (!jsbay_engine_post_script(engine->id, engine->core_generation, text(source), text(filename),
+    if (!jsbay_engine_post_script(engine->id, engine->core_generation, source_bytes, text(filename),
                                   submissionCallback, state)) {
         napi_value error = nullptr, message = nullptr;
         if (napi_create_string_utf8(env, "JsBay rejected the script submission", NAPI_AUTO_LENGTH,
@@ -3339,6 +3461,8 @@ static napi_value create(napi_env env, napi_callback_info info) {
 extern "C" napi_value jsbay_node_create(napi_env env, int instance_id,
                                         jsbay_log_handler_t log_handler, void *user_data,
                                         jsbay_node_destroy_callback_t destroy_callback) {
+    if (!initBufferValidation(env))
+        return throwText(env, "could not initialize buffer validation");
     return createEngine(env, instance_id, log_handler, user_data, destroy_callback);
 }
 extern "C" void jsbay_node_close(napi_env env, napi_value value) {
@@ -3382,6 +3506,8 @@ static napi_value testState(napi_env env, napi_callback_info) {
 }
 #endif
 static napi_value init(napi_env env, napi_value exports) {
+    if (!initBufferValidation(env))
+        return throwText(env, "could not initialize buffer validation");
     napi_value engine, factory;
     napi_create_object(env, &engine);
     napi_create_function(env, "create", NAPI_AUTO_LENGTH, nodeValueBoundary<create>, nullptr,

@@ -1,5 +1,11 @@
 import { Engine, JsBayStatus, JsBayStatusError, JsException, Value, ValueKind } from './JsBay';
 
+declare const process: { env: { TMPDIR?: string } };
+if (process.env.TMPDIR === undefined) {
+  throw new Error('TMPDIR must select the test cache directory');
+}
+const cacheDirectory = `${process.env.TMPDIR}/jsbay-facade-cache`;
+
 function expect(condition: boolean, message: string): void {
   if (!condition) {
     throw new Error(message);
@@ -257,8 +263,21 @@ function checkObjectOperations(engine: Engine): void {
 }
 
 const engine = Engine.create(1101);
+
 expectExceptionDetails(engine);
 try {
+  const byteSource = new Uint8Array([255, 52, 48, 43, 50, 255]);
+  const byteResult = engine.evaluate(byteSource.subarray(1, 5), 'bytes.js');
+  try {
+    expect(byteResult.toNumber() === 42, 'UTF-8 source respects the view window');
+  } finally {
+    byteResult.close();
+  }
+  const viewResult = engine.evaluate(new DataView(byteSource.buffer, 1, 4), 'view.js');
+  viewResult.close();
+  engine.evaluate(new ArrayBuffer(0), 'empty-source.js').close();
+  expectStatus(() => engine.evaluate(new Uint8Array([255]), 'invalid-utf8.js'), JsBayStatus.InvalidArgument, 'invalid UTF-8 source');
+  expectStatus(() => engine.evaluate(new Uint8Array([226, 130]), 'truncated-utf8.js'), JsBayStatus.InvalidArgument, 'truncated UTF-8 source');
   const binding = engine.bind('throwValue', (_this: Value, _args: Value[]): Value => {
     throw new JsException(engine.newNumber(7));
   });
@@ -382,20 +401,20 @@ try {
   } finally {
     noCache.close();
   }
-  const cached = engine.evaluate('2', 'cache-both.js', '/tmp/jsbay-normalization/facade-cache', 'v1');
+  const cached = engine.evaluate('2', 'cache-both.js', cacheDirectory, 'v1');
   try {
     expect(cached.toNumber() === 2, 'evaluate with cache');
   } finally {
     cached.close();
   }
-  expectStatus(() => engine.evaluate('1', 'cache-dir.js', '/tmp/jsbay-normalization/facade-cache'), JsBayStatus.InvalidArgument, 'cache directory without version');
+  expectStatus(() => engine.evaluate('1', 'cache-dir.js', cacheDirectory), JsBayStatus.InvalidArgument, 'cache directory without version');
   expectStatus(() => engine.evaluate('1', 'cache-version.js', undefined, 'v1'), JsBayStatus.InvalidArgument, 'cache version without directory');
 
   const malformed = '\uD800';
   expectStatus(() => engine.evaluate(malformed, 'unicode.js'), JsBayStatus.InvalidArgument, 'source must reject lone surrogate');
   expectStatus(() => engine.evaluate('1', malformed), JsBayStatus.InvalidArgument, 'filename must reject lone surrogate');
   expectStatus(() => engine.evaluate('1', 'unicode-cache.js', malformed, 'v1'), JsBayStatus.InvalidArgument, 'cache directory must reject lone surrogate');
-  expectStatus(() => engine.evaluate('1', 'unicode-cache.js', '/tmp/jsbay-normalization/facade-cache', malformed), JsBayStatus.InvalidArgument, 'cache version must reject lone surrogate');
+  expectStatus(() => engine.evaluate('1', 'unicode-cache.js', cacheDirectory, malformed), JsBayStatus.InvalidArgument, 'cache version must reject lone surrogate');
   expectStatus(() => engine.newString(malformed), JsBayStatus.InvalidArgument, 'newString must reject lone surrogate');
   expectStatus(() => engine.newJson(malformed), JsBayStatus.InvalidArgument, 'newJson must reject lone surrogate');
   expectStatus(() => engine.newError(malformed), JsBayStatus.InvalidArgument, 'newError must reject lone surrogate');
@@ -500,6 +519,18 @@ try {
 async function checkAutomaticLoop(): Promise<void> {
   const automatic = Engine.create(1110);
   let callbacks = 0;
+  const postedSource = new Uint8Array([52, 48, 43, 50]);
+  await new Promise<void>((resolve, reject) => {
+    const accepted = automatic.postScript(postedSource, 'byte-post.js', (outcome) => {
+      if (outcome.status !== 0) {
+        reject(new Error('byte submission failed'));
+      } else {
+        resolve();
+      }
+    });
+    expect(accepted, 'UTF-8 byte submission admitted');
+    postedSource.fill(255);
+  });
   try {
     await new Promise<void>((resolve, reject) => {
       const watchdog = setTimeout(() => reject(new Error('facade automatic loop did not execute')), 5000);

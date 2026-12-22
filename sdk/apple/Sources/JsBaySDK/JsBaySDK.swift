@@ -800,28 +800,44 @@ public final class Engine {
     throws -> Value
   {
     try requireOpen()
-    return try withUTF8(source) { source in
-      try withUTF8(filename) { filename in
-        var value: UInt64 = 0
-        var exception: UInt64 = 0
-        if let cache {
-          return try withUTF8(cache.directory) { dir in
-            try withUTF8(cache.version) { version in
-              cache.didHit = false
-              return try withUnsafeMutablePointer(to: &cache.didHit) { hit in
-                var options = jsbay_engine_evaluate_options_t(
-                  struct_size: UInt32(MemoryLayout<jsbay_engine_evaluate_options_t>.size),
-                  cache_dir: dir, cache_version: version, out_cache_hit: hit)
-                let status = jsbay_engine_evaluate(
-                  id, source, filename, &options, &value, &exception)
-                return try valueResult(status, value, exception)
-              }
+    return try withUTF8(source) { try evaluateSource($0, filename: filename, cache: cache) }
+  }
+
+  public func evaluate(_ source: Data, filename: String = "<eval>", cache: CacheOptions? = nil)
+    throws -> Value
+  {
+    try requireOpen()
+    return try source.withUnsafeBytes { bytes in
+      try evaluateSource(
+        jsbay_utf8_t(
+          data: bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), len: bytes.count),
+        filename: filename, cache: cache)
+    }
+  }
+
+  private func evaluateSource(_ source: jsbay_utf8_t, filename: String, cache: CacheOptions?) throws
+    -> Value
+  {
+    return try withUTF8(filename) { filename in
+      var value: UInt64 = 0
+      var exception: UInt64 = 0
+      if let cache {
+        return try withUTF8(cache.directory) { dir in
+          try withUTF8(cache.version) { version in
+            cache.didHit = false
+            return try withUnsafeMutablePointer(to: &cache.didHit) { hit in
+              var options = jsbay_engine_evaluate_options_t(
+                struct_size: UInt32(MemoryLayout<jsbay_engine_evaluate_options_t>.size),
+                cache_dir: dir, cache_version: version, out_cache_hit: hit)
+              let status = jsbay_engine_evaluate(
+                id, source, filename, &options, &value, &exception)
+              return try valueResult(status, value, exception)
             }
           }
         }
-        let status = jsbay_engine_evaluate(id, source, filename, nil, &value, &exception)
-        return try valueResult(status, value, exception)
       }
+      let status = jsbay_engine_evaluate(id, source, filename, nil, &value, &exception)
+      return try valueResult(status, value, exception)
     }
   }
 
@@ -1152,11 +1168,30 @@ public final class Engine {
     completion: ((SubmissionResult) -> Void)? = nil
   ) throws -> Bool {
     try requireOpenCrossThread()
-    return try withUTF8(source) { sourceText in
-      try withUTF8(filename) { filenameText in
-        try postSubmission(completion) { callback, userData in
-          jsbay_engine_post_script(id, generation, sourceText, filenameText, callback, userData)
-        }
+    return try withUTF8(source) {
+      try postScriptSource($0, filename: filename, completion: completion)
+    }
+  }
+
+  @discardableResult public func postScript(
+    _ source: Data, filename: String = "<submission>",
+    completion: ((SubmissionResult) -> Void)? = nil
+  ) throws -> Bool {
+    try requireOpenCrossThread()
+    return try source.withUnsafeBytes { bytes in
+      try postScriptSource(
+        jsbay_utf8_t(
+          data: bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), len: bytes.count),
+        filename: filename, completion: completion)
+    }
+  }
+
+  private func postScriptSource(
+    _ source: jsbay_utf8_t, filename: String, completion: ((SubmissionResult) -> Void)?
+  ) throws -> Bool {
+    return try withUTF8(filename) { filenameText in
+      try postSubmission(completion) { callback, userData in
+        jsbay_engine_post_script(id, generation, source, filenameText, callback, userData)
       }
     }
   }
