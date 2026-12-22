@@ -69,11 +69,16 @@ pub fn setBeforeTeardownClaimHookForTesting(hook: ?*const fn (i32, ?u64, ?*anyop
 pub fn finishEvalEntry(instance_id: i32, lease: @import("runtime/engine_thread.zig").EvalLease) void {
     const engine_thread = @import("runtime/engine_thread.zig");
     if (engine_thread.endEvalAndTakeDeferred(lease)) |generation| {
-        if (builtin.is_test) {
-            if (finish_eval_destroy_hook_for_testing) |hook| hook(instance_id, finish_eval_destroy_context_for_testing);
-        }
-        destroyForGeneration(instance_id, generation);
+        finishDeferredEvalDestroyForGeneration(instance_id, generation);
     }
+}
+
+/// Complete a deferred destroy previously requested by a native callback once the outermost entry has exited.
+pub fn finishDeferredEvalDestroyForGeneration(instance_id: i32, generation: u64) void {
+    if (builtin.is_test) {
+        if (finish_eval_destroy_hook_for_testing) |hook| hook(instance_id, finish_eval_destroy_context_for_testing);
+    }
+    destroyForGeneration(instance_id, generation);
 }
 
 pub const CreateError = error{
@@ -94,8 +99,18 @@ pub fn create(instance_id: i32, config: types.EngineConfig) bool {
     return true;
 }
 
+/// Create an instance on the active backend and return the registry generation assigned at insertion time.
+pub fn createGeneration(instance_id: i32, config: types.EngineConfig) ?u64 {
+    return createWithBackendGeneration(instance_id, config, backend.active_backend) catch null;
+}
+
 /// Create-time engine select. `tag` must be packed into this artifact. The pack primary uses the monomorphic ActiveEngine path; other packed tags use erased handles + `backend_dispatch`.
 pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: backend.BackendType) CreateError!void {
+    _ = try createWithBackendGeneration(instance_id, config, tag);
+}
+
+/// Create-time engine select returning the exact instance generation captured under the registry insertion mutex.
+pub fn createWithBackendGeneration(instance_id: i32, config: types.EngineConfig, tag: backend.BackendType) CreateError!u64 {
     try dispatch.ensureTeardownWorkerStarted();
     @import("runtime/scheduler_gate.zig").set(.{ .enter = @import("runtime/js_scheduler.zig").backendDrainAllowed, .leave = @import("runtime/js_scheduler.zig").backendDrainFinished });
     if (instance_map.getPtrs(instance_id) != null) return error.InstanceAlreadyExists;
@@ -183,6 +198,8 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
             .resources = resources,
             .execution_cpu = execution_cpu,
             .instance_id = instance_id,
+            .execution_policy = config.execution_policy,
+            .synchronous_mode = config.synchronous_mode,
             .engine_handles = .{ .mono = .{ .runtime = runtime, .ctx = ctx } },
             .loop = loop,
             .timers = timers.TimerRegistry.initWithAllocator(alloc),
@@ -195,16 +212,19 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
 
         if (create_before_debugger_attach_hook_for_testing) |hook| hook(instance_id, create_hook_context_for_testing);
 
+        var assigned_generation: u64 = 0;
         if (!instance_map.insertWith(instance, struct {
-            pub fn call(_: @This(), registered: *instance_map.EngineInstance) bool {
+            gen_out: *u64,
+            pub fn call(self: @This(), registered: *instance_map.EngineInstance) bool {
                 if (!@import("runtime/runtime_control.zig").initForInstance(registered.instance_id, registered)) return false;
                 if (create_after_insert_hook_for_testing) |hook| hook(registered.instance_id, create_after_insert_context_for_testing);
+                self.gen_out.* = registered.generation;
                 return true;
             }
-        }{})) {
+        }{ .gen_out = &assigned_generation })) {
             return error.InstanceInsertFailed;
         }
-        return;
+        return assigned_generation;
     }
 
     // Non-primary packed backend: bare lifecycle for create/eval/destroy plus the typed Value surface.
@@ -227,6 +247,7 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
         .resources = resources,
         .execution_cpu = execution_cpu,
         .instance_id = instance_id,
+        .execution_policy = config.execution_policy,
         .engine_handles = .{ .packed_alt = .{ .tag = tag, .runtime_addr = handles.runtime_addr, .ctx_addr = handles.ctx_addr } },
         .loop = loop,
         .timers = timers.TimerRegistry.initWithAllocator(alloc),
@@ -238,15 +259,19 @@ pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: back
     if (!@import("builtin").is_test) instance.timers.clock_now = loop.now();
 
     // Install interrupt/time-limit control for packed-alt by instance backend (same as primary). Debugger attach remains primary-only.
+    var packed_generation: u64 = 0;
     if (!instance_map.insertWith(instance, struct {
-        pub fn call(_: @This(), registered: *instance_map.EngineInstance) bool {
+        gen_out: *u64,
+        pub fn call(self: @This(), registered: *instance_map.EngineInstance) bool {
             if (!@import("runtime/runtime_control.zig").initForInstance(registered.instance_id, registered)) return false;
             if (create_after_insert_hook_for_testing) |hook| hook(registered.instance_id, create_after_insert_context_for_testing);
+            self.gen_out.* = registered.generation;
             return true;
         }
-    }{})) {
+    }{ .gen_out = &packed_generation })) {
         return error.InstanceInsertFailed;
     }
+    return packed_generation;
 }
 
 pub const EvalScriptOptions = struct {
@@ -872,6 +897,7 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     @import("inspector/root.zig").dropInstance(instance_id);
     timers.cancelAll(instance);
     @import("abi/api_bind.zig").dropInstance(instance_id);
+    @import("abi/property_keys.zig").dropInstance(instance_id);
     @import("abi/api_value.zig").dropInstance(instance_id);
     @import("value/buffers.zig").dropInstance(instance_id);
     @import("abi/packed_api_value.zig").dropInstance(instance_id);

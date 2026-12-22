@@ -28,7 +28,7 @@ pub fn check(
     const handles = Operations.packedHandlesOf(instance_id) orelse return .{ .status = instance_not_found };
     if (check_loop_error) {
         if (instance_map.getInstance(instance_id)) |inst| {
-            if (inst.loop.lastError() != null) return .{ .status = loop_failed };
+            if (inst.loop.hasFailedFast()) return .{ .status = loop_failed };
         }
     }
     return .{ .ok = .{ .tag = tag, .ctx_addr = handles.ctx_addr } };

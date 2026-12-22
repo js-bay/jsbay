@@ -165,26 +165,46 @@ public sealed class Engine : IDisposable
         });
     }
 
-    public Value Global() => Simple(Native.Global);
-    public Value Undefined() => Simple(Native.Undefined);
-    public Value Null() => Simple(Native.Null);
-    public Value Bool(bool input) => Simple((int id, out ulong value) => Native.NewBool(id, input, out value));
-    public Value Number(double input) => Simple((int id, out ulong value) => Native.NewNumber(id, input, out value));
+    public Value Global() => RunTurn(scope =>
+    {
+        RequireOk(Native.LocalGlobal(scope, out var local));
+        return RetainLocal(scope, local);
+    });
+    public Value Undefined() => RunTurn(scope => RetainLocal(scope, TurnScope.Undefined));
+    public Value Null() => RunTurn(scope => RetainLocal(scope, TurnScope.Null));
+    public Value Bool(bool input) => RunTurn(scope => RetainLocal(scope, TurnScope.Bool(input)));
+    public Value Number(double input) => RunTurn(scope => RetainLocal(scope, TurnScope.Number(input)));
     [SuppressMessage("Naming", "CA1720", Justification = "Matches the JavaScript type represented by the public API.")]
-    public Value Object() => Simple(Native.NewObject);
-    public Value Array() => Simple(Native.NewArray);
+    public Value Object() => RunTurn(scope =>
+    {
+        RequireOk(Native.LocalNewObject(scope, out var local));
+        return RetainLocal(scope, local);
+    });
+    public Value Array() => RunTurn(scope =>
+    {
+        RequireOk(Native.LocalNewArray(scope, out var local));
+        return RetainLocal(scope, local);
+    });
     [SuppressMessage("Naming", "CA1720", Justification = "Matches the JavaScript type represented by the public API.")]
-    public Value String(string input) => WithUtf8(input, allowNul: true, text => Simple((int id, out ulong value) => Native.NewString(id, text, out value)));
-    public Value Error(string message) => WithUtf8(message, allowNul: true, text => Simple((int id, out ulong value) => Native.NewError(id, text, out value)));
+    public Value String(string input) => WithUtf8(input, allowNul: true, text => RunTurn(scope =>
+    {
+        RequireOk(Native.LocalNewString(scope, text, out var local));
+        return RetainLocal(scope, local);
+    }));
+    public Value Error(string message) => WithUtf8(message, allowNul: true, text => RunTurn(scope =>
+    {
+        RequireOk(Native.LocalNewError(scope, text, out var local));
+        return RetainLocal(scope, local);
+    }));
 
     public Value Json(string input)
     {
         RequireOpen();
-        return WithUtf8(input, allowNul: true, text =>
+        return WithUtf8(input, allowNul: true, text => RunTurn(scope =>
         {
-            var status = Native.NewJson(Id, text, out var value, out var exception);
-            return ValueResult(status, value, exception);
-        });
+            var status = Native.LocalNewJson(scope, text, out var value, out var exception);
+            return RetainLocalResult(scope, status, value, exception);
+        }));
     }
 
     public Value ArrayBuffer(ReadOnlySpan<byte> input)
@@ -194,11 +214,74 @@ public sealed class Engine : IDisposable
         {
             fixed (byte* bytes = input)
             {
-                var status = Native.NewArrayBuffer(Id, (IntPtr)bytes, (nuint)input.Length, out var value);
-                RequireOk(status);
-                return Owned(value);
+                var ptr = (IntPtr)bytes;
+                var len = (nuint)input.Length;
+                return RunTurn(scope =>
+                {
+                    var status = Native.LocalNewArrayBuffer(scope, ptr, len, out var value);
+                    RequireOk(status);
+                    return RetainLocal(scope, value);
+                });
             }
         }
+    }
+
+    public PropertyKey CreateKey(string name)
+    {
+        RequireOpen();
+        return WithUtf8(name, allowNul: false, text =>
+        {
+            RequireOk(Native.KeyCreate(Id, text, out var rawKey));
+            return new PropertyKey(this, rawKey);
+        });
+    }
+
+    public T WithTurn<T>(Func<TurnScope, T> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        return RunTurn(scope =>
+        {
+            var turn = new TurnScope(this, scope);
+            try
+            {
+                return action(turn);
+            }
+            finally
+            {
+                turn.Invalidate();
+            }
+        });
+    }
+
+    public void WithTurn(Action<TurnScope> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        WithTurn(turn =>
+        {
+            action(turn);
+            return 0;
+        });
+    }
+
+    public Value BindLocal(string name, LocalCallback callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        RequireOpen();
+        return WithUtf8(name, allowNul: false, text =>
+        {
+            var binding = new LocalBinding(this, callback);
+            var userData = GCHandle.ToIntPtr(GCHandle.Alloc(binding));
+            try
+            {
+                var status = Native.BindLocal(Id, text, LocalBinding.CallbackEntry, userData, LocalBinding.FinalizeEntry, out var function, out var exception);
+                return ValueResult(status, function, exception);
+            }
+            catch
+            {
+                GCHandle.FromIntPtr(userData).Free();
+                throw;
+            }
+        });
     }
 
     public Value Bind(string name, NativeCallback callback)
@@ -211,7 +294,7 @@ public sealed class Engine : IDisposable
             var userData = GCHandle.ToIntPtr(GCHandle.Alloc(binding));
             try
             {
-                var status = Native.Bind(Id, text, Binding.CallbackEntry, userData, Binding.FinalizeEntry, out var function, out var exception);
+                var status = Native.BindLocal(Id, text, Binding.CallbackEntry, userData, Binding.FinalizeEntry, out var function, out var exception);
                 return ValueResult(status, function, exception);
             }
             catch
@@ -1019,12 +1102,126 @@ public sealed class Engine : IDisposable
         throw new JsBayException(status);
     }
 
-    private Value Simple(SimpleNative native)
+    internal static ulong ImportLocal(ulong scope, ulong persistent)
+    {
+        RequireOk(Native.LocalImport(scope, persistent, out var local));
+        return local;
+    }
+
+    internal Value RetainLocal(ulong scope, ulong local)
+    {
+        RequireOk(Native.LocalRetain(scope, local, out var persistent));
+        return Owned(persistent);
+    }
+
+    internal void CheckTurnResult(ulong scope, Status status, ulong exception)
+    {
+        if (status == Status.Ok && exception == 0)
+        {
+            return;
+        }
+        if (status == Status.Exception && exception != 0)
+        {
+            RequireOk(Native.LocalRetain(scope, exception, out var persistent));
+            throw new JsException(Owned(persistent));
+        }
+        throw new JsBayException(status);
+    }
+
+    internal Value RetainLocalResult(ulong scope, Status status, ulong localValue, ulong exception)
+    {
+        CheckTurnResult(scope, status, exception);
+        return RetainLocal(scope, localValue);
+    }
+
+    internal delegate Status LocalBytesInto(ulong scope, ulong value, IntPtr dst, nuint capacity, out nuint outLen, out ulong outException);
+
+    internal byte[] ExtractLocalBytes(ulong scope, ulong value, LocalBytesInto intoFn)
+    {
+        unsafe
+        {
+            byte* stack = stackalloc byte[4096];
+            var status = intoFn(scope, value, (IntPtr)stack, 4096, out var needed, out var exception);
+            if (status == Status.Ok && exception == 0)
+            {
+                return new ReadOnlySpan<byte>(stack, checked((int)needed)).ToArray();
+            }
+            if (status == Status.InvalidArgument && exception == 0 && needed > 4096)
+            {
+                var heap = new byte[checked((int)needed)];
+                fixed (byte* heapPtr = heap)
+                {
+                    status = intoFn(scope, value, (IntPtr)heapPtr, (nuint)heap.Length, out var exact, out exception);
+                    CheckTurnResult(scope, status, exception);
+                    return (int)exact == heap.Length ? heap : heap.AsSpan(0, checked((int)exact)).ToArray();
+                }
+            }
+            CheckTurnResult(scope, status, exception);
+            return System.Array.Empty<byte>();
+        }
+    }
+
+    internal string LocalString(ulong scope, ulong value, bool json)
+    {
+        var bytes = ExtractLocalBytes(scope, value, json ? Native.LocalToJsonInto : Native.LocalToUtf8Into);
+        try
+        {
+            return StrictUtf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new JsBayException(Status.InvalidArgument, "js-bay returned invalid UTF-8.");
+        }
+    }
+
+    internal byte[] LocalBuffer(ulong scope, ulong value) => ExtractLocalBytes(scope, value, Native.LocalCopyBufferInto);
+
+    private sealed class TurnBox
+    {
+        internal Action<ulong> Execute
+        {
+            get;
+        }
+        internal Exception? Failure;
+        internal TurnBox(Action<ulong> execute) => Execute = execute;
+    }
+
+    private static readonly Native.LocalScopeCallback TurnTrampoline = RunTurnTrampoline;
+
+    private static Status RunTurnTrampoline(ulong scope, IntPtr userData)
+    {
+        var box = (TurnBox)GCHandle.FromIntPtr(userData).Target!;
+        try
+        {
+            box.Execute(scope);
+        }
+        catch (Exception ex)
+        {
+            box.Failure = ex;
+        }
+        return Status.Ok;
+    }
+
+    internal T RunTurn<T>(Func<ulong, T> action)
     {
         RequireOpen();
-        var status = native(Id, out var value);
-        RequireOk(status);
-        return Owned(value);
+        T result = default!;
+        var box = new TurnBox(scope => result = action(scope));
+        var handle = GCHandle.Alloc(box);
+        try
+        {
+            var status = Native.WithTurn(Id, TurnTrampoline, GCHandle.ToIntPtr(handle));
+            if (box.Failure is not null)
+            {
+                throw box.Failure;
+            }
+            RequireOk(status);
+            return result;
+        }
+        finally
+        {
+            handle.Free();
+        }
     }
 
     internal T WithUtf8<T>(string text, bool allowNul, Func<Native.Utf8, T> action)
@@ -1063,11 +1260,17 @@ public sealed class Engine : IDisposable
     {
         internal List<Value> Owned { get; } = [];
         internal List<Value> Borrowed { get; } = [];
+        internal List<ulong> BorrowedHandles { get; } = [];
         internal void Close()
         {
             foreach (var value in Borrowed)
             {
                 value.InvalidateBorrowed();
+            }
+
+            foreach (var handle in BorrowedHandles)
+            {
+                _ = Native.Release(handle);
             }
 
             for (var index = Owned.Count - 1; index >= 0; index--)
@@ -1086,17 +1289,17 @@ public sealed class Engine : IDisposable
             this.engine = engine;
             this.callback = callback;
         }
-        internal static readonly Native.HostCallback CallbackEntry = Invoke;
+        internal static readonly Native.LocalCallback CallbackEntry = Invoke;
         internal static readonly Native.HostFinalize FinalizeEntry = Finalize;
 
-        private static int Invoke(int instanceId, IntPtr userData, ulong thisHandle, nuint argc, IntPtr args, out ulong result, out ulong exception)
+        private static int Invoke(ulong scopeRaw, IntPtr userData, ulong thisLocal, nuint argc, IntPtr args, out ulong result, out ulong exception)
         {
             result = 0;
             exception = 0;
             try
             {
                 var binding = (Binding)GCHandle.FromIntPtr(userData).Target!;
-                if (binding.engine.Id != instanceId || !binding.engine.IsOpen)
+                if (!binding.engine.IsOpen)
                 {
                     return (int)Status.InstanceNotFound;
                 }
@@ -1113,6 +1316,8 @@ public sealed class Engine : IDisposable
 #endif
                     binding.engine.callbackScopes.Add(scope);
                     pushed = true;
+                    RequireOk(Native.LocalRetain(scopeRaw, thisLocal, out var thisHandle));
+                    scope.BorrowedHandles.Add(thisHandle);
                     var thisValue = new Value(binding.engine, thisHandle, ValueOwnership.Borrowed);
                     scope.Borrowed.Add(thisValue);
 #if JSBAY_TEST_HOOKS
@@ -1121,21 +1326,26 @@ public sealed class Engine : IDisposable
                     var values = new Value[checked((int)argc)];
                     unsafe
                     {
-                        var handles = (ulong*)args;
+                        var locals = (ulong*)args;
                         for (var index = 0; index < values.Length; index++)
                         {
-                            values[index] = new Value(binding.engine, handles[index], ValueOwnership.Borrowed);
+                            RequireOk(Native.LocalRetain(scopeRaw, locals[index], out var argHandle));
+                            scope.BorrowedHandles.Add(argHandle);
+                            values[index] = new Value(binding.engine, argHandle, ValueOwnership.Borrowed);
                             scope.Borrowed.Add(values[index]);
                         }
                     }
-                    result = binding.callback(thisValue, values).CopyForCallback();
+                    var returned = binding.callback(thisValue, values);
+                    binding.engine.RequireSame(returned);
+                    RequireOk(Native.LocalImport(scopeRaw, returned.RequireUsable(), out result));
                     return (int)Status.Ok;
                 }
                 catch (JsException error)
                 {
                     try
                     {
-                        exception = error.Value.CopyForCallback();
+                        binding.engine.RequireSame(error.Value);
+                        RequireOk(Native.LocalImport(scopeRaw, error.Value.RequireUsable(), out exception));
                         return (int)Status.Exception;
                     }
                     catch (JsBayException status) { return (int)status.Status; }
@@ -1144,7 +1354,14 @@ public sealed class Engine : IDisposable
                 {
                     try
                     {
-                        exception = binding.engine.Error(SafeMessage(error)).CopyForCallback();
+                        var msg = SafeMessage(error);
+                        ulong errOut = 0;
+                        binding.engine.WithUtf8(msg, allowNul: true, text =>
+                        {
+                            RequireOk(Native.LocalNewError(scopeRaw, text, out errOut));
+                            return 0;
+                        });
+                        exception = errOut;
                         return (int)Status.Exception;
                     }
                     catch (JsBayException status) { return (int)status.Status; }
@@ -1157,6 +1374,83 @@ public sealed class Engine : IDisposable
                     }
 
                     scope.Close();
+                }
+            }
+            catch (OutOfMemoryException) { result = 0; exception = 0; return (int)Status.OutOfMemory; }
+            catch { result = 0; exception = 0; return (int)Status.InvalidArgument; }
+        }
+
+        private static void Finalize(IntPtr userData)
+        {
+            if (userData != IntPtr.Zero)
+            {
+                GCHandle.FromIntPtr(userData).Free();
+            }
+        }
+    }
+
+    private sealed class LocalBinding
+    {
+        private readonly Engine engine;
+        private readonly LocalCallback callback;
+        internal LocalBinding(Engine engine, LocalCallback callback)
+        {
+            this.engine = engine;
+            this.callback = callback;
+        }
+        internal static readonly Native.LocalCallback CallbackEntry = Invoke;
+        internal static readonly Native.HostFinalize FinalizeEntry = Finalize;
+
+        private static int Invoke(ulong scopeRaw, IntPtr userData, ulong thisLocal, nuint argc, IntPtr args, out ulong result, out ulong exception)
+        {
+            result = 0;
+            exception = 0;
+            try
+            {
+                var binding = (LocalBinding)GCHandle.FromIntPtr(userData).Target!;
+                if (!binding.engine.IsOpen)
+                {
+                    return (int)Status.InstanceNotFound;
+                }
+                var turn = new TurnScope(binding.engine, scopeRaw);
+                try
+                {
+                    unsafe
+                    {
+                        var span = new ReadOnlySpan<ulong>((void*)args, checked((int)argc));
+                        result = binding.callback(turn, thisLocal, span);
+                    }
+                    return (int)Status.Ok;
+                }
+                catch (JsException error)
+                {
+                    try
+                    {
+                        binding.engine.RequireSame(error.Value);
+                        RequireOk(Native.LocalImport(scopeRaw, error.Value.RequireUsable(), out exception));
+                        return (int)Status.Exception;
+                    }
+                    catch (JsBayException status) { return (int)status.Status; }
+                }
+                catch (Exception error)
+                {
+                    try
+                    {
+                        var errText = SafeMessage(error);
+                        ulong errOut = 0;
+                        binding.engine.WithUtf8(errText, allowNul: true, text =>
+                        {
+                            RequireOk(Native.LocalNewError(scopeRaw, text, out errOut));
+                            return 0;
+                        });
+                        exception = errOut;
+                        return (int)Status.Exception;
+                    }
+                    catch (JsBayException status) { return (int)status.Status; }
+                }
+                finally
+                {
+                    turn.Invalidate();
                 }
             }
             catch (OutOfMemoryException) { result = 0; exception = 0; return (int)Status.OutOfMemory; }

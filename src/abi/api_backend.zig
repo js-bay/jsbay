@@ -26,6 +26,76 @@ pub const BytesResult = union(enum) {
     invalid_argument,
 };
 
+pub const BufferSliceResult = union(enum) {
+    ok: []const u8,
+    exception: ActiveEngine.Value,
+    out_of_memory,
+    invalid_argument,
+};
+
+pub const BorrowedBuffer = struct {
+    bytes: []const u8,
+    jsc_guard_obj: ?*anyopaque = null,
+
+    pub fn deinit(self: *BorrowedBuffer, ctx: ActiveEngine.Context) void {
+        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+            if (self.jsc_guard_obj) |raw_obj| {
+                const m = @import("../backend/jsc.zig");
+                const obj: m.jsc.JSObjectRef = @ptrCast(raw_obj);
+                m.jsc.JSValueUnprotect(@ptrCast(ctx), obj);
+                self.jsc_guard_obj = null;
+            }
+        }
+    }
+};
+
+pub const BorrowedBufferResult = union(enum) {
+    ok: BorrowedBuffer,
+    exception: ActiveEngine.Value,
+    out_of_memory,
+    invalid_argument,
+};
+
+pub const BytesIntoResult = union(enum) {
+    ok,
+    buffer_too_small,
+    exception: ActiveEngine.Value,
+    out_of_memory,
+    invalid_argument,
+};
+
+inline fn isAsciiOnly(bytes: []const u8) bool {
+    var i: usize = 0;
+    if (bytes.len >= 16) {
+        const Vec = @Vector(16, u8);
+        var acc: Vec = @splat(0);
+        while (i + 16 <= bytes.len) : (i += 16) {
+            acc |= bytes[i..][0..16].*;
+        }
+        if (@reduce(.Or, acc) >= 0x80) return false;
+    }
+    var tail: u8 = 0;
+    while (i < bytes.len) : (i += 1) tail |= bytes[i];
+    return tail < 0x80;
+}
+
+/// Validate or transcode QuickJS WTF-8/UTF-8 bytes into caller buffer without heap allocation. Always sets `out_len.*` when input is valid UTF-8/WTF-8.
+pub fn copyValidatedUtf8(dst: ?[*]u8, capacity: usize, out_len: *usize, src: []const u8) enum { ok, buffer_too_small, invalid_argument } {
+    if (isAsciiOnly(src) or std.unicode.utf8ValidateSlice(src)) {
+        out_len.* = src.len;
+        const out_ptr = dst orelse return .buffer_too_small;
+        if (capacity < src.len) return .buffer_too_small;
+        if (src.len > 0) @memcpy(out_ptr[0..src.len], src);
+        return .ok;
+    }
+    _ = std.unicode.Wtf8View.init(src) catch return .invalid_argument;
+    out_len.* = src.len;
+    const out_ptr = dst orelse return .buffer_too_small;
+    if (capacity < src.len) return .buffer_too_small;
+    if (src.len > 0) std.unicode.wtf8ToUtf8Lossy(out_ptr[0..src.len], src) catch return .invalid_argument;
+    return .ok;
+}
+
 pub fn toUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => qjsToUtf8(allocator, ctx, value),
@@ -47,6 +117,57 @@ pub fn toJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: Ac
         .hermes => spikeToJson(allocator, ctx, value, .hermes),
         .jsvm => spikeToJson(allocator, ctx, value, .jsvm),
         .v8 => spikeToJson(allocator, ctx, value, .v8),
+    };
+}
+
+pub fn toJsonInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
+    var unused_cache: ?[]u8 = null;
+    return toJsonIntoCached(null, ctx, value, dst, capacity, out_len, &unused_cache);
+}
+
+/// Serialize `value` into `dst` if it fits; on `.buffer_too_small` with an allocator, preserve the formatted UTF-8 bytes in `out_cached` so an immediate retry does not re-evaluate `toJSON()` side effects.
+pub fn toJsonIntoCached(
+    cache_allocator: ?std.mem.Allocator,
+    ctx: ActiveEngine.Context,
+    value: ActiveEngine.Value,
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_cached: *?[]u8,
+) BytesIntoResult {
+    return toJsonIntoCachedWithHint(cache_allocator, ctx, value, false, false, dst, capacity, out_len, out_cached);
+}
+
+pub fn toJsonIntoCachedWithHint(
+    cache_allocator: ?std.mem.Allocator,
+    ctx: ActiveEngine.Context,
+    value: ActiveEngine.Value,
+    known_obj: bool,
+    known_primitive: bool,
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_cached: *?[]u8,
+) BytesIntoResult {
+    out_len.* = 0;
+    out_cached.* = null;
+    if (!known_primitive) {
+        if (!known_obj and ActiveEngine.isUndefined(ctx, value)) return .invalid_argument;
+        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+            if (known_obj) {
+                const m = @import("../backend/jsc.zig");
+                if (m.jsc.JSObjectIsFunction(@ptrCast(ctx), @ptrCast(@constCast(value)))) return .invalid_argument;
+            } else if (ActiveEngine.isFunction(ctx, value)) {
+                return .invalid_argument;
+            }
+        } else if (ActiveEngine.isFunction(ctx, value)) {
+            return .invalid_argument;
+        }
+    }
+    return switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => qjsToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
+        .jsc => jscToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
+        .escargot, .hermes, .jsvm, .v8 => .invalid_argument,
     };
 }
 
@@ -142,6 +263,21 @@ pub fn delete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]co
     };
 }
 
+pub fn deleteKey(ctx: ActiveEngine.Context, object: ActiveEngine.Value, backend_key: @import("property_keys.zig").BackendKey) BoolResult {
+    return switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => qjsDeleteAtom(ctx, object, @intCast(backend_key.atom)),
+        .jsc => blk: {
+            const m = @import("../backend/jsc.zig");
+            const common = @import("../backend/jsc/common.zig");
+            const intrinsics = jscObjectIntrinsics(ctx) orelse break :blk .out_of_memory;
+            const key_val: m.jsc.JSValueRef = @ptrFromInt(backend_key.jsc_val);
+            const args = [_]m.jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), object), key_val };
+            break :blk jscBoolResult(ctx, jscCallIntrinsic(ctx, intrinsics.delete, &args));
+        },
+        .escargot, .hermes, .jsvm, .v8 => .invalid_argument,
+    };
+}
+
 /// Equivalent to `Object.keys(object)`, returned as a new array.
 pub fn keys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
     return switch (backend.active_backend) {
@@ -151,6 +287,34 @@ pub fn keys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
         .hermes => hermesKeys(ctx, object),
         .jsvm => jsvmKeys(ctx, object),
         .v8 => v8Keys(ctx, object),
+    };
+}
+
+/// Build an ECMAScript TypeError exception value wrapped in `Result.exception`.
+pub fn typeError(ctx: ActiveEngine.Context, message: [:0]const u8) Result {
+    return switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => .{ .exception = qjsTypeError(ctx, message.ptr) },
+        .jsc => jscTypeError(ctx, message[0..message.len]),
+        .escargot => switch (escargotNewError(ctx, message[0..message.len])) {
+            .ok => |v| .{ .exception = v },
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+        },
+        .hermes => switch (hermesNewError(ctx, message[0..message.len])) {
+            .ok => |v| .{ .exception = v },
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+        },
+        .jsvm => switch (jsvmNewError(ctx, message[0..message.len])) {
+            .ok => |v| .{ .exception = v },
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+        },
+        .v8 => switch (v8NewError(ctx, message[0..message.len])) {
+            .ok => |v| .{ .exception = v },
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+        },
     };
 }
 
@@ -169,7 +333,7 @@ pub fn instanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, construc
 pub fn parseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8) Result {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => qjsParseJson(allocator, ctx, input),
-        .jsc => jscParseJson(allocator, ctx, input),
+        .jsc => jscParseJson(allocator, ctx, input, true, false),
         .escargot => escargotOp(blk: {
             const c = @import("../backend/escargot/c_api.zig");
             break :blk c.escargot_json_parse_result(ctx, input.ptr, input.len);
@@ -211,6 +375,19 @@ pub fn failNextConstructorForTesting() void {
 pub fn consumeConstructorFault() bool {
     if (!builtin.is_test or !fail_next_constructor_for_testing) return false;
     fail_next_constructor_for_testing = false;
+    return true;
+}
+
+var fail_next_key_allocation_for_testing = false;
+
+/// Test-only fault seam for the next property-key copy inside property ops.
+pub fn failNextKeyAllocationForTesting() void {
+    if (builtin.is_test) fail_next_key_allocation_for_testing = true;
+}
+
+pub fn consumeKeyFault() bool {
+    if (!builtin.is_test or !fail_next_key_allocation_for_testing) return false;
+    fail_next_key_allocation_for_testing = false;
     return true;
 }
 
@@ -272,21 +449,94 @@ pub fn newArrayBuffer(ctx: ActiveEngine.Context, bytes: []const u8) Result {
     };
 }
 
-pub fn copyBuffer(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
-    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscCopyBuffer(allocator, ctx, value);
+pub fn newAsciiString(ctx: ActiveEngine.Context, input: []const u8) Result {
+    if (consumeConstructorFault()) return .out_of_memory;
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        const c = backend.ActiveEngineModule.c_api;
+        const v = c.jsbay_qjs_new_ascii_string(ctx, input.ptr, input.len);
+        return qjsConstructorResult(ctx, v);
+    }
+    return newString(ctx, input);
+}
 
-    const source: []const u8 = if (ActiveEngine.getArrayBufferSliceVal(ctx, value)) |bytes|
-        bytes
-    else if (ActiveEngine.getTypedArrayBytesVal(ctx, value)) |view|
+pub fn acquireBorrowedBuffer(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool) BorrowedBufferResult {
+    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscAcquireBorrowedBuffer(ctx, value, known_obj);
+    return switch (qjsBufferSlice(ctx, value)) {
+        .ok => |bytes| .{ .ok = .{ .bytes = bytes } },
+        .exception => |exc| .{ .exception = exc },
+        .out_of_memory => .out_of_memory,
+        .invalid_argument => .invalid_argument,
+    };
+}
+
+pub fn copyBuffer(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
+    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscCopyBufferAlloc(allocator, ctx, value);
+    return switch (qjsBufferSlice(ctx, value)) {
+        .ok => |source| .{ .ok = allocator.dupe(u8, source) catch return .out_of_memory },
+        .exception => |exc| .{ .exception = exc },
+        .out_of_memory => .out_of_memory,
+        .invalid_argument => .invalid_argument,
+    };
+}
+
+pub fn copyBufferInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
+    return copyBufferIntoWithKnownObj(ctx, value, false, dst, capacity, out_len);
+}
+
+pub fn copyBufferIntoWithKnownObj(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
+    out_len.* = 0;
+    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscCopyBufferInto(ctx, value, known_obj, dst, capacity, out_len);
+    return switch (qjsBufferSlice(ctx, value)) {
+        .ok => |source| blk: {
+            out_len.* = source.len;
+            const out_ptr = dst orelse break :blk .buffer_too_small;
+            if (capacity < source.len) break :blk .buffer_too_small;
+            if (source.len > 0) @memcpy(out_ptr[0..source.len], source);
+            break :blk .ok;
+        },
+        .exception => |exc| .{ .exception = exc },
+        .out_of_memory => .out_of_memory,
+        .invalid_argument => .invalid_argument,
+    };
+}
+
+fn qjsBufferSlice(ctx: ActiveEngine.Context, value: ActiveEngine.Value) BufferSliceResult {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        const m = backend.ActiveEngineModule;
+        var ptr: ?[*]u8 = null;
+        var size: usize = 0;
+        if (m.c_api.jsbay_qjs_buffer_window(value, &ptr, &size) != m.c_api.QJS_BUF_LIVE) {
+            return .invalid_argument;
+        }
+        if (size == 0) return .{ .ok = @as([*]const u8, @ptrFromInt(@alignOf(u8)))[0..0] };
+        const raw = ptr orelse return .invalid_argument;
+        return .{ .ok = raw[0..size] };
+    }
+    if (ActiveEngine.getArrayBufferSliceVal(ctx, value)) |bytes| return .{ .ok = bytes };
+    const source: []const u8 = if (ActiveEngine.getTypedArrayBytesVal(ctx, value)) |view|
         view.bytes
     else if (ActiveEngine.dataViewInfo(ctx, value)) |view|
         view.bytes[view.byte_offset .. view.byte_offset + view.byte_length]
     else
         return .invalid_argument;
-    return .{ .ok = allocator.dupe(u8, source) catch return .out_of_memory };
+    return .{ .ok = source };
 }
 
-fn jscCopyBuffer(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
+const JscBufferWindow = struct {
+    buffer: @import("../backend/jsc.zig").jsc.JSObjectRef,
+    source: @import("../backend/jsc.zig").jsc.JSObjectRef,
+    byte_offset: usize,
+    byte_length: usize,
+};
+
+const JscWindowResult = union(enum) {
+    ok: JscBufferWindow,
+    exception: ActiveEngine.Value,
+    out_of_memory,
+    invalid_argument,
+};
+
+fn jscResolveBufferWindow(ctx: ActiveEngine.Context, value: ActiveEngine.Value) JscWindowResult {
     const m = @import("../backend/jsc.zig");
     const intrinsics = @import("../backend/jsc/value.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
@@ -295,7 +545,7 @@ fn jscCopyBuffer(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value:
 
     var exception: m.jsc.JSValueRef = null;
     const kind = m.jsc.JSValueGetTypedArrayType(ctx_ref, effective, &exception);
-    if (exception != null) return jscBufferException(ctx, exception);
+    if (exception != null) return jscBufferExceptionWindow(ctx, exception);
 
     var buffer: m.jsc.JSObjectRef = undefined;
     var byte_offset: usize = 0;
@@ -303,10 +553,10 @@ fn jscCopyBuffer(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value:
     if (kind == m.jsc.kJSTypedArrayTypeArrayBuffer) {
         buffer = @constCast(effective);
         byte_length = m.jsc.JSObjectGetArrayBufferByteLength(ctx_ref, buffer, &exception);
-        if (exception != null) return jscBufferException(ctx, exception);
+        if (exception != null) return jscBufferExceptionWindow(ctx, exception);
     } else {
         buffer = m.jsc.JSObjectGetTypedArrayBuffer(ctx_ref, @constCast(effective), &exception);
-        if (exception != null) return jscBufferException(ctx, exception);
+        if (exception != null) return jscBufferExceptionWindow(ctx, exception);
         if (buffer == null) return .invalid_argument;
 
         const validator = if (kind == m.jsc.kJSTypedArrayTypeNone)
@@ -315,51 +565,270 @@ fn jscCopyBuffer(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value:
             intrinsics.typedArrayValues(@ptrCast(ctx));
         const validate = validator orelse return .out_of_memory;
         const validation_result = m.jsc.JSObjectCallAsFunction(ctx_ref, validate, @constCast(effective), 0, null, &exception);
-        if (exception != null) return jscBufferException(ctx, exception);
+        if (exception != null) return jscBufferExceptionWindow(ctx, exception);
         if (validation_result == null) return .out_of_memory;
 
         byte_offset = m.jsc.JSObjectGetTypedArrayByteOffset(ctx_ref, @constCast(effective), &exception);
-        if (exception != null) return jscBufferException(ctx, exception);
+        if (exception != null) return jscBufferExceptionWindow(ctx, exception);
         byte_length = m.jsc.JSObjectGetTypedArrayByteLength(ctx_ref, @constCast(effective), &exception);
-        if (exception != null) return jscBufferException(ctx, exception);
+        if (exception != null) return jscBufferExceptionWindow(ctx, exception);
     }
     m.jsc.JSValueProtect(ctx_ref, buffer);
-    defer m.jsc.JSValueUnprotect(ctx_ref, buffer);
+    errdefer m.jsc.JSValueUnprotect(ctx_ref, buffer);
 
     exception = null;
     const source = m.jsc.JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx_ref, @intCast(m.jsc.kJSTypedArrayTypeUint8Array), buffer, byte_offset, byte_length, &exception);
-    if (source == null or exception != null) return jscBufferException(ctx, exception);
+    if (source == null or exception != null) {
+        m.jsc.JSValueUnprotect(ctx_ref, buffer);
+        return jscBufferExceptionWindow(ctx, exception);
+    }
     m.jsc.JSValueProtect(ctx_ref, source);
-    defer m.jsc.JSValueUnprotect(ctx_ref, source);
+    return .{ .ok = .{
+        .buffer = buffer,
+        .source = source,
+        .byte_offset = byte_offset,
+        .byte_length = byte_length,
+    } };
+}
 
-    exception = null;
-    const destination = m.jsc.JSObjectMakeTypedArray(ctx_ref, @intCast(m.jsc.kJSTypedArrayTypeUint8Array), byte_length, &exception);
-    if (destination == null or exception != null) return jscBufferException(ctx, exception);
+fn jscCopyViaTempTypedArray(ctx: ActiveEngine.Context, window: JscBufferWindow, dst_out: []u8) union(enum) { ok, exception: ActiveEngine.Value, out_of_memory, invalid_argument } {
+    const m = @import("../backend/jsc.zig");
+    const intrinsics = @import("../backend/jsc/value.zig");
+    const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+    var exception: m.jsc.JSValueRef = null;
+    if (intrinsics.acquireCopyScratch(ctx, window.byte_length)) |scratch| {
+        defer scratch.release();
+        const args = [_]m.jsc.JSValueRef{window.source};
+        const set_result = m.jsc.JSObjectCallAsFunction(ctx_ref, scratch.set_fn, scratch.dest_ta, args.len, &args, &exception);
+        if (exception != null or set_result == null) {
+            return if (exception != null) switch (jscBufferExceptionWindow(ctx, exception)) {
+                .ok => unreachable,
+                .exception => |e| .{ .exception = e },
+                .out_of_memory => .out_of_memory,
+                .invalid_argument => .invalid_argument,
+            } else .out_of_memory;
+        }
+        @memcpy(dst_out, scratch.dest_ptr[0..window.byte_length]);
+        return .ok;
+    }
+
+    const destination = m.jsc.JSObjectMakeTypedArray(ctx_ref, @intCast(m.jsc.kJSTypedArrayTypeUint8Array), window.byte_length, &exception);
+    if (destination == null or exception != null) {
+        return switch (jscBufferExceptionWindow(ctx, exception)) {
+            .ok => unreachable,
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+            .invalid_argument => .invalid_argument,
+        };
+    }
     m.jsc.JSValueProtect(ctx_ref, destination);
     defer m.jsc.JSValueUnprotect(ctx_ref, destination);
 
     const set_fn = intrinsics.typedArraySet(@ptrCast(ctx)) orelse return .out_of_memory;
-    const args = [_]m.jsc.JSValueRef{source};
+    const args = [_]m.jsc.JSValueRef{window.source};
     exception = null;
     const set_result = m.jsc.JSObjectCallAsFunction(ctx_ref, set_fn, destination, args.len, &args, &exception);
-    if (exception != null) return jscBufferException(ctx, exception);
-    if (set_result == null) return .out_of_memory;
+    if (exception != null or set_result == null) {
+        return if (exception != null) switch (jscBufferExceptionWindow(ctx, exception)) {
+            .ok => unreachable,
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+            .invalid_argument => .invalid_argument,
+        } else .out_of_memory;
+    }
 
     exception = null;
     const copied_len = m.jsc.JSObjectGetTypedArrayByteLength(ctx_ref, destination, &exception);
-    if (exception != null) return jscBufferException(ctx, exception);
-    if (copied_len != byte_length) return .out_of_memory;
+    if (exception != null or copied_len != window.byte_length) {
+        return if (exception != null) switch (jscBufferExceptionWindow(ctx, exception)) {
+            .ok => unreachable,
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+            .invalid_argument => .invalid_argument,
+        } else .out_of_memory;
+    }
     const ptr = m.jsc.JSObjectGetTypedArrayBytesPtr(ctx_ref, destination, &exception);
-    if (exception != null) return jscBufferException(ctx, exception);
-    if (ptr == null and copied_len != 0) return .out_of_memory;
-    const source_bytes: []const u8 = if (copied_len == 0)
-        &.{}
-    else
-        @as([*]const u8, @ptrCast(ptr.?))[0..copied_len];
-    return .{ .ok = allocator.dupe(u8, source_bytes) catch return .out_of_memory };
+    if (exception != null or (ptr == null and copied_len != 0)) {
+        return if (exception != null) switch (jscBufferExceptionWindow(ctx, exception)) {
+            .ok => unreachable,
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+            .invalid_argument => .invalid_argument,
+        } else .out_of_memory;
+    }
+    if (copied_len > 0) @memcpy(dst_out, @as([*]const u8, @ptrCast(ptr.?))[0..copied_len]);
+    return .ok;
 }
 
-fn jscBufferException(ctx: ActiveEngine.Context, exception: @import("../backend/jsc.zig").jsc.JSValueRef) BytesResult {
+fn jscCopyBufferAlloc(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
+    const m = @import("../backend/jsc.zig");
+    const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+    const window = switch (jscResolveBufferWindow(ctx, value)) {
+        .ok => |w| w,
+        .exception => |exc| return .{ .exception = exc },
+        .out_of_memory => return .out_of_memory,
+        .invalid_argument => return .invalid_argument,
+    };
+    defer {
+        m.jsc.JSValueUnprotect(ctx_ref, window.source);
+        m.jsc.JSValueUnprotect(ctx_ref, window.buffer);
+    }
+    const out = allocator.alloc(u8, window.byte_length) catch return .out_of_memory;
+    errdefer allocator.free(out);
+    if (window.byte_length > 0) {
+        switch (jscCopyViaTempTypedArray(ctx, window, out)) {
+            .ok => {},
+            .exception => |exc| {
+                allocator.free(out);
+                return .{ .exception = exc };
+            },
+            .out_of_memory => {
+                allocator.free(out);
+                return .out_of_memory;
+            },
+            .invalid_argument => {
+                allocator.free(out);
+                return .invalid_argument;
+            },
+        }
+    }
+    return .{ .ok = out };
+}
+
+fn jscCopyBufferInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
+    const m = @import("../backend/jsc.zig");
+    const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+    const effective = if (known_obj) value else @import("../backend/jsc/common.zig").liftValue(ctx_ref, value);
+    if (!known_obj and !m.jsc.JSValueIsObject(ctx_ref, effective)) return .invalid_argument;
+
+    var exception: m.jsc.JSValueRef = null;
+    const kind = m.jsc.JSValueGetTypedArrayType(ctx_ref, effective, &exception);
+    if (exception != null) {
+        return switch (jscBufferExceptionWindow(ctx, exception)) {
+            .ok => unreachable,
+            .exception => |e| .{ .exception = e },
+            .out_of_memory => .out_of_memory,
+            .invalid_argument => .invalid_argument,
+        };
+    }
+
+    // Fast path for non-empty live ArrayBuffers: skips redundant protect/unprotect on buffer and allocates only the source view so destination remains transferable.
+    if (kind == m.jsc.kJSTypedArrayTypeArrayBuffer) {
+        const buffer: m.jsc.JSObjectRef = @constCast(effective);
+        const ab_len = m.jsc.JSObjectGetArrayBufferByteLength(ctx_ref, buffer, &exception);
+        if (exception != null) {
+            return switch (jscBufferExceptionWindow(ctx, exception)) {
+                .ok => unreachable,
+                .exception => |e| .{ .exception = e },
+                .out_of_memory => .out_of_memory,
+                .invalid_argument => .invalid_argument,
+            };
+        }
+        if (ab_len > 0) {
+            out_len.* = ab_len;
+            const out_ptr = dst orelse return .buffer_too_small;
+            if (capacity < ab_len) return .buffer_too_small;
+            const source = m.jsc.JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx_ref, @intCast(m.jsc.kJSTypedArrayTypeUint8Array), buffer, 0, ab_len, &exception);
+            if (source == null or exception != null) {
+                return switch (jscBufferExceptionWindow(ctx, exception)) {
+                    .ok => unreachable,
+                    .exception => |e| .{ .exception = e },
+                    .out_of_memory => .out_of_memory,
+                    .invalid_argument => .invalid_argument,
+                };
+            }
+            // Keep `source` on C stack across synchronous `TypedArray.prototype.set` so JSC conservative stack scanning retains it without JSValueProtect/Unprotect hash churn.
+            return switch (jscCopyViaTempTypedArray(ctx, .{
+                .buffer = buffer,
+                .source = source,
+                .byte_offset = 0,
+                .byte_length = ab_len,
+            }, out_ptr[0..ab_len])) {
+                .ok => .ok,
+                .exception => |exc| .{ .exception = exc },
+                .out_of_memory => .out_of_memory,
+                .invalid_argument => .invalid_argument,
+            };
+        }
+    }
+
+    const window = switch (jscResolveBufferWindow(ctx, value)) {
+        .ok => |w| w,
+        .exception => |exc| return .{ .exception = exc },
+        .out_of_memory => return .out_of_memory,
+        .invalid_argument => return .invalid_argument,
+    };
+    defer {
+        m.jsc.JSValueUnprotect(ctx_ref, window.source);
+        m.jsc.JSValueUnprotect(ctx_ref, window.buffer);
+    }
+    out_len.* = window.byte_length;
+    const out_ptr = dst orelse return .buffer_too_small;
+    if (capacity < window.byte_length) return .buffer_too_small;
+    if (window.byte_length == 0) return .ok;
+
+    return switch (jscCopyViaTempTypedArray(ctx, window, out_ptr[0..window.byte_length])) {
+        .ok => .ok,
+        .exception => |exc| .{ .exception = exc },
+        .out_of_memory => .out_of_memory,
+        .invalid_argument => .invalid_argument,
+    };
+}
+
+fn jscAcquireBorrowedBuffer(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool) BorrowedBufferResult {
+    const m = @import("../backend/jsc.zig");
+    const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+    const effective = if (known_obj) value else @import("../backend/jsc/common.zig").liftValue(ctx_ref, value);
+    if (!known_obj and !m.jsc.JSValueIsObject(ctx_ref, effective)) return .invalid_argument;
+
+    var exception: m.jsc.JSValueRef = null;
+    const kind = m.jsc.JSValueGetTypedArrayType(ctx_ref, effective, &exception);
+    if (exception != null) return jscBufferExceptionBorrow(ctx, exception);
+
+    // Direct non-empty live ArrayBuffers avoid intermediate TypedArray creation and rely on BufferBorrowGuard (no re-entrant JS/GC/teardown) for lifetime safety during the callback.
+    if (kind == m.jsc.kJSTypedArrayTypeArrayBuffer) {
+        const buffer: m.jsc.JSObjectRef = @constCast(effective);
+        const ab_len = m.jsc.JSObjectGetArrayBufferByteLength(ctx_ref, buffer, &exception);
+        if (exception != null) return jscBufferExceptionBorrow(ctx, exception);
+        if (ab_len > 0) {
+            const ptr = m.jsc.JSObjectGetArrayBufferBytesPtr(ctx_ref, buffer, &exception);
+            if (exception != null) return jscBufferExceptionBorrow(ctx, exception);
+            const raw = ptr orelse return .out_of_memory;
+            return .{ .ok = .{
+                .bytes = @as([*]const u8, @ptrCast(raw))[0..ab_len],
+                .jsc_guard_obj = null,
+            } };
+        }
+    }
+
+    const window = switch (jscResolveBufferWindow(ctx, value)) {
+        .ok => |w| w,
+        .exception => |exc| return .{ .exception = exc },
+        .out_of_memory => return .out_of_memory,
+        .invalid_argument => return .invalid_argument,
+    };
+    m.jsc.JSValueUnprotect(ctx_ref, window.source);
+    var buffer_kept = false;
+    defer if (!buffer_kept) m.jsc.JSValueUnprotect(ctx_ref, window.buffer);
+
+    if (window.byte_length == 0) return .{ .ok = .{ .bytes = &.{} } };
+
+    // Validate backing length before acquiring the transient data pointer so no JSC API calls run while the raw pointer is exposed.
+    const total_len = m.jsc.JSObjectGetArrayBufferByteLength(ctx_ref, window.buffer, &exception);
+    if (exception != null) return jscBufferExceptionBorrow(ctx, exception);
+    if (window.byte_offset > total_len or window.byte_length > total_len - window.byte_offset) return .invalid_argument;
+
+    const ptr = m.jsc.JSObjectGetArrayBufferBytesPtr(ctx_ref, window.buffer, &exception);
+    if (exception != null) return jscBufferExceptionBorrow(ctx, exception);
+    const raw = ptr orelse return .out_of_memory;
+    buffer_kept = true;
+    return .{ .ok = .{
+        .bytes = @as([*]const u8, @ptrCast(raw))[window.byte_offset .. window.byte_offset + window.byte_length],
+        .jsc_guard_obj = @ptrCast(window.buffer),
+    } };
+}
+
+fn jscBufferExceptionWindow(ctx: ActiveEngine.Context, exception: @import("../backend/jsc.zig").jsc.JSValueRef) JscWindowResult {
     const m = @import("../backend/jsc.zig");
     const thrown = exception orelse return .out_of_memory;
     if (m.jsc.JSValueIsObject(@ptrCast(ctx), thrown)) {
@@ -369,6 +838,15 @@ fn jscBufferException(ctx: ActiveEngine.Context, exception: @import("../backend/
         }
     }
     return .{ .exception = ActiveEngine.dupValue(ctx, thrown) };
+}
+
+fn jscBufferExceptionBorrow(ctx: ActiveEngine.Context, exception: @import("../backend/jsc.zig").jsc.JSValueRef) BorrowedBufferResult {
+    return switch (jscBufferExceptionWindow(ctx, exception)) {
+        .ok => unreachable,
+        .exception => |e| .{ .exception = e },
+        .out_of_memory => .out_of_memory,
+        .invalid_argument => .invalid_argument,
+    };
 }
 
 fn qjsGet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) Result {
@@ -428,17 +906,22 @@ fn qjsHas(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const 
     return .{ .ok = found != 0 };
 }
 
-fn qjsDelete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
+fn qjsDeleteAtom(ctx: ActiveEngine.Context, object: ActiveEngine.Value, atom: backend.ActiveEngineModule.qjs.JSAtom) BoolResult {
     const m = backend.ActiveEngineModule;
     const target = m.qjs.JS_ToObject(ctx, object);
     if (m.c_api.jsIsException(target)) return .{ .exception = qjsPendingException(ctx) };
     defer m.qjs.JS_FreeValue(ctx, target);
-    const atom = qjsKeyAtom(ctx, key) orelse return .out_of_memory;
-    defer m.qjs.JS_FreeAtom(ctx, atom);
     // Flags 0 selects non-strict semantics: refusal is false, not a TypeError.
     const deleted = m.qjs.JS_DeleteProperty(ctx, target, atom, 0);
     if (deleted < 0) return .{ .exception = qjsPendingException(ctx) };
     return .{ .ok = deleted != 0 };
+}
+
+fn qjsDelete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
+    const m = backend.ActiveEngineModule;
+    const atom = qjsKeyAtom(ctx, key) orelse return .out_of_memory;
+    defer m.qjs.JS_FreeAtom(ctx, atom);
+    return qjsDeleteAtom(ctx, object, atom);
 }
 
 fn qjsKeys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
@@ -479,6 +962,14 @@ fn qjsInstanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, construct
 
 fn qjsParseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8) Result {
     const m = backend.ActiveEngineModule;
+    var stack_buf: [1024]u8 = undefined;
+    if (input.len < stack_buf.len) {
+        if (input.len > 0) @memcpy(stack_buf[0..input.len], input);
+        stack_buf[input.len] = 0;
+        const value = m.qjs.JS_ParseJSON(ctx, stack_buf[0..input.len :0].ptr, input.len, "<json>");
+        if (m.c_api.jsIsException(value)) return .{ .exception = m.qjs.JS_GetException(ctx) };
+        return .{ .ok = value };
+    }
     const bytes = allocator.dupeSentinel(u8, input, 0) catch return .out_of_memory;
     defer allocator.free(bytes);
     const value = m.qjs.JS_ParseJSON(ctx, bytes.ptr, bytes.len, "<json>");
@@ -524,6 +1015,68 @@ fn qjsToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: Act
     defer m.qjs.JS_FreeValue(ctx, json);
     if (m.c_api.jsIsUndefined(json)) return .invalid_argument;
     return qjsBytes(allocator, ctx, json);
+}
+
+fn cacheQjsJsonRetry(
+    cache_allocator: ?std.mem.Allocator,
+    out_len: usize,
+    out_cached: *?[]u8,
+    ctx: anytype,
+) void {
+    const alloc = cache_allocator orelse return;
+    if (out_len == 0) return;
+    const buf = alloc.alloc(u8, out_len) catch return;
+    var retry_len: usize = 0;
+    if (ctx.copy(buf, &retry_len) and retry_len == buf.len) {
+        out_cached.* = buf;
+    } else {
+        alloc.free(buf);
+    }
+}
+
+fn qjsToJsonInto(
+    cache_allocator: ?std.mem.Allocator,
+    ctx: ActiveEngine.Context,
+    value: ActiveEngine.Value,
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_cached: *?[]u8,
+) BytesIntoResult {
+    const m = backend.ActiveEngineModule;
+    const json = m.qjs.JS_JSONStringify(ctx, value, m.c_api.JS_UNDEFINED, m.c_api.JS_UNDEFINED);
+    if (m.c_api.jsIsException(json)) return .{ .exception = m.qjs.JS_GetException(ctx) };
+    defer m.qjs.JS_FreeValue(ctx, json);
+    if (m.c_api.jsIsUndefined(json)) return .invalid_argument;
+    const ascii_rc = m.c_api.jsbay_qjs_copy_utf8_into(json, dst, capacity, out_len);
+    if (ascii_rc == 0) return .ok;
+    if (ascii_rc == 2) {
+        const AsciiCopier = struct {
+            val: ActiveEngine.Value,
+            pub inline fn copy(self: @This(), buf: []u8, retry_len: *usize) bool {
+                return m.c_api.jsbay_qjs_copy_utf8_into(self.val, buf.ptr, buf.len, retry_len) == 0;
+            }
+        };
+        cacheQjsJsonRetry(cache_allocator, out_len.*, out_cached, AsciiCopier{ .val = json });
+        return .buffer_too_small;
+    }
+    var len: usize = 0;
+    const text = m.qjs.JS_ToCStringLen(ctx, &len, json) orelse return .{ .exception = m.qjs.JS_GetException(ctx) };
+    defer m.qjs.JS_FreeCString(ctx, text);
+    return switch (copyValidatedUtf8(dst, capacity, out_len, text[0..len])) {
+        .ok => .ok,
+        .buffer_too_small => blk: {
+            const SliceCopier = struct {
+                src: []const u8,
+                pub inline fn copy(self: @This(), buf: []u8, retry_len: *usize) bool {
+                    return copyValidatedUtf8(buf.ptr, buf.len, retry_len, self.src) == .ok;
+                }
+            };
+            cacheQjsJsonRetry(cache_allocator, out_len.*, out_cached, SliceCopier{ .src = text[0..len] });
+            break :blk .buffer_too_small;
+        },
+        .invalid_argument => .invalid_argument,
+    };
 }
 
 fn jscGet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8) Result {
@@ -577,22 +1130,47 @@ fn jscCall(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, function: Ac
         };
     }
     const target: m.jsc.JSObjectRef = @ptrCast(@constCast(lifted_function));
-    const apply = @import("../backend/jsc/value.zig").functionApply(ctx) orelse return .out_of_memory;
+    const lifted_this = common.liftValue(ctx_ref, this_value);
     var exception: m.jsc.JSValueRef = null;
-    var lifted_args = std.ArrayList(m.jsc.JSValueRef).empty;
-    defer lifted_args.deinit(allocator);
-    lifted_args.ensureTotalCapacityPrecise(allocator, args.len) catch return .out_of_memory;
-    for (args) |arg| lifted_args.appendAssumeCapacity(@import("../backend/jsc/common.zig").liftValue(ctx_ref, arg));
-    const arg_array = m.jsc.JSObjectMakeArray(ctx_ref, lifted_args.items.len, lifted_args.items.ptr, &exception);
-    if (exception != null) {
-        m.jsc.JSValueProtect(ctx_ref, exception);
-        return .{ .exception = exception };
+    const inline_cap = 8;
+    if (m.jsc.JSValueIsObject(ctx_ref, lifted_this)) {
+        var stack_args: [inline_cap]m.jsc.JSValueRef = undefined;
+        var heap_args = std.ArrayList(m.jsc.JSValueRef).empty;
+        defer heap_args.deinit(allocator);
+        const call_args: []const m.jsc.JSValueRef = if (args.len <= inline_cap) blk: {
+            for (args, 0..) |arg, idx| stack_args[idx] = common.liftValue(ctx_ref, arg);
+            break :blk stack_args[0..args.len];
+        } else blk: {
+            heap_args.ensureTotalCapacityPrecise(allocator, args.len) catch return .out_of_memory;
+            for (args) |arg| heap_args.appendAssumeCapacity(common.liftValue(ctx_ref, arg));
+            break :blk heap_args.items;
+        };
+        const value = m.jsc.JSObjectCallAsFunction(ctx_ref, target, @ptrCast(@constCast(lifted_this)), call_args.len, call_args.ptr, &exception);
+        if (exception != null) {
+            m.jsc.JSValueProtect(ctx_ref, exception);
+            return .{ .exception = exception };
+        }
+        if (value == null) return .out_of_memory;
+        m.jsc.JSValueProtect(ctx_ref, value);
+        return .{ .ok = value };
     }
-    if (arg_array == null) return .out_of_memory;
-    const lifted_this = @import("../backend/jsc/common.zig").liftValue(ctx_ref, this_value);
-    const apply_args = [_]m.jsc.JSValueRef{ lifted_this, arg_array };
-    // `apply` is the pristine Function.prototype.apply captured at context creation. Its object receiver is the target function, preserving the exact primitive/null/undefined `this` argument under strict mode.
-    const value = m.jsc.JSObjectCallAsFunction(ctx_ref, apply, target, apply_args.len, &apply_args, &exception);
+    const call_fn = @import("../backend/jsc/value.zig").functionCall(ctx) orelse return .out_of_memory;
+    // Pristine Function.prototype.call forwards primitive/null/undefined `this` directly without constructing a temporary JS array.
+    const call_inline_cap = inline_cap + 1;
+    var stack_call_args: [call_inline_cap]m.jsc.JSValueRef = undefined;
+    var heap_call_args = std.ArrayList(m.jsc.JSValueRef).empty;
+    defer heap_call_args.deinit(allocator);
+    const call_args: []const m.jsc.JSValueRef = if (args.len <= inline_cap) blk: {
+        stack_call_args[0] = lifted_this;
+        for (args, 0..) |arg, idx| stack_call_args[idx + 1] = common.liftValue(ctx_ref, arg);
+        break :blk stack_call_args[0 .. args.len + 1];
+    } else blk: {
+        heap_call_args.ensureTotalCapacityPrecise(allocator, args.len + 1) catch return .out_of_memory;
+        heap_call_args.appendAssumeCapacity(lifted_this);
+        for (args) |arg| heap_call_args.appendAssumeCapacity(common.liftValue(ctx_ref, arg));
+        break :blk heap_call_args.items;
+    };
+    const value = m.jsc.JSObjectCallAsFunction(ctx_ref, call_fn, target, call_args.len, call_args.ptr, &exception);
     if (exception != null) {
         m.jsc.JSValueProtect(ctx_ref, exception);
         return .{ .exception = exception };
@@ -689,12 +1267,20 @@ fn jscConstruct(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, functio
     if (!m.jsc.JSValueIsObject(ctx_ref, lifted_function) or !m.jsc.JSObjectIsConstructor(ctx_ref, @ptrCast(@constCast(lifted_function)))) {
         return jscTypeError(ctx, "value is not a constructor");
     }
-    var lifted_args = std.ArrayList(m.jsc.JSValueRef).empty;
-    defer lifted_args.deinit(allocator);
-    lifted_args.ensureTotalCapacityPrecise(allocator, args.len) catch return .out_of_memory;
-    for (args) |arg| lifted_args.appendAssumeCapacity(common.liftValue(ctx_ref, arg));
+    const inline_cap = 8;
+    var stack_args: [inline_cap]m.jsc.JSValueRef = undefined;
+    var heap_args = std.ArrayList(m.jsc.JSValueRef).empty;
+    defer heap_args.deinit(allocator);
+    const call_args: []const m.jsc.JSValueRef = if (args.len <= inline_cap) blk: {
+        for (args, 0..) |arg, idx| stack_args[idx] = common.liftValue(ctx_ref, arg);
+        break :blk stack_args[0..args.len];
+    } else blk: {
+        heap_args.ensureTotalCapacityPrecise(allocator, args.len) catch return .out_of_memory;
+        for (args) |arg| heap_args.appendAssumeCapacity(common.liftValue(ctx_ref, arg));
+        break :blk heap_args.items;
+    };
     var exception: m.jsc.JSValueRef = null;
-    const value = m.jsc.JSObjectCallAsConstructor(ctx_ref, @ptrCast(@constCast(lifted_function)), lifted_args.items.len, lifted_args.items.ptr, &exception);
+    const value = m.jsc.JSObjectCallAsConstructor(ctx_ref, @ptrCast(@constCast(lifted_function)), call_args.len, call_args.ptr, &exception);
     if (exception != null) {
         m.jsc.JSValueProtect(ctx_ref, exception);
         return .{ .exception = exception };
@@ -734,14 +1320,25 @@ fn jscInstanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, construct
     return jscBoolResult(ctx, jscCallIntrinsic(ctx, intrinsics.instance_of, &args));
 }
 
-fn jscParseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8) Result {
-    _ = allocator;
+pub fn parseJsonLocal(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8) Result {
+    return parseJsonLocalClassified(allocator, ctx, input, false);
+}
+
+pub fn parseJsonLocalClassified(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8, known_ascii_no_nul: bool) Result {
+    return switch (backend.active_backend) {
+        .jsc => jscParseJson(allocator, ctx, input, false, known_ascii_no_nul),
+        else => parseJson(allocator, ctx, input),
+    };
+}
+
+fn jscParseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8, comptime protect: bool, known_ascii_no_nul: bool) Result {
     const m = @import("../backend/jsc.zig");
     const common = @import("../backend/jsc/common.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
-    const text = common.jsStringFromSlice(input) orelse return .out_of_memory;
-    defer m.jsc.JSStringRelease(text);
-    const value = m.jsc.JSValueMakeFromJSONString(ctx_ref, text);
+    const text = if (known_ascii_no_nul) common.jsStringFromKnownAsciiNoNulWithAllocator(allocator, input) else common.jsStringFromSliceWithAllocator(allocator, input);
+    const resolved_text = text orelse return .out_of_memory;
+    defer m.jsc.JSStringRelease(resolved_text);
+    const value = m.jsc.JSValueMakeFromJSONString(ctx_ref, resolved_text);
     if (value == null) {
         const error_result = jscNewError(ctx, "invalid JSON");
         return switch (error_result) {
@@ -750,7 +1347,7 @@ fn jscParseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: 
             .out_of_memory => .out_of_memory,
         };
     }
-    m.jsc.JSValueProtect(ctx_ref, value);
+    if (protect) m.jsc.JSValueProtect(ctx_ref, value);
     return .{ .ok = value };
 }
 
@@ -798,18 +1395,95 @@ fn jscToUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: Act
     return .{ .ok = @import("../backend/jsc/common.zig").jsStringToOwnedAlloc(allocator, text) orelse return .out_of_memory };
 }
 
-fn jscToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
+fn jscCreateJsonString(ctx: ActiveEngine.Context, value: ActiveEngine.Value) union(enum) {
+    ok: @import("../backend/jsc.zig").jsc.JSStringRef,
+    invalid_argument,
+    out_of_memory,
+    exception: @import("../backend/jsc.zig").jsc.JSValueRef,
+} {
     const m = @import("../backend/jsc.zig");
+    const common = @import("../backend/jsc/common.zig");
+    const jsc_val = @import("../backend/jsc/value.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
+    const lifted = common.liftValue(ctx_ref, value);
     var exception: m.jsc.JSValueRef = null;
-    const result = m.jsc.JSValueCreateJSONString(ctx_ref, @import("../backend/jsc/common.zig").liftValue(ctx_ref, value), 0, &exception);
+    if (jsc_val.jsonStringifyFn(ctx)) |stringify_fn| {
+        const args = [_]m.jsc.JSValueRef{lifted};
+        const json_val = m.jsc.JSObjectCallAsFunction(ctx_ref, stringify_fn, null, 1, &args, &exception);
+        if (exception != null) {
+            m.jsc.JSValueProtect(ctx_ref, exception);
+            return .{ .exception = exception };
+        }
+        if (json_val == null or m.jsc.JSValueIsUndefined(ctx_ref, json_val)) return .invalid_argument;
+        const text = m.jsc.JSValueToStringCopy(ctx_ref, json_val, &exception);
+        if (exception != null) {
+            m.jsc.JSValueProtect(ctx_ref, exception);
+            return .{ .exception = exception };
+        }
+        return .{ .ok = text orelse return .out_of_memory };
+    }
+    const result = m.jsc.JSValueCreateJSONString(ctx_ref, lifted, 0, &exception);
     if (exception != null) {
         m.jsc.JSValueProtect(ctx_ref, exception);
         return .{ .exception = exception };
     }
-    const text = result orelse return .invalid_argument;
+    return .{ .ok = result orelse return .invalid_argument };
+}
+
+fn jscToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
+    const m = @import("../backend/jsc.zig");
+    const text = switch (jscCreateJsonString(ctx, value)) {
+        .ok => |s| s,
+        .invalid_argument => return .invalid_argument,
+        .out_of_memory => return .out_of_memory,
+        .exception => |e| return .{ .exception = e },
+    };
     defer m.jsc.JSStringRelease(text);
     return .{ .ok = @import("../backend/jsc/common.zig").jsStringToOwnedAlloc(allocator, text) orelse return .out_of_memory };
+}
+
+fn jscToJsonInto(
+    cache_allocator: ?std.mem.Allocator,
+    ctx: ActiveEngine.Context,
+    value: ActiveEngine.Value,
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_cached: *?[]u8,
+) BytesIntoResult {
+    const m = @import("../backend/jsc.zig");
+    const common = @import("../backend/jsc/common.zig");
+    const text = switch (jscCreateJsonString(ctx, value)) {
+        .ok => |s| s,
+        .invalid_argument => return .invalid_argument,
+        .out_of_memory => return .out_of_memory,
+        .exception => |e| return .{ .exception = e },
+    };
+    defer m.jsc.JSStringRelease(text);
+    if (dst) |out_ptr| {
+        const unit_len = m.jsc.JSStringGetLength(text);
+        if (unit_len > 0 and capacity >= unit_len * 3 + 1) {
+            const written = m.jsc.JSStringGetUTF8CString(text, out_ptr, capacity);
+            if (written > 0) {
+                out_len.* = written - 1;
+                return .ok;
+            }
+        }
+    }
+    if (common.jsStringToUtf8Into(text, dst, capacity, out_len)) return .ok;
+    if (cache_allocator) |alloc| {
+        if (out_len.* > 0) {
+            if (alloc.alloc(u8, out_len.*)) |buf| {
+                var retry_len: usize = 0;
+                if (common.jsStringToUtf8Into(text, buf.ptr, buf.len, &retry_len) and retry_len == buf.len) {
+                    out_cached.* = buf;
+                } else {
+                    alloc.free(buf);
+                }
+            } else |_| {}
+        }
+    }
+    return .buffer_too_small;
 }
 
 fn escargotOp(result: @import("../backend/escargot/c_api.zig").OpResult) Result {

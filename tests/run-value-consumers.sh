@@ -13,7 +13,7 @@ if [ "$(uname -s)" = Darwin ]; then
     LIBS=(-lm -framework Foundation -framework JavaScriptCore -lobjc -fsanitize=undefined)
 fi
 (cd "$ROOT" && zig build tool -- check-c-abi "$ARCHIVE")
-for consumer in value_contract_consumer value_edge_consumer jsc_bind_contract_consumer; do
+for consumer in value_contract_consumer value_edge_consumer jsc_bind_contract_consumer local_scope_consumer; do
     printf 'CONSUMER=%s
 ' "$consumer"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$ROOT/include" "$ROOT/tests/$consumer.c" "$ARCHIVE" \

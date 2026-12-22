@@ -65,11 +65,12 @@ test "async boundary: a packed alternate value cannot settle a primary promise" 
         try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_promise_create(primary_id, &request, &promise, &exception));
         defer _ = c_api.jsbay_value_release(promise);
         var foreign: u64 = 0;
-        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_number(alternate_id, 7, &foreign));
+        var eval_exc: u64 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(alternate_id, .{ .data = "7", .len = 1 }, .{ .data = "val.js", .len = 6 }, null, &foreign, &eval_exc));
         defer _ = c_api.jsbay_value_release(foreign);
         try std.testing.expectEqual(@as(c_int, 2), c_api.jsbay_promise_settle(request, 0, foreign));
         var local: u64 = 0;
-        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_number(primary_id, 7, &local));
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(primary_id, .{ .data = "7", .len = 1 }, .{ .data = "val.js", .len = 6 }, null, &local, &eval_exc));
         defer _ = c_api.jsbay_value_release(local);
         try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_promise_settle(request, 0, local));
         return;

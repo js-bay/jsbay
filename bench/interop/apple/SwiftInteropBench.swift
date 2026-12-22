@@ -13,25 +13,25 @@ private func elapsed(_ count: Int = iterations, _ operation: () throws -> Void) 
   return DispatchTime.now().uptimeNanoseconds - start
 }
 
-private func number(_ engine: Engine, _ source: String) throws {
-  let value = try engine.evaluate(source, filename: "interop.js")
-  defer { try? value.close() }
-  guard try value.number() == 42 else { throw JsBayError.status(JsBayStatus.invalidArgument) }
+private func evalNumber(_ turn: TurnScope, _ source: String) throws {
+  let mark = try turn.mark()
+  defer { try? turn.rewind(mark) }
+  let value = try turn.evaluate(source, filename: "interop.js")
+  let number = try TurnScope.asNumber(value) ?? turn.toNumber(value)
+  guard number == 42 else { throw JsBayError.status(JsBayStatus.invalidArgument) }
 }
 
 private func lifecycle() throws -> UInt64 {
   for index in 0..<warmup {
     let engine = try Engine(id: Int32(1_500_000 + index), allowMainRunLoopAttach: true)
     defer { try? engine.close() }
-    try number(engine, "42")
+    try engine.withTurn { turn in try evalNumber(turn, "42") }
   }
   let start = DispatchTime.now().uptimeNanoseconds
   for index in 0..<100 {
-    do {
-      let engine = try Engine(id: Int32(1_500_100 + index), allowMainRunLoopAttach: true)
-      defer { try? engine.close() }
-      try number(engine, "42")
-    }
+    let engine = try Engine(id: Int32(1_500_100 + index), allowMainRunLoopAttach: true)
+    defer { try? engine.close() }
+    try engine.withTurn { turn in try evalNumber(turn, "42") }
   }
   return DispatchTime.now().uptimeNanoseconds - start
 }
@@ -39,22 +39,34 @@ private func lifecycle() throws -> UInt64 {
 do {
   let engine = try Engine(id: 1_400_001, allowMainRunLoopAttach: true)
   defer { try? engine.close() }
-  let callback = try engine.bind("benchCallback") { _, _ in try engine.number(42) }
+  let callback = try engine.bindLocal("benchCallback") { _, _, _ in TurnScope.int32(42) }
   defer { try? callback.close() }
-  let eval = try elapsed { try number(engine, "var n=0; for(var i=0;i<64;i++)n+=i; 42") }
-  let callbackTime = try elapsed { try number(engine, "benchCallback()") }
-  let textJSON = try elapsed {
-    let value = try engine.evaluate("({text:'public interop',count:42})", filename: "text-json.js")
-    defer { try? value.close() }
-    guard try value.json() == "{\"text\":\"public interop\",\"count\":42}" else {
-      throw JsBayError.status(JsBayStatus.invalidArgument)
+  let eval = try engine.withTurn { turn in
+    try elapsed { try evalNumber(turn, "var n=0; for(var i=0;i<64;i++)n+=i; 42") }
+  }
+  let callbackTime = try engine.withTurn { turn in
+    try elapsed { try evalNumber(turn, "benchCallback()") }
+  }
+  let textJSON = try engine.withTurn { turn in
+    try elapsed {
+      let mark = try turn.mark()
+      defer { try? turn.rewind(mark) }
+      let value = try turn.evaluate("({text:'public interop',count:42})", filename: "text-json.js")
+      guard try turn.toJson(value) == "{\"text\":\"public interop\",\"count\":42}" else {
+        throw JsBayError.status(JsBayStatus.invalidArgument)
+      }
     }
   }
   let input = Data(repeating: 7, count: payloadSize)
-  let buffer = try elapsed {
-    let value = try engine.arrayBuffer(input)
-    defer { try? value.close() }
-    guard try value.bytes() == input else { throw JsBayError.status(JsBayStatus.invalidArgument) }
+  let buffer = try engine.withTurn { turn in
+    try elapsed {
+      let mark = try turn.mark()
+      defer { try? turn.rewind(mark) }
+      let value = try turn.newArrayBuffer(input)
+      guard try turn.copyBuffer(value) == input else {
+        throw JsBayError.status(JsBayStatus.invalidArgument)
+      }
+    }
   }
   let life = try lifecycle()
   print("\(eval) \(callbackTime) \(textJSON) \(buffer) \(life)")

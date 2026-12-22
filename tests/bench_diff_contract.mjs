@@ -277,6 +277,78 @@ test('auto-discovers matching baseline in baselines-dir and skips when none matc
   });
 });
 
+test('supports jsbay-engine-bench schema v2 records and noise-guarded baseline matching', () => {
+  const v2Row = (workload, path, p50Ns, iqrNs = 1.0, backend = 'quickjs_ng', status = 'ok') =>
+    JSON.stringify({
+      schema_version: 2,
+      suite: 'jsbay-engine-bench',
+      backend,
+      optimize: 'fast',
+      workload,
+      category: 'calls',
+      path,
+      status,
+      p50_ns: p50Ns,
+      iqr_ns: iqrNs,
+      reason: status === 'ok' ? '' : 'unsupported on backend',
+    });
+
+  withTempDir(dir => {
+    const baselinesDir = join(dir, 'baselines');
+    mkdirSync(baselinesDir, { recursive: true });
+    writeFileSync(
+      join(baselinesDir, 'apple-m4.json'),
+      JSON.stringify({
+        schema_version: 2,
+        suite: 'jsbay-engine-bench',
+        backend: 'quickjs_ng',
+        optimize: 'fast',
+        cpu_model: 'Apple M4',
+        workloads: [
+          { workload: 'local_i32', path: 'jsbay', status: 'ok', p50_ns: 2.0, iqr_ns: 0.5 },
+          { workload: 'call_js_0', path: 'jsbay', status: 'ok', p50_ns: 100.0, iqr_ns: 2.0 },
+          { workload: 'bytecode_only', path: 'jsbay', status: 'unsupported', reason: 'unsupported' },
+        ],
+      }),
+    );
+
+    const withinNoise = evaluateBenchDiff({
+      baseText: [
+        v2Row('local_i32', 'jsbay', 2.0, 0.5),
+        v2Row('call_js_0', 'jsbay', 100.0, 2.0),
+        v2Row('bytecode_only', 'jsbay', 1.0, 0.0, 'quickjs_ng', 'unsupported'),
+      ].join('\n'),
+      headText: [
+        // +50% on a 2ns op is +1ns, well below the 5ns noise floor.
+        v2Row('local_i32', 'jsbay', 3.0, 0.5),
+        v2Row('call_js_0', 'jsbay', 105.0, 2.0),
+        v2Row('bytecode_only', 'jsbay', 1.0, 0.0, 'quickjs_ng', 'unsupported'),
+      ].join('\n'),
+      thresholdPct: 15,
+      backend: 'quickjs_ng',
+      optimize: 'ReleaseFast',
+      cpuModel: 'Apple M4',
+      baselinesDir,
+    });
+    assert.equal(withinNoise.baseline.matched, true);
+    assert.equal(withinNoise.hasRegression, false);
+
+    const regressed = evaluateBenchDiff({
+      baseText: [v2Row('call_js_0', 'jsbay', 100.0, 2.0)].join('\n'),
+      headText: [v2Row('call_js_0', 'jsbay', 140.0, 2.0)].join('\n'),
+      thresholdPct: 15,
+      backend: 'quickjs_ng',
+      optimize: 'ReleaseFast',
+      cpuModel: 'Apple M4',
+      baselinesDir,
+    });
+    assert.equal(regressed.baseline.matched, true);
+    assert.equal(regressed.ab.hasRegression, true);
+    assert.equal(regressed.baseline.hasRegression, true);
+    assert.equal(regressed.hasRegression, true);
+  });
+});
+
 test('bench-diff.sh rejects invalid arguments and supports --help', () => {
   const helpRun = spawnSync('bash', [benchDiffScript, '--help'], { encoding: 'utf8' });
   assert.equal(helpRun.status, 0);

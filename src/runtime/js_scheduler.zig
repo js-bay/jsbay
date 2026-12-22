@@ -61,6 +61,7 @@ pub const Execution = struct {
     scheduler: js_event_loop.Scheduler.Execution,
     instance_id: i32,
     budget_armed: bool,
+    fast_control: ?*@import("runtime_control.zig").InterruptState = null,
     scheduler_active: bool = true,
     budget_active: bool = true,
     cpu_scope: execution_cpu.Scope,
@@ -74,7 +75,11 @@ pub const Execution = struct {
     pub fn endBudget(self: *Execution) void {
         if (!self.budget_active) return;
         self.budget_active = false;
-        if (self.budget_armed) @import("runtime_control.zig").endExecutionBudget(self.instance_id);
+        if (self.fast_control) |ctrl| {
+            @import("runtime_control.zig").endExecutionDepthFast(ctrl);
+        } else if (self.budget_armed) {
+            @import("runtime_control.zig").endExecutionBudget(self.instance_id);
+        }
         self.cpu_scope.end();
     }
 
@@ -87,14 +92,18 @@ pub const Execution = struct {
 /// Drain a checkpoint after leaving the scheduler execution scope while retaining its original runtime budget lease.
 pub fn checkpointAfterExecution(execution: *Execution, ctx: ActiveEngine.Context) void {
     execution.endScheduler();
-    checkpoint(execution.instance_id, ctx);
+    if (ActiveEngine.hasPendingCheckpointWork(ctx)) checkpoint(execution.instance_id, ctx);
     execution.endBudget();
 }
 
 /// Packed variant of checkpointAfterExecution.
 pub fn checkpointInstanceAfterExecution(execution: *Execution) void {
     execution.endScheduler();
-    checkpointInstance(execution.instance_id);
+    const instance = instance_map.getInstance(execution.instance_id);
+    if (instance) |inst| switch (inst.engine_handles) {
+        .mono => |m| if (ActiveEngine.hasPendingCheckpointWork(m.ctx)) checkpoint(execution.instance_id, m.ctx),
+        .packed_alt => |a| if (@import("../backend_dispatch.zig").hasPendingCheckpointWorkPacked(a.tag, .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr })) checkpointInstance(execution.instance_id),
+    };
     execution.endBudget();
 }
 
@@ -131,6 +140,19 @@ pub fn beginExecution(instance_id: i32) ?Execution {
     if (!@import("runtime_control.zig").canEnterExecution(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     return .{ .scheduler = instance.loop.scheduler.beginExecution(), .instance_id = instance_id, .budget_armed = @import("runtime_control.zig").beginExecutionBudget(instance_id), .cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else .{} };
+}
+
+pub fn beginExecutionFast(instance: *instance_map.EngineInstance) ?Execution {
+    const ctrl = @atomicLoad(?*@import("runtime_control.zig").InterruptState, &instance.control_state, .acquire) orelse return beginExecution(instance.instance_id);
+    if (!@import("runtime_control.zig").canEnterFast(ctrl)) return beginExecution(instance.instance_id);
+    @import("runtime_control.zig").beginExecutionDepthFast(ctrl);
+    return .{
+        .scheduler = instance.loop.scheduler.beginExecution(),
+        .instance_id = instance.instance_id,
+        .budget_armed = false,
+        .fast_control = ctrl,
+        .cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else .{},
+    };
 }
 
 pub fn beginSyncWait(instance_id: i32) ?js_event_loop.Scheduler.SyncWait {

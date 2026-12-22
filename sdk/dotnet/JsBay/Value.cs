@@ -68,103 +68,88 @@ public sealed class Value : IDisposable
     public ValueKind Kind()
     {
         var current = RequireUsable();
-        Engine.RequireOk(Native.Type(current, out var kind));
-        return kind;
+        return Engine.RunTurn(scope =>
+        {
+            var local = Engine.ImportLocal(scope, current);
+            Engine.RequireOk(Native.LocalType(scope, local, out var kind));
+            return kind;
+        });
     }
     public bool Bool()
     {
         var current = RequireUsable();
-        Engine.RequireOk(Native.ToBool(current, out var value));
-        return value;
+        return Engine.RunTurn(scope =>
+        {
+            var local = Engine.ImportLocal(scope, current);
+            Engine.RequireOk(Native.LocalToBool(scope, local, out var value));
+            return value;
+        });
     }
     public double Number()
     {
         var current = RequireUsable();
-        Engine.RequireOk(Native.ToNumber(current, out var value));
-        return value;
+        return Engine.RunTurn(scope =>
+        {
+            var local = Engine.ImportLocal(scope, current);
+            Engine.RequireOk(Native.LocalToNumber(scope, local, out var value));
+            return value;
+        });
     }
     [SuppressMessage("Naming", "CA1720", Justification = "Matches the JavaScript type converted by the public API.")]
-    public string String() => Text(Native.ToUtf8);
-    public string Json() => Text(Native.ToJson);
+    public string String()
+    {
+        var current = RequireUsable();
+        return Engine.RunTurn(scope => Engine.LocalString(scope, Engine.ImportLocal(scope, current), json: false));
+    }
+    public string Json()
+    {
+        var current = RequireUsable();
+        return Engine.RunTurn(scope => Engine.LocalString(scope, Engine.ImportLocal(scope, current), json: true));
+    }
 
     public byte[] Bytes()
     {
-        var status = Native.CopyBuffer(RequireUsable(), out var bytes, out var exception);
-        try
-        {
-            Engine.VoidResult(status, exception);
-            if (bytes.Length > int.MaxValue)
-            {
-                throw new JsBayException(Status.OutOfMemory);
-            }
-
-            var copy = new byte[(int)bytes.Length];
-            if (copy.Length != 0)
-            {
-                Marshal.Copy(bytes.Data, copy, 0, copy.Length);
-            }
-
-            return copy;
-        }
-        finally
-        {
-            if (bytes.Data != IntPtr.Zero)
-            {
-                Native.FreeBytes(bytes);
-            }
-        }
+        var current = RequireUsable();
+        return Engine.RunTurn(scope => Engine.LocalBuffer(scope, Engine.ImportLocal(scope, current)));
     }
 
     public Value Get(string key) => Engine.WithUtf8(key, allowNul: false, text =>
     {
-        var status = Native.Get(RequireUsable(), text, out var value, out var exception);
-        return Engine.ValueResult(status, value, exception);
+        var current = RequireUsable();
+        return Engine.RunTurn(scope =>
+        {
+            var local = Engine.ImportLocal(scope, current);
+            var status = Native.LocalGet(scope, local, text, out var value, out var exception);
+            return Engine.RetainLocalResult(scope, status, value, exception);
+        });
     });
 
     public void Set(string key, Value value)
     {
         Engine.RequireSame(value);
+        var current = RequireUsable();
+        var valHandle = value.RequireUsable();
         Engine.WithUtf8(key, allowNul: false, text =>
         {
-            var status = Native.Set(RequireUsable(), text, value.RequireUsable(), out var exception);
-            Engine.VoidResult(status, exception);
+            Engine.RunTurn(scope =>
+            {
+                var targetLocal = Engine.ImportLocal(scope, current);
+                var valueLocal = Engine.ImportLocal(scope, valHandle);
+                var status = Native.LocalSet(scope, targetLocal, text, valueLocal, out var exception);
+                Engine.CheckTurnResult(scope, status, exception);
+                return 0;
+            });
             return 0;
         });
     }
 
     public Value Call(Value? thisValue = null, IReadOnlyList<Value>? args = null)
     {
-        var receiver = thisValue ?? Engine.Undefined();
-        try
+        var current = RequireUsable();
+        if (thisValue is not null)
         {
-            Engine.RequireSame(receiver);
-            args ??= Array.Empty<Value>();
-            var handles = new ulong[args.Count];
-            for (var index = 0; index < handles.Length; index++)
-            {
-                Engine.RequireSame(args[index]);
-                handles[index] = args[index].RequireUsable();
-            }
-            unsafe
-            {
-                fixed (ulong* pointer = handles)
-                {
-                    var status = Native.Call(RequireUsable(), receiver.RequireUsable(), (IntPtr)pointer, (nuint)handles.Length, out var value, out var exception);
-                    return Engine.ValueResult(status, value, exception);
-                }
-            }
+            Engine.RequireSame(thisValue);
         }
-        finally
-        {
-            if (thisValue is null)
-            {
-                receiver.Dispose();
-            }
-        }
-    }
-
-    public Value Construct(IReadOnlyList<Value>? args = null)
-    {
         args ??= Array.Empty<Value>();
         var handles = new ulong[args.Count];
         for (var index = 0; index < handles.Length; index++)
@@ -172,42 +157,103 @@ public sealed class Value : IDisposable
             Engine.RequireSame(args[index]);
             handles[index] = args[index].RequireUsable();
         }
-        unsafe
+        return Engine.RunTurn(scope =>
         {
-            fixed (ulong* pointer = handles)
+            var fnLocal = Engine.ImportLocal(scope, current);
+            var recvLocal = thisValue is not null ? Engine.ImportLocal(scope, thisValue.RequireUsable()) : TurnScope.Undefined;
+            var localArgs = new ulong[handles.Length];
+            for (var i = 0; i < handles.Length; i++)
             {
-                var status = Native.Construct(RequireUsable(), (IntPtr)pointer, (nuint)handles.Length, out var value, out var exception);
-                return Engine.ValueResult(status, value, exception);
+                localArgs[i] = Engine.ImportLocal(scope, handles[i]);
             }
+            unsafe
+            {
+                fixed (ulong* pointer = localArgs)
+                {
+                    var status = Native.LocalCall(scope, fnLocal, recvLocal, (IntPtr)pointer, (nuint)localArgs.Length, out var value, out var exception);
+                    return Engine.RetainLocalResult(scope, status, value, exception);
+                }
+            }
+        });
+    }
+
+    public Value Construct(IReadOnlyList<Value>? args = null)
+    {
+        var current = RequireUsable();
+        args ??= Array.Empty<Value>();
+        var handles = new ulong[args.Count];
+        for (var index = 0; index < handles.Length; index++)
+        {
+            Engine.RequireSame(args[index]);
+            handles[index] = args[index].RequireUsable();
         }
+        return Engine.RunTurn(scope =>
+        {
+            var fnLocal = Engine.ImportLocal(scope, current);
+            var localArgs = new ulong[handles.Length];
+            for (var i = 0; i < handles.Length; i++)
+            {
+                localArgs[i] = Engine.ImportLocal(scope, handles[i]);
+            }
+            unsafe
+            {
+                fixed (ulong* pointer = localArgs)
+                {
+                    var status = Native.LocalConstruct(scope, fnLocal, (IntPtr)pointer, (nuint)localArgs.Length, out var value, out var exception);
+                    return Engine.RetainLocalResult(scope, status, value, exception);
+                }
+            }
+        });
     }
 
     public bool Has(string key) => Engine.WithUtf8(key, allowNul: false, text =>
     {
-        var status = Native.Has(RequireUsable(), text, out var found, out var exception);
-        Engine.VoidResult(status, exception);
-        return found;
+        var current = RequireUsable();
+        return Engine.RunTurn(scope =>
+        {
+            var targetLocal = Engine.ImportLocal(scope, current);
+            var status = Native.LocalHas(scope, targetLocal, text, out var found, out var exception);
+            Engine.CheckTurnResult(scope, status, exception);
+            return found;
+        });
     });
 
     public bool Delete(string key) => Engine.WithUtf8(key, allowNul: false, text =>
     {
-        var status = Native.Delete(RequireUsable(), text, out var deleted, out var exception);
-        Engine.VoidResult(status, exception);
-        return deleted;
+        var current = RequireUsable();
+        return Engine.RunTurn(scope =>
+        {
+            var targetLocal = Engine.ImportLocal(scope, current);
+            var status = Native.LocalDelete(scope, targetLocal, text, out var deleted, out var exception);
+            Engine.CheckTurnResult(scope, status, exception);
+            return deleted;
+        });
     });
 
     public Value Keys()
     {
-        var status = Native.Keys(RequireUsable(), out var value, out var exception);
-        return Engine.ValueResult(status, value, exception);
+        var current = RequireUsable();
+        return Engine.RunTurn(scope =>
+        {
+            var targetLocal = Engine.ImportLocal(scope, current);
+            var status = Native.LocalKeys(scope, targetLocal, out var value, out var exception);
+            return Engine.RetainLocalResult(scope, status, value, exception);
+        });
     }
 
     public bool InstanceOf(Value constructor)
     {
         Engine.RequireSame(constructor);
-        var status = Native.InstanceOf(RequireUsable(), constructor.RequireUsable(), out var result, out var exception);
-        Engine.VoidResult(status, exception);
-        return result;
+        var current = RequireUsable();
+        var ctorHandle = constructor.RequireUsable();
+        return Engine.RunTurn(scope =>
+        {
+            var targetLocal = Engine.ImportLocal(scope, current);
+            var ctorLocal = Engine.ImportLocal(scope, ctorHandle);
+            var status = Native.LocalInstanceOf(scope, targetLocal, ctorLocal, out var result, out var exception);
+            Engine.CheckTurnResult(scope, status, exception);
+            return result;
+        });
     }
 
     internal ulong RequireUsable()
@@ -276,38 +322,5 @@ public sealed class Value : IDisposable
         }
         handle = 0;
         ownership = ValueOwnership.Closed;
-    }
-
-    private delegate Status TextNative(ulong value, out Native.Bytes bytes, out ulong exception);
-    private string Text(TextNative native)
-    {
-        var status = native(RequireUsable(), out var bytes, out var exception);
-        try
-        {
-            Engine.VoidResult(status, exception);
-            if (bytes.Length > int.MaxValue)
-            {
-                throw new JsBayException(Status.OutOfMemory);
-            }
-
-            var managed = new byte[(int)bytes.Length];
-            if (managed.Length != 0)
-            {
-                Marshal.Copy(bytes.Data, managed, 0, managed.Length);
-            }
-
-            try
-            {
-                return StrictUtf8.GetString(managed);
-            }
-            catch (DecoderFallbackException) { throw new JsBayException(Status.InvalidArgument, "js-bay returned invalid UTF-8."); }
-        }
-        finally
-        {
-            if (bytes.Data != IntPtr.Zero)
-            {
-                Native.FreeBytes(bytes);
-            }
-        }
     }
 }

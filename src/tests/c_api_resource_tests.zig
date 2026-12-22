@@ -128,26 +128,49 @@ const NoCopyTestState = struct {
     }
 };
 
-test "c_api: jsbay_value_new_array_buffer_no_copy lifecycle and failure guarantees" {
+test "c_api: jsbay_local_new_array_buffer_no_copy lifecycle and failure guarantees" {
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
 
     // 1. Normal buffer
     var state = NoCopyTestState{};
     var payload = [_]u8{ 11, 22, 33, 44 };
-    var out_val: u64 = 0;
-    const status = c_api.jsbay_value_new_array_buffer_no_copy(id, &payload, payload.len, NoCopyTestState.dealloc, &state, &out_val);
-    try std.testing.expectEqual(API_OK, status);
-    try std.testing.expect(out_val != 0);
+    const CreateCtx = struct {
+        payload: []u8,
+        state: *NoCopyTestState,
+        out_val: u64 = 0,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            const st = c_api.jsbay_local_new_array_buffer_no_copy(scope, self.payload.ptr, self.payload.len, NoCopyTestState.dealloc, self.state, &lv);
+            if (st != API_OK or lv == 0) {
+                self.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            var buf: [16]u8 = undefined;
+            var out_len: usize = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_copy_buffer_into(scope, lv, &buf, buf.len, &out_len, &exc) != API_OK) {
+                self.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            std.testing.expectEqualSlices(u8, self.payload, buf[0..out_len]) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            if (c_api.jsbay_local_retain(scope, lv, &self.out_val) != API_OK) {
+                self.err = error.TestUnexpectedResult;
+            }
+            return 0;
+        }
+    };
+    var create_ctx = CreateCtx{ .payload = &payload, .state = &state };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, CreateCtx.run, &create_ctx));
+    if (create_ctx.err) |e| return e;
 
-    var copied: c_api.Bytes = .{ .data = null, .len = 0 };
-    var exception: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_copy_buffer(out_val, &copied, &exception));
-    defer c_api.jsbay_free_bytes(copied);
-    try std.testing.expectEqualSlices(u8, &payload, copied.data.?[0..copied.len]);
-
-    // Release value and destroy engine to ensure collection across all backends
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_release(out_val));
+    // Release retained value and destroy engine to ensure collection across all backends
+    try std.testing.expectEqual(API_OK, c_api.jsbay_value_release(create_ctx.out_val));
     _ = c_api.jsbay_engine_run_gc(id);
     c_api.jsbay_engine_destroy(id);
     try std.testing.expectEqual(@as(usize, 1), state.dealloc_calls);
@@ -157,28 +180,38 @@ test "c_api: jsbay_value_new_array_buffer_no_copy lifecycle and failure guarante
     try std.testing.expect(c_api.jsbay_engine_create(id2, null, null));
     defer c_api.jsbay_engine_destroy(id2);
 
-    // 2. len == 0 fires deallocator immediately and returns an empty ArrayBuffer
     var state_zero = NoCopyTestState{};
-    var out_zero: u64 = 0;
-    const status_zero = c_api.jsbay_value_new_array_buffer_no_copy(id2, null, 0, NoCopyTestState.dealloc, &state_zero, &out_zero);
-    try std.testing.expectEqual(API_OK, status_zero);
-    try std.testing.expect(out_zero != 0);
-    try std.testing.expectEqual(@as(usize, 1), state_zero.dealloc_calls);
-    defer _ = c_api.jsbay_value_release(out_zero);
-
-    // 3. len > 0 with data == null fires deallocator immediately and returns INVALID_ARGUMENT
     var state_bad = NoCopyTestState{};
-    var out_bad: u64 = 0;
-    const status_bad = c_api.jsbay_value_new_array_buffer_no_copy(id2, null, 10, NoCopyTestState.dealloc, &state_bad, &out_bad);
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, status_bad);
-    try std.testing.expectEqual(@as(u64, 0), out_bad);
-    try std.testing.expectEqual(@as(usize, 1), state_bad.dealloc_calls);
-
-    // 4. Missing instance fires deallocator immediately and returns INSTANCE_NOT_FOUND
     var state_missing = NoCopyTestState{};
-    var out_missing: u64 = 0;
-    const status_missing = c_api.jsbay_value_new_array_buffer_no_copy(999999, &payload, payload.len, NoCopyTestState.dealloc, &state_missing, &out_missing);
-    try std.testing.expectEqual(API_INSTANCE_NOT_FOUND, status_missing);
+    const EdgeCtx = struct {
+        zero: *NoCopyTestState,
+        bad: *NoCopyTestState,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var out_zero: u64 = 0;
+            if (c_api.jsbay_local_new_array_buffer_no_copy(scope, null, 0, NoCopyTestState.dealloc, self.zero, &out_zero) != API_OK or
+                out_zero == 0 or self.zero.dealloc_calls != 1)
+            {
+                self.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            var out_bad: u64 = 99;
+            if (c_api.jsbay_local_new_array_buffer_no_copy(scope, null, 10, NoCopyTestState.dealloc, self.bad, &out_bad) != API_INVALID_ARGUMENT or
+                out_bad != 0 or self.bad.dealloc_calls != 1)
+            {
+                self.err = error.TestUnexpectedResult;
+            }
+            return 0;
+        }
+    };
+    var edge_ctx = EdgeCtx{ .zero = &state_zero, .bad = &state_bad };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id2, EdgeCtx.run, &edge_ctx));
+    if (edge_ctx.err) |e| return e;
+
+    var out_missing: u64 = 99;
+    const status_missing = c_api.jsbay_local_new_array_buffer_no_copy(0, &payload, payload.len, NoCopyTestState.dealloc, &state_missing, &out_missing);
+    try std.testing.expectEqual(API_STALE_VALUE, status_missing);
     try std.testing.expectEqual(@as(u64, 0), out_missing);
     try std.testing.expectEqual(@as(usize, 1), state_missing.dealloc_calls);
 }
@@ -198,90 +231,156 @@ test "c_api: jsbay_engine_post_gc accepts and coalesces" {
     try std.testing.expect(!c_api.jsbay_engine_post_gc(999999, 0));
 }
 
-test "c_api: nanbox hyper_box primitive fast paths bypass lock without engine handles" {
+test "c_api: nanbox hyper_value local primitive fast paths bypass heap handles" {
     const HV = value_mod.HyperValue;
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
-    // Numbers (Float and Int32)
+    const FastCtx = struct {
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const float_val = HV.fromFloat(123.456).raw;
+            var out_num: f64 = 0;
+            testing.expectEqual(API_OK, c_api.jsbay_local_to_number(scope, float_val, &out_num)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(f64, 123.456), out_num) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            var kind: c_int = -1;
+            testing.expectEqual(API_OK, c_api.jsbay_local_type(scope, float_val, &kind)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(c_int, 3), kind) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            var out_bool: bool = true;
+            testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_local_to_bool(scope, float_val, &out_bool)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            const bool_val = HV.fromBool(true).raw;
+            testing.expectEqual(API_OK, c_api.jsbay_local_to_bool(scope, bool_val, &out_bool)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expect(out_bool) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(API_OK, c_api.jsbay_local_type(scope, bool_val, &kind)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(c_int, 2), kind) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_local_to_number(scope, bool_val, &out_num)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            testing.expectEqual(API_OK, c_api.jsbay_local_type(scope, HV.undefinedValue().raw, &kind)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(c_int, 0), kind) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(API_OK, c_api.jsbay_local_type(scope, HV.nullValue().raw, &kind)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(c_int, 1), kind) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            var sso_val: u64 = 0;
+            testing.expectEqual(API_OK, c_api.jsbay_local_new_string(scope, .{ .data = "hello", .len = 5 }, &sso_val)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(API_OK, c_api.jsbay_local_type(scope, sso_val, &kind)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(c_int, 4), kind) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            var utf8_buf: [16]u8 = undefined;
+            var out_len: usize = 0;
+            var out_exc: u64 = 0;
+            testing.expectEqual(API_OK, c_api.jsbay_local_to_utf8_into(scope, sso_val, &utf8_buf, utf8_buf.len, &out_len, &out_exc)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqualStrings("hello", utf8_buf[0..out_len]) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            testing.expectEqual(API_OK, c_api.jsbay_local_to_utf8_into(scope, float_val, &utf8_buf, utf8_buf.len, &out_len, &out_exc)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqualStrings("123.456", utf8_buf[0..out_len]) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(API_OK, c_api.jsbay_local_to_utf8_into(scope, bool_val, &utf8_buf, utf8_buf.len, &out_len, &out_exc)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqualStrings("true", utf8_buf[0..out_len]) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(API_STALE_VALUE, c_api.jsbay_local_type(scope, HV.empty().raw, &kind)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            const corrupt_sso: u64 = 0xFFFE_0700_0000_0000;
+            testing.expectEqual(API_STALE_VALUE, c_api.jsbay_local_to_utf8_into(scope, corrupt_sso, &utf8_buf, utf8_buf.len, &out_len, &out_exc)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(API_STALE_VALUE, c_api.jsbay_local_type(scope, corrupt_sso, &kind)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            return 0;
+        }
+        const testing = std.testing;
+    };
+    var fast_ctx = FastCtx{};
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, FastCtx.run, &fast_ctx));
+    if (fast_ctx.err) |e| return e;
+
     const float_val = HV.fromFloat(123.456).raw;
-    var out_num: f64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_to_number(float_val, &out_num));
-    try std.testing.expectEqual(@as(f64, 123.456), out_num);
-
-    var kind: c_int = -1;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_type(float_val, &kind));
-    try std.testing.expectEqual(@as(c_int, 3), kind);
-
-    var out_bool: bool = true;
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_to_bool(float_val, &out_bool));
-
     var retained_float: u64 = 0;
     try std.testing.expectEqual(API_OK, c_api.jsbay_value_retain(float_val, &retained_float));
     try std.testing.expectEqual(float_val, retained_float);
     try std.testing.expectEqual(API_OK, c_api.jsbay_value_release(float_val));
 
-    // Booleans
-    const bool_val = HV.fromBool(true).raw;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_to_bool(bool_val, &out_bool));
-    try std.testing.expectEqual(true, out_bool);
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_type(bool_val, &kind));
-    try std.testing.expectEqual(@as(c_int, 2), kind);
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_to_number(bool_val, &out_num));
-
-    // Special: undefined & null
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_type(HV.undefinedValue().raw, &kind));
-    try std.testing.expectEqual(@as(c_int, 0), kind);
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_type(HV.nullValue().raw, &kind));
-    try std.testing.expectEqual(@as(c_int, 1), kind);
-
-    // SSO String
-    const sso_val = (HV.fromSso("hello") orelse return error.TestUnexpectedResult).raw;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_type(sso_val, &kind));
-    try std.testing.expectEqual(@as(c_int, 4), kind);
-
-    var out_bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-    var out_exc: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_to_utf8(sso_val, &out_bytes, &out_exc));
-    defer c_api.jsbay_free_bytes(out_bytes);
-    try std.testing.expectEqual(@as(usize, 5), out_bytes.len);
-    try std.testing.expectEqualStrings("hello", out_bytes.data.?[0..out_bytes.len]);
-
-    // Non-string unboxed primitives reject to_utf8 as invalid argument
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_to_utf8(float_val, &out_bytes, &out_exc));
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_to_utf8(bool_val, &out_bytes, &out_exc));
-
-    // Empty value returns stale
+    const corrupt_sso: u64 = 0xFFFE_0700_0000_0000;
     try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_retain(HV.empty().raw, &retained_float));
     try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(HV.empty().raw));
-    try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_type(HV.empty().raw, &kind));
-
-    // Corrupt SSO handle (length 7 in bits 47..40) is rejected as stale handle
-    const corrupt_sso: u64 = 0xFFFE_0700_0000_0000;
-    try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_to_utf8(corrupt_sso, &out_bytes, &out_exc));
-    try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_type(corrupt_sso, &kind));
     try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_retain(corrupt_sso, &retained_float));
     try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(corrupt_sso));
-
-    // Direct register SSO string creation and zero-copy extraction
-    var created_sso: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_new_sso_string("abc", 3, &created_sso));
-    var extracted_buf: [6]u8 = undefined;
-    var extracted_len: usize = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_value_to_sso_utf8(created_sso, &extracted_buf, &extracted_len));
-    try std.testing.expectEqual(@as(usize, 3), extracted_len);
-    try std.testing.expectEqualStrings("abc", extracted_buf[0..extracted_len]);
-
-    // Null safety guards for SSO C APIs
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_new_sso_string("abc", 3, null));
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_new_sso_string(null, 1, &created_sso));
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_to_sso_utf8(created_sso, null, &extracted_len));
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_to_sso_utf8(created_sso, &extracted_buf, null));
-
-    // Reject SSO creation for strings longer than 6 bytes
-    var overflow_sso: u64 = 0;
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_new_sso_string("toolong", 7, &overflow_sso));
-
-    // Reject non-SSO value in to_sso_utf8
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_value_to_sso_utf8(float_val, &extracted_buf, &extracted_len));
 }
 
 test "api_value: native callback returning unboxed double synthesizes float without error" {

@@ -21,6 +21,7 @@ pub const Driver = struct {
     /// Host.schedule / race soft-cancel pairs in flight. detach waits so Host may free context only after cancel returns.
     host_ops_in_flight: usize = 0,
     host_ops_cv: zev.Condition = .init,
+    failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_error: ?Error = null,
     /// Max Notifier+Timer callbacks per turn passed to `zev.Loop.dispatchEventsLimited`. `null` = unlimited.
     dispatch_budget: ?usize = null,
@@ -113,6 +114,10 @@ pub const Driver = struct {
         self.state_mutex.lock();
         defer self.state_mutex.unlock();
         return self.last_error;
+    }
+
+    pub inline fn hasFailedFast(self: *const Driver) bool {
+        return self.failed.load(.acquire);
     }
 
     /// Runs one complete browser turn and returns an absolute deadline, zero for immediately ready work, or null while idle.
@@ -316,6 +321,7 @@ pub const Driver = struct {
             return error.Attached;
         }
         self.last_error = null;
+        self.failed.store(false, .release);
         self.stop_requested = false;
         self.mode = .attached;
         self.attached = .{ .host = host, .drive = drive, .context = context };
@@ -402,9 +408,7 @@ pub const Driver = struct {
         return if (hooks.should_stop) |stop| stop(hooks.context) else false;
     }
     fn hasFailure(self: *Driver) bool {
-        self.state_mutex.lock();
-        defer self.state_mutex.unlock();
-        return self.last_error != null;
+        return self.hasFailedFast();
     }
     fn nextDeadline(self: *Driver, hooks: Hooks) ?u64 {
         // Sample host first: hooks may notify/start timers. Then re-read native so a
@@ -467,6 +471,7 @@ pub const Driver = struct {
             self.scheduled = false;
             self.scheduled_delay = null;
             self.last_error = error.ScheduleFailed;
+            self.failed.store(true, .release);
         }
         std.debug.assert(self.host_ops_in_flight != 0);
         self.host_ops_in_flight -= 1;

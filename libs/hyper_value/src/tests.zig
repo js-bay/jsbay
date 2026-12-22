@@ -1,26 +1,26 @@
-//! Comprehensive Unit Tests for HyperBox Package.
+//! Comprehensive Unit Tests for HyperValue Package.
 
 const std = @import("std");
-const hyper_box = @import("hyper_box");
-const Value = hyper_box.Value;
-const GenerationalSlotMap = hyper_box.GenerationalSlotMap;
-const SplitBox32 = hyper_box.SplitBox32;
+const hyper_value = @import("hyper_value");
+const Value = hyper_value.Value;
+const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
+const SplitBox32 = hyper_value.SplitBox32;
 
-test "hyper_box Quiet-NaN bit 51 invariant for all boxed tags" {
+test "hyper_value Quiet-NaN bit 51 invariant for all boxed tags" {
     const quiet_bit: u64 = 1 << 51;
-    try std.testing.expect((hyper_box.TAG_INT32 & quiet_bit) != 0);
-    try std.testing.expect((hyper_box.TAG_BOOL & quiet_bit) != 0);
-    try std.testing.expect((hyper_box.TAG_SPECIAL & quiet_bit) != 0);
-    try std.testing.expect((hyper_box.TAG_HANDLE & quiet_bit) != 0);
-    try std.testing.expect((hyper_box.TAG_HEAP_OBJ & quiet_bit) != 0);
-    try std.testing.expect((hyper_box.TAG_EXTENDED & quiet_bit) != 0);
-    try std.testing.expect((hyper_box.TAG_SSO_0_5 & quiet_bit) != 0);
-    try std.testing.expect((hyper_box.TAG_SSO_6 & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_INT32 & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_BOOL & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_SPECIAL & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_HANDLE & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_HEAP_OBJ & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_EXTENDED & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_SSO_0_5 & quiet_bit) != 0);
+    try std.testing.expect((hyper_value.TAG_SSO_6 & quiet_bit) != 0);
 
-    try std.testing.expect(hyper_box.TAG_BASE >= 0xFFF8_0000_0000_0000);
+    try std.testing.expect(hyper_value.TAG_BASE >= 0xFFF8_0000_0000_0000);
 }
 
-test "hyper_box empty sentinel" {
+test "hyper_value empty sentinel" {
     const empty_val = Value.empty();
     try std.testing.expect(!empty_val.isValid());
     try std.testing.expect(empty_val.isEmpty());
@@ -32,7 +32,7 @@ test "hyper_box empty sentinel" {
     try std.testing.expect(!empty_val.isSso());
 }
 
-test "hyper_box doubles, infinities, and sNaN canonicalization" {
+test "hyper_value doubles, infinities, and sNaN canonicalization" {
     const val_pi = Value.fromFloat(3.141592653589793);
     try std.testing.expect(val_pi.isValid());
     try std.testing.expect(val_pi.isDouble());
@@ -51,30 +51,30 @@ test "hyper_box doubles, infinities, and sNaN canonicalization" {
     const val_nan = Value.fromFloat(std.math.nan(f64));
     try std.testing.expect(val_nan.isDouble());
     try std.testing.expect(std.math.isNan(val_nan.asFloat()));
-    try std.testing.expectEqual(hyper_box.CANONICAL_NAN, val_nan.raw);
+    try std.testing.expectEqual(hyper_value.CANONICAL_NAN, val_nan.raw);
 
     const pos_snan = Value{ .raw = 0x7FF0_0000_0000_0001 };
     try std.testing.expect(std.math.isNan(pos_snan.asFloat()));
     const pos_snan_bits: u64 = @bitCast(pos_snan.asFloat());
-    try std.testing.expectEqual(hyper_box.CANONICAL_NAN, pos_snan_bits);
+    try std.testing.expectEqual(hyper_value.CANONICAL_NAN, pos_snan_bits);
 
     const pos_snan_f: f64 = @bitCast(@as(u64, 0x7FF0_0000_0000_0001));
     const val_pos_snan = Value.fromFloat(pos_snan_f);
-    try std.testing.expectEqual(hyper_box.CANONICAL_NAN, val_pos_snan.raw);
+    try std.testing.expectEqual(hyper_value.CANONICAL_NAN, val_pos_snan.raw);
 
     const neg_snan = Value{ .raw = 0xFFF0_0000_0000_0001 };
     try std.testing.expect(std.math.isNan(neg_snan.asFloat()));
     const neg_snan_bits: u64 = @bitCast(neg_snan.asFloat());
-    try std.testing.expectEqual(hyper_box.CANONICAL_NAN, neg_snan_bits);
+    try std.testing.expectEqual(hyper_value.CANONICAL_NAN, neg_snan_bits);
 
     const neg_snan_f: f64 = @bitCast(@as(u64, 0xFFF0_0000_0000_0001));
     const val_neg_snan = Value.fromFloat(neg_snan_f);
-    try std.testing.expectEqual(hyper_box.CANONICAL_NAN, val_neg_snan.raw);
+    try std.testing.expectEqual(hyper_value.CANONICAL_NAN, val_neg_snan.raw);
 
     const val_neg_zero = Value.fromFloat(-0.0);
     try std.testing.expect(val_neg_zero.isDouble());
     try std.testing.expect(std.math.isNegativeZero(val_neg_zero.asFloat()));
-    try std.testing.expectEqual(hyper_box.NEGATIVE_ZERO, val_neg_zero.raw);
+    try std.testing.expectEqual(hyper_value.NEGATIVE_ZERO, val_neg_zero.raw);
 
     const val_pos_zero = Value.fromFloat(0.0);
     try std.testing.expect(val_pos_zero.isInt32());
@@ -82,7 +82,7 @@ test "hyper_box doubles, infinities, and sNaN canonicalization" {
     try std.testing.expectEqual(@as(f64, 0.0), val_pos_zero.asFloat());
 }
 
-test "hyper_box ABI golden vectors" {
+test "hyper_value ABI golden vectors" {
     const builtin = @import("builtin");
 
     try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), Value.fromFloat(-0.0).raw);
@@ -113,7 +113,7 @@ test "hyper_box ABI golden vectors" {
     try std.testing.expectEqual(expected_negative_zero_bytes, negative_zero_bytes);
 }
 
-test "hyper_box int32 integers" {
+test "hyper_value int32 integers" {
     const val_zero = Value.fromInt32(0);
     try std.testing.expect(val_zero.isInt32());
     try std.testing.expect(val_zero.isNumber());
@@ -139,7 +139,7 @@ test "hyper_box int32 integers" {
     try std.testing.expectEqual(std.math.minInt(i32), val_min.asInt32());
 }
 
-test "hyper_box booleans and specials" {
+test "hyper_value booleans and specials" {
     const t = Value.fromBool(true);
     const f = Value.fromBool(false);
     try std.testing.expect(t.isBool());
@@ -157,7 +157,7 @@ test "hyper_box booleans and specials" {
     try std.testing.expect(n.isSpecial());
 }
 
-test "hyper_box sso strings lengths 0 to 6 and safe copy" {
+test "hyper_value sso strings lengths 0 to 6 and safe copy" {
     const empty_sso = Value.fromSso("").?;
     try std.testing.expect(empty_sso.isSso());
     try std.testing.expectEqual(@as(usize, 0), empty_sso.ssoLength());
@@ -217,7 +217,7 @@ test "hyper_box sso strings lengths 0 to 6 and safe copy" {
     try std.testing.expect(!Value.fromBool(false).ssoEqualsSlice(""));
 }
 
-test "hyper_box generational handles" {
+test "hyper_value generational handles" {
     const handle = Value.fromHandle(12, 345, 6789);
     try std.testing.expect(handle.isHandle());
     try std.testing.expect(!handle.isPrimitive());
@@ -229,11 +229,11 @@ test "hyper_box generational handles" {
     try std.testing.expectEqual(@as(u20, 6789), decoded.slot_index);
 }
 
-test "hyper_box split32 representation" {
+test "hyper_value split32 representation" {
     const val_int = Value.fromInt32(12345);
     const split = val_int.split32();
     try std.testing.expectEqual(@as(u32, 12345), split.payload);
-    try std.testing.expectEqual(@as(u32, @truncate(hyper_box.TAG_INT32 >> 32)), split.tag);
+    try std.testing.expectEqual(@as(u32, @truncate(hyper_value.TAG_INT32 >> 32)), split.tag);
     try std.testing.expectEqual(val_int.raw, split.toU64());
 }
 
@@ -360,7 +360,7 @@ test "generational_slot_map retires slot on generation exhaustion" {
     // Removing the slot when generation is exhausted must permanently retire it.
     try testing.expect(map.remove(max_handle) != null);
     try testing.expectEqual(@as(u16, 0), map.slots.items[0].generation);
-    try testing.expectEqual(hyper_box.SENTINEL_FREE, map.first_free);
+    try testing.expectEqual(hyper_value.SENTINEL_FREE, map.first_free);
 
     // Stale handle with generation 65535 must be permanently rejected.
     try testing.expect(map.get(max_handle) == null);
@@ -386,7 +386,7 @@ test "generational_slot_map retires detached slot on generation exhaustion" {
     const detached = map.detachFirstForInstance(7).?;
     try testing.expectEqual(@as(u32, 99), detached.value);
     try testing.expectEqual(@as(u16, 0), map.slots.items[0].generation);
-    try testing.expectEqual(hyper_box.SENTINEL_FREE, map.first_free);
+    try testing.expectEqual(hyper_value.SENTINEL_FREE, map.first_free);
     try testing.expect(map.get(exhausted_handle) == null);
     try testing.expect(map.get(handle) == null);
 
@@ -394,7 +394,7 @@ test "generational_slot_map retires detached slot on generation exhaustion" {
     try testing.expectEqual(@as(u20, 1), replacement.decodeHandle().slot_index);
 }
 
-test "hyper_box64 rejects out-of-range SSO length and corrupt inline tags" {
+test "hyper_value64 rejects out-of-range SSO length and corrupt inline tags" {
     const testing = std.testing;
     const corrupt_val = Value{ .raw = 0xFFFE_0700_0000_0000 };
     try testing.expect(!corrupt_val.isSso());

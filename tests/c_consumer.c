@@ -24,87 +24,110 @@ static int expect_short_options_rejected(int instance_id) {
     return 0;
 }
 
-static int expect_constructor_oom_clears_outputs(int instance_id) {
-    jsbay_value_t value = 99;
-    jsbay_value_t exception = 98;
-    jsbay_value_t held[128];
-    size_t held_count;
-    int saw_oom;
+struct oom_ctx {
+    int instance_id;
+    int failed;
+};
+
+static jsbay_status_t check_oom_in_turn(jsbay_scope_t scope, void *user_data) {
+    struct oom_ctx *ctx = (struct oom_ctx *)user_data;
+    jsbay_scope_mark_t mark = 0;
+    jsbay_local_t value = 99;
+    jsbay_local_t exception = 98;
+    size_t held_count = 0;
+    int saw_oom = 0;
     jsbay_status_t status;
     char source[] = "6 * 7";
 
+    if (jsbay_scope_mark(scope, &mark) != JSBAY_OK) goto fail;
+
+    held_count = 0;
+    saw_oom = 0;
+    while (held_count < 128) {
+        value = 99;
+        status = jsbay_local_new_string(scope, TEXT("allocation-must-fail"), &value);
+        if (status == JSBAY_OK && value != 0) {
+            ++held_count;
+            continue;
+        }
+        if (status != JSBAY_OUT_OF_MEMORY || value != 0) goto fail;
+        saw_oom = 1;
+        break;
+    }
+    if (jsbay_scope_rewind(scope, mark) != JSBAY_OK || !saw_oom) goto fail;
+
+    held_count = 0;
+    saw_oom = 0;
+    while (held_count < 128) {
+        value = 99;
+        status = jsbay_local_new_object(scope, &value);
+        if (status == JSBAY_OK && value != 0) {
+            ++held_count;
+            continue;
+        }
+        if (status != JSBAY_OUT_OF_MEMORY || value != 0) goto fail;
+        saw_oom = 1;
+        break;
+    }
+    if (jsbay_scope_rewind(scope, mark) != JSBAY_OK || !saw_oom) goto fail;
+
+    held_count = 0;
+    saw_oom = 0;
+    while (held_count < 128) {
+        value = 99;
+        status = jsbay_local_new_array(scope, &value);
+        if (status == JSBAY_OK && value != 0) {
+            ++held_count;
+            continue;
+        }
+        if (status != JSBAY_OUT_OF_MEMORY || value != 0) goto fail;
+        saw_oom = 1;
+        break;
+    }
+    if (jsbay_scope_rewind(scope, mark) != JSBAY_OK || !saw_oom) goto fail;
+    if (!jsbay_engine_set_memory_limit(ctx->instance_id, 0)) goto fail;
+    if (jsbay_local_evaluate(scope, (jsbay_utf8_t){(const uint8_t *)source, sizeof(source) - 1},
+                             TEXT("after-constructor-oom.js"), NULL, &value, &exception) != JSBAY_OK ||
+        value == 0 || exception != 0) goto fail;
+    ctx->failed = 0;
+    return JSBAY_OK;
+fail:
+    ctx->failed = 1;
+    return JSBAY_OK;
+}
+
+static int expect_constructor_oom_clears_outputs(int instance_id) {
+    struct oom_ctx ctx = { instance_id, 1 };
     if (!jsbay_engine_set_memory_limit(instance_id, 1)) return 0; /* JSC has no public heap cap. */
-    held_count = 0;
-    saw_oom = 0;
-    while (held_count < sizeof(held) / sizeof(held[0])) {
-        value = 99;
-        status = jsbay_value_new_string(instance_id, TEXT("allocation-must-fail"), &value);
-        if (status == JSBAY_OK && value != 0) {
-            held[held_count++] = value;
-            continue;
-        }
-        if (status != JSBAY_OUT_OF_MEMORY || value != 0) return 1;
-        saw_oom = 1;
-        break;
-    }
-    while (held_count) jsbay_value_release(held[--held_count]);
-    if (!saw_oom) return 1;
+    if (jsbay_engine_with_turn(instance_id, check_oom_in_turn, &ctx) != JSBAY_OK) return 1;
+    return ctx.failed;
+}
 
-    held_count = 0;
-    saw_oom = 0;
-    while (held_count < sizeof(held) / sizeof(held[0])) {
-        value = 99;
-        status = jsbay_value_new_object(instance_id, &value);
-        if (status == JSBAY_OK && value != 0) {
-            held[held_count++] = value;
-            continue;
-        }
-        if (status != JSBAY_OUT_OF_MEMORY || value != 0) return 1;
-        saw_oom = 1;
-        break;
-    }
-    while (held_count) jsbay_value_release(held[--held_count]);
-    if (!saw_oom) return 1;
+struct eval_num_ctx {
+    double number;
+    int ok;
+};
 
-    held_count = 0;
-    saw_oom = 0;
-    while (held_count < sizeof(held) / sizeof(held[0])) {
-        value = 99;
-        status = jsbay_value_new_array(instance_id, &value);
-        if (status == JSBAY_OK && value != 0) {
-            held[held_count++] = value;
-            continue;
-        }
-        if (status != JSBAY_OUT_OF_MEMORY || value != 0) return 1;
-        saw_oom = 1;
-        break;
-    }
-    while (held_count) jsbay_value_release(held[--held_count]);
-    if (!saw_oom) return 1;
-    if (!jsbay_engine_set_memory_limit(instance_id, 0)) return 1;
-    if (jsbay_engine_evaluate(instance_id, (jsbay_utf8_t){(const uint8_t *)source, sizeof(source) - 1},
-                               TEXT("after-constructor-oom.js"), NULL, &value, &exception) != JSBAY_OK || value == 0 || exception != 0) return 1;
-    if (jsbay_value_release(value) != JSBAY_OK) return 1;
-    return 0;
+static jsbay_status_t eval_answer_in_turn(jsbay_scope_t scope, void *user_data) {
+    struct eval_num_ctx *ctx = (struct eval_num_ctx *)user_data;
+    jsbay_local_t value = 0, exception = 0;
+    if (jsbay_local_evaluate(scope, TEXT("40 + 2"), TEXT("consumer.js"), NULL, &value, &exception) != JSBAY_OK) return JSBAY_OK;
+    if (jsbay_local_to_number(scope, value, &ctx->number) == JSBAY_OK) ctx->ok = 1;
+    return JSBAY_OK;
 }
 
 int main(void) {
     const int instance_id = 1;
-    jsbay_value_t value = 0;
-    jsbay_value_t exception = 0;
-    double number = 0;
+    struct eval_num_ctx eval_ctx = { 0, 0 };
     int result = 1;
 
     if (!jsbay_engine_create(instance_id, NULL, NULL)) return result;
     if (expect_short_options_rejected(instance_id) != 0) goto done;
     if (expect_constructor_oom_clears_outputs(instance_id) != 0) goto done;
-    if (jsbay_engine_evaluate(instance_id, TEXT("40 + 2"), TEXT("consumer.js"), NULL,
-                               &value, &exception) != JSBAY_OK ||
-        jsbay_value_to_number(value, &number) != JSBAY_OK || number != 42) goto done;
+    if (jsbay_engine_with_turn(instance_id, eval_answer_in_turn, &eval_ctx) != JSBAY_OK ||
+        !eval_ctx.ok || eval_ctx.number != 42) goto done;
     result = 0;
 done:
-    if (value) jsbay_value_release(value);
-    if (exception) jsbay_value_release(exception);
     jsbay_engine_destroy(instance_id);
     return result;
 }

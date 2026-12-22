@@ -5,7 +5,7 @@ Public declarations are in [the C header](../include/jsbay.h). These guides expl
 ## Integrate JS Bay
 
 - [Embedding](embedding.md): choose a backend and use Zig, C, or an SDK.
-- [Public API contract](api-contract.md): ownership, status codes, callbacks, and lifecycle.
+- [Public API contract](api-contract.md): ownership, turns, local scopes, status codes, callbacks, and lifecycle.
 - [Runtime limits](runtime-limits.md): memory, execution, and admission limits.
 - [Native asynchronous calls](native-async.md) and [synchronous native calls](native-sync.md).
 - [Node.js SDK](../sdk/node/README.md): build, value conversion, asynchronous evaluation, and host callbacks.

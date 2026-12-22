@@ -30,29 +30,46 @@ export function parseBenchJsonl(text, label) {
       throw new Error(`Invalid JSON line in ${label}: ${error.message}`);
     }
 
-    if (!record || typeof record !== 'object' || typeof record.name !== 'string' || record.name.length === 0) {
+    if (!record || typeof record !== 'object') {
+      throw new Error(`Malformed benchmark record in ${label}: expected object`);
+    }
+
+    const isV2 = record.schema_version === 2 && record.suite === 'jsbay-engine-bench';
+    const name = isV2
+      ? (typeof record.workload === 'string' && record.workload.length > 0 && typeof record.path === 'string' && record.path.length > 0
+          ? `${record.workload}::${record.path}`
+          : '')
+      : (typeof record.name === 'string' ? record.name : '');
+
+    if (!name) {
       throw new Error(`Malformed benchmark record in ${label}: missing workload name`);
     }
 
     parsedCount += 1;
-    let entry = workloads.get(record.name);
+    let entry = workloads.get(name);
     if (!entry) {
-      entry = { name: record.name, samples: [], skipped: false, reason: '' };
-      workloads.set(record.name, entry);
+      entry = { name, samples: [], iqrSamples: [], skipped: false, reason: '', isV2 };
+      workloads.set(name, entry);
     }
 
-    if (record.skipped === true) {
+    if (isV2 ? record.status !== 'ok' : record.skipped === true) {
       entry.skipped = true;
       if (typeof record.reason === 'string' && record.reason.length > 0) {
         entry.reason = record.reason;
+      } else if (isV2 && typeof record.status === 'string' && record.status.length > 0) {
+        entry.reason = record.status;
       }
       continue;
     }
 
-    if (typeof record.ns_per_op !== 'number' || !Number.isFinite(record.ns_per_op) || record.ns_per_op <= 0) {
-      throw new Error(`Malformed benchmark record in ${label} for ${record.name}: invalid ns_per_op`);
+    const nsValue = isV2 ? record.p50_ns : record.ns_per_op;
+    if (typeof nsValue !== 'number' || !Number.isFinite(nsValue) || nsValue <= 0) {
+      throw new Error(`Malformed benchmark record in ${label} for ${name}: invalid ${isV2 ? 'p50_ns' : 'ns_per_op'}`);
     }
-    entry.samples.push(record.ns_per_op);
+    entry.samples.push(nsValue);
+    if (isV2 && typeof record.iqr_ns === 'number' && Number.isFinite(record.iqr_ns) && record.iqr_ns >= 0) {
+      entry.iqrSamples.push(record.iqr_ns);
+    }
   }
 
   if (parsedCount === 0) {
@@ -67,6 +84,7 @@ export function parseBenchJsonl(text, label) {
         skipped: true,
         reason: entry.reason || 'skipped',
         medianNsPerOp: null,
+        iqrNs: null,
         sampleCount: entry.samples.length,
       });
     } else {
@@ -75,6 +93,7 @@ export function parseBenchJsonl(text, label) {
         skipped: false,
         reason: '',
         medianNsPerOp: computeMedian(entry.samples),
+        iqrNs: entry.iqrSamples.length > 0 ? computeMedian(entry.iqrSamples) : (entry.isV2 ? 0 : null),
         sampleCount: entry.samples.length,
       });
     }
@@ -86,22 +105,39 @@ export function extractBaselineWorkloads(baseline) {
   const map = new Map();
   const list = Array.isArray(baseline.workloads)
     ? baseline.workloads
-    : Array.isArray(baseline.operations)
-      ? baseline.operations
-      : null;
+    : Array.isArray(baseline.records)
+      ? baseline.records
+      : Array.isArray(baseline.operations)
+        ? baseline.operations
+        : null;
 
   if (list) {
     for (const item of list) {
-      if (!item || typeof item !== 'object' || typeof item.name !== 'string' || item.name.length === 0) {
-        continue;
-      }
+      if (!item || typeof item !== 'object') continue;
+      const key =
+        typeof item.name === 'string' && item.name.length > 0
+          ? item.name
+          : typeof item.workload === 'string' && item.workload.length > 0 && typeof item.path === 'string' && item.path.length > 0
+            ? `${item.workload}::${item.path}`
+            : '';
+      if (!key) continue;
+
       if (item.skipped === true || (item.status && item.status !== 'ok')) {
-        map.set(item.name, { skipped: true, nsPerOp: null });
+        map.set(key, { skipped: true, nsPerOp: null, iqrNs: null });
         continue;
       }
-      const value = typeof item.median_ns_per_op === 'number' ? item.median_ns_per_op : item.ns_per_op;
+      const value =
+        typeof item.p50_ns === 'number'
+          ? item.p50_ns
+          : typeof item.median_ns_per_op === 'number'
+            ? item.median_ns_per_op
+            : item.ns_per_op;
+      const iqrNs =
+        typeof item.iqr_ns === 'number' && Number.isFinite(item.iqr_ns) && item.iqr_ns >= 0
+          ? item.iqr_ns
+          : null;
       if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-        map.set(item.name, { skipped: false, nsPerOp: value });
+        map.set(key, { skipped: false, nsPerOp: value, iqrNs });
       }
     }
     return map;
@@ -110,20 +146,33 @@ export function extractBaselineWorkloads(baseline) {
   if (baseline.workloads && typeof baseline.workloads === 'object') {
     for (const [name, raw] of Object.entries(baseline.workloads)) {
       if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-        map.set(name, { skipped: false, nsPerOp: raw });
+        map.set(name, { skipped: false, nsPerOp: raw, iqrNs: null });
       } else if (raw && typeof raw === 'object') {
-        if (raw.skipped === true) {
-          map.set(name, { skipped: true, nsPerOp: null });
+        if (raw.skipped === true || (raw.status && raw.status !== 'ok')) {
+          map.set(name, { skipped: true, nsPerOp: null, iqrNs: null });
           continue;
         }
-        const value = typeof raw.median_ns_per_op === 'number' ? raw.median_ns_per_op : raw.ns_per_op;
+        const value =
+          typeof raw.p50_ns === 'number'
+            ? raw.p50_ns
+            : typeof raw.median_ns_per_op === 'number'
+              ? raw.median_ns_per_op
+              : raw.ns_per_op;
+        const iqrNs =
+          typeof raw.iqr_ns === 'number' && Number.isFinite(raw.iqr_ns) && raw.iqr_ns >= 0
+            ? raw.iqr_ns
+            : null;
         if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-          map.set(name, { skipped: false, nsPerOp: value });
+          map.set(name, { skipped: false, nsPerOp: value, iqrNs });
         }
       }
     }
   }
   return map;
+}
+
+function normalizeOptimize(value) {
+  return value === 'fast' ? 'ReleaseFast' : value;
 }
 
 export function fingerprintMatches(baseline, host) {
@@ -133,7 +182,7 @@ export function fingerprintMatches(baseline, host) {
     typeof baseline?.optimize === 'string' &&
     baseline.cpu_model === host.cpuModel &&
     baseline.backend === host.backend &&
-    baseline.optimize === host.optimize
+    normalizeOptimize(baseline.optimize) === normalizeOptimize(host.optimize)
   );
 }
 
@@ -170,8 +219,11 @@ export function compareSummaryMaps(baseMap, headMap, thresholdPct) {
       continue;
     }
 
-    const deltaPct = ((headEntry.medianNsPerOp - baseEntry.medianNsPerOp) / baseEntry.medianNsPerOp) * 100;
-    const isRegression = deltaPct > thresholdPct;
+    const deltaNs = headEntry.medianNsPerOp - baseEntry.medianNsPerOp;
+    const deltaPct = (deltaNs / baseEntry.medianNsPerOp) * 100;
+    const hasNoiseGuard = baseEntry.iqrNs !== null || headEntry.iqrNs !== null;
+    const noiseBand = hasNoiseGuard ? Math.max(5.0, (baseEntry.iqrNs ?? 0) + (headEntry.iqrNs ?? 0)) : 0;
+    const isRegression = deltaPct > thresholdPct && (!hasNoiseGuard || deltaNs > noiseBand);
     if (isRegression) hasRegression = true;
     comparedCount += 1;
 
@@ -241,6 +293,7 @@ function compareHeadAgainstBaseline(baselineData, baselinePath, headMap, thresho
       skipped: entry.skipped,
       reason: entry.skipped ? 'skipped in baseline' : '',
       medianNsPerOp: entry.nsPerOp,
+      iqrNs: entry.iqrNs ?? null,
       sampleCount: baselineData.samples ?? 1,
     });
   }

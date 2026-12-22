@@ -23,12 +23,15 @@ pub extern fn jsbay_qjs_JS_IsFunction(ctx: ?*qjs.JSContext, val: qjs.JSValue) c_
 pub extern fn jsbay_qjs_JS_ToCString(ctx: ?*qjs.JSContext, val: qjs.JSValue) ?[*:0]const u8;
 pub extern fn jsbay_qjs_JS_DupValue(ctx: ?*qjs.JSContext, val: qjs.JSValue) qjs.JSValue;
 pub extern fn jsbay_qjs_JS_FreeValue(ctx: ?*qjs.JSContext, val: qjs.JSValue) void;
+pub extern fn jsbay_qjs_try_release_non_final(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_FreeCString(ctx: ?*qjs.JSContext, ptr: ?[*:0]const u8) void;
 pub extern fn jsbay_qjs_JS_IsBool(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsNumber(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsString(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsSymbol(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsObject(val: qjs.JSValue) c_int;
+pub extern fn jsbay_qjs_new_ascii_string(ctx: ?*qjs.JSContext, ptr: [*]const u8, len: usize) qjs.JSValue;
+pub extern fn jsbay_qjs_copy_utf8_into(val: qjs.JSValue, dst: ?[*]u8, cap: usize, out_len: *usize) c_int;
 
 // ---- ArrayBuffer / TypedArray externs ----
 // These are regular (non-inline) functions exported by quickjs.c, so they can be declared directly as extern without a wrapper. size == 0 frees ptr and returns null. A non-zero size asks for a resize; returning null leaves ptr valid and reports failure.
@@ -57,6 +60,14 @@ pub fn JS_NewArrayBuffer(
 pub extern fn JS_NewArrayBufferCopy(ctx: ?*qjs.JSContext, buf: [*c]const u8, len: usize) qjs.JSValue;
 pub extern fn JS_GetArrayBuffer(ctx: ?*qjs.JSContext, psize: *usize, obj: qjs.JSValue) [*c]u8;
 pub extern fn jsbay_qjs_JS_IsArrayBuffer(ctx: ?*qjs.JSContext, obj: qjs.JSValue) c_int;
+pub const QJS_BUF_NOT_BUFFER: c_int = 0;
+pub const QJS_BUF_LIVE: c_int = 1;
+pub const QJS_BUF_DETACHED: c_int = 2;
+pub const QJS_BUF_OOB: c_int = 3;
+pub extern fn jsbay_qjs_buffer_window(val: qjs.JSValue, out_ptr: *?[*]u8, out_len: *usize) c_int;
+pub extern fn jsbay_qjs_ab_slice(val: qjs.JSValue, out_ptr: *?[*]u8, out_len: *usize) c_int;
+pub extern fn jsbay_qjs_ta_slice(val: qjs.JSValue, out_ptr: *?[*]u8, out_len: *usize, out_bpe: *usize, out_kind: *c_int) c_int;
+pub extern fn jsbay_qjs_dv_info(val: qjs.JSValue, out_ab_ptr: *?[*]u8, out_ab_len: *usize, out_off: *usize, out_len: *usize) c_int;
 pub fn JS_IsArrayBuffer(ctx: ?*qjs.JSContext, obj: qjs.JSValue) bool {
     return jsbay_qjs_JS_IsArrayBuffer(ctx, obj) != 0;
 }

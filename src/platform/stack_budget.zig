@@ -12,10 +12,17 @@ pub const min_js_budget_bytes: usize = 96 * 1024;
 /// Fallback when a caller supplies no cap or the platform cannot report a current thread boundary. Unknown smaller stacks still require host validation.
 pub const conservative_limit: usize = 1024 * 1024;
 
-/// Bytes between `sp` and the low end of the current downward-growing native stack. Returns null when the platform does not expose this information.
-pub fn availableBelow(sp: usize) ?usize {
-    switch (builtin.os.tag) {
-        .macos, .ios, .watchos, .tvos, .visionos => {
+const StackBounds = struct {
+    low: usize,
+    top: usize,
+};
+
+threadlocal var tl_stack_bounds: ?StackBounds = null;
+
+fn currentThreadBounds() ?StackBounds {
+    if (tl_stack_bounds) |cached| return cached;
+    const computed: StackBounds = switch (builtin.os.tag) {
+        .macos, .ios, .watchos, .tvos, .visionos => blk: {
             const c = struct {
                 extern "c" fn pthread_self() std.c.pthread_t;
                 extern "c" fn pthread_get_stackaddr_np(std.c.pthread_t) ?*anyopaque;
@@ -24,10 +31,9 @@ pub fn availableBelow(sp: usize) ?usize {
             const thread = c.pthread_self();
             const top = @intFromPtr(c.pthread_get_stackaddr_np(thread) orelse return null);
             const size = c.pthread_get_stacksize_np(thread);
-            const low = top -| size;
-            return if (sp >= low and sp <= top) sp - low else null;
+            break :blk .{ .low = top -| size, .top = top };
         },
-        .linux => {
+        .linux => blk: {
             const c = struct {
                 extern "c" fn pthread_self() std.c.pthread_t;
                 extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
@@ -41,20 +47,27 @@ pub fn availableBelow(sp: usize) ?usize {
             var size: usize = 0;
             if (c.pthread_attr_getstack(&attr, &low_ptr, &size) != 0) return null;
             const low = @intFromPtr(low_ptr orelse return null);
-            const top = low +| size;
-            return if (sp >= low and sp <= top) sp - low else null;
+            break :blk .{ .low = low, .top = low +| size };
         },
-        .windows => {
+        .windows => blk: {
             const kernel32 = struct {
                 extern "kernel32" fn GetCurrentThreadStackLimits(low_limit: *usize, high_limit: *usize) callconv(.winapi) void;
             };
             var low: usize = 0;
             var high: usize = 0;
             kernel32.GetCurrentThreadStackLimits(&low, &high);
-            return if (sp >= low and sp <= high) sp - low else null;
+            break :blk .{ .low = low, .top = high };
         },
         else => return null,
-    }
+    };
+    tl_stack_bounds = computed;
+    return computed;
+}
+
+/// Bytes between `sp` and the low end of the current downward-growing native stack. Returns null when the platform does not expose this information.
+pub fn availableBelow(sp: usize) ?usize {
+    const bounds = currentThreadBounds() orelse return null;
+    return if (sp >= bounds.low and sp <= bounds.top) sp - bounds.low else null;
 }
 
 /// Cap `configured` to what the current thread can actually spare below `sp`.

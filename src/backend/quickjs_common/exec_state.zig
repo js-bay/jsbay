@@ -28,6 +28,7 @@ pub fn create(
             /// True after [syncStackTopForJs] has absorbed Zig frames for the current [anchor_sp]. Prevents repeated `JS_UpdateStackTop` on depth==1 re-entry after `leaveJs` (unwrapped host getter recursion) from chasing the native stack into a segfault.
             synced_for_anchor: bool = false,
             configured_stack_size: usize = 0,
+            last_budget_bytes: usize = 0,
         };
 
         /// Runtime -> [ExecState]. Keyed by the runtime pointer rather than parked in the runtime opaque slot: the opaque slot is a host-visible field and reading a pointer we did not write would be an unsafe dereference, and a host that uses the slot for its own data must not be disturbed. The registry keeps the engine's state completely private.
@@ -37,12 +38,32 @@ pub fn create(
 
         var install_mutex: sync.Mutex = .{};
         var state_map: StateMap = .{};
+        var state_registry_epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+
+        const ExecStateCacheSlot = struct {
+            rt: ?*qjs.JSRuntime = null,
+            state: ?*ExecState = null,
+        };
+
+        threadlocal var tl_state_epoch: u64 = 0;
+        threadlocal var tl_state_slots: [4]ExecStateCacheSlot = .{ .{}, .{}, .{}, .{} };
 
         /// Number of [ExecState] values installed. Test-only observability.
         pub var debug_state_installs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
         /// Number of [ExecState] values freed by [runtimeFinalizer]. Test-only.
         pub var debug_state_frees: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+        inline fn recordTlState(epoch: u64, runtime: *qjs.JSRuntime, state: *ExecState) void {
+            if (tl_state_epoch != epoch) {
+                tl_state_slots = .{ .{}, .{}, .{}, .{} };
+                tl_state_epoch = epoch;
+            }
+            tl_state_slots[3] = tl_state_slots[2];
+            tl_state_slots[2] = tl_state_slots[1];
+            tl_state_slots[1] = tl_state_slots[0];
+            tl_state_slots[0] = .{ .rt = runtime, .state = state };
+        }
 
         /// Fetch (or lazily install) the runtime's [ExecState].
         ///
@@ -51,10 +72,28 @@ pub fn create(
         /// CONTRACT: registering the finalizer calls the runtime's allocator while [install_mutex] is held. A custom `JS_NewRuntime2` allocator must therefore not re-enter the engine (on this or any other runtime); the default allocator does not.
         pub fn execState(rt: ?*qjs.JSRuntime) ?*ExecState {
             const runtime = rt orelse return null;
+            const epoch = state_registry_epoch.load(.acquire);
+            if (tl_state_epoch == epoch) {
+                inline for (0..4) |idx| {
+                    if (tl_state_slots[idx].rt == runtime) {
+                        if (tl_state_slots[idx].state) |cached| {
+                            if (idx > 0) {
+                                var j: usize = idx;
+                                while (j > 0) : (j -= 1) tl_state_slots[j] = tl_state_slots[j - 1];
+                                tl_state_slots[0] = .{ .rt = runtime, .state = cached };
+                            }
+                            return cached;
+                        }
+                    }
+                }
+            }
             install_mutex.lock();
             defer install_mutex.unlock();
 
-            if (state_map.get(runtime)) |s| return s;
+            if (state_map.get(runtime)) |s| {
+                recordTlState(state_registry_epoch.load(.acquire), runtime, s);
+                return s;
+            }
 
             // Reserve the map slot before registering the finalizer, so a later OOM cannot leave a registered finalizer with no entry to remove.
             state_map.ensureUnusedCapacity(std.heap.c_allocator, 1) catch return null;
@@ -70,6 +109,7 @@ pub fn create(
             }
             state_map.putAssumeCapacity(runtime, state);
             _ = debug_state_installs.fetchAdd(1, .monotonic);
+            recordTlState(state_registry_epoch.load(.acquire), runtime, state);
             return state;
         }
 
@@ -83,6 +123,7 @@ pub fn create(
         fn runtimeFinalizer(rt: ?*qjs.JSRuntime, arg: ?*anyopaque) callconv(.c) void {
             install_mutex.lock();
             defer install_mutex.unlock();
+            _ = state_registry_epoch.fetchAdd(1, .seq_cst);
             _ = state_map.remove(rt.?);
             const state: *ExecState = @ptrCast(@alignCast(arg.?));
             std.heap.c_allocator.destroy(state);
@@ -105,11 +146,37 @@ pub fn create(
         /// HOST CONTRACT: the first entry into a runtime installs per-runtime state under a process-wide lock, and registering the runtime finalizer calls the runtime's allocator while that lock is held. A custom `JS_NewRuntime2` allocator must therefore NOT re-enter the engine (on this or any other runtime, including destroying one). The default allocator never does.
         ///
         /// Pair every successful call with [leaveJs].
+        pub fn execStateOpaque(rt: ?*qjs.JSRuntime) ?*anyopaque {
+            return if (execState(rt)) |st| @ptrCast(st) else null;
+        }
+
+        pub inline fn enterJsWithStateOpaque(ctx: ?*qjs.JSContext, opaque_state: *anyopaque) bool {
+            if (ctx == null) return true;
+            const st: *ExecState = @ptrCast(@alignCast(opaque_state));
+            return enterJsWithStateWithTid(ctx, st, std.Thread.getCurrentId());
+        }
+
+        pub inline fn enterJsWithStateOpaqueTid(ctx: ?*qjs.JSContext, opaque_state: *anyopaque, tid_bits: u64) bool {
+            if (ctx == null) return true;
+            const st: *ExecState = @ptrCast(@alignCast(opaque_state));
+            return enterJsWithStateWithTid(ctx, st, @intCast(tid_bits));
+        }
+
+        pub inline fn leaveJsWithStateOpaque(opaque_state: *anyopaque) void {
+            const st: *ExecState = @ptrCast(@alignCast(opaque_state));
+            if (st.depth == 0) return;
+            st.depth -= 1;
+            if (st.depth == 0) st.owner.store(0, .release);
+        }
+
         pub fn enterJs(ctx: ?*qjs.JSContext) bool {
             if (ctx == null) return true;
             const rt = qjs.JS_GetRuntime(ctx);
             const st = execState(rt) orelse return false;
-            const cur = std.Thread.getCurrentId();
+            return enterJsWithStateWithTid(ctx, st, std.Thread.getCurrentId());
+        }
+
+        inline fn enterJsWithStateWithTid(ctx: ?*qjs.JSContext, st: *ExecState, cur: std.Thread.Id) bool {
             const cur_bits: usize = @intCast(cur);
             const sp = anchorFrame();
 
@@ -121,6 +188,7 @@ pub fn create(
             }
             if (st.owner.cmpxchgStrong(0, cur_bits, .acquire, .monotonic) != null) return false;
             st.depth = 1;
+            const rt = qjs.JS_GetRuntime(ctx);
             if (st.anchor_thread == null or st.anchor_thread.? != cur or sp >= st.anchor_sp) {
                 st.anchor_thread = cur;
                 st.anchor_sp = sp;
@@ -194,7 +262,11 @@ pub fn create(
         }
 
         fn setStackBudget(rt: ?*qjs.JSRuntime, st: *ExecState, stack_top_sp: usize) void {
-            qjs.JS_SetMaxStackSize(rt, stack_budget.capToCurrentThread(st.configured_stack_size, stack_top_sp));
+            const budget = stack_budget.capToCurrentThread(st.configured_stack_size, stack_top_sp);
+            if (budget != st.last_budget_bytes) {
+                st.last_budget_bytes = budget;
+                qjs.JS_SetMaxStackSize(rt, budget);
+            }
         }
 
         /// Re-pin `stack_top` to the calling frame on an outermost entry so intermediate Zig frames do not consume VM stack budget.
@@ -230,6 +302,15 @@ pub fn create(
 
         pub fn processPendingJobsImpl(ctx: ?*qjs.JSContext) void {
             if (ctx == null) return;
+            const rt = qjs.JS_GetRuntime(ctx);
+            const job_pending = qjs.JS_IsJobPending(rt);
+            const has_pending_jobs = if (@TypeOf(job_pending) == bool) job_pending else job_pending != 0;
+            if (!has_pending_jobs and !exception.hasAnyQueuedRejections()) {
+                const pending = qjs.JS_HasException(ctx);
+                const has_pending = if (@TypeOf(pending) == bool) pending else pending != 0;
+                if (has_pending) exception.clearPendingException(ctx);
+                return;
+            }
             const instance_id: i32 = @bitCast(@as(u32, @truncate(@intFromPtr(qjs.JS_GetContextOpaque(ctx)))));
             if (shouldStopPendingJobDrain(instance_id)) return;
             if (!scheduler_gate.allows(@ptrCast(ctx))) return;
@@ -237,13 +318,12 @@ pub fn create(
             if (!enterJs(ctx)) return;
             defer leaveJs(ctx);
             syncStackTopForJs(ctx);
-            const st = execState(qjs.JS_GetRuntime(ctx)) orelse return;
+            const st = execState(rt) orelse return;
             st.job_drain_depth += 1;
             defer {
                 st.job_drain_depth -= 1;
                 if (st.job_drain_depth == 0) exception.flushPendingRejections(ctx);
             }
-            const rt = qjs.JS_GetRuntime(ctx);
             var ctx1: ?*qjs.JSContext = null;
             while (true) {
                 if (shouldStopPendingJobDrain(instance_id)) break;

@@ -25,21 +25,34 @@ const TypedSyncProbe = struct {
 
     fn start(instance_id: i32, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
         const self: *TypedSyncProbe = @ptrCast(@alignCast(data.?));
-        // This is a public typed call.  It is permitted to invoke the target native callback, but it must not use its API-exit job drain to run unrelated Promise work from the suspended outer script.
-        var value: u64 = 0;
-        var exception: u64 = 0;
-        const status = c_api.jsbay_value_call(self.function, self.function, null, 0, &value, &exception);
-        if (value != 0) _ = c_api.jsbay_value_release(value);
-        if (exception != 0) _ = c_api.jsbay_value_release(exception);
-        self.call_status.store(status, .seq_cst);
+        // This is a local-scoped call during a suspended sync host call: it is permitted to invoke the target native callback, but it must not drain unrelated Promise work from the suspended outer script.
+        const LocalCall = struct {
+            function: u64,
+            status: c_int = -1,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const c_self: *@This() = @ptrCast(@alignCast(raw.?));
+                var fn_local: u64 = 0;
+                var value: u64 = 0;
+                var exception: u64 = 0;
+                c_self.status = c_api.jsbay_local_import(scope, c_self.function, &fn_local);
+                if (c_self.status == 0) {
+                    c_self.status = c_api.jsbay_local_call_0(scope, fn_local, fn_local, &value, &exception);
+                }
+                return 0;
+            }
+        };
+        var call_ctx = LocalCall{ .function = self.function };
+        const scope_status = c_api.jsbay_engine_with_local_scope(instance_id, LocalCall.run, &call_ctx);
+        self.call_status.store(if (scope_status != 0) scope_status else call_ctx.status, .seq_cst);
         self.completion_thread = std.Thread.spawn(.{}, complete, .{request_id}) catch unreachable;
         std.debug.assert(instance_id == self.id);
     }
 };
 
-fn typedNoop(instance_id: i32, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+fn typedNoop(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_exception.* = 0;
-    return c_api.jsbay_value_undefined(instance_id, out_value);
+    out_value.* = 0xFFFA000000000000;
+    return 0;
 }
 
 const SyncProbe = struct {
@@ -127,7 +140,7 @@ test "js event loop: typed value calls inside sync native work do not drain the 
     var typed_function: u64 = 0;
     var exception: u64 = 0;
     const typed_name = "typedCallDuringSync";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = typed_name.ptr, .len = typed_name.len }, typedNoop, null, null, &typed_function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = typed_name.ptr, .len = typed_name.len }, typedNoop, null, null, &typed_function, &exception));
     defer _ = c_api.jsbay_value_release(typed_function);
 
     var probe = TypedSyncProbe{ .id = id, .function = typed_function };
@@ -155,7 +168,7 @@ test "js event loop: sync native work inside one Promise reaction cannot run the
     var typed_function: u64 = 0;
     var exception: u64 = 0;
     const typed_name = "typedCallInsidePromise";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = typed_name.ptr, .len = typed_name.len }, typedNoop, null, null, &typed_function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = typed_name.ptr, .len = typed_name.len }, typedNoop, null, null, &typed_function, &exception));
     defer _ = c_api.jsbay_value_release(typed_function);
 
     var probe = TypedSyncProbe{ .id = id, .function = typed_function };
@@ -190,12 +203,13 @@ test "js event loop: an ordinary native callback cannot tick unrelated work into
             const result = engine.evalScript(self.id, "globalThis.__js_event_loop_native_trace__.push('task')", "<ordinary-native-task>");
             helpers.freeEvalResult(result);
         }
-        fn callback(instance_id: i32, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn callback(_: u64, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const self: *Self = @ptrCast(@alignCast(data.?));
-            std.debug.assert(dispatch.postTask(instance_id, .{ .ctx = self, .run = task }));
-            _ = c_api.test_only.advance(instance_id, 0);
+            std.debug.assert(dispatch.postTask(self.id, .{ .ctx = self, .run = task }));
+            _ = c_api.test_only.advance(self.id, 0);
             out_exception.* = 0;
-            return c_api.jsbay_value_undefined(instance_id, out_value);
+            out_value.* = 0xFFFA000000000000;
+            return 0;
         }
     };
 
@@ -206,7 +220,7 @@ test "js event loop: an ordinary native callback cannot tick unrelated work into
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "ordinaryReentrantTick";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = name.ptr, .len = name.len }, Probe.callback, &probe, null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, Probe.callback, &probe, null, &function, &exception));
     defer _ = c_api.jsbay_value_release(function);
 
     try helpers.evalOk(id,
@@ -236,12 +250,13 @@ test "js event loop: a native callback from a microtask cannot insert a task int
             const result = engine.evalScript(self.id, "globalThis.__js_event_loop_checkpoint_trace__.push('task')", "<checkpoint-task>");
             helpers.freeEvalResult(result);
         }
-        fn callback(instance_id: i32, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+        fn callback(_: u64, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
             const self: *Self = @ptrCast(@alignCast(data.?));
-            std.debug.assert(dispatch.postTask(instance_id, .{ .ctx = self, .run = task }));
-            _ = c_api.test_only.advance(instance_id, 0);
+            std.debug.assert(dispatch.postTask(self.id, .{ .ctx = self, .run = task }));
+            _ = c_api.test_only.advance(self.id, 0);
             out_exception.* = 0;
-            return c_api.jsbay_value_undefined(instance_id, out_value);
+            out_value.* = 0xFFFA000000000000;
+            return 0;
         }
     };
 
@@ -252,7 +267,7 @@ test "js event loop: a native callback from a microtask cannot insert a task int
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "checkpointReentrantTick";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind(id, .{ .data = name.ptr, .len = name.len }, Probe.callback, &probe, null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, Probe.callback, &probe, null, &function, &exception));
     defer _ = c_api.jsbay_value_release(function);
 
     try helpers.evalOk(id,

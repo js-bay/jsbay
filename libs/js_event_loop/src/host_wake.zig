@@ -16,7 +16,7 @@ var slots = std.AutoHashMap(i32, *Slot).init(std.heap.c_allocator);
 var slot_pool: std.heap.MemoryPool(Slot) = .empty;
 threadlocal var notification_depth: usize = 0;
 
-pub fn isNotifying() bool {
+pub inline fn isNotifying() bool {
     return notification_depth != 0;
 }
 

@@ -1,57 +1,882 @@
 {
-  "schema_version": 1,
-  "suite": "js-bay-bench",
-  "backend": "quickjs_ng",
-  "optimize": "ReleaseFast",
+  "schema_version": 2,
+  "suite": "jsbay-engine-bench",
+  "cpu_model": "Apple M4",
   "os": "Darwin",
   "arch": "arm64",
-  "cpu_model": "Apple M4",
-  "samples": 3,
+  "backend": "quickjs_ng",
+  "optimize": "ReleaseFast",
+  "samples": 15,
   "workloads": [
     {
-      "name": "eval_throughput",
-      "ns_per_op": 1468.58,
-      "ops_per_sec": 680928.52
+      "workload": "call_js_0",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 24.652,
+      "p95_ns": 26.971,
+      "iqr_ns": 0.351,
+      "ops_per_sec": 40564454.83
     },
     {
-      "name": "eval_complex",
-      "ns_per_op": 6873.93,
-      "ops_per_sec": 145477.09
+      "workload": "call_js_0",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 13.017,
+      "p95_ns": 13.522,
+      "iqr_ns": 0.219,
+      "ops_per_sec": 76824622.86
     },
     {
-      "name": "native_fn_call",
-      "ns_per_op": 28.10,
-      "ops_per_sec": 35590460.20
+      "workload": "call_js_0_norewind",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 20.714,
+      "p95_ns": 22.592,
+      "iqr_ns": 0.39,
+      "ops_per_sec": 48277435.39
     },
     {
-      "name": "js_fn_call",
-      "ns_per_op": 40.46,
-      "ops_per_sec": 24715441.77
+      "workload": "call_js_0_norewind",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 13.103,
+      "p95_ns": 13.348,
+      "iqr_ns": 0.279,
+      "ops_per_sec": 76320037.9
     },
     {
-      "name": "string_roundtrip",
-      "ns_per_op": 39.21,
-      "ops_per_sec": 25506081.21
+      "workload": "call_js_0_sloppy",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 28.971,
+      "p95_ns": 29.671,
+      "iqr_ns": 0.303,
+      "ops_per_sec": 34517412.99
     },
     {
-      "name": "console_log",
-      "ns_per_op": 139.72,
-      "ops_per_sec": 7157013.52
+      "workload": "call_js_0_sloppy",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 13.539,
+      "p95_ns": 14.171,
+      "iqr_ns": 0.741,
+      "ops_per_sec": 73862144.4
     },
     {
-      "name": "json_parse_stringify",
-      "ns_per_op": 2002.79,
-      "ops_per_sec": 499303.75
+      "workload": "call_js_1",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 29.895,
+      "p95_ns": 37.61,
+      "iqr_ns": 6.355,
+      "ops_per_sec": 33450384.78
     },
     {
-      "name": "typedarray_roundtrip",
-      "ns_per_op": 127.39,
-      "ops_per_sec": 7849710.62
+      "workload": "call_js_1",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 15.187,
+      "p95_ns": 21.516,
+      "iqr_ns": 1.417,
+      "ops_per_sec": 65846305.72
     },
     {
-      "name": "promise_resolve",
-      "ns_per_op": 3793.42,
-      "ops_per_sec": 263614.62
+      "workload": "call_js_1_sloppy",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 34.772,
+      "p95_ns": 42.267,
+      "iqr_ns": 3.471,
+      "ops_per_sec": 28758460.59
+    },
+    {
+      "workload": "call_js_1_sloppy",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 16.529,
+      "p95_ns": 23.9,
+      "iqr_ns": 3.057,
+      "ops_per_sec": 60498827.37
+    },
+    {
+      "workload": "call_js_4",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 34.409,
+      "p95_ns": 41.132,
+      "iqr_ns": 2.343,
+      "ops_per_sec": 29062583.85
+    },
+    {
+      "workload": "call_js_4",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 21.138,
+      "p95_ns": 24.215,
+      "iqr_ns": 1.131,
+      "ops_per_sec": 47307745.96
+    },
+    {
+      "workload": "call_js_4_sloppy",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 36.723,
+      "p95_ns": 69.628,
+      "iqr_ns": 20.948,
+      "ops_per_sec": 27230731.19
+    },
+    {
+      "workload": "call_js_4_sloppy",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 27.052,
+      "p95_ns": 42.706,
+      "iqr_ns": 14.727,
+      "ops_per_sec": 36965328.71
+    },
+    {
+      "workload": "call_js_generic_1",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 43.42,
+      "p95_ns": 63.89,
+      "iqr_ns": 24.53,
+      "ops_per_sec": 23030773.42
+    },
+    {
+      "workload": "call_js_1_scoped",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 52.797,
+      "p95_ns": 74.987,
+      "iqr_ns": 14.413,
+      "ops_per_sec": 18940560.33
+    },
+    {
+      "workload": "call_many_f64",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 23.684,
+      "p95_ns": 25.341,
+      "iqr_ns": 2.423,
+      "ops_per_sec": 42223107.22
+    },
+    {
+      "workload": "callback_host_noop",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 45.28,
+      "p95_ns": 56.751,
+      "iqr_ns": 0.975,
+      "ops_per_sec": 22084736.43
+    },
+    {
+      "workload": "callback_host_noop",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 17.471,
+      "p95_ns": 21.846,
+      "iqr_ns": 1.39,
+      "ops_per_sec": 57238585.73
+    },
+    {
+      "workload": "callback_host_add",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 59.33,
+      "p95_ns": 63.597,
+      "iqr_ns": 1.241,
+      "ops_per_sec": 16854971.22
+    },
+    {
+      "workload": "callback_host_add",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 22.839,
+      "p95_ns": 27.324,
+      "iqr_ns": 0.857,
+      "ops_per_sec": 43785111.73
+    },
+    {
+      "workload": "callback_host_add_inline",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 65.236,
+      "p95_ns": 81.935,
+      "iqr_ns": 13.534,
+      "ops_per_sec": 15328917.13
+    },
+    {
+      "workload": "callback_host_add_inline",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 27.985,
+      "p95_ns": 41.184,
+      "iqr_ns": 10.313,
+      "ops_per_sec": 35733695.33
+    },
+    {
+      "workload": "callback_host_add_f64",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 27.6,
+      "p95_ns": 38.528,
+      "iqr_ns": 6.417,
+      "ops_per_sec": 36231427.89
+    },
+    {
+      "workload": "callback_host_add_f64",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 23.539,
+      "p95_ns": 27.854,
+      "iqr_ns": 0.95,
+      "ops_per_sec": 42482036.42
+    },
+    {
+      "workload": "callback_host_varargs",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 111.814,
+      "p95_ns": 154.261,
+      "iqr_ns": 22.352,
+      "ops_per_sec": 8943395.74
+    },
+    {
+      "workload": "callback_host_varargs",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 39.526,
+      "p95_ns": 77.474,
+      "iqr_ns": 4.716,
+      "ops_per_sec": 25299773.97
+    },
+    {
+      "workload": "callback_host_json",
+      "category": "calls",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 1321.572,
+      "p95_ns": 1575.362,
+      "iqr_ns": 55.844,
+      "ops_per_sec": 756674.74
+    },
+    {
+      "workload": "callback_host_json",
+      "category": "calls",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 1215.748,
+      "p95_ns": 1395.492,
+      "iqr_ns": 24.658,
+      "ops_per_sec": 822538.77
+    },
+    {
+      "workload": "object_create_release",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 34.957,
+      "p95_ns": 52.112,
+      "iqr_ns": 10.695,
+      "ops_per_sec": 28606566.31
+    },
+    {
+      "workload": "object_create_release",
+      "category": "objects",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 27.76,
+      "p95_ns": 37.815,
+      "iqr_ns": 3.123,
+      "ops_per_sec": 36022628.37
+    },
+    {
+      "workload": "property_get_hit",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 27.674,
+      "p95_ns": 36.758,
+      "iqr_ns": 0.933,
+      "ops_per_sec": 36134831.46
+    },
+    {
+      "workload": "property_get_hit",
+      "category": "objects",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 10.411,
+      "p95_ns": 15.305,
+      "iqr_ns": 2.424,
+      "ops_per_sec": 96051843.89
+    },
+    {
+      "workload": "property_get_hit_norewind",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 23.135,
+      "p95_ns": 32.729,
+      "iqr_ns": 1.114,
+      "ops_per_sec": 43224382.33
+    },
+    {
+      "workload": "property_get_hit_norewind",
+      "category": "objects",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 10.555,
+      "p95_ns": 16.535,
+      "iqr_ns": 2.065,
+      "ops_per_sec": 94738876
+    },
+    {
+      "workload": "property_get_hit_scoped",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 12.704,
+      "p95_ns": 12.894,
+      "iqr_ns": 0.199,
+      "ops_per_sec": 78717641.97
+    },
+    {
+      "workload": "property_get_hit_key_paired",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 12.754,
+      "p95_ns": 12.945,
+      "iqr_ns": 0.048,
+      "ops_per_sec": 78407692.79
+    },
+    {
+      "workload": "property_get_hit_key_paired",
+      "category": "objects",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 2.798,
+      "p95_ns": 2.81,
+      "iqr_ns": 0.257,
+      "ops_per_sec": 357341278.18
+    },
+    {
+      "workload": "property_get_miss",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 47.361,
+      "p95_ns": 47.992,
+      "iqr_ns": 0.611,
+      "ops_per_sec": 21114289.04
+    },
+    {
+      "workload": "property_get_miss",
+      "category": "objects",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 25.872,
+      "p95_ns": 26.802,
+      "iqr_ns": 0.706,
+      "ops_per_sec": 38651752.42
+    },
+    {
+      "workload": "property_set_overwrite",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 32.183,
+      "p95_ns": 39.01,
+      "iqr_ns": 2.051,
+      "ops_per_sec": 31071929.23
+    },
+    {
+      "workload": "property_set_overwrite",
+      "category": "objects",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 11.399,
+      "p95_ns": 14.055,
+      "iqr_ns": 0.749,
+      "ops_per_sec": 87728852.44
+    },
+    {
+      "workload": "property_set_overwrite_key_paired",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 13.978,
+      "p95_ns": 14.189,
+      "iqr_ns": 0.254,
+      "ops_per_sec": 71541907.9
+    },
+    {
+      "workload": "property_set_overwrite_key_paired",
+      "category": "objects",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 3.858,
+      "p95_ns": 4.06,
+      "iqr_ns": 0.237,
+      "ops_per_sec": 259198266
+    },
+    {
+      "workload": "property_set_new",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 34.75,
+      "p95_ns": 48.437,
+      "iqr_ns": 0.366,
+      "ops_per_sec": 28776978.42
+    },
+    {
+      "workload": "record_call_f64",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 172.489,
+      "p95_ns": 177.759,
+      "iqr_ns": 3.978,
+      "ops_per_sec": 5797459.17
+    },
+    {
+      "workload": "record_call_many_f64",
+      "category": "objects",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 123.288,
+      "p95_ns": 145.675,
+      "iqr_ns": 6.123,
+      "ops_per_sec": 8111073
+    },
+    {
+      "workload": "handle_retain_release",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 27.189,
+      "p95_ns": 28.71,
+      "iqr_ns": 1.111,
+      "ops_per_sec": 36779479.32
+    },
+    {
+      "workload": "handle_retain_release",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 1.277,
+      "p95_ns": 1.42,
+      "iqr_ns": 0.11,
+      "ops_per_sec": 782786495.98
+    },
+    {
+      "workload": "handle_retain_release_8191",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 27.608,
+      "p95_ns": 29.798,
+      "iqr_ns": 1.758,
+      "ops_per_sec": 36221086.75
+    },
+    {
+      "workload": "handle_retain_release_8191",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 1.277,
+      "p95_ns": 1.627,
+      "iqr_ns": 0.145,
+      "ops_per_sec": 782802903.41
+    },
+    {
+      "workload": "handle_retain_release_8192",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 27.714,
+      "p95_ns": 40.262,
+      "iqr_ns": 6.326,
+      "ops_per_sec": 36082918.89
+    },
+    {
+      "workload": "handle_retain_release_8192",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 1.284,
+      "p95_ns": 3.293,
+      "iqr_ns": 0.029,
+      "ops_per_sec": 779073050.15
+    },
+    {
+      "workload": "handle_retain_release_high_id",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 26.789,
+      "p95_ns": 29.813,
+      "iqr_ns": 0.643,
+      "ops_per_sec": 37329292.93
+    },
+    {
+      "workload": "handle_retain_release_high_id",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 1.277,
+      "p95_ns": 1.327,
+      "iqr_ns": 0.007,
+      "ops_per_sec": 783098830.31
+    },
+    {
+      "workload": "string_roundtrip_16b",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 31.194,
+      "p95_ns": 31.755,
+      "iqr_ns": 0.767,
+      "ops_per_sec": 32057745.32
+    },
+    {
+      "workload": "string_roundtrip_16b",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 13.262,
+      "p95_ns": 13.959,
+      "iqr_ns": 0.338,
+      "ops_per_sec": 75405387.26
+    },
+    {
+      "workload": "string_roundtrip_16k",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 1469.389,
+      "p95_ns": 1531.215,
+      "iqr_ns": 24.827,
+      "ops_per_sec": 680555.05
+    },
+    {
+      "workload": "string_roundtrip_16k",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 759.75,
+      "p95_ns": 805.142,
+      "iqr_ns": 41.273,
+      "ops_per_sec": 1316222.08
+    },
+    {
+      "workload": "string_sso_6b",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 21.086,
+      "p95_ns": 21.822,
+      "iqr_ns": 0.541,
+      "ops_per_sec": 47424821.03
+    },
+    {
+      "workload": "arraybuffer_copy_4k",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 199.588,
+      "p95_ns": 201.154,
+      "iqr_ns": 0.559,
+      "ops_per_sec": 5010325.48
+    },
+    {
+      "workload": "arraybuffer_copy_4k",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 182.974,
+      "p95_ns": 184.623,
+      "iqr_ns": 2.315,
+      "ops_per_sec": 5465261.6
+    },
+    {
+      "workload": "arraybuffer_copy_64k",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 4243.522,
+      "p95_ns": 4579.008,
+      "iqr_ns": 392.221,
+      "ops_per_sec": 235653.32
+    },
+    {
+      "workload": "arraybuffer_copy_64k",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 4050.603,
+      "p95_ns": 4807.373,
+      "iqr_ns": 470.06,
+      "ops_per_sec": 246876.82
+    },
+    {
+      "workload": "arraybuffer_nocopy_64k",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 58.466,
+      "p95_ns": 73.124,
+      "iqr_ns": 9.501,
+      "ops_per_sec": 17104035.31
+    },
+    {
+      "workload": "arraybuffer_nocopy_64k",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 30.17,
+      "p95_ns": 36.409,
+      "iqr_ns": 1.138,
+      "ops_per_sec": 33145912.27
+    },
+    {
+      "workload": "json_parse_small",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 841.899,
+      "p95_ns": 1222.163,
+      "iqr_ns": 142.712,
+      "ops_per_sec": 1187790.66
+    },
+    {
+      "workload": "json_parse_small",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 890.597,
+      "p95_ns": 1527.423,
+      "iqr_ns": 167.568,
+      "ops_per_sec": 1122841.72
+    },
+    {
+      "workload": "json_stringify_small",
+      "category": "values",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 1796.262,
+      "p95_ns": 2401.206,
+      "iqr_ns": 638.584,
+      "ops_per_sec": 556711.58
+    },
+    {
+      "workload": "json_stringify_small",
+      "category": "values",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 1506.232,
+      "p95_ns": 2434.751,
+      "iqr_ns": 318.559,
+      "ops_per_sec": 663908.22
+    },
+    {
+      "workload": "eval_cold_expr",
+      "category": "eval",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 1213.613,
+      "p95_ns": 1343.889,
+      "iqr_ns": 32.795,
+      "ops_per_sec": 823986.02
+    },
+    {
+      "workload": "eval_cold_expr",
+      "category": "eval",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 954.764,
+      "p95_ns": 1015.9,
+      "iqr_ns": 35.222,
+      "ops_per_sec": 1047379.42
+    },
+    {
+      "workload": "eval_compute_loop",
+      "category": "eval",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 6370.237,
+      "p95_ns": 6630.731,
+      "iqr_ns": 62.088,
+      "ops_per_sec": 156980.04
+    },
+    {
+      "workload": "eval_compute_loop",
+      "category": "eval",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 6073.785,
+      "p95_ns": 6123.656,
+      "iqr_ns": 25.084,
+      "ops_per_sec": 164641.99
+    },
+    {
+      "workload": "bytecode_compile",
+      "category": "eval",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 8595.401,
+      "p95_ns": 8676.408,
+      "iqr_ns": 56.256,
+      "ops_per_sec": 116341.29
+    },
+    {
+      "workload": "bytecode_compile",
+      "category": "eval",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 8279.089,
+      "p95_ns": 8354.917,
+      "iqr_ns": 58.582,
+      "ops_per_sec": 120786.24
+    },
+    {
+      "workload": "bytecode_run",
+      "category": "eval",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 14284.653,
+      "p95_ns": 16650.592,
+      "iqr_ns": 892.248,
+      "ops_per_sec": 70005.2
+    },
+    {
+      "workload": "bytecode_run",
+      "category": "eval",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 14012.416,
+      "p95_ns": 20039.189,
+      "iqr_ns": 1450.618,
+      "ops_per_sec": 71365.28
+    },
+    {
+      "workload": "eval_cache_miss",
+      "category": "eval",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 36651889,
+      "p95_ns": 129676769.333,
+      "iqr_ns": 76020889,
+      "ops_per_sec": 27.28
+    },
+    {
+      "workload": "eval_cache_hit",
+      "category": "eval",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 137338.5,
+      "p95_ns": 146798.925,
+      "iqr_ns": 7489.75,
+      "ops_per_sec": 7281.28
+    },
+    {
+      "workload": "promise_create_settle",
+      "category": "async",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 1381.568,
+      "p95_ns": 2382.94,
+      "iqr_ns": 584.017,
+      "ops_per_sec": 723815.22
+    },
+    {
+      "workload": "promise_then_drain",
+      "category": "async",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 1752.865,
+      "p95_ns": 2075.423,
+      "iqr_ns": 107.686,
+      "ops_per_sec": 570494.47
+    },
+    {
+      "workload": "engine_lifecycle",
+      "category": "lifecycle",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 64821.121,
+      "p95_ns": 112249.928,
+      "iqr_ns": 33356.681,
+      "ops_per_sec": 15427.07
+    },
+    {
+      "workload": "engine_lifecycle",
+      "category": "lifecycle",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 68634.345,
+      "p95_ns": 123845.474,
+      "iqr_ns": 38279.819,
+      "ops_per_sec": 14569.96
+    },
+    {
+      "workload": "memory_footprint_gc",
+      "category": "lifecycle",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 3575.531,
+      "p95_ns": 8408.134,
+      "iqr_ns": 2335.609,
+      "ops_per_sec": 279678.72
+    },
+    {
+      "workload": "mixed_bridge_churn",
+      "category": "lifecycle",
+      "path": "jsbay",
+      "status": "ok",
+      "p50_ns": 257.885,
+      "p95_ns": 414.619,
+      "iqr_ns": 27.181,
+      "ops_per_sec": 3877704.36
+    },
+    {
+      "workload": "mixed_bridge_churn",
+      "category": "lifecycle",
+      "path": "native",
+      "status": "ok",
+      "p50_ns": 76.905,
+      "p95_ns": 103.807,
+      "iqr_ns": 1.667,
+      "ops_per_sec": 13003012.05
     }
   ]
 }

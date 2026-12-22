@@ -72,6 +72,7 @@ pub const JscBackend = struct {
     pub const runGc = lifecycle.runGc;
     pub const eval = lifecycle.eval;
     pub const evalDiscardingResult = lifecycle.evalDiscardingResult;
+    pub const hasPendingCheckpointWork = lifecycle.hasPendingCheckpointWork;
     pub const processPendingJobs = lifecycle.processPendingJobs;
 
     // Context opaque

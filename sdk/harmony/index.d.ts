@@ -55,7 +55,50 @@ export declare class Value {
 }
 
 export type HostCallback = (thisValue: Value, args: Value[]) => Value;
+export type TurnSlot = number;
+export type PropertyKey = number;
+export type LocalHostCallback = (scope: TurnScope, thisSlot: TurnSlot, ...args: TurnSlot[]) => TurnSlot | boolean | void;
 export type SyncStarter = (requestId: bigint, thisValue: Value, args: Value[]) => void;
+
+export declare interface TurnScope {
+  readonly undefined: TurnSlot;
+  readonly null: TurnSlot;
+  readonly trueValue: TurnSlot;
+  readonly falseValue: TurnSlot;
+  global(): TurnSlot;
+  newObject(): TurnSlot;
+  newArray(): TurnSlot;
+  number(value: number): TurnSlot;
+  int32(value: number): TurnSlot;
+  bool(value: boolean): TurnSlot;
+  string(value: string): TurnSlot;
+  newJson(json: string): TurnSlot;
+  newArrayBuffer(value: BinarySource): TurnSlot;
+  get(object: TurnSlot, name: string): TurnSlot;
+  set(object: TurnSlot, name: string, value: TurnSlot): void;
+  getKey(object: TurnSlot, key: PropertyKey): TurnSlot;
+  setKey(object: TurnSlot, key: PropertyKey, value: TurnSlot): void;
+  setKeyNumber(object: TurnSlot, key: PropertyKey, value: number): void;
+  setKeyBool(object: TurnSlot, key: PropertyKey, value: boolean): void;
+  setKeyString(object: TurnSlot, key: PropertyKey, value: string): void;
+  getIndex(object: TurnSlot, index: number): TurnSlot;
+  setIndex(object: TurnSlot, index: number, value: TurnSlot): void;
+  call0(fn: TurnSlot, thisSlot?: TurnSlot): TurnSlot;
+  call1(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot): TurnSlot;
+  call2(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot, arg1: TurnSlot): TurnSlot;
+  call(fn: TurnSlot, thisSlot?: TurnSlot, ...args: TurnSlot[]): TurnSlot;
+  callKey(object: TurnSlot, key: PropertyKey, ...args: TurnSlot[]): TurnSlot;
+  evaluate(source: string, filename?: string): TurnSlot;
+  toNumber(slot: TurnSlot): number;
+  toBool(slot: TurnSlot): boolean;
+  toString(slot: TurnSlot): string;
+  toJson(slot: TurnSlot): string;
+  copyBuffer(slot: TurnSlot): ArrayBuffer;
+  mark(): number;
+  rewind(mark: number): void;
+  retainValue(slot: TurnSlot): Value;
+  importValue(value: Value): TurnSlot;
+}
 
 export declare interface JsExceptionDetails {
   readonly message: string;
@@ -186,6 +229,10 @@ export declare class Engine {
   newArray(): Value;
   newArrayBuffer(value: BinarySource): Value;
   bind(name: string, callback: HostCallback): Value;
+  withTurn<T>(callback: (scope: TurnScope) => T): T;
+  createKey(name: string): PropertyKey;
+  releaseKey(key: PropertyKey): void;
+  bindLocal(name: string, callback: LocalHostCallback): Value;
   bindSync(name: string, timeoutMs: bigint, starter: SyncStarter): Value;
   static completeSyncString(requestId: bigint, value: string): JsBayStatus;
   static completeSyncBytes(requestId: bigint, value: BinarySource): JsBayStatus;

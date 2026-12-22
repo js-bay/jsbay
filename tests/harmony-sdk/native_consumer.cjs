@@ -458,6 +458,154 @@ try {
   expect(blockingCalls === 1, 'blocking loop automatically executes its timer')
   native.close(blockingEngine)
 
+  const turnEngine = native.create(1007)
+  const kX = native.createKey(turnEngine, 'x')
+  const kY = native.createKey(turnEngine, 'y')
+  const kOk = native.createKey(turnEngine, 'ok')
+  const kAddTouch = native.createKey(turnEngine, 'addTouch')
+  release(native.evaluate(turnEngine, 'globalThis.addTouch = function(e) { return e.x + e.y + (e.ok ? 1 : 0); };', 'turn.js'))
+  release(native.bindLocal(turnEngine, 'localInc', (scope, _self, nSlot) => scope.number(scope.toNumber(nSlot) + 10)))
+  let escapedScope = null
+  let escapedSlot = -1
+  let retained = null
+  const turnTotal = native.withTurn(turnEngine, scope => {
+    escapedScope = scope
+    const g = scope.global()
+    const obj = scope.newObject()
+    escapedSlot = obj
+    scope.setKeyNumber(obj, kX, 12.5)
+    scope.setKeyNumber(obj, kY, 7.5)
+    scope.setKeyBool(obj, kOk, true)
+    const callKeyRes = scope.callKey(g, kAddTouch, obj)
+    expect(scope.toNumber(callKeyRes) === 21, 'callKey computes touch sum')
+    const mark = scope.mark()
+    const tmp = scope.newObject()
+    expect(tmp > 0, 'temp slot allocated')
+    scope.rewind(mark)
+    expectStatus(() => scope.getKey(tmp, kX), Status.STALE_VALUE, 'rewind invalidates temp slot')
+    const reused = scope.newObject()
+    expect(reused !== tmp, 'slot epoch advances after rewind before slot reuse')
+    expectStatus(() => scope.getKey(tmp, kX), Status.STALE_VALUE, 'reused slot still rejects pre-rewind handle')
+    const incFn = scope.get(g, 'localInc')
+    const incSlot = scope.call1(incFn, scope.undefined, callKeyRes)
+    retained = scope.retainValue(obj)
+    return scope.toNumber(incSlot)
+  })
+  expect(turnTotal === 31, 'withTurn + bindLocal + PropertyKey returned 31')
+  expect(native.toNumber(native.get(retained, 'x')) === 12.5, 'retainValue survives turn exit')
+  release(retained)
+  expectStatus(() => escapedScope.global(), Status.STALE_VALUE, 'escaped TurnScope rejected outside turn')
+  native.withTurn(turnEngine, scope => {
+    expectStatus(() => scope.getKey(escapedSlot, kX), Status.STALE_VALUE, 'slot from prior turn rejected as stale')
+    expect(Object.is(scope.toNumber(scope.number(-0)), -0), 'scope.number preserves -0')
+    const markBeforeGlobal = scope.mark()
+    const g1 = scope.global()
+    expect(scope.global() === g1, 'cached global slot reused within mark')
+    scope.rewind(markBeforeGlobal)
+    const g2 = scope.global()
+    expect(g2 !== g1, 'rewind past cached global slot invalidates active_global_slot')
+    expect(scope.toNumber(scope.callKey(g2, kAddTouch, scope.evaluate('({ x: 3, y: 4, ok: false })'))) === 7, 'global slot after rewind works')
+  })
+  const foreignKeyEngine = native.create(1008)
+  try {
+    const foreignKey = native.createKey(foreignKeyEngine, 'x')
+    native.withTurn(turnEngine, scope => {
+      const o = scope.newObject()
+      expectStatus(() => scope.getKey(o, foreignKey), Status.INVALID_ARGUMENT, 'getKey rejects key from another engine')
+      expectStatus(() => scope.setKey(o, foreignKey, scope.number(1)), Status.INVALID_ARGUMENT, 'setKey rejects key from another engine')
+      expectStatus(() => scope.setKeyNumber(o, foreignKey, 1), Status.INVALID_ARGUMENT, 'setKeyNumber rejects key from another engine')
+      expectStatus(() => scope.callKey(scope.global(), foreignKey), Status.INVALID_ARGUMENT, 'callKey rejects key from another engine')
+    })
+    native.withTurn(turnEngine, scopeA => {
+      native.withTurn(foreignKeyEngine, scopeB => {
+        const objA = scopeA.newObject()
+        const objB = scopeB.newObject()
+        scopeA.setKeyNumber(objA, kX, 11)
+        scopeB.setKeyNumber(objB, foreignKey, 22)
+        expectStatus(() => scopeB.toNumber(objA), Status.STALE_VALUE, 'toNumber rejects TurnSlot from another engine')
+        expectStatus(() => scopeB.getKey(objA, foreignKey), Status.STALE_VALUE, 'getKey rejects TurnSlot from another engine')
+        expectStatus(() => scopeA.getKey(objB, kX), Status.STALE_VALUE, 'foreign scope getKey rejects TurnSlot from another engine')
+      })
+    })
+    // Exceed 4095 rewinds on the same engine to confirm TurnSlot generations never recycle.
+    native.withTurn(turnEngine, scope => {
+      const m0 = scope.mark()
+      const firstObj = scope.newObject()
+      scope.setKeyNumber(firstObj, kX, 77)
+      scope.rewind(m0)
+      for (let i = 0; i < 4200; i++) {
+        const m = scope.mark()
+        const tmp = scope.newObject()
+        expect(tmp > 0, 'temp slot allocated during non-recycling loop')
+        scope.rewind(m)
+      }
+      expectStatus(() => scope.getKey(firstObj, kX), Status.STALE_VALUE, 'TurnSlot never recycles past 4095 rewinds')
+    })
+    expectStatus(() => native.releaseKey(turnEngine, foreignKey), Status.INVALID_ARGUMENT, 'releaseKey rejects key from another engine')
+    native.withTurn(foreignKeyEngine, scope => {
+      const fo = scope.newObject()
+      scope.setKeyNumber(fo, foreignKey, 99)
+      expect(scope.toNumber(scope.getKey(fo, foreignKey)) === 99, 'foreignKey still usable on owning engine')
+    })
+    native.releaseKey(foreignKeyEngine, foreignKey)
+  } finally {
+    native.close(foreignKeyEngine)
+  }
+  native.releaseKey(turnEngine, kX)
+  native.withTurn(turnEngine, scope => {
+    const o = scope.newObject()
+    expectStatus(() => scope.getKey(o, kX), Status.STALE_VALUE, 'released PropertyKey rejected as stale')
+  })
+  const kXRecord = native.createKey(turnEngine, 'x')
+  native.withTurn(turnEngine, scope => {
+    const g = scope.global()
+    const recordFn = scope.evaluate('(function(p) { return p.x + p.y + (p.ok ? 1 : 0); })')
+    expect(scope.recordCallNumber(recordFn, g, [kXRecord, kY, kOk], [10, 9, 1]) === 20, 'recordCallNumber returns 20')
+    const snapshotInput = new Float64Array([10, 9, 1])
+    const reentrantKeys = [kXRecord]
+    Object.defineProperty(reentrantKeys, 1, {
+      enumerable: true,
+      get() {
+        snapshotInput.fill(999)
+        return kY
+      },
+    })
+    Object.defineProperty(reentrantKeys, 2, { enumerable: true, value: kOk })
+    expect(scope.recordCallNumber(recordFn, g, reentrantKeys, snapshotInput) === 20, 'recordCallNumber snapshots Float64Array before reading keys')
+    const rows = new Float64Array([10, 0, 0, 20, 10, 1, 30, 1, 0])
+    expect(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], rows, 3, 3) === 31, 'recordCallManyNumber Float64Array returns 31')
+    expect(scope.recordCallManyNumber(recordFn, g, [kXRecord, kY, kOk], [10, 0, 0, 20, 10, 1, 30, 1, 0], 3, 3) === 31, 'recordCallManyNumber array returns 31')
+  })
+  let priorTurnMark = null
+  native.withTurn(turnEngine, scope => {
+    priorTurnMark = scope.mark()
+  })
+  native.withTurn(turnEngine, scope => {
+    expectStatus(() => scope.rewind(priorTurnMark), Status.INVALID_ARGUMENT, 'rewind rejects mark from previous turn')
+    const outerMark = scope.mark()
+    const m1 = scope.mark()
+    scope.rewind(outerMark)
+    expectStatus(() => scope.rewind(m1), Status.INVALID_ARGUMENT, 'rewind rejects superseded mark')
+    native.withTurn(turnEngine, inner => {
+      expectStatus(() => inner.rewind(outerMark), Status.INVALID_ARGUMENT, 'inner turn rewind rejects outer turn mark')
+    })
+    scope.rewind(outerMark)
+  })
+  const foreignMarkEngine = native.create(1009)
+  try {
+    native.withTurn(turnEngine, outerScope => {
+      const mOther = outerScope.mark()
+      native.withTurn(foreignMarkEngine, otherScope => {
+        expectStatus(() => otherScope.rewind(mOther), Status.INVALID_ARGUMENT, 'rewind rejects mark from another engine')
+      })
+    })
+  } finally {
+    native.close(foreignMarkEngine)
+  }
+  native.releaseKey(turnEngine, kXRecord)
+  native.close(turnEngine)
+  expectStatus(() => escapedScope.global(), Status.INSTANCE_NOT_FOUND, 'escaped TurnScope after close reports InstanceNotFound')
+
   const stale = native.newNumber(engine, 9)
   native.close(engine)
   expectStatus(() => native.toNumber(stale), Status.STALE_VALUE, 'destroy invalidates existing Value')

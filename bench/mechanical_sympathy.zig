@@ -13,12 +13,12 @@
 //! 10. Handle Registry Layout: 32-Byte Packed Generational Node vs Dual-Table Lookup
 
 const std = @import("std");
-const hyper_box = @import("hyper_box");
+const hyper_value = @import("hyper_value");
 const cmph = @import("cmph");
 const simd_utf = @import("simd_utf");
 const bit_matrix = @import("bit_matrix");
-const HyperValue = hyper_box.Value;
-const GenerationalSlotMap = hyper_box.GenerationalSlotMap;
+const HyperValue = hyper_value.Value;
+const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
 
 const MockMutex = struct {
     inner: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,

@@ -21,6 +21,9 @@ pub const EscargotBackend = struct {
     pub const runGc = lifecycle.runGc;
     pub const eval = lifecycle.eval;
     pub const evalDiscardingResult = lifecycle.evalDiscardingResult;
+    pub fn hasPendingCheckpointWork(_: Context) bool {
+        return true;
+    }
     pub const processPendingJobs = lifecycle.processPendingJobs;
     pub const threadEnter = lifecycle.threadEnter;
     pub const threadLeave = lifecycle.threadLeave;

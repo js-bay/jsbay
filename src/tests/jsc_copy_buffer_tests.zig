@@ -13,20 +13,57 @@ fn evaluate(id: i32, source: []const u8, out: *u64) !void {
     try testing.expectEqual(@as(u64, 0), exception);
 }
 
-fn expectInvalid(value: u64) !void {
-    var bytes = c_api.Bytes{ .data = @ptrFromInt(1), .len = 99 };
-    var exception: u64 = 99;
-    try testing.expectEqual(invalid, c_api.jsbay_value_copy_buffer(value, &bytes, &exception));
-    try testing.expect(bytes.data == null and bytes.len == 0 and exception == 0);
+fn expectInvalid(id: i32, value: u64) !void {
+    const Ctx = struct {
+        value: u64,
+        status: c_int = -1,
+        out_len: usize = 99,
+        exception: u64 = 99,
+        canary: [4]u8 = .{ 0xaa, 0xbb, 0xcc, 0xdd },
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.value, &lv) != ok) return 2;
+            self.status = c_api.jsbay_local_copy_buffer_into(scope, lv, &self.canary, self.canary.len, &self.out_len, &self.exception);
+            return ok;
+        }
+    };
+    var ctx = Ctx{ .value = value };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    try testing.expectEqual(invalid, ctx.status);
+    try testing.expect(ctx.out_len == 0 and ctx.exception == 0);
+    try testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb, 0xcc, 0xdd }, &ctx.canary);
 }
 
-fn expectBytes(value: u64, expected: []const u8) !void {
-    var bytes = c_api.Bytes{ .data = null, .len = 0 };
-    var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_copy_buffer(value, &bytes, &exception));
-    defer c_api.jsbay_free_bytes(bytes);
-    try testing.expectEqual(@as(u64, 0), exception);
-    try testing.expectEqualSlices(u8, expected, bytes.data.?[0..bytes.len]);
+fn expectBytes(id: i32, value: u64, expected: []const u8) !void {
+    const Ctx = struct {
+        value: u64,
+        expected: []const u8,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.value, &lv) != ok) {
+                self.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            var buf: [64]u8 = undefined;
+            var out_len: usize = 0;
+            var exception: u64 = 99;
+            const st = c_api.jsbay_local_copy_buffer_into(scope, lv, &buf, buf.len, &out_len, &exception);
+            if (st != ok or exception != 0) {
+                self.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            testing.expectEqualSlices(u8, self.expected, buf[0..out_len]) catch |e| {
+                self.err = e;
+            };
+            return ok;
+        }
+    };
+    var ctx = Ctx{ .value = value, .expected = expected };
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    if (ctx.err) |e| return e;
 }
 
 test "JSC copy buffer rejects genuinely detached buffers without mutable hooks" {
@@ -58,12 +95,12 @@ test "JSC copy buffer rejects genuinely detached buffers without mutable hooks" 
     try evaluate(id, "zero_ta", &zero_ta);
     try evaluate(id, "sub", &sub);
 
-    try expectInvalid(ab);
-    try expectInvalid(ta);
-    try expectInvalid(dv);
-    try expectBytes(zero_ab, "");
-    try expectBytes(zero_ta, "");
-    try expectBytes(sub, &.{ 6, 7 });
+    try expectInvalid(id, ab);
+    try expectInvalid(id, ta);
+    try expectInvalid(id, dv);
+    try expectBytes(id, zero_ab, "");
+    try expectBytes(id, zero_ta, "");
+    try expectBytes(id, sub, &.{ 6, 7 });
 }
 
 test "JSC C-created empty ArrayBuffer is attached and copyable" {
@@ -72,31 +109,42 @@ test "JSC C-created empty ArrayBuffer is attached and copyable" {
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    var zero: u64 = 0;
-    defer {
-        if (zero != 0) _ = c_api.jsbay_value_release(zero);
-    }
-    try testing.expectEqual(ok, c_api.jsbay_value_new_array_buffer(id, null, 0, &zero));
-    try testing.expect(zero != 0);
-    try expectBytes(zero, "");
-
-    var global: u64 = 0;
-    defer {
-        if (global != 0) _ = c_api.jsbay_value_release(global);
-    }
-    var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_engine_global(id, &global));
-    try testing.expectEqual(ok, c_api.jsbay_value_set(global, .{ .data = "c_zero".ptr, .len = 6 }, zero, &exception));
-    try testing.expectEqual(@as(u64, 0), exception);
-
-    var observed: u64 = 0;
-    defer {
-        if (observed != 0) _ = c_api.jsbay_value_release(observed);
-    }
-    try evaluate(id, "c_zero.detached===false&&c_zero.byteLength===0?1:0", &observed);
-    var number: f64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_to_number(observed, &number));
-    try testing.expectEqual(@as(f64, 1), number);
+    const TurnSetup = struct {
+        err: ?anyerror = null,
+        number: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var zero: u64 = 0;
+            var global: u64 = 0;
+            var exception: u64 = 0;
+            var buf: [8]u8 = undefined;
+            var out_len: usize = 99;
+            if (c_api.jsbay_local_new_array_buffer(scope, null, 0, &zero) != ok or
+                zero == 0 or
+                c_api.jsbay_local_copy_buffer_into(scope, zero, &buf, buf.len, &out_len, &exception) != ok or
+                out_len != 0 or exception != 0 or
+                c_api.jsbay_local_global(scope, &global) != ok or
+                c_api.jsbay_local_set(scope, global, .{ .data = "c_zero".ptr, .len = 6 }, zero, &exception) != ok or
+                exception != 0)
+            {
+                self.err = error.TestUnexpectedResult;
+                return ok;
+            }
+            var observed: u64 = 0;
+            const check_expr = "c_zero.detached===false&&c_zero.byteLength===0?1:0";
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = check_expr.ptr, .len = check_expr.len }, .{ .data = "copy.js".ptr, .len = 7 }, null, &observed, &exception) != ok or
+                exception != 0 or
+                c_api.jsbay_local_to_number(scope, observed, &self.number) != ok)
+            {
+                self.err = error.TestUnexpectedResult;
+            }
+            return ok;
+        }
+    };
+    var ts = TurnSetup{};
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, TurnSetup.run, &ts));
+    if (ts.err) |e| return e;
+    try testing.expectEqual(@as(f64, 1), ts.number);
 }
 
 test "JSC copy buffer uses native DataView state without property access" {
@@ -127,26 +175,31 @@ test "JSC copy buffer uses native DataView state without property access" {
     try evaluate(id, "detached", &detached);
     try evaluate(id, "outOfBounds", &out_of_bounds);
 
-    try expectBytes(shadowed, &.{ 20, 30 });
-    try expectBytes(zero, "");
-    try expectInvalid(detached);
-    try expectInvalid(out_of_bounds);
+    try expectBytes(id, shadowed, &.{ 20, 30 });
+    try expectBytes(id, zero, "");
+    try expectInvalid(id, detached);
+    try expectInvalid(id, out_of_bounds);
 
-    var calls: u64 = 0;
-    defer {
-        if (calls != 0) _ = c_api.jsbay_value_release(calls);
-    }
-    try evaluate(id, "getterCalls", &calls);
-    var count: f64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_to_number(calls, &count));
-    try testing.expectEqual(@as(f64, 0), count);
-
-    var recovered: u64 = 0;
-    defer {
-        if (recovered != 0) _ = c_api.jsbay_value_release(recovered);
-    }
-    try evaluate(id, "40+2", &recovered);
-    var number: f64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_value_to_number(recovered, &number));
-    try testing.expectEqual(@as(f64, 42), number);
+    const Check = struct {
+        calls: f64 = -1,
+        num: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var v1: u64 = 0;
+            var v2: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = "getterCalls".ptr, .len = 11 }, .{ .data = "copy.js".ptr, .len = 7 }, null, &v1, &exc) != ok or
+                c_api.jsbay_local_to_number(scope, v1, &self.calls) != ok or
+                c_api.jsbay_local_evaluate(scope, .{ .data = "40+2".ptr, .len = 4 }, .{ .data = "copy.js".ptr, .len = 7 }, null, &v2, &exc) != ok or
+                c_api.jsbay_local_to_number(scope, v2, &self.num) != ok)
+            {
+                return 2;
+            }
+            return ok;
+        }
+    };
+    var chk = Check{};
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Check.run, &chk));
+    try testing.expectEqual(@as(f64, 0), chk.calls);
+    try testing.expectEqual(@as(f64, 42), chk.num);
 }

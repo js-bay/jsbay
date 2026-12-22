@@ -337,11 +337,19 @@ fn cApiHostileThrowCoercesReason() !bool {
     try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(id, .{ .data = hostile.ptr, .len = hostile.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(exception));
     const check = "globalThis.__cdpToStringCalled === undefined";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = check.ptr, .len = check.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
-    defer testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(value)) catch {};
-    var uncoerced = false;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_bool(value, &uncoerced));
-    return !uncoerced;
+    const TurnCheck = struct {
+        uncoerced: bool = false,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var v: u64 = 0;
+            var e: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = check.ptr, .len = check.len }, .{ .data = filename.ptr, .len = filename.len }, null, &v, &e) != 0) return 2;
+            return c_api.jsbay_local_to_bool(scope, v, &self.uncoerced);
+        }
+    };
+    var tc = TurnCheck{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, TurnCheck.run, &tc));
+    return !tc.uncoerced;
 }
 
 fn evaluatePromise(session: *Session, request_id: i64, expression: []const u8) ![]u8 {

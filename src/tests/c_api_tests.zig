@@ -545,12 +545,22 @@ test "c_api: typed bytecode compile and run preserve value ownership" {
     try testing.expectEqual(@as(c_int, 0), run_status);
     try testing.expect(value != 0 and exception == 0);
     defer _ = c_api.jsbay_value_release(value);
-    var answer: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_get(value, .{ .data = "answer".ptr, .len = 6 }, &answer, &exception));
-    defer _ = c_api.jsbay_value_release(answer);
-    var number: f64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_number(answer, &number));
-    try testing.expectEqual(@as(f64, 42), number);
+    const CheckBytecode = struct {
+        val: u64,
+        number: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            var answer: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.val, &lv) != 0) return 2;
+            if (c_api.jsbay_local_get(scope, lv, .{ .data = "answer".ptr, .len = 6 }, &answer, &exc) != 0) return 2;
+            return c_api.jsbay_local_to_number(scope, answer, &self.number);
+        }
+    };
+    var chk = CheckBytecode{ .val = value };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, CheckBytecode.run, &chk));
+    try testing.expectEqual(@as(f64, 42), chk.number);
 }
 
 test "c_api: typed bytecode returns raw compile and run exceptions" {
@@ -589,9 +599,19 @@ test "c_api: typed bytecode returns raw compile and run exceptions" {
     try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_run_bytecode(id, bytes.data, bytes.len, &value, &run_exception));
     try testing.expect(value == 0 and run_exception != 0);
     defer _ = c_api.jsbay_value_release(run_exception);
-    var number: f64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_number(run_exception, &number));
-    try testing.expectEqual(@as(f64, 42), number);
+    const CheckExc = struct {
+        val: u64,
+        number: f64 = 0,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.val, &lv) != 0) return 2;
+            return c_api.jsbay_local_to_number(scope, lv, &self.number);
+        }
+    };
+    var chk_exc = CheckExc{ .val = run_exception };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, CheckExc.run, &chk_exc));
+    try testing.expectEqual(@as(f64, 42), chk_exc.number);
 }
 
 test "c_api: typed bytecode clears outputs for invalid bytecode" {
@@ -994,19 +1014,48 @@ test "typed constructors clear outputs and leave the engine usable after allocat
     var value: u64 = 99;
     var exception: u64 = 98;
 
-    api_backend.failNextConstructorForTesting();
-    try testing.expectEqual(@as(c_int, 6), c_api.jsbay_value_new_string(id, .{ .data = "constructor", .len = 11 }, &value));
-    try testing.expectEqual(@as(u64, 0), value);
+    const FailCtor = struct {
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var v: u64 = 99;
+            api_backend.failNextConstructorForTesting();
+            testing.expectEqual(@as(c_int, 6), c_api.jsbay_local_new_string(scope, .{ .data = "long-constructor", .len = 16 }, &v)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(u64, 0), v) catch |e| {
+                self.err = e;
+                return 0;
+            };
 
-    value = 99;
-    api_backend.failNextConstructorForTesting();
-    try testing.expectEqual(@as(c_int, 6), c_api.jsbay_value_new_object(id, &value));
-    try testing.expectEqual(@as(u64, 0), value);
+            v = 99;
+            api_backend.failNextConstructorForTesting();
+            testing.expectEqual(@as(c_int, 6), c_api.jsbay_local_new_object(scope, &v)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(u64, 0), v) catch |e| {
+                self.err = e;
+                return 0;
+            };
 
-    value = 99;
-    api_backend.failNextConstructorForTesting();
-    try testing.expectEqual(@as(c_int, 6), c_api.jsbay_value_new_array(id, &value));
-    try testing.expectEqual(@as(u64, 0), value);
+            v = 99;
+            api_backend.failNextConstructorForTesting();
+            testing.expectEqual(@as(c_int, 6), c_api.jsbay_local_new_array(scope, &v)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(u64, 0), v) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            return 0;
+        }
+    };
+    var fc = FailCtor{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, FailCtor.run, &fc));
+    if (fc.err) |e| return e;
 
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(
         id,
@@ -1026,20 +1075,20 @@ test "typed constructors clear outputs and leave the engine usable after allocat
 // ---------------------------------------------------------------------------
 
 fn expectEvalTrue(id: i32, source: []const u8) !void {
-    var value: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(
-        id,
-        .{ .data = source.ptr, .len = source.len },
-        .{ .data = "identity-check.js", .len = 17 },
-        null,
-        &value,
-        &exception,
-    ));
-    defer _ = c_api.jsbay_value_release(value);
-    var flag = false;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_bool(value, &flag));
-    try testing.expect(flag);
+    const Ctx = struct {
+        source: []const u8,
+        flag: bool = false,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var v: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = s.source.ptr, .len = s.source.len }, .{ .data = "identity-check.js", .len = 17 }, null, &v, &exc) != 0) return 2;
+            return c_api.jsbay_local_to_bool(scope, v, &s.flag);
+        }
+    };
+    var ctx = Ctx{ .source = source };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    try testing.expect(ctx.flag);
 }
 
 test "c_api: thrown object returned through out_exception is the same JS object" {
@@ -1062,19 +1111,23 @@ test "c_api: thrown object returned through out_exception is the same JS object"
     try testing.expect(exception != 0);
     defer _ = c_api.jsbay_value_release(exception);
 
-    // Publishing the handle back into JS lets the engine itself decide ===.
-    var global: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-    var set_exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_set(global, .{ .data = "__returned", .len = 10 }, exception, &set_exception));
+    // Publishing the handle back into JS lets the engine itself decide ===, and a host write lands on the original object.
+    const PublishAndMutate = struct {
+        exception: u64,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var global: u64 = 0;
+            var exc_local: u64 = 0;
+            var set_exc: u64 = 0;
+            if (c_api.jsbay_local_global(scope, &global) != 0) return 2;
+            if (c_api.jsbay_local_import(scope, s.exception, &exc_local) != 0) return 2;
+            if (c_api.jsbay_local_set(scope, global, .{ .data = "__returned", .len = 10 }, exc_local, &set_exc) != 0) return 2;
+            return c_api.jsbay_local_set(scope, exc_local, .{ .data = "hostSeen", .len = 8 }, 0xFFF9000000000001, &set_exc);
+        }
+    };
+    var pm = PublishAndMutate{ .exception = exception };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, PublishAndMutate.run, &pm));
     try expectEvalTrue(id, "__returned === __thrown");
-
-    // A host-side write through the handle lands on the original object.
-    var flag: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_bool(id, true, &flag));
-    defer _ = c_api.jsbay_value_release(flag);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_set(exception, .{ .data = "hostSeen", .len = 8 }, flag, &set_exception));
     try expectEvalTrue(id, "__thrown.hostSeen === true && __thrown.marker === 'original'");
 }
 
@@ -1102,11 +1155,20 @@ test "c_api: thrown Error instance keeps its identity and own properties across 
     try testing.expect(exception != 0);
     defer _ = c_api.jsbay_value_release(exception);
 
-    var global: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-    var set_exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_set(global, .{ .data = "__returned", .len = 10 }, exception, &set_exception));
+    const Publish = struct {
+        exception: u64,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var global: u64 = 0;
+            var exc_local: u64 = 0;
+            var set_exc: u64 = 0;
+            if (c_api.jsbay_local_global(scope, &global) != 0) return 2;
+            if (c_api.jsbay_local_import(scope, s.exception, &exc_local) != 0) return 2;
+            return c_api.jsbay_local_set(scope, global, .{ .data = "__returned", .len = 10 }, exc_local, &set_exc);
+        }
+    };
+    var p = Publish{ .exception = exception };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Publish.run, &p));
     try expectEvalTrue(id, "__returned === __thrown && __returned instanceof TaggedError && __returned.code === 'E_TAGGED'");
 }
 
@@ -1130,16 +1192,26 @@ fn evalHandle(id: i32, source: []const u8) !u64 {
     return value;
 }
 
-fn publish(global: u64, name: []const u8, value: u64) !void {
+fn publish(scope: u64, global: u64, name: []const u8, value: u64) !void {
     var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_set(global, .{ .data = name.ptr, .len = name.len }, value, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_local_set(scope, global, .{ .data = name.ptr, .len = name.len }, value, &exception));
     try testing.expectEqual(@as(u64, 0), exception);
 }
 
-fn expectKind(handle: u64, expected: c_int) !void {
-    var kind: c_int = -1;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_type(handle, &kind));
-    try testing.expectEqual(expected, kind);
+fn expectKind(id: i32, handle: u64, expected: c_int) !void {
+    const Ctx = struct {
+        handle: u64,
+        kind: c_int = -1,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var lv: u64 = 0;
+            if (c_api.jsbay_local_import(scope, s.handle, &lv) != 0) return 2;
+            return c_api.jsbay_local_type(scope, lv, &s.kind);
+        }
+    };
+    var ctx = Ctx{ .handle = handle };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    try testing.expectEqual(expected, ctx.kind);
 }
 
 // Numeric values are the C ABI: the original eight never move and Symbol and BigInt are appended after them.
@@ -1172,7 +1244,7 @@ test "c_api: value kinds keep their ABI numbers and Symbol/BigInt are not Object
     for (cases) |case| {
         const handle = try evalHandle(id, case.source);
         defer _ = c_api.jsbay_value_release(handle);
-        expectKind(handle, case.kind) catch |err| {
+        expectKind(id, handle, case.kind) catch |err| {
             std.debug.print("kind mismatch for `{s}`\n", .{case.source});
             return err;
         };
@@ -1185,10 +1257,6 @@ test "c_api: Symbol and BigInt handles round-trip to the same primitive" {
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    var global: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-
     const sym = try evalHandle(id, "globalThis.__sym = Symbol.for('round-trip'); __sym");
     defer _ = c_api.jsbay_value_release(sym);
     const unique_sym = try evalHandle(id, "globalThis.__usym = Symbol('local'); __usym");
@@ -1198,35 +1266,71 @@ test "c_api: Symbol and BigInt handles round-trip to the same primitive" {
 
     const symbol_kind: c_int = 8;
     const bigint_kind: c_int = 9;
-    try expectKind(sym, symbol_kind);
-    try expectKind(unique_sym, symbol_kind);
-    try expectKind(big, bigint_kind);
+    try expectKind(id, sym, symbol_kind);
+    try expectKind(id, unique_sym, symbol_kind);
+    try expectKind(id, big, bigint_kind);
 
-    try publish(global, "__symBack", sym);
-    try publish(global, "__usymBack", unique_sym);
-    try publish(global, "__bigBack", big);
+    const RoundTrip = struct {
+        sym: u64,
+        unique_sym: u64,
+        big: u64,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var global: u64 = 0;
+            var l_sym: u64 = 0;
+            var l_usym: u64 = 0;
+            var l_big: u64 = 0;
+            var identity: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_global(scope, &global) != 0 or
+                c_api.jsbay_local_import(scope, s.sym, &l_sym) != 0 or
+                c_api.jsbay_local_import(scope, s.unique_sym, &l_usym) != 0 or
+                c_api.jsbay_local_import(scope, s.big, &l_big) != 0)
+            {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            publish(scope, global, "__symBack", l_sym) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            publish(scope, global, "__usymBack", l_usym) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            publish(scope, global, "__bigBack", l_big) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            const id_src = "(function (x) { return x; })";
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = id_src.ptr, .len = id_src.len }, .{ .data = "id.js", .len = 5 }, null, &identity, &exc) != 0) {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            for ([_]u64{ l_sym, l_big }, 0..) |arg, idx| {
+                var result: u64 = 0;
+                if (c_api.jsbay_local_call_1(scope, identity, 0xFFFA000000000000, arg, &result, &exc) != 0 or exc != 0) {
+                    s.err = error.TestUnexpectedResult;
+                    return 0;
+                }
+                const target = if (idx == 0) "__calledSym" else "__calledBig";
+                publish(scope, global, target, result) catch |e| {
+                    s.err = e;
+                    return 0;
+                };
+            }
+            return 0;
+        }
+    };
+    var rt = RoundTrip{ .sym = sym, .unique_sym = unique_sym, .big = big };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, RoundTrip.run, &rt));
+    if (rt.err) |e| return e;
+
     try expectEvalTrue(id, "__symBack === __sym && __symBack === Symbol.for('round-trip')");
     try expectEvalTrue(id, "__usymBack === __usym && __usymBack !== Symbol('local')");
     try expectEvalTrue(id, "__bigBack === __big && typeof __bigBack === 'bigint'");
-
-    // Through an argument and a return value the same primitive comes back.
-    const identity = try evalHandle(id, "(function (x) { return x; })");
-    defer _ = c_api.jsbay_value_release(identity);
-    var undef: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_undefined(id, &undef));
-    defer _ = c_api.jsbay_value_release(undef);
-    const args = [_]u64{ sym, big };
-    for (args, 0..) |arg, i| {
-        const one = [_]u64{arg};
-        var result: u64 = 0;
-        var exception: u64 = 0;
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_call(identity, undef, &one, 1, &result, &exception));
-        try testing.expectEqual(@as(u64, 0), exception);
-        defer _ = c_api.jsbay_value_release(result);
-        try publish(global, "__called", result);
-        try expectEvalTrue(id, if (i == 0) "__called === __sym" else "__called === __big");
-    }
-
+    try expectEvalTrue(id, "__calledSym === __sym && __calledBig === __big");
     try expectEvalTrue(id, "1 + 1 === 2");
 }
 
@@ -1236,31 +1340,46 @@ test "c_api: call with an undefined receiver follows the callee's strictness" {
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    var undef: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_undefined(id, &undef));
-    defer _ = c_api.jsbay_value_release(undef);
-    var global: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-
-    const sloppy = try evalHandle(id, "(function () { return this; })");
-    defer _ = c_api.jsbay_value_release(sloppy);
-    const strict = try evalHandle(id, "(function () { 'use strict'; return this; })");
-    defer _ = c_api.jsbay_value_release(strict);
-
-    var sloppy_this: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_call(sloppy, undef, null, 0, &sloppy_this, &exception));
-    defer _ = c_api.jsbay_value_release(sloppy_this);
-    try publish(global, "__sloppyThis", sloppy_this);
+    const Check = struct {
+        strict_kind: c_int = -1,
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var global: u64 = 0;
+            var sloppy: u64 = 0;
+            var strict: u64 = 0;
+            var exc: u64 = 0;
+            const sloppy_src = "(function () { return this; })";
+            const strict_src = "(function () { 'use strict'; return this; })";
+            if (c_api.jsbay_local_global(scope, &global) != 0 or
+                c_api.jsbay_local_evaluate(scope, .{ .data = sloppy_src.ptr, .len = sloppy_src.len }, .{ .data = "sloppy.js", .len = 9 }, null, &sloppy, &exc) != 0 or
+                c_api.jsbay_local_evaluate(scope, .{ .data = strict_src.ptr, .len = strict_src.len }, .{ .data = "strict.js", .len = 9 }, null, &strict, &exc) != 0)
+            {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            var sloppy_this: u64 = 0;
+            if (c_api.jsbay_local_call_0(scope, sloppy, 0xFFFA000000000000, &sloppy_this, &exc) != 0) {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            publish(scope, global, "__sloppyThis", sloppy_this) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            var strict_this: u64 = 0;
+            if (c_api.jsbay_local_call_0(scope, strict, 0xFFFA000000000000, &strict_this, &exc) != 0) {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            return c_api.jsbay_local_type(scope, strict_this, &s.strict_kind);
+        }
+    };
+    var check = Check{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Check.run, &check));
+    if (check.err) |e| return e;
     try expectEvalTrue(id, "__sloppyThis === globalThis");
-
-    var strict_this: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_call(strict, undef, null, 0, &strict_this, &exception));
-    defer _ = c_api.jsbay_value_release(strict_this);
-    var kind: c_int = -1;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_type(strict_this, &kind));
-    try testing.expectEqual(@as(c_int, 0), kind);
+    try testing.expectEqual(@as(c_int, 0), check.strict_kind);
 }
 
 test "c_api: to_utf8 of an object whose toString throws reports the thrown value" {
@@ -1268,21 +1387,47 @@ test "c_api: to_utf8 of an object whose toString throws reports the thrown value
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    const hostile = try evalHandle(id, "globalThis.__thrower = { marker: 'boom' }; ({ toString() { throw __thrower; } })");
-    defer _ = c_api.jsbay_value_release(hostile);
-
-    var bytes: c_api.Bytes = .{ .data = @ptrFromInt(1), .len = 7 };
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 1), c_api.jsbay_value_to_utf8(hostile, &bytes, &exception));
-    try testing.expect(bytes.data == null);
-    try testing.expectEqual(@as(usize, 0), bytes.len);
-    try testing.expect(exception != 0);
-    defer _ = c_api.jsbay_value_release(exception);
-
-    var global: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-    try publish(global, "__reported", exception);
+    const Check = struct {
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            const src = "globalThis.__thrower = { marker: 'boom' }; ({ toString() { throw __thrower; } })";
+            var hostile: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = src.ptr, .len = src.len }, .{ .data = "hostile.js", .len = 10 }, null, &hostile, &exc) != 0) {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            var buf: [64]u8 = undefined;
+            var out_len: usize = 7;
+            var to_exc: u64 = 0;
+            testing.expectEqual(@as(c_int, 1), c_api.jsbay_local_to_utf8_into(scope, hostile, &buf, buf.len, &out_len, &to_exc)) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(usize, 0), out_len) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            testing.expect(to_exc != 0) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            var global: u64 = 0;
+            if (c_api.jsbay_local_global(scope, &global) != 0) {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            publish(scope, global, "__reported", to_exc) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            return 0;
+        }
+    };
+    var check = Check{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Check.run, &check));
+    if (check.err) |e| return e;
     try expectEvalTrue(id, "__reported === __thrower");
     try expectEvalTrue(id, "1 + 1 === 2");
 }
@@ -1293,28 +1438,54 @@ test "c_api: to_json and new_json ignore a script that replaces JSON" {
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    const value = try evalHandle(id,
-        \\JSON.stringify = function () { return 'HACKED'; };
-        \\JSON.parse = function () { return 'HACKED'; };
-        \\globalThis.JSON = { stringify() { return 'HACKED2'; }, parse() { return 'HACKED2'; } };
-        \\({ a: [1, 2], s: 'x' })
-    );
-    defer _ = c_api.jsbay_value_release(value);
+    const Check = struct {
+        err: ?anyerror = null,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            const src =
+                \\JSON.stringify = function () { return 'HACKED'; };
+                \\JSON.parse = function () { return 'HACKED'; };
+                \\globalThis.JSON = { stringify() { return 'HACKED2'; }, parse() { return 'HACKED2'; } };
+                \\({ a: [1, 2], s: 'x' })
+            ;
+            var val: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = src.ptr, .len = src.len }, .{ .data = "json.js", .len = 7 }, null, &val, &exc) != 0) {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            var buf: [128]u8 = undefined;
+            var out_len: usize = 0;
+            testing.expectEqual(@as(c_int, 0), c_api.jsbay_local_to_json_into(scope, val, &buf, buf.len, &out_len, &exc)) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            testing.expectEqualStrings("{\"a\":[1,2],\"s\":\"x\"}", buf[0..out_len]) catch |e| {
+                s.err = e;
+                return 0;
+            };
 
-    var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
-    var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_to_json(value, &bytes, &exception));
-    defer c_api.jsbay_free_bytes(bytes);
-    try testing.expectEqualStrings("{\"a\":[1,2],\"s\":\"x\"}", bytes.data.?[0..bytes.len]);
-
-    const text = "{\"q\":[true,null,3]}";
-    var parsed: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_new_json(id, .{ .data = text.ptr, .len = text.len }, &parsed, &exception));
-    defer _ = c_api.jsbay_value_release(parsed);
-    var global: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_global(id, &global));
-    defer _ = c_api.jsbay_value_release(global);
-    try publish(global, "__parsed", parsed);
+            const text = "{\"q\":[true,null,3]}";
+            var parsed: u64 = 0;
+            testing.expectEqual(@as(c_int, 0), c_api.jsbay_local_new_json(scope, .{ .data = text.ptr, .len = text.len }, &parsed, &exc)) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            var global: u64 = 0;
+            if (c_api.jsbay_local_global(scope, &global) != 0) {
+                s.err = error.TestUnexpectedResult;
+                return 0;
+            }
+            publish(scope, global, "__parsed", parsed) catch |e| {
+                s.err = e;
+                return 0;
+            };
+            return 0;
+        }
+    };
+    var check = Check{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Check.run, &check));
+    if (check.err) |e| return e;
     try expectEvalTrue(id, "Array.isArray(__parsed.q) && __parsed.q.length === 3 && __parsed.q[0] === true && __parsed.q[1] === null && __parsed.q[2] === 3");
 }
 
@@ -1323,15 +1494,23 @@ test "c_api: to_json of a symbol is an invalid argument with no output" {
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    const sym = try evalHandle(id, "Symbol('no-json')");
-    defer _ = c_api.jsbay_value_release(sym);
-    var bytes: c_api.Bytes = .{ .data = @ptrFromInt(1), .len = 7 };
-    var exception: u64 = 99;
-    // JS_BAY_INVALID_ARGUMENT
-    const status = c_api.jsbay_value_to_json(sym, &bytes, &exception);
-    try testing.expect(status != 0);
-    try testing.expect(bytes.data == null);
-    try testing.expectEqual(@as(usize, 0), bytes.len);
+    const Check = struct {
+        status: c_int = 0,
+        out_len: usize = 7,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            var sym: u64 = 0;
+            var exc: u64 = 99;
+            if (c_api.jsbay_local_evaluate(scope, .{ .data = "Symbol('no-json')", .len = 17 }, .{ .data = "sym.js", .len = 6 }, null, &sym, &exc) != 0) return 2;
+            var buf: [32]u8 = undefined;
+            s.status = c_api.jsbay_local_to_json_into(scope, sym, &buf, buf.len, &s.out_len, &exc);
+            return 0;
+        }
+    };
+    var check = Check{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Check.run, &check));
+    try testing.expect(check.status != 0);
+    try testing.expectEqual(@as(usize, 0), check.out_len);
 }
 
 test "c_api: get_memory_usage and run_gc are owner-thread observability hooks" {
@@ -1514,102 +1693,94 @@ test "c_api: engine version reports package backend and stable pointers" {
     try std.testing.expect(!c_api.jsbay_engine_version(null));
 }
 
-const ValueScopeJsProbe = struct {
-    instance_id: c_int,
+const LocalScopeJsProbe = struct {
     create_status: c_int = -1,
     get_status: c_int = -1,
     exception_type_status: c_int = -1,
-    exception_release_status: c_int = -1,
-    object_release_status: c_int = -1,
     recovery_status: c_int = -1,
     recovery_number_status: c_int = -1,
     exception_kind: c_int = -1,
     recovery_number: f64 = 0,
 
-    fn callback(user_data: ?*anyopaque) callconv(.c) void {
-        const self: *ValueScopeJsProbe = @ptrCast(@alignCast(user_data.?));
+    fn callback(scope: u64, user_data: ?*anyopaque) callconv(.c) c_int {
+        const self: *LocalScopeJsProbe = @ptrCast(@alignCast(user_data.?));
         const source = "Object.defineProperty({}, 'failing', { get() { throw new Error('scope getter'); } })";
-        const filename = "<value-scope-getter>";
+        const filename = "<local-scope-getter>";
         var object: u64 = 0;
         var exception: u64 = 0;
-        self.create_status = c_api.jsbay_engine_evaluate(self.instance_id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &object, &exception);
+        self.create_status = c_api.jsbay_local_evaluate(scope, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &object, &exception);
         if (self.create_status == @as(c_int, 0)) {
             const key = "failing";
             var property: u64 = 0;
-            self.get_status = c_api.jsbay_value_get(object, .{ .data = key.ptr, .len = key.len }, &property, &exception);
+            self.get_status = c_api.jsbay_local_get(scope, object, .{ .data = key.ptr, .len = key.len }, &property, &exception);
             if (exception != 0) {
-                self.exception_type_status = c_api.jsbay_value_type(exception, &self.exception_kind);
-                self.exception_release_status = c_api.jsbay_value_release(exception);
+                self.exception_type_status = c_api.jsbay_local_type(scope, exception, &self.exception_kind);
                 exception = 0;
             }
-            if (property != 0) _ = c_api.jsbay_value_release(property);
-            self.object_release_status = c_api.jsbay_value_release(object);
         }
-        if (exception != 0) _ = c_api.jsbay_value_release(exception);
 
         const recovery_source = "6 * 7";
-        const recovery_filename = "<value-scope-recovery>";
+        const recovery_filename = "<local-scope-recovery>";
         var result: u64 = 0;
         exception = 0;
-        self.recovery_status = c_api.jsbay_engine_evaluate(self.instance_id, .{ .data = recovery_source.ptr, .len = recovery_source.len }, .{ .data = recovery_filename.ptr, .len = recovery_filename.len }, null, &result, &exception);
-        if (self.recovery_status == @as(c_int, 0)) self.recovery_number_status = c_api.jsbay_value_to_number(result, &self.recovery_number);
-        if (result != 0) _ = c_api.jsbay_value_release(result);
-        if (exception != 0) _ = c_api.jsbay_value_release(exception);
+        self.recovery_status = c_api.jsbay_local_evaluate(scope, .{ .data = recovery_source.ptr, .len = recovery_source.len }, .{ .data = recovery_filename.ptr, .len = recovery_filename.len }, null, &result, &exception);
+        if (self.recovery_status == @as(c_int, 0)) self.recovery_number_status = c_api.jsbay_local_to_number(scope, result, &self.recovery_number);
+        return 0;
     }
 };
 
-const ValueScopeWrongThreadProbe = struct {
+const LocalScopeWrongThreadProbe = struct {
     instance_id: c_int,
     status: c_int = -1,
     called: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn callback(user_data: ?*anyopaque) callconv(.c) void {
-        const self: *ValueScopeWrongThreadProbe = @ptrCast(@alignCast(user_data.?));
+    fn callback(_: u64, user_data: ?*anyopaque) callconv(.c) c_int {
+        const self: *LocalScopeWrongThreadProbe = @ptrCast(@alignCast(user_data.?));
         self.called.store(true, .release);
+        return 0;
     }
 
-    fn run(self: *ValueScopeWrongThreadProbe) void {
-        self.status = c_api.jsbay_engine_with_value_scope(self.instance_id, callback, self);
+    fn run(self: *LocalScopeWrongThreadProbe) void {
+        self.status = c_api.jsbay_engine_with_turn(self.instance_id, callback, self);
     }
 };
 
-test "c_api: value scope continues after a throwing getter" {
+test "c_api: local turn scope continues after a throwing getter" {
     const id = @import("test_helpers.zig").nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    var probe = ValueScopeJsProbe{ .instance_id = id };
-    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_value_scope(id, ValueScopeJsProbe.callback, &probe));
+    var probe = LocalScopeJsProbe{};
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, LocalScopeJsProbe.callback, &probe));
     try std.testing.expectEqual(@as(c_int, 0), probe.create_status);
     try std.testing.expectEqual(@as(c_int, 1), probe.get_status);
     try std.testing.expectEqual(@as(c_int, 0), probe.exception_type_status);
     try std.testing.expectEqual(@as(c_int, 5), probe.exception_kind);
-    try std.testing.expectEqual(@as(c_int, 0), probe.exception_release_status);
-    try std.testing.expectEqual(@as(c_int, 0), probe.object_release_status);
     try std.testing.expectEqual(@as(c_int, 0), probe.recovery_status);
     try std.testing.expectEqual(@as(c_int, 0), probe.recovery_number_status);
     try std.testing.expectEqual(@as(f64, 42), probe.recovery_number);
 }
 
-test "c_api: value scope rejects null callback, missing instance, and wrong thread" {
+test "c_api: local turn scope rejects null callback, missing instance, and wrong thread" {
     const id = @import("test_helpers.zig").nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
 
-    try std.testing.expectEqual(@as(c_int, 2), c_api.jsbay_engine_with_value_scope(id, null, null));
+    try std.testing.expectEqual(@as(c_int, 2), c_api.jsbay_engine_with_turn(id, null, null));
 
     var missing_called = false;
     const MissingProbe = struct {
-        fn callback(user_data: ?*anyopaque) callconv(.c) void {
+        fn callback(_: u64, user_data: ?*anyopaque) callconv(.c) c_int {
             const called: *bool = @ptrCast(@alignCast(user_data.?));
             called.* = true;
+            return 0;
         }
     };
-    try std.testing.expectEqual(@as(c_int, 4), c_api.jsbay_engine_with_value_scope(id + 100000, MissingProbe.callback, &missing_called));
+    try std.testing.expectEqual(@as(c_int, 4), c_api.jsbay_engine_with_turn(id + 100000, MissingProbe.callback, &missing_called));
     try std.testing.expect(!missing_called);
 
-    var wrong_thread = ValueScopeWrongThreadProbe{ .instance_id = id };
-    const thread = try std.Thread.spawn(.{}, ValueScopeWrongThreadProbe.run, .{&wrong_thread});
+    var wrong_thread = LocalScopeWrongThreadProbe{ .instance_id = id };
+    const thread = try std.Thread.spawn(.{}, LocalScopeWrongThreadProbe.run, .{&wrong_thread});
     thread.join();
     try std.testing.expectEqual(@as(c_int, 3), wrong_thread.status);
     try std.testing.expect(!wrong_thread.called.load(.acquire));

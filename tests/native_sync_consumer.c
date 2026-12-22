@@ -35,18 +35,35 @@ static long long now_ms(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
+struct sync_eval_ctx {
+  const char *source;
+  size_t source_len;
+  double number;
+  int ok;
+};
+
+static jsbay_status_t eval_sync_in_turn(jsbay_scope_t scope, void *user_data) {
+  struct sync_eval_ctx *ctx = (struct sync_eval_ctx *)user_data;
+  jsbay_local_t value = 0, exception = 0;
+  if (jsbay_local_evaluate(scope, (jsbay_utf8_t){(const uint8_t *)ctx->source, ctx->source_len},
+                           TEXT("native-sync.js"), NULL, &value, &exception) != JSBAY_OK)
+    return JSBAY_OK;
+  if (jsbay_local_to_number(scope, value, &ctx->number) == JSBAY_OK) ctx->ok = 1;
+  return JSBAY_OK;
+}
+
 int main(void) {
   const int id = 8841;
   struct state state;
   jsbay_value_t fn = 0, value = 0, exception = 0;
-  double number = 0;
+  struct sync_eval_ctx eval_ctx;
   memset(&state, 0, sizeof(state));
   CHECK(jsbay_engine_create(id, NULL, NULL));
   CHECK(jsbay_engine_bind_sync(id, TEXT("nativeSync"), start, &state, NULL, 100, &fn, &exception) == JSBAY_OK);
   CHECK(jsbay_value_release(fn) == JSBAY_OK);
-  CHECK(jsbay_engine_evaluate(id, TEXT("const jsbayHost={invoke:nativeSync}; const x=jsbayHost.invoke(); Number(x)+1"), TEXT("native-sync.js"), NULL, &value, &exception) == JSBAY_OK);
-  CHECK(jsbay_value_to_number(value, &number) == JSBAY_OK && number == 42);
-  CHECK(jsbay_value_release(value) == JSBAY_OK);
+  static const char sync_src[] = "const jsbayHost={invoke:nativeSync}; const x=jsbayHost.invoke(); Number(x)+1";
+  eval_ctx = (struct sync_eval_ctx){sync_src, sizeof(sync_src) - 1, 0, 0};
+  CHECK(jsbay_engine_with_turn(id, eval_sync_in_turn, &eval_ctx) == JSBAY_OK && eval_ctx.ok && eval_ctx.number == 42);
   void *completion_result = NULL;
   CHECK(pthread_join(state.thread, &completion_result) == 0 && completion_result == NULL);
   CHECK(jsbay_sync_complete(state.request, JSBAY_OK, JSBAY_SYNC_PAYLOAD_UTF8_STRING, TEXT("42")) == JSBAY_STALE_VALUE);
@@ -61,9 +78,8 @@ int main(void) {
   CHECK(jsbay_value_release(exception) == JSBAY_OK);
   CHECK(jsbay_engine_clear_interrupt(id));
   CHECK(jsbay_engine_set_execution_time_limit(id, 0));
-  CHECK(jsbay_engine_evaluate(id, TEXT("6*7"), TEXT("native-sync.js"), NULL, &value, &exception) == JSBAY_OK);
-  CHECK(jsbay_value_to_number(value, &number) == JSBAY_OK && number == 42);
-  CHECK(jsbay_value_release(value) == JSBAY_OK);
+  eval_ctx = (struct sync_eval_ctx){"6*7", 3, 0, 0};
+  CHECK(jsbay_engine_with_turn(id, eval_sync_in_turn, &eval_ctx) == JSBAY_OK && eval_ctx.ok && eval_ctx.number == 42);
   jsbay_engine_destroy(id);
   puts("JSBAY_NATIVE_SYNC_CONSUMER_PASS");
   return 0;

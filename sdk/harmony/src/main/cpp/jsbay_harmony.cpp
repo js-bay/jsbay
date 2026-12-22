@@ -4,6 +4,7 @@
 #include <node_api.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -14,6 +15,18 @@
 
 namespace {
 struct Engine;
+struct TurnScopeHandle {
+    Engine *engine = nullptr;
+};
+struct TurnSlotEntry {
+    jsbay_local_t local = 0;
+    uint64_t gen = 0;
+};
+struct TurnMarkEntry {
+    uint64_t scope_gen = 0;
+    jsbay_scope_mark_t native_mark = 0;
+    size_t slots_size = 0;
+};
 struct LoopBinding;
 struct SubmissionBinding;
 struct SubmissionRecord;
@@ -48,6 +61,18 @@ struct Engine {
     std::atomic_uint64_t value_usage_epoch{1};
     bool cleanup_registered = false;
     SubmissionBinding *submissions = nullptr;
+    jsbay_scope_t active_turn_scope = 0;
+    uint64_t active_turn_gen = 0;
+    uint64_t active_mark_gen = 0;
+    size_t active_turn_base = 0;
+    size_t active_marks_base = 0;
+    int64_t active_global_slot = 0;
+    std::vector<TurnSlotEntry> turn_slots;
+    std::vector<TurnMarkEntry> turn_marks;
+    std::vector<jsbay_key_t> turn_keys;
+    uint32_t turn_key_token = 0;
+    napi_ref turn_scope_ref = nullptr;
+    TurnScopeHandle *turn_scope_handle = nullptr;
 };
 struct SubmissionBinding {
     Engine *engine;
@@ -143,6 +168,14 @@ static bool owner(Engine *e) {
     return e && !e->closed && e->owner == std::this_thread::get_id();
 }
 static bool readUtf8(napi_env env, napi_value value, std::string *out) {
+    char stack[512];
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, value, stack, sizeof(stack), &copied) != napi_ok)
+        return false;
+    if (copied + 4 < sizeof(stack)) {
+        out->assign(stack, copied);
+        return true;
+    }
     size_t n = 0;
     if (napi_get_value_string_utf8(env, value, nullptr, 0, &n) != napi_ok)
         return false;
@@ -174,6 +207,8 @@ static void trackOwnedValue(Value *v) {
     }
 }
 static void clearLoop(Engine *engine);
+static void releaseTurnScopeResources(Engine *engine, bool can_delete_ref);
+static void releaseTurnKeys(Engine *engine);
 static void envCleanup(void *data);
 static void submissionDispatch(napi_env env, napi_value, void *, void *data) {
     auto *record = static_cast<SubmissionRecord *>(data);
@@ -381,6 +416,74 @@ static void closeCallbackScope(CallbackScope *scope) {
     }
 }
 
+template <typename Fn> static jsbay_status_t runInTurn(int32_t id, Fn &&fn) {
+    struct Ctx {
+        Fn *fn;
+        jsbay_status_t inner;
+    };
+    Ctx ctx{&fn, JSBAY_OK};
+    jsbay_status_t s = jsbay_engine_with_turn(
+        id,
+        [](jsbay_scope_t scope, void *ud) -> jsbay_status_t {
+            auto *c = static_cast<Ctx *>(ud);
+            c->inner = (*c->fn)(scope);
+            return JSBAY_OK;
+        },
+        &ctx);
+    return s != JSBAY_OK ? s : ctx.inner;
+}
+
+static jsbay_status_t retainOutcome(jsbay_scope_t scope, jsbay_status_t s, jsbay_local_t local_val,
+                                    jsbay_local_t local_ex, jsbay_value_t *out_val,
+                                    jsbay_value_t *out_ex) {
+    *out_val = 0;
+    *out_ex = 0;
+    if (s == JSBAY_OK && !local_ex)
+        return jsbay_local_retain(scope, local_val, out_val);
+    if (s == JSBAY_EXCEPTION && local_ex) {
+        jsbay_status_t rs = jsbay_local_retain(scope, local_ex, out_ex);
+        return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+    }
+    return s;
+}
+
+typedef jsbay_status_t (*LocalIntoFn)(jsbay_scope_t, jsbay_local_t, uint8_t *, size_t, size_t *,
+                                      jsbay_local_t *);
+
+static jsbay_status_t extractLocalStringBytes(int32_t id, jsbay_value_t handle, LocalIntoFn fn,
+                                              std::vector<uint8_t> *out, jsbay_value_t *out_ex) {
+    *out_ex = 0;
+    return runInTurn(id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t s = jsbay_local_import(scope, handle, &local);
+        if (s != JSBAY_OK)
+            return s;
+        uint8_t stack[4096];
+        size_t needed = 0;
+        jsbay_local_t ex = 0;
+        s = fn(scope, local, stack, sizeof(stack), &needed, &ex);
+        if (s == JSBAY_OK && !ex) {
+            out->assign(stack, stack + needed);
+            return JSBAY_OK;
+        }
+        if (s == JSBAY_INVALID_ARGUMENT && !ex && needed > sizeof(stack)) {
+            out->resize(needed);
+            size_t exact = 0;
+            s = fn(scope, local, out->data(), out->size(), &exact, &ex);
+            if (s == JSBAY_OK && !ex) {
+                out->resize(exact);
+                return JSBAY_OK;
+            }
+            out->clear();
+        }
+        if (s == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, out_ex);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return s;
+    });
+}
+
 /* The core calls this only after the last callback has unwound.  Do not invoke ArkTS from here: deleting a N-API reference and releasing our state are the complete teardown operation. */
 static void finalizeBinding(void *opaque) {
     auto *binding = static_cast<Binding *>(opaque);
@@ -392,9 +495,9 @@ static void finalizeBinding(void *opaque) {
     delete binding;
 }
 
-static jsbay_status_t bridge(int id, void *opaque, jsbay_value_t this_value, size_t argc,
-                             const jsbay_value_t *args, jsbay_value_t *out,
-                             jsbay_value_t *out_exception) {
+static jsbay_status_t bridge(jsbay_scope_t local_scope, void *opaque, jsbay_local_t this_local,
+                             size_t argc, const jsbay_local_t *args, jsbay_local_t *out,
+                             jsbay_local_t *out_exception) {
     auto *b = static_cast<Binding *>(opaque);
     Engine *e = b ? b->engine : nullptr;
     if (!owner(e))
@@ -408,19 +511,46 @@ static jsbay_status_t bridge(int id, void *opaque, jsbay_value_t this_value, siz
     if (napi_get_reference_value(e->env, b->callback, &fn) != napi_ok || !fn) {
         callback_scope = owned_scope.parent;
         napi_close_handle_scope(e->env, scope);
-        return jsbay_value_new_error(id, bytes("Harmony host callback is unavailable"),
+        return jsbay_local_new_error(local_scope, bytes("Harmony host callback is unavailable"),
                                      out_exception) == JSBAY_OK
                    ? JSBAY_EXCEPTION
                    : JSBAY_UNSUPPORTED;
     }
-    napi_value this_box = wrapValue(e->env, e, this_value, true);
+    std::vector<jsbay_value_t> borrowed_handles;
+    borrowed_handles.reserve(argc + 1);
+    auto releaseBorrowed = [&]() {
+        for (jsbay_value_t h : borrowed_handles)
+            if (!e->closed && h)
+                (void)jsbay_value_release(h);
+    };
+    jsbay_value_t this_handle = 0;
+    jsbay_status_t rs = jsbay_local_retain(local_scope, this_local, &this_handle);
+    if (rs != JSBAY_OK) {
+        callback_scope = owned_scope.parent;
+        napi_close_handle_scope(e->env, scope);
+        return rs;
+    }
+    borrowed_handles.push_back(this_handle);
+    napi_value this_box = wrapValue(e->env, e, this_handle, true);
     std::vector<napi_value> argv;
     argv.reserve(argc + 1);
     argv.push_back(this_box);
     std::vector<Value *> borrowed;
     borrowed.push_back(unwrapValue(e->env, this_box));
     for (size_t i = 0; i < argc; ++i) {
-        napi_value box = wrapValue(e->env, e, args[i], true);
+        jsbay_value_t arg_handle = 0;
+        rs = jsbay_local_retain(local_scope, args[i], &arg_handle);
+        if (rs != JSBAY_OK) {
+            for (auto *v : borrowed)
+                invalidate(v);
+            releaseBorrowed();
+            closeCallbackScope(&owned_scope);
+            callback_scope = owned_scope.parent;
+            napi_close_handle_scope(e->env, scope);
+            return rs;
+        }
+        borrowed_handles.push_back(arg_handle);
+        napi_value box = wrapValue(e->env, e, arg_handle, true);
         argv.push_back(box);
         borrowed.push_back(unwrapValue(e->env, box));
     }
@@ -434,9 +564,11 @@ static jsbay_status_t bridge(int id, void *opaque, jsbay_value_t this_value, siz
         if (pending && napi_get_named_property(e->env, pending, "value", &propagated) == napi_ok)
             propagated_value = unwrapValue(e->env, propagated);
         if (propagated_value && propagated_value->live && propagated_value->engine == e) {
-            jsbay_status_t s = jsbay_value_retain(propagated_value->handle, out_exception);
+            jsbay_status_t s =
+                jsbay_local_import(local_scope, propagated_value->handle, out_exception);
             for (auto *v : borrowed)
                 invalidate(v);
+            releaseBorrowed();
             closeCallbackScope(&owned_scope);
             callback_scope = owned_scope.parent;
             napi_close_handle_scope(e->env, scope);
@@ -449,9 +581,10 @@ static jsbay_status_t bridge(int id, void *opaque, jsbay_value_t this_value, siz
             if (readUtf8(e->env, msg, &text))
                 message = text;
         }
-        jsbay_status_t s = jsbay_value_new_error(id, bytes(message), out_exception);
+        jsbay_status_t s = jsbay_local_new_error(local_scope, bytes(message), out_exception);
         for (auto *v : borrowed)
             invalidate(v);
+        releaseBorrowed();
         closeCallbackScope(&owned_scope);
         callback_scope = owned_scope.parent;
         napi_close_handle_scope(e->env, scope);
@@ -459,18 +592,21 @@ static jsbay_status_t bridge(int id, void *opaque, jsbay_value_t this_value, siz
     }
     Value *returned = unwrapValue(e->env, result);
     if (!returned || !returned->live || returned->engine != e) {
-        jsbay_status_t s = jsbay_value_new_error(
-            id, bytes("host callback must return a live Value from this Engine"), out_exception);
+        jsbay_status_t s = jsbay_local_new_error(
+            local_scope, bytes("host callback must return a live Value from this Engine"),
+            out_exception);
         for (auto *v : borrowed)
             invalidate(v);
+        releaseBorrowed();
         closeCallbackScope(&owned_scope);
         callback_scope = owned_scope.parent;
         napi_close_handle_scope(e->env, scope);
         return s == JSBAY_OK ? JSBAY_EXCEPTION : s;
     }
-    jsbay_status_t s = jsbay_value_retain(returned->handle, out);
+    jsbay_status_t s = jsbay_local_import(local_scope, returned->handle, out);
     for (auto *v : borrowed)
         invalidate(v);
+    releaseBorrowed();
     closeCallbackScope(&owned_scope);
     callback_scope = owned_scope.parent;
     napi_close_handle_scope(e->env, scope);
@@ -747,6 +883,8 @@ static void envCleanup(void *data) {
         clearLoop(engine);
         if (!engine->closed) {
             engine->closed = true;
+            releaseTurnScopeResources(engine, false);
+            releaseTurnKeys(engine);
             detachSubmissions(engine, napi_tsfn_abort);
             jsbay_engine_destroy(engine->id);
         }
@@ -892,40 +1030,38 @@ static napi_value isSuspended(napi_env env, napi_callback_info info) {
     return result;
 }
 
-static napi_value wrapCreatedEngine(napi_env env, int32_t id) {
+static napi_value wrapCreatedEngine(napi_env env, int32_t id, uint64_t generation,
+                                    bool synchronous) {
     napi_value o;
     if (napi_create_object(env, &o) != napi_ok) {
-        jsbay_engine_destroy(id);
+        jsbay_engine_destroy_generation(id, generation);
         return makeError(env, "cannot allocate JsBay Engine wrapper");
     }
     auto *e = new Engine;
     e->env = env;
     e->id = id;
-    jsbay_instance_snapshot_t created_snapshot{sizeof(created_snapshot)};
-    if (!jsbay_engine_snapshot(id, &created_snapshot)) {
-        delete e;
-        jsbay_engine_destroy(id);
-        return makeError(env, "cannot snapshot JsBay Engine");
-    }
-    e->generation = created_snapshot.generation;
+    e->turn_slots.reserve(64);
+    e->generation = generation;
     /* Owner is the creating Worker thread for the life of this Engine. Engine and Value N-API entry points reject other threads with JSBAY_WRONG_THREAD; do not move wrappers across Workers. */
     e->owner = std::this_thread::get_id();
-    auto *submissions = new SubmissionBinding{};
-    submissions->engine = e;
-    retainEngine(e);
-    napi_value submission_name;
-    napi_create_string_utf8(env, "jsbay submissions", NAPI_AUTO_LENGTH, &submission_name);
-    if (napi_create_threadsafe_function(env, nullptr, nullptr, submission_name, 0, 1, submissions,
-                                        submissionFinalize, submissions, submissionDispatch,
-                                        &submissions->tsfn) != napi_ok) {
-        releaseEngine(e);
-        delete submissions;
-        delete e;
-        jsbay_engine_destroy(id);
-        return makeError(env, "cannot create submission dispatcher");
+    if (!synchronous) {
+        auto *submissions = new SubmissionBinding{};
+        submissions->engine = e;
+        retainEngine(e);
+        napi_value submission_name;
+        napi_create_string_utf8(env, "jsbay submissions", NAPI_AUTO_LENGTH, &submission_name);
+        if (napi_create_threadsafe_function(env, nullptr, nullptr, submission_name, 0, 1,
+                                            submissions, submissionFinalize, submissions,
+                                            submissionDispatch, &submissions->tsfn) != napi_ok) {
+            releaseEngine(e);
+            delete submissions;
+            delete e;
+            jsbay_engine_destroy_generation(id, generation);
+            return makeError(env, "cannot create submission dispatcher");
+        }
+        e->submissions = submissions;
+        (void)napi_unref_threadsafe_function(env, submissions->tsfn);
     }
-    e->submissions = submissions;
-    (void)napi_unref_threadsafe_function(env, submissions->tsfn);
     if (napi_wrap(
             env, o, e,
             [](napi_env, void *data, void *) { releaseEngine(static_cast<Engine *>(data)); },
@@ -1005,10 +1141,23 @@ static napi_value create(napi_env env, napi_callback_info info) {
     napi_value a[1];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     int32_t id;
+    jsbay_engine_create_result_t res{sizeof(res), 0, 0};
     if (n != 1 || napi_get_value_int32(env, a[0], &id) != napi_ok ||
-        !jsbay_engine_create(id, nullptr, nullptr))
+        jsbay_engine_create_ex(id, nullptr, nullptr, 0, &res) != JSBAY_OK)
         return makeError(env, "cannot create JsBay Engine");
-    return wrapCreatedEngine(env, id);
+    return wrapCreatedEngine(env, id, res.generation, false);
+}
+static napi_value createSynchronous(napi_env env, napi_callback_info info) {
+    size_t n = 1;
+    napi_value a[1];
+    napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
+    int32_t id;
+    jsbay_engine_create_result_t res{sizeof(res), 0, 0};
+    if (n != 1 || napi_get_value_int32(env, a[0], &id) != napi_ok ||
+        jsbay_engine_create_ex(id, nullptr, nullptr, JSBAY_CREATE_FLAG_SYNCHRONOUS, &res) !=
+            JSBAY_OK)
+        return makeError(env, "cannot create JsBay Engine");
+    return wrapCreatedEngine(env, id, res.generation, true);
 }
 static napi_value createWithLimits(napi_env env, napi_callback_info info) {
     size_t n = 6;
@@ -1016,11 +1165,12 @@ static napi_value createWithLimits(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     int32_t id;
     jsbay_resource_limits_t limits;
+    jsbay_engine_create_result_t res{sizeof(res), 0, 0};
     if (n != 6 || napi_get_value_int32(env, a[0], &id) != napi_ok ||
         !readLimitsArgs(env, a, 1, &limits) ||
-        !jsbay_engine_create_with_limits(id, nullptr, nullptr, &limits))
+        jsbay_engine_create_ex(id, nullptr, &limits, 0, &res) != JSBAY_OK)
         return makeError(env, "cannot create JsBay Engine with limits");
-    return wrapCreatedEngine(env, id);
+    return wrapCreatedEngine(env, id, res.generation, false);
 }
 static napi_value setResourceLimits(napi_env env, napi_callback_info info) {
     size_t n = 6;
@@ -1172,6 +1322,8 @@ static napi_value closeEngine(napi_env env, napi_callback_info info) {
     e->owned_value_live.store(0, std::memory_order_release);
     e->owned_value_peak.store(0, std::memory_order_release);
     e->abandoned_value_count.store(0, std::memory_order_release);
+    releaseTurnScopeResources(e, true);
+    releaseTurnKeys(e);
     jsbay_engine_destroy(e->id);
     detachSubmissions(e, napi_tsfn_release);
     return undefined(env);
@@ -1255,6 +1407,8 @@ static napi_value postSubmission(napi_env env, napi_callback_info info, bool fen
         return makeError(env, "postScript requires source and filename");
     if (fence && n == 3 && napi_get_value_bool(env, a[1], &seal) != napi_ok)
         return makeError(env, "postFence seal must be boolean");
+    if (!engine->submissions)
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
     auto *record = new SubmissionRecord{};
     record->binding = engine->submissions;
     record->engine = engine;
@@ -1333,7 +1487,11 @@ static napi_value globalValue(napi_env env, napi_callback_info info) {
     if (!requireEngine(env, e))
         return nullptr;
     jsbay_value_t h = 0;
-    auto s = jsbay_engine_global(e->id, &h);
+    auto s = runInTurn(e->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_global(scope, &local);
+        return st == JSBAY_OK ? jsbay_local_retain(scope, local, &h) : st;
+    });
     return s == JSBAY_OK ? wrapValue(env, e, h, false) : statusError(env, s);
 }
 static napi_value getValue(napi_env env, napi_callback_info info) {
@@ -1347,7 +1505,14 @@ static napi_value getValue(napi_env env, napi_callback_info info) {
                       &v))
         return nullptr;
     jsbay_value_t h = 0, x = 0;
-    auto s = jsbay_value_get(v->handle, bytes(key), &h, &x);
+    auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0, out = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, v->handle, &local);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_get(scope, local, bytes(key), &out, &ex);
+        return retainOutcome(scope, st, out, ex, &h, &x);
+    });
     return takeResult(env, v->engine, s, h, x);
 }
 static napi_value setValue(napi_env env, napi_callback_info info) {
@@ -1362,7 +1527,20 @@ static napi_value setValue(napi_env env, napi_callback_info info) {
         !checkedValue(env, a[2], o->engine, &v))
         return nullptr;
     jsbay_value_t x = 0;
-    auto s = jsbay_value_set(o->handle, bytes(key), v->handle, &x);
+    auto s = runInTurn(o->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t lo = 0, lv = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, o->handle, &lo);
+        if (st == JSBAY_OK)
+            st = jsbay_local_import(scope, v->handle, &lv);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_set(scope, lo, bytes(key), lv, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &x);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
     if (s == JSBAY_OK)
         return undefined(env);
     return takeResult(env, o->engine, s, 0, x);
@@ -1393,7 +1571,22 @@ static napi_value callValue(napi_env env, napi_callback_info info) {
         args.push_back(v->handle);
     }
     jsbay_value_t h = 0, x = 0;
-    auto s = jsbay_value_call(fn->handle, self->handle, args.data(), args.size(), &h, &x);
+    auto s = runInTurn(fn->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t lfn = 0, lself = 0, out = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, fn->handle, &lfn);
+        if (st == JSBAY_OK)
+            st = jsbay_local_import(scope, self->handle, &lself);
+        if (st != JSBAY_OK)
+            return st;
+        std::vector<jsbay_local_t> largs(args.size(), 0);
+        for (size_t i = 0; i < args.size(); ++i) {
+            st = jsbay_local_import(scope, args[i], &largs[i]);
+            if (st != JSBAY_OK)
+                return st;
+        }
+        st = jsbay_local_call(scope, lfn, lself, largs.data(), largs.size(), &out, &ex);
+        return retainOutcome(scope, st, out, ex, &h, &x);
+    });
     return takeResult(env, fn->engine, s, h, x);
 }
 static napi_value constructValue(napi_env env, napi_callback_info info) {
@@ -1421,7 +1614,20 @@ static napi_value constructValue(napi_env env, napi_callback_info info) {
         args.push_back(v->handle);
     }
     jsbay_value_t h = 0, x = 0;
-    auto s = jsbay_value_construct(fn->handle, args.data(), args.size(), &h, &x);
+    auto s = runInTurn(fn->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t lfn = 0, out = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, fn->handle, &lfn);
+        if (st != JSBAY_OK)
+            return st;
+        std::vector<jsbay_local_t> largs(args.size(), 0);
+        for (size_t i = 0; i < args.size(); ++i) {
+            st = jsbay_local_import(scope, args[i], &largs[i]);
+            if (st != JSBAY_OK)
+                return st;
+        }
+        st = jsbay_local_construct(scope, lfn, largs.data(), largs.size(), &out, &ex);
+        return retainOutcome(scope, st, out, ex, &h, &x);
+    });
     return takeResult(env, fn->engine, s, h, x);
 }
 static napi_value hasValue(napi_env env, napi_callback_info info) {
@@ -1436,7 +1642,18 @@ static napi_value hasValue(napi_env env, napi_callback_info info) {
         return nullptr;
     bool found = false;
     jsbay_value_t x = 0;
-    auto s = jsbay_value_has(v->handle, bytes(key), &found, &x);
+    auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t lv = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, v->handle, &lv);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_has(scope, lv, bytes(key), &found, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &x);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
     return takeBoolResult(env, v->engine, s, found, x);
 }
 static napi_value deleteValue(napi_env env, napi_callback_info info) {
@@ -1451,7 +1668,18 @@ static napi_value deleteValue(napi_env env, napi_callback_info info) {
         return nullptr;
     bool deleted = false;
     jsbay_value_t x = 0;
-    auto s = jsbay_value_delete(v->handle, bytes(key), &deleted, &x);
+    auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t lv = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, v->handle, &lv);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_delete(scope, lv, bytes(key), &deleted, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &x);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
     return takeBoolResult(env, v->engine, s, deleted, x);
 }
 static napi_value keysValue(napi_env env, napi_callback_info info) {
@@ -1464,7 +1692,14 @@ static napi_value keysValue(napi_env env, napi_callback_info info) {
                       &v))
         return nullptr;
     jsbay_value_t h = 0, x = 0;
-    auto s = jsbay_value_keys(v->handle, &h, &x);
+    auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t lv = 0, arr = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, v->handle, &lv);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_keys(scope, lv, &arr, &ex);
+        return retainOutcome(scope, st, arr, ex, &h, &x);
+    });
     return takeResult(env, v->engine, s, h, x);
 }
 static napi_value instanceOfValue(napi_env env, napi_callback_info info) {
@@ -1479,7 +1714,20 @@ static napi_value instanceOfValue(napi_env env, napi_callback_info info) {
         return nullptr;
     bool result = false;
     jsbay_value_t x = 0;
-    auto s = jsbay_value_instance_of(v->handle, ctor->handle, &result, &x);
+    auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t lv = 0, lctor = 0, ex = 0;
+        jsbay_status_t st = jsbay_local_import(scope, v->handle, &lv);
+        if (st == JSBAY_OK)
+            st = jsbay_local_import(scope, ctor->handle, &lctor);
+        if (st != JSBAY_OK)
+            return st;
+        st = jsbay_local_instance_of(scope, lv, lctor, &result, &ex);
+        if (st == JSBAY_EXCEPTION && ex) {
+            jsbay_status_t rs = jsbay_local_retain(scope, ex, &x);
+            return rs == JSBAY_OK ? JSBAY_EXCEPTION : rs;
+        }
+        return st;
+    });
     return takeBoolResult(env, v->engine, s, result, x);
 }
 static napi_value newString(napi_env env, napi_callback_info info) {
@@ -1491,7 +1739,11 @@ static napi_value newString(napi_env env, napi_callback_info info) {
     if (n != 2 || !owner(e) || !readUtf8(env, a[1], &text))
         return makeError(env, "newString requires owner Engine and string");
     jsbay_value_t h = 0;
-    auto s = jsbay_value_new_string(e->id, bytes(text), &h);
+    auto s = runInTurn(e->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_new_string(scope, bytes(text), &local);
+        return st == JSBAY_OK ? jsbay_local_retain(scope, local, &h) : st;
+    });
     return s == JSBAY_OK ? wrapValue(env, e, h, false) : statusError(env, s);
 }
 static napi_value newNumber(napi_env env, napi_callback_info info) {
@@ -1503,7 +1755,9 @@ static napi_value newNumber(napi_env env, napi_callback_info info) {
     if (n != 2 || !owner(e) || napi_get_value_double(env, a[1], &value) != napi_ok)
         return makeError(env, "newNumber requires owner Engine and number");
     jsbay_value_t h = 0;
-    auto s = jsbay_value_new_number(e->id, value, &h);
+    auto s = runInTurn(e->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        return jsbay_local_retain(scope, JSBAY_LOCAL_F64(value), &h);
+    });
     return s == JSBAY_OK ? wrapValue(env, e, h, false) : statusError(env, s);
 }
 static napi_value newBool(napi_env env, napi_callback_info info) {
@@ -1515,7 +1769,9 @@ static napi_value newBool(napi_env env, napi_callback_info info) {
     if (n != 2 || !owner(e) || napi_get_value_bool(env, a[1], &value) != napi_ok)
         return makeError(env, "newBool requires owner Engine and boolean");
     jsbay_value_t h = 0;
-    auto s = jsbay_value_new_bool(e->id, value, &h);
+    auto s = runInTurn(e->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        return jsbay_local_retain(scope, JSBAY_LOCAL_BOOL(value), &h);
+    });
     return s == JSBAY_OK ? wrapValue(env, e, h, false) : statusError(env, s);
 }
 static napi_value newSimple(napi_env env, napi_callback_info info, int kind) {
@@ -1526,10 +1782,16 @@ static napi_value newSimple(napi_env env, napi_callback_info info, int kind) {
     if (!owner(e))
         return makeError(env, "constructor requires owner Engine");
     jsbay_value_t h = 0;
-    jsbay_status_t s = kind == 0   ? jsbay_value_undefined(e->id, &h)
-                       : kind == 1 ? jsbay_value_null(e->id, &h)
-                       : kind == 2 ? jsbay_value_new_object(e->id, &h)
-                                   : jsbay_value_new_array(e->id, &h);
+    auto s = runInTurn(e->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        if (kind == 0)
+            return jsbay_local_retain(scope, JSBAY_LOCAL_UNDEFINED, &h);
+        if (kind == 1)
+            return jsbay_local_retain(scope, JSBAY_LOCAL_NULL, &h);
+        jsbay_local_t local = 0;
+        jsbay_status_t st = kind == 2 ? jsbay_local_new_object(scope, &local)
+                                      : jsbay_local_new_array(scope, &local);
+        return st == JSBAY_OK ? jsbay_local_retain(scope, local, &h) : st;
+    });
     return s == JSBAY_OK ? wrapValue(env, e, h, false) : statusError(env, s);
 }
 static napi_value newUndefined(napi_env e, napi_callback_info i) {
@@ -1553,9 +1815,19 @@ static napi_value newTextValue(napi_env env, napi_callback_info info, bool json,
     if (n != 2 || !owner(e) || !readUtf8(env, a[1], &text))
         return makeError(env, "constructor requires owner Engine and string");
     jsbay_value_t h = 0, x = 0;
-    jsbay_status_t s = error  ? jsbay_value_new_error(e->id, bytes(text), &h)
-                       : json ? jsbay_value_new_json(e->id, bytes(text), &h, &x)
-                              : JSBAY_INVALID_ARGUMENT;
+    auto s = runInTurn(e->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        if (error) {
+            jsbay_local_t local = 0;
+            jsbay_status_t st = jsbay_local_new_error(scope, bytes(text), &local);
+            return st == JSBAY_OK ? jsbay_local_retain(scope, local, &h) : st;
+        }
+        if (json) {
+            jsbay_local_t local = 0, ex = 0;
+            jsbay_status_t st = jsbay_local_new_json(scope, bytes(text), &local, &ex);
+            return retainOutcome(scope, st, local, ex, &h, &x);
+        }
+        return JSBAY_INVALID_ARGUMENT;
+    });
     return error ? (s == JSBAY_OK ? wrapValue(env, e, h, false) : statusError(env, s))
                  : takeResult(env, e, s, h, x);
 }
@@ -1720,7 +1992,11 @@ static napi_value newArrayBufferValue(napi_env env, napi_callback_info info) {
         return makeError(
             env, "newArrayBuffer requires owner Engine and ArrayBuffer, TypedArray, or DataView");
     jsbay_value_t h = 0;
-    auto s = jsbay_value_new_array_buffer(e->id, data, len, &h);
+    auto s = runInTurn(e->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_new_array_buffer(scope, data, len, &local);
+        return st == JSBAY_OK ? jsbay_local_retain(scope, local, &h) : st;
+    });
     return s == JSBAY_OK ? wrapValue(env, e, h, false) : statusError(env, s);
 }
 static napi_value copyBufferValue(napi_env env, napi_callback_info info) {
@@ -1730,22 +2006,20 @@ static napi_value copyBufferValue(napi_env env, napi_callback_info info) {
     Value *v = nullptr;
     if (n != 1 || !requireValue(env, a[0], &v))
         return nullptr;
-    jsbay_bytes_t b = {nullptr, 0};
+    std::vector<uint8_t> buf;
     jsbay_value_t x = 0;
-    auto s = jsbay_value_copy_buffer(v->handle, &b, &x);
+    auto s =
+        extractLocalStringBytes(v->engine->id, v->handle, jsbay_local_copy_buffer_into, &buf, &x);
     if (s == JSBAY_EXCEPTION)
         return takeResult(env, v->engine, s, 0, x);
     if (s != JSBAY_OK)
         return statusError(env, s);
     napi_value out;
     void *data = nullptr;
-    if (napi_create_arraybuffer(env, b.len, &data, &out) != napi_ok) {
-        jsbay_free_bytes(b);
+    if (napi_create_arraybuffer(env, buf.size(), &data, &out) != napi_ok)
         return makeError(env, "cannot allocate ArrayBuffer", JSBAY_OUT_OF_MEMORY);
-    }
-    if (b.len)
-        memcpy(data, b.data, b.len);
-    jsbay_free_bytes(b);
+    if (!buf.empty())
+        memcpy(data, buf.data(), buf.size());
     return out;
 }
 static napi_value typeValue(napi_env env, napi_callback_info info) {
@@ -1755,8 +2029,12 @@ static napi_value typeValue(napi_env env, napi_callback_info info) {
     Value *v = nullptr;
     if (n != 1 || !requireValue(env, a[0], &v))
         return nullptr;
-    jsbay_value_kind_t kind;
-    auto s = jsbay_value_type(v->handle, &kind);
+    jsbay_value_kind_t kind = JSBAY_VALUE_UNDEFINED;
+    auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_import(scope, v->handle, &local);
+        return st == JSBAY_OK ? jsbay_local_type(scope, local, &kind) : st;
+    });
     if (s != JSBAY_OK)
         return statusError(env, s);
     napi_value out;
@@ -1772,7 +2050,11 @@ static napi_value scalarValue(napi_env env, napi_callback_info info, bool boolea
         return nullptr;
     if (boolean) {
         bool b = false;
-        auto s = jsbay_value_to_bool(v->handle, &b);
+        auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+            jsbay_local_t local = 0;
+            jsbay_status_t st = jsbay_local_import(scope, v->handle, &local);
+            return st == JSBAY_OK ? jsbay_local_to_bool(scope, local, &b) : st;
+        });
         if (s != JSBAY_OK)
             return statusError(env, s);
         napi_value out;
@@ -1780,7 +2062,11 @@ static napi_value scalarValue(napi_env env, napi_callback_info info, bool boolea
         return out;
     }
     double d = 0;
-    auto s = jsbay_value_to_number(v->handle, &d);
+    auto s = runInTurn(v->engine->id, [&](jsbay_scope_t scope) -> jsbay_status_t {
+        jsbay_local_t local = 0;
+        jsbay_status_t st = jsbay_local_import(scope, v->handle, &local);
+        return st == JSBAY_OK ? jsbay_local_to_number(scope, local, &d) : st;
+    });
     if (s != JSBAY_OK)
         return statusError(env, s);
     napi_value out;
@@ -1800,22 +2086,21 @@ static napi_value textValue(napi_env env, napi_callback_info info, bool json) {
     Value *v = nullptr;
     if (n != 1 || !requireValue(env, a[0], &v))
         return nullptr;
-    jsbay_bytes_t b = {nullptr, 0};
+    std::vector<uint8_t> buf;
     jsbay_value_t x = 0;
-    auto s = json ? jsbay_value_to_json(v->handle, &b, &x) : jsbay_value_to_utf8(v->handle, &b, &x);
+    auto s = extractLocalStringBytes(v->engine->id, v->handle,
+                                     json ? jsbay_local_to_json_into : jsbay_local_to_utf8_into,
+                                     &buf, &x);
     if (s == JSBAY_EXCEPTION)
         return takeResult(env, v->engine, s, 0, x);
     if (s != JSBAY_OK)
         return statusError(env, s);
     napi_value ab;
     void *out = nullptr;
-    if (napi_create_arraybuffer(env, b.len, &out, &ab) != napi_ok) {
-        jsbay_free_bytes(b);
+    if (napi_create_arraybuffer(env, buf.size(), &out, &ab) != napi_ok)
         return makeError(env, "cannot allocate ArrayBuffer", JSBAY_OUT_OF_MEMORY);
-    }
-    if (b.len)
-        memcpy(out, b.data, b.len);
-    jsbay_free_bytes(b);
+    if (!buf.empty())
+        memcpy(out, buf.data(), buf.size());
     return ab;
 }
 static napi_value toUtf8(napi_env e, napi_callback_info i) {
@@ -1831,18 +2116,18 @@ static napi_value textStringValue(napi_env env, napi_callback_info info, bool js
     Value *v = nullptr;
     if (n != 1 || !requireValue(env, a[0], &v))
         return nullptr;
-    jsbay_bytes_t b = {nullptr, 0};
+    std::vector<uint8_t> buf;
     jsbay_value_t x = 0;
-    auto s = json ? jsbay_value_to_json(v->handle, &b, &x) : jsbay_value_to_utf8(v->handle, &b, &x);
+    auto s = extractLocalStringBytes(v->engine->id, v->handle,
+                                     json ? jsbay_local_to_json_into : jsbay_local_to_utf8_into,
+                                     &buf, &x);
     if (s == JSBAY_EXCEPTION)
         return takeResult(env, v->engine, s, 0, x);
     if (s != JSBAY_OK)
         return statusError(env, s);
     napi_value str = nullptr;
-    const char *str_data = b.len ? reinterpret_cast<const char *>(b.data) : "";
-    napi_status ns = napi_create_string_utf8(env, str_data, b.len, &str);
-    jsbay_free_bytes(b);
-    if (ns != napi_ok)
+    const char *str_data = buf.empty() ? "" : reinterpret_cast<const char *>(buf.data());
+    if (napi_create_string_utf8(env, str_data, buf.size(), &str) != napi_ok)
         return makeError(env, "cannot create string", JSBAY_OUT_OF_MEMORY);
     return str;
 }
@@ -2019,7 +2304,8 @@ static napi_value bind(napi_env env, napi_callback_info info) {
     }
     retainEngine(e);
     jsbay_value_t fn = 0, x = 0;
-    jsbay_status_t s = jsbay_engine_bind(e->id, bytes(name), bridge, b, finalizeBinding, &fn, &x);
+    jsbay_status_t s =
+        jsbay_engine_bind_local(e->id, bytes(name), bridge, b, finalizeBinding, &fn, &x);
     if (s != JSBAY_OK) {
         napi_delete_reference(env, b->callback);
         releaseEngine(e);
@@ -2129,11 +2415,14 @@ static napi_value shutdownStatus(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, out, "remainingMs", remaining);
     return out;
 }
+#include "jsbay_harmony_turn.inc"
+
 static napi_value Init(napi_env env, napi_value exports) {
     if (!initBufferValidation(env))
         return makeError(env, "could not initialize buffer validation");
     napi_property_descriptor p[] = {
         {"create", 0, create, 0, 0, 0, napi_default, 0},
+        {"createSynchronous", 0, createSynchronous, 0, 0, 0, napi_default, 0},
         {"createWithLimits", 0, createWithLimits, 0, 0, 0, napi_default, 0},
         {"setResourceLimits", 0, setResourceLimits, 0, 0, 0, napi_default, 0},
         {"resourceUsage", 0, resourceUsage, 0, 0, 0, napi_default, 0},
@@ -2199,7 +2488,11 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"getMemoryUsage", 0, getMemoryUsage, 0, 0, 0, napi_default, 0},
         {"runGc", 0, runGc, 0, 0, 0, napi_default, 0},
         {"inspectorStart", 0, inspectorStart, 0, 0, 0, napi_default, 0},
-        {"inspectorStop", 0, inspectorStop, 0, 0, 0, napi_default, 0}};
+        {"inspectorStop", 0, inspectorStop, 0, 0, 0, napi_default, 0},
+        {"withTurn", 0, withTurn, 0, 0, 0, napi_default, 0},
+        {"createKey", 0, createKey, 0, 0, 0, napi_default, 0},
+        {"releaseKey", 0, releaseKey, 0, 0, 0, napi_default, 0},
+        {"bindLocal", 0, bindLocal, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(p) / sizeof(p[0]), p);
     return exports;
 }

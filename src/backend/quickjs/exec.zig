@@ -18,11 +18,15 @@ const shared = @import("../quickjs_common/exec_state.zig").create(
 
 pub const ExecState = shared.ExecState;
 pub const execState = shared.execState;
+pub const execStateOpaque = shared.execStateOpaque;
 pub const anchorFrame = shared.anchorFrame;
 pub const updateStackBudget = shared.updateStackBudget;
 pub const cross_thread_reentry_msg = shared.cross_thread_reentry_msg;
 pub const enterJs = shared.enterJs;
+pub const enterJsWithStateOpaque = shared.enterJsWithStateOpaque;
+pub const enterJsWithStateOpaqueTid = shared.enterJsWithStateOpaqueTid;
 pub const leaveJs = shared.leaveJs;
+pub const leaveJsWithStateOpaque = shared.leaveJsWithStateOpaque;
 pub const suspendJsOwner = shared.suspendJsOwner;
 pub const resumeJsOwner = shared.resumeJsOwner;
 pub const syncStackTopForJs = shared.syncStackTopForJs;

@@ -91,10 +91,40 @@ using (var engine = new Engine(41001))
 
     using var result = engine.Evaluate("6 * 7", "consumer.js");
     Check.Equal(42d, result.Number(), "evaluate result");
+    var negZeroLocal = TurnScope.Number(-0.0d);
+    Check.Equal(true, TurnScope.TryAsNumber(negZeroLocal, out var negZeroDecoded), "negative zero decodes as number");
+    Check.Equal(BitConverter.DoubleToInt64Bits(-0.0d), BitConverter.DoubleToInt64Bits(negZeroDecoded), "TurnScope negative zero preserves sign");
+    using var negZeroValue = engine.Number(-0.0d);
+    Check.Equal(BitConverter.DoubleToInt64Bits(-0.0d), BitConverter.DoubleToInt64Bits(negZeroValue.Number()), "Engine.Number negative zero preserves sign");
     using var symbolKind = engine.Evaluate("Symbol('kind')", "symbol-kind.js");
     Check.Equal(ValueKind.Symbol, symbolKind.Kind(), "symbol kind");
     using var bigIntKind = engine.Evaluate("1n", "bigint-kind.js");
     Check.Equal(ValueKind.BigInt, bigIntKind.Kind(), "bigint kind");
+
+    using var addFunc = engine.BindLocal("turnAdd", (scope, _, args) =>
+        TurnScope.Number((TurnScope.TryAsNumber(args[0], out var a) ? a : scope.ToNumber(args[0])) +
+                         (TurnScope.TryAsNumber(args[1], out var b) ? b : scope.ToNumber(args[1]))));
+    using var planXKey = engine.CreateKey("x");
+    using var planYKey = engine.CreateKey("y");
+    TurnScope? escapedTurn = null;
+    engine.WithTurn(scope =>
+    {
+        escapedTurn = scope;
+        _ = scope.Evaluate("globalThis.csRecordSum = function(o) { return o.x + o.y; };", "rec.js");
+        var g = scope.Global();
+        var recFn = scope.Get(g, "csRecordSum");
+        ReadOnlySpan<PropertyKey> keys = [planXKey, planYKey];
+        ReadOnlySpan<double> f64 = [19.0, 23.0];
+        Check.Equal(42d, scope.RecordCallNumber(recFn, TurnScope.Undefined, keys, f64, sloppyThis: true), "RecordCallNumber");
+        ReadOnlySpan<double> rows = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        Check.Equal(11d, scope.RecordCallManyNumber(recFn, TurnScope.Undefined, keys, rows, 3, 2, sloppyThis: true), "RecordCallManyNumber");
+    });
+    engine.WithTurn(scope =>
+    {
+        var stale = Check.Throws<JsBayException>(() => escapedTurn!.NewObject(), "escaped TurnScope stays stale during active second turn");
+        Check.Equal(Status.StaleValue, stale.Status, "escaped TurnScope status");
+        Check.Equal(true, scope.Global() != 0, "second TurnScope works");
+    });
 
     using var callback = engine.Bind("nativeDouble", (_, args) =>
     {

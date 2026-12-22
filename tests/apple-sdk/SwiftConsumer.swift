@@ -820,6 +820,91 @@ struct SwiftConsumer {
       fatalError("P0 ResolveBytes mismatch")
     }
     print("PASS: Apple P0 keep-alive (suspend/admission/sync-bytes)")
+
+    var escapedTurn: TurnScope?
+    let localAdd = try engine.bindLocal("swiftLocalAdd") { turn, _, args in
+      let a = try args.count > 0 ? (TurnScope.asNumber(args[0]) ?? turn.toNumber(args[0])) : 0
+      let b = try args.count > 1 ? (TurnScope.asNumber(args[1]) ?? turn.toNumber(args[1])) : 0
+      return TurnScope.number(a + b)
+    }
+    defer { try? localAdd.close() }
+    let keyScore = try engine.createKey("score")
+    defer { try? keyScore.close() }
+    var retainedLocalObj: Value?
+    try engine.withTurn { turn in
+      escapedTurn = turn
+      let mark = try turn.mark()
+      let obj = try turn.newObject()
+      let val = try turn.evaluate("swiftLocalAdd(19, 23)", filename: "swift-turn.js")
+      try turn.set(obj, key: keyScore, to: val)
+      let read = try turn.get(obj, key: keyScore)
+      guard TurnScope.asNumber(read) == 42 else { fatalError("TurnScope number mismatch") }
+      let negZero = TurnScope.number(-0.0)
+      guard TurnScope.asNumber(negZero)?.bitPattern == (-0.0).bitPattern else {
+        fatalError("TurnScope negative zero sign lost")
+      }
+      let checkNegZeroFn = try turn.evaluate(
+        "(function(v){ return Object.is(v, -0); })", filename: "neg-zero.js")
+      let isNegZero = try turn.call(checkNegZeroFn, negZero)
+      guard try turn.toBool(isNegZero) else {
+        fatalError("TurnScope negative zero lost across VM boundary")
+      }
+      retainedLocalObj = try turn.retain(obj)
+      try turn.rewind(mark)
+    }
+    if let staleTurn = escapedTurn {
+      do {
+        _ = try staleTurn.newObject()
+        fatalError("expired TurnScope accepted allocation")
+      } catch let err as JsBayError {
+        guard case .status(let code) = err, code == JsBayStatus.staleValue else {
+          fatalError("unexpected stale TurnScope error: \(err)")
+        }
+      }
+    }
+    defer { try? retainedLocalObj?.close() }
+    guard try retainedLocalObj?.get("score").number() == 42 else {
+      fatalError("retained object lost after turn rewind")
+    }
+    let fnKey = try engine.createKey("x")
+    let yKey = try engine.createKey("y")
+    defer {
+      try? fnKey.close()
+      try? yKey.close()
+    }
+    try engine.withTurn { turn in
+      if let staleTurn = escapedTurn {
+        do {
+          _ = try staleTurn.newObject()
+          fatalError("Turn 1 TurnScope became active again during Turn 2")
+        } catch let err as JsBayError {
+          guard case .status(let code) = err, code == JsBayStatus.staleValue else {
+            fatalError("unexpected stale TurnScope error in second turn: \(err)")
+          }
+        }
+      }
+      _ = try turn.evaluate(
+        "globalThis.swiftRecordSum = function(o) { return o.x + o.y; };", filename: "rec.js")
+      let g = try turn.global()
+      let fn = try turn.get(g, key: "swiftRecordSum")
+      let single = try turn.recordCall(
+        fn, keys: [fnKey, yKey], values: [19.0, 23.0], sloppyThis: true)
+      guard single == 42.0 else { fatalError("Swift recordCall mismatch: \(single)") }
+      let rows = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+      let many = try turn.recordCallMany(
+        fn, keys: [fnKey, yKey], values: rows, runCount: 3, f64Stride: 2, sloppyThis: true)
+      guard many == 11.0 else { fatalError("Swift recordCallMany mismatch: \(many)") }
+      let borrowAb = try turn.evaluate("new Uint8Array([5, 6, 7, 8]).buffer", filename: "ab.js")
+      do {
+        try turn.withBufferBytes(borrowAb) { _ in
+          _ = try engine.arrayBufferNoCopy(Data([5, 6, 7, 8]))
+        }
+        fatalError("arrayBufferNoCopy inside borrow should fail turn admission")
+      } catch let error as JsBayError {
+        guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
+      }
+    }
+    print("PASS: Swift TurnScope/PropertyKey/bindLocal/recordCallMany")
   }
 
 }

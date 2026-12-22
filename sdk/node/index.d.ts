@@ -33,10 +33,58 @@ export interface NodeValue {
 
 export type HostCallback = (...args: HostValue[]) => HostValue | void
 export type AsyncHostCallback = (...args: HostValue[]) => HostValue | void | PromiseLike<HostValue | void>
+export type TurnSlot = number
+export type PropertyKey = number
+export type LocalHostCallback = (scope: TurnScope, thisSlot: TurnSlot, ...args: TurnSlot[]) => TurnSlot | boolean | void
+
+export interface TurnScope {
+  readonly undefined: TurnSlot
+  readonly null: TurnSlot
+  readonly trueValue: TurnSlot
+  readonly falseValue: TurnSlot
+  global(): TurnSlot
+  newObject(): TurnSlot
+  newArray(): TurnSlot
+  number(value: number): TurnSlot
+  int32(value: number): TurnSlot
+  bool(value: boolean): TurnSlot
+  string(value: string): TurnSlot
+  newJson(json: string): TurnSlot
+  newArrayBuffer(value: Binary): TurnSlot
+  get(object: TurnSlot, name: string): TurnSlot
+  set(object: TurnSlot, name: string, value: TurnSlot): void
+  getKey(object: TurnSlot, key: PropertyKey): TurnSlot
+  setKey(object: TurnSlot, key: PropertyKey, value: TurnSlot): void
+  setKeyNumber(object: TurnSlot, key: PropertyKey, value: number): void
+  setKeyBool(object: TurnSlot, key: PropertyKey, value: boolean): void
+  setKeyString(object: TurnSlot, key: PropertyKey, value: string): void
+  getIndex(object: TurnSlot, index: number): TurnSlot
+  setIndex(object: TurnSlot, index: number, value: TurnSlot): void
+  call0(fn: TurnSlot, thisSlot?: TurnSlot): TurnSlot
+  call1(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot): TurnSlot
+  call2(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot, arg1: TurnSlot): TurnSlot
+  call(fn: TurnSlot, thisSlot?: TurnSlot, ...args: TurnSlot[]): TurnSlot
+  callWithDefaultThis(fn: TurnSlot, ...args: TurnSlot[]): TurnSlot
+  recordCallNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: readonly PropertyKey[], values: Float64Array | readonly number[], sloppyThis?: boolean): number
+  recordCallManyNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: readonly PropertyKey[], values: Float64Array | readonly number[], runCount: number, f64Stride: number, sloppyThis?: boolean): number
+  callManyNumber(fn: TurnSlot, thisSlot: TurnSlot, args: Float64Array | readonly number[], argcPerCall: number, sloppyThis?: boolean): number
+  callKey(object: TurnSlot, key: PropertyKey, ...args: TurnSlot[]): TurnSlot
+  evaluate(source: string, filename?: string): TurnSlot
+  toNumber(slot: TurnSlot): number
+  toBool(slot: TurnSlot): boolean
+  toString(slot: TurnSlot): string
+  toJson(slot: TurnSlot): string
+  copyBuffer(slot: TurnSlot): ArrayBuffer
+  mark(): number
+  rewind(mark: number): void
+  retainValue(slot: TurnSlot): NodeValue
+  importValue(value: NodeValue): TurnSlot
+}
 
 export interface EngineOptions {
   instanceId?: number
   limits?: ResourceLimits
+  mode?: 'async' | 'synchronous'
   onLog?: (instanceId: number, level: number, message: string) => void
   onEvent?: (event: EngineEvent) => void
 }
@@ -99,6 +147,10 @@ export interface Engine {
   evaluateValue(source: ScriptSource, filename?: string, options?: EvaluateOptions): NodeValue
   bind(name: string, callback: HostCallback): void
   bindAsync(name: string, callback: AsyncHostCallback): void
+  bindLocal(name: string, callback: LocalHostCallback): void
+  withTurn<T>(callback: (scope: TurnScope) => T): T
+  createKey(name: string): PropertyKey
+  releaseKey(key: PropertyKey): void
   close(): void
   closeAsync(): Promise<void>
   setExecutionTimeLimit(milliseconds: number): void
