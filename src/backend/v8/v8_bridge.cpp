@@ -632,32 +632,45 @@ void promiseRejectCallback(v8::PromiseRejectMessage message) {
                 return;
             }
         }
-        JsbayV8Context::PendingRejection rec;
-        rec.promise.Reset(isolate, prom);
-        rec.reason = v8ToStdString(isolate, message.GetValue());
-        rec.handled = false;
-        c->pending_rejections.push_back(std::move(rec));
-    } else if (ev == v8::kPromiseHandlerAddedAfterReject) {
-        for (auto it = c->pending_rejections.begin(); it != c->pending_rejections.end(); ++it) {
-            if (!it->handled && !it->promise.IsEmpty() && it->promise.Get(isolate) == prom) {
-                it->promise.Reset();
-                c->pending_rejections.erase(it);
-                return;
+        // Register the pending entry before coercing the reason so a reentrant `.catch()` during `toString()` finds and cancels it instead of losing the handle event.
+        try {
+            JsbayV8Context::PendingRejection rec;
+            rec.promise.Reset(isolate, prom);
+            rec.handled = false;
+            c->pending_rejections.push_back(std::move(rec));
+            const std::string reason = v8ToStdString(isolate, message.GetValue());
+            for (auto &entry : c->pending_rejections) {
+                if (!entry.handled && !entry.promise.IsEmpty() && entry.promise.Get(isolate) == prom) {
+                    entry.reason = reason;
+                    break;
+                }
             }
+        } catch (...) {
         }
-        std::lock_guard<std::mutex> lock(c->rejection_mu);
-        for (auto it = c->reported_rejections.begin(); it != c->reported_rejections.end(); ++it) {
-            ReportedRejectionNode *rn = *it;
-            if (rn && !rn->promise.IsEmpty() && rn->promise.Get(isolate) == prom) {
-                rn->ctx = nullptr;
-                rn->promise.Reset();
-                delete rn;
-                c->reported_rejections.erase(it);
-                JsbayV8Context::PendingRejection rec;
-                rec.handled = true;
-                c->pending_rejections.push_back(std::move(rec));
-                return;
+    } else if (ev == v8::kPromiseHandlerAddedAfterReject) {
+        try {
+            for (auto it = c->pending_rejections.begin(); it != c->pending_rejections.end(); ++it) {
+                if (!it->handled && !it->promise.IsEmpty() && it->promise.Get(isolate) == prom) {
+                    it->promise.Reset();
+                    c->pending_rejections.erase(it);
+                    return;
+                }
             }
+            std::lock_guard<std::mutex> lock(c->rejection_mu);
+            for (auto it = c->reported_rejections.begin(); it != c->reported_rejections.end(); ++it) {
+                ReportedRejectionNode *rn = *it;
+                if (rn && !rn->promise.IsEmpty() && rn->promise.Get(isolate) == prom) {
+                    rn->ctx = nullptr;
+                    rn->promise.Reset();
+                    delete rn;
+                    c->reported_rejections.erase(it);
+                    JsbayV8Context::PendingRejection rec;
+                    rec.handled = true;
+                    c->pending_rejections.push_back(std::move(rec));
+                    return;
+                }
+            }
+        } catch (...) {
         }
     }
 }
@@ -1126,54 +1139,90 @@ bool hostObjQueryHolder(v8::Isolate *isolate, v8::Local<v8::Object> holder, cons
 v8compat::PropGetterRet hostObjGet(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value> &info) {
     if (property->IsSymbol()) return v8compat::propNo<v8compat::PropGetterRet>();
     v8::Isolate *isolate = info.GetIsolate();
-    const std::string name = v8ToStdString(isolate, property);
-    if (!hostObjGetByKey(isolate, v8compat::propertyHolder(info), name.data(), name.size(), info)) {
-        return v8compat::propNo<v8compat::PropGetterRet>();
+    try {
+        const std::string name = v8ToStdString(isolate, property);
+        if (!hostObjGetByKey(isolate, v8compat::propertyHolder(info), name.data(), name.size(), info)) {
+            return v8compat::propNo<v8compat::PropGetterRet>();
+        }
+        return v8compat::propYes<v8compat::PropGetterRet>();
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return v8compat::propYes<v8compat::PropGetterRet>();
     }
-    return v8compat::propYes<v8compat::PropGetterRet>();
 }
 
 v8compat::PropSetterRet hostObjSet(v8::Local<v8::Name> property, v8::Local<v8::Value> value, const v8compat::PropSetterInfo &info) {
     if (property->IsSymbol()) return v8compat::propNo<v8compat::PropSetterRet>();
     v8::Isolate *isolate = info.GetIsolate();
-    const std::string name = v8ToStdString(isolate, property);
-    if (!hostObjSetByKey(isolate, v8compat::propertyHolder(info), name.data(), name.size(), value, info)) {
-        return v8compat::propNo<v8compat::PropSetterRet>();
+    try {
+        const std::string name = v8ToStdString(isolate, property);
+        if (!hostObjSetByKey(isolate, v8compat::propertyHolder(info), name.data(), name.size(), value, info)) {
+            return v8compat::propNo<v8compat::PropSetterRet>();
+        }
+        return v8compat::propYes<v8compat::PropSetterRet>();
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        info.GetReturnValue().Set(false);
+        return v8compat::propYes<v8compat::PropSetterRet>();
     }
-    return v8compat::propYes<v8compat::PropSetterRet>();
 }
 
 v8compat::PropGetterRet hostObjQuery(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Integer> &info) {
     if (property->IsSymbol()) return v8compat::propNo<v8compat::PropGetterRet>();
-    if (!hostObjQueryHolder(info.GetIsolate(), v8compat::propertyHolder(info), info)) {
-        return v8compat::propNo<v8compat::PropGetterRet>();
+    v8::Isolate *isolate = info.GetIsolate();
+    try {
+        if (!hostObjQueryHolder(isolate, v8compat::propertyHolder(info), info)) {
+            return v8compat::propNo<v8compat::PropGetterRet>();
+        }
+        return v8compat::propYes<v8compat::PropGetterRet>();
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return v8compat::propYes<v8compat::PropGetterRet>();
     }
-    return v8compat::propYes<v8compat::PropGetterRet>();
 }
 
 v8compat::IndexedGetterRet hostObjIndexedGet(uint32_t index, const v8::PropertyCallbackInfo<v8::Value> &info) {
-    char buf[16];
-    const int n = std::snprintf(buf, sizeof(buf), "%u", index);
-    if (n <= 0 || !hostObjGetByKey(info.GetIsolate(), v8compat::propertyHolder(info), buf, static_cast<size_t>(n), info)) {
-        return v8compat::propNo<v8compat::IndexedGetterRet>();
+    v8::Isolate *isolate = info.GetIsolate();
+    try {
+        char buf[16];
+        const int n = std::snprintf(buf, sizeof(buf), "%u", index);
+        if (n <= 0 || !hostObjGetByKey(isolate, v8compat::propertyHolder(info), buf, static_cast<size_t>(n), info)) {
+            return v8compat::propNo<v8compat::IndexedGetterRet>();
+        }
+        return v8compat::propYes<v8compat::IndexedGetterRet>();
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return v8compat::propYes<v8compat::IndexedGetterRet>();
     }
-    return v8compat::propYes<v8compat::IndexedGetterRet>();
 }
 
 v8compat::IndexedSetterRet hostObjIndexedSet(uint32_t index, v8::Local<v8::Value> value, const v8compat::IndexedSetterInfo &info) {
-    char buf[16];
-    const int n = std::snprintf(buf, sizeof(buf), "%u", index);
-    if (n <= 0 || !hostObjSetByKey(info.GetIsolate(), v8compat::propertyHolder(info), buf, static_cast<size_t>(n), value, info)) {
-        return v8compat::propNo<v8compat::IndexedSetterRet>();
+    v8::Isolate *isolate = info.GetIsolate();
+    try {
+        char buf[16];
+        const int n = std::snprintf(buf, sizeof(buf), "%u", index);
+        if (n <= 0 || !hostObjSetByKey(isolate, v8compat::propertyHolder(info), buf, static_cast<size_t>(n), value, info)) {
+            return v8compat::propNo<v8compat::IndexedSetterRet>();
+        }
+        return v8compat::propYes<v8compat::IndexedSetterRet>();
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        info.GetReturnValue().Set(false);
+        return v8compat::propYes<v8compat::IndexedSetterRet>();
     }
-    return v8compat::propYes<v8compat::IndexedSetterRet>();
 }
 
 v8compat::IndexedGetterRet hostObjIndexedQuery(uint32_t, const v8::PropertyCallbackInfo<v8::Integer> &info) {
-    if (!hostObjQueryHolder(info.GetIsolate(), v8compat::propertyHolder(info), info)) {
-        return v8compat::propNo<v8compat::IndexedGetterRet>();
+    v8::Isolate *isolate = info.GetIsolate();
+    try {
+        if (!hostObjQueryHolder(isolate, v8compat::propertyHolder(info), info)) {
+            return v8compat::propNo<v8compat::IndexedGetterRet>();
+        }
+        return v8compat::propYes<v8compat::IndexedGetterRet>();
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return v8compat::propYes<v8compat::IndexedGetterRet>();
     }
-    return v8compat::propYes<v8compat::IndexedGetterRet>();
 }
 
 bool parseCanonicalArrayIndex(const char *s, size_t len, uint32_t *out_idx) {
@@ -1195,68 +1244,78 @@ bool parseCanonicalArrayIndex(const char *s, size_t len, uint32_t *out_idx) {
 
 void hostObjEnum(const v8::PropertyCallbackInfo<v8::Array> &info) {
     v8::Isolate *isolate = info.GetIsolate();
-    v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
-    auto *box = v8compat::getInternalPointer<HostObjBox>(v8compat::propertyHolder(info), isolate, 0);
-    if (!box || box->fired || !box->names_fn) {
-        info.GetReturnValue().Set(v8::Array::New(isolate, 0));
-        return;
-    }
-    const char **names = nullptr;
-    const size_t *lens = nullptr;
-    size_t count = 0;
-    box->names_fn(box->instance_id, box->user_data, &names, &lens, &count);
-    std::vector<size_t> named;
-    named.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        const size_t len = lens ? lens[i] : std::strlen(names[i]);
-        uint32_t idx = 0;
-        if (!parseCanonicalArrayIndex(names[i], len, &idx)) {
-            named.push_back(i);
-        }
-    }
-    v8::Local<v8::Array> arr = v8::Array::New(isolate, static_cast<int>(named.size()));
-    uint32_t out_i = 0;
-    for (size_t pos : named) {
-        const size_t len = lens ? lens[pos] : std::strlen(names[pos]);
-        bool ok = false;
-        if (!arr->CreateDataProperty(ctx, out_i++, newV8String(isolate, names[pos], len)).To(&ok) || !ok) {
+    try {
+        v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+        auto *box = v8compat::getInternalPointer<HostObjBox>(v8compat::propertyHolder(info), isolate, 0);
+        if (!box || box->fired || !box->names_fn) {
+            info.GetReturnValue().Set(v8::Array::New(isolate, 0));
             return;
         }
+        const char **names = nullptr;
+        const size_t *lens = nullptr;
+        size_t count = 0;
+        box->names_fn(box->instance_id, box->user_data, &names, &lens, &count);
+        std::vector<size_t> named;
+        named.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t len = lens ? lens[i] : std::strlen(names[i]);
+            uint32_t idx = 0;
+            if (!parseCanonicalArrayIndex(names[i], len, &idx)) {
+                named.push_back(i);
+            }
+        }
+        v8::Local<v8::Array> arr = v8::Array::New(isolate, static_cast<int>(named.size()));
+        uint32_t out_i = 0;
+        for (size_t pos : named) {
+            const size_t len = lens ? lens[pos] : std::strlen(names[pos]);
+            bool ok = false;
+            if (!arr->CreateDataProperty(ctx, out_i++, newV8String(isolate, names[pos], len)).To(&ok) || !ok) {
+                return;
+            }
+        }
+        info.GetReturnValue().Set(arr);
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        info.GetReturnValue().Set(v8::Array::New(isolate, 0));
     }
-    info.GetReturnValue().Set(arr);
 }
 
 void hostObjIndexedEnum(const v8::PropertyCallbackInfo<v8::Array> &info) {
     v8::Isolate *isolate = info.GetIsolate();
-    v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
-    auto *box = v8compat::getInternalPointer<HostObjBox>(v8compat::propertyHolder(info), isolate, 0);
-    if (!box || box->fired || !box->names_fn) {
-        info.GetReturnValue().Set(v8::Array::New(isolate, 0));
-        return;
-    }
-    const char **names = nullptr;
-    const size_t *lens = nullptr;
-    size_t count = 0;
-    box->names_fn(box->instance_id, box->user_data, &names, &lens, &count);
-    std::vector<uint32_t> indexed;
-    indexed.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        const size_t len = lens ? lens[i] : std::strlen(names[i]);
-        uint32_t idx = 0;
-        if (parseCanonicalArrayIndex(names[i], len, &idx)) {
-            indexed.push_back(idx);
-        }
-    }
-    std::sort(indexed.begin(), indexed.end());
-    v8::Local<v8::Array> arr = v8::Array::New(isolate, static_cast<int>(indexed.size()));
-    uint32_t out_i = 0;
-    for (uint32_t idx : indexed) {
-        bool ok = false;
-        if (!arr->CreateDataProperty(ctx, out_i++, v8::Integer::NewFromUnsigned(isolate, idx)).To(&ok) || !ok) {
+    try {
+        v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+        auto *box = v8compat::getInternalPointer<HostObjBox>(v8compat::propertyHolder(info), isolate, 0);
+        if (!box || box->fired || !box->names_fn) {
+            info.GetReturnValue().Set(v8::Array::New(isolate, 0));
             return;
         }
+        const char **names = nullptr;
+        const size_t *lens = nullptr;
+        size_t count = 0;
+        box->names_fn(box->instance_id, box->user_data, &names, &lens, &count);
+        std::vector<uint32_t> indexed;
+        indexed.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t len = lens ? lens[i] : std::strlen(names[i]);
+            uint32_t idx = 0;
+            if (parseCanonicalArrayIndex(names[i], len, &idx)) {
+                indexed.push_back(idx);
+            }
+        }
+        std::sort(indexed.begin(), indexed.end());
+        v8::Local<v8::Array> arr = v8::Array::New(isolate, static_cast<int>(indexed.size()));
+        uint32_t out_i = 0;
+        for (uint32_t idx : indexed) {
+            bool ok = false;
+            if (!arr->CreateDataProperty(ctx, out_i++, v8::Integer::NewFromUnsigned(isolate, idx)).To(&ok) || !ok) {
+                return;
+            }
+        }
+        info.GetReturnValue().Set(arr);
+    } catch (...) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        info.GetReturnValue().Set(v8::Array::New(isolate, 0));
     }
-    info.GetReturnValue().Set(arr);
 }
 
 void nativeHandleCallTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -2572,7 +2631,7 @@ extern "C" bool v8_has_property(JsbayV8Context *c, V8Value obj, const char *key)
 
 extern "C" V8Value v8_call(JsbayV8Context *c, V8Value fn, V8Value this_val, const V8Value *args, size_t argc, char **out_err) {
     if (out_err) *out_err = nullptr;
-    if (!c || !c->rt || isPrimitiveSentinel(fn)) {
+    if (!c || !c->rt) {
         if (out_err) *out_err = dupCppString("bad call");
         return nullptr;
     }
@@ -3405,7 +3464,7 @@ extern "C" V8OpResult v8_set_property_result(JsbayV8Context *c, V8Value obj, con
 }
 extern "C" V8OpResult v8_call_result(JsbayV8Context *c, V8Value fn, V8Value this_val, const V8Value *args, size_t argc) {
     V8OpResult out{nullptr, nullptr};
-    if (!c || !c->rt || !fn) return out;
+    if (!c || !c->rt) return out;
     ScopeGuard guard(c);
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
@@ -3432,7 +3491,7 @@ extern "C" V8OpResult v8_call_result(JsbayV8Context *c, V8Value fn, V8Value this
 }
 extern "C" V8OpResult v8_construct(JsbayV8Context *c, V8Value ctor, const V8Value *args, size_t argc) {
     V8OpResult out{nullptr, nullptr};
-    if (!c || !c->rt || !ctor) return out;
+    if (!c || !c->rt) return out;
     ScopeGuard guard(c);
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);

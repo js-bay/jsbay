@@ -279,8 +279,8 @@ pub fn getMemoryUsage(instance_id: i32) ?MemoryUsage {
                     var malloc_bytes: u64 = 0;
                     v8c.v8_runtime_memory_usage(m.runtime, &allocated, &heap_size, &malloc_bytes);
                     return .{
-                        .malloc_size = allocated + malloc_bytes,
-                        .memory_used_size = heap_size,
+                        .malloc_size = heap_size + malloc_bytes,
+                        .memory_used_size = allocated,
                     };
                 }
                 return .{};

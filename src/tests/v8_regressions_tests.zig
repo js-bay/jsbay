@@ -807,3 +807,92 @@ test "v8 regression: importModule uses instance allocator for specifier scratch 
     try testing.expect(counting.allocs > before_imp);
     try helpers.expectEvalEquals(id, "globalThis.__imp_ok", "88");
 }
+
+test "v8 regression: callResult, call, and construct treat undefined callee as TypeError" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    const v8c = backend.EngineModule(.v8).c_api;
+
+    const call_res = v8c.v8_call_result(ctx, null, null, null, 0);
+    defer if (call_res.value != null) ActiveEngine.freeValue(ctx, call_res.value);
+    defer if (call_res.exception != null) ActiveEngine.freeValue(ctx, call_res.exception);
+    try testing.expect(call_res.value == null);
+    try testing.expect(call_res.exception != null);
+    const call_exc_str = ActiveEngine.valueToStringAlloc(testing.allocator, ctx, call_res.exception) orelse return error.OutOfMemory;
+    defer testing.allocator.free(call_exc_str);
+    try testing.expect(std.mem.startsWith(u8, call_exc_str, "TypeError:"));
+
+    const ctor_res = v8c.v8_construct(ctx, null, null, 0);
+    defer if (ctor_res.value != null) ActiveEngine.freeValue(ctx, ctor_res.value);
+    defer if (ctor_res.exception != null) ActiveEngine.freeValue(ctx, ctor_res.exception);
+    try testing.expect(ctor_res.value == null);
+    try testing.expect(ctor_res.exception != null);
+    const ctor_exc_str = ActiveEngine.valueToStringAlloc(testing.allocator, ctx, ctor_res.exception) orelse return error.OutOfMemory;
+    defer testing.allocator.free(ctor_exc_str);
+    try testing.expect(std.mem.startsWith(u8, ctor_exc_str, "TypeError:"));
+
+    var err_ptr: ?[*:0]u8 = null;
+    const call_val = v8c.v8_call(ctx, null, null, null, 0, &err_ptr);
+    if (call_val != null) ActiveEngine.freeValue(ctx, call_val);
+    try testing.expect(call_val == null);
+    try testing.expect(err_ptr != null);
+    defer std.c.free(err_ptr.?);
+    try testing.expectEqualStrings("not a function", std.mem.span(err_ptr.?));
+}
+
+test "v8 regression: reentrant catch inside rejection reason toString cancels unhandled report" {
+    const Tracker = struct {
+        unhandled: u32 = 0,
+        fn onReject(_: i32, handled: bool, _: [*]const u8, _: usize, userdata: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (!handled) self.unhandled += 1;
+        }
+    };
+
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    var tracker = Tracker{};
+    try testing.expect(promise_mod.setRejectionTracker(id, &Tracker.onReject, &tracker));
+    defer _ = promise_mod.setRejectionTracker(id, null, null);
+
+    try helpers.evalOk(
+        id,
+        \\let rej;
+        \\globalThis.__reentrantCaught = false;
+        \\globalThis.__toStringCalls = 0;
+        \\let ref;
+        \\const reason = {
+        \\    toString() {
+        \\        globalThis.__toStringCalls += 1;
+        \\        ref.catch(() => { globalThis.__reentrantCaught = true; });
+        \\        return "reentrant-handled";
+        \\    }
+        \\};
+        \\ref = new Promise((_, r) => { rej = r; });
+        \\rej(reason);
+        ,
+    );
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    ActiveEngine.processPendingJobs(ctx);
+    engine.runEventLoopOnce(id);
+    ActiveEngine.processPendingJobs(ctx);
+
+    try helpers.expectEvalEquals(id, "globalThis.__reentrantCaught && globalThis.__toStringCalls >= 1", "true");
+    try testing.expectEqual(@as(u32, 0), tracker.unhandled);
+}
+
+test "v8 regression: heap memory usage keeps used heap within total reserved allocation" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    try helpers.evalOk(id, "globalThis.__mem = Array.from({ length: 4096 }, (_, i) => ({ i }));");
+    const snap = runtime_control.getMemoryUsage(id) orelse return error.MissingUsage;
+    try testing.expect(snap.memory_used_size > 0);
+    try testing.expect(snap.malloc_size >= snap.memory_used_size);
+}
