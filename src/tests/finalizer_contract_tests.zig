@@ -98,8 +98,8 @@ test "finalizer contract: a failed attach never invokes a freed dispatch" {
     defer engine.destroy(id);
 
     const ctx = engine.getContext(id) orelse return error.NoContext;
-    const target = if (comptime backend.isV8Backend(backend.active_backend))
-        // V8 attaches weak callbacks directly to handles, so preventExtensions succeeds; primitives still reject attachment.
+    const target = if (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))
+        // V8 and JSVM attach weak callbacks directly to handles, so preventExtensions succeeds; primitives still reject attachment.
         ActiveEngine.newInt32Val(ctx, 42)
     else blk: {
         try helpers.evalOk(id, "globalThis.noFinalizerSlot = Object.preventExtensions({});");

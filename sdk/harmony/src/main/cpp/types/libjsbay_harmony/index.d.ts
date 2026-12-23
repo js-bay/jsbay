@@ -2,6 +2,7 @@ type BinarySource = ArrayBuffer | DataView | Int8Array | Uint8Array | Uint8Clamp
 type Raw = object;
 export interface NativeBridge {
   create(id: number): Raw;
+  createSynchronous(instanceId: number): Raw;
   createWithLimits(id: number, maxTimers: number | bigint, maxTsfnHandles: number | bigint, maxPendingCalls: number | bigint, maxPendingBytes: number | bigint, maxPendingTasks: number | bigint): Raw;
   setResourceLimits(engine: Raw, maxTimers: number | bigint, maxTsfnHandles: number | bigint, maxPendingCalls: number | bigint, maxPendingBytes: number | bigint, maxPendingTasks: number | bigint): boolean;
   resourceUsage(engine: Raw): object;
@@ -12,6 +13,10 @@ export interface NativeBridge {
   evaluate(engine: Raw, source: string | BinarySource, filename: string): Raw;
   evaluate(engine: Raw, source: string | BinarySource, filename: string, cacheDir: string, cacheVersion: string): Raw;
   bind(engine: Raw, name: string, callback: (thisValue: Raw, ...args: Raw[]) => Raw): Raw;
+  withTurn<T>(engine: Raw, callback: object): T;
+  createKey(engine: Raw, name: string): number;
+  releaseKey(engine: Raw, key: number): void;
+  bindLocal(engine: Raw, name: string, callback: object): Raw;
   bindSync(engine: Raw, name: string, timeoutMs: bigint, starter: (requestId: bigint, thisValue: Raw, args: Raw[]) => void): Raw;
   completeSync(requestId: bigint, outcome: number, kind: number, data: string | ArrayBuffer | object): number;
   attachLoop(engine: Raw, scheduler: (delayMs: number, generation: bigint) => void): void;

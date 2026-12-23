@@ -37,6 +37,7 @@ pub const BackendKey = struct {
     atom: u32 = 0,
     jsc_str: usize = 0,
     jsc_val: usize = 0,
+    ptr: ?*anyopaque = null,
 };
 
 const KeyRouteMeta = struct {
@@ -128,6 +129,15 @@ fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
             .jsc_val = @intFromPtr(prop_val),
         };
     }
+    if (comptime backend.isV8Backend(backend.active_backend)) {
+        const ptr = @import("../backend/v8/c_api.zig").v8_key_create(ctx, name.ptr, name.len) orelse return null;
+        return .{ .ptr = ptr };
+    }
+    if (comptime backend.isJsvmBackend(backend.active_backend)) {
+        const ptr_arg: [*]const u8 = if (name.len > 0) name.ptr else @as([*]const u8, @ptrCast(""));
+        const ptr = @import("../backend/jsvm/c_api.zig").jsvm_key_create(ctx, ptr_arg, name.len) orelse return null;
+        return .{ .ptr = ptr };
+    }
     _ = .{ ctx, name };
     return null;
 }
@@ -142,6 +152,14 @@ fn freeBackendKey(ctx: ActiveEngine.Context, bk: BackendKey) void {
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
         if (bk.jsc_val != 0) m.jsc.JSValueUnprotect(ctx_ref, @ptrFromInt(bk.jsc_val));
         if (bk.jsc_str != 0) m.jsc.JSStringRelease(@ptrFromInt(bk.jsc_str));
+        return;
+    }
+    if (comptime backend.isV8Backend(backend.active_backend)) {
+        if (bk.ptr) |p| @import("../backend/v8/c_api.zig").v8_key_free(ctx, p);
+        return;
+    }
+    if (comptime backend.isJsvmBackend(backend.active_backend)) {
+        if (bk.ptr) |p| @import("../backend/jsvm/c_api.zig").jsvm_key_free(ctx, p);
         return;
     }
     _ = .{ ctx, bk };
@@ -170,7 +188,7 @@ pub fn ensureTableForInstance(inst: *instance_map.EngineInstance) ?*KeyTable {
 
 /// Create an interned key for an admitted primary-backend instance on its owner thread.
 pub fn createKey(table: *KeyTable, ctx: ActiveEngine.Context, name: []const u8) error{ OutOfMemory, Unsupported }!u64 {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend)) {
         return error.Unsupported;
     }
     const bk = allocBackendKey(ctx, name) orelse return error.OutOfMemory;

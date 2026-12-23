@@ -139,8 +139,11 @@ pub fn installLocalF64(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEng
 fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
     ensureInitialized(alloc);
     if (comptime backend.isJscApiBackend(backend.active_backend)) return jscInstall(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
-    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
-        if (callback) |cb| return spikeInstall(alloc, id, ctx, name, cb, user_data, finalize);
+    if (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+        return spikeInstallEx(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
+    }
+    if (comptime backend.isSpikeBackend(backend.active_backend)) {
+        if (callback) |cb| return spikeInstallEx(alloc, id, ctx, name, cb, null, null, user_data, finalize);
         return .out_of_memory;
     }
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
@@ -296,23 +299,66 @@ fn spikeThrowValue(ctx: backend.ActiveEngine.Context, exception: backend.ActiveE
     return null;
 }
 
-fn spikeInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
+fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
     const name_z = alloc.dupeSentinel(u8, name, 0) catch return .out_of_memory;
     const binding = alloc.create(Binding) catch {
         alloc.free(name_z);
         return .out_of_memory;
     };
-    binding.* = .{ .instance_id = id, .allocator = alloc, .shard = api_value.shardForInstance(id), .callback = callback, .user_data = user_data, .finalize = finalize, .name = name_z };
+    binding.* = .{
+        .instance_id = id,
+        .allocator = alloc,
+        .shard = api_value.shardForInstance(id),
+        .inst = instance_map.getInstance(id),
+        .thread_state = engine_thread.threadStateForFastPath(id),
+        .callback = callback,
+        .local_callback = local_callback,
+        .f64_callback = f64_callback,
+        .user_data = user_data,
+        .finalize = finalize,
+        .name = name_z,
+        .vm_ctx = ctx,
+    };
     const slot = addBinding(binding) orelse {
         alloc.free(name_z);
         alloc.destroy(binding);
         return .out_of_memory;
     };
+    binding.slot_id = slot;
     // Pack slot+1 so slot 0 is not a null user_data.
     const slot_ud: ?*anyopaque = @ptrFromInt(slot + 1);
-    const function = backend.ActiveEngine.makeNativeFunction(ctx, name, &spikeTrampoline, slot_ud) orelse {
+    const function = if (f64_callback) |f64_cb| blk: {
+        if (comptime backend.isV8Backend(backend.active_backend)) {
+            break :blk @import("../backend/v8/c_api.zig").v8_make_f64_function_ex(ctx, name_z.ptr, f64_cb, &spikeF64AbortCheck, slot_ud, user_data, null) orelse {
+                kill(slot);
+                return .out_of_memory;
+            };
+        }
+        if (comptime backend.isJsvmBackend(backend.active_backend)) {
+            break :blk @import("../backend/jsvm/c_api.zig").jsvm_make_f64_function_ex(ctx, name_z.ptr, f64_cb, &spikeF64AbortCheck, slot_ud, user_data, null) orelse {
+                kill(slot);
+                return .out_of_memory;
+            };
+        }
         kill(slot);
         return .out_of_memory;
+    } else if (local_callback != null and (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))) blk: {
+        if (comptime backend.isV8Backend(backend.active_backend)) {
+            break :blk @import("../backend/v8/c_api.zig").v8_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
+                kill(slot);
+                return .out_of_memory;
+            };
+        }
+        break :blk @import("../backend/jsvm/c_api.zig").jsvm_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
+            kill(slot);
+            return .out_of_memory;
+        };
+    } else blk: {
+        const tramp = if (local_callback != null) &spikeLocalTrampoline else &spikeTrampoline;
+        break :blk backend.ActiveEngine.makeNativeFunction(ctx, name, tramp, slot_ud) orelse {
+            kill(slot);
+            return .out_of_memory;
+        };
     };
     binding.function_key = @intFromPtr(function);
     const global = backend.ActiveEngine.getGlobalObject(ctx);
@@ -344,10 +390,18 @@ fn spikeInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Con
             return .out_of_memory;
         },
     }
-    const published = backend.ActiveEngine.getPropertyVal(ctx, global, name_z.ptr) orelse {
-        backend.ActiveEngine.freeValue(ctx, returned);
-        kill(slot);
-        return .out_of_memory;
+    const published = switch (api_backend.get(ctx, global, name_z)) {
+        .ok => |v| v,
+        .exception => |exception| {
+            backend.ActiveEngine.freeValue(ctx, returned);
+            kill(slot);
+            return .{ .exception = exception };
+        },
+        .out_of_memory => {
+            backend.ActiveEngine.freeValue(ctx, returned);
+            kill(slot);
+            return .out_of_memory;
+        },
     };
     defer backend.ActiveEngine.freeValue(ctx, published);
     if (!backend.ActiveEngine.sameValue(ctx, published, returned)) {
@@ -409,6 +463,43 @@ fn spikeTrampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEn
     }
     // destroy-during-trap returns INVALID_ARGUMENT with empty outs — surface as a throw; caller APIs see a dead instance.
     return spikeThrow(ctx, "native callback returned invalid status");
+}
+
+fn spikeF64AbortCheck(slot_ud: ?*anyopaque) callconv(.c) ?[*:0]const u8 {
+    const slot_addr = @intFromPtr(slot_ud orelse return "native binding is gone");
+    if (slot_addr == 0) return "native binding is gone";
+    const binding = lookupQjsBindingPtr(slot_addr - 1) orelse return "native binding is gone";
+    return bindingAbortCheck(binding);
+}
+
+fn spikeLocalTrampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEngine.Value, args: ?[*]const backend.ActiveEngine.Value, argc: usize, user_data: ?*anyopaque) callconv(.c) backend.ActiveEngine.Value {
+    const slot_addr = @intFromPtr(user_data orelse return spikeThrow(ctx, "native binding is gone"));
+    if (slot_addr == 0) return spikeThrow(ctx, "native binding is gone");
+    const slot = slot_addr - 1;
+    const binding = lookupQjsBindingPtr(slot) orelse return spikeThrow(ctx, "native binding is gone");
+    const local_cb = binding.local_callback orelse return spikeThrow(ctx, "native binding is gone");
+    const arg_slice: []const backend.ActiveEngine.Value = if (argc == 0 or args == null) &[_]backend.ActiveEngine.Value{} else args.?[0..argc];
+    return switch (local_scope.runLocalCallbackBound(ctx, binding.instance_id, binding.allocator, binding.shard, binding.inst, binding.thread_state, local_cb, binding.user_data, this_val, arg_slice)) {
+        .ok => |val| val,
+        .exception => |exc| spikeThrowValue(ctx, exc),
+        .error_message => |msg| spikeThrow(ctx, msg),
+    };
+}
+
+fn spikeBridgeLocalTrampoline(
+    ctx: backend.ActiveEngine.Context,
+    this_val: *const local_scope.BridgeLocalValC,
+    args: ?[*]const local_scope.BridgeLocalValC,
+    argc: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) local_scope.BridgeLocalValC {
+    const slot_addr = @intFromPtr(user_data orelse return .{ .status = 3 });
+    if (slot_addr == 0) return .{ .status = 3 };
+    const slot = slot_addr - 1;
+    const binding = copy(slot) orelse return .{ .status = 3 };
+    const local_cb = binding.local_callback orelse return .{ .status = 3 };
+    const arg_slice: []const local_scope.BridgeLocalValC = if (argc == 0 or args == null) &.{} else args.?[0..argc];
+    return local_scope.runBridgeLocalCallbackBound(ctx, binding.instance_id, binding.allocator, binding.shard, binding.inst, binding.thread_state, local_cb, binding.user_data, this_val.*, arg_slice);
 }
 
 fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {

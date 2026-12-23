@@ -110,7 +110,8 @@ fn bridgeNewArrayBufferFromBytes(
         if (val == null) return null;
         return val;
     }
-    return ActiveEngine.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
+    const val = ActiveEngine.newArrayBufferNoCopyVal(ctx, bytes[0..len], null, null);
+    return if (val == null) null else val;
 }
 
 /// Same as `newArrayBufferFromBytes` but returns a `Uint8Array` view over the underlying buffer. Convenience wrapper when the JS consumer wants typed access. Semantics and ownership match `newArrayBufferFromBytes`.
@@ -149,7 +150,8 @@ pub fn newUint8ArrayFromBytes(
             const ab = bridgeNewArrayBufferFromBytes(ctx, bytes, len, finalizer, user_data) orelse return null;
             defer ActiveEngine.freeValue(ctx, ab);
             // kind 1 = Uint8Array; length is element count
-            return ActiveEngine.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
+            const ta = ActiveEngine.newTypedArrayFromBufferVal(ctx, ab, 1, 0, len);
+            return if (ta == null) null else ta;
         },
     }
 }

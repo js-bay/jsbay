@@ -167,7 +167,9 @@ pub fn toJsonIntoCachedWithHint(
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => qjsToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
         .jsc => jscToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
-        .escargot, .hermes, .jsvm, .v8 => .invalid_argument,
+        .jsvm => spikeToJsonInto(cache_allocator, ctx, value, .jsvm, dst, capacity, out_len, out_cached),
+        .v8 => spikeToJsonInto(cache_allocator, ctx, value, .v8, dst, capacity, out_len, out_cached),
+        .escargot, .hermes => .invalid_argument,
     };
 }
 
@@ -274,7 +276,9 @@ pub fn deleteKey(ctx: ActiveEngine.Context, object: ActiveEngine.Value, backend_
             const args = [_]m.jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), object), key_val };
             break :blk jscBoolResult(ctx, jscCallIntrinsic(ctx, intrinsics.delete, &args));
         },
-        .escargot, .hermes, .jsvm, .v8 => .invalid_argument,
+        .jsvm => jsvmBoolOp(@import("../backend/jsvm/c_api.zig").jsvm_delete_key_result(ctx, object, backend_key.ptr)),
+        .v8 => v8BoolOp(@import("../backend/v8/c_api.zig").v8_delete_key_result(ctx, object, backend_key.ptr)),
+        .escargot, .hermes => .out_of_memory,
     };
 }
 
@@ -305,12 +309,12 @@ pub fn typeError(ctx: ActiveEngine.Context, message: [:0]const u8) Result {
             .exception => |e| .{ .exception = e },
             .out_of_memory => .out_of_memory,
         },
-        .jsvm => switch (jsvmNewError(ctx, message[0..message.len])) {
+        .jsvm => switch (jsvmNewError(ctx, 1, message[0..message.len])) {
             .ok => |v| .{ .exception = v },
             .exception => |e| .{ .exception = e },
             .out_of_memory => .out_of_memory,
         },
-        .v8 => switch (v8NewError(ctx, message[0..message.len])) {
+        .v8 => switch (v8NewError(ctx, 1, message[0..message.len])) {
             .ok => |v| .{ .exception = v },
             .exception => |e| .{ .exception = e },
             .out_of_memory => .out_of_memory,
@@ -359,8 +363,8 @@ pub fn newError(ctx: ActiveEngine.Context, message: []const u8) Result {
         .jsc => jscNewError(ctx, message),
         .escargot => escargotNewError(ctx, message),
         .hermes => hermesNewError(ctx, message),
-        .jsvm => jsvmNewError(ctx, message),
-        .v8 => v8NewError(ctx, message),
+        .jsvm => jsvmNewError(ctx, 0, message),
+        .v8 => v8NewError(ctx, 0, message),
     };
 }
 
@@ -455,6 +459,16 @@ pub fn newAsciiString(ctx: ActiveEngine.Context, input: []const u8) Result {
         const c = backend.ActiveEngineModule.c_api;
         const v = c.jsbay_qjs_new_ascii_string(ctx, input.ptr, input.len);
         return qjsConstructorResult(ctx, v);
+    }
+    if (comptime backend.isV8Backend(backend.active_backend)) {
+        const c = @import("../backend/v8/c_api.zig");
+        const v = c.v8_new_ascii_string(ctx, input.ptr, input.len);
+        return if (v == null) .out_of_memory else .{ .ok = v };
+    }
+    if (comptime backend.isJsvmBackend(backend.active_backend)) {
+        const c = @import("../backend/jsvm/c_api.zig");
+        const v = c.jsvm_new_ascii_string(ctx, input.ptr, input.len);
+        return if (v == null) .out_of_memory else .{ .ok = v };
     }
     return newString(ctx, input);
 }
@@ -1563,6 +1577,54 @@ fn spikeToUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, comptime
     }
 }
 
+fn spikeToJsonInto(
+    cache_allocator: ?std.mem.Allocator,
+    ctx: ActiveEngine.Context,
+    value: ActiveEngine.Value,
+    comptime which: enum { jsvm, v8 },
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_cached: *?[]u8,
+) BytesIntoResult {
+    const op = switch (which) {
+        .jsvm => jsvmOp(@import("../backend/jsvm/c_api.zig").jsvm_json_stringify_result(ctx, value)),
+        .v8 => v8Op(@import("../backend/v8/c_api.zig").v8_json_stringify_result(ctx, value)),
+    };
+    const json_val = switch (op) {
+        .exception => |exception| return .{ .exception = exception },
+        .out_of_memory => return .out_of_memory,
+        .ok => |val| val,
+    };
+    defer ActiveEngine.freeValue(ctx, json_val);
+    if (ActiveEngine.isUndefined(ctx, json_val)) return .invalid_argument;
+    const rc = switch (which) {
+        .jsvm => @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
+        .v8 => @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
+    };
+    if (rc == 0) return .ok;
+    if (rc == 2) {
+        if (cache_allocator) |alloc| {
+            if (out_len.* > 0) {
+                if (alloc.alloc(u8, out_len.*)) |buf| {
+                    var retry_len: usize = 0;
+                    const retry_rc = switch (which) {
+                        .jsvm => @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
+                        .v8 => @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
+                    };
+                    if (retry_rc == 0 and retry_len == buf.len) {
+                        out_cached.* = buf;
+                    } else {
+                        alloc.free(buf);
+                    }
+                } else |_| {}
+            }
+        }
+        return .buffer_too_small;
+    }
+    return if (rc == 6) .out_of_memory else .invalid_argument;
+}
+
 fn spikeToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value, comptime which: enum { escargot, hermes, jsvm, v8 }) BytesResult {
     const op = switch (which) {
         .escargot => escargotOp(@import("../backend/escargot/c_api.zig").escargot_json_stringify_result(ctx, value)),
@@ -1614,10 +1676,10 @@ fn jsvmCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value:
     const c = @import("../backend/jsvm/c_api.zig");
     return jsvmOp(c.jsvm_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
 }
-fn jsvmNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
+fn jsvmNewError(ctx: ActiveEngine.Context, kind: c_int, message: []const u8) Result {
     const c = @import("../backend/jsvm/c_api.zig");
     const ptr: [*]const u8 = if (message.len > 0) message.ptr else @as([*]const u8, @ptrCast(""));
-    const v = c.jsvm_new_error(ctx, 0, ptr, message.len);
+    const v = c.jsvm_new_error(ctx, kind, ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
 fn jsvmOp(result: @import("../backend/jsvm/c_api.zig").OpResultC) Result {
@@ -1654,9 +1716,10 @@ fn v8Call(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: A
     const c = @import("../backend/v8/c_api.zig");
     return v8Op(c.v8_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
 }
-fn v8NewError(ctx: ActiveEngine.Context, message: []const u8) Result {
+fn v8NewError(ctx: ActiveEngine.Context, kind: c_int, message: []const u8) Result {
     const c = @import("../backend/v8/c_api.zig");
-    const v = c.v8_new_error(ctx, 0, message.ptr, message.len);
+    const ptr: [*]const u8 = if (message.len > 0) message.ptr else @as([*]const u8, @ptrCast(""));
+    const v = c.v8_new_error(ctx, kind, ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
 fn v8Op(result: @import("../backend/v8/c_api.zig").OpResult) Result {

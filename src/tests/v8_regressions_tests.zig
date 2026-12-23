@@ -1179,7 +1179,7 @@ test "v8 regression: inspector outbound queue enforces total byte cap across ses
     var probe = OutProbe{};
     const insp = v8c.v8_inspector_start(ctx, id, OutProbe.emit, OutProbe.close, OutProbe.enqueue, &probe, OutProbe.parse, 160, 80) orelse return error.InspectorStartFailed;
     defer v8c.v8_inspector_stop(insp);
-    v8c.jsbay_v8_inspector_set_delivery_observer(insp, true);
+    v8c.v8_inspector_set_delivery_observer(insp, true);
 
     try testing.expect(v8c.v8_inspector_session_open(insp, 1));
     try testing.expect(v8c.v8_inspector_session_open(insp, 2));
@@ -1207,7 +1207,7 @@ test "v8 regression: inspector outbound queue enforces total byte cap across ses
     try testing.expect(probe.closed.load(.seq_cst));
     try testing.expectEqual(@as(u64, 2), probe.closed_sid.load(.seq_cst));
 
-    v8c.jsbay_v8_inspector_delivery_complete(insp, 1, held_token);
+    v8c.v8_inspector_delivery_complete(insp, 1, held_token);
     probe.closed.store(false, .seq_cst);
     try testing.expect(v8c.v8_inspector_message(insp, 3, req.ptr, req.len));
     probe.drain();

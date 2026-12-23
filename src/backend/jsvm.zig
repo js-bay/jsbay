@@ -24,6 +24,7 @@ pub const JsvmBackend = struct {
     pub const heapStats = lifecycle.heapStats;
     pub const eval = lifecycle.eval;
     pub const evalDiscardingResult = lifecycle.evalDiscardingResult;
+    pub const hasPendingCheckpointWork = lifecycle.hasPendingCheckpointWork;
     pub const processPendingJobs = lifecycle.processPendingJobs;
 
     pub fn setContextOpaque(ctx: Context, ptr: ?*anyopaque) void {
@@ -222,12 +223,14 @@ pub const JsvmBackend = struct {
 
     pub fn mapSize(ctx: Context, v: Value) ?usize {
         if (!isMap(ctx, v)) return null;
-        return c_api.jsvm_map_size(ctx, v);
+        const sz = c_api.jsvm_map_size(ctx, v);
+        return if (sz == std.math.maxInt(usize)) null else sz;
     }
 
     pub fn setSize(ctx: Context, v: Value) ?usize {
         if (!isSet(ctx, v)) return null;
-        return c_api.jsvm_set_size(ctx, v);
+        const sz = c_api.jsvm_set_size(ctx, v);
+        return if (sz == std.math.maxInt(usize)) null else sz;
     }
 
     pub fn newMap(ctx: Context) Value {

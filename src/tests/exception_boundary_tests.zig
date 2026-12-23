@@ -64,6 +64,15 @@ fn installThrower(id: i32) void {
         const func = common.makeFunction(@ptrCast(ctx), "__throwUtf8", &cb);
         if (func != null) jsc_mod.jsc.JSValueProtect(@ptrCast(ctx), func);
         ActiveEngine.setPropertyStr(ctx, global, "__throwUtf8", func);
+    } else if (comptime backend.isJsvmBackend(backend.active_backend)) {
+        const cb = struct {
+            fn call(cb_id: i32, _: value.NativeArgs) value.NativeResult {
+                _ = errors.throwError(cb_id, .generic, boundary_message);
+                return .undefined_val;
+            }
+        }.call;
+        value.registerFunction(id, null, "__throwUtf8", &cb);
+        _ = .{ ctx, global };
     } else {
         // Escargot/Hermes: native callback trampoline not wired; leave global unset.
         _ = .{ ctx, global };

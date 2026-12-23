@@ -154,7 +154,7 @@ test "Buffers: getBufferView reads our own ArrayBuffer" {
         fn run(id: i32) !void {
             const ctx = engine.getContext(id) orelse return error.NoContext;
 
-            var data: [4]u8 = .{ 0xAA, 0xBB, 0xCC, 0xDD };
+            var data: [4]u8 align(8) = .{ 0xAA, 0xBB, 0xCC, 0xDD };
             const ab = buffers.newArrayBufferFromBytes(id, &data, data.len, null, null) orelse
                 return error.NewAbFailed;
             defer ActiveEngine.freeValue(ctx, ab);
@@ -339,7 +339,7 @@ test "Buffers: newUint8ArrayFromBytes shares memory with the host in both direct
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             const ctx = engine.getContext(id) orelse return error.NoContext;
-            var data: [4]u8 = .{ 10, 20, 30, 40 };
+            var data: [4]u8 align(8) = .{ 10, 20, 30, 40 };
             const u8a = buffers.newUint8ArrayFromBytes(id, &data, data.len, null, null) orelse return error.NewU8aFailed;
             defer ActiveEngine.freeValue(ctx, u8a);
             const global = ActiveEngine.getGlobalObject(ctx);

@@ -4,6 +4,7 @@ const std = @import("std");
 const backend = @import("../backend.zig");
 const c_api = @import("../c_api.zig");
 const local_scope = @import("../abi/local_scope.zig");
+const runtime_control = @import("../runtime/runtime_control.zig");
 const helpers = @import("test_helpers.zig");
 
 const API_OK: c_int = 0;
@@ -222,6 +223,7 @@ test "c_api: local_record_call_f64, local_record_call_many_f64, and call_many_f6
 }
 
 test "c_api: local_record_call_many_f64 aborts between field setters on interrupt" {
+    if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);

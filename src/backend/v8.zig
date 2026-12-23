@@ -21,6 +21,7 @@ pub const V8Backend = struct {
     pub const runGc = lifecycle.runGc;
     pub const eval = lifecycle.eval;
     pub const evalDiscardingResult = lifecycle.evalDiscardingResult;
+    pub const hasPendingCheckpointWork = lifecycle.hasPendingCheckpointWork;
     pub const processPendingJobs = lifecycle.processPendingJobs;
 
     pub fn setContextOpaque(ctx: Context, ptr: ?*anyopaque) void {

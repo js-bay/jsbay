@@ -444,7 +444,7 @@ jsbay_status_t jsbay_local_new_json(jsbay_scope_t scope, jsbay_utf8_t input, jsb
 /* Stringify value to JSON UTF-8 directly into caller storage. Sets *out_len to required bytes; returns JSBAY_INVALID_ARGUMENT without writing dst when unrepresentable (undefined/function/symbol) or when dst is NULL or capacity is too small. */
 jsbay_status_t jsbay_local_to_json_into(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst, size_t capacity, size_t *out_len, jsbay_local_t *out_exception);
 jsbay_status_t jsbay_local_new_array_buffer(jsbay_scope_t scope, const uint8_t *data, size_t len, jsbay_local_t *out_value);
-/* Wrap caller-owned bytes as a scoped ArrayBuffer without copying. When len == 0 or creation fails before VM ownership transfers, deallocator (if non-NULL) runs exactly once before returning. */
+/* Wrap caller-owned bytes as a scoped ArrayBuffer without copying. Backends that forbid copy fallbacks (such as OpenHarmony JSVM) require 8-byte aligned external backing pointers and fail transfer otherwise. When len == 0 or creation fails before VM ownership transfers, deallocator (if non-NULL) runs exactly once before returning. */
 jsbay_status_t jsbay_local_new_array_buffer_no_copy(jsbay_scope_t scope, void *bytes, size_t len, jsbay_bytes_deallocator_t deallocator, void *user_data, jsbay_local_t *out_value);
 /* Copy visible bytes of an ArrayBuffer, TypedArray, or DataView into caller storage. Sets *out_len to byte length; if dst is NULL or capacity is too small, returns JSBAY_INVALID_ARGUMENT without writing dst. */
 jsbay_status_t jsbay_local_copy_buffer_into(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst, size_t capacity, size_t *out_len, jsbay_local_t *out_exception);

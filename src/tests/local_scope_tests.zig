@@ -7,6 +7,7 @@ const engine_thread = @import("../runtime/engine_thread.zig");
 const hyper_value = @import("hyper_value");
 const io = @import("../platform/io.zig");
 const local_scope = @import("../abi/local_scope.zig");
+const runtime_control = @import("../runtime/runtime_control.zig");
 const helpers = @import("test_helpers.zig");
 
 const API_OK: c_int = 0;
@@ -822,7 +823,7 @@ const ReclaimRewindProbe = struct {
             self.failed = true;
             return API_INVALID_ARGUMENT;
         }
-        var backing: [16]u8 = @splat(1);
+        var backing: [16]u8 align(8) = @splat(1);
         var ab_loc: u64 = 0;
         if (c_api.jsbay_local_new_array_buffer_no_copy(scope, &backing, backing.len, deallocate, self, &ab_loc) != API_OK) {
             self.failed = true;
@@ -1374,6 +1375,7 @@ const TurnInterruptProbe = struct {
 };
 
 test "c_api: with_turn breaks infinite JS loop on cross-thread interrupt and recovers cleanly after clear" {
+    if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
@@ -1655,7 +1657,7 @@ const LocalBufferProbe = struct {
 
     var dealloc_count: usize = 0;
     var last_dealloc_len: usize = 0;
-    var backing_bytes = [_]u8{ 10, 20, 30, 40 };
+    var backing_bytes: [4]u8 align(8) = .{ 10, 20, 30, 40 };
 
     fn dealloc(ud: ?*anyopaque, _: ?*anyopaque, len: usize) callconv(.c) void {
         _ = ud;
