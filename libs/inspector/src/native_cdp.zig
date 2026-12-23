@@ -134,7 +134,7 @@ pub fn Module(comptime Host: type) type {
             if (comptime !enabled) return;
             if (state.native_debugger) |native| {
                 if (comptime is_v8) {
-                    api.jsbay_v8_inspector_set_delivery_observer(@ptrCast(native), observed);
+                    api.v8_inspector_set_delivery_observer(@ptrCast(native), observed);
                 } else {
                     api.jsbay_hermes_inspector_set_delivery_observer(@ptrCast(native), observed);
                 }
@@ -162,7 +162,7 @@ pub fn Module(comptime Host: type) type {
             if (comptime !enabled) return;
             if (state.native_debugger) |native| {
                 if (comptime is_v8) {
-                    api.jsbay_v8_inspector_delivery_complete(@ptrCast(native), session_id, token);
+                    api.v8_inspector_delivery_complete(@ptrCast(native), session_id, token);
                 } else {
                     api.jsbay_hermes_inspector_delivery_complete(@ptrCast(native), session_id, token);
                 }

@@ -786,6 +786,9 @@ pub fn build(b: *std.Build) void {
         bench_module.linkFramework("JavaScriptCore", .{});
         bench_module.linkFramework("Foundation", .{});
     }
+    if (backend == .v8) {
+        linkV8Libraries(b, bench_module, v8_cfg);
+    }
 
     const bench_exe = b.addExecutable(.{
         .name = b.fmt("bench-{s}", .{@tagName(backend)}),

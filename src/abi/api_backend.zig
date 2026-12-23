@@ -465,6 +465,11 @@ pub fn newAsciiString(ctx: ActiveEngine.Context, input: []const u8) Result {
         const v = c.v8_new_ascii_string(ctx, input.ptr, input.len);
         return if (v == null) .out_of_memory else .{ .ok = v };
     }
+    if (comptime backend.isJsvmBackend(backend.active_backend)) {
+        const c = @import("../backend/jsvm/c_api.zig");
+        const v = c.jsvm_new_ascii_string(ctx, input.ptr, input.len);
+        return if (v == null) .out_of_memory else .{ .ok = v };
+    }
     return newString(ctx, input);
 }
 

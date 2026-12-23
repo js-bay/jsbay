@@ -163,13 +163,26 @@ typedef struct {
     JsvmValue exception;
 } JsvmF64CallResult;
 
+typedef struct {
+    uint64_t payload;
+    uint8_t status;
+    uint8_t kind;
+    uint8_t type_kind;
+    uint8_t reserved;
+    uint32_t reserved2;
+} JsvmLocalValueC;
+
+typedef JsvmLocalValueC (*JsvmLocalHostFn)(JsvmContext *ctx, const JsvmLocalValueC *this_val, const JsvmLocalValueC *args, size_t argc, void *user_data);
+
 JsvmValue jsvm_make_function_ex(JsvmContext *ctx, const char *name, JsvmNativeFn fn_ptr, void *user_data, JsvmNativeDataFree free_ud);
 JsvmValue jsvm_make_f64_function_ex(JsvmContext *ctx, const char *name, JsvmF64HostFn f64_fn, JsvmAbortMsgFn abort_fn, void *abort_ctx, void *user_data, JsvmNativeDataFree free_ud);
+JsvmValue jsvm_make_local_function_ex(JsvmContext *ctx, const char *name, JsvmLocalHostFn local_fn, void *user_data, JsvmNativeDataFree free_ud);
 void jsvm_throw(JsvmContext *ctx, const char *message);
 bool jsvm_take_throw_value(JsvmContext *ctx, JsvmValue exception);
 void jsvm_throw_static(JsvmContext *ctx, const char *message);
 
 int jsvm_turn_run(JsvmContext *ctx, JsvmTurnCallbackFn cb, void *user_data);
+JsvmValue jsvm_new_ascii_string(JsvmContext *ctx, const char *ascii, size_t len);
 int jsvm_string_copy_utf8_into(JsvmContext *ctx, JsvmValue v, uint8_t *dst, size_t capacity, size_t *out_len);
 
 void *jsvm_key_create(JsvmContext *ctx, const char *utf8, size_t len);
@@ -180,6 +193,13 @@ JsvmBoolOpResult jsvm_has_key_result(JsvmContext *ctx, JsvmValue obj, void *key)
 JsvmBoolOpResult jsvm_delete_key_result(JsvmContext *ctx, JsvmValue obj, void *key);
 JsvmOpResult jsvm_get_index_result(JsvmContext *ctx, JsvmValue obj, uint32_t index);
 JsvmOpResult jsvm_set_index_result(JsvmContext *ctx, JsvmValue obj, uint32_t index, JsvmValue val);
+JsvmLocalValueC jsvm_get_key_local(JsvmContext *ctx, JsvmLocalValueC obj, void *key);
+JsvmLocalValueC jsvm_set_key_local(JsvmContext *ctx, JsvmLocalValueC obj, void *key, JsvmLocalValueC val);
+JsvmBoolOpResult jsvm_has_key_local(JsvmContext *ctx, JsvmLocalValueC obj, void *key);
+JsvmLocalValueC jsvm_get_index_local(JsvmContext *ctx, JsvmLocalValueC obj, uint32_t index);
+JsvmLocalValueC jsvm_set_index_local(JsvmContext *ctx, JsvmLocalValueC obj, uint32_t index, JsvmLocalValueC val);
+JsvmLocalValueC jsvm_call_local(JsvmContext *ctx, JsvmValue fn_val, JsvmLocalValueC this_val, const JsvmLocalValueC *args, size_t argc);
+JsvmLocalValueC jsvm_construct_local(JsvmContext *ctx, JsvmValue ctor, const JsvmLocalValueC *args, size_t argc);
 JsvmF64CallResult jsvm_call_f64_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, const double *args_f64, size_t argc, bool extract_result);
 JsvmF64CallResult jsvm_record_call_f64_result(JsvmContext *ctx, JsvmValue fn_val, JsvmValue this_val, void *const *keys, const double *values_f64, size_t field_count, JsvmAbortBoolFn abort_fn, void *abort_ctx, bool extract_result);
 

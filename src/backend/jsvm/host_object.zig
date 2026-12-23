@@ -164,7 +164,7 @@ fn nativeSet(ctx: ?*c_api.Context, _: value_mod.Value, args: ?[*]const value_mod
 
 fn nativeKeys(ctx: ?*c_api.Context, _: value_mod.Value, _: ?[*]const value_mod.Value, _: usize, ud: ?*anyopaque) callconv(.c) value_mod.Value {
     const c = ctx orelse return null;
-    const box: *Box = @ptrCast(@alignCast(ud orelse return value_mod.newArray(c, 0)));
+    const box: *Box = @ptrCast(@alignCast(ud orelse return value_mod.newArray(c, 0) orelse value_mod.undefinedValue()));
     var list: []const []const u8 = &.{};
     if (box.names_fn) |f| f(box.instance_id, box.user_data, &list);
 

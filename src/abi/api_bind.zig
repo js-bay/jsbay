@@ -342,6 +342,17 @@ fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.C
         }
         kill(slot);
         return .out_of_memory;
+    } else if (local_callback != null and (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))) blk: {
+        if (comptime backend.isV8Backend(backend.active_backend)) {
+            break :blk @import("../backend/v8/c_api.zig").v8_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
+                kill(slot);
+                return .out_of_memory;
+            };
+        }
+        break :blk @import("../backend/jsvm/c_api.zig").jsvm_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
+            kill(slot);
+            return .out_of_memory;
+        };
     } else blk: {
         const tramp = if (local_callback != null) &spikeLocalTrampoline else &spikeTrampoline;
         break :blk backend.ActiveEngine.makeNativeFunction(ctx, name, tramp, slot_ud) orelse {
@@ -473,6 +484,22 @@ fn spikeLocalTrampoline(ctx: backend.ActiveEngine.Context, this_val: backend.Act
         .exception => |exc| spikeThrowValue(ctx, exc),
         .error_message => |msg| spikeThrow(ctx, msg),
     };
+}
+
+fn spikeBridgeLocalTrampoline(
+    ctx: backend.ActiveEngine.Context,
+    this_val: *const local_scope.BridgeLocalValC,
+    args: ?[*]const local_scope.BridgeLocalValC,
+    argc: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) local_scope.BridgeLocalValC {
+    const slot_addr = @intFromPtr(user_data orelse return .{ .status = 3 });
+    if (slot_addr == 0) return .{ .status = 3 };
+    const slot = slot_addr - 1;
+    const binding = copy(slot) orelse return .{ .status = 3 };
+    const local_cb = binding.local_callback orelse return .{ .status = 3 };
+    const arg_slice: []const local_scope.BridgeLocalValC = if (argc == 0 or args == null) &.{} else args.?[0..argc];
+    return local_scope.runBridgeLocalCallbackBound(ctx, binding.instance_id, binding.allocator, binding.shard, binding.inst, binding.thread_state, local_cb, binding.user_data, this_val.*, arg_slice);
 }
 
 fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {

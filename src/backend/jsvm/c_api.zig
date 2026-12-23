@@ -44,6 +44,17 @@ pub const F64CallResultC = extern struct {
     value: f64,
     exception: Value,
 };
+
+pub const LocalValueC = extern struct {
+    payload: u64 = 0,
+    status: u8 = 0,
+    kind: u8 = 0,
+    type_kind: u8 = 0,
+    reserved: u8 = 0,
+    reserved2: u32 = 0,
+};
+
+pub const LocalHostFn = *const fn (ctx: ?*Context, this_val: *const LocalValueC, args: ?[*]const LocalValueC, argc: usize, user_data: ?*anyopaque) callconv(.c) LocalValueC;
 pub const BufferDeleter = *const fn (user_data: ?*anyopaque) callconv(.c) void;
 pub const FinalizeFn = *const fn (user_data: ?*anyopaque) callconv(.c) void;
 pub const MapForEachFn = *const fn (ctx: ?*Context, cb_ctx: ?*anyopaque, key: Value, val: Value) callconv(.c) bool;
@@ -158,11 +169,13 @@ pub extern fn jsvm_object_identity(ctx: ?*Context, v: Value) u64;
 
 pub extern fn jsvm_make_function_ex(ctx: ?*Context, name: [*:0]const u8, fn_ptr: NativeFn, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
 pub extern fn jsvm_make_f64_function_ex(ctx: ?*Context, name: [*:0]const u8, f64_fn: F64HostFn, abort_fn: ?AbortMsgFn, abort_ctx: ?*anyopaque, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
+pub extern fn jsvm_make_local_function_ex(ctx: ?*Context, name: [*:0]const u8, local_fn: LocalHostFn, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
 pub extern fn jsvm_throw(ctx: ?*Context, message: [*:0]const u8) void;
 pub extern fn jsvm_take_throw_value(ctx: ?*Context, exception: Value) bool;
 pub extern fn jsvm_throw_static(ctx: ?*Context, message: [*:0]const u8) void;
 
 pub extern fn jsvm_turn_run(ctx: ?*Context, cb: TurnCallbackFn, user_data: ?*anyopaque) c_int;
+pub extern fn jsvm_new_ascii_string(ctx: ?*Context, ascii: [*]const u8, len: usize) Value;
 pub extern fn jsvm_string_copy_utf8_into(ctx: ?*Context, v: Value, dst: ?[*]u8, capacity: usize, out_len: *usize) c_int;
 
 pub extern fn jsvm_key_create(ctx: ?*Context, utf8: [*]const u8, len: usize) ?*anyopaque;
@@ -173,6 +186,13 @@ pub extern fn jsvm_has_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque) 
 pub extern fn jsvm_delete_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque) BoolOpResultC;
 pub extern fn jsvm_get_index_result(ctx: ?*Context, obj: Value, index: u32) OpResultC;
 pub extern fn jsvm_set_index_result(ctx: ?*Context, obj: Value, index: u32, val: Value) OpResultC;
+pub extern fn jsvm_get_key_local(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque) LocalValueC;
+pub extern fn jsvm_set_key_local(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque, val: LocalValueC) LocalValueC;
+pub extern fn jsvm_has_key_local(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque) BoolOpResultC;
+pub extern fn jsvm_get_index_local(ctx: ?*Context, obj: LocalValueC, index: u32) LocalValueC;
+pub extern fn jsvm_set_index_local(ctx: ?*Context, obj: LocalValueC, index: u32, val: LocalValueC) LocalValueC;
+pub extern fn jsvm_call_local(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*]const LocalValueC, argc: usize) LocalValueC;
+pub extern fn jsvm_construct_local(ctx: ?*Context, ctor: Value, args: ?[*]const LocalValueC, argc: usize) LocalValueC;
 pub extern fn jsvm_call_f64_result(ctx: ?*Context, fn_val: Value, this_val: Value, args_f64: ?[*]const f64, argc: usize, extract_result: bool) F64CallResultC;
 pub extern fn jsvm_record_call_f64_result(ctx: ?*Context, fn_val: Value, this_val: Value, keys: ?[*]const ?*anyopaque, values_f64: ?[*]const f64, field_count: usize, abort_fn: ?AbortBoolFn, abort_ctx: ?*anyopaque, extract_result: bool) F64CallResultC;
 

@@ -90,8 +90,8 @@ JsbayV8Inspector *v8_inspector_start(
 bool v8_inspector_session_open(JsbayV8Inspector *inspector, uint64_t session_id);
 bool v8_inspector_message(JsbayV8Inspector *inspector, uint64_t session_id, const char *json, size_t len);
 void v8_inspector_session_close(JsbayV8Inspector *inspector, uint64_t session_id);
-void jsbay_v8_inspector_delivery_complete(JsbayV8Inspector *inspector, uint64_t session_id, uint64_t delivery_token);
-void jsbay_v8_inspector_set_delivery_observer(JsbayV8Inspector *inspector, bool observed);
+void v8_inspector_delivery_complete(JsbayV8Inspector *inspector, uint64_t session_id, uint64_t delivery_token);
+void v8_inspector_set_delivery_observer(JsbayV8Inspector *inspector, bool observed);
 void v8_inspector_close_sessions(JsbayV8Inspector *inspector);
 void v8_inspector_stop(JsbayV8Inspector *inspector);
 void v8_inspector_console(JsbayV8Context *ctx, const V8Value *args, size_t argc, int level);
@@ -202,9 +202,22 @@ typedef const char *(*V8AbortMsgFn)(void *abort_ctx);
 typedef bool (*V8AbortBoolFn)(void *abort_ctx);
 typedef int (*V8TurnCallbackFn)(void *user_data);
 typedef void (*V8NativeDataFree)(JsbayV8Context *ctx, void *user_data);
+
+typedef struct {
+    uint64_t payload;
+    uint8_t status;
+    uint8_t kind;
+    uint8_t type_kind;
+    uint8_t reserved;
+    uint32_t reserved2;
+} V8LocalValueC;
+
+typedef V8LocalValueC (*V8LocalHostFn)(JsbayV8Context *ctx, const V8LocalValueC *this_val, const V8LocalValueC *args, size_t argc, void *user_data);
+
 V8Value v8_make_function(JsbayV8Context *ctx, const char *name, V8NativeFn fn, void *user_data);
 V8Value v8_make_function_ex(JsbayV8Context *ctx, const char *name, V8NativeFn fn, void *user_data, V8NativeDataFree free_ud);
 V8Value v8_make_f64_function_ex(JsbayV8Context *ctx, const char *name, V8F64HostFn f64_fn, V8AbortMsgFn abort_fn, void *abort_ctx, void *user_data, V8NativeDataFree free_ud);
+V8Value v8_make_local_function_ex(JsbayV8Context *ctx, const char *name, V8LocalHostFn local_fn, void *user_data, V8NativeDataFree free_ud);
 void v8_throw(JsbayV8Context *ctx, const char *message);
 bool v8_take_throw_value(JsbayV8Context *ctx, V8Value exception);
 void v8_throw_static(JsbayV8Context *ctx, const char *message);
@@ -222,6 +235,14 @@ V8BoolOpResult v8_has_key_result(JsbayV8Context *ctx, V8Value obj, void *key);
 V8BoolOpResult v8_delete_key_result(JsbayV8Context *ctx, V8Value obj, void *key);
 V8OpResult v8_get_index_result(JsbayV8Context *ctx, V8Value obj, uint32_t index);
 V8OpResult v8_set_index_result(JsbayV8Context *ctx, V8Value obj, uint32_t index, V8Value val);
+
+V8LocalValueC v8_get_key_local(JsbayV8Context *ctx, V8LocalValueC obj, void *key);
+V8LocalValueC v8_set_key_local(JsbayV8Context *ctx, V8LocalValueC obj, void *key, V8LocalValueC val);
+V8BoolOpResult v8_has_key_local(JsbayV8Context *ctx, V8LocalValueC obj, void *key);
+V8LocalValueC v8_get_index_local(JsbayV8Context *ctx, V8LocalValueC obj, uint32_t index);
+V8LocalValueC v8_set_index_local(JsbayV8Context *ctx, V8LocalValueC obj, uint32_t index, V8LocalValueC val);
+V8LocalValueC v8_call_local(JsbayV8Context *ctx, V8Value fn, V8LocalValueC this_val, const V8LocalValueC *args, size_t argc);
+V8LocalValueC v8_construct_local(JsbayV8Context *ctx, V8Value ctor, const V8LocalValueC *args, size_t argc);
 
 typedef struct {
     int status;

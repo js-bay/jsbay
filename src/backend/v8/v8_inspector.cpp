@@ -984,7 +984,7 @@ extern "C" void v8_inspector_stop(JsbayV8Inspector *insp) {
     delete insp;
 }
 
-extern "C" void jsbay_v8_inspector_delivery_complete(JsbayV8Inspector *insp, uint64_t session_id, uint64_t delivery_token) {
+extern "C" void v8_inspector_delivery_complete(JsbayV8Inspector *insp, uint64_t session_id, uint64_t delivery_token) {
     if (!insp || delivery_token == 0) return;
     std::lock_guard<std::mutex> live_lock(g_live_mu);
     if (g_live_inspectors.count(insp) == 0) return;
@@ -997,7 +997,7 @@ extern "C" void jsbay_v8_inspector_delivery_complete(JsbayV8Inspector *insp, uin
     }
 }
 
-extern "C" void jsbay_v8_inspector_set_delivery_observer(JsbayV8Inspector *insp, bool observed) {
+extern "C" void v8_inspector_set_delivery_observer(JsbayV8Inspector *insp, bool observed) {
     if (!insp) return;
     insp->delivery_observed.store(observed);
 }

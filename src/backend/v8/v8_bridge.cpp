@@ -62,6 +62,7 @@ enum : uint32_t {
     kFlagBigInt = 1u << 6,
     kFlagLazyPrimitive = 1u << 7,
     kFlagBorrowedLocal = 1u << 8,
+    kFlagStackBorrowed = 1u << 9,
 };
 
 int kNullSentinelStorage = 0;
@@ -193,6 +194,7 @@ struct NativeFnBox {
     JsbayV8Context *ctx = nullptr;
     V8NativeFn fn = nullptr;
     V8F64HostFn f64_fn = nullptr;
+    V8LocalHostFn local_fn = nullptr;
     V8AbortMsgFn abort_fn = nullptr;
     void *abort_ctx = nullptr;
     void *user_data = nullptr;
@@ -580,6 +582,91 @@ v8::Local<v8::Value> toLocal(JsbayV8Context *c, V8Value v) {
     if ((box->flags & kFlagLazyPrimitive) != 0) return v8::Number::New(isolate, box->num_val);
     if (box->unlinked || box->global.IsEmpty()) return v8::Undefined(isolate);
     return box->global.Get(isolate);
+}
+
+inline v8::Local<v8::Value> bridgeValToV8Local(v8::Isolate *isolate, JsbayV8Context *c, const V8LocalValueC &bv) {
+    switch (bv.kind) {
+        case 0: return toLocal(c, reinterpret_cast<V8Value>(static_cast<uintptr_t>(bv.payload)));
+        case 1: return v8::Undefined(isolate);
+        case 2: return v8::Null(isolate);
+        case 3: return bv.payload ? v8::True(isolate) : v8::False(isolate);
+        case 4: {
+            double d = 0.0;
+            std::memcpy(&d, &bv.payload, sizeof(d));
+            return v8::Number::New(isolate, d);
+        }
+        case 5: return v8::Integer::New(isolate, static_cast<int32_t>(static_cast<uint32_t>(bv.payload)));
+        default: return v8::Undefined(isolate);
+    }
+}
+
+inline V8LocalValueC v8LocalToBridgeResult(JsbayV8Context *c, v8::Local<v8::Value> lv, uint8_t status) {
+    V8LocalValueC out{};
+    out.status = status;
+    if (lv.IsEmpty() || lv->IsUndefined()) {
+        out.kind = 1;
+        return out;
+    }
+    if (lv->IsNull()) {
+        out.kind = 2;
+        return out;
+    }
+    if (lv->IsBoolean()) {
+        out.kind = 3;
+        out.payload = lv->IsTrue() ? 1u : 0u;
+        return out;
+    }
+    if (lv->IsNumber()) {
+        double d = lv.As<v8::Number>()->Value();
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        out.kind = 4;
+        out.payload = bits;
+        return out;
+    }
+    V8Value h = retainLocal(c, lv);
+    if (!h) {
+        out.status = 2;
+        return out;
+    }
+    out.kind = 0;
+    out.payload = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+    out.type_kind = lv->IsString() ? 1 : (lv->IsObject() ? 2 : 0);
+    return out;
+}
+
+inline V8LocalValueC initStackBridgeVal(JsbayV8Context *c, v8::Isolate *isolate, v8::Local<v8::Value> lv, V8ValBox *stack_box) {
+    V8LocalValueC out{};
+    if (lv.IsEmpty() || lv->IsUndefined()) {
+        out.kind = 1;
+        return out;
+    }
+    if (lv->IsNull()) {
+        out.kind = 2;
+        return out;
+    }
+    if (lv->IsBoolean()) {
+        out.kind = 3;
+        out.payload = lv->IsTrue() ? 1u : 0u;
+        return out;
+    }
+    if (lv->IsNumber()) {
+        double d = lv.As<v8::Number>()->Value();
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        out.kind = 4;
+        out.payload = bits;
+        return out;
+    }
+    stack_box->isolate = isolate;
+    stack_box->borrowed_local = lv;
+    stack_box->flags = valueTypeFlags(lv) | kFlagBorrowedLocal | kFlagStackBorrowed;
+    stack_box->owner_ctx = c;
+    stack_box->unlinked = true;
+    out.kind = 0;
+    out.payload = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stack_box));
+    out.type_kind = lv->IsString() ? 1 : (lv->IsObject() ? 2 : 0);
+    return out;
 }
 
 v8::Local<v8::ObjectTemplate> getInternal1Template(JsbayV8Context *c) {
@@ -1119,6 +1206,73 @@ void nativeFunctionTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
     auto *box = static_cast<NativeFnBox *>(v8compat::externalValue(ext_val.As<v8::External>()));
     if (!box || box->fired || !box->ctx || !box->fn) return;
     invokeNativeCallback(info, box->ctx, box->fn, box->user_data);
+}
+
+void nativeLocalTrampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
+    v8::Isolate *isolate = info.GetIsolate();
+    v8::HandleScope hs(isolate);
+    v8::Local<v8::Value> ext_val = v8compat::callbackData(info);
+    if (!ext_val->IsExternal()) return;
+    auto *box = static_cast<NativeFnBox *>(v8compat::externalValue(ext_val.As<v8::External>()));
+    if (!box || box->fired || !box->ctx || !box->local_fn) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "native binding is gone", 22)));
+        return;
+    }
+    JsbayV8Context *c = box->ctx;
+    TlsGuard tls(c, isolate);
+    const int argc = info.Length();
+    if (argc < 0) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return;
+    }
+    const size_t count = static_cast<size_t>(argc);
+    ArgStorage<V8LocalValueC, 8> args_buf;
+    ArgStorage<V8ValBox, 9> boxes_buf;
+    if (!args_buf.reserve(count) || !boxes_buf.reserve(1 + count)) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "Out of memory", 13)));
+        return;
+    }
+    V8LocalValueC this_bv = initStackBridgeVal(c, isolate, info.This(), &boxes_buf.data[0]);
+    for (int i = 0; i < argc; ++i) {
+        args_buf.data[i] = initStackBridgeVal(c, isolate, info[i], &boxes_buf.data[1 + i]);
+    }
+    c->native_call_depth += 1;
+    V8LocalValueC res = box->local_fn(c, &this_bv, count > 0 ? args_buf.data : nullptr, count, box->user_data);
+    c->native_call_depth -= 1;
+
+    if (res.status == 0) {
+        if (res.kind == 1) {
+            info.GetReturnValue().SetUndefined();
+        } else if (res.kind == 2) {
+            info.GetReturnValue().SetNull();
+        } else if (res.kind == 3) {
+            info.GetReturnValue().Set(res.payload != 0);
+        } else if (res.kind == 4) {
+            double d = 0.0;
+            std::memcpy(&d, &res.payload, sizeof(d));
+            info.GetReturnValue().Set(d);
+        } else if (res.kind == 5) {
+            info.GetReturnValue().Set(static_cast<int32_t>(static_cast<uint32_t>(res.payload)));
+        } else {
+            V8Value h = reinterpret_cast<V8Value>(static_cast<uintptr_t>(res.payload));
+            info.GetReturnValue().Set(toLocal(c, h));
+            v8_free_value(c, h);
+        }
+        return;
+    }
+    if (res.status == 1) {
+        v8::Local<v8::Value> exc_lv = bridgeValToV8Local(isolate, c, res);
+        if (res.kind == 0) {
+            v8_free_value(c, reinterpret_cast<V8Value>(static_cast<uintptr_t>(res.payload)));
+        }
+        isolate->ThrowException(exc_lv);
+        return;
+    }
+    if (res.status == 2) {
+        isolate->ThrowException(v8::Exception::Error(newV8String(isolate, "out of memory", 13)));
+        return;
+    }
+    isolate->ThrowException(v8::Exception::TypeError(newV8String(isolate, "native callback returned invalid status", 38)));
 }
 
 void nativeF64Trampoline(const v8::FunctionCallbackInfo<v8::Value> &info) {
@@ -2410,8 +2564,8 @@ extern "C" JsbayV8Inspector *v8_inspector_start(JsbayV8Context *, int32_t, V8Ins
 extern "C" bool v8_inspector_session_open(JsbayV8Inspector *, uint64_t) { return false; }
 extern "C" bool v8_inspector_message(JsbayV8Inspector *, uint64_t, const char *, size_t) { return false; }
 extern "C" void v8_inspector_session_close(JsbayV8Inspector *, uint64_t) {}
-extern "C" void jsbay_v8_inspector_delivery_complete(JsbayV8Inspector *, uint64_t, uint64_t) {}
-extern "C" void jsbay_v8_inspector_set_delivery_observer(JsbayV8Inspector *, bool) {}
+extern "C" void v8_inspector_delivery_complete(JsbayV8Inspector *, uint64_t, uint64_t) {}
+extern "C" void v8_inspector_set_delivery_observer(JsbayV8Inspector *, bool) {}
 extern "C" void v8_inspector_close_sessions(JsbayV8Inspector *) {}
 extern "C" void v8_inspector_stop(JsbayV8Inspector *) {}
 void v8_inspector_wake_pause(JsbayV8Inspector *) {}
@@ -2532,9 +2686,15 @@ extern "C" V8Value v8_new_array(JsbayV8Context *c, uint32_t len) {
     }
     return retainLocal(c, arr);
 }
-extern "C" V8Value v8_dup(JsbayV8Context *, V8Value v) {
+extern "C" V8Value v8_dup(JsbayV8Context *c, V8Value v) {
     if (isPrimitiveSentinel(v)) return v;
     auto *box = static_cast<V8ValBox *>(v);
+    if ((box->flags & kFlagStackBorrowed) != 0) {
+        JsbayV8Context *owner = box->owner_ctx ? box->owner_ctx : c;
+        if (!owner || !owner->rt) return nullptr;
+        ScopeGuard guard(owner);
+        return retainLocal(owner, box->borrowed_local);
+    }
     if ((box->flags & kFlagBorrowedLocal) != 0 && box->owner_ctx && box->isolate) {
         box->global.Reset(box->isolate, box->borrowed_local);
         box->borrowed_local.Clear();
@@ -2549,6 +2709,7 @@ extern "C" V8Value v8_dup(JsbayV8Context *, V8Value v) {
 extern "C" void v8_free_value(JsbayV8Context *c, V8Value v) {
     if (isPrimitiveSentinel(v)) return;
     auto *box = static_cast<V8ValBox *>(v);
+    if ((box->flags & kFlagStackBorrowed) != 0) return;
     if (box->refcount.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (!box->unlinked && box->owner_ctx && (!c || c == box->owner_ctx)) {
         JsbayV8Context *owner = box->owner_ctx;
@@ -3360,11 +3521,17 @@ extern "C" uint8_t *v8_data_view_data(JsbayV8Context *c, V8Value dv, size_t *byt
     return data ? static_cast<uint8_t *>(data) : kEmptyBacking;
 }
 
-extern "C" V8Value v8_make_function_ex(JsbayV8Context *c, const char *name, V8NativeFn fn, void *user_data, V8NativeDataFree free_ud) {
-    if (!c || !c->rt || !fn) {
-        if (free_ud && user_data) free_ud(c, user_data);
-        return nullptr;
-    }
+static V8Value makeNativeFnImpl(
+    JsbayV8Context *c,
+    const char *name,
+    v8::FunctionCallback trampoline,
+    V8NativeFn fn,
+    V8F64HostFn f64_fn,
+    V8LocalHostFn local_fn,
+    V8AbortMsgFn abort_fn,
+    void *abort_ctx,
+    void *user_data,
+    V8NativeDataFree free_ud) {
     ScopeGuard guard(c);
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
@@ -3375,10 +3542,14 @@ extern "C" V8Value v8_make_function_ex(JsbayV8Context *c, const char *name, V8Na
     }
     box->ctx = c;
     box->fn = fn;
+    box->f64_fn = f64_fn;
+    box->local_fn = local_fn;
+    box->abort_fn = abort_fn;
+    box->abort_ctx = abort_ctx;
     box->user_data = user_data;
     box->free_ud = free_ud;
     v8::Local<v8::Function> fn_obj;
-    if (!v8::Function::New(ctx, nativeFunctionTrampoline, v8compat::newExternal(isolate, box)).ToLocal(&fn_obj)) {
+    if (!v8::Function::New(ctx, trampoline, v8compat::newExternal(isolate, box)).ToLocal(&fn_obj)) {
         releaseNativeFnNode(box);
         delete box;
         return nullptr;
@@ -3400,47 +3571,27 @@ extern "C" V8Value v8_make_function_ex(JsbayV8Context *c, const char *name, V8Na
     box->fn_ref.SetWeak(box, nativeFnWeakCallback, v8::WeakCallbackType::kParameter);
     return ret;
 }
+
+extern "C" V8Value v8_make_function_ex(JsbayV8Context *c, const char *name, V8NativeFn fn, void *user_data, V8NativeDataFree free_ud) {
+    if (!c || !c->rt || !fn) {
+        if (free_ud && user_data) free_ud(c, user_data);
+        return nullptr;
+    }
+    return makeNativeFnImpl(c, name, nativeFunctionTrampoline, fn, nullptr, nullptr, nullptr, nullptr, user_data, free_ud);
+}
 extern "C" V8Value v8_make_f64_function_ex(JsbayV8Context *c, const char *name, V8F64HostFn f64_fn, V8AbortMsgFn abort_fn, void *abort_ctx, void *user_data, V8NativeDataFree free_ud) {
     if (!c || !c->rt || !f64_fn) {
         if (free_ud && user_data) free_ud(c, user_data);
         return nullptr;
     }
-    ScopeGuard guard(c);
-    v8::Isolate *isolate = c->rt->isolate;
-    v8::Local<v8::Context> ctx = c->context.Get(isolate);
-    auto *box = new (std::nothrow) NativeFnBox{};
-    if (!box) {
+    return makeNativeFnImpl(c, name, nativeF64Trampoline, nullptr, f64_fn, nullptr, abort_fn, abort_ctx, user_data, free_ud);
+}
+extern "C" V8Value v8_make_local_function_ex(JsbayV8Context *c, const char *name, V8LocalHostFn local_fn, void *user_data, V8NativeDataFree free_ud) {
+    if (!c || !c->rt || !local_fn) {
         if (free_ud && user_data) free_ud(c, user_data);
         return nullptr;
     }
-    box->ctx = c;
-    box->f64_fn = f64_fn;
-    box->abort_fn = abort_fn;
-    box->abort_ctx = abort_ctx;
-    box->user_data = user_data;
-    box->free_ud = free_ud;
-    v8::Local<v8::Function> fn_obj;
-    if (!v8::Function::New(ctx, nativeF64Trampoline, v8compat::newExternal(isolate, box)).ToLocal(&fn_obj)) {
-        releaseNativeFnNode(box);
-        delete box;
-        return nullptr;
-    }
-    if (name && name[0] != '\0') {
-        fn_obj->SetName(newV8String(isolate, name, std::strlen(name)));
-    }
-    V8Value ret = retainLocal(c, fn_obj);
-    if (!ret) {
-        releaseNativeFnNode(box);
-        delete box;
-        return nullptr;
-    }
-    {
-        std::lock_guard<std::mutex> lock(c->box_mu);
-        linkNode(c->fn_head, box);
-    }
-    box->fn_ref.Reset(isolate, fn_obj);
-    box->fn_ref.SetWeak(box, nativeFnWeakCallback, v8::WeakCallbackType::kParameter);
-    return ret;
+    return makeNativeFnImpl(c, name, nativeLocalTrampoline, nullptr, nullptr, local_fn, nullptr, nullptr, user_data, free_ud);
 }
 extern "C" V8Value v8_make_function(JsbayV8Context *c, const char *name, V8NativeFn fn, void *user_data) {
     return v8_make_function_ex(c, name, fn, user_data, nullptr);
@@ -3648,6 +3799,161 @@ extern "C" V8OpResult v8_get_index_result(JsbayV8Context *c, V8Value obj, uint32
     }
     out.value = retainLocal(c, val);
     return out;
+}
+
+extern "C" V8LocalValueC v8_get_key_local(JsbayV8Context *c, V8LocalValueC obj, void *key) {
+    V8LocalValueC out{};
+    out.status = 2;
+    auto *kbox = static_cast<V8KeyBox *>(key);
+    if (!c || !c->rt || !kbox || kbox->key.IsEmpty()) return out;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Object> target;
+    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    v8::Local<v8::Value> prop;
+    if (!target->Get(ctx, kbox->key.Get(isolate)).ToLocal(&prop)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    return v8LocalToBridgeResult(c, prop, 0);
+}
+
+extern "C" V8LocalValueC v8_set_key_local(JsbayV8Context *c, V8LocalValueC obj, void *key, V8LocalValueC val) {
+    V8LocalValueC out{};
+    out.status = 2;
+    auto *kbox = static_cast<V8KeyBox *>(key);
+    if (!c || !c->rt || !kbox || kbox->key.IsEmpty()) return out;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Object> target;
+    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    bool ok = false;
+    if (!target->Set(ctx, kbox->key.Get(isolate), bridgeValToV8Local(isolate, c, val)).To(&ok)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    out.status = 0;
+    out.kind = 1;
+    return out;
+}
+
+extern "C" V8BoolOpResult v8_has_key_local(JsbayV8Context *c, V8LocalValueC obj, void *key) {
+    V8BoolOpResult out{false, nullptr};
+    auto *kbox = static_cast<V8KeyBox *>(key);
+    if (!c || !c->rt || !kbox || kbox->key.IsEmpty()) return out;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+    v8::Local<v8::Value> lv = bridgeValToV8Local(isolate, c, obj);
+    if (!lv->IsObject()) {
+        out.exception = retainLocal(c, v8::Exception::TypeError(newV8String(isolate, "cannot use 'in' operator on non-object", 38)));
+        return out;
+    }
+    v8::TryCatch tc(isolate);
+    bool has = false;
+    if (!lv.As<v8::Object>()->Has(ctx, kbox->key.Get(isolate)).To(&has)) {
+        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+        return out;
+    }
+    out.value = has;
+    return out;
+}
+
+extern "C" V8LocalValueC v8_get_index_local(JsbayV8Context *c, V8LocalValueC obj, uint32_t index) {
+    V8LocalValueC out{};
+    out.status = 2;
+    if (!c || !c->rt) return out;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Object> target;
+    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    v8::Local<v8::Value> val;
+    if (!target->Get(ctx, index).ToLocal(&val)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    return v8LocalToBridgeResult(c, val, 0);
+}
+
+extern "C" V8LocalValueC v8_set_index_local(JsbayV8Context *c, V8LocalValueC obj, uint32_t index, V8LocalValueC val) {
+    V8LocalValueC out{};
+    out.status = 2;
+    if (!c || !c->rt) return out;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Object> target;
+    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    bool ok = false;
+    if (!target->Set(ctx, index, bridgeValToV8Local(isolate, c, val)).To(&ok)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    out.status = 0;
+    out.kind = 1;
+    return out;
+}
+
+extern "C" V8LocalValueC v8_call_local(JsbayV8Context *c, V8Value fn, V8LocalValueC this_val, const V8LocalValueC *args, size_t argc) {
+    V8LocalValueC out{};
+    out.status = 2;
+    if (!c || !c->rt) return out;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+    v8::Local<v8::Value> fn_lv = toLocal(c, fn);
+    if (!fn_lv->IsFunction()) {
+        return v8LocalToBridgeResult(c, v8::Exception::TypeError(newV8String(isolate, "value is not callable", 21)), 1);
+    }
+    ArgStorage<v8::Local<v8::Value>> argv_buf;
+    if (!argv_buf.reserve(argc)) return out;
+    v8::Local<v8::Value> *argv_ptr = argv_buf.data;
+    for (size_t i = 0; i < argc; ++i) {
+        argv_ptr[i] = args ? bridgeValToV8Local(isolate, c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
+    }
+    v8::Local<v8::Value> recv = bridgeValToV8Local(isolate, c, this_val);
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Value> res;
+    if (!fn_lv.As<v8::Function>()->Call(ctx, recv, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    return v8LocalToBridgeResult(c, res, 0);
+}
+
+extern "C" V8LocalValueC v8_construct_local(JsbayV8Context *c, V8Value ctor, const V8LocalValueC *args, size_t argc) {
+    V8LocalValueC out{};
+    out.status = 2;
+    if (!c || !c->rt) return out;
+    ScopeGuard guard(c);
+    v8::Isolate *isolate = c->rt->isolate;
+    v8::Local<v8::Context> ctx = c->context.Get(isolate);
+    v8::Local<v8::Value> lv = toLocal(c, ctor);
+    if (!lv->IsObject() || !lv.As<v8::Object>()->IsConstructor()) {
+        return v8LocalToBridgeResult(c, v8::Exception::TypeError(newV8String(isolate, "value is not a constructor", 26)), 1);
+    }
+    ArgStorage<v8::Local<v8::Value>> argv_buf;
+    if (!argv_buf.reserve(argc)) return out;
+    v8::Local<v8::Value> *argv_ptr = argv_buf.data;
+    for (size_t i = 0; i < argc; ++i) {
+        argv_ptr[i] = args ? bridgeValToV8Local(isolate, c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
+    }
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Value> res;
+    if (!lv.As<v8::Object>()->CallAsConstructor(ctx, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
+        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    }
+    return v8LocalToBridgeResult(c, res, 0);
 }
 
 extern "C" V8OpResult v8_set_index_result(JsbayV8Context *c, V8Value obj, uint32_t index, V8Value val) {

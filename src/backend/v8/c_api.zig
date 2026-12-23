@@ -51,6 +51,17 @@ pub const AbortBoolFn = *const fn (abort_ctx: ?*anyopaque) callconv(.c) bool;
 pub const TurnCallbackFn = *const fn (user_data: ?*anyopaque) callconv(.c) c_int;
 pub const NativeDataFree = *const fn (ctx: ?*Context, user_data: ?*anyopaque) callconv(.c) void;
 
+pub const LocalValueC = extern struct {
+    payload: u64 = 0,
+    status: u8 = 0,
+    kind: u8 = 0,
+    type_kind: u8 = 0,
+    reserved: u8 = 0,
+    reserved2: u32 = 0,
+};
+
+pub const LocalHostFn = *const fn (ctx: ?*Context, this_val: *const LocalValueC, args: ?[*]const LocalValueC, argc: usize, user_data: ?*anyopaque) callconv(.c) LocalValueC;
+
 pub const F64CallResultC = extern struct {
     status: c_int,
     value: f64,
@@ -101,8 +112,8 @@ pub extern fn v8_inspector_start(ctx: ?*Context, instance_id: i32, emit: ?Inspec
 pub extern fn v8_inspector_session_open(inspector: ?*Inspector, session_id: u64) bool;
 pub extern fn v8_inspector_message(inspector: ?*Inspector, session_id: u64, json: [*]const u8, len: usize) bool;
 pub extern fn v8_inspector_session_close(inspector: ?*Inspector, session_id: u64) void;
-pub extern fn jsbay_v8_inspector_delivery_complete(inspector: ?*Inspector, session_id: u64, delivery_token: u64) void;
-pub extern fn jsbay_v8_inspector_set_delivery_observer(inspector: ?*Inspector, observed: bool) void;
+pub extern fn v8_inspector_delivery_complete(inspector: ?*Inspector, session_id: u64, delivery_token: u64) void;
+pub extern fn v8_inspector_set_delivery_observer(inspector: ?*Inspector, observed: bool) void;
 pub extern fn v8_inspector_close_sessions(inspector: ?*Inspector) void;
 pub extern fn v8_inspector_stop(inspector: ?*Inspector) void;
 pub extern fn v8_inspector_console(ctx: ?*Context, args: ?[*]const Value, argc: usize, level: c_int) void;
@@ -199,6 +210,7 @@ pub extern fn v8_data_view_data(ctx: ?*Context, dv: Value, byte_offset: *usize, 
 pub extern fn v8_make_function(ctx: ?*Context, name: [*:0]const u8, fn_ptr: NativeFn, user_data: ?*anyopaque) Value;
 pub extern fn v8_make_function_ex(ctx: ?*Context, name: [*:0]const u8, fn_ptr: NativeFn, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
 pub extern fn v8_make_f64_function_ex(ctx: ?*Context, name: [*:0]const u8, f64_fn: F64HostFn, abort_fn: ?AbortMsgFn, abort_ctx: ?*anyopaque, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
+pub extern fn v8_make_local_function_ex(ctx: ?*Context, name: [*:0]const u8, local_fn: LocalHostFn, user_data: ?*anyopaque, free_ud: ?NativeDataFree) Value;
 pub extern fn v8_throw(ctx: ?*Context, message: [*:0]const u8) void;
 pub extern fn v8_take_throw_value(ctx: ?*Context, exception: Value) bool;
 pub extern fn v8_throw_static(ctx: ?*Context, message: [*:0]const u8) void;
@@ -215,6 +227,13 @@ pub extern fn v8_has_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque) Bo
 pub extern fn v8_delete_key_result(ctx: ?*Context, obj: Value, key: ?*anyopaque) BoolOpResult;
 pub extern fn v8_get_index_result(ctx: ?*Context, obj: Value, index: u32) OpResult;
 pub extern fn v8_set_index_result(ctx: ?*Context, obj: Value, index: u32, val: Value) OpResult;
+pub extern fn v8_get_key_local(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque) LocalValueC;
+pub extern fn v8_set_key_local(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque, val: LocalValueC) LocalValueC;
+pub extern fn v8_has_key_local(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque) BoolOpResult;
+pub extern fn v8_get_index_local(ctx: ?*Context, obj: LocalValueC, index: u32) LocalValueC;
+pub extern fn v8_set_index_local(ctx: ?*Context, obj: LocalValueC, index: u32, val: LocalValueC) LocalValueC;
+pub extern fn v8_call_local(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*]const LocalValueC, argc: usize) LocalValueC;
+pub extern fn v8_construct_local(ctx: ?*Context, ctor: Value, args: ?[*]const LocalValueC, argc: usize) LocalValueC;
 pub extern fn v8_call_f64_result(ctx: ?*Context, fn_val: Value, this_val: Value, args_f64: ?[*]const f64, argc: usize, extract_result: bool) F64CallResultC;
 pub extern fn v8_record_call_f64_result(ctx: ?*Context, fn_val: Value, this_val: Value, keys: ?[*]const ?*anyopaque, values_f64: ?[*]const f64, field_count: usize, abort_fn: ?AbortBoolFn, abort_ctx: ?*anyopaque, extract_result: bool) F64CallResultC;
 
