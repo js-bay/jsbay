@@ -57,9 +57,12 @@ test "regression: out-of-range float properties return null instead of trapping 
                 defer ActiveEngine.freeValue(ctx, s);
                 try testing.expectEqual(@as(?usize, null), ActiveEngine.setSize(ctx, s));
 
-                if (comptime !backend.isJsvmBackend(backend.active_backend)) {
-                    const d = ActiveEngine.getPropertyVal(ctx, global, "d") orelse return error.MissingProp;
-                    defer ActiveEngine.freeValue(ctx, d);
+                const d = ActiveEngine.getPropertyVal(ctx, global, "d") orelse return error.MissingProp;
+                defer ActiveEngine.freeValue(ctx, d);
+                if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                    // JSVM reads internal [[DateValue]] directly rather than calling the overridden getTime method.
+                    try testing.expectEqual(@as(?i64, 0), ActiveEngine.toDateMs(ctx, d));
+                } else {
                     try testing.expectEqual(@as(?i64, null), ActiveEngine.toDateMs(ctx, d));
                 }
             }

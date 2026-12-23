@@ -1,5 +1,6 @@
 //! Tests for C API resource limits, admission classes, no-copy ArrayBuffers, GC posting, and nanbox values.
 const std = @import("std");
+const backend = @import("../backend.zig");
 const c_api = @import("../c_api.zig");
 const api_value = @import("../abi/api_value.zig");
 const value_mod = @import("../value/root.zig");
@@ -214,6 +215,28 @@ test "c_api: jsbay_local_new_array_buffer_no_copy lifecycle and failure guarante
     try std.testing.expectEqual(API_STALE_VALUE, status_missing);
     try std.testing.expectEqual(@as(u64, 0), out_missing);
     try std.testing.expectEqual(@as(usize, 1), state_missing.dealloc_calls);
+
+    if (comptime backend.isJsvmBackend(backend.active_backend)) {
+        var unaligned_storage: [8]u8 align(8) = @splat(0x5A);
+        var state_unaligned = NoCopyTestState{};
+        const UnalignedCtx = struct {
+            bytes: []u8,
+            state: *NoCopyTestState,
+            err: ?anyerror = null,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                var lv: u64 = 99;
+                if (c_api.jsbay_local_new_array_buffer_no_copy(scope, self.bytes.ptr, self.bytes.len, NoCopyTestState.dealloc, self.state, &lv) == API_OK or lv != 0 or self.state.dealloc_calls != 1) {
+                    self.err = error.TestUnexpectedResult;
+                }
+                return 0;
+            }
+        };
+        var uctx = UnalignedCtx{ .bytes = unaligned_storage[1..5], .state = &state_unaligned };
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id2, UnalignedCtx.run, &uctx));
+        if (uctx.err) |e| return e;
+        try std.testing.expectEqual(@as(usize, 1), state_unaligned.dealloc_calls);
+    }
 }
 
 test "c_api: jsbay_engine_post_gc accepts and coalesces" {

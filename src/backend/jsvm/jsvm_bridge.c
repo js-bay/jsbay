@@ -2618,17 +2618,19 @@ static void native_cb_finalize(JSVM_Env env, void *finalizeData, void *finalizeH
 }
 
 static JSVM_Value jsvm_escape_and_close_scope(JSVM_Env env, JSVM_EscapableHandleScope ehs, JSVM_Value val) {
-    JSVM_Value out = val;
-    if (ehs) {
-        if (val) {
-            JSVM_Value escaped = NULL;
-            if (OH_JSVM_EscapeHandle(env, ehs, val, &escaped) == JSVM_OK && escaped) {
-                out = escaped;
-            }
-        }
+    if (!ehs) return val;
+    if (!val) {
         (void)OH_JSVM_CloseEscapableHandleScope(env, ehs);
+        return NULL;
     }
-    return out;
+    JSVM_Value escaped = NULL;
+    if (OH_JSVM_EscapeHandle(env, ehs, val, &escaped) == JSVM_OK && escaped) {
+        (void)OH_JSVM_CloseEscapableHandleScope(env, ehs);
+        return escaped;
+    }
+    (void)OH_JSVM_CloseEscapableHandleScope(env, ehs);
+    (void)OH_JSVM_ThrowError(env, NULL, "Failed to escape handle");
+    return NULL;
 }
 
 static JSVM_Value invoke_native_trampoline(JSVM_Env env, JSVM_CallbackInfo info, JsvmContext *ctx, JsvmNativeFn fn, void *ud, size_t argc, JSVM_Value jthis) {

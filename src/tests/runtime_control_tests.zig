@@ -587,7 +587,6 @@ test "runtime_control: dead WeakMap keys are reclaimed across repeated collectio
 }
 
 test "shutdown protocol: closing preserves transport work and seal rejects new submissions" {
-    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.beginShutdown(id, 60_000));
