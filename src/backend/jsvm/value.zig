@@ -146,7 +146,7 @@ pub fn getPropertyVal(ctx: Context, obj: Value, key: [*:0]const u8) ?Value {
         c_api.jsvm_free_value(ctx, v);
         return null;
     }
-    return v;
+    return v.?;
 }
 
 pub fn hasProperty(ctx: Context, obj: Value, key: [*:0]const u8) bool {
@@ -165,13 +165,12 @@ pub fn getIndex(ctx: Context, obj: Value, index: u32) ?Value {
         c_api.jsvm_free_value(ctx, v);
         return null;
     }
-    return v;
+    return v.?;
 }
 
 pub fn getIndexKeepUndefined(ctx: Context, obj: Value, index: u32) ?Value {
     const v = c_api.jsvm_get_index(ctx, obj, index);
-    if (v == null) return null;
-    return v;
+    return if (v == null) null else v;
 }
 
 pub fn setIndex(ctx: Context, obj: Value, index: u32, val: Value) bool {
@@ -214,7 +213,7 @@ pub fn callFunction(ctx: Context, fn_val: Value, this_val: Value, args: []const 
         c_api.jsvm_free_bytes(@ptrCast(e));
         return null;
     }
-    return v;
+    return if (v == null) null else v;
 }
 
 pub fn callFunctionNoArgs(ctx: Context, fn_val: Value) ?[]const u8 {

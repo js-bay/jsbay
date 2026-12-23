@@ -57,6 +57,7 @@ void jsvm_context_set_opaque(JsvmContext *ctx, void *opaque_ptr);
 void *jsvm_context_get_opaque(JsvmContext *ctx);
 void jsvm_context_suspend_owner(JsvmContext *ctx);
 void jsvm_context_resume_owner(JsvmContext *ctx);
+bool jsvm_context_in_active_scope(JsvmContext *ctx);
 
 void jsvm_free_bytes(void *ptr);
 

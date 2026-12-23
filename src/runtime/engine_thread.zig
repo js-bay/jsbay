@@ -983,6 +983,14 @@ pub fn releaseForExternalEval(instance_id: i32) bool {
     if (!isEngineThread(state)) return false;
     state.yield_depth += 1;
     if (state.yield_depth == 1) {
+        if (comptime backend.isJsvmBackend(backend.active_backend)) {
+            if (engine.getContext(instance_id)) |ctx| {
+                if (!@import("../backend/jsvm/lifecycle.zig").canSuspendJsOwner(ctx)) {
+                    state.yield_depth = 0;
+                    return false;
+                }
+            }
+        }
         if (instance_map.getInstance(instance_id)) |instance| {
             if (instance.execution_cpu) |ledger| state.cpu_yield_pause = execution_cpu.pauseForExternalEval(ledger);
         }

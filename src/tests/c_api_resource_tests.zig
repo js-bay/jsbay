@@ -132,9 +132,9 @@ test "c_api: jsbay_local_new_array_buffer_no_copy lifecycle and failure guarante
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
 
-    // 1. Normal buffer
+    // 1. Normal buffer (JSVM requires 8-byte aligned external backing pointers)
     var state = NoCopyTestState{};
-    var payload = [_]u8{ 11, 22, 33, 44 };
+    var payload: [4]u8 align(8) = .{ 11, 22, 33, 44 };
     const CreateCtx = struct {
         payload: []u8,
         state: *NoCopyTestState,

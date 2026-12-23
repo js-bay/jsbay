@@ -823,7 +823,7 @@ const ReclaimRewindProbe = struct {
             self.failed = true;
             return API_INVALID_ARGUMENT;
         }
-        var backing: [16]u8 = @splat(1);
+        var backing: [16]u8 align(8) = @splat(1);
         var ab_loc: u64 = 0;
         if (c_api.jsbay_local_new_array_buffer_no_copy(scope, &backing, backing.len, deallocate, self, &ab_loc) != API_OK) {
             self.failed = true;
@@ -1657,7 +1657,7 @@ const LocalBufferProbe = struct {
 
     var dealloc_count: usize = 0;
     var last_dealloc_len: usize = 0;
-    var backing_bytes = [_]u8{ 10, 20, 30, 40 };
+    var backing_bytes: [4]u8 align(8) = .{ 10, 20, 30, 40 };
 
     fn dealloc(ud: ?*anyopaque, _: ?*anyopaque, len: usize) callconv(.c) void {
         _ = ud;

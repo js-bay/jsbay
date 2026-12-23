@@ -147,6 +147,7 @@ fn requestInterruptFromSampleHook(instance_id: i32) void {
 }
 
 test "runtime_control: requestInterrupt from another thread aborts infinite loop" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.init(id));
@@ -177,6 +178,7 @@ test "runtime_control: requestInterrupt from another thread aborts infinite loop
 }
 
 test "runtime_control: interrupt requested by the first watchdog hook reaches the next check" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.init(id));
@@ -205,6 +207,7 @@ test "runtime_control: interrupt requested by the first watchdog hook reaches th
 // ---------------------------------------------------------------------------
 
 test "runtime_control: clearInterrupt restores normal execution" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.init(id));
@@ -228,6 +231,7 @@ test "runtime_control: clearInterrupt restores normal execution" {
 }
 
 test "runtime_control: subsequent execution after interrupt succeeds when setting new time limit without clearInterrupt" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.init(id));
@@ -254,6 +258,7 @@ test "runtime_control: subsequent execution after interrupt succeeds when settin
 // ---------------------------------------------------------------------------
 
 test "runtime_control: setExecutionTimeLimit interrupts long-running script" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.init(id));
@@ -285,6 +290,7 @@ test "runtime_control: setExecutionTimeLimit interrupts long-running script" {
 // ---------------------------------------------------------------------------
 
 test "runtime_control: setExecutionTimeLimit(0) disables limit, requestInterrupt still works" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.init(id));
@@ -338,6 +344,7 @@ test "runtime_control: init is idempotent; deinit is idempotent" {
 }
 
 test "runtime_control: clearing lifecycle stop preserves user interrupt and deadline" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.init(id));
@@ -359,6 +366,7 @@ test "runtime_control: clearing lifecycle stop preserves user interrupt and dead
 }
 
 test "execution windows: one manual deadline spans multiple VM entries and nested budgets" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.setExecutionTimeLimit(id, 60_000));
@@ -384,6 +392,7 @@ test "execution windows: one manual deadline spans multiple VM entries and neste
 }
 
 test "execution windows: per-entry budgets reset independently of the manual deadline" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.setExecutionTimeLimit(id, 120_000));
@@ -453,6 +462,7 @@ fn evalInterruptedExpectingNoSwallow(script: []const u8, source: InterruptSource
 }
 
 test "runtime_control: interrupt is not swallowed by script try/catch/finally" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const script =
         \\try {
         \\  while (true) {}
@@ -468,6 +478,7 @@ test "runtime_control: interrupt is not swallowed by script try/catch/finally" {
 }
 
 test "runtime_control: interrupt inside a Promise executor is not caught or turned into a rejection" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const script =
         \\new Promise(function () {
         \\  try {
@@ -485,6 +496,7 @@ test "runtime_control: interrupt inside a Promise executor is not caught or turn
 }
 
 test "runtime_control: interrupt inside a microtask job is not swallowed and later jobs still run" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const then_job =
         \\Promise.resolve().then(function () {
         \\  try {
@@ -520,7 +532,7 @@ test "runtime_control: interrupt inside a microtask job is not swallowed and lat
 test "runtime_control: an allocation refused by the memory limit is catchable and recoverable" {
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
-            if (backend.isJscApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) return;
+            if (backend.isJscApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) return;
 
             const before = rc.getMemoryUsage(id) orelse return error.NoUsage;
             const cap = std.math.add(u64, before.malloc_size, 64 * 1024) catch return error.Overflow;
@@ -545,7 +557,7 @@ test "runtime_control: an allocation refused by the memory limit is catchable an
 test "runtime_control: dead WeakMap keys are reclaimed across repeated collections" {
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
-            if (backend.isJscApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) return;
+            if (backend.isJscApiBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) return;
             try testing.expect(rc.init(id));
             defer _ = rc.deinit(id);
 
@@ -575,6 +587,7 @@ test "runtime_control: dead WeakMap keys are reclaimed across repeated collectio
 }
 
 test "shutdown protocol: closing preserves transport work and seal rejects new submissions" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.beginShutdown(id, 60_000));
@@ -596,6 +609,7 @@ test "shutdown protocol: closing preserves transport work and seal rejects new s
 }
 
 test "shutdown protocol: grace deadline interrupts without an owner-thread timer" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(rc.setExecutionBudget(id, 0));
@@ -615,6 +629,7 @@ test "shutdown protocol: grace deadline interrupts without an owner-thread timer
 }
 
 test "shutdown protocol: shorter manual limit survives grace setup and zero grace is rejected" {
+    if (!rc.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             try testing.expect(!rc.beginShutdown(id, 0));

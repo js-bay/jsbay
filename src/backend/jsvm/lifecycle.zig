@@ -81,7 +81,15 @@ pub fn hasPendingCheckpointWork(_: Context) bool {
 }
 
 pub fn processPendingJobs(ctx: Context) void {
+    if (ctx == null) return;
+    if (!@import("../../runtime/scheduler_gate.zig").allows(@ptrCast(ctx))) return;
+    defer @import("../../runtime/scheduler_gate.zig").finished(@ptrCast(ctx));
     c_api.jsvm_process_pending_jobs(ctx);
+    const instance_id: i32 = if (c_api.jsvm_context_get_opaque(ctx)) |p|
+        @bitCast(@as(u32, @truncate(@intFromPtr(p))))
+    else
+        @import("../../runtime/instance_map.zig").findByContextAddr(@intFromPtr(ctx.?)) orelse return;
+    @import("../../runtime/engine_thread.zig").runDeferredDrain(instance_id);
 }
 
 pub fn suspendJsOwner(ctx: Context) void {
@@ -92,4 +100,9 @@ pub fn suspendJsOwner(ctx: Context) void {
 pub fn resumeJsOwner(ctx: Context) void {
     if (ctx == null) return;
     c_api.jsvm_context_resume_owner(ctx);
+}
+
+pub fn canSuspendJsOwner(ctx: Context) bool {
+    if (ctx == null) return true;
+    return !c_api.jsvm_context_in_active_scope(ctx);
 }

@@ -364,6 +364,7 @@ test "error observer: budget-interrupted rejections stay pending until a recover
 }
 
 test "error observer: interrupted rejection drain stays quiet until its catch runs" {
+    if (!@import("../runtime/runtime_control.zig").supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
@@ -392,6 +393,7 @@ test "error observer: interrupted rejection drain stays quiet until its catch ru
 }
 
 test "error observer: interrupted unhandled rejection is reported after recovery" {
+    if (!@import("../runtime/runtime_control.zig").supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);

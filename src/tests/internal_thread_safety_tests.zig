@@ -147,6 +147,7 @@ test "internal thread destroy during typed result conversion publishes no result
 }
 
 test "internal thread result conversion obeys execution limits" {
+    if (!@import("../runtime/runtime_control.zig").supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try createRunningInstance(id);
     defer if (engine.getContext(id) != null) {

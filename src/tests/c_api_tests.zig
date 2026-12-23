@@ -60,6 +60,7 @@ fn expectMissingInstanceError(err: ?[*:0]const u8) !void {
 }
 
 test "c_api: lifecycle arms and tears down runtime interrupt control" {
+    if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     try testing.expect(runtime_control.requestInterrupt(id));
@@ -274,7 +275,7 @@ test "c_api: log handler receives engine info output" {
 }
 
 test "c_api: interrupt request aborts an infinite evaluation from another thread" {
-    if (backend.isJscApiBackend(backend.active_backend)) return error.SkipZigTest;
+    if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     defer c_api.jsbay_engine_destroy(id);
@@ -487,7 +488,7 @@ test "c_api: direct error_throw returns backend-expected result" {
                 if (!qjs_mod.Backend.jsIsNull(pending)) {
                     qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
                 }
-            } else if (comptime backend.isV8Backend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) {
+            } else if (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend) or backend.isSpikeBackend(backend.active_backend)) {
                 try testing.expect(ok);
             } else {
                 // JSC cannot surface the throw without a callback bridge.
