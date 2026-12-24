@@ -527,11 +527,10 @@ comptime {
 // This is intentionally a public C ABI assertion: feature stripping must not delete the symbol, and a production build must not leave a listener running.
 const InspectorDisabledTests = if (!build_options.inspector) struct {
     test "c api diagnostics: inspector-disabled build retains ABI and refuses to listen" {
-        const id = helpers.nextInstanceId();
-        try testing.expect(c_api.jsbay_engine_create(id, null, null));
-        defer c_api.jsbay_engine_destroy(id);
+        const eng = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(eng);
         var port: u16 = 99;
-        try testing.expect(!c_api.jsbay_engine_inspector_start(id, 0, &port));
+        try testing.expect(c_api.jsbay_engine_inspector_start(eng, 0, &port) != 0);
         try testing.expectEqual(@as(u16, 99), port);
     }
 };
