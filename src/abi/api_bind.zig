@@ -138,15 +138,15 @@ pub fn installLocalF64(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEng
 
 fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
     ensureInitialized(alloc);
-    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscInstall(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
-    if (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) return jscInstall(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
+    if (comptime backend.active_traits.uses_bridge_local_bind) {
         return spikeInstallEx(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
     }
     if (comptime backend.isSpikeBackend(backend.active_backend)) {
         if (callback) |cb| return spikeInstallEx(alloc, id, ctx, name, cb, null, null, user_data, finalize);
         return .out_of_memory;
     }
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) {
         _ = .{ alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize };
         return .out_of_memory;
     }
@@ -235,7 +235,7 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
 }
 
 fn releaseJscRoot(binding: *Binding) void {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.uses_jsc_c_api) return;
     const ctx = binding.vm_ctx orelse return;
     const root = binding.jsc_root orelse return;
     binding.jsc_root = null;
@@ -271,7 +271,7 @@ fn spikeThrow(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend
 }
 
 fn spikeThrowValue(ctx: backend.ActiveEngine.Context, exception: backend.ActiveEngine.Value) backend.ActiveEngine.Value {
-    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_spike_throw) {
         if (comptime backend.active_backend == .escargot) {
             @import("../backend/escargot/c_api.zig").escargot_throw_value(ctx, exception);
         } else if (comptime backend.active_backend == .v8) {
@@ -342,7 +342,7 @@ fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.C
         }
         kill(slot);
         return .out_of_memory;
-    } else if (local_callback != null and (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))) blk: {
+    } else if (local_callback != null and (comptime backend.active_traits.uses_bridge_local_bind)) blk: {
         if (comptime backend.isV8Backend(backend.active_backend)) {
             break :blk @import("../backend/v8/c_api.zig").v8_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
                 kill(slot);

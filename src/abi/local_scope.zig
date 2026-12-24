@@ -232,7 +232,7 @@ pub const LocalFrame = struct {
                 const v = chunk.vals[off];
                 const flags = chunk.flags[off];
                 chunk.flags[off] = 0;
-                if (comptime backend.isJscApiBackend(backend.active_backend)) {
+                if (comptime backend.active_traits.uses_jsc_c_api) {
                     if ((flags & FLAG_JSC_STRING_REF) != 0) {
                         @import("../backend/jsc.zig").jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
                     } else if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
@@ -244,7 +244,7 @@ pub const LocalFrame = struct {
                 const v = self.inline_vals[idx];
                 const flags = self.inline_flags[idx];
                 self.inline_flags[idx] = 0;
-                if (comptime backend.isJscApiBackend(backend.active_backend)) {
+                if (comptime backend.active_traits.uses_jsc_c_api) {
                     if ((flags & FLAG_JSC_STRING_REF) != 0) {
                         @import("../backend/jsc.zig").jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
                     } else if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
@@ -297,7 +297,7 @@ pub const LocalFrame = struct {
     }
 
     pub inline fn getJscCallFn(self: *LocalFrame) ?@import("../backend/jsc.zig").jsc.JSObjectRef {
-        if (comptime !backend.isJscApiBackend(backend.active_backend)) return null;
+        if (comptime !backend.active_traits.uses_jsc_c_api) return null;
         if (self.jsc_call_fn_ptr) |p| return @as(@import("../backend/jsc.zig").jsc.JSObjectRef, @ptrCast(p));
         const call_fn = @import("../backend/jsc/value.zig").functionCall(self.ctx) orelse return null;
         self.jsc_call_fn_ptr = @ptrCast(@constCast(call_fn));
@@ -334,7 +334,7 @@ pub const LocalFrame = struct {
         if ((base_flags & (FLAG_OWNED | FLAG_JSC_STRING_REF)) != 0) self.has_cleanup = true;
         const idx = reserved.idx;
         if (idx < INLINE_SLOTS_CAP) {
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
+            if (comptime backend.active_traits.uses_jsc_c_api) {
                 const slot_ptr: *volatile ActiveEngine.Value = &self.inline_vals[idx];
                 slot_ptr.* = val;
             } else {
@@ -377,7 +377,7 @@ pub const LocalFrame = struct {
             return null;
         };
         if (idx < INLINE_SLOTS_CAP) {
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
+            if (comptime backend.active_traits.uses_jsc_c_api) {
                 const slot_ptr: *volatile ActiveEngine.Value = &self.inline_vals[idx];
                 slot_ptr.* = val;
                 self.inline_flags[idx] = base_flags;
@@ -395,7 +395,7 @@ pub const LocalFrame = struct {
         };
         var stored_val = val;
         var stored_flags = base_flags;
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_jsc_c_api) {
             if (!owns_vm_ref and (base_flags & FLAG_JSC_STRING_REF) == 0) {
                 stored_val = ActiveEngine.dupValue(self.ctx, val);
                 stored_flags |= FLAG_OWNED;
@@ -582,7 +582,7 @@ fn jscTurnTrampoline(
 }
 
 inline fn isBridgeLocalBackend() bool {
-    return backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend);
+    return backend.active_traits.uses_bridge_local_bind;
 }
 
 pub const BridgeLocalValC = if (backend.isV8Backend(backend.active_backend))
@@ -629,7 +629,7 @@ fn bridgeTurnTrampoline(raw_launch: ?*anyopaque) callconv(.c) c_int {
 }
 
 fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError {
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         _ = m.qjs.JS_ThrowInternalError(frame.ctx, "Execution interrupted");
         const exc = m.qjs.JS_GetException(frame.ctx);
@@ -640,7 +640,7 @@ fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError {
         out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
         return error.Exception;
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
@@ -895,10 +895,10 @@ fn boxBridgeValue(frame: *LocalFrame, raw_val: ActiveEngine.Value, comptime owne
 
 /// Convert an owned backend return value (JSObjectCallAsFunction / JSObjectGetProperty / QJS JSValue) into a Local without unnecessary boxing or JSC Protect.
 inline fn captureOwnedBackendResult(frame: *LocalFrame, raw_val: ActiveEngine.Value) ?u64 {
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         return boxQjsValue(frame, raw_val, true);
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         return boxJscValue(frame, raw_val);
     }
     if (comptime isBridgeLocalBackend()) {
@@ -910,10 +910,10 @@ inline fn captureOwnedBackendResult(frame: *LocalFrame, raw_val: ActiveEngine.Va
 
 /// Adopt a value produced by `api_backend` (already refcounted on QuickJS and `JSValueProtect`ed on JSC) into a Local without double-protecting on JSC.
 fn captureProtectedBackendResult(frame: *LocalFrame, val: ActiveEngine.Value) ?u64 {
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         return boxQjsValue(frame, val, true);
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
         if (val == null) return hyper_value.VAL_UNDEFINED.raw;
@@ -963,10 +963,10 @@ inline fn boxBorrowedQjsVmArg(frame: *LocalFrame, raw_val: ActiveEngine.Value) ?
 
 /// Convert a borrowed VM value (e.g. callback receiver / argument) into a Local without modifying its VM reference count unless duplicated for heap storage.
 pub inline fn boxBorrowedToLocal(frame: *LocalFrame, raw_val: ActiveEngine.Value) ?u64 {
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         return boxBorrowedQjsVmArg(frame, raw_val);
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         return boxJscValue(frame, raw_val);
     }
     if (comptime isBridgeLocalBackend()) {
@@ -1018,7 +1018,7 @@ const ResolvedOperand = struct {
 const ResolveOperandResult = union(enum) { ok: ResolvedOperand, stale, oom };
 
 fn promoteJscStringSlot(owner: *LocalFrame, slot_idx: usize, raw_str_ptr: ActiveEngine.Value) ?ActiveEngine.Value {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime !backend.active_traits.uses_jsc_c_api) {
         _ = .{ owner, slot_idx };
         return raw_str_ptr;
     }
@@ -1058,7 +1058,7 @@ inline fn resolveLocalOperandImpl(frame: *LocalFrame, raw: u64, pin_slot: bool, 
         var val = found.val;
         var flags = found.flags;
         var is_jsc_ref = false;
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_jsc_c_api) {
             if ((flags & FLAG_JSC_STRING_REF) != 0) {
                 if (allow_jsc_str_ref) {
                     is_jsc_ref = true;
@@ -1089,7 +1089,7 @@ inline fn resolveLocalOperandImpl(frame: *LocalFrame, raw: u64, pin_slot: bool, 
         } };
     }
     const hv = HyperValue{ .raw = raw };
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (hv.isInt32()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32()) } };
@@ -1098,7 +1098,7 @@ inline fn resolveLocalOperandImpl(frame: *LocalFrame, raw: u64, pin_slot: bool, 
             if (hv.isNull()) return .{ .ok = .{ .val = m.c_api.JS_NULL } };
             if (hv.isBool()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool())) } };
         }
-    } else if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    } else if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc_val = @import("../backend/jsc/value.zig");
         if (comptime @sizeOf(usize) == 8) {
             if (jsc_val.hasVerifiedNanBox()) {
@@ -1116,7 +1116,7 @@ inline fn resolveLocalOperandImpl(frame: *LocalFrame, raw: u64, pin_slot: bool, 
 noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_slot: bool) ResolveOperandResult {
     const hv = HyperValue{ .raw = raw };
     if (!hv.isPrimitive()) return .stale;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (hv.isUndefined()) return .{ .ok = .{ .val = m.c_api.JS_UNDEFINED } };
@@ -1126,7 +1126,7 @@ noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_slot: 
             if (hv.isDouble()) return .{ .ok = .{ .val = .{ .u = .{ .float64 = hv.asFloat() }, .tag = m.qjs.JS_TAG_FLOAT64 } } };
         }
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const jsc_val = @import("../backend/jsc/value.zig");
         if (comptime @sizeOf(usize) == 8) {
@@ -1165,7 +1165,7 @@ noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_slot: 
     if (hv.isSso()) {
         var sso_buf: [6]u8 = undefined;
         const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return .stale;
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_jsc_c_api) {
             const m = @import("../backend/jsc.zig");
             const common = @import("../backend/jsc/common.zig");
             const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
@@ -1179,7 +1179,7 @@ noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_slot: 
             return .{ .ok = .{ .val = str_val, .needs_free = false, .is_str = true } };
         }
         const str_val = ActiveEngine.newStringVal(frame.ctx, slice);
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
             const m = backend.ActiveEngineModule;
             if (m.c_api.jsIsException(str_val)) {
                 const exc = m.qjs.JS_GetException(frame.ctx);
@@ -1288,7 +1288,7 @@ pub fn runAdmittedOuterTurn(
     active_turn = &turn;
     defer active_turn = turn.prev;
 
-    const cb_status: c_int = if ((comptime backend.isJscApiBackend(backend.active_backend)) and inst.execution_policy != .cooperative) blk: {
+    const cb_status: c_int = if ((comptime backend.active_traits.uses_jsc_c_api) and inst.execution_policy != .cooperative) blk: {
         const m = @import("../backend/jsc.zig");
         const jsc_val = @import("../backend/jsc/value.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
@@ -1383,7 +1383,7 @@ pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) ScopeError!void {
     if (decodeLocalSlot(val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         const type_flags = found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF);
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
+        if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
             const duped = ActiveEngine.dupValue(parent.ctx, found.val);
             if (comptime isBridgeLocalBackend()) {
                 if (duped == null and !ActiveEngine.isUndefined(parent.ctx, found.val)) return error.OutOfMemory;
@@ -1391,7 +1391,7 @@ pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) ScopeError!void {
             out_escaped.* = parent.pushBackendWithFlags(duped, FLAG_OWNED | type_flags) orelse return error.OutOfMemory;
             return;
         }
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_jsc_c_api) {
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
                 const m = @import("../backend/jsc.zig");
                 const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(found.val));
@@ -1435,11 +1435,11 @@ inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_local:
         .boolean => |b| out_local.* = HyperValue.fromBool(b).raw,
         .number => |n| out_local.* = HyperValue.fromFloat(n).raw,
         .backend => |bv| {
-            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+            if (comptime backend.active_traits.uses_quickjs_c_api) {
                 out_local.* = boxQjsValue(frame, bv, false) orelse return error.OutOfMemory;
                 return;
             }
-            if (comptime backend.isJscApiBackend(backend.active_backend)) {
+            if (comptime backend.active_traits.uses_jsc_c_api) {
                 out_local.* = boxJscValue(frame, bv) orelse return error.OutOfMemory;
                 return;
             }
@@ -1466,7 +1466,7 @@ inline fn localRetainWithFrame(frame: *LocalFrame, local_val: u64, out_value: *u
     if (decodeLocalSlot(local_val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         var val = found.val;
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_jsc_c_api) {
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
                 val = promoteJscStringSlot(found.owner_frame, found.slot_idx, val) orelse return error.OutOfMemory;
             }
@@ -1525,13 +1525,13 @@ pub fn localGlobal(scope: u64, out_global: *u64) ScopeError!void {
 
 inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) ScopeError!void {
     out_global.* = 0;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
         const g = ActiveEngine.getGlobalObject(frame.ctx);
         if (comptime isBridgeLocalBackend()) if (g == null) return error.OutOfMemory;
         out_global.* = frame.pushBackendWithFlags(g, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory;
         return;
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const g = m.jsc.JSContextGetGlobalObject(@ptrCast(frame.ctx));
         out_global.* = frame.pushBackendWithFlags(g, FLAG_IS_OBJ) orelse return error.OutOfMemory;
@@ -1549,7 +1549,7 @@ pub fn localNewObject(scope: u64, out_obj: *u64) ScopeError!void {
 
 inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeError!void {
     out_obj.* = 0;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
         switch (api_backend.newObject(frame.ctx)) {
             .ok => |v| out_obj.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
             .exception => |e| {
@@ -1560,7 +1560,7 @@ inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeError!
         }
         return;
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         const obj = m.jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
@@ -1579,7 +1579,7 @@ pub fn localNewArray(scope: u64, out_arr: *u64) ScopeError!void {
 
 inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeError!void {
     out_arr.* = 0;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
         switch (api_backend.newArray(frame.ctx, 0)) {
             .ok => |v| out_arr.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
             .exception => |e| {
@@ -1590,7 +1590,7 @@ inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeError!v
         }
         return;
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         var exc: m.jsc.JSValueRef = null;
@@ -1634,7 +1634,7 @@ inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_loc
     }
     const is_ascii = isAsciiSliceFast(input);
     if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
         const res = if (is_ascii) api_backend.newAsciiString(frame.ctx, input) else api_backend.newString(frame.ctx, input);
         switch (res) {
             .ok => |v| out_local.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_STR) orelse return error.OutOfMemory,
@@ -1646,7 +1646,7 @@ inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_loc
         }
         return;
     }
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
         const common = @import("../backend/jsc/common.zig");
         const js_str = common.jsStringFromSlice(input) orelse return error.OutOfMemory;
@@ -1667,7 +1667,7 @@ pub fn localType(scope: u64, local_val: u64, out_kind: *c_int) ScopeError!void {
     if (decodeLocalSlot(local_val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         const bv = found.val;
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_jsc_c_api) {
             const m = @import("../backend/jsc.zig");
             const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
@@ -1800,7 +1800,7 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
         frame.clearPendingUtf8();
     }
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         const is_str = op.is_str or ActiveEngine.isString(frame.ctx, op.val);
         if (is_str) {
@@ -1856,7 +1856,7 @@ inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]
         };
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
         if (op.is_jsc_string_ref) {
@@ -2196,7 +2196,7 @@ inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
     var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         const raw = m.qjs.JS_GetProperty(frame.ctx, obj_op.val, @intCast(key_pin.backend_key.atom));
         const caught_exc: ?ActiveEngine.Value = if (m.c_api.jsIsException(raw)) m.qjs.JS_GetException(frame.ctx) else null;
@@ -2213,7 +2213,7 @@ inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         return;
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
@@ -2283,7 +2283,7 @@ inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
     var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         const consumed_val = if (val_op.needs_free) val_op.val else ActiveEngine.dupValue(frame.ctx, val_op.val);
         // Transfer any temporary QJS ownership into JS_SetProperty before calling into the VM while preserving pinned_ceil unwind in defer.
@@ -2302,7 +2302,7 @@ inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: 
         return;
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
@@ -2355,7 +2355,7 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
     var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         if (m.c_api.jsbay_qjs_JS_IsObject(obj_op.val) == 0) {
             return finishTypeError(frame, &op_exec, "cannot use 'in' operator on non-object", out_exception);
@@ -2375,7 +2375,7 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
         return;
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
@@ -2544,7 +2544,7 @@ inline fn resolveFixedArgToBackend(
     arg_ops: []ResolvedOperand,
     pin_count: *usize,
 ) ScopeError!void {
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (decodeLocalSlot(raw_arg) == null) {
@@ -2585,8 +2585,8 @@ inline fn resolveFixedArgToBackend(
 }
 
 inline fn defaultUndefinedBackendValue(ctx: ActiveEngine.Context) ActiveEngine.Value {
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) return backend.ActiveEngineModule.c_api.JS_UNDEFINED;
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) return backend.ActiveEngineModule.c_api.JS_UNDEFINED;
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc_val = @import("../backend/jsc/value.zig");
         if (comptime @sizeOf(usize) == 8) {
             if (jsc_val.hasVerifiedNanBox()) return jsc_val.NANBOX_UNDEFINED;
@@ -2630,7 +2630,7 @@ inline fn localCallFixedWithFrame(
     };
     defer if (!this_is_undef) freeOperand(frame.ctx, this_op);
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc_mod = @import("../backend/jsc.zig");
         if (this_is_undef or (!this_op.is_obj and (this_op.val == null or !jsc_mod.jsc.JSValueIsObject(@ptrCast(frame.ctx), this_op.val)))) {
             if (comptime argc == 0) {
@@ -2721,7 +2721,7 @@ inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32,
     };
     defer if (!this_is_undef) freeOperand(frame.ctx, this_op);
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc_mod = @import("../backend/jsc.zig");
         if ((!sloppy_this and this_is_undef) or (!this_is_undef and !this_op.is_obj and (this_op.val == null or !jsc_mod.jsc.JSValueIsObject(@ptrCast(frame.ctx), this_op.val)))) {
             var s_ops: [4]ResolvedOperand = undefined;
@@ -2834,7 +2834,7 @@ inline fn executeLocalCallFlags(
     var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         const argv_ptr: [*c]m.qjs.JSValue = if (call_args.len == 0) null else @ptrCast(@constCast(call_args.ptr));
         const raw = m.qjs.JS_Call(frame.ctx, fn_op.val, this_op.val, @intCast(call_args.len), argv_ptr);
@@ -2852,7 +2852,7 @@ inline fn executeLocalCallFlags(
         return;
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         if (!fn_op.is_obj and !m.jsc.JSValueIsObject(ctx_ref, fn_op.val)) {
@@ -3038,7 +3038,7 @@ inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local
     var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         const raw = m.qjs.JS_GetPropertyUint32(frame.ctx, obj_op.val, index);
         const caught_exc: ?ActiveEngine.Value = if (m.c_api.jsIsException(raw)) m.qjs.JS_GetException(frame.ctx) else null;
@@ -3055,7 +3055,7 @@ inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local
         return;
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
@@ -3121,7 +3121,7 @@ inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u
     var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         const consumed_val = if (val_op.needs_free) val_op.val else ActiveEngine.dupValue(frame.ctx, val_op.val);
         val_op.needs_free = false;
@@ -3139,7 +3139,7 @@ inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u
         return;
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
@@ -3195,7 +3195,7 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
     try resolved.resolveInto(args);
     const ctor_args = resolved.slice();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         const argv_ptr: [*c]m.qjs.JSValue = @ptrCast(@constCast(if (ctor_args.len == 0) null else ctor_args.ptr));
         const raw = m.qjs.JS_CallConstructor(frame.ctx, fn_op.val, @intCast(ctor_args.len), argv_ptr);
@@ -3213,7 +3213,7 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         return;
     }
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         if ((!fn_op.is_obj and !m.jsc.JSValueIsObject(ctx_ref, fn_op.val)) or !m.jsc.JSObjectIsConstructor(ctx_ref, @ptrCast(@constCast(fn_op.val)))) {
@@ -3237,7 +3237,7 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
 pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    const is_ascii_no_nul = if (comptime backend.isJscApiBackend(backend.active_backend))
+    const is_ascii_no_nul = if (comptime backend.active_traits.uses_jsc_c_api)
         @import("../backend/jsc/common.zig").isAsciiNoNul(input)
     else
         isAsciiSliceFast(input);
@@ -3250,7 +3250,7 @@ pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exceptio
     const parsed = api_backend.parseJsonLocalClassified(frame.allocator, frame.ctx, input, is_ascii_no_nul);
     if (!op_exec.finishOkOrTeardown()) {
         switch (parsed) {
-            .ok => |v| if (comptime !backend.isJscApiBackend(backend.active_backend)) ActiveEngine.freeValue(frame.ctx, v),
+            .ok => |v| if (comptime !backend.active_traits.uses_jsc_c_api) ActiveEngine.freeValue(frame.ctx, v),
             .exception => |e| ActiveEngine.freeValue(frame.ctx, e),
             .out_of_memory => {},
         }
@@ -3344,7 +3344,7 @@ pub fn localNewArrayBuffer(scope: u64, data: ?[*]const u8, len: usize, out_value
     const bytes: []const u8 = if (data) |ptr| ptr[0..len] else if (len == 0) "" else return error.InvalidArgument;
     const frame = findActiveScope(scope) orelse return error.StaleValue;
     try checkScopeOperational(frame);
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const val = @import("../backend/jsc/value.zig").newArrayBufferUnprotectedVal(frame.ctx, bytes) orelse return error.OutOfMemory;
         out_value.* = frame.pushBackendWithFlags(val, FLAG_IS_OBJ) orelse return error.OutOfMemory;
         return;
@@ -3474,7 +3474,7 @@ fn materializeForVmReturn(frame: *LocalFrame, raw_local: u64) union(enum) { ok: 
     if (decodeLocalSlot(raw_local)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return .invalid;
         var val = found.val;
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend) or isBridgeLocalBackend()) {
+        if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
             if (found.owner_frame == frame and (found.flags & FLAG_OWNED) != 0) {
                 frame.clearSlotOwnedFlag(found.slot_idx);
                 return .{ .ok = val };
@@ -3485,7 +3485,7 @@ fn materializeForVmReturn(frame: *LocalFrame, raw_local: u64) union(enum) { ok: 
             }
             return .{ .ok = duped };
         }
-        if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_jsc_c_api) {
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
                 val = promoteJscStringSlot(found.owner_frame, found.slot_idx, val) orelse return .oom;
             }
@@ -3680,7 +3680,7 @@ inline fn runLocalCallbackInFrame(
     }
 
     if (rc == 0 and out_local != 0 and exc_local == 0) {
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
             if (out_local == hyper_value.VAL_UNDEFINED.raw) return .{ .ok = backend.ActiveEngineModule.c_api.JS_UNDEFINED };
             const m = backend.ActiveEngineModule;
             if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
@@ -3913,7 +3913,7 @@ pub fn localToUtf16(
     };
     defer freeOperand(frame.ctx, op);
 
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         if (op.is_jsc_string_ref) {
             const m = @import("../backend/jsc.zig");
             const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(op.val));
@@ -3975,7 +3975,7 @@ pub fn localGet(scope: u64, object_local: u64, key: []const u8, out_value: *u64,
         .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, obj_op);
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeKeyFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
@@ -4024,7 +4024,7 @@ pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64
         .oom => return error.OutOfMemory,
     };
     defer freeOperand(frame.ctx, val_op);
-    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeKeyFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");

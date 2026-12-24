@@ -122,7 +122,7 @@ pub const Rooted = struct {
             return Rooted{ .instance_id = instance_id, .cell = null };
         };
         const identity = rootBackendIdentityCreate(ctx, v);
-        if (comptime backend.active_backend == .hermes or backend.active_backend == .jsvm or backend.active_backend == .v8) {
+        if (comptime backend.active_traits.uses_bridge_rooted_values) {
             if (identity == null) {
                 inst.allocator.destroy(cell);
                 return Rooted{ .instance_id = instance_id, .cell = null };
@@ -175,7 +175,7 @@ pub const Rooted = struct {
         if (cell.root_count == 0 and cell.protected) {
             rootBackendUnprotect(cell.ctx, cell.val);
             cell.protected = false;
-            if (comptime backend.active_backend == .hermes or backend.active_backend == .jsvm or backend.active_backend == .v8) {
+            if (comptime backend.active_traits.uses_bridge_rooted_values) {
                 cell.val = ActiveEngine.undefinedValue();
             }
         }

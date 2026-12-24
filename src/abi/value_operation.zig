@@ -62,7 +62,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 self.execution = null;
                 if (!self.owns_lease) return;
                 // Raw typed operations below use backend C APIs directly.  Keep the QuickJS stack anchor around the entire admission lease, including re-entrant getter/toString/native-callback execution.
-                if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                if (comptime backend.active_traits.supports_quickjs_vm_entry) {
                     if (self.entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(self.ctx);
                 }
                 engine.finishEvalEntry(self.id, self.lease);
@@ -270,7 +270,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                         lease.release();
                         return API_OK;
                     }
-                    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                    if (comptime backend.active_traits.supports_quickjs_vm_entry) {
                         if (ActiveEngine.tryFreeNonFinal(item.value.backend)) {
                             api_value.finishReclaimRef(shard, ref.ref);
                             lease.release();
@@ -278,7 +278,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                         }
                     }
                     api_value.publishReclaimingRef(shard, ref.ref);
-                    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
+                    if (comptime !backend.active_traits.supports_quickjs_vm_entry) {
                         ActiveEngine.freeValue(lease.ctx, item.value.backend);
                         api_value.finishReclaimRef(shard, ref.ref);
                         lease.release();
@@ -333,7 +333,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             var eval_node: engine_thread.FastEvalNode = undefined;
             const outermost_eval = if (enter_vm_exec) engine_thread.pushFastEval(&eval_node, id) else false;
 
-            if (enter_vm_exec and comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+            if (enter_vm_exec and comptime backend.active_traits.supports_quickjs_vm_entry) {
                 const qjs_state = lease.qjs_exec_state orelse {
                     engine_thread.popFastEval(&eval_node);
                     lease.release();
@@ -368,7 +368,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             if (push_access_frame) {
                 active_access_frame = frame.previous;
             }
-            if (enter_vm_exec and comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+            if (enter_vm_exec and comptime backend.active_traits.supports_quickjs_vm_entry) {
                 backend.ActiveEngineModule.lifecycle.leaveJsWithStateOpaque(lease.qjs_exec_state.?);
             }
             if (enter_vm_exec) {
@@ -524,13 +524,13 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 return .{ .status = API_INSTANCE_NOT_FOUND };
             };
             admission.runBeforeBackendEnterHookForTesting();
-            const entered_js = if (comptime backend.isQuickJsApiBackend(backend.active_backend)) backend.ActiveEngineModule.lifecycle.enterJs(ctx) else true;
+            const entered_js = if (comptime backend.active_traits.supports_quickjs_vm_entry) backend.ActiveEngineModule.lifecycle.enterJs(ctx) else true;
             if (!entered_js) {
                 engine.finishEvalEntry(id, lease);
                 return .{ .status = API_WRONG_THREAD };
             }
             if (inst.generation != lease.generation) {
-                if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                if (comptime backend.active_traits.supports_quickjs_vm_entry) {
                     if (entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(ctx);
                 }
                 engine.finishEvalEntry(id, lease);
@@ -539,7 +539,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             maybePublishFastTurn(inst, lease, ctx);
             if (!require_execution) return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .inst = inst, .shard = api_value.shardFromOpaque(inst.value_shard), .lease = lease, .entered_js = entered_js, .allocator = inst.allocator } };
             const execution = @import("../runtime/js_scheduler.zig").beginExecution(id) orelse {
-                if (comptime backend.isQuickJsApiBackend(backend.active_backend)) if (entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(ctx);
+                if (comptime backend.active_traits.supports_quickjs_vm_entry) if (entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(ctx);
                 engine.finishEvalEntry(id, lease);
                 return .{ .status = API_INSTANCE_NOT_FOUND };
             };
@@ -551,7 +551,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             const state = engine_thread.leaseStatePtr(lease) orelse return;
             if (inst.isTeardownPendingAtomic()) return;
             const owner_tid = api_value.ownerThreadId(inst.instance_id) orelse return;
-            const qjs_exec: ?*anyopaque = if (comptime backend.isQuickJsApiBackend(backend.active_backend)) blk: {
+            const qjs_exec: ?*anyopaque = if (comptime backend.active_traits.supports_quickjs_vm_entry) blk: {
                 const rt = inst.monoRuntime() orelse return;
                 break :blk backend.ActiveEngineModule.lifecycle.execStateOpaque(rt) orelse return;
             } else null;

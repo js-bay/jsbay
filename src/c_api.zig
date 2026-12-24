@@ -395,11 +395,11 @@ const LocalScopeAnchorProbe = struct {
         const self: *LocalScopeAnchorProbe = @ptrCast(@alignCast(user_data.?));
         self.called = true;
         self.nested_status = jsbay_engine_with_local_scope(self.engine, nestedCallback, self);
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
             self.anchor_before = backend.ActiveEngineModule.debugStackAnchorSp(engine.getContext(self.internal_id) orelse null);
         }
         self.type_status = jsbay_local_type(scope, value_mod.HyperValue.undefinedValue().raw, &self.kind);
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
             self.anchor_after = backend.ActiveEngineModule.debugStackAnchorSp(engine.getContext(self.internal_id) orelse null);
         }
         return API_OK;
@@ -425,14 +425,14 @@ test "c_api: local scope batches local calls without moving the stack anchor" {
     try std.testing.expect(probe.nested_called);
     try std.testing.expectEqual(API_OK, probe.type_status);
     try std.testing.expectEqual(@as(c_int, 0), probe.kind);
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         try std.testing.expect(probe.anchor_before != 0);
         try std.testing.expectEqual(probe.anchor_before, probe.anchor_after);
     }
 }
 
 test "c_api: engine creation keeps recursion below native stack limits" {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
     var eng: u64 = 0;
     try std.testing.expectEqual(API_OK, jsbay_engine_create(null, &eng));
     defer _ = jsbay_engine_destroy(eng);
@@ -1585,7 +1585,7 @@ test "c_api: evaluation and cache preserve inspector source contract" {
         try testing.expectEqual(API_OK, jsbay_engine_evaluate(eng, .{ .data = source.ptr, .len = source.len }, .{ .data = requested_filename.ptr, .len = requested_filename.len }, if (index < 2) &options else null, &value, &exception));
         defer _ = jsbay_value_release(value);
         try testing.expectEqual(@as(u64, 0), exception);
-        try testing.expectEqual(@import("build_options").bytecode_cache and backend.isQuickJsApiBackend(backend.active_backend) and index == 1, hit);
+        try testing.expectEqual(@import("build_options").bytecode_cache and backend.active_traits.uses_quickjs_c_api and index == 1, hit);
         const script_id = debugger.scriptIdForUrl(id, effective_filename);
         if (comptime inspector_enabled) {
             if (!attached) {
@@ -1723,7 +1723,7 @@ fn bindOomFinalize(_: ?*anyopaque) callconv(.c) void {
 }
 
 test "c_api: bind_local OOM clears the pending QuickJS exception" {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return;
     var eng: u64 = 0;
     const m = backend.ActiveEngineModule;
     bind_oom_finalize_count.store(0, .seq_cst);
@@ -2300,7 +2300,7 @@ fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) 
     };
     defer op.deinit();
 
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const buffers = switch (comptime backend.active_backend) {
             .quickjs => @import("backend/quickjs/buffers.zig"),
             .quickjs_ng => @import("backend/quickjs_ng/buffers.zig"),

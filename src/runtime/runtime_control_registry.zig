@@ -409,7 +409,7 @@ pub fn deinitForInstanceWithWaitObserver(
 }
 
 pub fn hermesTriggerTimeout(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     // Control-plane lease: refuse teardown_pending and keep destroyRuntime waiting so asyncTriggerTimeout cannot touch a freed Hermes runtime.
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
@@ -419,7 +419,7 @@ pub fn hermesTriggerTimeout(instance_id: i32) void {
 }
 
 pub fn hermesWatchTimeLimit(instance_id: i32, millis: u64) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     // Lease across watch/unwatch so clear_interrupt cannot race destroyRuntime freeing the Hermes runtime while the map entry still exists.
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
@@ -434,7 +434,7 @@ pub fn hermesWatchTimeLimit(instance_id: i32, millis: u64) void {
 }
 
 pub fn hermesDrainAsyncTimeout(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     // Same lease as watch/trigger: drain touches native Hermes timeout state that destroyRuntime frees.
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();

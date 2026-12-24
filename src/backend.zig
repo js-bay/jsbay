@@ -168,3 +168,144 @@ pub fn capabilityFlagsForInstance(tag: BackendType, cooperative: bool) u32 {
     }
     return flags;
 }
+
+/// Declarations guaranteed to exist on every backend facade struct.
+/// Verified at compile time for ActiveEngine.
+pub const required_backend_decls = [_][]const u8{
+    "Context",
+    "MapForEachFn",
+    "Runtime",
+    "SetForEachFn",
+    "Value",
+    "callFunction",
+    "callFunctionNoArgs",
+    "dataViewInfo",
+    "dupValue",
+    "eval",
+    "evalDiscardingResult",
+    "freeContext",
+    "freeRuntime",
+    "freeValue",
+    "getArrayBufferSliceVal",
+    "getContextOpaque",
+    "getGlobalObject",
+    "getIndex",
+    "getLength",
+    "getPropertyVal",
+    "getTypedArrayBytesVal",
+    "hasPendingCheckpointWork",
+    "hasProperty",
+    "instanceIdFromCtx",
+    "isArray",
+    "isArrayBufferVal",
+    "isBigInt",
+    "isBool",
+    "isDataView",
+    "isDate",
+    "isFunction",
+    "isMap",
+    "isNull",
+    "isNumber",
+    "isObjectVal",
+    "isSet",
+    "isString",
+    "isSymbol",
+    "isTypedArrayVal",
+    "isUndefined",
+    "jsonParseVal",
+    "jsonStringify",
+    "jsonStringifyVal",
+    "mapForEach",
+    "mapSet",
+    "mapSetToJson",
+    "mapSize",
+    "newArray",
+    "newArrayBufferCopyVal",
+    "newArrayBufferNoCopyVal",
+    "newBigIntI64",
+    "newBigIntU64",
+    "newBoolVal",
+    "newContext",
+    "newDataViewFromBuffer",
+    "newDate",
+    "newFloat64Val",
+    "newInt32Val",
+    "newMap",
+    "newMapFromJson",
+    "newNullVal",
+    "newObject",
+    "newRuntime",
+    "newSet",
+    "newSetFromJson",
+    "newStringVal",
+    "newTypedArrayFromBufferVal",
+    "newUndefinedVal",
+    "nullValue",
+    "processPendingJobs",
+    "registerConsole",
+    "registerTimers",
+    "runGc",
+    "sameValue",
+    "setAdd",
+    "setContextOpaque",
+    "setForEach",
+    "setMaxStackSize",
+    "setPropertyStr",
+    "setSize",
+    "toBigIntI64",
+    "toBigIntU64",
+    "toBool",
+    "toDateMs",
+    "toFloat64",
+    "toInt32",
+    "undefinedValue",
+    "valueToString",
+    "valueToStringAlloc",
+    "valueToStringVal",
+};
+
+pub fn assertBackendContract(comptime BackendStruct: type) void {
+    inline for (required_backend_decls) |decl_name| {
+        if (!@hasDecl(BackendStruct, decl_name)) {
+            @compileError("ActiveEngine backend is missing required declaration: " ++ decl_name);
+        }
+    }
+}
+
+comptime {
+    assertBackendContract(ActiveEngine);
+}
+
+/// Comptime capability traits for the active backend, used by shared layers
+/// instead of ad-hoc backend tag comparisons.
+pub const Traits = struct {
+    uses_quickjs_c_api: bool,
+    uses_jsc_c_api: bool,
+    uses_bridge_rooted_values: bool,
+    uses_bridge_local_bind: bool,
+    uses_spike_throw: bool,
+    supports_persistent_bytecode_cache: bool,
+    supports_v8_interrupt: bool,
+    supports_jsc_interrupt: bool,
+    supports_hermes_watchdog: bool,
+    supports_jsc_remote_inspector: bool,
+    supports_quickjs_vm_entry: bool,
+};
+
+pub fn traitsFor(comptime tag: BackendType) Traits {
+    return .{
+        .uses_quickjs_c_api = isQuickJsApiBackend(tag),
+        .uses_jsc_c_api = isJscApiBackend(tag),
+        .uses_bridge_rooted_values = tag == .hermes or tag == .jsvm or tag == .v8,
+        .uses_bridge_local_bind = tag == .v8 or tag == .jsvm,
+        .uses_spike_throw = isSpikeBackend(tag) or tag == .jsvm,
+        .supports_persistent_bytecode_cache = isQuickJsApiBackend(tag) or tag == .v8,
+        .supports_v8_interrupt = tag == .v8,
+        .supports_jsc_interrupt = tag == .jsc,
+        .supports_hermes_watchdog = tag == .hermes,
+        .supports_jsc_remote_inspector = tag == .jsc,
+        .supports_quickjs_vm_entry = isQuickJsApiBackend(tag),
+    };
+}
+
+pub const active_traits: Traits = traitsFor(active_backend);

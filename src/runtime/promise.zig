@@ -87,7 +87,7 @@ pub const Deferred = struct {
         defer ActiveEngine.freeValue(ctx, fn_val);
 
         // A previous eval may have left a QuickJS exception pending when the caller did not inspect the exception object. Drop it so resolve / reject still run. This does not make later evals fail; it clears the slot the same way a caught exception would.
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) clearStaleQuickJsException(ctx);
+        if (comptime backend.active_traits.uses_quickjs_c_api) clearStaleQuickJsException(ctx);
 
         var args = [_]Local{value};
         const undef = ActiveEngine.newUndefinedVal(ctx);
@@ -118,7 +118,7 @@ pub const Deferred = struct {
         // Drain microtask queue so .then / .catch callbacks run synchronously.
         ActiveEngine.processPendingJobs(ctx);
 
-        if (backend.isJscApiBackend(backend.active_backend) and call_ok) {
+        if (backend.active_traits.uses_jsc_c_api and call_ok) {
             noteJscSettlement(ctx, self.instance_id, self.promise, slot == &self.resolve_fn, value);
         }
         // Release the resolving callbacks but keep `promise_keep` alive — the caller may still be holding `self.promise` (e.g. it was already returned to JS, but the Deferred remains on their stack until deinit).
@@ -136,7 +136,7 @@ pub const Deferred = struct {
 
     /// Release the promise Local and any still-held resolving callbacks. Safe to call multiple times, and safe if the promise was already settled.
     pub fn deinit(self: *Deferred) void {
-        if (backend.isJscApiBackend(backend.active_backend)) {
+        if (backend.active_traits.uses_jsc_c_api) {
             if (ctxFor(self.instance_id)) |ctx| forgetJscPromise(ctx, self.promise);
         }
         if (comptime backend.active_backend == .hermes) {
@@ -470,7 +470,7 @@ fn jscPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
 }
 
 fn noteJscSettlement(ctx: ActiveEngine.Context, instance_id: i32, promise: Local, fulfilled: bool, value: Local) void {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.uses_jsc_c_api) return;
     const eh = @import("../backend/jsc/error_handling.zig");
     eh.jscPromiseNote(
         @ptrCast(ctx),
@@ -482,7 +482,7 @@ fn noteJscSettlement(ctx: ActiveEngine.Context, instance_id: i32, promise: Local
 }
 
 fn forgetJscPromise(ctx: ActiveEngine.Context, promise: Local) void {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.uses_jsc_c_api) return;
     const eh = @import("../backend/jsc/error_handling.zig");
     eh.jscPromiseForget(@ptrCast(ctx), @ptrCast(promise));
 }

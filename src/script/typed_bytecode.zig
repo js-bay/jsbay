@@ -94,11 +94,11 @@ test "typed bytecode: compile and run preserve live values and throw values" {
     const lease = @import("../runtime/owner_admission.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
-    const entered_js = if (comptime backend.isQuickJsApiBackend(backend.active_backend))
+    const entered_js = if (comptime backend.active_traits.supports_quickjs_vm_entry)
         backend.ActiveEngineModule.lifecycle.enterJs(ctx)
     else
         true;
-    defer if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    defer if (comptime backend.active_traits.supports_quickjs_vm_entry) {
         if (entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(ctx);
     };
     try testing.expect(entered_js);
