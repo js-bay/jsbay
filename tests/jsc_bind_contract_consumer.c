@@ -85,7 +85,7 @@ static jsbay_status_t exc_num_turn(jsbay_scope_t scope, void *user_data) {
     return JSBAY_OK;
 }
 
-static int eval_ok(jsbay_engine_t id, const char *source) {
+static int eval_ok(int id, const char *source) {
     jsbay_value_t value = 0, exception = 0;
     const jsbay_utf8_t input = { (const uint8_t *)source, strlen(source) };
     const jsbay_status_t status = jsbay_engine_evaluate(id, input, TEXT("bind-contract.js"), NULL, &value, &exception);
@@ -93,22 +93,22 @@ static int eval_ok(jsbay_engine_t id, const char *source) {
     return jsbay_value_release(value) == JSBAY_OK;
 }
 
-static int eval_number(jsbay_engine_t id, const char *source, double *out) {
+static int eval_number(int id, const char *source, double *out) {
     struct eval_num_ctx ctx = { source, 0, 0 };
     if (jsbay_engine_with_turn(id, eval_num_turn, &ctx) != JSBAY_OK || !ctx.ok) return 0;
     *out = ctx.number;
     return 1;
 }
 
-static int throws_number(jsbay_engine_t id, jsbay_value_t exception, double expected) {
+static int throws_number(int id, jsbay_value_t exception, double expected) {
     struct exc_num_ctx ctx = { exception, expected, 0 };
     return exception != 0 && jsbay_engine_with_turn(id, exc_num_turn, &ctx) == JSBAY_OK && ctx.ok;
 }
 
 int main(void) {
-    jsbay_engine_t id = 941;
+    const int id = 941;
     jsbay_value_t function = 0, exception = 0;
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
+    CHECK(jsbay_engine_create(id, NULL, NULL));
 
     CHECK(eval_ok(id, "Object.defineProperty(globalThis, 'blocked', { value: 1, writable: false, configurable: false });"));
     CHECK(jsbay_engine_bind_local(id, TEXT("blocked"), noop, NULL, finish, &function, &exception) == JSBAY_EXCEPTION);

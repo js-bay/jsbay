@@ -1,10 +1,9 @@
 //! Generation-scoped source submissions executed by the owner's native dispatch queue.
 
 const std = @import("std");
-const process_allocator = @import("process_allocator.zig");
 const engine = @import("../engine.zig");
 const dispatch = @import("dispatch.zig");
-const engine_thread = @import("owner_admission.zig");
+const engine_thread = @import("engine_thread.zig");
 const instance_map = @import("instance_map.zig");
 const runtime_control = @import("runtime_control.zig");
 const host_value = @import("../abi/host_value.zig");
@@ -17,8 +16,7 @@ pub const Status = enum(c_int) {
     cancelled = 2,
 };
 
-const engine_handle = @import("../abi/engine_handle.zig");
-pub const Callback = *const fn (u64, Status, ?[*]const u8, usize, ?*anyopaque) callconv(.c) void;
+pub const Callback = *const fn (i32, u64, Status, ?[*]const u8, usize, ?*anyopaque) callconv(.c) void;
 
 pub const Submission = struct {
     allocator: std.mem.Allocator,
@@ -52,9 +50,9 @@ pub const Submission = struct {
     }
 
     fn fence(instance_id: i32, generation: u64, seal_shutdown: bool, callback: ?Callback, user_data: ?*anyopaque) ?*Submission {
-        const submission = process_allocator.allocator.create(Submission) catch return null;
+        const submission = std.heap.c_allocator.create(Submission) catch return null;
         submission.* = .{
-            .allocator = process_allocator.allocator,
+            .allocator = std.heap.c_allocator,
             .instance_id = instance_id,
             .generation = generation,
             .source = &.{},
@@ -96,8 +94,8 @@ pub fn runScript(ctx: ?*anyopaque) void {
         }
     }
     const result = engine.evalScriptWithOptions(submission.instance_id, submission.source, submission.filename, .{ .stringify_result = false });
-    defer if (result.result) |value| process_allocator.allocator.free(@constCast(value));
-    defer if (result.err_is_heap) if (result.err) |message| process_allocator.allocator.free(@constCast(message));
+    defer if (result.result) |value| std.heap.c_allocator.free(@constCast(value));
+    defer if (result.err_is_heap) if (result.err) |message| std.heap.c_allocator.free(@constCast(message));
     if (result.err) |message| {
         submission.status = .exception;
         const detail = if (message.len == 0) "script exception" else message;
@@ -121,7 +119,8 @@ pub fn complete(ctx: ?*anyopaque) void {
     if (submission.callback) |callback| {
         const message = submission.error_message;
         callback(
-            engine_handle.encode(submission.instance_id, submission.generation),
+            submission.instance_id,
+            submission.generation,
             submission.status,
             if (message) |text| text.ptr else null,
             if (message) |text| text.len else 0,
@@ -176,7 +175,7 @@ pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, g
 
 /// Copies source and filename before returning. An accepted submission completes exactly once after the dispatch turn checkpoint.
 pub fn postScript(instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
-    return postScriptWithAllocator(process_allocator.allocator, instance_id, generation, source, filename, callback, user_data);
+    return postScriptWithAllocator(std.heap.c_allocator, instance_id, generation, source, filename, callback, user_data);
 }
 
 /// A fence preserves queue order and can atomically seal a graceful shutdown once it entered the instance queue.
@@ -279,7 +278,7 @@ pub fn postGcWithAllocator(allocator: std.mem.Allocator, instance_id: i32, gener
 
 /// Generation-scoped asynchronous GC request posted to the engine event loop. Redundant requests are debounced.
 pub fn postGc(instance_id: i32, generation: u64) PostGcError!bool {
-    return postGcWithAllocator(process_allocator.allocator, instance_id, generation);
+    return postGcWithAllocator(std.heap.c_allocator, instance_id, generation);
 }
 
 const testing = std.testing;
@@ -290,7 +289,9 @@ const Probe = struct {
     saw_error: bool = false,
 };
 
-fn record(_: u64, status: Status, error_data: ?[*]const u8, error_len: usize, user_data: ?*anyopaque) callconv(.c) void {
+fn record(instance_id: i32, generation: u64, status: Status, error_data: ?[*]const u8, error_len: usize, user_data: ?*anyopaque) callconv(.c) void {
+    _ = instance_id;
+    _ = generation;
     const probe: *Probe = @ptrCast(@alignCast(user_data orelse unreachable));
     probe.statuses[probe.calls] = status;
     probe.calls += 1;
@@ -332,7 +333,7 @@ test "submission: discards successful object results without invoking toJSON" {
         calls: usize = 0,
         status: Status = .cancelled,
 
-        fn record(_: u64, status: Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+        fn record(_: i32, _: u64, status: Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
             self.calls += 1;
             self.status = status;
@@ -346,9 +347,47 @@ test "submission: discards successful object results without invoking toJSON" {
     try testing.expectEqual(Status.completed, probe.status);
 
     const state = engine.evalScript(instance_id, "__submission_json_count + ':' + __submission_checkpoint", "<submission-result-check>");
-    defer if (state.result) |value| process_allocator.allocator.free(@constCast(value));
+    defer if (state.result) |value| std.heap.c_allocator.free(@constCast(value));
     try testing.expect(state.err == null);
     try testing.expectEqualStrings("0:1", state.result.?);
+}
+
+test "submission: packed backend discards successful object results" {
+    if (!backend.multi_pack) return error.SkipZigTest;
+    var available: [8]c_api.BackendC = undefined;
+    const count = c_api.jsbay_available_backends(&available, available.len);
+    const primary = c_api.jsbay_library_backend();
+    var exercised: usize = 0;
+    for (available[0..count]) |tag| {
+        if (@backingInt(tag) == primary) continue;
+        const instance_id: i32 = 58_314 + @as(i32, @intCast(exercised));
+        var options = c_api.EngineCreateOptionsC{ .struct_size = @sizeOf(c_api.EngineCreateOptionsC), .backend = tag };
+        try testing.expect(c_api.jsbay_engine_create_with_options(instance_id, &options));
+        defer engine.destroy(instance_id);
+        const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+        const CallbackProbe = struct {
+            calls: usize = 0,
+            status: Status = .cancelled,
+
+            fn record(_: i32, _: u64, status: Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
+                self.calls += 1;
+                self.status = status;
+            }
+        };
+        var probe = CallbackProbe{};
+        const source = "globalThis.__submission_json_count = 0; globalThis.__submission_checkpoint = 0; queueMicrotask(() => { __submission_checkpoint = 1; }); ({ toJSON() { __submission_json_count += 1; return 1; } })";
+        try testing.expect(postScript(instance_id, token.generation, source, "<packed-submission-result>", CallbackProbe.record, @ptrCast(&probe)));
+        try testing.expect(dispatch.tickInstance(instance_id) >= 1);
+        try testing.expectEqual(@as(usize, 1), probe.calls);
+        try testing.expectEqual(Status.completed, probe.status);
+        const state = engine.evalScript(instance_id, "__submission_json_count + ':' + __submission_checkpoint", "<packed-submission-result-check>");
+        defer if (state.result) |value| std.heap.c_allocator.free(@constCast(value));
+        try testing.expect(state.err == null);
+        try testing.expectEqualStrings("0:1", state.result.?);
+        exercised += 1;
+    }
+    if (exercised == 0) return error.SkipZigTest;
 }
 
 test "submission: stale generation is rejected without a callback" {

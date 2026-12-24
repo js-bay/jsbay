@@ -176,7 +176,7 @@ static jsbay_status_t run_in_turn(jsbay_scope_t scope, void *ud) {
 int main(int argc, char **argv) {
     const char *backend = argc > 1 ? argv[1] : "quickjs_ng";
     jsbay_engine_create_result_t res = {.struct_size = sizeof(res)};
-    if (jsbay_engine_create_ex(1, NULL, NULL, &res) != JSBAY_OK)
+    if (jsbay_engine_create_ex(1, NULL, NULL, JSBAY_CREATE_FLAG_SYNCHRONOUS, &res) != JSBAY_OK)
         return 2;
     run_args_t args = {.backend = backend};
     if (jsbay_engine_with_turn(1, run_in_turn, &args) != JSBAY_OK)

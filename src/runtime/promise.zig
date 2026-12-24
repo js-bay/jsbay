@@ -29,7 +29,7 @@
 const std = @import("std");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("owner_admission.zig");
+const engine_thread = @import("engine_thread.zig");
 const instance_map = @import("instance_map.zig");
 const reference = @import("../value/reference.zig");
 
@@ -87,7 +87,7 @@ pub const Deferred = struct {
         defer ActiveEngine.freeValue(ctx, fn_val);
 
         // A previous eval may have left a QuickJS exception pending when the caller did not inspect the exception object. Drop it so resolve / reject still run. This does not make later evals fail; it clears the slot the same way a caught exception would.
-        if (comptime backend.active_traits.uses_quickjs_c_api) clearStaleQuickJsException(ctx);
+        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) clearStaleQuickJsException(ctx);
 
         var args = [_]Local{value};
         const undef = ActiveEngine.newUndefinedVal(ctx);
@@ -118,7 +118,7 @@ pub const Deferred = struct {
         // Drain microtask queue so .then / .catch callbacks run synchronously.
         ActiveEngine.processPendingJobs(ctx);
 
-        if (backend.active_traits.uses_jsc_c_api and call_ok) {
+        if (backend.isJscApiBackend(backend.active_backend) and call_ok) {
             noteJscSettlement(ctx, self.instance_id, self.promise, slot == &self.resolve_fn, value);
         }
         // Release the resolving callbacks but keep `promise_keep` alive — the caller may still be holding `self.promise` (e.g. it was already returned to JS, but the Deferred remains on their stack until deinit).
@@ -136,7 +136,7 @@ pub const Deferred = struct {
 
     /// Release the promise Local and any still-held resolving callbacks. Safe to call multiple times, and safe if the promise was already settled.
     pub fn deinit(self: *Deferred) void {
-        if (backend.active_traits.uses_jsc_c_api) {
+        if (backend.isJscApiBackend(backend.active_backend)) {
             if (ctxFor(self.instance_id)) |ctx| forgetJscPromise(ctx, self.promise);
         }
         if (comptime backend.active_backend == .hermes) {
@@ -267,7 +267,25 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
         },
-        .jsc, .escargot, .hermes, .jsvm, .v8 => return .unsupported,
+        .hermes => {
+            const ctx = ctxFor(instance_id) orelse return .unsupported;
+            const c = @import("../backend/hermes/c_api.zig");
+            if (observer) |func| {
+                hermesRemoveObserver(instance_id);
+                if (hermes_observer_count == max_hermes_observers) return .out_of_memory;
+                hermes_observers[hermes_observer_count] = .{ .instance_id = instance_id, .observer = func, .userdata = userdata };
+                hermes_observer_count += 1;
+                if (!c.hermes_set_error_observer(ctx, instance_id, &hermesObserverTrampoline, null)) {
+                    hermesRemoveObserver(instance_id);
+                    return .out_of_memory;
+                }
+            } else {
+                _ = c.hermes_set_error_observer(ctx, instance_id, null, null);
+                hermesRemoveObserver(instance_id);
+            }
+            return .applied;
+        },
+        .jsc, .escargot, .jsvm, .v8 => return .unsupported,
     }
 }
 
@@ -470,7 +488,7 @@ fn jscPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
 }
 
 fn noteJscSettlement(ctx: ActiveEngine.Context, instance_id: i32, promise: Local, fulfilled: bool, value: Local) void {
-    if (comptime !backend.active_traits.uses_jsc_c_api) return;
+    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
     const eh = @import("../backend/jsc/error_handling.zig");
     eh.jscPromiseNote(
         @ptrCast(ctx),
@@ -482,7 +500,7 @@ fn noteJscSettlement(ctx: ActiveEngine.Context, instance_id: i32, promise: Local
 }
 
 fn forgetJscPromise(ctx: ActiveEngine.Context, promise: Local) void {
-    if (comptime !backend.active_traits.uses_jsc_c_api) return;
+    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
     const eh = @import("../backend/jsc/error_handling.zig");
     eh.jscPromiseForget(@ptrCast(ctx), @ptrCast(promise));
 }
@@ -648,4 +666,49 @@ fn v8PromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     const st = c.v8_promise_state(ctx, value);
     if (st != 1 and st != 2) return null;
     return c.v8_promise_result(ctx, value);
+}
+
+// Hermes typed observers are kept per instance; the bridge calls back with borrowed Hermes values and the instance id.
+const HermesObserverEntry = struct { instance_id: i32, observer: ErrorObserver, userdata: ?*anyopaque };
+const max_hermes_observers = 256;
+var hermes_observers: [max_hermes_observers]HermesObserverEntry = undefined;
+var hermes_observer_count: usize = 0;
+
+fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.ActiveEngine.Value, value_val: backend.ActiveEngine.Value, _: ?*anyopaque) callconv(.c) void {
+    var found: ?HermesObserverEntry = null;
+    for (hermes_observers[0..hermes_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) found = entry;
+    }
+    const entry = found orelse return;
+    const api_value = @import("../abi/api_value.zig");
+    const types = @import("../types.zig");
+    const promise_handle: u64 = if (kind == 0 or promise_val == null) 0 else api_value.putBorrowed(instance_id, promise_val) orelse return;
+    defer if (promise_handle != 0) api_value.revokeBorrowed(promise_handle);
+    const value_handle = api_value.putBorrowed(instance_id, value_val) orelse return;
+    defer api_value.revokeBorrowed(value_handle);
+    var event = types.ErrorEvent{
+        .struct_size = @sizeOf(types.ErrorEvent),
+        .kind = @fromBackingInt(@intCast(kind)),
+        .instance_id = instance_id,
+        .promise = promise_handle,
+        .value = value_handle,
+    };
+    entry.observer(&event, entry.userdata);
+}
+
+fn hermesRemoveObserver(instance_id: i32) void {
+    var i: usize = 0;
+    while (i < hermes_observer_count) {
+        if (hermes_observers[i].instance_id == instance_id) {
+            hermes_observer_count -= 1;
+            hermes_observers[i] = hermes_observers[hermes_observer_count];
+        } else i += 1;
+    }
+}
+
+pub fn hermesHasErrorObserver(instance_id: i32) bool {
+    for (hermes_observers[0..hermes_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) return true;
+    }
+    return false;
 }

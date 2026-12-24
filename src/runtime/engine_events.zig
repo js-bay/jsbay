@@ -7,7 +7,6 @@ const types = @import("../types.zig");
 const instance_map = @import("instance_map.zig");
 
 const Snapshot = struct {
-    engine: u64,
     handler: types.EngineEventHandler,
     user_data: ?*anyopaque,
 };
@@ -16,7 +15,7 @@ fn snapshot(instance_id: i32) ?Snapshot {
     return instance_map.withInstanceReturn(instance_id, struct {
         pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?Snapshot {
             const handler = inst.event_handler orelse return null;
-            return .{ .engine = inst.handle(), .handler = handler, .user_data = inst.event_user_data };
+            return .{ .handler = handler, .user_data = inst.event_user_data };
         }
     }{});
 }
@@ -44,7 +43,7 @@ pub fn fire(
     var event = types.EngineEvent{
         .struct_size = @sizeOf(types.EngineEvent),
         .kind = kind,
-        .engine = target.engine,
+        .instance_id = @intCast(instance_id),
         .status = status,
         .detail = detail,
         .message = message,

@@ -110,7 +110,7 @@ static jsbay_status_t read_number_cb(jsbay_scope_t scope, void *ud) {
     if (c->status == JSBAY_OK) c->status = jsbay_local_to_number(scope, local, &c->out);
     return JSBAY_OK;
 }
-static jsbay_status_t read_number(jsbay_engine_t id, jsbay_value_t value, double *out) {
+static jsbay_status_t read_number(int id, jsbay_value_t value, double *out) {
     struct ReadNumberCtx c = {value, 0.0, JSBAY_OK};
     jsbay_status_t s = jsbay_engine_with_turn(id, read_number_cb, &c);
     *out = c.out;
@@ -125,7 +125,7 @@ static jsbay_status_t read_bool_cb(jsbay_scope_t scope, void *ud) {
     if (c->status == JSBAY_OK) c->status = jsbay_local_to_bool(scope, local, &c->out);
     return JSBAY_OK;
 }
-static jsbay_status_t read_bool(jsbay_engine_t id, jsbay_value_t value, bool *out) {
+static jsbay_status_t read_bool(int id, jsbay_value_t value, bool *out) {
     struct ReadBoolCtx c = {value, false, JSBAY_OK};
     jsbay_status_t s = jsbay_engine_with_turn(id, read_bool_cb, &c);
     *out = c.out;
@@ -140,7 +140,7 @@ static jsbay_status_t read_utf8_cb(jsbay_scope_t scope, void *ud) {
     if (c->status == JSBAY_OK) c->status = jsbay_local_to_utf8_into(scope, local, (uint8_t *)c->buf, sizeof(c->buf), &c->len, &ex);
     return JSBAY_OK;
 }
-static jsbay_status_t read_utf8(jsbay_engine_t id, jsbay_value_t value, char *buf, size_t cap, size_t *out_len) {
+static jsbay_status_t read_utf8(int id, jsbay_value_t value, char *buf, size_t cap, size_t *out_len) {
     struct ReadUtf8Ctx c;
     c.value = value;
     c.len = 0;
@@ -170,12 +170,12 @@ static void sleep_ms(unsigned ms) {
 }
 
 static int test_suspend_resume(void) {
-    const jsbay_engine_t id = 9201;
+    const int id = 9201;
     SoftHost host;
     int fired = 0;
     jsbay_value_t fn = 0, val = 0, exc = 0;
     soft_init(&host);
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
+    CHECK(jsbay_engine_create(id, NULL, NULL));
     CHECK(jsbay_engine_attach_loop(id, soft_schedule, soft_cancel, &host) == JSBAY_OK);
     /* drain initial attach schedule if any */
     soft_run_next(&host);
@@ -189,8 +189,8 @@ static int test_suspend_resume(void) {
 
     size_t cancels_before = host.cancel_count;
     size_t schedules_before = host.schedule_count;
-    CHECK(jsbay_engine_suspend(id) == JSBAY_OK);
-    { bool susp = false; CHECK(jsbay_engine_is_suspended(id, &susp) == JSBAY_OK && susp); }
+    CHECK(jsbay_engine_suspend(id));
+    CHECK(jsbay_engine_is_suspended(id));
     CHECK(host.cancel_count == cancels_before + 1);
     CHECK(host.alive == 1);
     CHECK(host.has_task == 0);
@@ -206,8 +206,8 @@ static int test_suspend_resume(void) {
         CHECK(jsbay_value_release(val) == JSBAY_OK);
     }
 
-    CHECK(jsbay_engine_resume(id) == JSBAY_OK);
-    { bool susp = true; CHECK(jsbay_engine_is_suspended(id, &susp) == JSBAY_OK && !susp); }
+    CHECK(jsbay_engine_resume(id));
+    CHECK(!jsbay_engine_is_suspended(id));
     CHECK(host.schedule_count > schedules_before);
     CHECK(jsbay_engine_loop_status(id) == JSBAY_OK);
 
@@ -237,36 +237,36 @@ static int test_suspend_resume(void) {
 }
 
 static int test_admission_obs(void) {
-    const jsbay_engine_t id = 9202;
+    const int id = 9202;
     jsbay_admission_class_t cls = JSBAY_ADMISSION_BACKGROUND;
     jsbay_resource_global_usage_t global;
     jsbay_instance_snapshot_t snap;
-    jsbay_engine_t ids[8];
+    int ids[8];
     size_t n;
     memset(&global, 0, sizeof(global));
     global.struct_size = sizeof(global);
     memset(&snap, 0, sizeof(snap));
     snap.struct_size = sizeof(snap);
 
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
-    CHECK(jsbay_engine_get_admission_class(id, &cls) == JSBAY_OK);
+    CHECK(jsbay_engine_create(id, NULL, NULL));
+    CHECK(jsbay_engine_get_admission_class(id, &cls));
     CHECK(cls == JSBAY_ADMISSION_FOREGROUND);
-    CHECK(jsbay_engine_set_admission_class(id, JSBAY_ADMISSION_BACKGROUND) == JSBAY_OK);
-    CHECK(jsbay_engine_get_admission_class(id, &cls) == JSBAY_OK);
+    CHECK(jsbay_engine_set_admission_class(id, JSBAY_ADMISSION_BACKGROUND));
+    CHECK(jsbay_engine_get_admission_class(id, &cls));
     CHECK(cls == JSBAY_ADMISSION_BACKGROUND);
     CHECK(jsbay_resource_global_usage(&global));
     CHECK(global.fg_headroom_timers > 0 || global.max_timers < 4);
     CHECK(global.bg_effective_max_timers <= global.max_timers);
-    CHECK(jsbay_engine_set_admission_class(id, JSBAY_ADMISSION_FOREGROUND) == JSBAY_OK);
-    CHECK(jsbay_engine_list(ids, 8, &n) == JSBAY_OK);
+    CHECK(jsbay_engine_set_admission_class(id, JSBAY_ADMISSION_FOREGROUND));
+    n = jsbay_engine_list(ids, 8);
     {
         size_t i;
         int found = 0;
         for (i = 0; i < n && i < 8; i++) if (ids[i] == id) found = 1;
         CHECK(found);
     }
-    CHECK(jsbay_engine_snapshot(id, &snap) == JSBAY_OK);
-    CHECK(snap.engine == id);
+    CHECK(jsbay_engine_snapshot(id, &snap));
+    CHECK(snap.instance_id == id);
     CHECK(snap.admission_class == JSBAY_ADMISSION_FOREGROUND);
     jsbay_engine_destroy(id);
     if (g_failures == 0) puts("PASS: harmony device admission class + list/snapshot");
@@ -292,7 +292,7 @@ static void *sync_complete_thread(void *data) {
     return NULL;
 }
 
-static void sync_start(jsbay_engine_t instance_id, void *user_data, uint64_t request_id,
+static void sync_start(int instance_id, void *user_data, uint64_t request_id,
     jsbay_value_t this_value, size_t argc, const jsbay_value_t *args) {
     (void)instance_id; (void)this_value; (void)argc; (void)args;
     struct SyncState *st = (struct SyncState *)user_data;
@@ -301,12 +301,12 @@ static void sync_start(jsbay_engine_t instance_id, void *user_data, uint64_t req
 }
 
 static int test_bind_sync(void) {
-    const jsbay_engine_t id = 9203;
+    const int id = 9203;
     struct SyncState st;
     jsbay_value_t fn = 0, val = 0, exc = 0;
     void *join_rc = NULL;
     memset(&st, 0, sizeof(st));
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
+    CHECK(jsbay_engine_create(id, NULL, NULL));
 
     st.kind = 0;
     CHECK(jsbay_engine_bind_sync(id, TEXT("p0SyncStr"), sync_start, &st, NULL, 2000, &fn, &exc) == JSBAY_OK);

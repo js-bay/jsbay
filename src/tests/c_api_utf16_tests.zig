@@ -28,8 +28,9 @@ test "quickjs-ng: UTF-16 widening OOM clears its pending exception" {
 }
 
 test "c_api: local UTF-16 string input and output preserve code units" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     const Ctx = struct {
         err: ?anyerror = null,
@@ -80,8 +81,9 @@ test "c_api: local UTF-16 string input and output preserve code units" {
 }
 
 test "c_api: local UTF-16 string input accepts empty strings and rejects invalid pointers" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     const Ctx = struct {
         err: ?anyerror = null,
@@ -127,8 +129,9 @@ test "c_api: local UTF-16 string input accepts empty strings and rejects invalid
 }
 
 test "c_api: UTF-8 and SSO local strings can be read as UTF-16" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     const Ctx = struct {
         err: ?anyerror = null,
@@ -175,8 +178,9 @@ test "c_api: UTF-8 and SSO local strings can be read as UTF-16" {
 }
 
 test "c_api: local UTF-16 output preserves toString exceptions" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     const Ctx = struct {
         err: ?anyerror = null,
@@ -232,8 +236,9 @@ test "c_api: local UTF-16 output preserves toString exceptions" {
 
 test "local UTF-16 conversion uses the supplied allocator" {
     const local_scope = @import("../abi/local_scope.zig");
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     const Ctx = struct {
         err: ?anyerror = null,

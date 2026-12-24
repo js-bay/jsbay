@@ -24,7 +24,7 @@ struct state {
     int failed;
     enum command command;
     int completed;
-    jsbay_engine_t instance_id;
+    int instance_id;
     uint16_t port;
     jsbay_value_t function;
 };
@@ -118,11 +118,11 @@ static void *owner_main(void *opaque) {
     const char source[] = "(() => {\nfunction workload() {\nlet sum = 0;\nfor (let i = 0; i < "
                           "1000; i++) {\nsum += i;\n}\nreturn sum;\n}\nfunction "
                           "unusedBreakpointTarget() { return 0; }\nreturn workload;\n})()";
-    if (jsbay_engine_create(NULL, &state->instance_id) != JSBAY_OK)
+    if (!jsbay_engine_create(state->instance_id, NULL, NULL))
         state->failed = 1;
     else
         created = 1;
-    if (!state->failed && jsbay_engine_inspector_start(state->instance_id, 0, &state->port) != JSBAY_OK)
+    if (!state->failed && !jsbay_engine_inspector_start(state->instance_id, 0, &state->port))
         state->failed = 1;
     else if (!state->failed)
         inspector_started = 1;
@@ -188,7 +188,7 @@ done:
 int main(void) {
     struct state state;
     memset(&state, 0, sizeof(state));
-    state.instance_id = JSBAY_ENGINE_INVALID;
+    state.instance_id = 744001;
     pthread_mutex_init(&state.mutex, NULL);
     pthread_cond_init(&state.changed, NULL);
     pthread_t owner;
@@ -219,7 +219,7 @@ int main(void) {
         state.command = next;
         state.completed = 0;
         pthread_mutex_unlock(&state.mutex);
-        if (jsbay_engine_stop_loop(state.instance_id) != JSBAY_OK)
+        if (!jsbay_engine_stop_loop(state.instance_id))
             break;
         pthread_mutex_lock(&state.mutex);
         while (!state.completed && next != COMMAND_QUIT)

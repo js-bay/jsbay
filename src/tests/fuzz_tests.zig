@@ -24,35 +24,35 @@ const BufferTracker = struct {
 };
 
 const PersistentEngine = struct {
-    id: ?u64 = null,
+    id: ?i32 = null,
     runs: usize = 0,
     has_execution_budget: bool = false,
     tracker: BufferTracker = .{},
 
-    fn ensure(self: *PersistentEngine) !u64 {
+    fn ensure(self: *PersistentEngine) !i32 {
         if (self.id) |id| {
             self.runs += 1;
             if (self.runs >= 128) {
                 self.deinit();
             } else {
-                if ((self.runs & 31) == 0) _ = runtime_control.runGc(helpers.internalId(id));
+                if ((self.runs & 31) == 0) _ = runtime_control.runGc(id);
                 return id;
             }
         }
-        var eng: u64 = 0;
-        if (c_api.jsbay_engine_create(null, &eng) != 0) return error.EngineCreateFailed;
-        errdefer _ = c_api.jsbay_engine_destroy(eng);
-        _ = runtime_control.setMemoryLimit(helpers.internalId(eng), 4 * 1024 * 1024);
-        self.has_execution_budget = runtime_control.supportsMidScriptUserInterrupt() and runtime_control.setExecutionBudget(helpers.internalId(eng), 5);
-        self.id = eng;
+        const id = helpers.nextInstanceId();
+        if (!c_api.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
+        errdefer c_api.jsbay_engine_destroy(id);
+        _ = runtime_control.setMemoryLimit(id, 4 * 1024 * 1024);
+        self.has_execution_budget = runtime_control.supportsMidScriptUserInterrupt() and runtime_control.setExecutionBudget(id, 5);
+        self.id = id;
         self.runs = 0;
-        return eng;
+        return id;
     }
 
     fn deinit(self: *PersistentEngine) void {
         if (self.id) |id| {
-            if (self.has_execution_budget) _ = runtime_control.setExecutionBudget(helpers.internalId(id), 0);
-            _ = c_api.jsbay_engine_destroy(id);
+            if (self.has_execution_budget) _ = runtime_control.setExecutionBudget(id, 0);
+            c_api.jsbay_engine_destroy(id);
             self.id = null;
             self.has_execution_budget = false;
         }
@@ -91,7 +91,7 @@ fn fuzzBoundedEval(state: *PersistentEngine, smith: *testing.Smith) !void {
     const id = try state.ensure();
     if (!state.has_execution_budget) return;
 
-    const res = engine.evalScript(helpers.internalId(id), buf[0..len], "<fuzz>");
+    const res = engine.evalScript(id, buf[0..len], "<fuzz>");
     helpers.freeEvalResult(res);
 }
 

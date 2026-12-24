@@ -15,7 +15,7 @@ const SignalStop = @import("signal_stop.zig").SignalStop;
 const inspector = zjs.inspector;
 const types = zjs.types;
 
-fn logHandler(_: u64, level: types.LogLevel, msg: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+fn logHandler(_: i32, level: types.LogLevel, msg: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     const tag = switch (level) {
         .debug => "log",
         .info => "info",

@@ -48,7 +48,7 @@ const isHandlerReady = control_registry.isHandlerReady;
 const takeState = control_registry.takeState;
 
 fn jscPollingControlsUnavailable(state: *const InterruptState) bool {
-    if (comptime !backend.active_traits.supports_jsc_interrupt) return false;
+    if (comptime !backend.isPacked(.jsc)) return false;
     return state.backend_tag == .jsc and !@import("../backend/jsc/polling_config.zig").supportsInterrupt();
 }
 
@@ -64,7 +64,7 @@ const v8SetSampleWatch = hermes_watchdog.v8SetSampleWatch;
 var v8_sync_mu: sync.Mutex = .{};
 
 fn syncV8Control(instance_id: i32, sync_deadline: bool) void {
-    if (comptime !backend.active_traits.supports_v8_interrupt) return;
+    if (comptime !backend.isV8Backend(backend.active_backend)) return;
     v8_sync_mu.lock();
     defer v8_sync_mu.unlock();
     registry_mutex.lock();
@@ -115,10 +115,12 @@ pub fn requestInterrupt(instance_id: i32) bool {
         return false;
     }
     const polling_enabled = if (state.backend_tag == .jsc) blk: {
-        if (comptime backend.active_traits.supports_jsc_interrupt) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
+        if (comptime backend.isPacked(.jsc)) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
         break :blk false;
     } else true;
-    if (!supportsMidScriptUserInterruptForState(state, polling_enabled)) {
+    // Hermes cannot abort a running script mid-way, but an armed request still stops pending job drains and asynchronous error delivery, so accept and latch the request there.
+    const hermes_latch = state.backend_tag == .hermes and !state.cooperative and @import("promise.zig").hermesHasErrorObserver(instance_id);
+    if (!hermes_latch and !supportsMidScriptUserInterruptForState(state, polling_enabled)) {
         registry_mutex.unlock();
         return false;
     }
@@ -526,7 +528,7 @@ pub fn requestStopInterrupt(instance_id: i32) bool {
 pub fn requestTeardownInterrupt(instance_id: i32, generation: u64) bool {
     if (!requestStopInterrupt(instance_id)) return false;
     hermesTriggerTeardownTimeout(instance_id, generation);
-    if (comptime backend.active_traits.supports_v8_interrupt) {
+    if (comptime backend.isV8Backend(backend.active_backend)) {
         v8_sync_mu.lock();
         defer v8_sync_mu.unlock();
         v8TriggerTeardownTerminate(instance_id, generation);
@@ -589,7 +591,7 @@ pub fn beginShutdown(instance_id: i32, millis: u64) bool {
     @atomicStore(ShutdownPhase, &state.shutdown_phase, .closing, .release);
     control_registry.syncFastBitsLocked(state);
     registry_mutex.unlock();
-    if (comptime backend.active_traits.supports_v8_interrupt) {
+    if (comptime backend.isV8Backend(backend.active_backend)) {
         v8_sync_mu.lock();
         defer v8_sync_mu.unlock();
         v8SyncDeadline(instance_id);
@@ -675,7 +677,7 @@ pub fn clearStopInterrupt(instance_id: i32) bool {
 }
 
 fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
-    if (comptime !backend.active_traits.supports_jsc_interrupt) return;
+    if (comptime !(backend.active_backend == .jsc or backend.isPacked(.jsc))) return;
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
     const inst = lease.inst;
@@ -707,9 +709,15 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
 
     const period_sec = @as(f64, @floatFromInt(millis)) / 1000.0;
     switch (inst.engine_handles) {
-        .mono => |m| if (comptime backend.active_traits.supports_jsc_interrupt) {
+        .mono => |m| if (backend.active_backend == .jsc) {
             const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(interrupt_state);
             const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
+            jsc_mod.jscArmWatchdogPeriod(group, jsc_state, period_sec);
+        },
+        .packed_alt => |a| if (a.tag == .jsc) {
+            const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(interrupt_state);
+            const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
+            const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(ctx));
             jsc_mod.jscArmWatchdogPeriod(group, jsc_state, period_sec);
         },
     }
@@ -816,7 +824,7 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
         armJscWatchdogShortLimit(instance_id, short_budget_millis);
     }
     if (outer_entry) {
-        if (comptime backend.active_traits.supports_v8_interrupt) {
+        if (comptime backend.isV8Backend(backend.active_backend)) {
             if (remainingEffectiveExecutionLimitMillis(instance_id) != null) {
                 v8_sync_mu.lock();
                 defer v8_sync_mu.unlock();
@@ -855,7 +863,7 @@ pub fn endExecutionBudget(instance_id: i32) void {
     }
     registry_mutex.unlock();
     if (outer_exit) {
-        if (comptime backend.active_traits.supports_v8_interrupt) {
+        if (comptime backend.isV8Backend(backend.active_backend)) {
             v8SetSampleWatch(instance_id, false);
             syncV8Control(instance_id, true);
         }

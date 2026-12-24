@@ -15,7 +15,7 @@ typedef enum {
 } jsbay_async_payload_kind_t;
 
 /* Owner thread only. Creates a pending Promise and an opaque request id. All output pointers are required. The returned Promise is caller-owned. */
-jsbay_status_t jsbay_promise_create(jsbay_engine_t engine, uint64_t *out_request_id,
+jsbay_status_t jsbay_promise_create(int instance_id, uint64_t *out_request_id,
                                     jsbay_value_t *out_promise, jsbay_value_t *out_exception);
 
 /* Owner thread only. Settles once with a borrowed Value from the same instance. */

@@ -9,7 +9,7 @@ const backend = @import("../backend.zig");
 const ok: c_int = 0;
 const invalid: c_int = 2;
 
-fn evaluate(id: u64, source: []const u8, out: *u64) !void {
+fn evaluate(id: i32, source: []const u8, out: *u64) !void {
     var exception: u64 = 0;
     const status = c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = "copy.js", .len = 7 }, null, out, &exception);
     if (status != ok) {
@@ -19,7 +19,7 @@ fn evaluate(id: u64, source: []const u8, out: *u64) !void {
     try testing.expectEqual(@as(u64, 0), exception);
 }
 
-fn evaluateDiscard(id: u64, source: []const u8) !void {
+fn evaluateDiscard(id: i32, source: []const u8) !void {
     var value: u64 = 0;
     defer {
         if (value != 0) _ = c_api.jsbay_value_release(value);
@@ -27,7 +27,7 @@ fn evaluateDiscard(id: u64, source: []const u8) !void {
     try evaluate(id, source, &value);
 }
 
-fn expectNumber(id: u64, value: u64, expected: f64) !void {
+fn expectNumber(id: i32, value: u64, expected: f64) !void {
     const Ctx = struct {
         value: u64,
         actual: f64 = 0,
@@ -43,7 +43,7 @@ fn expectNumber(id: u64, value: u64, expected: f64) !void {
     try testing.expectEqual(expected, ctx.actual);
 }
 
-fn expectBytes(id: u64, value: u64, expected: []const u8) !void {
+fn expectBytes(id: i32, value: u64, expected: []const u8) !void {
     const Ctx = struct {
         value: u64,
         expected: []const u8,
@@ -74,7 +74,7 @@ fn expectBytes(id: u64, value: u64, expected: []const u8) !void {
     if (ctx.err) |e| return e;
 }
 
-fn expectInvalid(id: u64, value: u64) !void {
+fn expectInvalid(id: i32, value: u64) !void {
     const Ctx = struct {
         value: u64,
         status: c_int = -1,
@@ -96,7 +96,7 @@ fn expectInvalid(id: u64, value: u64) !void {
     try testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb, 0xcc, 0xdd }, &ctx.canary);
 }
 
-fn expectEvalNumber(id: u64, source: []const u8, expected: f64) !void {
+fn expectEvalNumber(id: i32, source: []const u8, expected: f64) !void {
     var value: u64 = 0;
     defer {
         if (value != 0) _ = c_api.jsbay_value_release(value);
@@ -106,8 +106,9 @@ fn expectEvalNumber(id: u64, source: []const u8, expected: f64) !void {
 }
 
 fn expectTransferCopy(setup: []const u8, selected: []const u8, expected: []const u8, comptime assert_detached: bool) !void {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var value: u64 = 0;
     defer {
@@ -161,8 +162,9 @@ test "C copy buffer keeps resizable DataView transferable" {
 
 test "C copy buffer follows resizable TypedArray windows across shrink and grow" {
     if (comptime backend.active_backend == .hermes) return error.SkipZigTest; // no ArrayBuffer.resize
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var fixed: u64 = 0;
     var tracking: u64 = 0;
@@ -197,8 +199,9 @@ test "C copy buffer follows resizable TypedArray windows across shrink and grow"
 
 test "C copy buffer rounds tracking multi-byte TypedArrays down to whole elements" {
     if (comptime backend.active_backend == .hermes) return error.SkipZigTest; // no ArrayBuffer.resize
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var u16_tracking: u64 = 0;
     var u16_fixed: u64 = 0;
@@ -232,8 +235,9 @@ test "C copy buffer rounds tracking multi-byte TypedArrays down to whole element
 
 test "C copy buffer follows resizable DataView windows and detached empty state" {
     if (comptime backend.active_backend == .hermes) return error.SkipZigTest; // no ArrayBuffer.resize
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var fixed: u64 = 0;
     var tracking: u64 = 0;
@@ -272,8 +276,9 @@ test "C copy buffer follows resizable DataView windows and detached empty state"
 }
 
 test "C copy buffer does not invoke JavaScript getters or constructors" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var ab: u64 = 0;
     var ta: u64 = 0;

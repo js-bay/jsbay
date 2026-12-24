@@ -9,7 +9,8 @@ const instance_map = @import("../runtime/instance_map.zig");
 fn emptySnapshot() c_api.InstanceSnapshotC {
     return .{
         .struct_size = @sizeOf(c_api.InstanceSnapshotC),
-        .engine = 0,
+        .instance_id = 0,
+        .generation = 0,
         .owner_thread_id = 0,
         .loop_mode = 0,
         .flags = 0,
@@ -26,37 +27,29 @@ fn emptySnapshot() c_api.InstanceSnapshotC {
 }
 
 test "observability: list reports 0/1/N live ids" {
-    var before: usize = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(null, 0, &before));
+    const before = c_api.jsbay_engine_list(null, 0);
 
-    const a = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(a);
+    const a = helpers.nextInstanceId();
+    const b = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(a, null, null));
+    defer c_api.jsbay_engine_destroy(a);
 
-    var count1: usize = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(null, 0, &count1));
-    try testing.expectEqual(before + 1, count1);
+    try testing.expectEqual(before + 1, c_api.jsbay_engine_list(null, 0));
 
-    const b = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(b);
+    try testing.expect(c_api.jsbay_engine_create(b, null, null));
+    defer c_api.jsbay_engine_destroy(b);
 
-    var total: usize = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(null, 0, &total));
+    const total = c_api.jsbay_engine_list(null, 0);
     try testing.expectEqual(before + 2, total);
 
-    var buf: [8]u64 = undefined;
-    var reported: usize = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(&buf, 1, &reported));
+    var buf: [8]c_int = undefined;
+    const reported = c_api.jsbay_engine_list(&buf, 1);
     try testing.expectEqual(before + 2, reported);
     // Cap truncates the write but still returns the total.
-    if (before == 0) {
-        try testing.expect(buf[0] == a or buf[0] == b);
-    } else {
-        try testing.expect(buf[0] != 0);
-    }
+    try testing.expect(buf[0] == a or buf[0] == b);
 
-    var big: [64]u64 = undefined;
-    var n: usize = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(&big, big.len, &n));
+    var big: [64]c_int = undefined;
+    const n = c_api.jsbay_engine_list(&big, big.len);
     try testing.expectEqual(before + 2, n);
     var saw_a = false;
     var saw_b = false;
@@ -68,65 +61,69 @@ test "observability: list reports 0/1/N live ids" {
 }
 
 test "observability: snapshot suspend flag and defaults" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var snap = emptySnapshot();
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snap));
-    try testing.expectEqual(id, snap.engine);
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap));
+    try testing.expectEqual(id, snap.instance_id);
+    try testing.expect(snap.generation != 0);
     try testing.expect(snap.owner_thread_id != 0);
     try testing.expectEqual(@as(u8, 0), snap.flags & 0b1);
     try testing.expectEqual(c_api.AdmissionClassC.foreground, snap.admission_class);
     try testing.expect(snap.max_timers > 0);
 
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_suspend(id));
+    try testing.expect(c_api.jsbay_engine_suspend(id));
     snap = emptySnapshot();
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snap));
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap));
     try testing.expectEqual(@as(u8, 1), snap.flags & 0b1);
 
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_resume(id));
+    try testing.expect(c_api.jsbay_engine_resume(id));
     snap = emptySnapshot();
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snap));
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap));
     try testing.expectEqual(@as(u8, 0), snap.flags & 0b1);
 }
 
 test "observability: snapshot rejects bad struct_size and missing id" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var bad = emptySnapshot();
     bad.struct_size = 4;
-    try testing.expect(c_api.jsbay_engine_snapshot(id, &bad) != 0);
-    try testing.expect(c_api.jsbay_engine_snapshot(id, null) != 0);
+    try testing.expect(!c_api.jsbay_engine_snapshot(id, &bad));
+    try testing.expect(!c_api.jsbay_engine_snapshot(id, null));
 
-    const missing: u64 = 0xdead_beef;
+    const missing = helpers.nextInstanceId();
     var snap = emptySnapshot();
-    try testing.expect(c_api.jsbay_engine_snapshot(missing, &snap) != 0);
+    try testing.expect(!c_api.jsbay_engine_snapshot(missing, &snap));
 }
 
 test "observability: destroy removes from list and snapshot returns false" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     var snap = emptySnapshot();
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snap));
-    _ = c_api.jsbay_engine_destroy(id);
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap));
+    c_api.jsbay_engine_destroy(id);
 
     snap = emptySnapshot();
-    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap) != 0);
+    try testing.expect(!c_api.jsbay_engine_snapshot(id, &snap));
 
-    var buf: [64]u64 = undefined;
-    var n: usize = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(&buf, buf.len, &n));
+    var buf: [64]c_int = undefined;
+    const n = c_api.jsbay_engine_list(&buf, buf.len);
     for (buf[0..@min(n, buf.len)]) |listed| {
         try testing.expect(listed != id);
     }
 }
 
 test "observability: side-thread snapshot during timers and sync wait" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     const Snapper = struct {
-        id: u64,
+        id: c_int,
         stop: std.atomic.Value(bool) = .init(false),
         ok_count: std.atomic.Value(usize) = .init(0),
         saw_timers: std.atomic.Value(bool) = .init(false),
@@ -135,7 +132,7 @@ test "observability: side-thread snapshot during timers and sync wait" {
         fn run(self: *@This()) void {
             while (!self.stop.load(.acquire)) {
                 var snap = emptySnapshot();
-                if (c_api.jsbay_engine_snapshot(self.id, &snap) == 0) {
+                if (c_api.jsbay_engine_snapshot(self.id, &snap)) {
                     _ = self.ok_count.fetchAdd(1, .monotonic);
                     if (snap.timers_registered >= 20) self.saw_timers.store(true, .release);
                     if (snap.timers_registered > self.max_timers_reg.load(.monotonic)) {
@@ -150,14 +147,14 @@ test "observability: side-thread snapshot during timers and sync wait" {
     var snapper = Snapper{ .id = id };
     const snap_thr = try std.Thread.spawn(.{}, Snapper.run, .{&snapper});
 
-    try helpers.evalOk(helpers.internalId(id), "globalThis.__obs_t = []; for (let i = 0; i < 40; i++) __obs_t.push(setTimeout(() => {}, 60000));");
+    try helpers.evalOk(id, "globalThis.__obs_t = []; for (let i = 0; i < 40; i++) __obs_t.push(setTimeout(() => {}, 60000));");
 
     var spins: usize = 0;
     while (spins < 2000 and !snapper.saw_timers.load(.acquire)) : (spins += 1) std.Thread.yield() catch {};
 
     const Hold = struct {
         request_id: std.atomic.Value(u64) = .init(0),
-        fn start(_: u64, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
+        fn start(_: i32, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(data orelse return));
             self.request_id.store(request_id, .release);
         }
@@ -202,21 +199,21 @@ test "observability: side-thread snapshot during timers and sync wait" {
 }
 
 test "observability: teardown-pending omitted from list and snapshot" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
 
-    instance_map.markTeardownPending(helpers.internalId(id));
+    instance_map.markTeardownPending(id);
 
     var snap = emptySnapshot();
-    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap) != 0);
+    try testing.expect(!c_api.jsbay_engine_snapshot(id, &snap));
 
-    var buf: [64]u64 = undefined;
-    var n: usize = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(&buf, buf.len, &n));
+    var buf: [64]c_int = undefined;
+    const n = c_api.jsbay_engine_list(&buf, buf.len);
     for (buf[0..@min(n, buf.len)]) |listed| {
         try testing.expect(listed != id);
     }
 
     // Full destroy still succeeds after the early teardown mark.
-    _ = c_api.jsbay_engine_destroy(id);
-    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap) != 0);
+    c_api.jsbay_engine_destroy(id);
+    try testing.expect(!c_api.jsbay_engine_snapshot(id, &snap));
 }

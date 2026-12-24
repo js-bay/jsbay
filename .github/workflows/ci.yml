@@ -1,5 +1,5 @@
 # JS Bay CI — see docs/testing.md#ci for the matrix rationale.
-# PR fast lane routes by changed paths via `scope`; coverage shards and heavy extras run on main pushes (or PRs labeled `full-ci`).
+# PR fast lane routes by changed paths via `scope`; coverage shards and heavy extras run on main pushes (or PRs labeled `full-ci`). Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
 name: CI
 
 on:
@@ -868,6 +868,28 @@ jobs:
 
       - name: .NET SDK consumer (jsc)
         run: tests/dotnet-sdk/run.sh jsc
+
+      - name: Multi-engine pack filters (quickjs_ng,jsc)
+        run: |
+          set -euo pipefail
+          for test_filter in             "packed"             "create_with_options"             "adversarial"
+          do
+            zig build test-engine -Dbackends=quickjs_ng,jsc -Dtest-filter="$test_filter" --summary all
+          done
+
+      - name: Multi-engine pack rejects quickjs+quickjs_ng
+        run: |
+          set -euo pipefail
+          if output=$(zig build -Dbackends=quickjs,quickjs_ng 2>&1); then
+            echo "$output"
+            echo "::error::expected -Dbackends=quickjs,quickjs_ng to fail configure" >&2
+            exit 1
+          fi
+          echo "$output" | rg -q "QuickJS|quickjs|backends" || {
+            echo "$output"
+            echo "::error::configure failed but without an expected backends conflict message" >&2
+            exit 1
+          }
 
       - name: Build inspector demo (quickjs_ng)
         if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'

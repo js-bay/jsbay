@@ -99,32 +99,3 @@ pub fn withBareContext(comptime test_fn: fn (ActiveEngine.Context, ActiveEngine.
     defer ActiveEngine.freeContext(ctx);
     try test_fn(ctx, rt);
 }
-
-const c_api = @import("../c_api.zig");
-const engine_handle = @import("../abi/engine_handle.zig");
-
-/// Create an engine through the C ABI and return its opaque handle.
-pub fn createHandle() !u64 {
-    var handle: u64 = 0;
-    const status = c_api.jsbay_engine_create(null, &handle);
-    if (status != 0 or handle == 0) return error.EngineCreateFailed;
-    return handle;
-}
-
-/// Create an engine through the C ABI with explicit options and return its opaque handle.
-pub fn createHandleWithOptions(options: *const c_api.EngineOptionsC) !u64 {
-    var handle: u64 = 0;
-    const status = c_api.jsbay_engine_create(options, &handle);
-    if (status != 0 or handle == 0) return error.EngineCreateFailed;
-    return handle;
-}
-
-/// Decode the internal instance_id for white-box test assertions.
-pub fn internalId(handle: u64) i32 {
-    return engine_handle.decode(handle).?.id;
-}
-
-/// Encode an internal instance_id's current handle for white-box test interop.
-pub fn handleForInstance(id: i32) u64 {
-    return engine_handle.handleForInstance(id);
-}

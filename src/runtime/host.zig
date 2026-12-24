@@ -38,7 +38,6 @@ pub fn global(ctx: ActiveEngine.Context, name: [*:0]const u8) GlobalHandler {
 }
 
 const std = @import("std");
-const process_allocator = @import("process_allocator.zig");
 const testing = std.testing;
 
 fn withTestContext(comptime test_fn: fn (ActiveEngine.Context, ActiveEngine.Runtime) anyerror!void) !void {
@@ -64,9 +63,9 @@ test "host: global handler emits json payload" {
                 "<host-json-test>",
             );
             // ActiveEngine.eval returns owned result/error strings even in module tests.
-            defer if (eval_result.result) |s| process_allocator.allocator.free(@constCast(s));
+            defer if (eval_result.result) |s| std.heap.c_allocator.free(@constCast(s));
             defer if (eval_result.err_is_heap) {
-                if (eval_result.err) |e| process_allocator.allocator.free(@constCast(e));
+                if (eval_result.err) |e| std.heap.c_allocator.free(@constCast(e));
             };
             if (eval_result.err != null) return error.JSException;
 
@@ -75,9 +74,9 @@ test "host: global handler emits json payload" {
 
             const read_back = ActiveEngine.eval(ctx, "globalThis.__host_json_value__", "<host-json-read>");
             // Free both success and heap error paths to keep this test ownership-neutral.
-            defer if (read_back.result) |s| process_allocator.allocator.free(@constCast(s));
+            defer if (read_back.result) |s| std.heap.c_allocator.free(@constCast(s));
             defer if (read_back.err_is_heap) {
-                if (read_back.err) |e| process_allocator.allocator.free(@constCast(e));
+                if (read_back.err) |e| std.heap.c_allocator.free(@constCast(e));
             };
             if (read_back.err != null) return error.JSException;
             try testing.expectEqualStrings("{\"ok\":true}", read_back.result.?);

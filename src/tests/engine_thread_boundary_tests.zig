@@ -5,7 +5,7 @@ const testing = std.testing;
 const c_api = @import("../c_api.zig");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
-const engine_thread_mod = @import("../runtime/owner_admission.zig");
+const engine_thread_mod = @import("../runtime/engine_thread.zig");
 const host_value = @import("../abi/host_value.zig");
 const helpers = @import("test_helpers.zig");
 const io = @import("../platform/io.zig");
@@ -49,7 +49,7 @@ const Live = struct {
 };
 
 fn createInstance(id: i32) !Live {
-    try testing.expect(engine.create(id, .{}));
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     return .{ .id = id };
 }
 
@@ -147,7 +147,7 @@ test "engine_thread: direct eval deferred destroy preserves a same-id replacemen
 
     var old_snapshot: c_api.InstanceSnapshotC = undefined;
     old_snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(helpers.handleForInstance(id), &old_snapshot));
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &old_snapshot));
 
     var dying = DestroyFromHost{};
     try install(id, "hostDestroy", DestroyFromHost.cb, &dying);
@@ -170,7 +170,7 @@ test "engine_thread: direct eval deferred destroy preserves a same-id replacemen
     joinOrExit(replace_thread, &probe.replacement_done, 3_000, "same-id replacement did not finish");
     try testing.expect(probe.replacement_created.load(.seq_cst));
     const replacement_generation = instance_map.captureGeneration(id) orelse return error.ReplacementMissing;
-    try testing.expect(replacement_generation != old_snapshot.engine);
+    try testing.expect(replacement_generation != old_snapshot.generation);
 
     probe.resume_hook.store(true, .seq_cst);
     joinOrExit(eval_thread, &direct.done, 3_000, "direct eval did not finish after deferred destroy resumed");

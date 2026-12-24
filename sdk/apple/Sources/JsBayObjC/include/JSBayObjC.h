@@ -269,7 +269,8 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
 @end
 
 @interface JSBayInstanceSnapshot : NSObject
-@property(nonatomic, readonly) uint64_t engine;
+@property(nonatomic, readonly) int32_t instanceId;
+@property(nonatomic, readonly) uint64_t generation;
 @property(nonatomic, readonly) uint64_t ownerThreadId;
 @property(nonatomic, readonly) uint8_t loopMode;
 @property(nonatomic, readonly) uint8_t flags;
@@ -314,16 +315,20 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
 @interface JSBayEngine : NSObject
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
-@property(nonatomic, readonly) uint64_t identifier;
-- (nullable instancetype)initWithError:(NSError *_Nullable *_Nullable)error;
-- (nullable instancetype)initWithLimits:(nullable JSBayResourceLimits *)limits
-                                  error:(NSError *_Nullable *_Nullable)error;
+@property(nonatomic, readonly) int32_t identifier;
+- (nullable instancetype)initWithIdentifier:(int32_t)identifier
+                                      error:(NSError *_Nullable *_Nullable)error;
+- (nullable instancetype)initWithIdentifier:(int32_t)identifier
+                                     limits:(nullable JSBayResourceLimits *)limits
+                                      error:(NSError *_Nullable *_Nullable)error;
 /// Same as initWithIdentifier:error:, and allows attaching the automatic driver to the process main run loop when allowMainRunLoopAttach is YES. Default init refuses that attach.
-- (nullable instancetype)initWithAllowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
-                                                  error:(NSError *_Nullable *_Nullable)error;
-- (nullable instancetype)initWithLimits:(nullable JSBayResourceLimits *)limits
-                 allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
-                                  error:(NSError *_Nullable *_Nullable)error;
+- (nullable instancetype)initWithIdentifier:(int32_t)identifier
+                     allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
+                                      error:(NSError *_Nullable *_Nullable)error;
+- (nullable instancetype)initWithIdentifier:(int32_t)identifier
+                                     limits:(nullable JSBayResourceLimits *)limits
+                     allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
+                                      error:(NSError *_Nullable *_Nullable)error;
 - (nullable instancetype)initSynchronousWithIdentifier:(int32_t)identifier
                                                 limits:(nullable JSBayResourceLimits *)limits
                                                  error:(NSError *_Nullable *_Nullable)error;
@@ -413,7 +418,7 @@ typedef void (^JSBayBytesDeallocator)(void *_Nullable bytes, NSUInteger length);
 /// Live non-teardown-pending instance ids (arbitrary order). Any thread.
 + (NSArray<NSNumber *> *)listEngines;
 /// Any-thread snapshot by id; nil if missing or teardown-pending.
-+ (nullable JSBayInstanceSnapshot *)snapshotForIdentifier:(uint64_t)identifier;
++ (nullable JSBayInstanceSnapshot *)snapshotForIdentifier:(int32_t)identifier;
 /// Any-thread snapshot of this engine; nil if closed/tearing down.
 - (nullable JSBayInstanceSnapshot *)snapshot;
 /// Owner-thread allocator snapshot. Keys match the C field names (mallocCount, …).

@@ -54,7 +54,7 @@ static int run_healthy_engine(void) {
     jsbay_status_t st;
     struct healthy_num_ctx nctx = {0, 0.0, JSBAY_OK};
 
-    if (jsbay_engine_create(NULL, &id) != JSBAY_OK) {
+    if (!jsbay_engine_create(id, NULL, NULL)) {
         fprintf(stderr, "healthy: create failed\n");
         return 2;
     }

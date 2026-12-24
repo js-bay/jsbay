@@ -6,7 +6,7 @@ const engine = @import("../engine.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const submission = @import("../runtime/submission.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const engine_thread = @import("../runtime/owner_admission.zig");
+const engine_thread = @import("../runtime/engine_thread.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
 const host_value = @import("../abi/host_value.zig");
 
@@ -27,7 +27,9 @@ const Probe = struct {
     saw_error: bool = false,
 };
 
-fn record(_: u64, status: Status, error_data: ?[*]const u8, error_len: usize, user_data: ?*anyopaque) callconv(.c) void {
+fn record(instance_id: i32, generation: u64, status: Status, error_data: ?[*]const u8, error_len: usize, user_data: ?*anyopaque) callconv(.c) void {
+    _ = instance_id;
+    _ = generation;
     const probe: *Probe = @ptrCast(@alignCast(user_data orelse unreachable));
     probe.statuses[probe.calls] = status;
     probe.calls += 1;

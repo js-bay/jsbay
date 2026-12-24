@@ -56,13 +56,13 @@ pub fn runGc(_: Runtime) void {
 // ---- Pending jobs ----
 
 pub fn hasPendingCheckpointWork(_: Context) bool {
-    return @import("../../runtime/owner_admission.zig").hasPendingDeferredDrain();
+    return @import("../../runtime/engine_thread.zig").hasPendingDeferredDrain();
 }
 
 pub fn processPendingJobs(ctx: Context) void {
     // JSCore handles promise reactions inside the VM. Deferred finalizers are a separate queue: the GC callback only enqueues, and this turn runs the user function on the engine thread.
     if (ctx == null) return;
-    const engine_thread = @import("../../runtime/owner_admission.zig");
+    const engine_thread = @import("../../runtime/engine_thread.zig");
     if (!engine_thread.hasPendingDeferredDrain()) return;
     if (!@import("../../runtime/scheduler_gate.zig").allows(@ptrCast(ctx))) return;
     defer @import("../../runtime/scheduler_gate.zig").finished(@ptrCast(ctx));

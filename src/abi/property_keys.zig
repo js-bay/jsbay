@@ -138,6 +138,11 @@ fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
         const ptr = @import("../backend/jsvm/c_api.zig").jsvm_key_create(ctx, ptr_arg, name.len) orelse return null;
         return .{ .ptr = ptr };
     }
+    if (comptime backend.isHermesBackend(backend.active_backend)) {
+        const ptr_arg: [*]const u8 = if (name.len > 0) name.ptr else @as([*]const u8, @ptrCast(""));
+        const ptr = @import("../backend/hermes/c_api.zig").hermes_atom_new(ctx, ptr_arg, name.len) orelse return null;
+        return .{ .ptr = ptr };
+    }
     _ = .{ ctx, name };
     return null;
 }
@@ -160,6 +165,10 @@ fn freeBackendKey(ctx: ActiveEngine.Context, bk: BackendKey) void {
     }
     if (comptime backend.isJsvmBackend(backend.active_backend)) {
         if (bk.ptr) |p| @import("../backend/jsvm/c_api.zig").jsvm_key_free(ctx, p);
+        return;
+    }
+    if (comptime backend.isHermesBackend(backend.active_backend)) {
+        @import("../backend/hermes/c_api.zig").hermes_atom_free(bk.ptr);
         return;
     }
     _ = .{ ctx, bk };
@@ -188,7 +197,7 @@ pub fn ensureTableForInstance(inst: *instance_map.EngineInstance) ?*KeyTable {
 
 /// Create an interned key for an admitted primary-backend instance on its owner thread.
 pub fn createKey(table: *KeyTable, ctx: ActiveEngine.Context, name: []const u8) error{ OutOfMemory, Unsupported }!u64 {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend)) {
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and !backend.isHermesBackend(backend.active_backend)) {
         return error.Unsupported;
     }
     const bk = allocBackendKey(ctx, name) orelse return error.OutOfMemory;

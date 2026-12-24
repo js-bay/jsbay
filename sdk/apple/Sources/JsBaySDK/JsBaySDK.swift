@@ -702,7 +702,7 @@ public final class Engine {
     private var timer: CFRunLoopTimer?
     private let id: Int32
 
-    init(_ runLoop: CFRunLoop, id: UInt64) {
+    init(_ runLoop: CFRunLoop, id: Int32) {
       self.runLoop = runLoop
       self.id = id
     }
@@ -776,8 +776,8 @@ public final class Engine {
   private var loopRestoreFailure: Int32?
   fileprivate private(set) var isOpen = true
 
-  public convenience init() throws {
-    try self.init(limits: nil, allowMainRunLoopAttach: false, synchronous: false)
+  public convenience init(id: Int32) throws {
+    try self.init(id: id, limits: nil, allowMainRunLoopAttach: false, synchronous: false)
   }
 
   public convenience init(id: Int32, limits: ResourceLimits?) throws {
@@ -789,55 +789,55 @@ public final class Engine {
   /// Attaching to the process main run loop schedules JavaScript on the UI/main thread. Multi-instance hosts should
   /// create one engine per dedicated owner thread instead. Pass `allowMainRunLoopAttach: true` only when intentionally
   /// attaching there.
-  public convenience init(allowMainRunLoopAttach: Bool) throws {
+  public convenience init(id: Int32, allowMainRunLoopAttach: Bool) throws {
     try self.init(
-      limits: nil, allowMainRunLoopAttach: allowMainRunLoopAttach, synchronous: false)
+      id: id, limits: nil, allowMainRunLoopAttach: allowMainRunLoopAttach, synchronous: false)
   }
 
-  public convenience init(synchronous: Bool) throws {
-    try self.init(limits: nil, allowMainRunLoopAttach: false, synchronous: synchronous)
+  public convenience init(id: Int32, synchronous: Bool) throws {
+    try self.init(id: id, limits: nil, allowMainRunLoopAttach: false, synchronous: synchronous)
   }
 
   public init(
-    limits: ResourceLimits?, allowMainRunLoopAttach: Bool = false,
+    id: Int32, limits: ResourceLimits?, allowMainRunLoopAttach: Bool = false,
     synchronous: Bool = false
   ) throws {
+    self.id = id
     self.owner = pthread_self()
     self.allowMainRunLoopAttach = allowMainRunLoopAttach
     self.synchronous = synchronous
     if !synchronous && Engine.isCurrentMainRunLoop() && !allowMainRunLoopAttach {
       throw JsBayError.status(JsBayStatus.invalidArgument)
     }
-    var createdHandle: jsbay_engine_t = 0
+    var result = jsbay_engine_create_result_t(
+      struct_size: UInt32(MemoryLayout<jsbay_engine_create_result_t>.size), flags: 0, generation: 0)
+    let createFlags: UInt32 = synchronous ? UInt32(JSBAY_CREATE_FLAG_SYNCHRONOUS) : 0
     let createdStatus: jsbay_status_t
     if let limits {
-      createdStatus = try limits.withCLimits { limitsPtr in
-        var opts = jsbay_engine_options_t()
-        opts.struct_size = UInt32(MemoryLayout<jsbay_engine_options_t>.size)
-        opts.limits = limitsPtr
-        return jsbay_engine_create(&opts, &createdHandle)
+      createdStatus = try limits.withCLimits {
+        jsbay_engine_create_ex(id, nil, $0, createFlags, &result)
       }
     } else {
-      createdStatus = jsbay_engine_create(nil, &createdHandle)
+      createdStatus = jsbay_engine_create_ex(id, nil, nil, createFlags, &result)
     }
     guard createdStatus.rawValue == JSBAY_OK.rawValue else {
       throw JsBayError.status(Int32(createdStatus.rawValue))
     }
-    self.id = createdHandle
+    self.generation = result.generation
     if !synchronous {
-      let binding = LoopBinding(CFRunLoopGetCurrent(), id: createdHandle)
+      let binding = LoopBinding(CFRunLoopGetCurrent(), id: id)
       let pointer = Unmanaged.passRetained(binding).toOpaque()
       let status = jsbay_engine_attach_loop(
-        createdHandle, jsbaySwiftLoopSchedule, jsbaySwiftLoopCancel, pointer)
+        id, jsbaySwiftLoopSchedule, jsbaySwiftLoopCancel, pointer)
       guard status.rawValue == JSBAY_OK.rawValue else {
         Unmanaged<LoopBinding>.fromOpaque(pointer).release()
-        _ = jsbay_engine_destroy(createdHandle)
+        jsbay_engine_destroy(id)
         throw JsBayError.status(Int32(status.rawValue))
       }
       loopBinding = pointer
     }
     Engine.liveLock.lock()
-    Engine.live[createdHandle] = WeakBox(self)
+    Engine.live[id] = WeakBox(self)
     Engine.liveLock.unlock()
   }
 
@@ -867,7 +867,7 @@ public final class Engine {
     if binding != nil {
       try requireOK(jsbay_engine_detach_loop(id))
     }
-    _ = jsbay_engine_destroy(id)
+    jsbay_engine_destroy(id)
   }
 
   public func evaluate(_ source: String, filename: String = "<eval>", cache: CacheOptions? = nil)
@@ -1239,7 +1239,7 @@ public final class Engine {
     Engine.liveLock.lock()
     defer { Engine.liveLock.unlock() }
     guard isOpen, Engine.live[id]?.value === self else { return false }
-    return jsbay_engine_stop_loop(id) == JSBAY_OK
+    return jsbay_engine_stop_loop(id)
   }
   /// Keep-alive pause for multi-runtime Hide. Cancels pending platform schedules without detaching or clearing
   /// timers/VM state.
@@ -1247,14 +1247,14 @@ public final class Engine {
     Engine.liveLock.lock()
     defer { Engine.liveLock.unlock() }
     guard isOpen, Engine.live[id]?.value === self else { return false }
-    return jsbay_engine_suspend(id) == JSBAY_OK
+    return jsbay_engine_suspend(id)
   }
   /// Resume after `suspendLoop`. Does not recreate the engine.
   public func resumeLoop() -> Bool {
     Engine.liveLock.lock()
     defer { Engine.liveLock.unlock() }
     guard isOpen, Engine.live[id]?.value === self else { return false }
-    return jsbay_engine_resume(id) == JSBAY_OK
+    return jsbay_engine_resume(id)
   }
   public enum AdmissionClass: Int {
     case foreground = 0
@@ -1309,7 +1309,7 @@ public final class Engine {
     let native =
       cls == .background
       ? JSBAY_ADMISSION_BACKGROUND : JSBAY_ADMISSION_FOREGROUND
-    return jsbay_engine_set_admission_class(id, native) == JSBAY_OK
+    return jsbay_engine_set_admission_class(id, native)
   }
 
   public func admissionClass() -> AdmissionClass {
@@ -1317,7 +1317,7 @@ public final class Engine {
     defer { Engine.liveLock.unlock() }
     guard isOpen, Engine.live[id]?.value === self else { return .foreground }
     var out = JSBAY_ADMISSION_FOREGROUND
-    guard jsbay_engine_get_admission_class(id, &out) == JSBAY_OK else { return .foreground }
+    guard jsbay_engine_get_admission_class(id, &out) else { return .foreground }
     return out == JSBAY_ADMISSION_BACKGROUND ? .background : .foreground
   }
 
@@ -1325,33 +1325,32 @@ public final class Engine {
     Engine.liveLock.lock()
     defer { Engine.liveLock.unlock() }
     guard isOpen, Engine.live[id]?.value === self else { return false }
-    var susp = false
-    return jsbay_engine_is_suspended(id, &susp) == JSBAY_OK && susp
+    return jsbay_engine_is_suspended(id)
   }
   /// Requests asynchronous interruption of JavaScript execution. Thread-safe. Latches a persistent user-interrupt flag that must be cleared via clearInterrupt before executing subsequent scripts.
   public func requestInterrupt() -> Bool {
     Engine.liveLock.lock()
     defer { Engine.liveLock.unlock() }
     guard isOpen, Engine.live[id]?.value === self else { return false }
-    return jsbay_engine_request_interrupt(id) == JSBAY_OK
+    return jsbay_engine_request_interrupt(id)
   }
   /// Clears a previously requested user interrupt before executing more JavaScript.
   public func clearInterrupt() throws -> Bool {
     try requireOpen()
-    return jsbay_engine_clear_interrupt(id) == JSBAY_OK
+    return jsbay_engine_clear_interrupt(id)
   }
   /// Arms a relative execution limit in milliseconds without blocking. Zero disables the limit. Deadlines expire automatically and do not latch a persistent interrupt flag.
   public func setExecutionTimeLimit(milliseconds: UInt64) throws -> Bool {
     try requireOpen()
-    return jsbay_engine_set_execution_time_limit(id, milliseconds) == JSBAY_OK
+    return jsbay_engine_set_execution_time_limit(id, milliseconds)
   }
   public func setExecutionBudget(milliseconds: UInt64) throws -> Bool {
     try requireOpen()
-    return jsbay_engine_set_execution_budget(id, milliseconds) == JSBAY_OK
+    return jsbay_engine_set_execution_budget(id, milliseconds)
   }
   public func setMemoryLimit(bytes: UInt64) throws -> Bool {
     try requireOpen()
-    return jsbay_engine_set_memory_limit(id, bytes) == JSBAY_OK
+    return jsbay_engine_set_memory_limit(id, bytes)
   }
 
   /// Submits source to the core FIFO. A successful submission invokes completion once after its checkpoint.
@@ -1383,7 +1382,7 @@ public final class Engine {
   ) throws -> Bool {
     return try withUTF8(filename) { filenameText in
       try postSubmission(completion) { callback, userData in
-        jsbay_engine_post_script(id, source, filenameText, callback, userData) == JSBAY_OK
+        jsbay_engine_post_script(id, generation, source, filenameText, callback, userData)
       }
     }
   }
@@ -1394,21 +1393,21 @@ public final class Engine {
   ) throws -> Bool {
     try requireOpenCrossThread()
     return try postSubmission(completion) { callback, userData in
-      jsbay_engine_post_fence(id, sealShutdown, callback, userData) == JSBAY_OK
+      jsbay_engine_post_fence(id, generation, sealShutdown, callback, userData)
     }
   }
 
   /// Asynchronously posts a garbage collection task to the engine event loop.
   @discardableResult public func postGc() throws -> Bool {
     try requireOpenCrossThread()
-    return jsbay_engine_post_gc(id) == JSBAY_OK
+    return jsbay_engine_post_gc(id, generation)
   }
 
   @discardableResult public func beginShutdown(graceMilliseconds: UInt64) throws -> Bool {
     Engine.liveLock.lock()
     defer { Engine.liveLock.unlock() }
     guard isOpen, graceMilliseconds > 0 else { return false }
-    return jsbay_engine_begin_shutdown(id, graceMilliseconds) == JSBAY_OK
+    return jsbay_engine_begin_shutdown(id, generation, graceMilliseconds)
   }
 
   public func shutdownStatus() -> ShutdownStatus? {
@@ -1416,7 +1415,7 @@ public final class Engine {
     defer { Engine.liveLock.unlock() }
     guard isOpen else { return nil }
     var status = jsbay_shutdown_status_t()
-    guard jsbay_engine_shutdown_status(id, &status) == JSBAY_OK,
+    guard jsbay_engine_shutdown_status(id, generation, &status),
       let phase = ShutdownPhase(rawValue: Int32(status.phase.rawValue))
     else { return nil }
     return ShutdownStatus(phase: phase, remainingMilliseconds: status.remaining_ms)
@@ -1426,7 +1425,7 @@ public final class Engine {
   @discardableResult public func cancel() -> Bool {
     Engine.liveLock.lock()
     defer { Engine.liveLock.unlock() }
-    return isOpen && jsbay_engine_cancel(id) == JSBAY_OK
+    return isOpen && jsbay_engine_cancel(id, generation)
   }
 
   private func postSubmission(
@@ -1451,7 +1450,7 @@ public final class Engine {
 
   public func setResourceLimits(_ limits: ResourceLimits) throws -> Bool {
     try requireOpen()
-    return try limits.withCLimits { jsbay_engine_set_resource_limits(id, $0) == JSBAY_OK }
+    return try limits.withCLimits { jsbay_engine_set_resource_limits(id, $0) }
   }
 
   public func resourceUsage() throws -> ResourceUsage {
@@ -1462,7 +1461,7 @@ public final class Engine {
       pending_bytes: 0,
       max_timers: 0, max_tsfn_handles: 0, max_pending_calls: 0, max_pending_bytes: 0,
       max_pending_tasks: 0)
-    guard jsbay_engine_get_resource_usage(id, &usage) == JSBAY_OK else {
+    guard jsbay_engine_get_resource_usage(id, &usage) else {
       throw JsBayError.status(JsBayStatus.invalidArgument)
     }
     return ResourceUsage(
@@ -1494,7 +1493,7 @@ public final class Engine {
       bg_effective_max_pending_calls: 0,
       bg_effective_max_native_tasks: 0, bg_effective_max_script_tasks: 0,
       bg_effective_max_pending_bytes: 0)
-    guard jsbay_resource_global_usage(&usage) == JSBAY_OK else {
+    guard jsbay_resource_global_usage(&usage) else {
       throw JsBayError.status(JsBayStatus.invalidArgument)
     }
     return ResourceGlobalUsage(
@@ -1540,7 +1539,7 @@ public final class Engine {
     try requireOpen()
     var raw = jsbay_memory_usage_t()
     raw.struct_size = UInt32(MemoryLayout<jsbay_memory_usage_t>.size)
-    guard jsbay_engine_get_memory_usage(id, &raw) == JSBAY_OK else {
+    guard jsbay_engine_get_memory_usage(id, &raw) else {
       throw JsBayError.status(JsBayStatus.instanceNotFound)
     }
     return MemoryUsage(
@@ -1552,7 +1551,7 @@ public final class Engine {
 
   @discardableResult public func runGc() throws -> Bool {
     try requireOpen()
-    return jsbay_engine_run_gc(id) == JSBAY_OK
+    return jsbay_engine_run_gc(id)
   }
 
   public typealias EventHandler =
@@ -1564,7 +1563,7 @@ public final class Engine {
     _ handler: EventHandler?, userData: UnsafeMutableRawPointer? = nil
   ) throws -> Bool {
     try requireOpen()
-    return jsbay_engine_set_event_handler(id, handler, userData) == JSBAY_OK
+    return jsbay_engine_set_event_handler(id, handler, userData)
   }
 
   /// Creates an `Engine` on a dedicated thread that runs its own `CFRunLoop`.
@@ -1586,11 +1585,11 @@ public final class Engine {
   public func startInspector(port: UInt16 = 0) throws -> UInt16? {
     try requireOpen()
     var actual: UInt16 = 0
-    return jsbay_engine_inspector_start(id, port, &actual) == JSBAY_OK ? actual : nil
+    return jsbay_engine_inspector_start(id, port, &actual) ? actual : nil
   }
   public func stopInspector() throws {
     try requireOpen()
-    _ = jsbay_engine_inspector_stop(id)
+    jsbay_engine_inspector_stop(id)
   }
 
   fileprivate func requireOwner() throws {
@@ -2500,3 +2499,53 @@ private func jsbaySwiftSyncStart(
 }
 
 private func jsbaySwiftSyncFinalize(_ userData: UnsafeMutableRawPointer?) {
+  guard let userData else { return }
+  Unmanaged<Engine.SyncBinding>.fromOpaque(userData).release()
+}
+
+private func jsbaySwiftSubmissionComplete(
+  _ instance: Int32, _ generation: UInt64, _ status: jsbay_submission_status_t,
+  _ errorData: UnsafePointer<UInt8>?, _ errorLength: Int, _ userData: UnsafeMutableRawPointer?
+) {
+  _ = instance
+  _ = generation
+  guard let userData else { return }
+  let binding = Unmanaged<Engine.SubmissionBinding>.fromOpaque(userData).takeRetainedValue()
+  guard let outcome = SubmissionStatus(rawValue: Int32(status.rawValue)) else { return }
+  let bytes = errorData.map { Array(UnsafeBufferPointer(start: $0, count: errorLength)) } ?? []
+  binding.completion(SubmissionResult(status: outcome, errorData: bytes))
+}
+
+private func jsbaySwiftLoopSchedule(
+  _ userData: UnsafeMutableRawPointer?, _ delay: UInt64,
+  _ task: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?, _ taskData: UnsafeMutableRawPointer?
+) -> Bool {
+  guard let userData, let task else { return false }
+  return Unmanaged<Engine.LoopBinding>.fromOpaque(userData).takeUnretainedValue().schedule(
+    delay, task, taskData)
+}
+
+private func jsbaySwiftLoopCancel(_ userData: UnsafeMutableRawPointer?) {
+  guard let userData else { return }
+  Unmanaged<Engine.LoopBinding>.fromOpaque(userData).takeUnretainedValue().cancel()
+}
+
+extension Engine {
+  fileprivate static var live: [Int32: WeakBox] = [:]
+  fileprivate static let liveLock = NSLock()
+  fileprivate final class WeakBox {
+    weak var value: Engine?
+    init(_ value: Engine) { self.value = value }
+  }
+  fileprivate static func lookup(_ id: Int32) -> Engine? {
+    liveLock.lock()
+    defer { liveLock.unlock() }
+    return live[id]?.value
+  }
+  fileprivate static func isCurrentMainRunLoop() -> Bool {
+    CFEqual(CFRunLoopGetCurrent(), CFRunLoopGetMain())
+  }
+  fileprivate static func isMainThread() -> Bool {
+    pthread_main_np() != 0
+  }
+}

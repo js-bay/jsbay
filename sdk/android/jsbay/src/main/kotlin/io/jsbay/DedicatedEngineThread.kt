@@ -18,7 +18,7 @@ enum class DedicatedEngineThreadState {
 
 /** One [Engine] owned by a dedicated Looper thread. Matches the multi-instance host pattern: one owner thread per instance id, never the process main/UI thread. Construct with [start], post work with [post], and [close] on any thread (close runs on the owner thread). */
 class DedicatedEngineThread private constructor(
-    val id: Long,
+    val id: Int,
     private val thread: Thread,
     private val handler: Any,
     private val postMethod: java.lang.reflect.Method,
@@ -270,15 +270,17 @@ class DedicatedEngineThread private constructor(
         /** Creates and starts an engine on a private dedicated thread. */
         @JvmSynthetic
         operator fun invoke(
-            name: String = "jsbay-engine",
+            id: Int,
+            name: String = "jsbay-$id",
             options: EngineOptions = EngineOptions(),
-        ): DedicatedEngineThread = start(name, options)
+        ): DedicatedEngineThread = start(id, name, options)
 
         /** Starts a dedicated Looper thread, constructs [Engine] there (auto-attaches LoopDriver), and returns a handle. The creating caller's thread is not the Engine owner. Use [post] / [runOnOwner] for Engine work, then [close]. */
         @JvmStatic
         @JvmOverloads
         fun start(
-            name: String = "jsbay-engine",
+            id: Int,
+            name: String = "jsbay-$id",
             options: EngineOptions = EngineOptions(),
         ): DedicatedEngineThread {
             val ready = CountDownLatch(1)
@@ -296,7 +298,7 @@ class DedicatedEngineThread private constructor(
                         if (LoopDriver.isCurrentMainLooper() && !options.allowMainLooperAttach) {
                             throw JsBayException(Status.INVALID_ARGUMENT)
                         }
-                        val created = Engine(options)
+                        val created = Engine(id, options)
                         val looperClass = Class.forName("android.os.Looper")
                         val looper =
                             looperClass.getMethod("myLooper").invoke(null)
@@ -333,7 +335,7 @@ class DedicatedEngineThread private constructor(
             }
             val instance =
                 DedicatedEngineThread(
-                    engineRef.get()!!.id,
+                    id,
                     thread,
                     handlerRef.get()!!,
                     postRef.get()!!,

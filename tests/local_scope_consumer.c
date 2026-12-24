@@ -8,7 +8,7 @@
 #define TEXT(text) ((jsbay_utf8_t){(const uint8_t *)(text), sizeof(text) - 1})
 
 struct ConsumerState {
-    jsbay_engine_t id;
+    int id;
     jsbay_key_t key_sum;
     jsbay_key_t key_label;
     int finalized;
@@ -91,7 +91,7 @@ static jsbay_status_t in_scope_driver(jsbay_scope_t scope, void *user_data) {
 int main(void) {
     struct ConsumerState state = {88101, 0, 0, 0};
     jsbay_value_t fn = 0, exc = 0;
-    CHECK(jsbay_engine_create(NULL, &state.id) == JSBAY_OK);
+    CHECK(jsbay_engine_create(state.id, NULL, NULL));
     CHECK(jsbay_key_create(state.id, TEXT("sum"), &state.key_sum) == JSBAY_OK);
     CHECK(jsbay_key_create(state.id, TEXT("label"), &state.key_label) == JSBAY_OK);
     CHECK(jsbay_engine_bind_local(state.id, TEXT("localAddObj"), local_add_obj, &state, on_finalize, &fn, &exc) == JSBAY_OK);

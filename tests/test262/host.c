@@ -10,7 +10,6 @@ static int done_failed;
 static jsbay_value_t type_check;
 static jsbay_value_t undefined_this;
 extern bool jsbay_test262_watch(int instance_id);
-static jsbay_engine_t g_engine_id = JSBAY_ENGINE_INVALID;
 extern size_t jsbay_test262_unhandled(void);
 
 static void diagnostic_local(jsbay_scope_t scope, jsbay_local_t value) {
@@ -43,7 +42,7 @@ static jsbay_status_t done(jsbay_scope_t scope, void *data, jsbay_local_t self, 
     (void)self;
     (void)error;
     done_count++;
-    (void)jsbay_engine_stop_loop(g_engine_id);
+    (void)jsbay_engine_stop_loop(262);
     if (argc) {
         jsbay_value_kind_t kind;
         if (jsbay_local_type(scope, args[0], &kind) != JSBAY_OK || kind != JSBAY_VALUE_UNDEFINED) {
@@ -119,7 +118,7 @@ static jsbay_status_t run_file_turn(jsbay_scope_t scope, void *user_data) {
     return JSBAY_OK;
 }
 
-static int run_file(jsbay_engine_t id, const char *path, const char *expected) {
+static int run_file(int id, const char *path, const char *expected) {
     FILE *file = fopen(path, "rb");
     if (!file)
         return 2;
@@ -168,8 +167,8 @@ int main(int argc, char **argv) {
     int capabilities = argc == 2 && !strcmp(argv[1], "--capabilities");
     if (argc != 6 && !capabilities)
         return 2;
-    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
-    if (jsbay_engine_create(NULL, &id) != JSBAY_OK)
+    const int id = 262;
+    if (!jsbay_engine_create(id, NULL, NULL))
         return 2;
     bool rejection_tracking = jsbay_test262_watch(id);
     if (capabilities) {

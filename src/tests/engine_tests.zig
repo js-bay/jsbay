@@ -473,7 +473,7 @@ const LogSink = struct {
 };
 
 fn testLogHandler(
-    _id: u64,
+    _id: i32,
     level: types.LogLevel,
     msg: [*:0]const u8,
     _user_data: ?*anyopaque,

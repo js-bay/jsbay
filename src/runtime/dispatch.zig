@@ -3,8 +3,6 @@
 //! Consumers should keep protocol semantics outside the engine, but common work like resolving a global function, creating JS argument values, invoking it, and draining pending jobs belongs here.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const process_allocator = @import("process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const tsfn = @import("tsfn.zig");
@@ -318,13 +316,11 @@ pub fn isRunningTaskForInstance(instance_id: i32) bool {
 }
 
 pub fn setPostCheckedHookForTesting(hook: ?*const fn (?*anyopaque) void, ctx: ?*anyopaque) void {
-    if (!builtin.is_test) return;
     post_checked_hook = hook;
     post_checked_hook_ctx = ctx;
 }
 
 pub fn failNextQueueAllocationForTesting() void {
-    if (!builtin.is_test) return;
     fail_next_queue_allocation_for_testing = true;
 }
 
@@ -412,7 +408,7 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
             if (inst.native_task_queue.closed) return false;
             var admitted_task = self.task;
             admitted_task.resources = self.reservation.resources;
-            inst.native_task_queue.push(process_allocator.allocator, admitted_task) catch return false;
+            inst.native_task_queue.push(std.heap.c_allocator, admitted_task) catch return false;
             self.reservation.resources = null;
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
             inst.loop.wake();
@@ -456,7 +452,7 @@ fn postTaskChecked(instance_id: i32, expected_generation: ?u64, task: NativeTask
             if (!inst.resources.reserve(self.task.resource_kind, self.task.resource_bytes)) return false;
             var admitted_task = self.task;
             admitted_task.resources = inst.resources;
-            inst.native_task_queue.push(process_allocator.allocator, admitted_task) catch {
+            inst.native_task_queue.push(std.heap.c_allocator, admitted_task) catch {
                 inst.resources.release(self.task.resource_kind, self.task.resource_bytes);
                 return false;
             };
@@ -482,7 +478,7 @@ pub fn releaseAllTasksForInstance(instance_id: i32) void {
             return pending;
         }
     }{}) orelse return;
-    defer pending.deinit(process_allocator.allocator);
+    defer pending.deinit(std.heap.c_allocator);
     for (pending.items) |task| {
         defer if (task.resources) |resources| resources.release(task.resource_kind, task.resource_bytes);
         if (task.cancel) |cancel| cancel(task.ctx);
@@ -514,7 +510,7 @@ pub fn closeInstanceTasks(instance_id: i32) bool {
         if (task.complete) |complete| complete(task.completion_ctx);
     }
     var to_free = pending;
-    to_free.deinit(process_allocator.allocator);
+    to_free.deinit(std.heap.c_allocator);
     return true;
 }
 
@@ -597,7 +593,7 @@ pub fn runOneTask(instance_id: i32, completion: *?TaskCompletion) bool {
 
 /// Run only Inspector control tasks while the debugger has paused an ordinary JavaScript execution. This deliberately does not touch TSFN work, timers, application dispatch, or the backend microtask queue. Non-control tasks remain in their original queue order for the next normal owner turn.
 pub fn drainPausedDebuggerControl(instance_id: i32) usize {
-    const engine_thread = @import("owner_admission.zig");
+    const engine_thread = @import("engine_thread.zig");
     const eval_lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, eval_lease);
     if (!eval_lease.allowed) return 0;
@@ -668,7 +664,7 @@ pub fn callGlobalRetainedArgs(
     name: [*:0]const u8,
     args: []const DispatchArg,
 ) ?ActiveEngine.Value {
-    const allocator = process_allocator.allocator;
+    const allocator = std.heap.c_allocator;
     const js_args = allocator.alloc(ActiveEngine.Value, args.len) catch return null;
     defer allocator.free(js_args);
 
@@ -704,7 +700,7 @@ pub fn emitGlobal(
 ///
 /// Returns the total number of async calls dispatched. Idempotent and safe to call when there is nothing pending.
 pub fn tickInstance(instance_id: i32) usize {
-    const engine_thread = @import("owner_admission.zig");
+    const engine_thread = @import("engine_thread.zig");
     const eval_lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, eval_lease);
     if (!eval_lease.allowed) return 0;

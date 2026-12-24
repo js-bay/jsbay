@@ -1,8 +1,9 @@
 //! JS Bay: Cross-engine JS runtime abstraction layer.
 //!
-//! Provides a unified API for embedding JavaScript engines (QuickJS, QuickJS-NG, JavaScriptCore, Escargot, Hermes, JSVM, and V8) with an event loop, timers, and console support. Host apps build on top of this.
+//! Provides a unified API for embedding JavaScript engines (QuickJS / JSC) with an event loop, timers, and console support. Host apps build on top of this.
 
 const backend_mod = @import("backend.zig");
+pub const multi_pack = @import("multi_pack.zig");
 
 pub const types = @import("types.zig");
 pub const value = @import("value/root.zig");
@@ -62,11 +63,11 @@ pub const symbol = @import("value/symbol.zig");
 // Arbitrary-name host property trap.
 pub const host_object = @import("value/host_object.zig");
 // QuickJS-only embedding helpers used by consumers that host QuickJS directly.
-pub const quickjs_host = if (backend_mod.active_traits.uses_quickjs_c_api) @import("backend/quickjs/host.zig") else struct {};
+pub const quickjs_host = if (backend_mod.isQuickJsApiBackend(backend_mod.active_backend)) @import("backend/quickjs/host.zig") else struct {};
 /// Raw QuickJS C declarations for the selected QuickJS-family backend.
 ///
 /// This is intentionally unavailable on JSC builds: `qjs` is an empty type there, so attempting to use a QuickJS declaration fails at compile time.
-pub const qjs = if (backend_mod.active_traits.uses_quickjs_c_api)
+pub const qjs = if (backend_mod.isQuickJsApiBackend(backend_mod.active_backend))
     backend_mod.ActiveEngineModule.qjs
 else
     struct {};
@@ -81,7 +82,7 @@ pub const native_handle = switch (backend_mod.active_backend) {
 // Chrome DevTools Protocol inspector: start/stop an attach-ready debugger endpoint glued to the transport + console tap machinery.
 pub const inspector = @import("inspector/root.zig");
 // JSC-only: expose JavaScriptCore's built-in WebKit Inspector so Safari's Develop menu can attach with full breakpoint/stepping. Under QJS this is a struct{} placeholder — the parallel CDP inspector above handles QJS.
-pub const jsc_remote_inspector = if (backend_mod.active_traits.supports_jsc_remote_inspector)
+pub const jsc_remote_inspector = if (backend_mod.active_backend == .jsc)
     @import("backend/jsc/remote_inspector.zig")
 else
     struct {};
@@ -122,9 +123,10 @@ pub const c_api = struct {
     pub const SyncPayloadKindC = c_api_impl.SyncPayloadKindC;
     pub const jsbay_engine_version = c_api_impl.jsbay_engine_version;
     pub const jsbay_engine_create = c_api_impl.jsbay_engine_create;
+    pub const jsbay_engine_create_with_limits = c_api_impl.jsbay_engine_create_with_limits;
     pub const jsbay_engine_destroy = c_api_impl.jsbay_engine_destroy;
-    pub const jsbay_engine_with_access = c_api_impl.jsbay_engine_with_access;
-    pub const EngineAccessCallback = c_api_impl.EngineAccessCallback;
+    pub const jsbay_engine_destroy_generation = c_api_impl.jsbay_engine_destroy_generation;
+    pub const jsbay_engine_with_generation_scope = c_api_impl.jsbay_engine_with_generation_scope;
     pub const jsbay_engine_set_resource_limits = c_api_impl.jsbay_engine_set_resource_limits;
     pub const jsbay_engine_get_resource_usage = c_api_impl.jsbay_engine_get_resource_usage;
     pub const jsbay_resource_global_usage = c_api_impl.jsbay_resource_global_usage;
@@ -135,8 +137,11 @@ pub const c_api = struct {
     pub const jsbay_library_backend = c_api_impl.jsbay_library_backend;
     pub const jsbay_library_capabilities = c_api_impl.jsbay_library_capabilities;
     pub const jsbay_engine_capabilities = c_api_impl.jsbay_engine_capabilities;
-    pub const EngineOptionsC = c_api_impl.EngineOptionsC;
+    pub const jsbay_available_backends = c_api_impl.jsbay_available_backends;
+    pub const jsbay_engine_create_with_options = c_api_impl.jsbay_engine_create_with_options;
+    pub const EngineCreateOptionsC = c_api_impl.EngineCreateOptionsC;
     pub const jsbay_engine_request_interrupt = c_api_impl.jsbay_engine_request_interrupt;
+    pub const jsbay_engine_request_interrupt_for_generation = c_api_impl.jsbay_engine_request_interrupt_for_generation;
     pub const jsbay_engine_clear_interrupt = c_api_impl.jsbay_engine_clear_interrupt;
     pub const jsbay_engine_set_execution_time_limit = c_api_impl.jsbay_engine_set_execution_time_limit;
     pub const jsbay_engine_set_execution_budget = c_api_impl.jsbay_engine_set_execution_budget;
@@ -289,6 +294,7 @@ comptime {
 comptime {
     if (@import("builtin").is_test) {
         _ = @import("tests/all_tests.zig");
+        _ = @import("multi_pack.zig");
     }
 }
 

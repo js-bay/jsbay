@@ -26,18 +26,19 @@ fn utf8(text: []const u8) c_api.Utf8 {
 }
 
 const Fixture = struct {
-    id: u64,
+    id: i32,
     owned: std.ArrayList(u64) = .empty,
 
     fn init() !Fixture {
-        const id = try helpers.createHandle();
+        const id = helpers.nextInstanceId();
+        try testing.expect(c_api.jsbay_engine_create(id, null, null));
         return .{ .id = id };
     }
 
     fn deinit(self: *Fixture) void {
         for (self.owned.items) |handle| _ = c_api.jsbay_value_release(handle);
         self.owned.deinit(testing.allocator);
-        _ = c_api.jsbay_engine_destroy(self.id);
+        c_api.jsbay_engine_destroy(self.id);
     }
 
     /// Track a handle so the fixture releases it exactly once.
@@ -415,10 +416,10 @@ const Fixture = struct {
 
 /// Native callback that destroys its own instance while the engine call that invoked it is still running.
 fn destroyInstanceCallback(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
-    const id_ptr: *const u64 = @ptrCast(@alignCast(user_data.?));
+    const id_ptr: *const i32 = @ptrCast(@alignCast(user_data.?));
     out_value.* = 0;
     out_exception.* = 0;
-    _ = c_api.jsbay_engine_destroy(id_ptr.*);
+    c_api.jsbay_engine_destroy(id_ptr.*);
     return invalid_argument;
 }
 
@@ -1226,7 +1227,7 @@ test "object ops: memory pressure yields only typed statuses and leaks no object
     defer f.deinit();
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
         // JSC exposes no heap cap, so allocation pressure cannot be injected.
-        try testing.expect(c_api.jsbay_engine_set_memory_limit(f.id, 1) != 0);
+        try testing.expect(!c_api.jsbay_engine_set_memory_limit(f.id, 1));
         return;
     }
     var sweep: Sweep = .{
@@ -1242,17 +1243,17 @@ test "object ops: memory pressure yields only typed statuses and leaks no object
     sweep.object = try f.evalUntracked(object_source);
     try sweep.run();
     Sweep.release(sweep.object);
-    _ = rc.runGc(helpers.internalId(f.id));
-    const settled = rc.getMemoryUsage(helpers.internalId(f.id)) orelse return error.NoUsage;
+    _ = rc.runGc(f.id);
+    const settled = rc.getMemoryUsage(f.id) orelse return error.NoUsage;
 
     const headrooms = [_]u64{ 0, 16, 64, 160, 400, 1000, 3000, 10_000 };
     for (headrooms) |headroom| {
         sweep.object = try f.evalUntracked(object_source);
-        _ = rc.runGc(helpers.internalId(f.id));
-        const usage = rc.getMemoryUsage(helpers.internalId(f.id)) orelse return error.NoUsage;
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(f.id, usage.malloc_size + headroom));
+        _ = rc.runGc(f.id);
+        const usage = rc.getMemoryUsage(f.id) orelse return error.NoUsage;
+        try testing.expect(c_api.jsbay_engine_set_memory_limit(f.id, usage.malloc_size + headroom));
         try sweep.run();
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(f.id, 0));
+        try testing.expect(c_api.jsbay_engine_set_memory_limit(f.id, 0));
         Sweep.release(sweep.object);
     }
     try testing.expect(sweep.ok_count > 0);
@@ -1266,7 +1267,7 @@ test "object ops: memory pressure yields only typed statuses and leaks no object
     try testing.expectEqual(failures_before, sweep.failureCount());
     Sweep.release(sweep.object);
 
-    _ = rc.runGc(helpers.internalId(f.id));
-    const after = rc.getMemoryUsage(helpers.internalId(f.id)) orelse return error.NoUsage;
+    _ = rc.runGc(f.id);
+    const after = rc.getMemoryUsage(f.id) orelse return error.NoUsage;
     try testing.expectEqual(settled.obj_count, after.obj_count);
 }

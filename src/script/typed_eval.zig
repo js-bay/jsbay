@@ -13,7 +13,7 @@ pub const Result = struct {
     cache_hit: bool = false,
 };
 
-const source_url_cache_envelope = backend.active_traits.uses_quickjs_c_api and @import("build_options").inspector;
+const source_url_cache_envelope = backend.isQuickJsApiBackend(backend.active_backend) and @import("build_options").inspector;
 const identity_cache = @import("../inspector/source_identity_cache.zig");
 const CacheArtifact = identity_cache.Artifact;
 
@@ -297,7 +297,7 @@ test "typed eval: keeps live functions and raw exceptions" {
     const id = @import("../tests/test_helpers.zig").nextInstanceId();
     try std.testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
+    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try std.testing.expect(lease.allowed);
     const ctx = engine.getContext(id).?;
@@ -322,7 +322,7 @@ test "typed eval: cache preserves live exports and never repeats side effects" {
     const id = @import("../tests/test_helpers.zig").nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
+    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
     const ctx = engine.getContext(id).?;
@@ -337,7 +337,7 @@ test "typed eval: cache preserves live exports and never repeats side effects" {
     for (0..2) |index| {
         const result = evaluate(ctx, source, "exports.js", directory, "v1");
         try testing.expect(result.exception == null and !result.out_of_memory);
-        try testing.expectEqual(persistent_cache and backend.active_traits.supports_persistent_bytecode_cache and index == 1, result.cache_hit);
+        try testing.expectEqual(persistent_cache and !backend.isJscApiBackend(backend.active_backend) and !backend.isEscargotBackend(backend.active_backend) and !backend.isHermesBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and index == 1, result.cache_hit);
         const value = result.value orelse return error.ExpectedExports;
         defer ActiveEngine.freeValue(ctx, value);
         const number = ActiveEngine.getPropertyVal(ctx, value, "n") orelse return error.ExpectedCount;
@@ -371,7 +371,7 @@ test "typed eval: cache preserves live exports and never repeats side effects" {
     for (0..2) |index| {
         const result = evaluate(ctx, throwing, "throw-once.js", directory, "v1");
         try testing.expect(result.value == null and !result.out_of_memory);
-        try testing.expectEqual(backend.active_traits.supports_persistent_bytecode_cache and index == 1, result.cache_hit);
+        try testing.expectEqual(!backend.isJscApiBackend(backend.active_backend) and !backend.isEscargotBackend(backend.active_backend) and !backend.isHermesBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and index == 1, result.cache_hit);
         const exception = result.exception orelse return error.ExpectedException;
         defer ActiveEngine.freeValue(ctx, exception);
         try testing.expectEqual(@as(f64, @floatFromInt(index + 1)), ActiveEngine.toFloat64(ctx, exception).?);
@@ -382,13 +382,13 @@ test "typed eval: exact dot and dotdot versions do not publish a cache artifact"
     // cachePath hyphen-joins version into a filename, so ".." would become <dir>/..-<fingerprint>-....bc rather than <dir>/../....; isSafeVersion rejects exact "." and ".." on the typed_eval path.
     const testing = std.testing;
     const engine = @import("../engine.zig");
-    if (!backend.active_traits.supports_persistent_bytecode_cache)
+    if (backend.isJscApiBackend(backend.active_backend) or backend.isEscargotBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))
         return error.SkipZigTest;
 
     const id = @import("../tests/test_helpers.zig").nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
+    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
     const ctx = engine.getContext(id).?;

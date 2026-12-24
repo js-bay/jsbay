@@ -16,13 +16,20 @@ fn textArg(s: []const u8) c_api.Utf8 {
     return .{ .data = s.ptr, .len = s.len };
 }
 
-test "c_api: engine_create_ex returns generation" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+test "c_api: engine_create_ex returns generation and rejects invalid flags" {
+    const id = helpers.nextInstanceId();
+    var res = c_api.EngineCreateResultC{ .struct_size = @sizeOf(c_api.EngineCreateResultC), .flags = 0, .generation = 0 };
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_engine_create_ex(id, null, null, 1 << 4, &res));
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, 1, &res));
+    defer c_api.jsbay_engine_destroy_generation(id, res.generation);
+    try std.testing.expect(res.generation != 0);
+    try std.testing.expectEqual(@as(u32, 1), res.flags);
 
     var snap = c_api.InstanceSnapshotC{
         .struct_size = @sizeOf(c_api.InstanceSnapshotC),
-        .engine = 0,
+        .instance_id = 0,
+        .generation = 0,
         .owner_thread_id = 0,
         .loop_mode = 0,
         .flags = 0,
@@ -36,13 +43,15 @@ test "c_api: engine_create_ex returns generation" {
         .max_pending_tasks = 0,
         .max_pending_bytes = 0,
     };
-    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snap));
-    try std.testing.expectEqual(id, snap.engine);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &snap));
+    try std.testing.expectEqual(res.generation, snap.generation);
 }
 
 test "c_api: bind_local_f64 executes numeric callbacks without local frame boxing" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    var res = c_api.EngineCreateResultC{ .struct_size = @sizeOf(c_api.EngineCreateResultC), .flags = 0, .generation = 0 };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, 1, &res));
+    defer c_api.jsbay_engine_destroy(id);
 
     const State = struct {
         bias: f64 = 10.5,
@@ -91,8 +100,9 @@ test "c_api: bind_local_f64 executes numeric callbacks without local frame boxin
 }
 
 test "c_api: local_record_call_f64, local_record_call_many_f64, and call_many_f64 support columnar batches, stride, and errors" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var kx: u64 = 0;
     var ky: u64 = 0;
@@ -102,7 +112,7 @@ test "c_api: local_record_call_f64, local_record_call_many_f64, and call_many_f6
     defer _ = c_api.jsbay_key_release(ky);
 
     const Runner = struct {
-        id: u64,
+        id: i32,
         kx: u64,
         ky: u64,
         ok: bool = false,
@@ -214,8 +224,9 @@ test "c_api: local_record_call_f64, local_record_call_many_f64, and call_many_f6
 
 test "c_api: local_record_call_many_f64 aborts between field setters on interrupt" {
     if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     var kx: u64 = 0;
     var ky: u64 = 0;
@@ -225,7 +236,7 @@ test "c_api: local_record_call_many_f64 aborts between field setters on interrup
     defer _ = c_api.jsbay_key_release(ky);
 
     const State = struct {
-        id: u64,
+        id: i32,
         kx: u64,
         ky: u64,
         y_setter_calls: usize = 0,

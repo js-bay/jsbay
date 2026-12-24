@@ -6,7 +6,6 @@
 //! - withInstance(): hold the lock for a short closure (no JS callbacks inside)
 
 const std = @import("std");
-const process_allocator = @import("process_allocator.zig");
 const builtin = @import("builtin");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
@@ -38,9 +37,16 @@ pub const RefBookkeeping = struct {
 };
 
 pub const EngineHandles = union(enum) {
+    /// Pack primary — typed ActiveEngine handles used by the monomorphic shared layers.
     mono: struct {
         runtime: ActiveEngine.Runtime,
         ctx: ActiveEngine.Context,
+    },
+    /// Non-primary packed backend — erased pointers; lifecycle via `backend_dispatch`.
+    packed_alt: struct {
+        tag: backend.BackendType,
+        runtime_addr: usize,
+        ctx_addr: usize,
     },
 };
 
@@ -57,20 +63,29 @@ pub const EngineInstance = struct {
         self.ref_bookkeeping.mutex.deinit();
     }
 
-    pub fn backendTag(_: *const EngineInstance) backend.BackendType {
-        return backend.active_backend;
+    pub fn backendTag(self: *const EngineInstance) backend.BackendType {
+        return switch (self.engine_handles) {
+            .mono => backend.active_backend,
+            .packed_alt => |a| a.tag,
+        };
     }
 
-    pub fn handle(self: *const EngineInstance) u64 {
-        return @import("../abi/engine_handle.zig").encode(self.instance_id, self.generation);
+    pub fn isPrimaryBackend(self: *const EngineInstance) bool {
+        return self.engine_handles == .mono;
     }
 
     pub fn monoCtx(self: *const EngineInstance) ?ActiveEngine.Context {
-        return self.engine_handles.mono.ctx;
+        return switch (self.engine_handles) {
+            .mono => |m| m.ctx,
+            .packed_alt => null,
+        };
     }
 
     pub fn monoRuntime(self: *const EngineInstance) ?ActiveEngine.Runtime {
-        return self.engine_handles.mono.runtime;
+        return switch (self.engine_handles) {
+            .mono => |m| m.runtime,
+            .packed_alt => null,
+        };
     }
 
     pub fn isTeardownPendingAtomic(self: *const EngineInstance) bool {
@@ -86,6 +101,7 @@ pub const EngineInstance = struct {
     generation: u64 = 0,
     op_flags: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     execution_policy: @import("../types.zig").ExecutionPolicy = .interruptible,
+    synchronous_mode: bool = false,
     resources: *@import("resource_limits.zig").Budget,
     execution_cpu: ?*@import("execution_cpu.zig").Ledger = null,
     engine_handles: EngineHandles,
@@ -123,7 +139,7 @@ const TaskQueue = @import("task_queue.zig").TaskQueue;
 
 const InstanceMap = std.AutoHashMap(i32, *EngineInstance);
 
-pub var instances: InstanceMap = InstanceMap.init(process_allocator.allocator);
+pub var instances: InstanceMap = InstanceMap.init(std.heap.c_allocator);
 pub var mutex: sync.Mutex = .{};
 var next_generation: u64 = 1;
 const ref_admission = @import("ref_admission.zig");
@@ -146,9 +162,9 @@ pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) bool {
     mutex.lock();
     defer mutex.unlock();
     if (instances.contains(instance.instance_id)) return false;
-    if (next_generation == 0) next_generation = 1;
+    if (next_generation == 0) return false;
     instance.generation = next_generation;
-    next_generation = if (next_generation >= std.math.maxInt(u32)) 1 else next_generation + 1;
+    next_generation +%= 1;
     instances.put(instance.instance_id, instance) catch return false;
     if (!on_inserted.call(instance)) {
         _ = instances.fetchRemove(instance.instance_id);
@@ -181,6 +197,7 @@ pub fn backendTagOf(instance_id: i32) ?backend.BackendType {
     const inst = instances.get(instance_id) orelse return null;
     return switch (inst.engine_handles) {
         .mono => null,
+        .packed_alt => |a| a.tag,
     };
 }
 
@@ -263,7 +280,15 @@ pub fn getPtrs(instance_id: i32) ?InstancePtrs {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    return .{ .ctx = inst.engine_handles.mono.ctx, .loop = inst.loop, .backend_tag = backend.active_backend };
+    return switch (inst.engine_handles) {
+        .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
+        // Existence must succeed for packed-alt; ctx is a typed placeholder and must not be used with ActiveEngine.* — use backend_dispatch instead.
+        .packed_alt => |a| .{
+            .ctx = @ptrFromInt(0),
+            .loop = inst.loop,
+            .backend_tag = a.tag,
+        },
+    };
 }
 
 /// Short-lived lease for cross-thread control-plane entry points that touch `loop` outside the registry lock.
@@ -288,7 +313,14 @@ pub fn beginControlPlane(instance_id: i32) ?ControlLease {
     inst.dispatch_mutex.unlock();
     return .{
         .inst = inst,
-        .ptrs = .{ .ctx = inst.engine_handles.mono.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
+        .ptrs = switch (inst.engine_handles) {
+            .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
+            .packed_alt => |a| .{
+                .ctx = @ptrFromInt(0),
+                .loop = inst.loop,
+                .backend_tag = a.tag,
+            },
+        },
     };
 }
 
@@ -305,6 +337,7 @@ pub fn beginTeardownSignals(instance_id: i32, generation: u64) ?ControlLease {
         .inst = inst,
         .ptrs = switch (inst.engine_handles) {
             .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
+            .packed_alt => |a| .{ .ctx = @ptrFromInt(0), .loop = inst.loop, .backend_tag = a.tag },
         },
     };
 }
@@ -350,15 +383,6 @@ pub fn closeAdmissionAndGetGeneration(instance_id: i32) ?u64 {
     const inst = instances.get(instance_id) orelse return null;
     closeInstanceAdmission(inst);
     return inst.generation;
-}
-
-pub fn closeAdmissionForGeneration(instance_id: i32, expected_generation: u64) bool {
-    mutex.lock();
-    defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return false;
-    if (inst.generation != expected_generation) return false;
-    closeInstanceAdmission(inst);
-    return true;
 }
 
 /// Claim the final runtime teardown for one published instance generation.
@@ -475,25 +499,6 @@ pub fn listIds(out_ids: ?[*]i32, cap: usize) usize {
     return total;
 }
 
-pub fn listHandles(out_handles: ?[*]u64, cap: usize) usize {
-    mutex.lock();
-    defer mutex.unlock();
-    var total: usize = 0;
-    var written: usize = 0;
-    var it = instances.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.*.teardown_pending) continue;
-        total += 1;
-        if (out_handles) |buf| {
-            if (written < cap) {
-                buf[written] = entry.value_ptr.*.handle();
-                written += 1;
-            }
-        }
-    }
-    return total;
-}
-
 /// Match a raw JS context pointer against mono or packed-alt instance handles.
 /// Used by scheduler_gate callbacks that may receive a non-primary packed context.
 pub fn findByContextAddr(ctx_addr: usize) ?i32 {
@@ -506,6 +511,7 @@ pub fn findByContextAddr(ctx_addr: usize) ?i32 {
         if (inst.teardown_pending) continue;
         const match = switch (inst.engine_handles) {
             .mono => |m| @intFromPtr(m.ctx) == ctx_addr,
+            .packed_alt => |a| a.ctx_addr == ctx_addr,
         };
         if (match) return entry.key_ptr.*;
     }

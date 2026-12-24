@@ -5,7 +5,7 @@ const js_event_loop = @import("js_event_loop");
 
 const ActiveEngine = backend.ActiveEngine;
 
-const engine_thread = @import("owner_admission.zig");
+const engine_thread = @import("engine_thread.zig");
 const execution_cpu = @import("execution_cpu.zig");
 
 /// Admission for stable host helpers that accept either an engine-owned or a standalone context. Engine-owned contexts keep their runtime alive until all retained values and scheduler scopes have been released.
@@ -102,6 +102,7 @@ pub fn checkpointInstanceAfterExecution(execution: *Execution) void {
     const instance = instance_map.getInstance(execution.instance_id);
     if (instance) |inst| switch (inst.engine_handles) {
         .mono => |m| if (ActiveEngine.hasPendingCheckpointWork(m.ctx)) checkpoint(execution.instance_id, m.ctx),
+        .packed_alt => |a| if (@import("../backend_dispatch.zig").hasPendingCheckpointWorkPacked(a.tag, .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr })) checkpointInstance(execution.instance_id),
     };
     execution.endBudget();
 }
@@ -135,6 +136,7 @@ pub const Task = struct {
 };
 
 pub fn beginExecution(instance_id: i32) ?Execution {
+    if (engine_thread.ownerHasYielded(instance_id)) return null;
     if (!@import("runtime_control.zig").canEnterExecution(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     return .{ .scheduler = instance.loop.scheduler.beginExecution(), .instance_id = instance_id, .budget_armed = @import("runtime_control.zig").beginExecutionBudget(instance_id), .cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else .{} };
@@ -154,22 +156,26 @@ pub fn beginExecutionFast(instance: *instance_map.EngineInstance) ?Execution {
 }
 
 pub fn beginSyncWait(instance_id: i32) ?js_event_loop.Scheduler.SyncWait {
+    if (engine_thread.ownerHasYielded(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     return instance.loop.scheduler.beginSyncWait();
 }
 
 pub fn beginQueuedTask(instance_id: i32) ?Task {
+    if (engine_thread.ownerHasYielded(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     const task = instance.loop.scheduler.beginQueuedTask() orelse return null;
     return .{ .scheduler = task, .instance_id = instance_id, .budget_armed = @import("runtime_control.zig").beginExecutionBudget(instance_id), .cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else .{} };
 }
 
 pub fn beginDebuggerControl(instance_id: i32) ?js_event_loop.Scheduler.DebuggerControl {
+    if (engine_thread.ownerHasYielded(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     return instance.loop.scheduler.beginDebuggerControl();
 }
 
 pub fn allowsQueuedWork(instance_id: i32) bool {
+    if (engine_thread.ownerHasYielded(instance_id)) return false;
     const instance = instance_map.getInstance(instance_id) orelse return false;
     return instance.loop.scheduler.allowsQueuedWork();
 }
@@ -180,12 +186,14 @@ pub fn isTurnActive(instance_id: i32) bool {
 }
 
 pub fn isSynchronouslyWaiting(instance_id: i32) bool {
+    if (engine_thread.ownerHasYielded(instance_id)) return false;
     const instance = instance_map.getInstance(instance_id) orelse return false;
     return instance.loop.scheduler.isSynchronouslyWaiting();
 }
 
 /// Run a backend microtask drain only at an admitted task boundary.
 pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
+    if (engine_thread.ownerHasYielded(instance_id)) return;
     const instance = instance_map.getInstance(instance_id) orelse return;
     var cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else execution_cpu.Scope{};
     defer cpu_scope.end();
@@ -207,6 +215,21 @@ pub fn checkpointInstance(instance_id: i32) void {
     defer cpu_scope.end();
     switch (instance.engine_handles) {
         .mono => |m| checkpoint(instance_id, m.ctx),
+        .packed_alt => |a| {
+            if (engine_thread.ownerHasYielded(instance_id)) return;
+            var guard = instance.loop.scheduler.beginCheckpoint() orelse return;
+            defer guard.end();
+            if (!instance.loop.scheduler.beginBackendDrain()) return;
+            defer instance.loop.scheduler.endBackendDrain();
+            if (!instance_map.isTeardownPending(instance_id)) {
+                if (!@import("runtime_control.zig").beginExecutionBudget(instance_id)) return;
+                defer @import("runtime_control.zig").endExecutionBudget(instance_id);
+                @import("../backend_dispatch.zig").processPendingJobsPacked(a.tag, .{
+                    .runtime_addr = a.runtime_addr,
+                    .ctx_addr = a.ctx_addr,
+                });
+            }
+        },
     }
 }
 
@@ -214,6 +237,7 @@ pub fn backendDrainAllowed(raw_ctx: ?*anyopaque) bool {
     // Resolve by stored context address so packed-alt (non-primary) contexts are not passed through the primary ActiveEngine.instanceIdFromCtx.
     const id = instance_map.findByContextAddr(@intFromPtr(raw_ctx orelse return true)) orelse return true;
     const instance = instance_map.getInstance(id) orelse return true;
+    if (engine_thread.ownerHasYielded(id)) return false;
     return instance.loop.scheduler.consumeBackendDrain();
 }
 
@@ -224,6 +248,7 @@ pub fn backendDrainFinished(raw_ctx: ?*anyopaque) void {
 }
 
 pub fn runTurn(instance_id: i32, hooks: @import("js_event_loop").Scheduler.TurnHooks) bool {
+    if (engine_thread.ownerHasYielded(instance_id)) return false;
     const instance = instance_map.getInstance(instance_id) orelse return false;
     return instance.loop.scheduler.runTurn(hooks);
 }

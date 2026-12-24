@@ -3,7 +3,6 @@
 //! Escargot: Context is thread-affine (Shell creates VM per worker thread). Creating Context on the calling thread then evaluating host globals on the engine thread SEGV's in AtomicString/GC. hostInstall is same-thread only on Escargot: refuse when the engine thread is already running; threadStart refuses if hosts are already installed. Full "create Context on ET" would be a large lifecycle refactor — diminishing returns.
 
 const std = @import("std");
-const process_allocator = @import("../runtime/process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
@@ -38,14 +37,19 @@ pub fn install(
     user_data: ?*anyopaque,
 ) bool {
     if (comptime !backend.isSpikeBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend)) return false;
+    // Escargot: refuse cross-thread install once the engine thread owns the Context.
+    if (comptime backend.active_backend == .escargot) {
+        const et = @import("../runtime/engine_thread.zig");
+        if (et.threadId(instance_id) != 0) return false;
+    }
     const ptrs = instance_map.getPtrs(instance_id) orelse return false;
     const ctx = ptrs.ctx;
 
-    const name_z = process_allocator.allocator.allocSentinel(u8, name.len, 0) catch return false;
+    const name_z = std.heap.c_allocator.allocSentinel(u8, name.len, 0) catch return false;
     @memcpy(name_z, name);
 
-    const binding = process_allocator.allocator.create(Binding) catch {
-        process_allocator.allocator.free(name_z);
+    const binding = std.heap.c_allocator.create(Binding) catch {
+        std.heap.c_allocator.free(name_z);
         return false;
     };
     binding.* = .{
@@ -60,14 +64,14 @@ pub fn install(
     const slot = slots.items.len;
     if (slot > std.math.maxInt(usize) - 2) {
         mutex.unlock();
-        process_allocator.allocator.free(name_z);
-        process_allocator.allocator.destroy(binding);
+        std.heap.c_allocator.free(name_z);
+        std.heap.c_allocator.destroy(binding);
         return false;
     }
-    slots.append(process_allocator.allocator, binding) catch {
+    slots.append(std.heap.c_allocator, binding) catch {
         mutex.unlock();
-        process_allocator.allocator.free(name_z);
-        process_allocator.allocator.destroy(binding);
+        std.heap.c_allocator.free(name_z);
+        std.heap.c_allocator.destroy(binding);
         return false;
     };
     mutex.unlock();
@@ -96,8 +100,8 @@ pub fn releaseInstance(instance_id: i32) void {
         const binding = entry.* orelse continue;
         if (binding.instance_id != instance_id) continue;
         binding.alive = false;
-        process_allocator.allocator.free(binding.name);
-        process_allocator.allocator.destroy(binding);
+        std.heap.c_allocator.free(binding.name);
+        std.heap.c_allocator.destroy(binding);
         entry.* = null;
     }
 }
@@ -108,8 +112,8 @@ fn killSlot(slot: usize) void {
     if (slot >= slots.items.len) return;
     const binding = slots.items[slot] orelse return;
     binding.alive = false;
-    process_allocator.allocator.free(binding.name);
-    process_allocator.allocator.destroy(binding);
+    std.heap.c_allocator.free(binding.name);
+    std.heap.c_allocator.destroy(binding);
     slots.items[slot] = null;
 }
 
@@ -168,25 +172,25 @@ fn trampoline(
     var heap_strs: ?[]?[]u8 = null;
     defer {
         if (heap_strs) |hs| {
-            for (hs) |s| if (s) |b| process_allocator.allocator.free(b);
-            process_allocator.allocator.free(hs);
+            for (hs) |s| if (s) |b| std.heap.c_allocator.free(b);
+            std.heap.c_allocator.free(hs);
         } else {
-            for (owned_strings) |s| if (s) |b| process_allocator.allocator.free(b);
+            for (owned_strings) |s| if (s) |b| std.heap.c_allocator.free(b);
         }
-        if (heap_args) |ha| process_allocator.allocator.free(ha);
+        if (heap_args) |ha| std.heap.c_allocator.free(ha);
     }
 
     const hv: []host_value.HostValue = if (argc <= small.len)
         small[0..argc]
     else blk: {
-        heap_args = process_allocator.allocator.alloc(host_value.HostValue, argc) catch
+        heap_args = std.heap.c_allocator.alloc(host_value.HostValue, argc) catch
             return throwMsg(ctx, "out of memory");
         break :blk heap_args.?;
     };
     const strs: []?[]u8 = if (argc <= owned_strings.len)
         owned_strings[0..argc]
     else blk: {
-        heap_strs = process_allocator.allocator.alloc(?[]u8, argc) catch
+        heap_strs = std.heap.c_allocator.alloc(?[]u8, argc) catch
             return throwMsg(ctx, "out of memory");
         @memset(heap_strs.?, null);
         break :blk heap_strs.?;

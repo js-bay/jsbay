@@ -163,18 +163,18 @@ typedef struct {
 
 #define HOST_HOOKS_CAP 64
 static host_hooks g_hooks[HOST_HOOKS_CAP];
-static jsbay_engine_t g_hook_ids[HOST_HOOKS_CAP];
+static int g_hook_ids[HOST_HOOKS_CAP];
 static uint8_t g_hook_used[HOST_HOOKS_CAP];
 static pthread_mutex_t g_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static host_hooks *hooks_find(jsbay_engine_t id) {
+static host_hooks *hooks_find(int id) {
     for (int i = 0; i < HOST_HOOKS_CAP; i++) {
         if (g_hook_used[i] && g_hook_ids[i] == id)
             return &g_hooks[i];
     }
     return NULL;
 }
-static host_hooks *hooks_alloc(jsbay_engine_t id) {
+static host_hooks *hooks_alloc(int id) {
     host_hooks *existing = hooks_find(id);
     if (existing)
         return existing;
@@ -188,7 +188,7 @@ static host_hooks *hooks_alloc(jsbay_engine_t id) {
     }
     return NULL;
 }
-static void hooks_clear(JNIEnv *e, jsbay_engine_t id) {
+static void hooks_clear(JNIEnv *e, int id) {
     pthread_mutex_lock(&g_hooks_lock);
     for (int i = 0; i < HOST_HOOKS_CAP; i++) {
         if (!g_hook_used[i] || g_hook_ids[i] != id)
@@ -220,7 +220,7 @@ static JNIEnv *hooks_env(host_hooks *h, bool *attached) {
     return env;
 }
 
-static void jni_log_handler(jsbay_engine_t engine, jsbay_log_level_t level, const char *message,
+static void jni_log_handler(int instance_id, jsbay_log_level_t level, const char *message,
                             void *user_data) {
     host_hooks *h = user_data;
     if (!h || !h->log || !h->log_mid)
@@ -230,7 +230,7 @@ static void jni_log_handler(jsbay_engine_t engine, jsbay_log_level_t level, cons
     if (!e)
         return;
     jstring msg = (*e)->NewStringUTF(e, message ? message : "");
-    (*e)->CallVoidMethod(e, h->log, h->log_mid, (jlong)engine, (jint)level, msg);
+    (*e)->CallVoidMethod(e, h->log, h->log_mid, (jint)instance_id, (jint)level, msg);
     if ((*e)->ExceptionCheck(e))
         (*e)->ExceptionClear(e);
     if (msg)
@@ -248,7 +248,7 @@ static void jni_event_handler(const jsbay_engine_event_t *event, void *user_data
     if (!e)
         return;
     jstring msg = event->message ? (*e)->NewStringUTF(e, event->message) : NULL;
-    (*e)->CallVoidMethod(e, h->event, h->event_mid, (jint)event->kind, (jlong)event->engine,
+    (*e)->CallVoidMethod(e, h->event, h->event_mid, (jint)event->kind, (jint)event->instance_id,
                          (jint)event->status, (jlong)event->detail, msg);
     if ((*e)->ExceptionCheck(e))
         (*e)->ExceptionClear(e);
@@ -258,18 +258,17 @@ static void jni_event_handler(const jsbay_engine_event_t *event, void *user_data
         (*h->vm)->DetachCurrentThread(h->vm);
 }
 
-static jboolean install_event_handler(JNIEnv *e, host_hooks *h, jsbay_engine_t id,
-                                      jobject eventHandler) {
+static jboolean install_event_handler(JNIEnv *e, host_hooks *h, jint id, jobject eventHandler) {
     if (h->event) {
         (*e)->DeleteGlobalRef(e, h->event);
         h->event = NULL;
         h->event_mid = NULL;
     }
     if (!eventHandler) {
-        return jsbay_engine_set_event_handler(id, NULL, NULL) == JSBAY_OK;
+        return jsbay_engine_set_event_handler(id, NULL, NULL);
     }
     jclass cls = (*e)->GetObjectClass(e, eventHandler);
-    h->event_mid = cls ? (*e)->GetMethodID(e, cls, "onEvent", "(IJIJLjava/lang/String;)V") : NULL;
+    h->event_mid = cls ? (*e)->GetMethodID(e, cls, "onEvent", "(IIIJLjava/lang/String;)V") : NULL;
     if (cls)
         (*e)->DeleteLocalRef(e, cls);
     if (!h->event_mid)
@@ -277,14 +276,13 @@ static jboolean install_event_handler(JNIEnv *e, host_hooks *h, jsbay_engine_t i
     h->event = (*e)->NewGlobalRef(e, eventHandler);
     if (!h->event)
         return JNI_FALSE;
-    return jsbay_engine_set_event_handler(id, jni_event_handler, h) == JSBAY_OK;
+    return jsbay_engine_set_event_handler(id, jni_event_handler, h);
 }
 
-static jlong create(JNIEnv *e, jclass c) {
+static jboolean create(JNIEnv *e, jclass c, jint id) {
     (void)e;
     (void)c;
-    jsbay_engine_t eng = JSBAY_ENGINE_INVALID;
-    return jsbay_engine_create(NULL, &eng) == JSBAY_OK ? (jlong)eng : 0;
+    return jsbay_engine_create(id, NULL, NULL);
 }
 static bool fill_limits(jsbay_resource_limits_t *out, jlong max_timers, jlong max_tsfn_handles,
                         jlong max_pending_calls, jlong max_pending_bytes, jlong max_pending_tasks) {
@@ -301,24 +299,32 @@ static bool fill_limits(jsbay_resource_limits_t *out, jlong max_timers, jlong ma
     };
     return true;
 }
-static jlong create_ex(JNIEnv *e, jclass c, jlong max_timers, jlong max_tsfn_handles,
+static jlong create_ex(JNIEnv *e, jclass c, jint id, jlong max_timers, jlong max_tsfn_handles,
                        jlong max_pending_calls, jlong max_pending_bytes, jlong max_pending_tasks,
                        jboolean has_limits, jboolean synchronous) {
     (void)e;
     (void)c;
-    (void)synchronous;
     jsbay_resource_limits_t limits;
     if (has_limits && !fill_limits(&limits, max_timers, max_tsfn_handles, max_pending_calls,
                                    max_pending_bytes, max_pending_tasks))
         return 0;
-    jsbay_engine_options_t opts = {.struct_size = sizeof(opts)};
-    if (has_limits)
-        opts.limits = &limits;
-    jsbay_engine_t eng = JSBAY_ENGINE_INVALID;
-    jsbay_status_t st = jsbay_engine_create(&opts, &eng);
-    return st == JSBAY_OK ? (jlong)eng : 0;
+    jsbay_engine_create_result_t res = {.struct_size = sizeof(res)};
+    uint32_t flags = synchronous ? JSBAY_CREATE_FLAG_SYNCHRONOUS : 0u;
+    jsbay_status_t st = jsbay_engine_create_ex(id, NULL, has_limits ? &limits : NULL, flags, &res);
+    return st == JSBAY_OK ? (jlong)res.generation : 0;
 }
-static jboolean set_resource_limits(JNIEnv *e, jclass c, jlong id, jlong max_timers,
+static jboolean create_with_limits(JNIEnv *e, jclass c, jint id, jlong max_timers,
+                                   jlong max_tsfn_handles, jlong max_pending_calls,
+                                   jlong max_pending_bytes, jlong max_pending_tasks) {
+    (void)e;
+    (void)c;
+    jsbay_resource_limits_t limits;
+    if (!fill_limits(&limits, max_timers, max_tsfn_handles, max_pending_calls, max_pending_bytes,
+                     max_pending_tasks))
+        return JNI_FALSE;
+    return jsbay_engine_create_with_limits(id, NULL, NULL, &limits);
+}
+static jboolean set_resource_limits(JNIEnv *e, jclass c, jint id, jlong max_timers,
                                     jlong max_tsfn_handles, jlong max_pending_calls,
                                     jlong max_pending_bytes, jlong max_pending_tasks) {
     (void)e;
@@ -327,7 +333,7 @@ static jboolean set_resource_limits(JNIEnv *e, jclass c, jlong id, jlong max_tim
     if (!fill_limits(&limits, max_timers, max_tsfn_handles, max_pending_calls, max_pending_bytes,
                      max_pending_tasks))
         return JNI_FALSE;
-    return jsbay_engine_set_resource_limits((jsbay_engine_t)id, &limits) == JSBAY_OK;
+    return jsbay_engine_set_resource_limits(id, &limits);
 }
 static jlongArray pack_longs(JNIEnv *e, const jlong *values, jsize n) {
     jlongArray out = (*e)->NewLongArray(e, n);
@@ -336,10 +342,10 @@ static jlongArray pack_longs(JNIEnv *e, const jlong *values, jsize n) {
     (*e)->SetLongArrayRegion(e, out, 0, n, values);
     return out;
 }
-static jlongArray resource_usage(JNIEnv *e, jclass c, jlong id) {
+static jlongArray resource_usage(JNIEnv *e, jclass c, jint id) {
     (void)c;
     jsbay_resource_usage_t usage = {.struct_size = sizeof(usage)};
-    if (jsbay_engine_get_resource_usage((jsbay_engine_t)id, &usage) != JSBAY_OK)
+    if (!jsbay_engine_get_resource_usage(id, &usage))
         return NULL;
     jlong values[] = {(jlong)usage.timers,
                       (jlong)usage.tsfn_handles,
@@ -357,7 +363,7 @@ static jlongArray resource_usage(JNIEnv *e, jclass c, jlong id) {
 static jlongArray global_resource_usage(JNIEnv *e, jclass c) {
     (void)c;
     jsbay_resource_global_usage_t usage = {.struct_size = sizeof(usage)};
-    if (jsbay_resource_global_usage(&usage) != JSBAY_OK)
+    if (!jsbay_resource_global_usage(&usage))
         return NULL;
     jlong values[] = {(jlong)usage.timers,
                       (jlong)usage.tsfn_handles,
@@ -385,106 +391,88 @@ static jlongArray global_resource_usage(JNIEnv *e, jclass c) {
                       (jlong)usage.bg_effective_max_pending_bytes};
     return pack_longs(e, values, (jsize)(sizeof(values) / sizeof(values[0])));
 }
-static jlong create_with_handlers(JNIEnv *e, jclass c, jobject logHandler, jobject eventHandler) {
-    (void)c;
-    JavaVM *vm = NULL;
-    if ((*e)->GetJavaVM(e, &vm) != JNI_OK)
-        return 0;
-    pthread_mutex_lock(&g_hooks_lock);
-    /* Reserve a slot using a temporary sentinel; once created we bind it to the real handle. */
-    int slot = -1;
-    for (int i = 0; i < HOST_HOOKS_CAP; i++) {
-        if (!g_hook_used[i]) {
-            g_hook_used[i] = 1;
-            g_hook_ids[i] = JSBAY_ENGINE_INVALID;
-            memset(&g_hooks[i], 0, sizeof(g_hooks[i]));
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        pthread_mutex_unlock(&g_hooks_lock);
-        return 0;
-    }
-    host_hooks *h = &g_hooks[slot];
-    h->vm = vm;
-    jsbay_log_handler_t log_cb = NULL;
-    void *log_ud = NULL;
-    if (logHandler) {
-        jclass cls = (*e)->GetObjectClass(e, logHandler);
-        h->log_mid = cls ? (*e)->GetMethodID(e, cls, "onLog", "(JILjava/lang/String;)V") : NULL;
-        if (cls)
-            (*e)->DeleteLocalRef(e, cls);
-        if (!h->log_mid) {
-            g_hook_used[slot] = 0;
-            pthread_mutex_unlock(&g_hooks_lock);
-            return 0;
-        }
-        h->log = (*e)->NewGlobalRef(e, logHandler);
-        if (!h->log) {
-            g_hook_used[slot] = 0;
-            pthread_mutex_unlock(&g_hooks_lock);
-            return 0;
-        }
-        log_cb = jni_log_handler;
-        log_ud = h;
-    }
-    pthread_mutex_unlock(&g_hooks_lock);
-    jsbay_engine_options_t opts = {
-        .struct_size = sizeof(opts), .log_handler = log_cb, .log_user_data = log_ud};
-    jsbay_engine_t eng = JSBAY_ENGINE_INVALID;
-    if (jsbay_engine_create(&opts, &eng) != JSBAY_OK) {
-        pthread_mutex_lock(&g_hooks_lock);
-        if (g_hooks[slot].log)
-            (*e)->DeleteGlobalRef(e, g_hooks[slot].log);
-        memset(&g_hooks[slot], 0, sizeof(g_hooks[slot]));
-        g_hook_used[slot] = 0;
-        pthread_mutex_unlock(&g_hooks_lock);
-        return 0;
-    }
-    pthread_mutex_lock(&g_hooks_lock);
-    g_hook_ids[slot] = eng;
-    jboolean ok = JNI_TRUE;
-    if (eventHandler)
-        ok = install_event_handler(e, &g_hooks[slot], eng, eventHandler);
-    pthread_mutex_unlock(&g_hooks_lock);
-    if (!ok) {
-        (void)jsbay_engine_destroy(eng);
-        hooks_clear(e, eng);
-        return 0;
-    }
-    return (jlong)eng;
-}
-static void destroy(JNIEnv *e, jclass c, jlong id) {
-    (void)c;
-    (void)jsbay_engine_destroy((jsbay_engine_t)id);
-    hooks_clear(e, (jsbay_engine_t)id);
-}
-static jboolean set_event_handler(JNIEnv *e, jclass c, jlong id, jobject eventHandler) {
+static jboolean create_with_handlers(JNIEnv *e, jclass c, jint id, jobject logHandler,
+                                     jobject eventHandler) {
     (void)c;
     JavaVM *vm = NULL;
     if ((*e)->GetJavaVM(e, &vm) != JNI_OK)
         return JNI_FALSE;
     pthread_mutex_lock(&g_hooks_lock);
-    host_hooks *h = hooks_find((jsbay_engine_t)id);
+    host_hooks *h = hooks_alloc(id);
     if (!h) {
-        h = hooks_alloc((jsbay_engine_t)id);
+        pthread_mutex_unlock(&g_hooks_lock);
+        return JNI_FALSE;
+    }
+    h->vm = vm;
+    jsbay_log_handler_t log_cb = NULL;
+    void *log_ud = NULL;
+    if (logHandler) {
+        jclass cls = (*e)->GetObjectClass(e, logHandler);
+        h->log_mid = cls ? (*e)->GetMethodID(e, cls, "onLog", "(IILjava/lang/String;)V") : NULL;
+        if (cls)
+            (*e)->DeleteLocalRef(e, cls);
+        if (!h->log_mid) {
+            pthread_mutex_unlock(&g_hooks_lock);
+            hooks_clear(e, id);
+            return JNI_FALSE;
+        }
+        h->log = (*e)->NewGlobalRef(e, logHandler);
+        if (!h->log) {
+            pthread_mutex_unlock(&g_hooks_lock);
+            hooks_clear(e, id);
+            return JNI_FALSE;
+        }
+        log_cb = jni_log_handler;
+        log_ud = h;
+    }
+    pthread_mutex_unlock(&g_hooks_lock);
+    if (!jsbay_engine_create(id, log_cb, log_ud)) {
+        hooks_clear(e, id);
+        return JNI_FALSE;
+    }
+    if (eventHandler) {
+        pthread_mutex_lock(&g_hooks_lock);
+        h = hooks_find(id);
+        jboolean ok = h ? install_event_handler(e, h, id, eventHandler) : JNI_FALSE;
+        pthread_mutex_unlock(&g_hooks_lock);
+        if (!ok) {
+            jsbay_engine_destroy(id);
+            hooks_clear(e, id);
+            return JNI_FALSE;
+        }
+    }
+    return JNI_TRUE;
+}
+static void destroy(JNIEnv *e, jclass c, jint id) {
+    (void)c;
+    jsbay_engine_destroy(id);
+    hooks_clear(e, id);
+}
+static jboolean set_event_handler(JNIEnv *e, jclass c, jint id, jobject eventHandler) {
+    (void)c;
+    JavaVM *vm = NULL;
+    if ((*e)->GetJavaVM(e, &vm) != JNI_OK)
+        return JNI_FALSE;
+    pthread_mutex_lock(&g_hooks_lock);
+    host_hooks *h = hooks_find(id);
+    if (!h) {
+        h = hooks_alloc(id);
         if (!h) {
             pthread_mutex_unlock(&g_hooks_lock);
             return JNI_FALSE;
         }
         h->vm = vm;
     }
-    jboolean ok = install_event_handler(e, h, (jsbay_engine_t)id, eventHandler);
+    jboolean ok = install_event_handler(e, h, id, eventHandler);
     pthread_mutex_unlock(&g_hooks_lock);
     return ok;
 }
-static jlongArray get_memory_usage(JNIEnv *e, jclass c, jlong id) {
+static jlongArray get_memory_usage(JNIEnv *e, jclass c, jint id) {
     (void)c;
     jsbay_memory_usage_t u;
     memset(&u, 0, sizeof(u));
     u.struct_size = (uint32_t)sizeof(u);
-    if (jsbay_engine_get_memory_usage((jsbay_engine_t)id, &u) != JSBAY_OK)
+    if (!jsbay_engine_get_memory_usage(id, &u))
         return NULL;
     jlong vals[10] = {(jlong)u.malloc_count,      (jlong)u.malloc_size,      (jlong)u.malloc_limit,
                       (jlong)u.memory_used_count, (jlong)u.memory_used_size, (jlong)u.atom_count,
@@ -495,36 +483,35 @@ static jlongArray get_memory_usage(JNIEnv *e, jclass c, jlong id) {
         (*e)->SetLongArrayRegion(e, out, 0, 10, vals);
     return out;
 }
-static jboolean run_gc(JNIEnv *e, jclass c, jlong id) {
+static jboolean run_gc(JNIEnv *e, jclass c, jint id) {
     (void)e;
     (void)c;
-    return jsbay_engine_run_gc((jsbay_engine_t)id) == JSBAY_OK;
+    return jsbay_engine_run_gc(id);
 }
-static jboolean ri(JNIEnv *e, jclass c, jlong id) {
+static jboolean ri(JNIEnv *e, jclass c, jint id) {
     (void)e;
     (void)c;
-    return jsbay_engine_request_interrupt((jsbay_engine_t)id) == JSBAY_OK;
+    return jsbay_engine_request_interrupt(id);
 }
-static jboolean ci(JNIEnv *e, jclass c, jlong id) {
+static jboolean ci(JNIEnv *e, jclass c, jint id) {
     (void)e;
     (void)c;
-    return jsbay_engine_clear_interrupt((jsbay_engine_t)id) == JSBAY_OK;
+    return jsbay_engine_clear_interrupt(id);
 }
-static jboolean limit(JNIEnv *e, jclass c, jlong id, jlong n) {
+static jboolean limit(JNIEnv *e, jclass c, jint id, jlong n) {
     (void)e;
     (void)c;
-    return n >= 0 &&
-           jsbay_engine_set_execution_time_limit((jsbay_engine_t)id, (uint64_t)n) == JSBAY_OK;
+    return n >= 0 && jsbay_engine_set_execution_time_limit(id, (uint64_t)n);
 }
-static jboolean mem(JNIEnv *e, jclass c, jlong id, jlong n) {
+static jboolean mem(JNIEnv *e, jclass c, jint id, jlong n) {
     (void)e;
     (void)c;
-    return n >= 0 && jsbay_engine_set_memory_limit((jsbay_engine_t)id, (uint64_t)n) == JSBAY_OK;
+    return n >= 0 && jsbay_engine_set_memory_limit(id, (uint64_t)n);
 }
-static jboolean execution_budget(JNIEnv *e, jclass c, jlong id, jlong n) {
+static jboolean execution_budget(JNIEnv *e, jclass c, jint id, jlong n) {
     (void)e;
     (void)c;
-    return n >= 0 && jsbay_engine_set_execution_budget((jsbay_engine_t)id, (uint64_t)n) == JSBAY_OK;
+    return n >= 0 && jsbay_engine_set_execution_budget(id, (uint64_t)n);
 }
 
 typedef struct {
@@ -534,9 +521,11 @@ typedef struct {
     atomic_bool completed;
 } submission_binding;
 
-static void submission_complete(jsbay_engine_t engine, jsbay_submission_status_t status,
-                                const uint8_t *error_data, size_t error_len, void *user_data) {
-    (void)engine;
+static void submission_complete(int instance_id, uint64_t generation,
+                                jsbay_submission_status_t status, const uint8_t *error_data,
+                                size_t error_len, void *user_data) {
+    (void)instance_id;
+    (void)generation;
     submission_binding *binding = user_data;
     if (!binding || atomic_exchange_explicit(&binding->completed, true, memory_order_acq_rel))
         return;
@@ -606,8 +595,8 @@ static void submission_binding_destroy(JNIEnv *env, submission_binding *binding)
     free(binding);
 }
 
-static jboolean post_script(JNIEnv *env, jclass c, jlong id, jbyteArray source, jstring filename,
-                            jobject callback) {
+static jboolean post_script(JNIEnv *env, jclass c, jint id, jlong generation, jbyteArray source,
+                            jstring filename, jobject callback) {
     (void)c;
     jsize source_len = source ? (*env)->GetArrayLength(env, source) : 0;
     jbyte *source_data = source_len ? (*env)->GetByteArrayElements(env, source, NULL) : NULL;
@@ -626,10 +615,9 @@ static jboolean post_script(JNIEnv *env, jclass c, jlong id, jbyteArray source, 
         done(env, filename_hold, filename_text);
         return JNI_FALSE;
     }
-    bool accepted =
-        jsbay_engine_post_script(
-            (jsbay_engine_t)id, (jsbay_utf8_t){(const uint8_t *)source_data, (size_t)source_len},
-            filename_text, binding ? submission_complete : NULL, binding) == JSBAY_OK;
+    bool accepted = jsbay_engine_post_script(
+        id, (uint64_t)generation, (jsbay_utf8_t){(const uint8_t *)source_data, (size_t)source_len},
+        filename_text, binding ? submission_complete : NULL, binding);
     if (source_data)
         (*env)->ReleaseByteArrayElements(env, source, source_data, JNI_ABORT);
     done(env, filename_hold, filename_text);
@@ -638,39 +626,38 @@ static jboolean post_script(JNIEnv *env, jclass c, jlong id, jbyteArray source, 
     return accepted;
 }
 
-static jboolean post_fence(JNIEnv *env, jclass c, jlong id, jboolean seal, jobject callback) {
+static jboolean post_fence(JNIEnv *env, jclass c, jint id, jlong generation, jboolean seal,
+                           jobject callback) {
     (void)c;
     submission_binding *binding = submission_binding_create(env, callback);
     if (callback && !binding)
         return JNI_FALSE;
-    bool accepted =
-        jsbay_engine_post_fence((jsbay_engine_t)id, seal == JNI_TRUE,
-                                binding ? submission_complete : NULL, binding) == JSBAY_OK;
+    bool accepted = jsbay_engine_post_fence(id, (uint64_t)generation, seal == JNI_TRUE,
+                                            binding ? submission_complete : NULL, binding);
     if (!accepted)
         submission_binding_destroy(env, binding);
     return accepted;
 }
 
-static jboolean begin_shutdown(JNIEnv *env, jclass c, jlong id, jlong millis) {
+static jboolean begin_shutdown(JNIEnv *env, jclass c, jint id, jlong generation, jlong millis) {
     (void)env;
     (void)c;
-    return millis > 0 &&
-           jsbay_engine_begin_shutdown((jsbay_engine_t)id, (uint64_t)millis) == JSBAY_OK;
+    return millis > 0 && jsbay_engine_begin_shutdown(id, (uint64_t)generation, (uint64_t)millis);
 }
 
-static jlongArray shutdown_status(JNIEnv *env, jclass c, jlong id) {
+static jlongArray shutdown_status(JNIEnv *env, jclass c, jint id, jlong generation) {
     (void)c;
     jsbay_shutdown_status_t status;
-    if (jsbay_engine_shutdown_status((jsbay_engine_t)id, &status) != JSBAY_OK)
+    if (!jsbay_engine_shutdown_status(id, (uint64_t)generation, &status))
         return NULL;
     jlong values[2] = {(jlong)status.phase, (jlong)status.remaining_ms};
     return pack_longs(env, values, 2);
 }
 
-static jboolean cancel_generation(JNIEnv *env, jclass c, jlong id) {
+static jboolean cancel_generation(JNIEnv *env, jclass c, jint id, jlong generation) {
     (void)env;
     (void)c;
-    return jsbay_engine_cancel((jsbay_engine_t)id) == JSBAY_OK;
+    return jsbay_engine_cancel(id, (uint64_t)generation);
 }
 typedef struct {
     JavaVM *vm;
@@ -793,7 +780,7 @@ static void loop_shutdown(JNIEnv *env, loop_binding *binding) {
     if ((*env)->ExceptionCheck(env))
         (*env)->ExceptionClear(env);
 }
-static jlong attach_loop(JNIEnv *env, jclass c, jlong id) {
+static jlong attach_loop(JNIEnv *env, jclass c, jint id) {
     (void)c;
     JavaVM *vm = NULL;
     loop_binding *binding = loop_binding_take();
@@ -805,7 +792,7 @@ static jlong attach_loop(JNIEnv *env, jclass c, jlong id) {
     binding->active = true;
     pthread_mutex_init(&binding->lock, NULL);
     jclass cls = (*env)->FindClass(env, "io/jsbay/LoopDriver");
-    jmethodID init = cls ? (*env)->GetMethodID(env, cls, "<init>", "(JJ)V") : NULL;
+    jmethodID init = cls ? (*env)->GetMethodID(env, cls, "<init>", "(JI)V") : NULL;
     binding->schedule = cls ? (*env)->GetMethodID(env, cls, "schedule", "(JJ)Z") : NULL;
     binding->cancel = cls ? (*env)->GetMethodID(env, cls, "cancel", "()V") : NULL;
     binding->shutdown = cls ? (*env)->GetMethodID(env, cls, "shutdown", "()V") : NULL;
@@ -834,7 +821,7 @@ static jlong attach_loop(JNIEnv *env, jclass c, jlong id) {
     }
     return (jlong)(intptr_t)binding;
 }
-static jint detach_loop(JNIEnv *env, jclass c, jlong id, jlong raw) {
+static jint detach_loop(JNIEnv *env, jclass c, jint id, jlong raw) {
     (void)c;
     loop_binding *binding = (loop_binding *)(intptr_t)raw;
     jsbay_status_t status = jsbay_engine_detach_loop(id);
@@ -848,48 +835,46 @@ static jint detach_loop(JNIEnv *env, jclass c, jlong id, jlong raw) {
     }
     return status;
 }
-static jint loop_status(JNIEnv *env, jclass c, jlong id) {
+static jint loop_status(JNIEnv *env, jclass c, jint id) {
     (void)env;
     (void)c;
     return jsbay_engine_loop_status(id);
 }
-static jint run_loop(JNIEnv *env, jclass c, jlong id) {
+static jint run_loop(JNIEnv *env, jclass c, jint id) {
     (void)env;
     (void)c;
     return jsbay_engine_run_loop(id);
 }
-static jboolean stop_loop(JNIEnv *env, jclass c, jlong id) {
+static jboolean stop_loop(JNIEnv *env, jclass c, jint id) {
     (void)env;
     (void)c;
-    return jsbay_engine_stop_loop((jsbay_engine_t)id) == JSBAY_OK;
+    return jsbay_engine_stop_loop(id);
 }
-static jboolean suspend_loop(JNIEnv *env, jclass c, jlong id) {
+static jboolean suspend_loop(JNIEnv *env, jclass c, jint id) {
     (void)env;
     (void)c;
-    return jsbay_engine_suspend((jsbay_engine_t)id) == JSBAY_OK;
+    return jsbay_engine_suspend(id);
 }
-static jboolean resume_loop(JNIEnv *env, jclass c, jlong id) {
+static jboolean resume_loop(JNIEnv *env, jclass c, jint id) {
     (void)env;
     (void)c;
-    return jsbay_engine_resume((jsbay_engine_t)id) == JSBAY_OK;
+    return jsbay_engine_resume(id);
 }
-static jboolean is_suspended(JNIEnv *env, jclass c, jlong id) {
+static jboolean is_suspended(JNIEnv *env, jclass c, jint id) {
     (void)env;
     (void)c;
-    bool susp = false;
-    return jsbay_engine_is_suspended((jsbay_engine_t)id, &susp) == JSBAY_OK && susp;
+    return jsbay_engine_is_suspended(id);
 }
-static jboolean set_admission_class(JNIEnv *env, jclass c, jlong id, jint cls) {
+static jboolean set_admission_class(JNIEnv *env, jclass c, jint id, jint cls) {
     (void)env;
     (void)c;
-    return jsbay_engine_set_admission_class((jsbay_engine_t)id, (jsbay_admission_class_t)cls) ==
-           JSBAY_OK;
+    return jsbay_engine_set_admission_class(id, (jsbay_admission_class_t)cls);
 }
-static jint get_admission_class(JNIEnv *env, jclass c, jlong id) {
+static jint get_admission_class(JNIEnv *env, jclass c, jint id) {
     (void)env;
     (void)c;
     jsbay_admission_class_t cls = JSBAY_ADMISSION_FOREGROUND;
-    if (jsbay_engine_get_admission_class((jsbay_engine_t)id, &cls) != JSBAY_OK)
+    if (!jsbay_engine_get_admission_class(id, &cls))
         return -1;
     return (jint)cls;
 }
@@ -914,7 +899,7 @@ static void run_loop_task(JNIEnv *env, jclass c, jlong raw, jlong expected) {
     task(task_data);
     g_tls_env = prev_env;
 }
-static jlongArray eval(JNIEnv *e, jclass c, jlong id, jbyteArray src, jstring name, jstring dir,
+static jlongArray eval(JNIEnv *e, jclass c, jint id, jbyteArray src, jstring name, jstring dir,
                        jstring ver) {
     (void)c;
     jsbay_value_t v = 0, x = 0;
@@ -1290,7 +1275,7 @@ static jsbay_status_t value_turn_cb(jsbay_scope_t scope, void *raw) {
         return JSBAY_OK;
     }
 }
-static jsbay_status_t run_value_turn(jlong id, value_turn_ctx_t *ctx) {
+static jsbay_status_t run_value_turn(jint id, value_turn_ctx_t *ctx) {
     jsbay_status_t turn_s = jsbay_engine_with_turn(id, value_turn_cb, ctx);
     if (turn_s != JSBAY_OK) {
         ctx->status = turn_s;
@@ -1311,7 +1296,7 @@ static void release(JNIEnv *e, jclass c, jobject engine, jlong v) {
     if (s != JSBAY_OK)
         raise_jsbay(e, engine, s, 0);
 }
-static jint type(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) {
+static jint type(JNIEnv *e, jclass c, jobject engine, jint id, jlong v) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_TYPE, .in_a = (uint64_t)v};
     jsbay_status_t s = run_value_turn(id, &ctx);
@@ -1321,7 +1306,7 @@ static jint type(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) {
     }
     return (jint)ctx.kind_out;
 }
-static jdouble number(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) {
+static jdouble number(JNIEnv *e, jclass c, jobject engine, jint id, jlong v) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_NUMBER, .in_a = (uint64_t)v};
     jsbay_status_t s = run_value_turn(id, &ctx);
@@ -1329,7 +1314,7 @@ static jdouble number(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) {
         raise_jsbay(e, engine, s, 0);
     return ctx.number_out;
 }
-static jboolean boolean(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) {
+static jboolean boolean(JNIEnv *e, jclass c, jobject engine, jint id, jlong v) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_BOOL, .in_a = (uint64_t)v};
     jsbay_status_t s = run_value_turn(id, &ctx);
@@ -1337,7 +1322,7 @@ static jboolean boolean(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) 
         raise_jsbay(e, engine, s, 0);
     return ctx.bool_out;
 }
-static jstring text(JNIEnv *e, jobject engine, jlong id, jlong v, int json) {
+static jstring text(JNIEnv *e, jobject engine, jint id, jlong v, int json) {
     value_turn_ctx_t ctx = {
         .op = json ? VOP_JSON : VOP_UTF8, .in_a = (uint64_t)v, .env = e, .engine_obj = engine};
     jsbay_status_t turn_s = jsbay_engine_with_turn(id, value_turn_cb, &ctx);
@@ -1347,15 +1332,15 @@ static jstring text(JNIEnv *e, jobject engine, jlong id, jlong v, int json) {
     }
     return ctx.str_out;
 }
-static jstring to_utf8(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) {
+static jstring to_utf8(JNIEnv *e, jclass c, jobject engine, jint id, jlong v) {
     (void)c;
     return text(e, engine, id, v, 0);
 }
-static jstring to_json(JNIEnv *e, jclass c, jobject engine, jlong id, jlong v) {
+static jstring to_json(JNIEnv *e, jclass c, jobject engine, jint id, jlong v) {
     (void)c;
     return text(e, engine, id, v, 1);
 }
-static jlongArray get(JNIEnv *e, jclass c, jlong id, jlong v, jstring key) {
+static jlongArray get(JNIEnv *e, jclass c, jint id, jlong v, jstring key) {
     (void)c;
     jbyteArray h;
     jsbay_utf8_t k = utf(e, key, &h);
@@ -1364,7 +1349,7 @@ static jlongArray get(JNIEnv *e, jclass c, jlong id, jlong v, jstring key) {
     done(e, h, k);
     return result(e, s, ctx.out_val, ctx.out_exc);
 }
-static void set(JNIEnv *e, jclass c, jobject engine, jlong id, jlong o, jstring key, jlong v) {
+static void set(JNIEnv *e, jclass c, jobject engine, jint id, jlong o, jstring key, jlong v) {
     (void)c;
     jbyteArray h;
     jsbay_utf8_t k = utf(e, key, &h);
@@ -1374,7 +1359,7 @@ static void set(JNIEnv *e, jclass c, jobject engine, jlong id, jlong o, jstring 
     if (s != JSBAY_OK)
         raise_jsbay(e, engine, s, ctx.out_exc);
 }
-static jlongArray call(JNIEnv *e, jclass c, jlong id, jlong f, jlong t, jlongArray args) {
+static jlongArray call(JNIEnv *e, jclass c, jint id, jlong f, jlong t, jlongArray args) {
     (void)c;
     jsize n = args ? (*e)->GetArrayLength(e, args) : 0;
     jlong *p = n ? (*e)->GetLongArrayElements(e, args, NULL) : NULL;
@@ -1388,7 +1373,7 @@ static jlongArray call(JNIEnv *e, jclass c, jlong id, jlong f, jlong t, jlongArr
         (*e)->ReleaseLongArrayElements(e, args, p, JNI_ABORT);
     return result(e, s, ctx.out_val, ctx.out_exc);
 }
-static jlongArray construct(JNIEnv *e, jclass c, jlong id, jlong f, jlongArray args) {
+static jlongArray construct(JNIEnv *e, jclass c, jint id, jlong f, jlongArray args) {
     (void)c;
     jsize n = args ? (*e)->GetArrayLength(e, args) : 0;
     jlong *p = n ? (*e)->GetLongArrayElements(e, args, NULL) : NULL;
@@ -1399,7 +1384,7 @@ static jlongArray construct(JNIEnv *e, jclass c, jlong id, jlong f, jlongArray a
         (*e)->ReleaseLongArrayElements(e, args, p, JNI_ABORT);
     return result(e, s, ctx.out_val, ctx.out_exc);
 }
-static jlongArray has(JNIEnv *e, jclass c, jlong id, jlong v, jstring key) {
+static jlongArray has(JNIEnv *e, jclass c, jint id, jlong v, jstring key) {
     (void)c;
     jbyteArray h;
     jsbay_utf8_t k = utf(e, key, &h);
@@ -1408,7 +1393,7 @@ static jlongArray has(JNIEnv *e, jclass c, jlong id, jlong v, jstring key) {
     done(e, h, k);
     return result(e, s, ctx.bool_out, ctx.out_exc);
 }
-static jlongArray delete_property(JNIEnv *e, jclass c, jlong id, jlong v, jstring key) {
+static jlongArray delete_property(JNIEnv *e, jclass c, jint id, jlong v, jstring key) {
     (void)c;
     jbyteArray h;
     jsbay_utf8_t k = utf(e, key, &h);
@@ -1417,50 +1402,50 @@ static jlongArray delete_property(JNIEnv *e, jclass c, jlong id, jlong v, jstrin
     done(e, h, k);
     return result(e, s, ctx.bool_out, ctx.out_exc);
 }
-static jlongArray keys(JNIEnv *e, jclass c, jlong id, jlong v) {
+static jlongArray keys(JNIEnv *e, jclass c, jint id, jlong v) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_KEYS, .in_a = (uint64_t)v};
     jsbay_status_t s = run_value_turn(id, &ctx);
     return result(e, s, ctx.out_val, ctx.out_exc);
 }
-static jlongArray instance_of(JNIEnv *e, jclass c, jlong id, jlong v, jlong constructor) {
+static jlongArray instance_of(JNIEnv *e, jclass c, jint id, jlong v, jlong constructor) {
     (void)c;
     value_turn_ctx_t ctx = {
         .op = VOP_INSTANCE_OF, .in_a = (uint64_t)v, .in_b = (uint64_t)constructor};
     jsbay_status_t s = run_value_turn(id, &ctx);
     return result(e, s, ctx.bool_out, ctx.out_exc);
 }
-static jlongArray undefined(JNIEnv *e, jclass c, jlong id) {
+static jlongArray undefined(JNIEnv *e, jclass c, jint id) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_UNDEFINED};
     jsbay_status_t s = run_value_turn(id, &ctx);
     return result(e, s, ctx.out_val, 0);
 }
-static jlongArray global(JNIEnv *e, jclass c, jlong id) {
+static jlongArray global(JNIEnv *e, jclass c, jint id) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_GLOBAL};
     jsbay_status_t s = run_value_turn(id, &ctx);
     return result(e, s, ctx.out_val, 0);
 }
-static jlongArray null_value(JNIEnv *e, jclass c, jlong id) {
+static jlongArray null_value(JNIEnv *e, jclass c, jint id) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_NULL};
     jsbay_status_t s = run_value_turn(id, &ctx);
     return result(e, s, ctx.out_val, 0);
 }
-static jlongArray new_bool(JNIEnv *e, jclass c, jlong id, jboolean value) {
+static jlongArray new_bool(JNIEnv *e, jclass c, jint id, jboolean value) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_NEW_BOOL, .bool_in = value};
     jsbay_status_t s = run_value_turn(id, &ctx);
     return result(e, s, ctx.out_val, 0);
 }
-static jlongArray new_number(JNIEnv *e, jclass c, jlong id, jdouble value) {
+static jlongArray new_number(JNIEnv *e, jclass c, jint id, jdouble value) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_NEW_NUMBER, .number_in = value};
     jsbay_status_t s = run_value_turn(id, &ctx);
     return result(e, s, ctx.out_val, 0);
 }
-static jlongArray string_constructor(JNIEnv *e, jlong id, jstring text_s, int which) {
+static jlongArray string_constructor(JNIEnv *e, jint id, jstring text_s, int which) {
     jbyteArray h;
     jsbay_utf8_t s_utf = utf(e, text_s, &h);
     value_turn_ctx_t ctx = {.op = which == 0   ? VOP_NEW_STRING
@@ -1471,31 +1456,31 @@ static jlongArray string_constructor(JNIEnv *e, jlong id, jstring text_s, int wh
     done(e, h, s_utf);
     return result(e, status, ctx.out_val, ctx.out_exc);
 }
-static jlongArray new_string(JNIEnv *e, jclass c, jlong id, jstring text_s) {
+static jlongArray new_string(JNIEnv *e, jclass c, jint id, jstring text_s) {
     (void)c;
     return string_constructor(e, id, text_s, 0);
 }
-static jlongArray new_json(JNIEnv *e, jclass c, jlong id, jstring text_s) {
+static jlongArray new_json(JNIEnv *e, jclass c, jint id, jstring text_s) {
     (void)c;
     return string_constructor(e, id, text_s, 1);
 }
-static jlongArray new_error(JNIEnv *e, jclass c, jlong id, jstring text_s) {
+static jlongArray new_error(JNIEnv *e, jclass c, jint id, jstring text_s) {
     (void)c;
     return string_constructor(e, id, text_s, 2);
 }
-static jlongArray new_object(JNIEnv *e, jclass c, jlong id) {
+static jlongArray new_object(JNIEnv *e, jclass c, jint id) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_NEW_OBJECT};
     jsbay_status_t status = run_value_turn(id, &ctx);
     return result(e, status, ctx.out_val, 0);
 }
-static jlongArray new_array(JNIEnv *e, jclass c, jlong id) {
+static jlongArray new_array(JNIEnv *e, jclass c, jint id) {
     (void)c;
     value_turn_ctx_t ctx = {.op = VOP_NEW_ARRAY};
     jsbay_status_t status = run_value_turn(id, &ctx);
     return result(e, status, ctx.out_val, 0);
 }
-static jlongArray new_array_buffer(JNIEnv *e, jclass c, jlong id, jbyteArray data) {
+static jlongArray new_array_buffer(JNIEnv *e, jclass c, jint id, jbyteArray data) {
     (void)c;
     jsize n = data ? (*e)->GetArrayLength(e, data) : 0;
     jbyte *p = n ? (*e)->GetByteArrayElements(e, data, NULL) : NULL;
@@ -1506,7 +1491,7 @@ static jlongArray new_array_buffer(JNIEnv *e, jclass c, jlong id, jbyteArray dat
         (*e)->ReleaseByteArrayElements(e, data, p, JNI_ABORT);
     return result(e, s, ctx.out_val, 0);
 }
-static jbyteArray copy_buffer(JNIEnv *e, jclass c, jobject engine, jlong id, jlong value) {
+static jbyteArray copy_buffer(JNIEnv *e, jclass c, jobject engine, jint id, jlong value) {
     (void)c;
     value_turn_ctx_t ctx = {
         .op = VOP_COPY_BUFFER, .in_a = (uint64_t)value, .env = e, .engine_obj = engine};
@@ -2035,7 +2020,7 @@ static void finalize_binding(void *raw) {
     }
     binding_release(binding);
 }
-static jlongArray bind_with_trampoline(JNIEnv *e, jlong id, jstring name, jobject callback,
+static jlongArray bind_with_trampoline(JNIEnv *e, jint id, jstring name, jobject callback,
                                        jsbay_local_callback_t cb) {
     jbyteArray h;
     jsbay_utf8_t n = utf(e, name, &h);
@@ -2095,11 +2080,11 @@ static jlongArray bind_with_trampoline(JNIEnv *e, jlong id, jstring name, jobjec
         finalize_binding(binding);
     return result(e, s, fn, x);
 }
-static jlongArray bind(JNIEnv *e, jclass c, jlong id, jstring name, jobject callback) {
+static jlongArray bind(JNIEnv *e, jclass c, jint id, jstring name, jobject callback) {
     (void)c;
     return bind_with_trampoline(e, id, name, callback, bridge);
 }
-static jlongArray bind_local(JNIEnv *e, jclass c, jlong id, jstring name, jobject callback) {
+static jlongArray bind_local(JNIEnv *e, jclass c, jint id, jstring name, jobject callback) {
     (void)c;
     return bind_with_trampoline(e, id, name, callback, local_bridge);
 }
@@ -2177,7 +2162,7 @@ static jsbay_status_t with_turn_cb(jsbay_scope_t scope, void *raw) {
         (*e)->DeleteLocalRef(e, tc);
     return JSBAY_OK;
 }
-static jobject with_turn(JNIEnv *e, jclass c, jlong id, jobject engine, jobject callback) {
+static jobject with_turn(JNIEnv *e, jclass c, jint id, jobject engine, jobject callback) {
     (void)c;
     if (!callback) {
         raise_jsbay(e, engine, JSBAY_INVALID_ARGUMENT, 0);
@@ -2203,7 +2188,7 @@ static jobject with_turn(JNIEnv *e, jclass c, jlong id, jobject engine, jobject 
     }
     return ctx.result;
 }
-static jlong key_create(JNIEnv *e, jclass c, jobject engine, jlong id, jstring name) {
+static jlong key_create(JNIEnv *e, jclass c, jobject engine, jint id, jstring name) {
     (void)c;
     jbyteArray h;
     jsbay_utf8_t k = utf(e, name, &h);
@@ -2814,15 +2799,13 @@ static jlong local_construct(JNIEnv *e, jclass c, jobject engine, jlong scope, j
         raise_local_error(e, engine, (jsbay_scope_t)scope, s, le);
     return (jlong)out;
 }
-static jint inspector_start(JNIEnv *e, jclass c, jlong id, jshort port) {
+static jint inspector_start(JNIEnv *e, jclass c, jint id, jshort port) {
     (void)e;
     (void)c;
     uint16_t actual = 0;
-    return jsbay_engine_inspector_start((jsbay_engine_t)id, (uint16_t)port, &actual) == JSBAY_OK
-               ? (jint)actual
-               : 0;
+    return jsbay_engine_inspector_start(id, (uint16_t)port, &actual) ? (jint)actual : 0;
 }
-static void inspector_stop(JNIEnv *e, jclass c, jlong id) {
+static void inspector_stop(JNIEnv *e, jclass c, jint id) {
     (void)e;
     (void)c;
     jsbay_engine_inspector_stop(id);
@@ -2832,8 +2815,8 @@ static void sync_complete_error(uint64_t request) {
     (void)jsbay_sync_complete(request, JSBAY_EXCEPTION, JSBAY_SYNC_PAYLOAD_UTF8_STRING,
                               (jsbay_utf8_t){(const uint8_t *)message, sizeof(message) - 1});
 }
-static void sync_start(jsbay_engine_t id, void *raw, uint64_t request, jsbay_value_t self,
-                       size_t argc, const jsbay_value_t *args) {
+static void sync_start(int id, void *raw, uint64_t request, jsbay_value_t self, size_t argc,
+                       const jsbay_value_t *args) {
     (void)id;
     binding_t *binding = raw;
     JNIEnv *e = NULL;
@@ -2944,7 +2927,7 @@ cleanup:
     if (failed)
         sync_complete_error(request);
 }
-static jlongArray bind_sync(JNIEnv *e, jclass c, jlong id, jstring name, jobject starter,
+static jlongArray bind_sync(JNIEnv *e, jclass c, jint id, jstring name, jobject starter,
                             jlong timeout) {
     (void)c;
     jbyteArray h;
@@ -3011,41 +2994,36 @@ static jint sync_complete(JNIEnv *e, jclass c, jlong request, jint outcome, jint
     return (jint)s;
 }
 
-static jlongArray engine_list(JNIEnv *e, jclass c) {
+static jintArray engine_list(JNIEnv *e, jclass c) {
     (void)c;
     for (;;) {
-        size_t need = 0;
-        if (jsbay_engine_list(NULL, 0, &need) != JSBAY_OK)
-            return NULL;
-        jsbay_engine_t *buf = need ? (jsbay_engine_t *)malloc(need * sizeof(jsbay_engine_t)) : NULL;
+        size_t need = jsbay_engine_list(NULL, 0);
+        int *buf = need ? (int *)malloc(need * sizeof(int)) : NULL;
         if (need && !buf)
             return NULL;
-        size_t n = 0;
-        if (jsbay_engine_list(buf, need, &n) != JSBAY_OK) {
-            free(buf);
-            return NULL;
-        }
+        size_t n = jsbay_engine_list(buf, need);
         if (n > need) {
             free(buf);
             continue;
         }
-        jlongArray out = (*e)->NewLongArray(e, (jsize)n);
+        jintArray out = (*e)->NewIntArray(e, (jsize)n);
         if (!out) {
             free(buf);
             return NULL;
         }
         if (n)
-            (*e)->SetLongArrayRegion(e, out, 0, (jsize)n, (const jlong *)buf);
+            (*e)->SetIntArrayRegion(e, out, 0, (jsize)n, (const jint *)buf);
         free(buf);
         return out;
     }
 }
-static jlongArray engine_snapshot(JNIEnv *e, jclass c, jlong id) {
+static jlongArray engine_snapshot(JNIEnv *e, jclass c, jint id) {
     (void)c;
     jsbay_instance_snapshot_t snap = {.struct_size = sizeof(snap)};
-    if (jsbay_engine_snapshot((jsbay_engine_t)id, &snap) != JSBAY_OK)
+    if (!jsbay_engine_snapshot(id, &snap))
         return NULL;
-    jlong values[] = {(jlong)snap.engine,
+    jlong values[] = {(jlong)snap.instance_id,
+                      (jlong)snap.generation,
                       (jlong)snap.owner_thread_id,
                       (jlong)snap.loop_mode,
                       (jlong)snap.flags,
@@ -3061,71 +3039,73 @@ static jlongArray engine_snapshot(JNIEnv *e, jclass c, jlong id) {
     return pack_longs(e, values, (jsize)(sizeof(values) / sizeof(values[0])));
 }
 static JNINativeMethod methods[] = {
-    {"create", "()J", create},
-    {"createEx", "(JJJJJZZ)J", create_ex},
-    {"setResourceLimits", "(JJJJJJ)Z", set_resource_limits},
-    {"resourceUsage", "(J)[J", resource_usage},
+    {"create", "(I)Z", create},
+    {"createEx", "(IJJJJJZZ)J", create_ex},
+    {"createWithLimits", "(IJJJJJ)Z", create_with_limits},
+    {"setResourceLimits", "(IJJJJJ)Z", set_resource_limits},
+    {"resourceUsage", "(I)[J", resource_usage},
     {"globalResourceUsage", "()[J", global_resource_usage},
-    {"createWithHandlers", "(Lio/jsbay/LogHandler;Lio/jsbay/EventHandler;)J", create_with_handlers},
-    {"destroy", "(J)V", destroy},
-    {"setEventHandler", "(JLio/jsbay/EventHandler;)Z", set_event_handler},
-    {"getMemoryUsage", "(J)[J", get_memory_usage},
-    {"runGc", "(J)Z", run_gc},
-    {"requestInterrupt", "(J)Z", ri},
-    {"clearInterrupt", "(J)Z", ci},
-    {"timeLimit", "(JJ)Z", limit},
-    {"executionBudget", "(JJ)Z", execution_budget},
-    {"memoryLimit", "(JJ)Z", mem},
-    {"attachLoop", "(J)J", attach_loop},
-    {"detachLoop", "(JJ)I", detach_loop},
-    {"loopStatus", "(J)I", loop_status},
-    {"runLoop", "(J)I", run_loop},
-    {"stopLoop", "(J)Z", stop_loop},
-    {"suspendLoop", "(J)Z", suspend_loop},
-    {"resumeLoop", "(J)Z", resume_loop},
-    {"isSuspended", "(J)Z", is_suspended},
-    {"setAdmissionClass", "(JI)Z", set_admission_class},
-    {"getAdmissionClass", "(J)I", get_admission_class},
-    {"listEngines", "()[J", engine_list},
-    {"snapshotEngine", "(J)[J", engine_snapshot},
-    {"cancel", "(J)Z", cancel_generation},
-    {"postScript", "(J[BLjava/lang/String;Lio/jsbay/SubmissionCallback;)Z", post_script},
-    {"postFence", "(JZLio/jsbay/SubmissionCallback;)Z", post_fence},
-    {"beginShutdown", "(JJ)Z", begin_shutdown},
-    {"shutdownStatus", "(J)[J", shutdown_status},
+    {"createWithHandlers", "(ILio/jsbay/LogHandler;Lio/jsbay/EventHandler;)Z",
+     create_with_handlers},
+    {"destroy", "(I)V", destroy},
+    {"setEventHandler", "(ILio/jsbay/EventHandler;)Z", set_event_handler},
+    {"getMemoryUsage", "(I)[J", get_memory_usage},
+    {"runGc", "(I)Z", run_gc},
+    {"requestInterrupt", "(I)Z", ri},
+    {"clearInterrupt", "(I)Z", ci},
+    {"timeLimit", "(IJ)Z", limit},
+    {"executionBudget", "(IJ)Z", execution_budget},
+    {"memoryLimit", "(IJ)Z", mem},
+    {"attachLoop", "(I)J", attach_loop},
+    {"detachLoop", "(IJ)I", detach_loop},
+    {"loopStatus", "(I)I", loop_status},
+    {"runLoop", "(I)I", run_loop},
+    {"stopLoop", "(I)Z", stop_loop},
+    {"suspendLoop", "(I)Z", suspend_loop},
+    {"resumeLoop", "(I)Z", resume_loop},
+    {"isSuspended", "(I)Z", is_suspended},
+    {"setAdmissionClass", "(II)Z", set_admission_class},
+    {"getAdmissionClass", "(I)I", get_admission_class},
+    {"listEngines", "()[I", engine_list},
+    {"snapshotEngine", "(I)[J", engine_snapshot},
+    {"cancel", "(IJ)Z", cancel_generation},
+    {"postScript", "(IJ[BLjava/lang/String;Lio/jsbay/SubmissionCallback;)Z", post_script},
+    {"postFence", "(IJZLio/jsbay/SubmissionCallback;)Z", post_fence},
+    {"beginShutdown", "(IJJ)Z", begin_shutdown},
+    {"shutdownStatus", "(IJ)[J", shutdown_status},
     {"runLoopTask", "(JJ)V", run_loop_task},
-    {"evaluate", "(J[BLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)[J", eval},
+    {"evaluate", "(I[BLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)[J", eval},
     {"retain", "(J)[J", retain},
     {"release", "(Lio/jsbay/Engine;J)V", release},
-    {"type", "(Lio/jsbay/Engine;JJ)I", type},
-    {"number", "(Lio/jsbay/Engine;JJ)D", number},
-    {"bool", "(Lio/jsbay/Engine;JJ)Z", boolean},
-    {"toUtf8", "(Lio/jsbay/Engine;JJ)Ljava/lang/String;", to_utf8},
-    {"toJson", "(Lio/jsbay/Engine;JJ)Ljava/lang/String;", to_json},
-    {"get", "(JJLjava/lang/String;)[J", get},
-    {"set", "(Lio/jsbay/Engine;JJLjava/lang/String;J)V", set},
-    {"call", "(JJJ[J)[J", call},
-    {"construct", "(JJ[J)[J", construct},
-    {"has", "(JJLjava/lang/String;)[J", has},
-    {"delete", "(JJLjava/lang/String;)[J", delete_property},
-    {"keys", "(JJ)[J", keys},
-    {"instanceOf", "(JJJ)[J", instance_of},
-    {"undefined", "(J)[J", undefined},
-    {"global", "(J)[J", global},
-    {"nullValue", "(J)[J", null_value},
-    {"bind", "(JLjava/lang/String;Lio/jsbay/Callback;)[J", bind},
-    {"bindLocal", "(JLjava/lang/String;Lio/jsbay/LocalCallback;)[J", bind_local},
-    {"newBool", "(JZ)[J", new_bool},
-    {"newNumber", "(JD)[J", new_number},
-    {"newString", "(JLjava/lang/String;)[J", new_string},
-    {"newJson", "(JLjava/lang/String;)[J", new_json},
-    {"newError", "(JLjava/lang/String;)[J", new_error},
-    {"newObject", "(J)[J", new_object},
-    {"newArray", "(J)[J", new_array},
-    {"newArrayBuffer", "(J[B)[J", new_array_buffer},
-    {"copyBuffer", "(Lio/jsbay/Engine;JJ)[B", copy_buffer},
-    {"withTurn", "(JLio/jsbay/Engine;Lio/jsbay/TurnCallback;)Ljava/lang/Object;", with_turn},
-    {"keyCreate", "(Lio/jsbay/Engine;JLjava/lang/String;)J", key_create},
+    {"type", "(Lio/jsbay/Engine;IJ)I", type},
+    {"number", "(Lio/jsbay/Engine;IJ)D", number},
+    {"bool", "(Lio/jsbay/Engine;IJ)Z", boolean},
+    {"toUtf8", "(Lio/jsbay/Engine;IJ)Ljava/lang/String;", to_utf8},
+    {"toJson", "(Lio/jsbay/Engine;IJ)Ljava/lang/String;", to_json},
+    {"get", "(IJLjava/lang/String;)[J", get},
+    {"set", "(Lio/jsbay/Engine;IJLjava/lang/String;J)V", set},
+    {"call", "(IJJ[J)[J", call},
+    {"construct", "(IJ[J)[J", construct},
+    {"has", "(IJLjava/lang/String;)[J", has},
+    {"delete", "(IJLjava/lang/String;)[J", delete_property},
+    {"keys", "(IJ)[J", keys},
+    {"instanceOf", "(IJJ)[J", instance_of},
+    {"undefined", "(I)[J", undefined},
+    {"global", "(I)[J", global},
+    {"nullValue", "(I)[J", null_value},
+    {"bind", "(ILjava/lang/String;Lio/jsbay/Callback;)[J", bind},
+    {"bindLocal", "(ILjava/lang/String;Lio/jsbay/LocalCallback;)[J", bind_local},
+    {"newBool", "(IZ)[J", new_bool},
+    {"newNumber", "(ID)[J", new_number},
+    {"newString", "(ILjava/lang/String;)[J", new_string},
+    {"newJson", "(ILjava/lang/String;)[J", new_json},
+    {"newError", "(ILjava/lang/String;)[J", new_error},
+    {"newObject", "(I)[J", new_object},
+    {"newArray", "(I)[J", new_array},
+    {"newArrayBuffer", "(I[B)[J", new_array_buffer},
+    {"copyBuffer", "(Lio/jsbay/Engine;IJ)[B", copy_buffer},
+    {"withTurn", "(ILio/jsbay/Engine;Lio/jsbay/TurnCallback;)Ljava/lang/Object;", with_turn},
+    {"keyCreate", "(Lio/jsbay/Engine;ILjava/lang/String;)J", key_create},
     {"keyRelease", "(J)V", key_release},
     {"scopeMark", "(Lio/jsbay/Engine;J)J", scope_mark},
     {"scopeRewind", "(Lio/jsbay/Engine;JJ)V", scope_rewind},
@@ -3170,9 +3150,9 @@ static JNINativeMethod methods[] = {
      local_record_call_many_buffer},
     {"localCallManyNumber", "(Lio/jsbay/Engine;JJJ[DIZ)D", local_call_many_number},
     {"localConstruct", "(Lio/jsbay/Engine;JJ[J)J", local_construct},
-    {"startInspector", "(JS)I", inspector_start},
-    {"stopInspector", "(J)V", inspector_stop},
-    {"bindSync", "(JLjava/lang/String;Lio/jsbay/SyncStarter;J)[J", bind_sync},
+    {"startInspector", "(IS)I", inspector_start},
+    {"stopInspector", "(I)V", inspector_stop},
+    {"bindSync", "(ILjava/lang/String;Lio/jsbay/SyncStarter;J)[J", bind_sync},
     {"syncComplete", "(JII[B)I", sync_complete},
 };
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *x) {

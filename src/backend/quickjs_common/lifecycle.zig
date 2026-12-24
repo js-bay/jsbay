@@ -202,7 +202,7 @@ pub fn create(
                 const job_pending = qjs.JS_IsJobPending(rt);
                 if (if (@TypeOf(job_pending) == bool) job_pending else job_pending != 0) return true;
                 if (exception.hasAnyQueuedRejections()) return true;
-                if (@import("../../runtime/owner_admission.zig").hasPendingDeferredDrain()) return true;
+                if (@import("../../runtime/engine_thread.zig").hasPendingDeferredDrain()) return true;
                 const pending = qjs.JS_HasException(ctx);
                 return if (@TypeOf(pending) == bool) pending else pending != 0;
             }
@@ -211,7 +211,7 @@ pub fn create(
                 exec.processPendingJobsImpl(ctx);
                 // Deferred finalizers were only enqueued from the GC callback. Run them on this turn, after pending jobs, off the finalizer stack.
                 if (ctx == null) return;
-                @import("../../runtime/owner_admission.zig").runDeferredDrain(instanceIdFromCtx(ctx));
+                @import("../../runtime/engine_thread.zig").runDeferredDrain(instanceIdFromCtx(ctx));
             }
 
             // ---- API registration ----

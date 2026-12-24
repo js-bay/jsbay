@@ -114,4 +114,5 @@ pub const OwnedValue = @import("reference.zig").OwnedValue;
 
 pub const hyper_value = @import("hyper_value");
 pub const HyperValue = hyper_value.Value;
+pub const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
 pub const SplitBox32 = hyper_value.SplitBox32;
