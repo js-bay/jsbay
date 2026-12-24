@@ -483,3 +483,17 @@ test "rejection: unhandled rejection is reported once, then handled" {
         }
     }.run);
 }
+
+test "error observer: destroying instances without unregistering releases Hermes observer slots" {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
+    const Noop = struct {
+        fn handler(_: *const types.ErrorEvent, _: ?*anyopaque) callconv(.c) void {}
+    };
+    // The Hermes observer table holds 256 entries; leaking one per destroyed instance exhausts it.
+    for (0..300) |_| {
+        const id = try helpers.createHandle();
+        const registered = c_api.jsbay_engine_set_error_observer(id, Noop.handler, null);
+        _ = c_api.jsbay_engine_destroy(id);
+        try testing.expectEqual(@as(c_int, 0), registered);
+    }
+}

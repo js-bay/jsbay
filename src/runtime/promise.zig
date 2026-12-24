@@ -267,7 +267,25 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
         },
-        .jsc, .escargot, .hermes, .jsvm, .v8 => return .unsupported,
+        .hermes => {
+            const ctx = ctxFor(instance_id) orelse return .unsupported;
+            const c = @import("../backend/hermes/c_api.zig");
+            if (observer) |func| {
+                hermesRemoveObserver(instance_id);
+                if (hermes_observer_count == max_hermes_observers) return .out_of_memory;
+                hermes_observers[hermes_observer_count] = .{ .instance_id = instance_id, .observer = func, .userdata = userdata };
+                hermes_observer_count += 1;
+                if (!c.hermes_set_error_observer(ctx, instance_id, &hermesObserverTrampoline, null)) {
+                    hermesRemoveObserver(instance_id);
+                    return .out_of_memory;
+                }
+            } else {
+                _ = c.hermes_set_error_observer(ctx, instance_id, null, null);
+                hermesRemoveObserver(instance_id);
+            }
+            return .applied;
+        },
+        .jsc, .escargot, .jsvm, .v8 => return .unsupported,
     }
 }
 
@@ -648,4 +666,55 @@ fn v8PromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     const st = c.v8_promise_state(ctx, value);
     if (st != 1 and st != 2) return null;
     return c.v8_promise_result(ctx, value);
+}
+
+// Hermes typed observers are kept per instance; the bridge calls back with borrowed Hermes values and the instance id.
+const HermesObserverEntry = struct { instance_id: i32, observer: ErrorObserver, userdata: ?*anyopaque };
+const max_hermes_observers = 256;
+var hermes_observers: [max_hermes_observers]HermesObserverEntry = undefined;
+var hermes_observer_count: usize = 0;
+
+fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.ActiveEngine.Value, value_val: backend.ActiveEngine.Value, _: ?*anyopaque) callconv(.c) void {
+    var found: ?HermesObserverEntry = null;
+    for (hermes_observers[0..hermes_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) found = entry;
+    }
+    const entry = found orelse return;
+    const api_value = @import("../abi/api_value.zig");
+    const types = @import("../types.zig");
+    const promise_handle: u64 = if (kind == 0 or promise_val == null) 0 else api_value.putBorrowed(instance_id, promise_val) orelse return;
+    defer if (promise_handle != 0) api_value.revokeBorrowed(promise_handle);
+    const value_handle = api_value.putBorrowed(instance_id, value_val) orelse return;
+    defer api_value.revokeBorrowed(value_handle);
+    var event = types.ErrorEvent{
+        .struct_size = @sizeOf(types.ErrorEvent),
+        .kind = @fromBackingInt(@intCast(kind)),
+        .engine = @import("../abi/engine_handle.zig").handleForInstance(instance_id),
+        .promise = promise_handle,
+        .value = value_handle,
+    };
+    entry.observer(&event, entry.userdata);
+}
+
+/// Drop a destroyed Hermes instance's typed observer entry so the fixed table does not fill with entries of dead instances.
+pub fn dropHermesErrorObserver(instance_id: i32) void {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    hermesRemoveObserver(instance_id);
+}
+
+fn hermesRemoveObserver(instance_id: i32) void {
+    var i: usize = 0;
+    while (i < hermes_observer_count) {
+        if (hermes_observers[i].instance_id == instance_id) {
+            hermes_observer_count -= 1;
+            hermes_observers[i] = hermes_observers[hermes_observer_count];
+        } else i += 1;
+    }
+}
+
+pub fn hermesHasErrorObserver(instance_id: i32) bool {
+    for (hermes_observers[0..hermes_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) return true;
+    }
+    return false;
 }

@@ -442,7 +442,7 @@ fn fireOne(instance_id: i32, data: *TimerData, now_ms: u64, queued: *@import("js
             const label: []const u8 = if (data.is_interval) "setInterval" else "setTimeout";
             const entered = if (data.async_trace) |parent| async_stack.enter(instance_id, label, parent) else false;
             defer if (entered) async_stack.leave(instance_id);
-            const call_err = if (comptime backend.isQuickJsApiBackend(backend.active_backend))
+            const call_err = if (comptime backend.isQuickJsApiBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend))
                 ActiveEngine.callFunctionNoArgsObserved(ctx, dup_val, instance_id)
             else
                 ActiveEngine.callFunctionNoArgs(ctx, dup_val);

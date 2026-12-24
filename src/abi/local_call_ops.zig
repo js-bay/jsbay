@@ -624,6 +624,8 @@ pub fn executeBridgeCallSlice(
     defer op_exec.abortEarly();
     const res = if (comptime backend.isV8Backend(backend.active_backend))
         @import("../backend/v8/c_api.zig").v8_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
+    else if (comptime backend.isHermesBackend(backend.active_backend))
+        @import("../backend/hermes/local_ops.zig").callLocal(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
     else
         @import("../backend/jsvm/c_api.zig").jsvm_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len);
     return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
@@ -650,6 +652,8 @@ pub inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_l
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_get_index_local(frame.ctx, obj_bv, index)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/local_ops.zig").getIndexLocal(frame.ctx, obj_bv, index)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_get_index_local(frame.ctx, obj_bv, index);
         return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
@@ -727,6 +731,8 @@ pub inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, inde
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_set_index_local(frame.ctx, obj_bv, index, val_bv)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/local_ops.zig").setIndexLocal(frame.ctx, obj_bv, index, val_bv)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_set_index_local(frame.ctx, obj_bv, index, val_bv);
         return finishBridgeLocalResult(frame, &op_exec, res, null, out_exception);
@@ -811,6 +817,8 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         const b_args = bresolved.slice();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/local_ops.zig").constructLocal(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len);
         return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);

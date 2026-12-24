@@ -169,8 +169,49 @@ pub fn toJsonIntoCachedWithHint(
         .jsc => jscToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
         .jsvm => spikeToJsonInto(cache_allocator, ctx, value, .jsvm, dst, capacity, out_len, out_cached),
         .v8 => spikeToJsonInto(cache_allocator, ctx, value, .v8, dst, capacity, out_len, out_cached),
-        .escargot, .hermes => .invalid_argument,
+        .escargot => .invalid_argument,
+        .hermes => hermesToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
     };
+}
+
+fn hermesToJsonInto(
+    cache_allocator: ?std.mem.Allocator,
+    ctx: ActiveEngine.Context,
+    value: ActiveEngine.Value,
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_cached: *?[]u8,
+) BytesIntoResult {
+    const hc = @import("../backend/hermes/c_api.zig");
+    const op = hermesOp(hc.hermes_json_stringify_result(ctx, value));
+    const json_val = switch (op) {
+        .exception => |exception| return .{ .exception = exception },
+        .out_of_memory => return .out_of_memory,
+        .ok => |val| val,
+    };
+    defer ActiveEngine.freeValue(ctx, json_val);
+    if (ActiveEngine.isUndefined(ctx, json_val)) return .invalid_argument;
+    const copy = @import("../backend/hermes/local_ops.zig").stringCopyUtf8Into;
+    const rc = copy(ctx, json_val, dst, capacity, out_len);
+    if (rc == 0) return .ok;
+    if (rc == 2) {
+        if (cache_allocator) |alloc| {
+            if (out_len.* > 0) {
+                if (alloc.alloc(u8, out_len.*)) |buf| {
+                    var retry_len: usize = 0;
+                    const retry_rc = copy(ctx, json_val, buf.ptr, buf.len, &retry_len);
+                    if (retry_rc == 0 and retry_len == buf.len) {
+                        out_cached.* = buf;
+                    } else {
+                        alloc.free(buf);
+                    }
+                } else |_| {}
+            }
+        }
+        return .buffer_too_small;
+    }
+    return if (rc == 6) .out_of_memory else .invalid_argument;
 }
 
 pub fn get(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) Result {
@@ -304,7 +345,7 @@ pub fn typeError(ctx: ActiveEngine.Context, message: [:0]const u8) Result {
             .exception => |e| .{ .exception = e },
             .out_of_memory => .out_of_memory,
         },
-        .hermes => switch (hermesNewError(ctx, message[0..message.len])) {
+        .hermes => switch (hermesNewTypeError(ctx, message[0..message.len])) {
             .ok => |v| .{ .exception = v },
             .exception => |e| .{ .exception = e },
             .out_of_memory => .out_of_memory,
@@ -1545,6 +1586,12 @@ fn hermesCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_valu
 fn escargotCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
     const c = @import("../backend/escargot/c_api.zig");
     return escargotOp(c.escargot_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
+}
+
+fn hermesNewTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
+    const c = @import("../backend/hermes/c_api.zig");
+    const v = c.hermes_new_error(ctx, 1, message.ptr, message.len);
+    return if (v == null) .out_of_memory else .{ .ok = v };
 }
 
 fn hermesNewError(ctx: ActiveEngine.Context, message: []const u8) Result {

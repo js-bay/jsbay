@@ -656,6 +656,8 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
 inline fn bridgeStringCopyUtf8Into(ctx: ActiveEngine.Context, v: ActiveEngine.Value, dst: ?[*]u8, capacity: usize, out_len: *usize) c_int {
     return if (comptime backend.isV8Backend(backend.active_backend))
         @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, v, dst, capacity, out_len)
+    else if (comptime backend.isHermesBackend(backend.active_backend))
+        @import("../backend/hermes/local_ops.zig").stringCopyUtf8Into(ctx, v, dst, capacity, out_len)
     else
         @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, v, dst, capacity, out_len);
 }
@@ -680,6 +682,8 @@ fn bridgeToUtf8Into(
     defer op_exec.abortEarly();
     const str_res = if (comptime backend.isV8Backend(backend.active_backend))
         @import("../backend/v8/c_api.zig").v8_value_to_string_result(frame.ctx, val)
+    else if (comptime backend.isHermesBackend(backend.active_backend))
+        @import("../backend/hermes/c_api.zig").hermes_value_to_string_result(frame.ctx, val)
     else
         @import("../backend/jsvm/c_api.zig").jsvm_value_to_string_result(frame.ctx, val);
     if (str_res.exception != null) op_exec.noteException();
@@ -932,6 +936,8 @@ pub inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_get_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/local_ops.zig").getKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_get_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr);
         return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
@@ -1013,6 +1019,8 @@ pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_set_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/local_ops.zig").setKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_set_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv);
         return finishBridgeLocalResult(frame, &op_exec, res, null, out_exception);
@@ -1091,6 +1099,8 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_has_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/local_ops.zig").hasKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_has_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr);
         return handleBridgeBoolResult(frame, &op_exec, res, out_has, out_exception);
@@ -1149,6 +1159,8 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
         }
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/c_api.zig").hermes_has_atom_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr);
         return handleBridgeBoolResult(frame, &op_exec, res, out_has, out_exception);

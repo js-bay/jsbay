@@ -118,7 +118,9 @@ pub fn requestInterrupt(instance_id: i32) bool {
         if (comptime backend.active_traits.supports_jsc_interrupt) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
         break :blk false;
     } else true;
-    if (!supportsMidScriptUserInterruptForState(state, polling_enabled)) {
+    // Hermes cannot abort a running script mid-way, but an armed request still stops pending job drains and asynchronous error delivery, so accept and latch the request there.
+    const hermes_latch = state.backend_tag == .hermes and !state.cooperative and @import("promise.zig").hermesHasErrorObserver(instance_id);
+    if (!hermes_latch and !supportsMidScriptUserInterruptForState(state, polling_enabled)) {
         registry_mutex.unlock();
         return false;
     }

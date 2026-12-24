@@ -66,11 +66,13 @@ pub fn jscTurnTrampoline(
 }
 
 pub inline fn isBridgeLocalBackend() bool {
-    return backend.active_traits.uses_bridge_local_bind;
+    return backend.active_traits.uses_bridge_local_bind or backend.isHermesBackend(backend.active_backend);
 }
 
 pub const BridgeLocalValC = if (backend.isV8Backend(backend.active_backend))
     @import("../backend/v8/c_api.zig").LocalValueC
+else if (backend.isHermesBackend(backend.active_backend))
+    @import("../backend/hermes/local_ops.zig").LocalValueC
 else if (backend.isJsvmBackend(backend.active_backend))
     @import("../backend/jsvm/c_api.zig").LocalValueC
 else
@@ -143,6 +145,8 @@ pub fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError 
         const msg = "Execution interrupted";
         const err_val: ActiveEngine.Value = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_new_error(frame.ctx, 0, msg.ptr, msg.len)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/c_api.zig").hermes_new_error(frame.ctx, 0, msg.ptr, msg.len)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_new_error(frame.ctx, 0, msg.ptr, msg.len);
         if (err_val == null) return error.OutOfMemory;
@@ -389,6 +393,8 @@ pub fn runAdmittedOuterTurn(
         defer active_bridge_turn = prev_launch;
         const turn_rc: c_int = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_turn_run(ctx, bridgeTurnTrampoline, &launch)
+        else if (comptime backend.isHermesBackend(backend.active_backend))
+            @import("../backend/hermes/local_ops.zig").turnRun(ctx, bridgeTurnTrampoline, &launch)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_turn_run(ctx, bridgeTurnTrampoline, &launch);
         if (!launch.entered) {
