@@ -221,19 +221,6 @@ pub fn valueToUtf16Alloc(allocator: std.mem.Allocator, ctx: Context, v: Value) ?
     defer _ = std.c.free(ptr);
     return allocator.dupe(u16, ptr[0..len]) catch null;
 }
-/// Timer callback: report the original thrown value to the typed observer, then format that same value for diagnostics without running the callback twice. The returned text is allocated like other Hermes error text, which the timer runtime releases with the C allocator.
-pub fn callFunctionNoArgsObserved(ctx: Context, fn_val: Value, instance_id: i32) ?[]const u8 {
-    _ = instance_id;
-    const this_val = c_api.hermes_get_global(ctx);
-    defer c_api.hermes_free_value(ctx, this_val);
-    var err: ?[*:0]u8 = null;
-    const exc = c_api.hermes_call_exception(ctx, fn_val, this_val, null, 0, &err);
-    if (err) |e| _ = std.c.free(e);
-    if (exc == null) return null;
-    defer c_api.hermes_free_value(ctx, exc);
-    c_api.hermes_report_async_uncaught(ctx, exc);
-    return valueToStringVal(ctx, exc);
-}
 pub fn valueToStringVal(ctx: Context, v: Value) ?[]const u8 {
     return valueToStringAlloc(std.heap.c_allocator, ctx, v);
 }

@@ -62,7 +62,8 @@ data class ResourceGlobalUsage(
 
 /** Any-thread ops view of one live instance. Lengths only; may tear across locks. */
 data class InstanceSnapshot(
-    val engine: Long,
+    val instanceId: Int,
+    val generation: Long,
     val ownerThreadId: Long,
     val loopMode: Int,
     val flags: Int,

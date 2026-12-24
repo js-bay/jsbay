@@ -6,7 +6,7 @@
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); return 1; } } while (0)
 #define TEXT(text) ((jsbay_utf8_t){(const uint8_t *)(text), sizeof(text) - 1})
 
-static jsbay_engine_t stop_loop_instance_id = JSBAY_ENGINE_INVALID;
+static int stop_loop_instance_id = 0;
 static jsbay_local_t captured_borrow = 0;
 static jsbay_value_t captured_owned = 0;
 static int finalized_bindings = 0;
@@ -15,7 +15,7 @@ static jsbay_value_t foreign_value = 0;
 static jsbay_status_t stop_loop(jsbay_scope_t scope, void *user, jsbay_local_t receiver,
     size_t argc, const jsbay_local_t *args, jsbay_local_t *out, jsbay_local_t *exception) {
     (void)scope; (void)user; (void)receiver; (void)argc; (void)args; *exception = 0;
-    if (jsbay_engine_stop_loop(stop_loop_instance_id) != JSBAY_OK) return JSBAY_INVALID_ARGUMENT;
+    if (!jsbay_engine_stop_loop(stop_loop_instance_id)) return JSBAY_INVALID_ARGUMENT;
     *out = JSBAY_LOCAL_UNDEFINED;
     return JSBAY_OK;
 }
@@ -27,7 +27,7 @@ static jsbay_status_t return_foreign(jsbay_scope_t scope, void *user, jsbay_loca
     return jsbay_local_import(scope, foreign_value, out);
 }
 
-struct CloseProbe { jsbay_engine_t instance_id; int in_callback; int finalized; int early; };
+struct CloseProbe { int instance_id; int in_callback; int finalized; int early; };
 static void close_finalized(void *data) {
     struct CloseProbe *probe = data;
     probe->early += probe->in_callback;
@@ -83,7 +83,7 @@ static int json_equals(jsbay_scope_t scope, jsbay_local_t value, const char *exp
 }
 
 static jsbay_status_t check_id_turn(jsbay_scope_t scope, void *user_data) {
-    jsbay_engine_t id = *(const jsbay_engine_t *)user_data;
+    int id = *(const int *)user_data;
     jsbay_local_t lval = 0, lexc = 0;
     jsbay_value_t value = 0, duplicate = 0;
     jsbay_value_kind_t kind;
@@ -102,25 +102,23 @@ static jsbay_status_t check_id_turn(jsbay_scope_t scope, void *user_data) {
     return JSBAY_OK;
 }
 
-static int check_id(void) {
-    jsbay_engine_t id = JSBAY_ENGINE_INVALID, next = JSBAY_ENGINE_INVALID;
+static int check_id(int id) {
     jsbay_value_t value = 0, exception = 0, duplicate = 0;
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
-    stop_loop_instance_id = id;
+    CHECK(jsbay_engine_create(id, NULL, NULL));
+    CHECK(!jsbay_engine_create(id, NULL, NULL));
     CHECK(jsbay_engine_with_turn(id, check_id_turn, &id) == JSBAY_OK);
     CHECK(jsbay_engine_evaluate(id, TEXT("undefined"), TEXT("id-u.js"), NULL, &value, &exception) == JSBAY_OK);
     CHECK(jsbay_value_retain(value, &duplicate) == JSBAY_OK);
     CHECK(jsbay_value_release(value) == JSBAY_OK);
-    CHECK(jsbay_engine_destroy(id) == JSBAY_OK);
-    CHECK(jsbay_engine_create(NULL, &next) == JSBAY_OK);
-    CHECK(next != id);
+    jsbay_engine_destroy(id);
+    CHECK(jsbay_engine_create(id, NULL, NULL));
     CHECK(jsbay_value_release(duplicate) == JSBAY_STALE_VALUE);
-    CHECK(jsbay_engine_destroy(next) == JSBAY_OK);
+    jsbay_engine_destroy(id);
     return 0;
 }
 
 static jsbay_status_t main_turn_part1(jsbay_scope_t scope, void *user_data) {
-    jsbay_engine_t id = *(const jsbay_engine_t *)user_data;
+    int id = *(const int *)user_data;
     jsbay_local_t value = 0, exception = 0, fn = 0, imported = 0;
     jsbay_value_kind_t kind;
     uint8_t buf[256];
@@ -225,7 +223,7 @@ static jsbay_status_t main_turn_part1(jsbay_scope_t scope, void *user_data) {
 }
 
 static jsbay_status_t main_turn_part2(jsbay_scope_t scope, void *user_data) {
-    jsbay_engine_t id = *(const jsbay_engine_t *)user_data;
+    int id = *(const int *)user_data;
     (void)id;
     jsbay_local_t value = 0, exception = 0, imported = 0;
     double number = 0;
@@ -237,13 +235,12 @@ static jsbay_status_t main_turn_part2(jsbay_scope_t scope, void *user_data) {
 }
 
 int main(void) {
-    CHECK(check_id() == 0);
-    CHECK(check_id() == 0);
-    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
-    jsbay_engine_t other_id = JSBAY_ENGINE_INVALID;
-    jsbay_value_t value = 0, exception = 0, fn = 0;
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
+    CHECK(check_id(0) == 0);
+    CHECK(check_id(-17) == 0);
+    const int id = 73941;
     stop_loop_instance_id = id;
+    jsbay_value_t value = 0, exception = 0, fn = 0;
+    CHECK(jsbay_engine_create(id, NULL, NULL));
     CHECK(jsbay_engine_bind_local(id, TEXT("stopLoop"), stop_loop, NULL, NULL, &fn, &exception) == JSBAY_OK);
     CHECK(jsbay_value_release(fn) == JSBAY_OK);
     CHECK(jsbay_engine_bind_local(id, TEXT("nativeEcho"), echo, &finalized_bindings, finalized, &fn, &exception) == JSBAY_OK);
@@ -254,8 +251,8 @@ int main(void) {
     CHECK(jsbay_engine_with_turn(id, main_turn_part1, (void *)&id) == JSBAY_OK);
     CHECK(jsbay_engine_run_loop(id) == JSBAY_OK);
 
-    CHECK(jsbay_engine_create(NULL, &other_id) == JSBAY_OK);
-    CHECK(jsbay_engine_evaluate(other_id, TEXT("({})"), TEXT("foreign-val.js"), NULL, &foreign_value, &exception) == JSBAY_OK);
+    CHECK(jsbay_engine_create(id + 1, NULL, NULL));
+    CHECK(jsbay_engine_evaluate(id + 1, TEXT("({})"), TEXT("foreign-val.js"), NULL, &foreign_value, &exception) == JSBAY_OK);
     CHECK(jsbay_engine_with_turn(id, main_turn_part2, (void *)&id) == JSBAY_OK);
     CHECK(jsbay_engine_bind_local(id, TEXT("nativeForeign"), return_foreign, NULL, NULL, &fn, &exception) == JSBAY_OK);
     CHECK(jsbay_value_release(fn) == JSBAY_OK);
@@ -264,20 +261,19 @@ int main(void) {
     CHECK(jsbay_value_release(exception) == JSBAY_OK);
     CHECK(jsbay_value_release(foreign_value) == JSBAY_OK);
     foreign_value = 0;
-    jsbay_engine_destroy(other_id);
+    jsbay_engine_destroy(id + 1);
     jsbay_engine_destroy(id);
     CHECK(finalized_bindings == 3);
     CHECK(jsbay_value_release(captured_owned) == JSBAY_STALE_VALUE);
 
     struct CloseProbe close_probe = {id, 0, 0, 0};
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
-    close_probe.instance_id = id;
+    CHECK(jsbay_engine_create(id, NULL, NULL));
     CHECK(jsbay_engine_bind_local(id, TEXT("closeFromNative"), close_from_callback, &close_probe, close_finalized, &fn, &exception) == JSBAY_OK);
     CHECK(jsbay_value_release(fn) == JSBAY_OK);
     CHECK(jsbay_engine_evaluate(id, TEXT("closeFromNative()"), TEXT("close.js"), NULL, &value, &exception) == JSBAY_INSTANCE_NOT_FOUND);
     CHECK(value == 0 && exception == 0);
     CHECK(close_probe.finalized == 1 && close_probe.early == 0);
-    CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
+    CHECK(jsbay_engine_create(id, NULL, NULL));
     jsbay_engine_destroy(id);
     CHECK(close_probe.finalized == 1);
     puts("JSBAY_VALUE_CONTRACT_PASS");

@@ -29,7 +29,7 @@ const DestroyReuseProbe = struct {
     }
 
     fn destroyThread(instance_id: i32) void {
-        _ = c_api.jsbay_engine_destroy(helpers.handleForInstance(instance_id));
+        c_api.jsbay_engine_destroy(instance_id);
     }
 
     fn replaceThread(self: *@This()) void {
@@ -95,13 +95,9 @@ const DestroySideEffectProbe = struct {
         if (instance_id != self.instance_id) return;
         if (stage == self.stage_to_replace) {
             engine.destroy(instance_id);
-            if (engine.createGeneration(instance_id, .{})) |gen| {
-                self.replacement_created = @import("../abi/api_value.zig").noteCreatedForGeneration(instance_id, gen);
-            } else {
-                self.replacement_created = false;
-            }
+            self.replacement_created = c_api.jsbay_engine_create(instance_id, null, null);
             if (self.stage_to_replace == .before_detach) {
-                self.attach_status = c_api.jsbay_engine_attach_loop(helpers.handleForInstance(instance_id), schedule, cancel, self);
+                self.attach_status = c_api.jsbay_engine_attach_loop(instance_id, schedule, cancel, self);
             } else {
                 self.attach_status = c_api.test_only.setWakeHandler(instance_id, wake, self);
             }
@@ -111,40 +107,42 @@ const DestroySideEffectProbe = struct {
 };
 
 test "c_api: old destroy detaches a reused instance loop" {
-    const id = try helpers.createHandle();
-    var probe = DestroySideEffectProbe{ .instance_id = helpers.internalId(id), .stage_to_replace = .before_detach };
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    var probe = DestroySideEffectProbe{ .instance_id = id, .stage_to_replace = .before_detach };
     c_api.test_only.setDestroyStageHook(DestroySideEffectProbe.atStage, &probe);
     defer {
         c_api.test_only.setDestroyStageHook(null, null);
-        if (engine.getContext(helpers.internalId(id)) != null) engine.destroy(helpers.internalId(id));
+        if (engine.getContext(id) != null) engine.destroy(id);
     }
 
-    _ = c_api.jsbay_engine_destroy(id);
+    c_api.jsbay_engine_destroy(id);
 
     try testing.expect(probe.replacement_created);
     try testing.expectEqual(@as(c_int, 0), probe.attach_status);
-    const instance = instance_map.getInstance(helpers.internalId(id)) orelse return error.ReplacementWasDestroyed;
+    const instance = instance_map.getInstance(id) orelse return error.ReplacementWasDestroyed;
     try testing.expect(instance.loop.isAttached());
     try testing.expectEqual(@as(usize, 0), probe.detach_cancel_count);
 }
 
 test "c_api: old destroy drops a reused instance wake handler" {
-    const id = try helpers.createHandle();
-    var probe = DestroySideEffectProbe{ .instance_id = helpers.internalId(id), .stage_to_replace = .before_wake_drop };
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    var probe = DestroySideEffectProbe{ .instance_id = id, .stage_to_replace = .before_wake_drop };
     c_api.test_only.setDestroyStageHook(DestroySideEffectProbe.atStage, &probe);
     defer {
         c_api.test_only.setDestroyStageHook(null, null);
-        if (engine.getContext(helpers.internalId(id)) != null) engine.destroy(helpers.internalId(id));
+        if (engine.getContext(id) != null) engine.destroy(id);
     }
 
-    _ = c_api.jsbay_engine_destroy(id);
+    c_api.jsbay_engine_destroy(id);
 
     try testing.expect(probe.replacement_created);
     try testing.expectEqual(@as(c_int, 0), probe.attach_status);
-    try testing.expect(engine.getContext(helpers.internalId(id)) != null);
+    try testing.expect(engine.getContext(id) != null);
     try testing.expectEqual(@as(usize, 1), probe.wake_count);
     c_api.test_only.setDestroyStageHook(null, null);
-    try testing.expect(dispatch.postTask(helpers.internalId(id), .{ .ctx = &probe, .run = DestroySideEffectProbe.noop }));
+    try testing.expect(dispatch.postTask(id, .{ .ctx = &probe, .run = DestroySideEffectProbe.noop }));
     try testing.expectEqual(@as(usize, 2), probe.wake_count);
 }
 
@@ -161,20 +159,21 @@ test "c_api: destroy reentered by Host.cancel returns to the outer teardown" {
         fn cancel(raw: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.cancel_calls += 1;
-            _ = c_api.jsbay_engine_destroy(helpers.handleForInstance(self.instance_id));
+            c_api.jsbay_engine_destroy(self.instance_id);
             self.reentrant_returned = true;
         }
     };
 
-    const id = try helpers.createHandle();
-    var probe = Probe{ .instance_id = helpers.internalId(id) };
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    var probe = Probe{ .instance_id = id };
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_attach_loop(id, Probe.schedule, Probe.cancel, &probe));
 
-    _ = c_api.jsbay_engine_destroy(id);
+    c_api.jsbay_engine_destroy(id);
 
     try testing.expectEqual(@as(usize, 1), probe.cancel_calls);
     try testing.expect(probe.reentrant_returned);
-    try testing.expect(engine.getContext(helpers.internalId(id)) == null);
+    try testing.expect(engine.getContext(id) == null);
 }
 
 test "c_api: nested Host.cancel destroys another instance without reentering the outer teardown" {
@@ -202,8 +201,8 @@ test "c_api: nested Host.cancel destroys another instance without reentering the
         }
     };
     const Probe = struct {
-        first_id: u64,
-        second_id: u64,
+        first_id: i32,
+        second_id: i32,
         first_cancel_calls: usize = 0,
         second_cancel_calls: usize = 0,
         first_cancel_returned: bool = false,
@@ -216,14 +215,14 @@ test "c_api: nested Host.cancel destroys another instance without reentering the
         fn firstCancel(raw: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.first_cancel_calls += 1;
-            _ = c_api.jsbay_engine_destroy(self.second_id);
+            c_api.jsbay_engine_destroy(self.second_id);
             self.first_cancel_returned = true;
         }
 
         fn secondCancel(raw: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.second_cancel_calls += 1;
-            _ = c_api.jsbay_engine_destroy(self.first_id);
+            c_api.jsbay_engine_destroy(self.first_id);
             self.second_cancel_returned = true;
         }
     };
@@ -231,14 +230,14 @@ test "c_api: nested Host.cancel destroys another instance without reentering the
     const first_id = helpers.nextInstanceId();
     const second_id = helpers.nextInstanceId();
     try testing.expect(first_id != second_id);
-    const first_eng = try helpers.createHandle();
+    try testing.expect(c_api.jsbay_engine_create(first_id, null, null));
     errdefer if (engine.getContext(first_id) != null) engine.destroy(first_id);
-    const second_eng = try helpers.createHandle();
+    try testing.expect(c_api.jsbay_engine_create(second_id, null, null));
     errdefer if (engine.getContext(second_id) != null) engine.destroy(second_id);
 
-    var probe = Probe{ .first_id = first_eng, .second_id = second_eng };
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_attach_loop(first_eng, Probe.schedule, Probe.firstCancel, &probe));
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_attach_loop(second_eng, Probe.schedule, Probe.secondCancel, &probe));
+    var probe = Probe{ .first_id = first_id, .second_id = second_id };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_attach_loop(first_id, Probe.schedule, Probe.firstCancel, &probe));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_attach_loop(second_id, Probe.schedule, Probe.secondCancel, &probe));
 
     var watchdog = Watchdog{};
     const watchdog_thread = try std.Thread.spawn(.{}, Watchdog.run, .{&watchdog});
@@ -247,7 +246,7 @@ test "c_api: nested Host.cancel destroys another instance without reentering the
         watchdog_thread.join();
     }
 
-    _ = c_api.jsbay_engine_destroy(first_eng);
+    c_api.jsbay_engine_destroy(first_id);
 
     try testing.expectEqual(@as(usize, 1), probe.first_cancel_calls);
     try testing.expectEqual(@as(usize, 1), probe.second_cancel_calls);
@@ -262,7 +261,7 @@ test "c_api: destroy resumed after same-id replacement preserves the replacement
     try testing.expect(engine.create(id, .{}));
     var old_snapshot: c_api.InstanceSnapshotC = undefined;
     old_snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(helpers.handleForInstance(id), &old_snapshot));
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &old_snapshot));
 
     var probe = DestroyReuseProbe{ .instance_id = id };
     c_api.test_only.setDestroyAdmissionHook(DestroyReuseProbe.afterAdmissionClosed, @ptrCast(&probe));
@@ -294,15 +293,12 @@ test "c_api: destroy resumed after same-id replacement preserves the replacement
 
     var replacement: c_api.InstanceSnapshotC = undefined;
     replacement.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(helpers.handleForInstance(id), &replacement));
-    try testing.expect(replacement.engine != old_snapshot.engine);
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &replacement));
+    try testing.expect(replacement.generation != old_snapshot.generation);
 
     probe.releaseDestroy();
     destroyer.?.join();
     destroyer_joined = true;
-    const repl_handle = helpers.handleForInstance(id);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(repl_handle, &replacement));
-    var repl_destroyed = true;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_is_destroyed(repl_handle, &repl_destroyed));
-    try testing.expect(!repl_destroyed);
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &replacement));
+    try testing.expect(!c_api.jsbay_engine_is_destroyed(id, replacement.generation));
 }

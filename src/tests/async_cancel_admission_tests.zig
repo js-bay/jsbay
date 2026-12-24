@@ -6,7 +6,7 @@ const c_api = @import("../c_api.zig");
 const helpers = @import("test_helpers.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 
-fn createPromise(id: u64) !struct { request: u64, promise: u64 } {
+fn createPromise(id: i32) !struct { request: u64, promise: u64 } {
     var request: u64 = 0;
     var promise: u64 = 0;
     var exception: u64 = 0;
@@ -15,7 +15,7 @@ fn createPromise(id: u64) !struct { request: u64, promise: u64 } {
     return .{ .request = request, .promise = promise };
 }
 
-fn installPromise(id: u64, promise: u64, name: []const u8) !void {
+fn installPromise(id: i32, promise: u64, name: []const u8) !void {
     const Ctx = struct {
         promise: u64,
         name: []const u8,
@@ -44,35 +44,36 @@ fn advance(id: i32) void {
 }
 
 test "async promise: failed cancellation admission leaves the request retryable" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var usage: c_api.ResourceUsageC = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     const pending_calls_baseline = usage.pending_calls;
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     try installPromise(id, created.promise, "asyncCancelRetry");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.asyncCancelRetryCount=0; asyncCancelRetry.catch(()=>asyncCancelRetryCount++);");
+    try helpers.evalOk(id, "globalThis.asyncCancelRetryCount=0; asyncCancelRetry.catch(()=>asyncCancelRetryCount++);");
 
     usage = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     try testing.expectEqual(pending_calls_baseline + 1, usage.pending_calls);
 
     dispatch.failNextQueueAllocationForTesting();
     try testing.expectEqual(@as(c_int, 6), c_api.jsbay_async_cancel(created.request));
     usage = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     try testing.expectEqual(pending_calls_baseline + 1, usage.pending_calls);
 
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_cancel(created.request));
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_async_cancel(created.request));
-    advance(helpers.internalId(id));
-    try helpers.expectEvalEquals(helpers.internalId(id), "String(asyncCancelRetryCount)", "1");
+    advance(id);
+    try helpers.expectEvalEquals(id, "String(asyncCancelRetryCount)", "1");
     usage = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     try testing.expectEqual(pending_calls_baseline, usage.pending_calls);
 }

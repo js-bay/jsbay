@@ -156,7 +156,7 @@ public final class JavaConsumer {
   }
 
   public static void runBridgeFaultRecovery() {
-    try (Engine engine = new Engine()) {
+    try (Engine engine = new Engine(7119)) {
       boolean[] invoked = {false};
       try (Value broken =
           engine.bind(
@@ -189,7 +189,7 @@ public final class JavaConsumer {
         new JsBayException(io.jsbay.Status.INVALID_ARGUMENT).getValue() == null,
         "Java status-only exception constructor");
     final int mainInstanceId = 7101;
-    try (Engine engine = new Engine()) {
+    try (Engine engine = new Engine(mainInstanceId)) {
       byte[] source = new byte[] {52, 48, 43, 50};
       try (Value result = engine.evaluate(source)) {
         require(result.number() == 42, "Java UTF-8 source overload");
@@ -203,9 +203,10 @@ public final class JavaConsumer {
       require(engine.postScript(source, "bytes-post.js", null), "Java nullable byte completion");
       require(engine.postScript("40+2", "string-post.js", null), "Java nullable string completion");
 
-      try (Engine extra = new Engine()) {
-        require(extra.getId() != engine.getId(), "Java handles must be unique");
-      }
+      rejected(
+          () -> new Engine(mainInstanceId),
+          io.jsbay.Status.INVALID_ARGUMENT,
+          "Java duplicate Engine id status");
       try (Value stillLive = engine.evaluate("40+2", "java-duplicate-id.js")) {
         require(stillLive.number() == 42, "Java duplicate id preserves original Engine");
       }
@@ -388,7 +389,7 @@ public final class JavaConsumer {
       try (Value result = engine.evaluate("closeBinding()", "java-close-callback.js")) {
         require(result.kind().name().equals("UNDEFINED"), "Java close in callback");
       }
-      try (Engine other = new Engine();
+      try (Engine other = new Engine(7103);
           Value foreign = other.number(1);
           Value object = engine.objectValue()) {
         rejected(
@@ -407,11 +408,11 @@ public final class JavaConsumer {
         }
       }
       runObjectOperations(engine);
-      Engine deadEngine = new Engine();
+      Engine deadEngine = new Engine(7104);
       Value stale = deadEngine.number(9);
       deadEngine.close();
       rejected(stale::number, io.jsbay.Status.STALE_VALUE, "Java destroyed Value expires");
-      Engine callEngine = new Engine();
+      Engine callEngine = new Engine(7108);
       Value deadFunction = callEngine.evaluate("(()=>42)", "java-dead-call.js");
       Value deadReceiver = callEngine.objectValue();
       callEngine.close();
@@ -428,7 +429,7 @@ public final class JavaConsumer {
       Value doubleClose = engine.number(1);
       doubleClose.close();
       doubleClose.close();
-      Engine closedEngine = new Engine();
+      Engine closedEngine = new Engine(7107);
       closedEngine.close();
       rejected(
           () -> closedEngine.number(1),
@@ -576,9 +577,9 @@ public final class JavaConsumer {
             "Java UTF-8 replacement, emoji, and NUL");
       }
     }
-    Engine closed = new Engine();
+    Engine closed = new Engine(mainInstanceId);
     closed.close();
-    try (Engine replacement = new Engine();
+    try (Engine replacement = new Engine(mainInstanceId);
         Value result = replacement.evaluate("40+2", "java-reused-id.js")) {
       require(!closed.requestInterrupt(), "Java closed Engine requestInterrupt rejects reused id");
       require(result.number() == 42, "Java replacement Engine remains runnable");

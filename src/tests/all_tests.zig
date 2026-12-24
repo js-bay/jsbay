@@ -26,16 +26,24 @@ comptime {
     _ = @import("../test_api.zig");
     _ = @import("value_tests.zig");
     _ = @import("string_roundtrip_tests.zig");
+    _ = @import("backend_dispatch_tests.zig");
     _ = @import("engine_tests.zig");
+    _ = @import("engine_alt_tests.zig");
     // engine_thread: spike smoke already covers start/id/stop/post/wait; import full suite and Skip only cases that need interrupt/heap/bind-sync not yet green on Escargot/Hermes.
+    _ = @import("engine_thread_tests.zig");
+    _ = @import("concurrent_deferred_stop_tests.zig");
+    _ = @import("engine_state_admission_tests.zig");
     _ = @import("engine_thread_value_tests.zig");
     _ = @import("engine_thread_boundary_tests.zig");
-    if (!spike or backend.isV8Backend(backend.active_backend)) {}
+    if (!spike or backend.isV8Backend(backend.active_backend)) {
+        _ = @import("execution_cpu_yield_runtime_tests.zig");
+    }
     if (!spike) {
         _ = @import("self_driven_loop_tests.zig");
         _ = @import("generation_scope_loop_failure_tests.zig");
         _ = @import("shutdown_race_tests.zig");
         _ = @import("execution_cpu_runtime_tests.zig");
+        _ = @import("internal_thread_safety_tests.zig");
         _ = @import("debugger_tests.zig");
         if (build_options.inspector_transport) {
             _ = @import("debugger_perf_tests.zig");
@@ -100,6 +108,7 @@ comptime {
     _ = @import("mapset_tests.zig");
     // ESM: Escargot ModuleLoader; Hermes skips inside modules_tests.
     _ = @import("modules_tests.zig");
+    _ = @import("modules_pack_tests.zig");
     if (!spike or backend.isV8Backend(backend.active_backend)) {
         _ = @import("c_api_tests.zig");
         if (!spike) _ = @import("generation_scope_tests.zig");
@@ -152,7 +161,9 @@ comptime {
     if (!spike or backend.isV8Backend(backend.active_backend)) {
         _ = @import("finalizer_contract_tests.zig");
     }
-    if (!spike) {}
+    if (!spike) {
+        _ = @import("engine_thread_guard_tests.zig");
+    }
     _ = @import("nested_rejection_legacy_tests.zig");
     _ = @import("nested_rejection_tests.zig");
     _ = @import("host_object_tests.zig");
@@ -163,6 +174,7 @@ comptime {
     _ = @import("property_contract_tests.zig");
     _ = @import("symbol_tests.zig");
     if (!spike) {
+        _ = @import("scope_yield_tests.zig");
         _ = @import("idle_gc_tests.zig");
         _ = @import("oom_error_tests.zig");
         _ = @import("oom_sweep_tests.zig");

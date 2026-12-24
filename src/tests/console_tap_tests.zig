@@ -87,7 +87,7 @@ fn tapCb(
 }
 
 fn handlerCb(
-    instance_id: u64,
+    instance_id: i32,
     level: types.LogLevel,
     message: [*:0]const u8,
     user_data: ?*anyopaque,
@@ -302,7 +302,7 @@ const NestedCapture = struct {
     tap_calls: usize = 0,
     valid: bool = true,
 
-    fn log(_: u64, _: types.LogLevel, _: [*:0]const u8, opaque_ptr: ?*anyopaque) callconv(.c) void {
+    fn log(_: i32, _: types.LogLevel, _: [*:0]const u8, opaque_ptr: ?*anyopaque) callconv(.c) void {
         const self: *NestedCapture = @ptrCast(@alignCast(opaque_ptr.?));
         self.ordinary_calls += 1;
     }

@@ -262,7 +262,7 @@ function checkObjectOperations(engine: Engine): void {
   });
 }
 
-const engine = Engine.create();
+const engine = Engine.create(1101);
 
 expectExceptionDetails(engine);
 try {
@@ -447,21 +447,20 @@ try {
   idempotent.close();
   idempotent.close();
 
-  const original = Engine.create();
-  const second = Engine.create();
+  const duplicateId = 1103;
+  const original = Engine.create(duplicateId);
   try {
-    expect(original.id !== second.id, 'library-allocated handles are unique');
-    const answer = original.evaluate('40 + 2', 'unique-handle.js');
+    expectStatus(() => Engine.create(duplicateId), JsBayStatus.InvalidArgument, 'duplicate live instance ID');
+    const answer = original.evaluate('40 + 2', 'duplicate-id.js');
     try {
-      expect(answer.toNumber() === 42, 'original engine evaluates normally');
+      expect(answer.toNumber() === 42, 'original engine survives duplicate ID rejection');
     } finally {
       answer.close();
     }
   } finally {
-    second.close();
     original.close();
   }
-  const rebuilt = Engine.create();
+  const rebuilt = Engine.create(duplicateId);
   try {
     const answer = rebuilt.evaluate('40 + 2', 'recreated-id.js');
     try {
@@ -473,7 +472,7 @@ try {
     rebuilt.close();
   }
 
-  const other = Engine.create();
+  const other = Engine.create(1102);
   let transient: Value | undefined;
   try {
     const inner = other.bind('inner', (_this: Value, _args: Value[]): Value => {
@@ -518,7 +517,7 @@ try {
 }
 
 async function checkAutomaticLoop(): Promise<void> {
-  const automatic = Engine.create();
+  const automatic = Engine.create(1110);
   let callbacks = 0;
   const postedSource = new Uint8Array([52, 48, 43, 50]);
   await new Promise<void>((resolve, reject) => {
@@ -549,7 +548,7 @@ async function checkAutomaticLoop(): Promise<void> {
   } finally {
     automatic.close();
   }
-  const closing = Engine.create();
+  const closing = Engine.create(1110);
   const cancelled = closing.bind('cancelledTimer', (): Value => {
     callbacks += 1;
 
@@ -562,7 +561,7 @@ async function checkAutomaticLoop(): Promise<void> {
     setTimeout(resolve, 0);
   });
   expect(callbacks === 1, 'facade close cancels pending timer before id reuse');
-  const recovering = Engine.create();
+  const recovering = Engine.create(1111);
   try {
     const reenter = recovering.bind('rejectNestedLoop', (): Value => {
       expectStatus(() => recovering.runLoop(), JsBayStatus.InvalidArgument, 'nested loop rejects');

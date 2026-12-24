@@ -1129,8 +1129,8 @@ test "modules: diamond import-then-export keeps a shared originating binding" {
     try testing.expect(res.err == null);
 
     const keeps_shared_binding = comptime switch (backend.active_backend) {
-        // Hermes leaf-origin WeakMap; bellard QuickJS, JSC, and V8 follow import provenance for star ambiguity.
-        .hermes, .quickjs, .jsc, .v8 => true,
+        // Hermes leaf-origin WeakMap; bellard QuickJS, JSC, V8, and Escargot follow import provenance for star ambiguity.
+        .hermes, .quickjs, .jsc, .v8, .escargot => true,
         // Spec-shaped LocalExportEntries identity: exporter module, so the diamond is ambiguous.
         else => false,
     };

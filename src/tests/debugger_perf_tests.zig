@@ -18,7 +18,7 @@ const inspector = @import("../inspector/root.zig");
 
 const Session = struct {
     alloc: std.mem.Allocator,
-    id: u64,
+    id: i32,
     handle: *inspector.Handle,
     stream: wire.TestStream,
     reader: wire.FrameReader,
@@ -29,14 +29,15 @@ const Session = struct {
         self.reader.deinit(self.alloc);
         self.stream.close();
         inspector.stop(self.handle);
-        _ = c_api.jsbay_engine_destroy(self.id);
+        c_api.jsbay_engine_destroy(self.id);
     }
 };
 
 fn openCapiSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
-    const id = try helpers.createHandle();
-    errdefer _ = c_api.jsbay_engine_destroy(id);
-    const handle = try inspector.start(helpers.internalId(id), .{ .port = 0, .target_id = target_id });
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    errdefer c_api.jsbay_engine_destroy(id);
+    const handle = try inspector.start(id, .{ .port = 0, .target_id = target_id });
     errdefer inspector.stop(handle);
     const stream = try wire.connect(inspector.boundPort(handle));
     errdefer stream.close();
@@ -55,8 +56,8 @@ const send = cdp_session.send;
 fn pumpResponse(session: *Session, from: usize, id: i64) !void {
     var i: usize = 0;
     while (i < 80) : (i += 1) {
-        _ = dispatch.tickInstance(helpers.internalId(session.id));
-        engine.runEventLoopOnce(helpers.internalId(session.id));
+        _ = dispatch.tickInstance(session.id);
+        engine.runEventLoopOnce(session.id);
         try wire.readTextFrames(session.alloc, &session.reader, &session.got, 1);
         if (try wire.hasResponseIdSince(session.alloc, session.got.items, from, id)) return;
     }

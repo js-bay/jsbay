@@ -6,7 +6,7 @@ const std = @import("std");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const instance_map = @import("instance_map.zig");
-const engine_thread = @import("owner_admission.zig");
+const engine_thread = @import("engine_thread.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -325,6 +325,8 @@ fn canRestoreFast(slot: *const Slot, generation: u64) bool {
     const state = slot.state orelse return false;
     return (inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) == 0 and
         inst.generation == generation and
+        !state.started.load(.seq_cst) and
+        !state.running.load(.seq_cst) and
         !state.exclusive_eval.load(.seq_cst);
 }
 
@@ -338,6 +340,7 @@ pub fn noteFastReady(
     owner_tid: u64,
 ) void {
     if (owner_tid == 0) return;
+    if (!inst.isPrimaryBackend()) return;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         if (qjs_exec_state == null) return;
     }
@@ -346,6 +349,8 @@ pub fn noteFastReady(
     defer pub_mu.unlock();
     if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or
         inst.generation != state.generation or
+        state.started.load(.seq_cst) or
+        state.running.load(.seq_cst) or
         state.exclusive_eval.load(.seq_cst))
     {
         return;
@@ -412,7 +417,9 @@ pub inline fn acquireFastTurnByRoute(route_id: u16, expected_id: i32, expected_t
         (inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or
         inst.generation != gen or
         inst.loop.hasFailedFast() or
-        state.deferred_eval_destroy.load(.acquire))
+        state.deferred_eval_destroy.load(.acquire) or
+        state.started.load(.acquire) or
+        state.running.load(.acquire))
     {
         releaseSlotRaw(slot);
         return null;

@@ -81,7 +81,7 @@ static jsbay_status_t destroy_in_callback(
     jsbay_scope_t scope, void *user_data, jsbay_local_t this_value,
     size_t argc, const jsbay_local_t *args, jsbay_local_t *out_value,
     jsbay_local_t *out_exception) {
-    jsbay_engine_t instance_id = *(const jsbay_engine_t *)user_data;
+    int instance_id = *(const int *)user_data;
     (void)this_value; (void)argc; (void)args;
     *out_value = 0;
     *out_exception = 0;
@@ -93,7 +93,7 @@ static jsbay_status_t destroy_in_callback(
 }
 
 static jsbay_status_t run_edge_turn(jsbay_scope_t scope, void *user_data) {
-    jsbay_engine_t id = *(const jsbay_engine_t *)user_data;
+    int id = *(const int *)user_data;
     jsbay_local_t exception = 0;
     jsbay_local_t global = 0;
     jsbay_local_t receiver = 0;
@@ -295,10 +295,10 @@ static jsbay_status_t check_microtask_drained_turn(jsbay_scope_t scope, void *us
 }
 
 int main(void) {
-    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
+    const int id = 713;
     jsbay_value_t value = 0, exception = 0;
     int result = 1;
-    if (jsbay_engine_create(NULL, &id) != JSBAY_OK) MAIN_FAIL();
+    if (!jsbay_engine_create(id, NULL, NULL)) MAIN_FAIL();
     if (jsbay_engine_with_turn(id, run_edge_turn, (void *)&id) != JSBAY_OK) MAIN_FAIL();
     if (jsbay_engine_with_turn(id, check_microtask_drained_turn, NULL) != JSBAY_OK) MAIN_FAIL();
     if (jsbay_engine_bind_local(id, JSBAY_TEXT("destroyNow"), destroy_in_callback, (void *)&id, NULL, &value, &exception) != JSBAY_OK) MAIN_FAIL();

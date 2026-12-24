@@ -119,13 +119,11 @@ async function main() {
     assert.equal(first.evaluate('local + 2', 'first-result.js'), 22)
     assert.equal(second.evaluate('local + 2', 'second-result.js'), 42)
   } finally { first.close(); second.close() }
-  const handleA = addon.Engine.create()
-  const handleB = addon.Engine.create()
+  const named = addon.Engine.create({ instanceId: 9012 })
   try {
-    assert.equal(typeof handleA.id, 'bigint')
-    assert.notEqual(handleA.id, handleB.id, 'library-allocated handles are unique')
-    assert.equal(handleA.evaluate('40 + 2', 'handle-a.js'), 42)
-  } finally { handleA.close(); handleB.close() }
+    assert.throws(() => addon.Engine.create({ instanceId: 9012 }), 'duplicate ID is rejected')
+    assert.equal(named.evaluate('40 + 2', 'duplicate-survival.js'), 42, 'duplicate failure preserves the old engine')
+  } finally { named.close() }
 
   for (let index = 0; index < 100; index++) {
     const transient = addon.Engine.create()

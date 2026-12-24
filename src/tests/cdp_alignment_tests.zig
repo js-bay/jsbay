@@ -8,7 +8,7 @@ const c_api = @import("../c_api.zig");
 const debugger_mod = @import("../inspector/debugger.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("../runtime/owner_admission.zig");
+const engine_thread = @import("../runtime/engine_thread.zig");
 const host_value = @import("../abi/host_value.zig");
 const inspector = @import("../inspector/root.zig");
 const inspector_state = @import("../inspector/root.zig").state;
@@ -22,7 +22,6 @@ const wire = @import("inspector_tests.zig");
 const Session = struct {
     alloc: std.mem.Allocator,
     id: i32,
-    c_api_handle: u64 = 0,
     handle: *inspector.Handle,
     stream: wire.TestStream,
     reader: wire.FrameReader,
@@ -36,7 +35,7 @@ const Session = struct {
         if (self.stream_open) self.stream.close();
         inspector.stop(self.handle);
         if (self.c_api_owned) {
-            _ = c_api.jsbay_engine_destroy(self.c_api_handle);
+            c_api.jsbay_engine_destroy(self.id);
         } else {
             engine.destroy(self.id);
         }
@@ -131,9 +130,9 @@ fn openSessionWithOptions(alloc: std.mem.Allocator, id: i32, opts: inspector.Sta
 }
 
 fn openCapiSession(alloc: std.mem.Allocator, target_id: []const u8) !Session {
-    const eng = try helpers.createHandle();
-    errdefer _ = c_api.jsbay_engine_destroy(eng);
-    const id = helpers.internalId(eng);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    errdefer c_api.jsbay_engine_destroy(id);
     const handle = try inspector.start(id, .{ .port = 0, .target_id = target_id });
     errdefer inspector.stop(handle);
     const stream = try wire.connect(inspector.boundPort(handle));
@@ -328,14 +327,14 @@ fn waitForOnlySessionId(state: *inspector_state.InspectorState) !u64 {
 }
 
 fn cApiHostileThrowCoercesReason() !bool {
-    const eng = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(eng);
-    const id = helpers.internalId(eng);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const hostile = "throw { toString: function(){ globalThis.__cdpToStringCalled = true; throw new Error('must-not-coerce'); } };";
     const filename = "public-abi-hostile-baseline.js";
     var value: u64 = 0;
     var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(eng, .{ .data = hostile.ptr, .len = hostile.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
+    try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(id, .{ .data = hostile.ptr, .len = hostile.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(exception));
     const check = "globalThis.__cdpToStringCalled === undefined";
     const TurnCheck = struct {
@@ -349,7 +348,7 @@ fn cApiHostileThrowCoercesReason() !bool {
         }
     };
     var tc = TurnCheck{};
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(helpers.handleForInstance(id), TurnCheck.run, &tc));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, TurnCheck.run, &tc));
     return !tc.uncoerced;
 }
 
@@ -907,9 +906,9 @@ test "cdp alignment: Runtime.exceptionThrown reports a public C ABI evaluate exc
     const alloc = testing.allocator;
     // JSC itself coerces a thrown object while producing a native exception. The inspector may not add another coercion; compare the inspector path with an otherwise identical C ABI evaluation without an inspector.
     const baseline_coerced = try cApiHostileThrowCoercesReason();
-    const eng = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(eng);
-    const id = helpers.internalId(eng);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const handle = try inspector.start(id, .{ .port = 0, .target_id = "cdp-alignment-public-abi-exception" });
     defer inspector.stop(handle);
     const stream = try wire.connect(inspector.boundPort(handle));
@@ -928,7 +927,7 @@ test "cdp alignment: Runtime.exceptionThrown reports a public C ABI evaluate exc
     const filename = "public-abi-throw.js";
     var value: u64 = 0;
     var exception: u64 = 0;
-    try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(eng, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
+    try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
     try testing.expect(value == 0 and exception != 0);
     try testing.expect(try pumpFor(&session, from, "Runtime.exceptionThrown", 40));
     const event = session.got.items[from..];
@@ -951,7 +950,7 @@ test "cdp alignment: Runtime.exceptionThrown reports a public C ABI evaluate exc
     value = 0;
     exception = 0;
     const hostile_from = session.got.items.len;
-    try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(eng, .{ .data = hostile.ptr, .len = hostile.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
+    try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(id, .{ .data = hostile.ptr, .len = hostile.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
     try testing.expect(try pumpFor(&session, hostile_from, "Runtime.exceptionThrown", 40));
     const check_at = try send(&session, "Runtime.evaluate", "{\"expression\":\"globalThis.__cdpToStringCalled === undefined\",\"returnByValue\":true}", 64);
     const check = try pumpResponse(&session, check_at, 64);
@@ -1721,7 +1720,7 @@ test "cdp governance: a cached C ABI closure keeps its script identity after a s
         var exception: u64 = 0;
         cache_hit = false;
         try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(
-            helpers.handleForInstance(session.id),
+            session.id,
             .{ .data = source.ptr, .len = source.len },
             .{ .data = filename.ptr, .len = filename.len },
             &options,

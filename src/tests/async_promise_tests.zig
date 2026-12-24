@@ -15,7 +15,7 @@ const kind_bytes: c_int = 1;
 const kind_json: c_int = 2;
 const kind_undefined: c_int = 3;
 
-fn createPromise(id: u64) !struct { request: u64, promise: u64 } {
+fn createPromise(id: i32) !struct { request: u64, promise: u64 } {
     var request: u64 = 0;
     var promise: u64 = 0;
     var exception: u64 = 0;
@@ -24,7 +24,7 @@ fn createPromise(id: u64) !struct { request: u64, promise: u64 } {
     return .{ .request = request, .promise = promise };
 }
 
-fn installPromise(id: u64, promise: u64, name: []const u8) !void {
+fn installPromise(id: i32, promise: u64, name: []const u8) !void {
     const Ctx = struct {
         promise: u64,
         name: []const u8,
@@ -48,7 +48,7 @@ fn installPromise(id: u64, promise: u64, name: []const u8) !void {
     try testing.expectEqual(@as(u64, 0), ctx.exception);
 }
 
-fn newUtf8Value(id: u64, text: []const u8) !u64 {
+fn newUtf8Value(id: i32, text: []const u8) !u64 {
     const Ctx = struct {
         text: []const u8,
         out: u64 = 0,
@@ -69,18 +69,19 @@ fn newUtf8Value(id: u64, text: []const u8) !u64 {
     return ctx.out;
 }
 
-fn advance(id: u64) void {
+fn advance(id: i32) void {
     // Completion is deliberately queued. A host without an attached loop drives the next owner turn explicitly; do not make background completion run JavaScript.
-    _ = c_api.test_only.advance(helpers.internalId(id), 0);
+    _ = c_api.test_only.advance(id, 0);
 }
 
 test "async promise: cross-thread completion queues a string until the owner advances" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     try installPromise(id, created.promise, "asyncValue");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.asyncTrace=[]; asyncValue.then(value=>asyncTrace.push(value));");
+    try helpers.evalOk(id, "globalThis.asyncTrace=[]; asyncValue.then(value=>asyncTrace.push(value));");
 
     const Worker = struct {
         request: u64,
@@ -93,39 +94,40 @@ test "async promise: cross-thread completion queues a string until the owner adv
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
     thread.join();
     try testing.expectEqual(@as(c_int, 0), worker.result.load(.seq_cst));
-    try helpers.expectEvalEquals(helpers.internalId(id), "asyncTrace.join(',')", "");
+    try helpers.expectEvalEquals(id, "asyncTrace.join(',')", "");
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "asyncTrace.join(',')", "done");
+    try helpers.expectEvalEquals(id, "asyncTrace.join(',')", "done");
 }
 
 test "async promise: completion payloads preserve JSON, bytes, undefined, and input validation" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
 
     const json = try createPromise(id);
     defer _ = c_api.jsbay_value_release(json.promise);
     try installPromise(id, json.promise, "asyncJson");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.jsonValue=''; asyncJson.then(value=>jsonValue=value.answer);");
+    try helpers.evalOk(id, "globalThis.jsonValue=''; asyncJson.then(value=>jsonValue=value.answer);");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(json.request, 0, kind_json, .{ .data = "{\"answer\":42}".ptr, .len = 13 }));
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "String(jsonValue)", "42");
+    try helpers.expectEvalEquals(id, "String(jsonValue)", "42");
 
     const bytes = try createPromise(id);
     defer _ = c_api.jsbay_value_release(bytes.promise);
     try installPromise(id, bytes.promise, "asyncBytes");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.byteValue=''; asyncBytes.then(value=>byteValue=[...new Uint8Array(value)].join(','));");
+    try helpers.evalOk(id, "globalThis.byteValue=''; asyncBytes.then(value=>byteValue=[...new Uint8Array(value)].join(','));");
     const binary = [_]u8{ 1, 2, 255 };
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(bytes.request, 0, kind_bytes, .{ .data = &binary, .len = binary.len }));
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "byteValue", "1,2,255");
+    try helpers.expectEvalEquals(id, "byteValue", "1,2,255");
 
     const undef = try createPromise(id);
     defer _ = c_api.jsbay_value_release(undef.promise);
     try installPromise(id, undef.promise, "asyncUndefined");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.undefinedValue=false; asyncUndefined.then(value=>undefinedValue=value===undefined);");
+    try helpers.evalOk(id, "globalThis.undefinedValue=false; asyncUndefined.then(value=>undefinedValue=value===undefined);");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(undef.request, 0, kind_undefined, .{ .data = null, .len = 0 }));
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "String(undefinedValue)", "true");
+    try helpers.expectEvalEquals(id, "String(undefinedValue)", "true");
 
     const invalid = try createPromise(id);
     defer _ = c_api.jsbay_value_release(invalid.promise);
@@ -138,37 +140,39 @@ test "async promise: completion payloads preserve JSON, bytes, undefined, and in
     const malformed_json = try createPromise(id);
     defer _ = c_api.jsbay_value_release(malformed_json.promise);
     try installPromise(id, malformed_json.promise, "asyncMalformedJson");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.malformedJsonRejected=false; asyncMalformedJson.catch(()=>malformedJsonRejected=true);");
+    try helpers.evalOk(id, "globalThis.malformedJsonRejected=false; asyncMalformedJson.catch(()=>malformedJsonRejected=true);");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(malformed_json.request, 0, kind_json, .{ .data = "{".ptr, .len = 1 }));
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "String(malformedJsonRejected)", "true");
+    try helpers.expectEvalEquals(id, "String(malformedJsonRejected)", "true");
 }
 
 test "async promise: duplicate completion cannot change the first result" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     try installPromise(id, created.promise, "asyncOnce");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.onceValue=''; asyncOnce.then(value=>onceValue=value);");
+    try helpers.evalOk(id, "globalThis.onceValue=''; asyncOnce.then(value=>onceValue=value);");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "first".ptr, .len = 5 }));
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "second".ptr, .len = 6 }));
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_async_cancel(created.request));
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "onceValue", "first");
+    try helpers.expectEvalEquals(id, "onceValue", "first");
 }
 
 test "async promise: cancellation rejects once and a nested reaction may destroy the engine" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     const created = try createPromise(id);
     try installPromise(id, created.promise, "asyncCancel");
     _ = c_api.jsbay_value_release(created.promise);
-    try helpers.evalOk(helpers.internalId(id), "globalThis.cancelMessage=''; asyncCancel.catch(error=>{cancelMessage=error.message; return 1;}).then(()=>globalThis.__nestedAsyncClose__());");
+    try helpers.evalOk(id, "globalThis.cancelMessage=''; asyncCancel.catch(error=>{cancelMessage=error.message; return 1;}).then(()=>globalThis.__nestedAsyncClose__());");
     const Close = struct {
-        id: u64,
+        id: i32,
         fn callback(_: u64, raw: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = c_api.jsbay_engine_destroy(self.id);
+            c_api.jsbay_engine_destroy(self.id);
             out_value.* = 0;
             return 0;
         }
@@ -181,13 +185,14 @@ test "async promise: cancellation rejects once and a nested reaction may destroy
     _ = c_api.jsbay_value_release(function);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_cancel(created.request));
     advance(id);
-    try testing.expect(c_api.jsbay_engine_stop_loop(id) != 0);
-    const id_recreated = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id_recreated);
-    try helpers.expectEvalEquals(helpers.internalId(id_recreated), "String(6*7)", "42");
+    try testing.expect(!c_api.jsbay_engine_stop_loop(id));
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(id, "String(6*7)", "42");
 }
 
 test "async promise: completion admission failure leaves a request retryable" {
+    const id = helpers.nextInstanceId();
     var limits = c_api.ResourceLimitsC{
         .struct_size = @sizeOf(c_api.ResourceLimitsC),
         .max_timers = 0,
@@ -196,9 +201,8 @@ test "async promise: completion admission failure leaves a request retryable" {
         .max_pending_bytes = 4,
         .max_pending_tasks = 1,
     };
-    var opts = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .limits = &limits };
-    const id = try helpers.createHandleWithOptions(&opts);
-    defer _ = c_api.jsbay_engine_destroy(id);
+    try testing.expect(c_api.jsbay_engine_create_with_limits(id, null, null, &limits));
+    defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     try testing.expectEqual(@as(c_int, 6), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "oversized".ptr, .len = 8 }));
@@ -207,8 +211,9 @@ test "async promise: completion admission failure leaves a request retryable" {
 }
 
 test "async promise: allocation failure before queue admission leaves a request retryable" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     dispatch.failNextQueueAllocationForTesting();
@@ -246,8 +251,9 @@ test "async promise: delivery allocation failure rejects after the heap limit is
         }
     };
 
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var platform: Platform = .{};
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_attach_loop(id, Platform.schedule, Platform.cancel, &platform));
     const created = try createPromise(id);
@@ -257,16 +263,16 @@ test "async promise: delivery allocation failure rejects after the heap limit is
     var payload: [64 * 1024]u8 = undefined;
     @memset(&payload, 'x');
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = &payload, .len = payload.len }));
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(id, 1));
+    try testing.expect(c_api.jsbay_engine_set_memory_limit(id, 1));
     defer _ = c_api.jsbay_engine_set_memory_limit(id, 0);
     try platform.driveOne();
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(id, 0));
+    try testing.expect(c_api.jsbay_engine_set_memory_limit(id, 0));
 
-    try helpers.evalOk(helpers.internalId(id), "globalThis.asyncOomReason=''; asyncOom.catch(reason=>asyncOomReason=reason instanceof Error ? 'error' : 'not-error');");
-    try helpers.expectEvalEquals(helpers.internalId(id), "asyncOomReason", "error");
+    try helpers.evalOk(id, "globalThis.asyncOomReason=''; asyncOom.catch(reason=>asyncOomReason=reason instanceof Error ? 'error' : 'not-error');");
+    try helpers.expectEvalEquals(id, "asyncOomReason", "error");
     var usage: c_api.ResourceUsageC = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     try testing.expectEqual(@as(usize, 0), usage.pending_calls);
 }
 
@@ -294,42 +300,45 @@ test "async promise: cancellation allocation failure rejects after the heap limi
             task(data);
         }
     };
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var platform: Platform = .{};
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_attach_loop(id, Platform.schedule, Platform.cancel, &platform));
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     try installPromise(id, created.promise, "asyncCancelOom");
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(id, 1));
+    try testing.expect(c_api.jsbay_engine_set_memory_limit(id, 1));
     defer _ = c_api.jsbay_engine_set_memory_limit(id, 0);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_cancel(created.request));
     try platform.driveOne();
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(id, 0));
-    try helpers.evalOk(helpers.internalId(id), "globalThis.asyncCancelOomReason=''; asyncCancelOom.catch(reason=>asyncCancelOomReason=reason instanceof Error ? 'error' : 'not-error');");
-    try helpers.expectEvalEquals(helpers.internalId(id), "asyncCancelOomReason", "error");
+    try testing.expect(c_api.jsbay_engine_set_memory_limit(id, 0));
+    try helpers.evalOk(id, "globalThis.asyncCancelOomReason=''; asyncCancelOom.catch(reason=>asyncCancelOomReason=reason instanceof Error ? 'error' : 'not-error');");
+    try helpers.expectEvalEquals(id, "asyncCancelOomReason", "error");
 }
 
 test "async promise: completion constructor failure rejects with an Error and releases capacity" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     try installPromise(id, created.promise, "asyncConstructorOom");
     api_backend.failNextConstructorForTesting();
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "value".ptr, .len = 5 }));
     advance(id);
-    try helpers.evalOk(helpers.internalId(id), "globalThis.asyncConstructorOomReason=''; asyncConstructorOom.catch(reason=>asyncConstructorOomReason=reason instanceof Error ? 'error' : 'not-error');");
-    try helpers.expectEvalEquals(helpers.internalId(id), "asyncConstructorOomReason", "error");
+    try helpers.evalOk(id, "globalThis.asyncConstructorOomReason=''; asyncConstructorOom.catch(reason=>asyncConstructorOomReason=reason instanceof Error ? 'error' : 'not-error');");
+    try helpers.expectEvalEquals(id, "asyncConstructorOomReason", "error");
     var usage: c_api.ResourceUsageC = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     try testing.expectEqual(@as(usize, 0), usage.pending_calls);
 }
 
 test "async promise: failed admission leaves a concurrent cancellation retryable" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     const Probe = struct {
@@ -352,6 +361,7 @@ test "async promise: failed admission leaves a concurrent cancellation retryable
 }
 
 test "async promise: pending-call capacity is released after settlement" {
+    const id = helpers.nextInstanceId();
     var limits = c_api.ResourceLimitsC{
         .struct_size = @sizeOf(c_api.ResourceLimitsC),
         .max_timers = 0,
@@ -360,14 +370,13 @@ test "async promise: pending-call capacity is released after settlement" {
         .max_pending_bytes = 64,
         .max_pending_tasks = 4,
     };
-    var opts = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .limits = &limits };
-    const id = try helpers.createHandleWithOptions(&opts);
-    defer _ = c_api.jsbay_engine_destroy(id);
+    try testing.expect(c_api.jsbay_engine_create_with_limits(id, null, null, &limits));
+    defer c_api.jsbay_engine_destroy(id);
     const first = try createPromise(id);
     defer _ = c_api.jsbay_value_release(first.promise);
     var usage: c_api.ResourceUsageC = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     try testing.expectEqual(@as(usize, 1), usage.pending_calls);
     var request: u64 = 9;
     var promise: u64 = 9;
@@ -378,7 +387,7 @@ test "async promise: pending-call capacity is released after settlement" {
     advance(id);
     usage = undefined;
     usage.struct_size = @sizeOf(c_api.ResourceUsageC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
     try testing.expectEqual(@as(usize, 0), usage.pending_calls);
     const second = try createPromise(id);
     defer _ = c_api.jsbay_value_release(second.promise);
@@ -387,14 +396,16 @@ test "async promise: pending-call capacity is released after settlement" {
 }
 
 test "async promise: owner settle accepts only a value owned by the same instance" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
-    const other_id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(other_id);
+    const id = helpers.nextInstanceId();
+    const other_id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    try testing.expect(c_api.jsbay_engine_create(other_id, null, null));
+    defer c_api.jsbay_engine_destroy(other_id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     try installPromise(id, created.promise, "asyncOwner");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.ownerValue=''; asyncOwner.then(value=>ownerValue=value);");
+    try helpers.evalOk(id, "globalThis.ownerValue=''; asyncOwner.then(value=>ownerValue=value);");
     var foreign: u64 = 0;
     var exception: u64 = 0;
     const source = "'foreign'";
@@ -404,12 +415,13 @@ test "async promise: owner settle accepts only a value owned by the same instanc
     const local = try newUtf8Value(id, "local");
     defer _ = c_api.jsbay_value_release(local);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_promise_settle(created.request, 0, local));
-    try helpers.expectEvalEquals(helpers.internalId(id), "ownerValue", "local");
+    try helpers.expectEvalEquals(id, "ownerValue", "local");
 }
 
 test "async promise: owner settle rejects a non-owner thread without consuming the request" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const created = try createPromise(id);
     defer _ = c_api.jsbay_value_release(created.promise);
     const value = try newUtf8Value(id, "owner");
@@ -430,15 +442,16 @@ test "async promise: owner settle rejects a non-owner thread without consuming t
 }
 
 test "async promise: direct owner settlement survives a reaction that destroys the engine" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     const created = try createPromise(id);
     try installPromise(id, created.promise, "directSettle");
     _ = c_api.jsbay_value_release(created.promise);
     const Close = struct {
-        id: u64,
+        id: i32,
         fn callback(_: u64, raw: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, _: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = c_api.jsbay_engine_destroy(self.id);
+            c_api.jsbay_engine_destroy(self.id);
             out_value.* = 0;
             return 0;
         }
@@ -449,52 +462,55 @@ test "async promise: direct owner settlement survives a reaction that destroys t
     const name = "directSettleClose";
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, Close.callback, &close, null, &function, &exception));
     _ = c_api.jsbay_value_release(function);
-    try helpers.evalOk(helpers.internalId(id), "directSettle.then(()=>directSettleClose());");
+    try helpers.evalOk(id, "directSettle.then(()=>directSettleClose());");
     const value = try newUtf8Value(id, "value");
     defer _ = c_api.jsbay_value_release(value);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_promise_settle(created.request, 0, value));
-    const id_recreated = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id_recreated);
-    try helpers.expectEvalEquals(helpers.internalId(id_recreated), "String(6*7)", "42");
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(id, "String(6*7)", "42");
 }
 
 test "async promise: JSON rejection preserves the value while string rejection creates an Error" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     const json = try createPromise(id);
     defer _ = c_api.jsbay_value_release(json.promise);
     try installPromise(id, json.promise, "jsonReject");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.jsonRejectKind=''; jsonReject.catch(value=>jsonRejectKind=typeof value+':'+String(value));");
+    try helpers.evalOk(id, "globalThis.jsonRejectKind=''; jsonReject.catch(value=>jsonRejectKind=typeof value+':'+String(value));");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(json.request, 1, kind_json, .{ .data = "42".ptr, .len = 2 }));
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "jsonRejectKind", "number:42");
+    try helpers.expectEvalEquals(id, "jsonRejectKind", "number:42");
 
     const string = try createPromise(id);
     defer _ = c_api.jsbay_value_release(string.promise);
     try installPromise(id, string.promise, "stringReject");
-    try helpers.evalOk(helpers.internalId(id), "globalThis.stringRejectKind=''; stringReject.catch(value=>stringRejectKind=(value instanceof Error)+':'+value.message);");
+    try helpers.evalOk(id, "globalThis.stringRejectKind=''; stringReject.catch(value=>stringRejectKind=(value instanceof Error)+':'+value.message);");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(string.request, 1, kind_string, .{ .data = "failure".ptr, .len = 7 }));
     advance(id);
-    try helpers.expectEvalEquals(helpers.internalId(id), "stringRejectKind", "true:failure");
+    try helpers.expectEvalEquals(id, "stringRejectKind", "true:failure");
 }
 
 test "async promise: destroy makes accepted completion stale and an old request cannot affect a reused id" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     const created = try createPromise(id);
     _ = c_api.jsbay_value_release(created.promise);
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "late".ptr, .len = 4 }));
-    _ = c_api.jsbay_engine_destroy(id);
+    c_api.jsbay_engine_destroy(id);
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "late".ptr, .len = 4 }));
-    const id_recreated = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id_recreated);
-    try helpers.expectEvalEquals(helpers.internalId(id_recreated), "String(6*7)", "42");
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(id, "String(6*7)", "42");
 }
 
 test "async promise: generation cancellation drops queued work without entering the VM" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     var snapshot: c_api.InstanceSnapshotC = undefined;
     snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snapshot));
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &snapshot));
     const created = try createPromise(id);
     try installPromise(id, created.promise, "asyncGeneration");
     _ = c_api.jsbay_value_release(created.promise);
@@ -512,23 +528,24 @@ test "async promise: generation cancellation drops queued work without entering 
     const name = "generationSideEffect";
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, SideEffect.callback, @ptrCast(&calls), null, &function, &exception));
     _ = c_api.jsbay_value_release(function);
-    try helpers.evalOk(helpers.internalId(id), "asyncGeneration.then(()=>generationSideEffect());");
+    try helpers.evalOk(id, "asyncGeneration.then(()=>generationSideEffect());");
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "queued".ptr, .len = 6 }));
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_cancel(id));
+    try testing.expect(c_api.jsbay_engine_cancel(id, snapshot.generation));
     advance(id);
     try testing.expectEqual(@as(usize, 0), calls);
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "late".ptr, .len = 4 }));
-    _ = c_api.jsbay_engine_destroy(id);
-    const id_recreated = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id_recreated);
-    try helpers.expectEvalEquals(helpers.internalId(id_recreated), "String(6*7)", "42");
+    c_api.jsbay_engine_destroy(id);
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(id, "String(6*7)", "42");
 }
 
 test "async promise: shutdown deadline rejects late completion without entering the VM" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     var snapshot: c_api.InstanceSnapshotC = undefined;
     snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snapshot));
+    try testing.expect(c_api.jsbay_engine_snapshot(id, &snapshot));
     const created = try createPromise(id);
     try installPromise(id, created.promise, "shutdownDeadline");
     _ = c_api.jsbay_value_release(created.promise);
@@ -546,12 +563,12 @@ test "async promise: shutdown deadline rejects late completion without entering 
     const name = "shutdownDeadlineSideEffect";
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = name.ptr, .len = name.len }, SideEffect.callback, @ptrCast(&calls), null, &function, &exception));
     _ = c_api.jsbay_value_release(function);
-    try helpers.evalOk(helpers.internalId(id), "shutdownDeadline.then(()=>shutdownDeadlineSideEffect());");
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_begin_shutdown(id, 2));
+    try helpers.evalOk(id, "shutdownDeadline.then(()=>shutdownDeadlineSideEffect());");
+    try testing.expect(c_api.jsbay_engine_begin_shutdown(id, snapshot.generation, 2));
     const wait_until = io.monotonicMilliseconds() + 500;
     var status = c_api.ShutdownStatusC{ .phase = 0, .remaining_ms = 0 };
     while (true) {
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_shutdown_status(id, &status));
+        try testing.expect(c_api.jsbay_engine_shutdown_status(id, snapshot.generation, &status));
         if (status.phase == 4) break;
         if (io.monotonicMilliseconds() >= wait_until) return error.ShutdownDeadlineDidNotExpire;
         io.sleepMs(1);
@@ -559,16 +576,17 @@ test "async promise: shutdown deadline rejects late completion without entering 
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_async_complete(created.request, 0, kind_string, .{ .data = "late".ptr, .len = 4 }));
     advance(id);
     try testing.expectEqual(@as(usize, 0), calls);
-    _ = c_api.jsbay_engine_destroy(id);
-    const id_recreated = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id_recreated);
-    try helpers.expectEvalEquals(helpers.internalId(id_recreated), "String(6*7)", "42");
+    c_api.jsbay_engine_destroy(id);
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(id, "String(6*7)", "42");
 }
 
 test "async promise: concurrent completion and destroy never reaches a recreated instance" {
     var iteration: usize = 0;
     while (iteration < 24) : (iteration += 1) {
-        const id = try helpers.createHandle();
+        const id = helpers.nextInstanceId();
+        try testing.expect(c_api.jsbay_engine_create(id, null, null));
         const created = try createPromise(id);
         _ = c_api.jsbay_value_release(created.promise);
         const Worker = struct {
@@ -580,12 +598,12 @@ test "async promise: concurrent completion and destroy never reaches a recreated
         };
         var worker = Worker{ .request = created.request };
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
-        _ = c_api.jsbay_engine_destroy(id);
+        c_api.jsbay_engine_destroy(id);
         thread.join();
         const outcome = worker.result.load(.seq_cst);
         try testing.expect(outcome == 0 or outcome == 5);
-        const id_recreated = try helpers.createHandle();
-        try helpers.expectEvalEquals(helpers.internalId(id_recreated), "String(6*7)", "42");
-        _ = c_api.jsbay_engine_destroy(id_recreated);
+        try testing.expect(c_api.jsbay_engine_create(id, null, null));
+        try helpers.expectEvalEquals(id, "String(6*7)", "42");
+        c_api.jsbay_engine_destroy(id);
     }
 }

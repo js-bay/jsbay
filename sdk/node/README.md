@@ -46,7 +46,7 @@ main().catch(console.error)
 
 | Call | Behavior |
 | --- | --- |
-| `Engine.create({ mode?, limits?, onLog?, onEvent? })` | Creates an engine with a library-allocated `bigint` handle; `mode: 'synchronous'` skips attaching the libuv event loop (timers and async host callbacks are not driven) |
+| `Engine.create({ instanceId? })` | Creates an engine and attaches its owner loop; omitted IDs are allocated automatically |
 | `Engine.create({ limits, onLog, onEvent })` | Sets all five resource caps and optionally forwards logs and telemetry events to the owner thread |
 | `engine.evaluate(source, filename?)` | Returns a copied synchronous result; throws for a Promise result |
 | `engine.evaluateAsync(source, filename?)` | Returns a Node.js Promise for a copied result or guest thenable settlement |
@@ -71,7 +71,7 @@ main().catch(console.error)
 | `Engine.globalResourceUsage()` / `Engine.listEngines()` | Reads process-wide resource reservations or lists live instance IDs |
 | `Engine.capabilities()` | Reports backend identity and supported optional features |
 
-Engine handles are allocated by the library as opaque `bigint` values (`engine.id`). Setting `mode: 'synchronous'` skips attaching the libuv event loop so timers and async host callbacks are not driven, while synchronous `evaluate`, `bind`, `withTurn`, and control APIs remain available. Resource limit options require all five non-negative integer fields: `maxTimers`, `maxTsfnHandles`, `maxPendingCalls`, `maxPendingBytes`, and `maxPendingTasks`. `Engine` is a factory object, not a constructor. `JsBayError` is a TypeScript interface, not an exported Error class; native status errors may carry a numeric `status`. A guest can throw or reject with a primitive value, so callers must not assume every failure is an Error. Optional backend features are reported by `Engine.capabilities()`; `sourceDebugger` reports debugger hooks, while `inspectorStart()` confirms that the build includes a listener transport and can bind the requested port. Other unsupported operations throw an error with status `JSBAY_UNSUPPORTED`.
+An explicit `instanceId` must be a positive int32 and unique across live engines in the process. Duplicate IDs fail without closing the existing engine. Resource limit options require all five non-negative integer fields: `maxTimers`, `maxTsfnHandles`, `maxPendingCalls`, `maxPendingBytes`, and `maxPendingTasks`. `Engine` is a factory object, not a constructor. `JsBayError` is a TypeScript interface, not an exported Error class; native status errors may carry a numeric `status`. A guest can throw or reject with a primitive value, so callers must not assume every failure is an Error. Optional backend features are reported by `Engine.capabilities()`; `sourceDebugger` reports debugger hooks, while `inspectorStart()` confirms that the build includes a listener transport and can bind the requested port. Other unsupported operations throw an error with status `JSBAY_UNSUPPORTED`.
 
 ## JSC on macOS arm64
 

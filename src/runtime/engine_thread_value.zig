@@ -1,5 +1,4 @@
 const std = @import("std");
-const process_allocator = @import("process_allocator.zig");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const api_backend = @import("../abi/api_backend.zig");
@@ -30,7 +29,7 @@ fn serializeThreadValue(ctx: ActiveEngine.Context, value: ActiveEngine.Value) ap
         true;
     if (!entered) return .out_of_memory;
     defer if (comptime backend.isQuickJsApiBackend(backend.active_backend)) backend.ActiveEngineModule.lifecycle.leaveJs(ctx);
-    return api_backend.toUtf8(process_allocator.allocator, ctx, value);
+    return api_backend.toUtf8(std.heap.c_allocator, ctx, value);
 }
 
 pub fn adoptTypedValue(ctx: ActiveEngine.Context, value: ActiveEngine.Value, status: c_int) Adopted {
@@ -57,7 +56,7 @@ pub fn adoptTypedValue(ctx: ActiveEngine.Context, value: ActiveEngine.Value, sta
         .out_of_memory => return .{ .status = status_out_of_memory, .result = null, .err = null },
         .invalid_argument => {},
     }
-    const fallback = process_allocator.allocator.dupe(u8, "Unable to serialize JavaScript result") catch
+    const fallback = std.heap.c_allocator.dupe(u8, "Unable to serialize JavaScript result") catch
         return .{ .status = status_out_of_memory, .result = null, .err = null };
     return .{ .status = status_exception, .result = null, .err = fallback };
 }
@@ -75,8 +74,8 @@ pub fn adoptEval(res: types.EvalResult) Adopted {
         const owned: ?[]u8 = if (res.err_is_heap)
             @constCast(err_slice)
         else
-            process_allocator.allocator.dupe(u8, err_slice) catch null;
-        if (res.result) |result_slice| process_allocator.allocator.free(@constCast(result_slice));
+            std.heap.c_allocator.dupe(u8, err_slice) catch null;
+        if (res.result) |result_slice| std.heap.c_allocator.free(@constCast(result_slice));
         return .{ .status = status_exception, .result = null, .err = owned };
     }
     if (res.result) |result_slice| {
@@ -98,13 +97,13 @@ pub fn writeEval(
     if (adopted.status == status_exception) {
         if (adopted.err) |text| {
             out_error.* = host_value.dupeCString(text);
-            process_allocator.allocator.free(text);
+            std.heap.c_allocator.free(text);
         }
         return status_exception;
     }
     if (adopted.result) |text| {
         out_result.* = host_value.dupeCString(text);
-        process_allocator.allocator.free(text);
+        std.heap.c_allocator.free(text);
     }
     return status_ok;
 }

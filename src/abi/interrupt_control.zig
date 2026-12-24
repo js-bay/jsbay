@@ -2,23 +2,28 @@ const runtime_control = @import("../runtime/runtime_control.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const native_sync = @import("js_event_loop").native_sync;
 const engine_events = @import("../runtime/engine_events.zig");
-const engine_handle = @import("engine_handle.zig");
 
-const OK: c_int = 0;
-const INSTANCE_NOT_FOUND: c_int = 4;
-const UNSUPPORTED: c_int = 7;
-
-/// Thread-safe control-plane interrupt request. Refuses stale handles and pins the instance until recorded.
-pub export fn jsbay_engine_request_interrupt(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return INSTANCE_NOT_FOUND;
-    const lease = instance_map.beginControlPlane(decoded.id) orelse return INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return INSTANCE_NOT_FOUND;
-    const accepted = runtime_control.requestInterrupt(decoded.id);
-    if (!accepted) {
-        return if (lease.inst.execution_policy == .cooperative) UNSUPPORTED else INSTANCE_NOT_FOUND;
+/// Thread-safe control-plane request. The engine owner observes the flag from its backend interrupt handler and turns the running evaluation into an exception; this function never waits for the JavaScript thread.
+pub export fn jsbay_engine_request_interrupt(instance_id: c_int) bool {
+    const id: i32 = @intCast(instance_id);
+    const accepted = runtime_control.requestInterrupt(id);
+    if (accepted) {
+        native_sync.cancelForInstance(id);
+        engine_events.fireInterrupted(id, 0, "interrupt requested");
     }
-    native_sync.cancelForInstance(decoded.id);
-    engine_events.fireInterrupted(decoded.id, 0, "interrupt requested");
-    return OK;
+    return accepted;
+}
+
+/// Request a recoverable interrupt only for the specified live instance generation.
+pub export fn jsbay_engine_request_interrupt_for_generation(instance_id: c_int, generation: u64) bool {
+    const id: i32 = @intCast(instance_id);
+    const lease = instance_map.beginControlPlane(id) orelse return false;
+    defer lease.end();
+    if (generation == 0 or lease.inst.generation != generation) return false;
+    const accepted = runtime_control.requestInterrupt(id);
+    if (accepted) {
+        native_sync.cancelForInstance(id);
+        engine_events.fireInterrupted(id, 0, "interrupt requested");
+    }
+    return accepted;
 }

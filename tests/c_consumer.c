@@ -5,7 +5,7 @@
 
 #define TEXT(value) ((jsbay_utf8_t){(const uint8_t *)(value), sizeof(value) - 1})
 
-static int expect_short_options_rejected(jsbay_engine_t instance_id) {
+static int expect_short_options_rejected(int instance_id) {
     union {
         jsbay_engine_evaluate_options_t aligned;
         unsigned char bytes[sizeof(jsbay_engine_evaluate_options_t)];
@@ -25,7 +25,7 @@ static int expect_short_options_rejected(jsbay_engine_t instance_id) {
 }
 
 struct oom_ctx {
-    jsbay_engine_t instance_id;
+    int instance_id;
     int failed;
 };
 
@@ -85,7 +85,7 @@ static jsbay_status_t check_oom_in_turn(jsbay_scope_t scope, void *user_data) {
         break;
     }
     if (jsbay_scope_rewind(scope, mark) != JSBAY_OK || !saw_oom) goto fail;
-    if (jsbay_engine_set_memory_limit(ctx->instance_id, 0) != JSBAY_OK) goto fail;
+    if (!jsbay_engine_set_memory_limit(ctx->instance_id, 0)) goto fail;
     if (jsbay_local_evaluate(scope, (jsbay_utf8_t){(const uint8_t *)source, sizeof(source) - 1},
                              TEXT("after-constructor-oom.js"), NULL, &value, &exception) != JSBAY_OK ||
         value == 0 || exception != 0) goto fail;
@@ -96,9 +96,9 @@ fail:
     return JSBAY_OK;
 }
 
-static int expect_constructor_oom_clears_outputs(jsbay_engine_t instance_id) {
+static int expect_constructor_oom_clears_outputs(int instance_id) {
     struct oom_ctx ctx = { instance_id, 1 };
-    if (jsbay_engine_set_memory_limit(instance_id, 1) != JSBAY_OK) return 0; /* JSC has no public heap cap. */
+    if (!jsbay_engine_set_memory_limit(instance_id, 1)) return 0; /* JSC has no public heap cap. */
     if (jsbay_engine_with_turn(instance_id, check_oom_in_turn, &ctx) != JSBAY_OK) return 1;
     return ctx.failed;
 }
@@ -117,11 +117,11 @@ static jsbay_status_t eval_answer_in_turn(jsbay_scope_t scope, void *user_data) 
 }
 
 int main(void) {
-    jsbay_engine_t instance_id = JSBAY_ENGINE_INVALID;
+    const int instance_id = 1;
     struct eval_num_ctx eval_ctx = { 0, 0 };
     int result = 1;
 
-    if (jsbay_engine_create(NULL, &instance_id) != JSBAY_OK) return result;
+    if (!jsbay_engine_create(instance_id, NULL, NULL)) return result;
     if (expect_short_options_rejected(instance_id) != 0) goto done;
     if (expect_constructor_oom_clears_outputs(instance_id) != 0) goto done;
     if (jsbay_engine_with_turn(instance_id, eval_answer_in_turn, &eval_ctx) != JSBAY_OK ||

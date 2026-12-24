@@ -377,8 +377,22 @@ static bool enqueueOutbound(JsbayHermesInspector *inspector, uint64_t session_id
         const size_t max_msg = inspector->max_outbound_message_bytes;
         const size_t max_backlog = inspector->max_outbound_backlog_bytes;
         if (json.size() > max_msg) {
-            // A reply larger than the transport budget closes the session instead of substituting an error reply, matching the V8 native inspector contract.
-            close_session = true;
+            if (!response_id) {
+                close_session = true;
+            } else {
+                char fallback[128];
+                const int len = snprintf(fallback, sizeof(fallback),
+                    "{\"id\":%lld,\"error\":{\"code\":-32000,\"message\":\"Message is too large\"}}",
+                    *response_id);
+                if (len <= 0 || static_cast<size_t>(len) >= sizeof(fallback) ||
+                    static_cast<size_t>(len) > max_msg) {
+                    close_session = true;
+                } else {
+                    std::string bounded_fallback(fallback, static_cast<size_t>(len));
+                    json.swap(bounded_fallback);
+                    is_fallback = true;
+                }
+            }
         }
         if (!close_session) {
             auto &state = inspector->outbound_sessions[session_id];

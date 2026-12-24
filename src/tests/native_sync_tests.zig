@@ -10,7 +10,7 @@ const io = @import("../platform/io.zig");
 const native_sync = @import("js_event_loop").native_sync;
 
 const DestroyReuseSyncProbe = struct {
-    id: u64,
+    id: i32,
     admission_closed: std.atomic.Value(bool) = .init(false),
     resume_destroy: std.atomic.Value(bool) = .init(false),
     replacement_done: std.atomic.Value(bool) = .init(false),
@@ -19,21 +19,20 @@ const DestroyReuseSyncProbe = struct {
 
     fn pauseAfterAdmissionClosed(instance_id: i32, raw: ?*anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
-        std.debug.assert(instance_id == helpers.internalId(self.id));
+        std.debug.assert(instance_id == self.id);
         self.admission_closed.store(true, .seq_cst);
         while (!self.resume_destroy.load(.seq_cst)) std.Thread.yield() catch {};
     }
 
     fn destroyOld(instance_id: i32) void {
-        _ = c_api.jsbay_engine_destroy(helpers.handleForInstance(instance_id));
+        c_api.jsbay_engine_destroy(instance_id);
     }
 
     fn replaceAndStartRequest(self: *@This()) void {
-        const int_id = helpers.internalId(self.id);
-        engine.destroy(int_id);
-        const created = engine.create(int_id, .{});
+        engine.destroy(self.id);
+        const created = engine.create(self.id, .{});
         self.replacement_created.store(created, .seq_cst);
-        if (created) self.request = native_sync.start(int_id);
+        if (created) self.request = native_sync.start(self.id);
         self.replacement_done.store(true, .seq_cst);
     }
 };
@@ -52,7 +51,7 @@ const kind_bytes: c_int = 1;
 const kind_json: c_int = 2;
 
 const Probe = struct {
-    id: u64,
+    id: i32,
     mode: enum { inline_ok, background_ok, exception, never, interrupt, shorten_deadline, late_inline, close_late, race } = .inline_ok,
     request_id: std.atomic.Value(u64) = .init(0),
     completion_status: std.atomic.Value(c_int) = .init(-1),
@@ -73,7 +72,7 @@ fn interruptLater(probe: *Probe) void {
     _ = c_api.jsbay_engine_request_interrupt(probe.id);
 }
 
-fn start(instance_id: u64, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
+fn start(instance_id: i32, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
     const probe: *Probe = @ptrCast(@alignCast(data orelse return));
     probe.request_id.store(request_id, .seq_cst);
     switch (probe.mode) {
@@ -93,7 +92,7 @@ fn start(instance_id: u64, data: ?*anyopaque, request_id: u64, _: u64, _: usize,
         },
         .close_late => {
             probe.thread = std.Thread.spawn(.{}, completeLater, .{probe}) catch unreachable;
-            _ = c_api.jsbay_engine_destroy(instance_id);
+            c_api.jsbay_engine_destroy(instance_id);
         },
         .race => {
             probe.thread = std.Thread.spawn(.{}, completeLater, .{probe}) catch unreachable;
@@ -103,18 +102,18 @@ fn start(instance_id: u64, data: ?*anyopaque, request_id: u64, _: u64, _: usize,
 }
 
 const ShutdownCancelProbe = struct {
-    id: u64,
-
+    id: i32,
+    generation: u64,
     start_calls: usize = 0,
     cancel_calls: usize = 0,
 
     fn cancel(context: ?*anyopaque) void {
         const self: *ShutdownCancelProbe = @ptrCast(@alignCast(context orelse unreachable));
         self.cancel_calls += 1;
-        testing.expect(c_api.jsbay_engine_cancel(self.id) == 0) catch unreachable;
+        testing.expect(c_api.jsbay_engine_cancel(self.id, self.generation)) catch unreachable;
     }
 
-    fn start(_: u64, context: ?*anyopaque, _: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
+    fn start(_: i32, context: ?*anyopaque, _: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
         const self: *ShutdownCancelProbe = @ptrCast(@alignCast(context orelse unreachable));
         self.start_calls += 1;
     }
@@ -122,12 +121,13 @@ const ShutdownCancelProbe = struct {
 
 test "native sync: shutdown cancellation before or after registration skips host start" {
     inline for ([_]enum { before, after }{ .before, .after }) |phase| {
-        const id = try helpers.createHandle();
-        defer _ = c_api.jsbay_engine_destroy(id);
+        const id = helpers.nextInstanceId();
+        try testing.expect(c_api.jsbay_engine_create(id, null, null));
+        defer c_api.jsbay_engine_destroy(id);
         var snapshot: c_api.InstanceSnapshotC = undefined;
         snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snapshot));
-        var probe = ShutdownCancelProbe{ .id = id };
+        try testing.expect(c_api.jsbay_engine_snapshot(id, &snapshot));
+        var probe = ShutdownCancelProbe{ .id = id, .generation = snapshot.generation };
         var function: u64 = 0;
         var exception: u64 = 0;
         try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_sync(id, .{ .data = "syncShutdownCancel".ptr, .len = 18 }, ShutdownCancelProbe.start, @ptrCast(&probe), null, 500, &function, &exception));
@@ -142,7 +142,8 @@ test "native sync: shutdown cancellation before or after registration skips host
 }
 
 test "native sync: close inside start rejects late completion and old IDs cannot affect recreated engine" {
-    const id = try helpers.createHandle();
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     var probe = Probe{ .id = id, .mode = .close_late };
     var function: u64 = 0;
     var exception: u64 = 0;
@@ -155,19 +156,19 @@ test "native sync: close inside start rejects late completion and old IDs cannot
     try testing.expectEqual(@as(c_int, 5), probe.completion_status.load(.seq_cst));
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_sync_complete(old_request, 0, kind_string, .{ .data = "41".ptr, .len = 2 }));
 
-    const id2 = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id2);
-    probe = .{ .id = id2, .mode = .inline_ok };
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_sync(id2, .{ .data = "syncNew".ptr, .len = 7 }, &start, &probe, null, 80, &function, &exception));
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    probe = .{ .id = id, .mode = .inline_ok };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_sync(id, .{ .data = "syncNew".ptr, .len = 7 }, &start, &probe, null, 80, &function, &exception));
     defer _ = c_api.jsbay_value_release(function);
-    try testing.expectEqual(@as(f64, 42), try evalNumber(id2, "Number(syncNew())+1"));
+    try testing.expectEqual(@as(f64, 42), try evalNumber(id, "Number(syncNew())+1"));
 }
 
 test "native sync: old destroy does not cancel a request from a reused instance id" {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     const active_before = native_sync.test_only.activeRequestCount();
-    var probe = DestroyReuseSyncProbe{ .id = helpers.handleForInstance(id) };
+    var probe = DestroyReuseSyncProbe{ .id = id };
     c_api.test_only.setDestroyAdmissionHook(DestroyReuseSyncProbe.pauseAfterAdmissionClosed, @ptrCast(&probe));
     var destroy_thread: ?std.Thread = null;
     var replacement_thread: ?std.Thread = null;
@@ -212,8 +213,9 @@ test "native sync: old destroy does not cancel a request from a reused instance 
 }
 
 test "native sync: completion cancel and finish races keep the engine usable" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var probe = Probe{ .id = id, .mode = .race };
     var function: u64 = 0;
     var exception: u64 = 0;
@@ -234,12 +236,12 @@ test "native sync: completion cancel and finish races keep the engine usable" {
         if (probe.thread2) |thread| thread.join();
         const completion = probe.completion_status.load(.seq_cst);
         try testing.expect(completion == 0 or completion == 5);
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
+        try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
     }
     try testing.expectEqual(@as(f64, 42), try evalNumber(id, "6*7"));
 }
 
-fn evalNumber(id: u64, source: []const u8) !f64 {
+fn evalNumber(id: i32, source: []const u8) !f64 {
     const Ctx = struct {
         source: []const u8,
         number: f64 = 0,
@@ -256,7 +258,7 @@ fn evalNumber(id: u64, source: []const u8) !f64 {
     return ctx.number;
 }
 
-fn evalException(id: u64, source: []const u8) !void {
+fn evalException(id: i32, source: []const u8) !void {
     var value: u64 = 0;
     var exception: u64 = 0;
     try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception));
@@ -265,8 +267,9 @@ fn evalException(id: u64, source: []const u8) !void {
 }
 
 test "native sync: inline, background, exception and timeout preserve owner results" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var probe = Probe{ .id = id };
     var function: u64 = 0;
     var exception: u64 = 0;
@@ -291,8 +294,9 @@ test "native sync: inline, background, exception and timeout preserve owner resu
 }
 
 test "native sync: cross-thread interrupt wakes wait and recovery works" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var probe = Probe{ .id = id, .mode = .interrupt };
     var function: u64 = 0;
     var exception: u64 = 0;
@@ -300,15 +304,16 @@ test "native sync: cross-thread interrupt wakes wait and recovery works" {
     defer _ = c_api.jsbay_value_release(function);
     try evalException(id, "syncInterrupt()");
     if (probe.thread) |thread| thread.join();
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
+    try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
     try testing.expectEqual(@as(f64, 42), try evalNumber(id, "6*7"));
 }
 
 test "native sync: start-set execution deadline and completion after deadline cannot win" {
     // Windows CI currently loses the post-deadline recovery evaluate (returns 0).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var probe = Probe{ .id = id, .mode = .shorten_deadline };
     var function: u64 = 0;
     var exception: u64 = 0;
@@ -319,8 +324,8 @@ test "native sync: start-set execution deadline and completion after deadline ca
     // Bound is generous: CI hosts can schedule far past the 5ms execution limit; the
     // exception + recovery asserts below are the real deadline/completion contract.
     try testing.expect(io.monotonicMilliseconds() - before < 500);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 0));
+    try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
+    try testing.expect(c_api.jsbay_engine_set_execution_time_limit(id, 0));
     try testing.expectEqual(@as(f64, 42), try evalNumber(id, "6*7"));
 
     probe.mode = .late_inline;
@@ -334,7 +339,7 @@ const PayloadProbe = struct {
     completion_status: std.atomic.Value(c_int) = .init(-1),
 };
 
-fn payloadStart(_: u64, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
+fn payloadStart(_: i32, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
     const probe: *PayloadProbe = @ptrCast(@alignCast(data orelse return));
     probe.request_id.store(request_id, .seq_cst);
     const binary = [_]u8{ 1, 2, 3, 0xff };
@@ -349,8 +354,9 @@ fn payloadStart(_: u64, data: ?*anyopaque, request_id: u64, _: u64, _: usize, _:
 }
 
 test "native sync: UTF8_STRING BYTES and explicit JSON payload OK exception and stale" {
-    const id = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(id);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var probe = PayloadProbe{};
     var function: u64 = 0;
     var exception: u64 = 0;

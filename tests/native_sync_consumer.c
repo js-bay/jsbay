@@ -19,16 +19,16 @@ static void *complete(void *data) {
   if (jsbay_sync_complete(state->request, JSBAY_OK, JSBAY_SYNC_PAYLOAD_UTF8_STRING, TEXT("41")) != JSBAY_OK) return (void *)1;
   return NULL;
 }
-static void start(jsbay_engine_t id, void *data, uint64_t request, jsbay_value_t receiver, size_t argc, const jsbay_value_t *args) {
+static void start(int id, void *data, uint64_t request, jsbay_value_t receiver, size_t argc, const jsbay_value_t *args) {
   (void)id; (void)receiver; (void)argc; (void)args;
   struct state *state = (struct state *)data; state->request = request;
   (void)pthread_create(&state->thread, NULL, complete, state);
 }
-static void start_short_deadline(jsbay_engine_t id, void *data, uint64_t request, jsbay_value_t receiver, size_t argc, const jsbay_value_t *args) {
+static void start_short_deadline(int id, void *data, uint64_t request, jsbay_value_t receiver, size_t argc, const jsbay_value_t *args) {
   (void)request; (void)receiver; (void)argc; (void)args;
   struct state *state = (struct state *)data;
   state->deadline_start_ms = now_ms();
-  state->deadline_armed = jsbay_engine_set_execution_time_limit(id, 5) == JSBAY_OK;
+  state->deadline_armed = jsbay_engine_set_execution_time_limit(id, 5);
 }
 static long long now_ms(void) {
   struct timespec t;
@@ -53,12 +53,12 @@ static jsbay_status_t eval_sync_in_turn(jsbay_scope_t scope, void *user_data) {
 }
 
 int main(void) {
-  jsbay_engine_t id = JSBAY_ENGINE_INVALID;
+  const int id = 8841;
   struct state state;
   jsbay_value_t fn = 0, value = 0, exception = 0;
   struct sync_eval_ctx eval_ctx;
   memset(&state, 0, sizeof(state));
-  CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
+  CHECK(jsbay_engine_create(id, NULL, NULL));
   CHECK(jsbay_engine_bind_sync(id, TEXT("nativeSync"), start, &state, NULL, 100, &fn, &exception) == JSBAY_OK);
   CHECK(jsbay_value_release(fn) == JSBAY_OK);
   static const char sync_src[] = "const jsbayHost={invoke:nativeSync}; const x=jsbayHost.invoke(); Number(x)+1";
@@ -76,8 +76,8 @@ int main(void) {
   if (deadline_elapsed_ms >= 500) fprintf(stderr, "native_sync_deadline_elapsed_ms=%lld\n", deadline_elapsed_ms);
   CHECK(deadline_elapsed_ms < 500);
   CHECK(jsbay_value_release(exception) == JSBAY_OK);
-  CHECK(jsbay_engine_clear_interrupt(id) == JSBAY_OK);
-  CHECK(jsbay_engine_set_execution_time_limit(id, 0) == JSBAY_OK);
+  CHECK(jsbay_engine_clear_interrupt(id));
+  CHECK(jsbay_engine_set_execution_time_limit(id, 0));
   eval_ctx = (struct sync_eval_ctx){"6*7", 3, 0, 0};
   CHECK(jsbay_engine_with_turn(id, eval_sync_in_turn, &eval_ctx) == JSBAY_OK && eval_ctx.ok && eval_ctx.number == 42);
   jsbay_engine_destroy(id);

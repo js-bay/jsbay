@@ -38,7 +38,7 @@
 #define TEXT(value) ((jsbay_utf8_t){(const uint8_t *)(value), sizeof(value) - 1})
 
 typedef struct {
-    jsbay_engine_t engine;
+    int instance_id;
     uint16_t port_request;
     uint16_t port_bound;
     bool self_test;
@@ -52,7 +52,7 @@ typedef struct {
     bool failed_before_loop;
 } owner_ctx_t;
 
-static void log_handler(jsbay_engine_t engine, jsbay_log_level_t level, const char *message, void *user_data) {
+static void log_handler(int instance_id, jsbay_log_level_t level, const char *message, void *user_data) {
     (void)user_data;
     const char *tag = "log";
     switch (level) {
@@ -61,7 +61,7 @@ static void log_handler(jsbay_engine_t engine, jsbay_log_level_t level, const ch
         case JSBAY_LOG_WARN: tag = "warn"; break;
         case JSBAY_LOG_ERROR: tag = "error"; break;
     }
-    fprintf(stderr, "[js %llu %s] %s\n", (unsigned long long)engine, tag, message ? message : "");
+    fprintf(stderr, "[js %d %s] %s\n", instance_id, tag, message ? message : "");
 }
 
 static void signal_ready(owner_ctx_t *ctx, bool failed_before_loop) {
@@ -78,11 +78,11 @@ static void wait_ready(owner_ctx_t *ctx) {
     pthread_mutex_unlock(&ctx->mu);
 }
 
-static bool prime_heartbeat(jsbay_engine_t engine) {
+static bool prime_heartbeat(int instance_id) {
     jsbay_value_t value = 0;
     jsbay_value_t exception = 0;
     const jsbay_status_t status = jsbay_engine_evaluate(
-        engine,
+        instance_id,
         TEXT("setInterval(() => { console.log('heartbeat ' + Date.now()); }, 1000);"),
         TEXT("examples/debug_owner_embed.c"),
         NULL,
@@ -96,35 +96,27 @@ static bool prime_heartbeat(jsbay_engine_t engine) {
 static void *owner_main(void *arg) {
     owner_ctx_t *ctx = arg;
 
-    jsbay_engine_options_t opts = {
-        .struct_size = sizeof(opts),
-        .log_handler = ctx->self_test ? NULL : log_handler,
-        .log_user_data = NULL,
-        .limits = NULL,
-        .max_heap_size = 0,
-        .execution_policy = JSBAY_EXECUTION_INTERRUPTIBLE,
-    };
-    ctx->create_ok = jsbay_engine_create(&opts, &ctx->engine) == JSBAY_OK;
+    ctx->create_ok = jsbay_engine_create(ctx->instance_id, ctx->self_test ? NULL : log_handler, NULL);
     if (!ctx->create_ok) {
         signal_ready(ctx, true);
         return NULL;
     }
 
-    ctx->inspector_ok = jsbay_engine_inspector_start(ctx->engine, ctx->port_request, &ctx->port_bound) == JSBAY_OK;
+    ctx->inspector_ok = jsbay_engine_inspector_start(ctx->instance_id, ctx->port_request, &ctx->port_bound);
     if (!ctx->inspector_ok) {
-        jsbay_engine_destroy(ctx->engine);
+        jsbay_engine_destroy(ctx->instance_id);
         signal_ready(ctx, true);
         return NULL;
     }
 
-    ctx->primed = prime_heartbeat(ctx->engine);
+    ctx->primed = prime_heartbeat(ctx->instance_id);
     signal_ready(ctx, false);
 
     /* Blocks until jsbay_engine_stop_loop from another thread (or a prior stop). */
-    ctx->loop_status = jsbay_engine_run_loop(ctx->engine);
+    ctx->loop_status = jsbay_engine_run_loop(ctx->instance_id);
 
-    jsbay_engine_inspector_stop(ctx->engine);
-    jsbay_engine_destroy(ctx->engine);
+    jsbay_engine_inspector_stop(ctx->instance_id);
+    jsbay_engine_destroy(ctx->instance_id);
     return NULL;
 }
 
@@ -141,6 +133,7 @@ static void usage(const char *argv0) {
 int main(int argc, char **argv) {
     owner_ctx_t ctx;
     memset(&ctx, 0, sizeof ctx);
+    ctx.instance_id = 9042;
     ctx.port_request = 9229;
     bool port_set = false;
     ctx.loop_status = JSBAY_LOOP_FAILED;
@@ -202,7 +195,7 @@ int main(int argc, char **argv) {
         /* Brief settle so listeners can bind; no CDP required for smoke. */
         const struct timespec settle = {.tv_sec = 0, .tv_nsec = 150L * 1000L * 1000L};
         (void)nanosleep(&settle, NULL);
-        if (jsbay_engine_stop_loop(ctx.engine) != JSBAY_OK) {
+        if (!jsbay_engine_stop_loop(ctx.instance_id)) {
             fprintf(stderr, "stop_loop failed\n");
             pthread_join(owner, NULL);
             pthread_mutex_destroy(&ctx.mu);
@@ -214,7 +207,7 @@ int main(int argc, char **argv) {
         if (!fgets(line, sizeof line, stdin)) {
             /* EOF: still stop cleanly. */
         }
-        if (jsbay_engine_stop_loop(ctx.engine) != JSBAY_OK) {
+        if (!jsbay_engine_stop_loop(ctx.instance_id)) {
             fprintf(stderr, "stop_loop failed\n");
             pthread_join(owner, NULL);
             pthread_mutex_destroy(&ctx.mu);

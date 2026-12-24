@@ -154,8 +154,8 @@ fun runKotlinConsumer() {
         }
     }
     val mainInstanceId = 7102
-    Engine().use { engine ->
-        Engine().use { extra -> check(extra.id != engine.id) { "Kotlin handles must be unique" } }
+    Engine(mainInstanceId).use { engine ->
+        rejected(Status.INVALID_ARGUMENT, "Kotlin duplicate Engine id status") { Engine(mainInstanceId) }
         engine
             .evaluate(
                 "40+2",
@@ -478,7 +478,7 @@ fun runKotlinConsumer() {
         engine.evaluate("1n", "kotlin-bigint-kind.js").use {
             check(it.kind() == ValueKind.BIGINT) { "Kotlin bigint kind" }
         }
-        Engine().use { other ->
+        Engine(7105).use { other ->
             other.number(1.0).use { foreign ->
                 engine.objectValue().use { target ->
                     rejected(Status.STALE_VALUE, "Kotlin cross-engine reject") { target.set("foreign", foreign) }
@@ -504,11 +504,11 @@ fun runKotlinConsumer() {
             engine.evaluate("40+2\u0000@".toByteArray(Charsets.UTF_8))
         }
 
-        val dead = Engine()
+        val dead = Engine(7106)
         val stale = dead.number(9.0)
         dead.close()
         rejected(Status.STALE_VALUE, "Kotlin destroyed Value expires") { stale.number() }
-        val callEngine = Engine()
+        val callEngine = Engine(7108)
         val deadFunction = callEngine.evaluate("(()=>42)", "kotlin-dead-call.js")
         val deadReceiver = callEngine.objectValue()
         callEngine.close()
@@ -519,7 +519,7 @@ fun runKotlinConsumer() {
         val doubleClose = engine.number(1.0)
         doubleClose.close()
         doubleClose.close()
-        val closedEngine = Engine()
+        val closedEngine = Engine(7107)
         closedEngine.close()
         rejected(Status.INSTANCE_NOT_FOUND, "Kotlin closed Engine status") { closedEngine.number(1.0) }
         engine
@@ -677,7 +677,7 @@ fun runKotlinConsumer() {
         }
     }
     var closeLate: SyncCompletion? = null
-    Engine().use { engine ->
+    Engine(7103).use { engine ->
         engine.bindSync("closeWakeTimeout", 20) { call -> closeLate = call.completion }.use {
             try {
                 engine.evaluate("closeWakeTimeout()", "close-wake-timeout.js")
@@ -691,9 +691,9 @@ fun runKotlinConsumer() {
     }
     check(closeLate!!.tryResolveString("1") == Status.STALE_VALUE) { "Kotlin close rejects late completion" }
     runKotlinSubmissionOperations()
-    val closed = Engine()
+    val closed = Engine(mainInstanceId)
     closed.close()
-    Engine().use { replacement ->
+    Engine(mainInstanceId).use { replacement ->
         replacement.evaluate("40+2", "kotlin-reused-id.js").use { result ->
             check(!closed.requestInterrupt()) { "Kotlin closed Engine requestInterrupt rejects reused id" }
             check(result.number() == 42.0) { "Kotlin replacement Engine remains runnable" }
@@ -702,7 +702,7 @@ fun runKotlinConsumer() {
 }
 
 private fun runKotlinSubmissionOperations() {
-    DedicatedEngineThread.start().use { dedicated ->
+    DedicatedEngineThread.start(7104).use { dedicated ->
         val outcomes = mutableListOf<SubmissionResult>()
         val fence = CountDownLatch(1)
         val sealed = CountDownLatch(1)
@@ -740,7 +740,7 @@ private fun runKotlinSubmissionOperations() {
             check(!submitted.postScript("1", "submission-rejected.js")) { "Kotlin sealed shutdown rejects new scripts" }
         }
     }
-    DedicatedEngineThread.start().use { dedicated ->
+    DedicatedEngineThread.start(7105).use { dedicated ->
         val outcomes = mutableListOf<SubmissionResult>()
         val entered = CountDownLatch(1)
         val completed = CountDownLatch(1)
@@ -774,7 +774,7 @@ private fun runKotlinSubmissionOperations() {
 }
 
 private fun runKotlinDedicatedThreadParityTests() {
-    DedicatedEngineThread().use { dedicated ->
+    DedicatedEngineThread(7106).use { dedicated ->
         check(dedicated.lifecycleState == DedicatedEngineThreadState.RUNNING) { "Kotlin initial lifecycle running" }
         check(!dedicated.isClosing && !dedicated.isClosed) { "Kotlin initial isClosing/isClosed" }
         val nestedResult =
@@ -791,7 +791,7 @@ private fun runKotlinDedicatedThreadParityTests() {
         check(dedicated.clearInterrupt()) { "Kotlin dedicated clearInterrupt" }
     }
     val loopStarted = CountDownLatch(1)
-    val loopDedicated = DedicatedEngineThread.start()
+    val loopDedicated = DedicatedEngineThread.start(7107)
     val loopThread =
         Thread {
             try {
@@ -813,7 +813,7 @@ private fun runKotlinDedicatedThreadParityTests() {
     loopThread.join(5_000)
     check(!loopThread.isAlive) { "Kotlin infinite loop thread terminated on close" }
 
-    val queuedDrainDedicated = DedicatedEngineThread.start()
+    val queuedDrainDedicated = DedicatedEngineThread.start(7108)
     val queuedDrainResult = AtomicBoolean(false)
     queuedDrainDedicated.post {
         val value = queuedDrainDedicated.engine.evaluate("21 + 21", "drain.js")
@@ -825,7 +825,7 @@ private fun runKotlinDedicatedThreadParityTests() {
     queuedDrainDedicated.close(5_000L)
     check(queuedDrainResult.get()) { "Kotlin queued evaluations drain on close" }
 
-    val userInterruptDedicated = DedicatedEngineThread.start()
+    val userInterruptDedicated = DedicatedEngineThread.start(7109)
     val interruptObserved = AtomicBoolean(false)
     val userInterruptDone = CountDownLatch(1)
     userInterruptDedicated.post {
@@ -848,7 +848,7 @@ private fun runKotlinDedicatedThreadParityTests() {
     userInterruptDedicated.close(5_000L)
     check(interruptObserved.get()) { "Kotlin user interrupt preserved across jobs" }
 
-    val directInvokeDedicated = DedicatedEngineThread()
+    val directInvokeDedicated = DedicatedEngineThread(7110)
     check(directInvokeDedicated.lifecycleState == DedicatedEngineThreadState.RUNNING) {
         "Kotlin DedicatedEngineThread invoke lifecycle running"
     }
@@ -863,7 +863,7 @@ private fun runKotlinDedicatedThreadParityTests() {
         "Kotlin dedicated closed isClosed/isClosing"
     }
 
-    Engine().use { turnEngine ->
+    Engine(7111).use { turnEngine ->
         lateinit var escapedScope: TurnScope
         turnEngine.createKey("sum").use { sumKey ->
             turnEngine

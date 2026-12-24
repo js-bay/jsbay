@@ -14,7 +14,7 @@ const InterruptAfterFirstError = struct {
         const self: *InterruptAfterFirstError = @ptrCast(@alignCast(userdata orelse return));
         if (self.count < self.values.len) _ = c_api.jsbay_value_retain(event.value, &self.values[self.count]);
         self.count += 1;
-        if (self.count == 1) _ = c_api.jsbay_engine_request_interrupt(event.engine);
+        if (self.count == 1) _ = c_api.jsbay_engine_request_interrupt(event.instance_id);
     }
 
     fn deinit(self: *InterruptAfterFirstError) void {
@@ -28,23 +28,23 @@ const InterruptAfterFirstError = struct {
 };
 
 test "error observer: interrupted object rejections survive recovery" {
-    const eng = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(eng);
-    const id = helpers.internalId(eng);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
     var log = InterruptAfterFirstError{};
     defer log.deinit();
-    const registered = c_api.jsbay_engine_set_error_observer(eng, InterruptAfterFirstError.handler, &log);
+    const registered = c_api.jsbay_engine_set_error_observer(id, InterruptAfterFirstError.handler, &log);
     if (backend.active_backend == .jsc) {
         try testing.expectEqual(@as(c_int, 7), registered);
         return;
     }
     try testing.expectEqual(@as(c_int, 0), registered);
-    defer _ = c_api.jsbay_engine_set_error_observer(eng, null, null);
+    defer _ = c_api.jsbay_engine_set_error_observer(id, null, null);
 
     try helpers.evalOk(id, "setTimeout(function () { Promise.reject(new Error('one')); Promise.reject(new Error('two')); Promise.reject(new Error('three')); }, 0);");
     engine.runEventLoopOnce(id);
     try testing.expectEqual(@as(u32, 1), log.count);
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(eng));
+    try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
     try helpers.evalOk(id, "void 0;");
     try testing.expectEqual(@as(u32, 3), log.count);
     for (log.values, [_][]const u8{ "one", "two", "three" }) |value, expected| {
@@ -76,7 +76,7 @@ test "error observer: interrupted object rejections survive recovery" {
             }
         };
         var check = Check{ .value = value, .expected = expected };
-        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(eng, Check.run, &check));
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Check.run, &check));
         if (check.err) |e| return e;
     }
 }

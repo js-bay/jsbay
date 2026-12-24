@@ -47,10 +47,10 @@ internal static class Native
     internal delegate bool LoopSchedule(IntPtr userData, ulong delayMilliseconds, LoopTask task, IntPtr taskData);
     internal delegate void LoopCancel(IntPtr userData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void SyncStart(ulong engine, IntPtr userData, ulong requestId,
+    internal delegate void SyncStart(int instanceId, IntPtr userData, ulong requestId,
         ulong thisValue, nuint argc, IntPtr args);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void SubmissionCallback(ulong engine, int status,
+    internal delegate void SubmissionCallback(int instanceId, ulong generation, int status,
         IntPtr errorData, nuint errorLength, IntPtr userData);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -90,21 +90,11 @@ internal static class Native
 
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct EngineOptionsNative
-    {
-        internal uint StructSize;
-        internal IntPtr LogHandler;
-        internal IntPtr LogUserData;
-        internal IntPtr Limits;
-        internal ulong MaxHeapSize;
-        internal int ExecutionPolicy;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     internal struct InstanceSnapshotNative
     {
         internal uint StructSize;
-        internal ulong Engine;
+        internal int InstanceId;
+        internal ulong Generation;
         internal ulong OwnerThreadId;
         internal byte LoopMode;
         internal byte Flags;
@@ -149,35 +139,37 @@ internal static class Native
     }
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_create")]
-    internal static extern Status Create(IntPtr options, out ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool Create(int id, IntPtr log, IntPtr logData);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_create_with_limits")]
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool CreateWithLimits(int id, IntPtr log, IntPtr logData, in ResourceLimitsNative limits);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_set_resource_limits")]
-    internal static extern Status SetResourceLimits(ulong engine, in ResourceLimitsNative limits);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SetResourceLimits(int id, in ResourceLimitsNative limits);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_get_resource_usage")]
-    internal static extern Status GetResourceUsage(ulong engine, ref ResourceUsageNative usage);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool GetResourceUsage(int id, ref ResourceUsageNative usage);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_resource_global_usage")]
-    internal static extern Status GlobalResourceUsage(ref ResourceGlobalUsageNative usage);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool GlobalResourceUsage(ref ResourceGlobalUsageNative usage);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_destroy")]
-    internal static extern Status Destroy(ulong engine);
+    internal static extern void Destroy(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_request_interrupt")]
-    internal static extern Status RequestInterrupt(ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool RequestInterrupt(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_clear_interrupt")]
-    internal static extern Status ClearInterrupt(ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool ClearInterrupt(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_set_execution_time_limit")]
-    internal static extern Status SetExecutionTimeLimit(ulong engine, ulong millis);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SetExecutionTimeLimit(int id, ulong millis);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_set_execution_budget")]
-    internal static extern Status SetExecutionBudget(ulong engine, ulong millis);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SetExecutionBudget(int id, ulong millis);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_set_memory_limit")]
-    internal static extern Status SetMemoryLimit(ulong engine, ulong bytes);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SetMemoryLimit(int id, ulong bytes);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_cancel")]
-    internal static extern Status Cancel(ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool Cancel(int id, ulong generation);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_post_script")]
-    internal static extern Status PostScript(ulong engine, Utf8 source, Utf8 filename, SubmissionCallback? callback, IntPtr userData);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool PostScript(int id, ulong generation, Utf8 source, Utf8 filename, SubmissionCallback? callback, IntPtr userData);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_post_fence")]
-    internal static extern Status PostFence(ulong engine, [MarshalAs(UnmanagedType.I1)] bool sealShutdown, SubmissionCallback? callback, IntPtr userData);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool PostFence(int id, ulong generation, [MarshalAs(UnmanagedType.I1)] bool sealShutdown, SubmissionCallback? callback, IntPtr userData);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_begin_shutdown")]
-    internal static extern Status BeginShutdown(ulong engine, ulong milliseconds);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool BeginShutdown(int id, ulong generation, ulong milliseconds);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_shutdown_status")]
-    internal static extern Status GetShutdownStatus(ulong engine, out ShutdownStatusNative status);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool GetShutdownStatus(int id, ulong generation, out ShutdownStatusNative status);
 
 
     [StructLayout(LayoutKind.Sequential)]
@@ -200,15 +192,15 @@ internal static class Native
     internal delegate void EngineEventHandler(IntPtr eventPtr, IntPtr userData);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_get_memory_usage")]
-    internal static extern Status GetMemoryUsage(ulong engine, ref MemoryUsage usage);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool GetMemoryUsage(int id, ref MemoryUsage usage);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_run_gc")]
-    internal static extern Status RunGc(ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool RunGc(int id);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_set_event_handler")]
-    internal static extern Status SetEventHandler(ulong engine, EngineEventHandler? handler, IntPtr userData);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SetEventHandler(int id, EngineEventHandler? handler, IntPtr userData);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_evaluate")]
-    internal static extern Status Evaluate(ulong engine, Utf8 source, Utf8 filename, IntPtr options, out ulong value, out ulong exception);
+    internal static extern Status Evaluate(int id, Utf8 source, Utf8 filename, IntPtr options, out ulong value, out ulong exception);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_retain")]
     internal static extern Status Retain(ulong value, out ulong copy);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_value_release")]
@@ -216,7 +208,7 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_free_bytes")]
     internal static extern void FreeBytes(Bytes bytes);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_with_turn")]
-    internal static extern Status WithTurn(ulong engine, LocalScopeCallback callback, IntPtr userData);
+    internal static extern Status WithTurn(int id, LocalScopeCallback callback, IntPtr userData);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_scope_mark")]
     internal static extern Status ScopeMark(ulong scope, out ulong outMark);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_scope_rewind")]
@@ -256,7 +248,7 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_copy_buffer_into")]
     internal static extern Status LocalCopyBufferInto(ulong scope, ulong value, IntPtr dst, nuint capacity, out nuint outLen, out ulong outException);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_key_create")]
-    internal static extern Status KeyCreate(ulong engine, Utf8 name, out ulong outKey);
+    internal static extern Status KeyCreate(int id, Utf8 name, out ulong outKey);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_key_release")]
     internal static extern Status KeyRelease(ulong key);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_get_key")]
@@ -302,38 +294,38 @@ internal static class Native
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_local_construct")]
     internal static extern Status LocalConstruct(ulong scope, ulong function, IntPtr args, nuint argc, out ulong outValue, out ulong outException);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_bind_local")]
-    internal static extern Status BindLocal(ulong engine, Utf8 name, LocalCallback callback, IntPtr userData, HostFinalize finalize, out ulong function, out ulong exception);
+    internal static extern Status BindLocal(int id, Utf8 name, LocalCallback callback, IntPtr userData, HostFinalize finalize, out ulong function, out ulong exception);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_bind_sync")]
-    internal static extern Status BindSync(ulong engine, Utf8 name, SyncStart start, IntPtr userData,
+    internal static extern Status BindSync(int id, Utf8 name, SyncStart start, IntPtr userData,
         HostFinalize finalize, ulong timeoutMilliseconds, out ulong function, out ulong exception);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_sync_complete")]
     internal static extern Status SyncComplete(ulong requestId, Status outcome, int kind, Utf8 data);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_attach_loop")]
-    internal static extern Status AttachLoop(ulong engine, LoopSchedule schedule, LoopCancel cancel, IntPtr userData);
+    internal static extern Status AttachLoop(int id, LoopSchedule schedule, LoopCancel cancel, IntPtr userData);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_detach_loop")]
-    internal static extern Status DetachLoop(ulong engine);
+    internal static extern Status DetachLoop(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_loop_status")]
-    internal static extern Status LoopStatus(ulong engine);
+    internal static extern Status LoopStatus(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_run_loop")]
-    internal static extern Status RunLoop(ulong engine);
+    internal static extern Status RunLoop(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_stop_loop")]
-    internal static extern Status StopLoop(ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool StopLoop(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_suspend")]
-    internal static extern Status SuspendLoop(ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SuspendLoop(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_resume")]
-    internal static extern Status ResumeLoop(ulong engine);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool ResumeLoop(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_is_suspended")]
-    internal static extern Status IsSuspended(ulong engine, [MarshalAs(UnmanagedType.I1)] out bool suspended);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool IsSuspended(int id);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_set_admission_class")]
-    internal static extern Status SetAdmissionClass(ulong engine, int cls);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SetAdmissionClass(int id, int cls);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_get_admission_class")]
-    internal static extern Status GetAdmissionClass(ulong engine, out int cls);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool GetAdmissionClass(int id, out int cls);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_list")]
-    internal static extern Status ListEngines(IntPtr outEngines, nuint cap, out nuint outCount);
+    internal static extern nuint ListEngines(IntPtr outIds, nuint cap);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_snapshot")]
-    internal static extern Status SnapshotEngine(ulong engine, ref InstanceSnapshotNative snap);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool SnapshotEngine(int id, ref InstanceSnapshotNative snap);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_inspector_start")]
-    internal static extern Status StartInspector(ulong engine, ushort port, out ushort actualPort);
+    [return: MarshalAs(UnmanagedType.I1)] internal static extern bool StartInspector(int id, ushort port, out ushort actualPort);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, EntryPoint = "jsbay_engine_inspector_stop")]
-    internal static extern Status StopInspector(ulong engine);
+    internal static extern void StopInspector(int id);
 }

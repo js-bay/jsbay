@@ -6,7 +6,7 @@ const testCase = process.argv[2]
 function expect(value, message) { if (!value) throw new Error(message) }
 function release(value) { if (value) native.release(value) }
 function fresh(id) {
-  const engine = native.create()
+  const engine = native.create(id)
   expect(native.setExecutionBudget(engine, 40n), 'setExecutionBudget rejected')
   return engine
 }

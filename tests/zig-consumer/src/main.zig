@@ -24,7 +24,6 @@ fn runQuickJs() !void {
 }
 
 const StopProbe = struct {
-    id: u64 = 0,
     calls: usize = 0,
 
     fn stop(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
@@ -32,7 +31,7 @@ const StopProbe = struct {
         self.calls += 1;
         out_value.* = 0xFFFA_0000_0000_0000;
         out_exception.* = 0;
-        _ = jsbay.c_api.jsbay_engine_stop_loop(self.id);
+        _ = jsbay.c_api.jsbay_engine_stop_loop(987_654);
         return 0;
     }
 };
@@ -52,9 +51,9 @@ const NumCheck = struct {
 };
 
 fn runEngine() !void {
-    var id: u64 = 0;
-    if (jsbay.c_api.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
-    defer _ = jsbay.c_api.jsbay_engine_destroy(id);
+    const id: i32 = 987_654;
+    if (!jsbay.c_api.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
+    defer jsbay.c_api.jsbay_engine_destroy(id);
 
     var value: u64 = 0;
     var exception: u64 = 0;
@@ -65,7 +64,7 @@ fn runEngine() !void {
     var check = NumCheck{ .value = value };
     if (jsbay.c_api.jsbay_engine_with_turn(id, NumCheck.run, &check) != 0 or check.status != 0 or check.out != 42) return error.WrongEngineAnswer;
 
-    var probe: StopProbe = .{ .id = id };
+    var probe: StopProbe = .{};
     var function: u64 = 0;
     var bind_exception: u64 = 0;
     const name = jsbay.c_api.Utf8{ .data = "__stopExternalConsumerLoop", .len = "__stopExternalConsumerLoop".len };

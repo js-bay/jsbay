@@ -111,7 +111,7 @@ test "exception boundary: typed eval hands back the exact object JS threw" {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
+    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
     const ctx = engine.getContext(id) orelse return error.NoContext;

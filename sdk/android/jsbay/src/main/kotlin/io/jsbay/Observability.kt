@@ -16,7 +16,7 @@ data class MemoryUsage(
 
 fun interface LogHandler {
     fun onLog(
-        engine: Long,
+        instanceId: Int,
         level: Int,
         message: String,
     )
@@ -33,7 +33,7 @@ object EngineEventKind {
 fun interface EventHandler {
     fun onEvent(
         kind: Int,
-        engine: Long,
+        instanceId: Int,
         status: Int,
         detail: Long,
         message: String?,

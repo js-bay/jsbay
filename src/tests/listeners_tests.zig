@@ -324,15 +324,15 @@ test "listeners: callRetained survives a native callback that destroys its regis
         }
     };
 
-    const eng = try helpers.createHandle();
-    const id = helpers.internalId(eng);
+    const id = helpers.nextInstanceId();
+    try testing.expect(c_api.jsbay_engine_create(id, null, null));
     const ctx = engine.getContext(id) orelse return error.NoContext;
     var registry = listeners.NamedListenerRegistry{};
     var probe = Probe{ .id = id, .registry = &registry, .ctx = ctx };
     var native: u64 = 0;
     var exception: u64 = 0;
     const native_name = "__listener_destroy_from_callback__";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(eng, .{ .data = native_name.ptr, .len = native_name.len }, Probe.callback, &probe, null, &native, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = native_name.ptr, .len = native_name.len }, Probe.callback, &probe, null, &native, &exception));
     defer _ = c_api.jsbay_value_release(native);
 
     const callback = try installFn(ctx, "__listener_lifetime_handler__", "(() => __listener_destroy_from_callback__())");

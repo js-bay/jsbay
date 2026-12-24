@@ -22,42 +22,46 @@ std::atomic<unsigned> close_attempts{0};
 std::atomic<unsigned> destroy_during_log{0};
 std::atomic<bool> log_active{false};
 jsbay_value_t replacement_value = 0;
-jsbay_engine_t replacement_engine = JSBAY_ENGINE_INVALID;
+int replacement_id = 0;
+uint64_t replacement_generation = 0;
 
 void cleanupReplacement(bool release_value_on_owner) {
     const jsbay_value_t value = replacement_value;
-    const jsbay_engine_t eng = replacement_engine;
+    const int id = replacement_id;
     replacement_value = 0;
-    replacement_engine = JSBAY_ENGINE_INVALID;
+    replacement_id = 0;
+    replacement_generation = 0;
     if (release_value_on_owner && value)
         (void)jsbay_value_release(value);
-    if (eng != JSBAY_ENGINE_INVALID)
-        (void)jsbay_engine_destroy(eng);
+    if (id)
+        jsbay_engine_destroy(id);
 }
 
-struct HandleDestroyRace {
-    jsbay_engine_t engine;
+struct GenerationDestroyRace {
+    int id;
+    uint64_t generation;
     std::atomic<bool> callback_entered{false};
     std::atomic<bool> destroy_started{false};
     std::atomic<int> stale_scope_status{-1};
     std::atomic<bool> replacement_created{false};
 };
 
-void noopAccessScope(void *) {}
+void noopGenerationScope(void *) {}
 
-void handleDestroyCallback(void *opaque) {
-    auto *race = static_cast<HandleDestroyRace *>(opaque);
+void generationDestroyCallback(void *opaque) {
+    auto *race = static_cast<GenerationDestroyRace *>(opaque);
     race->callback_entered.store(true);
     while (!race->destroy_started.load())
         std::this_thread::yield();
     jsbay_status_t status = JSBAY_OK;
     while (status == JSBAY_OK) {
-        status = jsbay_engine_with_access(race->engine, noopAccessScope, nullptr);
+        status = jsbay_engine_with_generation_scope(race->id, race->generation, noopGenerationScope,
+                                                    nullptr);
         if (status == JSBAY_OK)
             std::this_thread::yield();
     }
     race->stale_scope_status.store(status);
-    (void)jsbay_engine_destroy(race->engine);
+    jsbay_engine_destroy_generation(race->id, race->generation);
 }
 
 struct EmbedReadNum { jsbay_value_t val; double out; jsbay_status_t st; };
@@ -81,25 +85,34 @@ jsbay_status_t createReplacementNumCb(jsbay_scope_t scope, void *ud) {
     return jsbay_local_retain(scope, JSBAY_LOCAL_F64(42), out);
 }
 
-void destroyAndReplaceHandle(HandleDestroyRace *race) {
+void destroyAndReplaceGeneration(GenerationDestroyRace *race) {
     while (!race->callback_entered.load())
         std::this_thread::yield();
     race->destroy_started.store(true);
-    (void)jsbay_engine_destroy(race->engine);
-    jsbay_engine_t next = JSBAY_ENGINE_INVALID;
-    if (jsbay_engine_create(nullptr, &next) != JSBAY_OK)
+    jsbay_engine_destroy_generation(race->id, race->generation);
+    if (!jsbay_engine_create(race->id, nullptr, nullptr))
         return;
-    replacement_engine = next;
-    if (jsbay_engine_with_turn(next, createReplacementNumCb, &replacement_value) == JSBAY_OK &&
+    replacement_id = race->id;
+    jsbay_instance_snapshot_t snapshot{};
+    snapshot.struct_size = sizeof(snapshot);
+    if (!jsbay_engine_snapshot(race->id, &snapshot)) {
+        jsbay_engine_destroy(race->id);
+        replacement_id = 0;
+        replacement_generation = 0;
+        return;
+    }
+    replacement_generation = snapshot.generation;
+    if (jsbay_engine_with_turn(race->id, createReplacementNumCb, &replacement_value) == JSBAY_OK &&
         replacement_value)
         race->replacement_created.store(true);
     else {
-        (void)jsbay_engine_destroy(next);
-        replacement_engine = JSBAY_ENGINE_INVALID;
+        jsbay_engine_destroy(race->id);
+        replacement_id = 0;
+        replacement_generation = 0;
     }
 }
 
-void log(jsbay_engine_t, jsbay_log_level_t, const char *, void *data) {
+void log(int, jsbay_log_level_t, const char *, void *data) {
     ++logs;
     auto *state = static_cast<State *>(data);
     if (state->close_on_log && state->engine) {
@@ -129,10 +142,18 @@ void task(void *, bool entering) {
     else
         ++task_leaves;
 }
-napi_value createEngine(napi_env env, napi_callback_info, bool close_on_log,
+napi_value createEngine(napi_env env, napi_callback_info info, bool close_on_log,
                         bool report_destroy = false) {
+    size_t count = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    int32_t id = 0;
+    if (count != 1 || napi_get_value_int32(env, args[0], &id) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "instance id is required");
+        return nullptr;
+    }
     auto *state = new State{env, nullptr, close_on_log, report_destroy};
-    napi_value engine = jsbay_node_create(env, log, state, destroyed);
+    napi_value engine = jsbay_node_create(env, id, log, state, destroyed);
     if (!engine) {
         delete state;
         return nullptr;
@@ -152,12 +173,12 @@ napi_value create(napi_env env, napi_callback_info info) {
     return createEngine(env, info, false, false);
 }
 napi_value createCoreEngineBeforeEmbedded(napi_env env, napi_callback_info) {
-    jsbay_engine_t eng = JSBAY_ENGINE_INVALID;
-    if (jsbay_engine_create(nullptr, &eng) != JSBAY_OK) {
+    constexpr int32_t id = 700;
+    if (!jsbay_engine_create(id, nullptr, nullptr)) {
         napi_throw_error(env, nullptr, "could not create the core engine before embedded setup");
         return nullptr;
     }
-    (void)jsbay_engine_destroy(eng);
+    jsbay_engine_destroy(id);
     napi_value result;
     napi_get_boolean(env, true, &result);
     return result;
@@ -168,9 +189,17 @@ napi_value createCloseOnLog(napi_env env, napi_callback_info info) {
 napi_value createUnclosed(napi_env env, napi_callback_info info) {
     return createEngine(env, info, false, true);
 }
-napi_value rawCloseOnLog(napi_env env, napi_callback_info) {
+napi_value rawCloseOnLog(napi_env env, napi_callback_info info) {
+    size_t count = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    int32_t id = 0;
+    if (count != 1 || napi_get_value_int32(env, args[0], &id) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "instance id is required");
+        return nullptr;
+    }
     auto *state = new State{env, nullptr, true, false};
-    napi_value engine = jsbay_node_create(env, log, state, destroyed);
+    napi_value engine = jsbay_node_create(env, id, log, state, destroyed);
     if (!engine) {
         delete state;
         return nullptr;
@@ -180,52 +209,63 @@ napi_value rawCloseOnLog(napi_env env, napi_callback_info) {
         napi_throw_error(env, nullptr, "could not retain embedded engine");
         return nullptr;
     }
-    napi_value id_val = nullptr;
-    jsbay_engine_t eng = JSBAY_ENGINE_INVALID;
-    bool lossless = false;
-    if (napi_get_named_property(env, engine, "id", &id_val) != napi_ok ||
-        napi_get_value_bigint_uint64(env, id_val, &eng, &lossless) != napi_ok || !lossless) {
-        jsbay_node_close(env, engine);
-        napi_throw_error(env, nullptr, "could not read engine handle");
-        return nullptr;
-    }
     const char source[] = "console.info('raw close'); 13";
     const char filename[] = "raw-close.js";
     jsbay_value_t value = 0, exception = 0;
-    jsbay_engine_evaluate(eng, {reinterpret_cast<const uint8_t *>(source), sizeof(source) - 1},
+    jsbay_engine_evaluate(id, {reinterpret_cast<const uint8_t *>(source), sizeof(source) - 1},
                           {reinterpret_cast<const uint8_t *>(filename), sizeof(filename) - 1},
                           nullptr, &value, &exception);
     if (value)
-        (void)jsbay_value_release(value);
+        jsbay_value_release(value);
     if (exception)
-        (void)jsbay_value_release(exception);
+        jsbay_value_release(exception);
     napi_value output;
     napi_get_boolean(env, true, &output);
     return output;
+}
+napi_value tryDuplicate(napi_env env, napi_callback_info info) {
+    size_t count = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    int32_t id = 0;
+    if (count != 1 || napi_get_value_int32(env, args[0], &id) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "instance id is required");
+        return nullptr;
+    }
+    auto *state = new State{env, nullptr, false, false};
+    napi_value engine = jsbay_node_create(env, id, log, state, destroyed);
+    if (engine) {
+        jsbay_node_close(env, engine);
+        napi_throw_error(env, nullptr, "duplicate instance unexpectedly created");
+        return nullptr;
+    }
+    napi_value ignored = nullptr;
+    napi_get_and_clear_last_exception(env, &ignored);
+    delete state;
+    napi_value result;
+    napi_get_boolean(env, false, &result);
+    return result;
 }
 napi_value destroyAndReplace(napi_env env, napi_callback_info info) {
     size_t count = 1;
     napi_value args[1];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
-    jsbay_engine_t eng = JSBAY_ENGINE_INVALID;
-    bool lossless = false;
-    if (count != 1 || napi_get_value_bigint_uint64(env, args[0], &eng, &lossless) != napi_ok ||
-        !lossless) {
-        napi_throw_type_error(env, nullptr, "engine handle bigint is required");
+    int32_t id = 0;
+    if (count != 1 || napi_get_value_int32(env, args[0], &id) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "instance id is required");
         return nullptr;
     }
-    (void)jsbay_engine_destroy(eng);
-    jsbay_engine_t next = JSBAY_ENGINE_INVALID;
-    if (jsbay_engine_create(nullptr, &next) != JSBAY_OK) {
+    jsbay_engine_destroy(id);
+    if (!jsbay_engine_create(id, nullptr, nullptr)) {
         napi_throw_error(env, nullptr, "could not recreate the C ABI engine");
         return nullptr;
     }
-    replacement_engine = next;
-    if (jsbay_engine_with_turn(next, createReplacementNumCb, &replacement_value) != JSBAY_OK ||
+    replacement_id = id;
+    if (jsbay_engine_with_turn(id, createReplacementNumCb, &replacement_value) != JSBAY_OK ||
         !replacement_value) {
-        (void)jsbay_engine_destroy(next);
-        replacement_engine = JSBAY_ENGINE_INVALID;
-        napi_throw_error(env, nullptr, "could not create a replacement value");
+        jsbay_engine_destroy(id);
+        replacement_id = 0;
+        napi_throw_error(env, nullptr, "could not create a replacement-generation value");
         return nullptr;
     }
     napi_value result;
@@ -233,27 +273,29 @@ napi_value destroyAndReplace(napi_env env, napi_callback_info info) {
     return result;
 }
 napi_value raceDestroyAndReplace(napi_env env, napi_callback_info info) {
-    size_t count = 1;
-    napi_value args[1];
+    size_t count = 2;
+    napi_value args[2];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
-    jsbay_engine_t eng = JSBAY_ENGINE_INVALID;
+    int32_t id = 0;
+    uint64_t generation = 0;
     bool lossless = false;
-    if (count != 1 || napi_get_value_bigint_uint64(env, args[0], &eng, &lossless) != napi_ok ||
+    if (count != 2 || napi_get_value_int32(env, args[0], &id) != napi_ok ||
+        napi_get_value_bigint_uint64(env, args[1], &generation, &lossless) != napi_ok ||
         !lossless) {
-        napi_throw_type_error(env, nullptr, "engine handle bigint is required");
+        napi_throw_type_error(env, nullptr, "instance id and generation are required");
         return nullptr;
     }
     cleanupReplacement(false);
-    HandleDestroyRace race{eng};
+    GenerationDestroyRace race{id, generation};
     std::thread worker;
     try {
-        worker = std::thread(destroyAndReplaceHandle, &race);
+        worker = std::thread(destroyAndReplaceGeneration, &race);
     } catch (...) {
-        napi_throw_error(env, nullptr, "could not start replacement thread");
+        napi_throw_error(env, nullptr, "could not start generation replacement thread");
         return nullptr;
     }
     const jsbay_status_t scope_status =
-        jsbay_engine_with_access(eng, handleDestroyCallback, &race);
+        jsbay_engine_with_generation_scope(id, generation, generationDestroyCallback, &race);
     if (scope_status != JSBAY_OK && !race.callback_entered.load())
         race.callback_entered.store(true);
     worker.join();
@@ -262,7 +304,7 @@ napi_value raceDestroyAndReplace(napi_env env, napi_callback_info info) {
     if (scope_status != JSBAY_OK || stale_scope_status != JSBAY_INSTANCE_NOT_FOUND ||
         !replacement_created) {
         std::fprintf(stderr,
-                     "handle replacement race: scope=%d stale_scope=%d replacement=%d\n",
+                     "generation replacement race: scope=%d stale_scope=%d replacement=%d\n",
                      scope_status, stale_scope_status, replacement_created ? 1 : 0);
     }
     napi_value result;
@@ -276,21 +318,21 @@ napi_value replacementValueIsAlive(napi_env env, napi_callback_info) {
     EmbedReadNum num{replacement_value, 0, JSBAY_STALE_VALUE};
     const jsbay_status_t status =
         replacement_value
-            ? (jsbay_engine_with_turn(replacement_engine, readEmbedNumCb, &num) == JSBAY_OK ? num.st
-                                                                                           : JSBAY_STALE_VALUE)
+            ? (jsbay_engine_with_turn(replacement_id, readEmbedNumCb, &num) == JSBAY_OK ? num.st
+                                                                                       : JSBAY_STALE_VALUE)
             : JSBAY_STALE_VALUE;
     const double number = num.out;
     const char source[] = "typeof globalThis.replacementProbe === 'undefined'";
     const char filename[] = "replacement-check.js";
     jsbay_value_t probe = 0, exception = 0;
     const jsbay_status_t probe_status = jsbay_engine_evaluate(
-        replacement_engine, {reinterpret_cast<const uint8_t *>(source), sizeof(source) - 1},
+        replacement_id, {reinterpret_cast<const uint8_t *>(source), sizeof(source) - 1},
         {reinterpret_cast<const uint8_t *>(filename), sizeof(filename) - 1}, nullptr, &probe,
         &exception);
     bool probe_is_untouched = false;
     if (probe_status == JSBAY_OK && probe) {
         EmbedReadBool b{probe, false, JSBAY_OK};
-        if (jsbay_engine_with_turn(replacement_engine, readEmbedBoolCb, &b) == JSBAY_OK &&
+        if (jsbay_engine_with_turn(replacement_id, readEmbedBoolCb, &b) == JSBAY_OK &&
             b.st == JSBAY_OK)
             probe_is_untouched = b.out;
     }
@@ -343,6 +385,8 @@ napi_value init(napi_env env, napi_value exports) {
     napi_set_named_property(env, exports, "createUnclosed", value);
     napi_create_function(env, "rawCloseOnLog", NAPI_AUTO_LENGTH, rawCloseOnLog, nullptr, &value);
     napi_set_named_property(env, exports, "rawCloseOnLog", value);
+    napi_create_function(env, "tryDuplicate", NAPI_AUTO_LENGTH, tryDuplicate, nullptr, &value);
+    napi_set_named_property(env, exports, "tryDuplicate", value);
     napi_create_function(env, "destroyAndReplace", NAPI_AUTO_LENGTH, destroyAndReplace, nullptr,
                          &value);
     napi_set_named_property(env, exports, "destroyAndReplace", value);
@@ -357,9 +401,9 @@ napi_value init(napi_env env, napi_value exports) {
         [](napi_env env, napi_callback_info) -> napi_value {
             jsbay_instance_snapshot_t snapshot{};
             snapshot.struct_size = sizeof(snapshot);
-            const bool alive = replacement_engine != JSBAY_ENGINE_INVALID &&
-                               jsbay_engine_snapshot(replacement_engine, &snapshot) == JSBAY_OK &&
-                               snapshot.engine == replacement_engine;
+            const bool alive = replacement_id && replacement_generation &&
+                               jsbay_engine_snapshot(replacement_id, &snapshot) &&
+                               snapshot.generation == replacement_generation;
             cleanupReplacement(false);
             napi_value result;
             napi_get_boolean(env, alive, &result);

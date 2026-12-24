@@ -111,7 +111,7 @@ pub fn attachDeferredFinalizer(
     user_data: ?*anyopaque,
     on_finalize: DeferredFinalizerCallback,
 ) bool {
-    @import("../runtime/owner_admission.zig").setDeferredDrain(drainDeferred);
+    @import("../runtime/engine_thread.zig").setDeferredDrain(drainDeferred);
     return attachDispatch(instance_id, target, .{
         .instance_id = instance_id,
         .user_data = user_data,
@@ -177,7 +177,7 @@ fn dispatchFinalizer(user_data: ?*anyopaque) callconv(.c) void {
         return;
     }
     if (box.destroying_cb) |cb| {
-        const destroying = @import("../runtime/owner_admission.zig").isDestroyingGeneration(box.instance_id, box.generation);
+        const destroying = @import("../runtime/engine_thread.zig").isDestroyingGeneration(box.instance_id, box.generation);
         cb(box.user_data, destroying);
     }
 }
@@ -210,7 +210,7 @@ fn enqueueDeferred(instance_id: i32, generation: u64, user_data: ?*anyopaque, cb
         deferred_head = job;
     }
     deferred_tail = job;
-    @import("../runtime/owner_admission.zig").noteDeferredQueued();
+    @import("../runtime/engine_thread.zig").noteDeferredQueued();
 }
 
 fn popDeferred(instance_id: i32, generation: u64) ?*DeferredJob {
@@ -223,7 +223,7 @@ fn popDeferred(instance_id: i32, generation: u64) ?*DeferredJob {
             if (prev) |p| p.next = job.next else deferred_head = job.next;
             if (deferred_tail == job) deferred_tail = prev;
             job.next = null;
-            @import("../runtime/owner_admission.zig").noteDeferredConsumed();
+            @import("../runtime/engine_thread.zig").noteDeferredConsumed();
             return job;
         }
         prev = job;
@@ -235,7 +235,7 @@ fn popDeferred(instance_id: i32, generation: u64) ?*DeferredJob {
 /// Called from `processPendingJobs` and, after teardown, from destroy. While a finalizer frame is still on the stack this returns without running user code. While `engine.destroy` is in progress, queued jobs are dropped instead of evaluated.
 pub fn drainDeferred(instance_id: i32, generation: u64) void {
     if (finalizer_depth != 0) return;
-    const engine_thread = @import("../runtime/owner_admission.zig");
+    const engine_thread = @import("../runtime/engine_thread.zig");
     const destroying = engine_thread.isDestroyingGeneration(instance_id, generation);
     while (popDeferred(instance_id, generation)) |job| {
         const cb = job.cb;
@@ -262,10 +262,10 @@ test "weak callbacks drain only the requested engine generation" {
     enqueueDeferred(instance_id, 41, @ptrCast(&old_generation), Probe.callback);
     enqueueDeferred(instance_id, 42, @ptrCast(&new_generation), Probe.callback);
 
-    var owner: @import("../runtime/owner_admission.zig").TeardownOwnerLease = undefined;
-    @import("../runtime/owner_admission.zig").enterTeardownOwner(&owner, instance_id, 41);
+    var owner: @import("../runtime/engine_thread.zig").TeardownOwnerLease = undefined;
+    @import("../runtime/engine_thread.zig").enterTeardownOwner(&owner, instance_id, 41);
     drainDeferred(instance_id, 41);
-    @import("../runtime/owner_admission.zig").leaveTeardownOwner(&owner);
+    @import("../runtime/engine_thread.zig").leaveTeardownOwner(&owner);
     try std.testing.expectEqual(@as(usize, 0), old_generation.calls);
     try std.testing.expectEqual(@as(usize, 0), new_generation.calls);
 

@@ -30,12 +30,12 @@ static jsbay_status_t promise_turn(jsbay_scope_t scope, void *user_data) {
 }
 
 int main(void) {
-    jsbay_engine_t instance_id = JSBAY_ENGINE_INVALID;
+    const int instance_id = 1;
     uint64_t request = 0;
     jsbay_value_t promise = 0, exception = 0, result = 0, number = 0;
     struct promise_turn_ctx ctx = {0, 0, 0, 0, 0};
     int status = 1;
-    if (jsbay_engine_create(NULL, &instance_id) != JSBAY_OK)
+    if (!jsbay_engine_create(instance_id, NULL, NULL))
         return status;
     if (jsbay_promise_create(instance_id, &request, &promise, &exception) != JSBAY_OK ||
         request == 0 || promise == 0 || exception != 0)

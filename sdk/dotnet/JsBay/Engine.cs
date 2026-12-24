@@ -17,6 +17,7 @@ public sealed class Engine : IDisposable
     private const string UndecodableSubmissionDiagnostic = "Submission diagnostic could not be decoded.";
     private readonly int ownerThreadId = Environment.CurrentManagedThreadId;
     private readonly object lifetime = new();
+    private readonly ulong generation;
     private readonly List<CallbackScope> callbackScopes = [];
     private bool open = true;
     private IntPtr loopBinding;
@@ -45,41 +46,39 @@ public sealed class Engine : IDisposable
     }
 #endif
 
-    public ulong Id
+    public int Id
     {
         get;
     }
 
-    public Engine() : this(null)
+    public Engine(int id) : this(id, null)
     {
     }
 
-    public Engine(ResourceLimits? limits)
+    public Engine(int id, ResourceLimits? limits)
     {
-        Status createStatus;
-        ulong handle;
+        Id = id;
+        bool created;
         if (limits is null)
         {
-            createStatus = Native.Create(IntPtr.Zero, out handle);
+            created = Native.Create(id, IntPtr.Zero, IntPtr.Zero);
         }
         else
         {
             var nativeLimits = ToNative(limits);
-            unsafe
-            {
-                var options = new Native.EngineOptionsNative
-                {
-                    StructSize = (uint)Marshal.SizeOf<Native.EngineOptionsNative>(),
-                    Limits = (IntPtr)(&nativeLimits),
-                };
-                createStatus = Native.Create((IntPtr)(&options), out handle);
-            }
+            created = Native.CreateWithLimits(id, IntPtr.Zero, IntPtr.Zero, in nativeLimits);
         }
-        if (createStatus != Status.Ok || handle == 0)
+        if (!created)
         {
-            throw new JsBayException(createStatus == Status.Ok ? Status.InvalidArgument : createStatus);
+            throw new JsBayException(Status.InvalidArgument);
         }
-        Id = handle;
+        var snapshot = TrySnapshot(id);
+        if (snapshot is null)
+        {
+            Native.Destroy(id);
+            throw new JsBayException(Status.InstanceNotFound);
+        }
+        generation = snapshot.Generation;
 
         var context = SynchronizationContext.Current;
         if (SupportsOwnerDispatch(context))
@@ -360,7 +359,7 @@ public sealed class Engine : IDisposable
     {
         lock (lifetime)
         {
-            return open && Native.StopLoop(Id) == Status.Ok;
+            return open && Native.StopLoop(Id);
         }
     }
 
@@ -369,7 +368,7 @@ public sealed class Engine : IDisposable
     {
         lock (lifetime)
         {
-            return open && Native.SuspendLoop(Id) == Status.Ok;
+            return open && Native.SuspendLoop(Id);
         }
     }
 
@@ -378,7 +377,7 @@ public sealed class Engine : IDisposable
     {
         lock (lifetime)
         {
-            return open && Native.ResumeLoop(Id) == Status.Ok;
+            return open && Native.ResumeLoop(Id);
         }
     }
 
@@ -392,20 +391,20 @@ public sealed class Engine : IDisposable
     public bool SetAdmissionClass(AdmissionClass cls)
     {
         RequireOpen();
-        return Native.SetAdmissionClass(Id, (int)cls) == Status.Ok;
+        return Native.SetAdmissionClass(Id, (int)cls);
     }
 
     public AdmissionClass GetAdmissionClass()
     {
         RequireOpen();
-        return Native.GetAdmissionClass(Id, out var cls) == Status.Ok ? (AdmissionClass)cls : AdmissionClass.Foreground;
+        return Native.GetAdmissionClass(Id, out var cls) ? (AdmissionClass)cls : AdmissionClass.Foreground;
     }
 
     public bool IsSuspended()
     {
         lock (lifetime)
         {
-            return open && Native.IsSuspended(Id, out var susp) == Status.Ok && susp;
+            return open && Native.IsSuspended(Id);
         }
     }
 
@@ -460,9 +459,9 @@ public sealed class Engine : IDisposable
         private bool active = true;
         private Status? failure;
 
-        private readonly ulong id;
+        private readonly int id;
 
-        internal LoopBinding(ulong id, SynchronizationContext context, int ownerThreadId)
+        internal LoopBinding(int id, SynchronizationContext context, int ownerThreadId)
         {
             this.id = id;
             this.context = context;
@@ -601,29 +600,29 @@ public sealed class Engine : IDisposable
     {
         lock (lifetime)
         {
-            return open && Native.RequestInterrupt(Id) == Status.Ok;
+            return open && Native.RequestInterrupt(Id);
         }
     }
 
     public bool ClearInterrupt()
     {
         RequireOpen();
-        return Native.ClearInterrupt(Id) == Status.Ok;
+        return Native.ClearInterrupt(Id);
     }
     public bool SetExecutionTimeLimit(ulong milliseconds)
     {
         RequireOpen();
-        return Native.SetExecutionTimeLimit(Id, milliseconds) == Status.Ok;
+        return Native.SetExecutionTimeLimit(Id, milliseconds);
     }
     public bool SetExecutionBudget(ulong milliseconds)
     {
         RequireOpen();
-        return Native.SetExecutionBudget(Id, milliseconds) == Status.Ok;
+        return Native.SetExecutionBudget(Id, milliseconds);
     }
     public bool SetMemoryLimit(ulong bytes)
     {
         RequireOpen();
-        return Native.SetMemoryLimit(Id, bytes) == Status.Ok;
+        return Native.SetMemoryLimit(Id, bytes);
     }
 
     /// <summary>Submits source to the core FIFO. An accepted callback runs once after its checkpoint.</summary>
@@ -645,21 +644,21 @@ public sealed class Engine : IDisposable
     private bool PostScriptSource(Native.Utf8 sourceText, string filename, Action<SubmissionResult>? completion)
     {
         return WithUtf8(filename, allowNul: false, filenameText =>
-            PostSubmission((callback, userData) => Native.PostScript(Id, sourceText, filenameText, callback, userData) == Status.Ok, completion));
+            PostSubmission((callback, userData) => Native.PostScript(Id, generation, sourceText, filenameText, callback, userData), completion));
     }
 
     /// <summary>Posts an ordered core fence. Sealing rejects later submissions after this fence is admitted.</summary>
     public bool PostFence(bool sealShutdown = false, Action<SubmissionResult>? completion = null)
     {
         RequireOpen();
-        return PostSubmission((callback, userData) => Native.PostFence(Id, sealShutdown, callback, userData) == Status.Ok, completion);
+        return PostSubmission((callback, userData) => Native.PostFence(Id, generation, sealShutdown, callback, userData), completion);
     }
 
     public bool BeginShutdown(ulong graceMilliseconds)
     {
         lock (lifetime)
         {
-            return open && graceMilliseconds > 0 && Native.BeginShutdown(Id, graceMilliseconds) == Status.Ok;
+            return open && graceMilliseconds > 0 && Native.BeginShutdown(Id, generation, graceMilliseconds);
         }
     }
 
@@ -667,7 +666,7 @@ public sealed class Engine : IDisposable
     {
         lock (lifetime)
         {
-            if (!open || Native.GetShutdownStatus(Id, out var status) != Status.Ok)
+            if (!open || !Native.GetShutdownStatus(Id, generation, out var status))
             {
                 return null;
             }
@@ -681,7 +680,7 @@ public sealed class Engine : IDisposable
     {
         lock (lifetime)
         {
-            return open && Native.Cancel(Id) == Status.Ok;
+            return open && Native.Cancel(Id, generation);
         }
     }
 
@@ -711,7 +710,7 @@ public sealed class Engine : IDisposable
         }
     }
 
-    private static void CompleteSubmission(ulong engine, int status, IntPtr errorData, nuint errorLength, IntPtr userData)
+    private static void CompleteSubmission(int _, ulong __, int status, IntPtr errorData, nuint errorLength, IntPtr userData)
     {
         var handle = GCHandle.FromIntPtr(userData);
         try
@@ -759,14 +758,14 @@ public sealed class Engine : IDisposable
         ArgumentNullException.ThrowIfNull(limits);
         RequireOpen();
         var nativeLimits = ToNative(limits);
-        return Native.SetResourceLimits(Id, in nativeLimits) == Status.Ok;
+        return Native.SetResourceLimits(Id, in nativeLimits);
     }
 
     public ResourceUsage GetResourceUsage()
     {
         RequireOpen();
         var usage = new Native.ResourceUsageNative { StructSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<Native.ResourceUsageNative>() };
-        if (Native.GetResourceUsage(Id, ref usage) != Status.Ok)
+        if (!Native.GetResourceUsage(Id, ref usage))
         {
             throw new JsBayException(Status.InvalidArgument);
         }
@@ -792,7 +791,7 @@ public sealed class Engine : IDisposable
     public static ResourceGlobalUsage GetGlobalResourceUsage()
     {
         var usage = new Native.ResourceGlobalUsageNative { StructSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<Native.ResourceGlobalUsageNative>() };
-        if (Native.GlobalResourceUsage(ref usage) != Status.Ok)
+        if (!Native.GlobalResourceUsage(ref usage))
         {
             throw new JsBayException(Status.InvalidArgument);
         }
@@ -826,34 +825,30 @@ public sealed class Engine : IDisposable
     }
 
     /// <summary>Live non-teardown-pending instance ids (arbitrary order). Any thread.</summary>
-    public static ulong[] ListEngines()
+    public static int[] ListEngines()
     {
-        if (Native.ListEngines(IntPtr.Zero, 0, out var need) != Status.Ok || need == 0)
+        var need = Native.ListEngines(IntPtr.Zero, 0);
+        if (need == 0)
         {
-            return System.Array.Empty<ulong>();
+            return System.Array.Empty<int>();
         }
-        var ids = new ulong[checked((int)need)];
+        var ids = new int[checked((int)need)];
         unsafe
         {
-            fixed (ulong* p = ids)
+            fixed (int* p = ids)
             {
-                if (Native.ListEngines((IntPtr)p, (nuint)ids.Length, out var n) != Status.Ok)
-                {
-                    return System.Array.Empty<ulong>();
-                }
+                var n = Native.ListEngines((IntPtr)p, (nuint)ids.Length);
                 if (n < need)
                 {
                     System.Array.Resize(ref ids, checked((int)n));
                 }
                 else if (n > need)
                 {
-                    ids = new ulong[checked((int)n)];
-                    fixed (ulong* p2 = ids)
+                    // grew; one retry
+                    ids = new int[checked((int)n)];
+                    fixed (int* p2 = ids)
                     {
-                        if (Native.ListEngines((IntPtr)p2, (nuint)ids.Length, out n) != Status.Ok)
-                        {
-                            return System.Array.Empty<ulong>();
-                        }
+                        n = Native.ListEngines((IntPtr)p2, (nuint)ids.Length);
                         if (n < (nuint)ids.Length)
                         {
                             System.Array.Resize(ref ids, checked((int)n));
@@ -866,16 +861,17 @@ public sealed class Engine : IDisposable
     }
 
     /// <summary>Any-thread snapshot by id; null if missing or teardown-pending.</summary>
-    public static InstanceSnapshot? TrySnapshot(ulong engine)
+    public static InstanceSnapshot? TrySnapshot(int instanceId)
     {
         var snap = new Native.InstanceSnapshotNative { StructSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<Native.InstanceSnapshotNative>() };
-        if (Native.SnapshotEngine(engine, ref snap) != Status.Ok)
+        if (!Native.SnapshotEngine(instanceId, ref snap))
         {
             return null;
         }
         return new InstanceSnapshot
         {
-            Engine = snap.Engine,
+            InstanceId = snap.InstanceId,
+            Generation = snap.Generation,
             OwnerThreadId = snap.OwnerThreadId,
             LoopMode = snap.LoopMode,
             Flags = snap.Flags,
@@ -922,7 +918,7 @@ public sealed class Engine : IDisposable
     {
         RequireOpen();
         var raw = new Native.MemoryUsage { StructSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<Native.MemoryUsage>() };
-        if (Native.GetMemoryUsage(Id, ref raw) != Status.Ok)
+        if (!Native.GetMemoryUsage(Id, ref raw))
         {
             throw new JsBayException(Status.InstanceNotFound);
         }
@@ -936,7 +932,7 @@ public sealed class Engine : IDisposable
     public bool RunGc()
     {
         RequireOpen();
-        return Native.RunGc(Id) == Status.Ok;
+        return Native.RunGc(Id);
     }
 
     public delegate void EngineEventCallback(IntPtr eventPtr, IntPtr userData);
@@ -950,7 +946,7 @@ public sealed class Engine : IDisposable
         RequireOpen();
         eventHandlerKeepAlive = handler;
         eventHandlerNative = handler == null ? null : new Native.EngineEventHandler(handler);
-        return Native.SetEventHandler(Id, eventHandlerNative, userData) == Status.Ok;
+        return Native.SetEventHandler(Id, eventHandlerNative, userData);
     }
 
     /// <summary>
@@ -958,11 +954,11 @@ public sealed class Engine : IDisposable
     /// <see cref="SynchronizationContext"/> (or use <see cref="RunLoop"/>) on that thread
     /// before relying on automatic timer scheduling. Prefer a dedicated owner thread for production.
     /// </summary>
-    public static void CreateOnBackground(Action<Engine> ready)
+    public static void CreateOnBackground(int id, Action<Engine> ready)
     {
         _ = Task.Run(() =>
         {
-            using var engine = new Engine();
+            using var engine = new Engine(id);
             ready(engine);
         });
     }
@@ -970,7 +966,7 @@ public sealed class Engine : IDisposable
     public ushort? StartInspector(ushort port = 0)
     {
         RequireOpen();
-        return Native.StartInspector(Id, port, out var actual) == Status.Ok ? actual : null;
+        return Native.StartInspector(Id, port, out var actual) ? actual : null;
     }
     public void StopInspector()
     {
@@ -1482,7 +1478,7 @@ public sealed class Engine : IDisposable
         internal static readonly Native.SyncStart StartEntry = Start;
         internal static readonly Native.HostFinalize FinalizeEntry = Finalize;
 
-        private static void Start(ulong instanceId, IntPtr userData, ulong requestId, ulong thisHandle, nuint argc, IntPtr args)
+        private static void Start(int instanceId, IntPtr userData, ulong requestId, ulong thisHandle, nuint argc, IntPtr args)
         {
             try
             {

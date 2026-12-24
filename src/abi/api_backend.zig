@@ -169,12 +169,13 @@ pub fn toJsonIntoCachedWithHint(
         .jsc => jscToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
         .jsvm => spikeToJsonInto(cache_allocator, ctx, value, .jsvm, dst, capacity, out_len, out_cached),
         .v8 => spikeToJsonInto(cache_allocator, ctx, value, .v8, dst, capacity, out_len, out_cached),
-        .escargot => .invalid_argument,
-        .hermes => hermesToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
+        .escargot => escargotToJsonInto(cache_allocator, ctx, value, dst, capacity, out_len, out_cached),
+        .hermes => .invalid_argument,
     };
 }
 
-fn hermesToJsonInto(
+/// JSON.stringify through the pristine intrinsic, copied into the caller buffer; when the buffer is too small the serialized bytes are cached for the retry.
+fn escargotToJsonInto(
     cache_allocator: ?std.mem.Allocator,
     ctx: ActiveEngine.Context,
     value: ActiveEngine.Value,
@@ -183,35 +184,32 @@ fn hermesToJsonInto(
     out_len: *usize,
     out_cached: *?[]u8,
 ) BytesIntoResult {
-    const hc = @import("../backend/hermes/c_api.zig");
-    const op = hermesOp(hc.hermes_json_stringify_result(ctx, value));
-    const json_val = switch (op) {
+    const c = @import("../backend/escargot/c_api.zig");
+    const json_val = switch (escargotOp(c.escargot_json_stringify_result(ctx, value))) {
         .exception => |exception| return .{ .exception = exception },
         .out_of_memory => return .out_of_memory,
         .ok => |val| val,
     };
     defer ActiveEngine.freeValue(ctx, json_val);
+    // stringify returns undefined for undefined, functions, and symbols.
     if (ActiveEngine.isUndefined(ctx, json_val)) return .invalid_argument;
-    const copy = @import("../backend/hermes/local_ops.zig").stringCopyUtf8Into;
-    const rc = copy(ctx, json_val, dst, capacity, out_len);
-    if (rc == 0) return .ok;
-    if (rc == 2) {
-        if (cache_allocator) |alloc| {
-            if (out_len.* > 0) {
-                if (alloc.alloc(u8, out_len.*)) |buf| {
-                    var retry_len: usize = 0;
-                    const retry_rc = copy(ctx, json_val, buf.ptr, buf.len, &retry_len);
-                    if (retry_rc == 0 and retry_len == buf.len) {
+    var len: usize = 0;
+    const ptr = c.escargot_value_to_utf8_n(ctx, json_val, &len) orelse return .out_of_memory;
+    defer std.c.free(ptr);
+    switch (copyValidatedUtf8(dst, capacity, out_len, ptr[0..len])) {
+        .ok => return .ok,
+        .invalid_argument => return .invalid_argument,
+        .buffer_too_small => {
+            if (cache_allocator) |alloc| {
+                if (len > 0) {
+                    if (alloc.dupe(u8, ptr[0..len])) |buf| {
                         out_cached.* = buf;
-                    } else {
-                        alloc.free(buf);
-                    }
-                } else |_| {}
+                    } else |_| {}
+                }
             }
-        }
-        return .buffer_too_small;
+            return .buffer_too_small;
+        },
     }
-    return if (rc == 6) .out_of_memory else .invalid_argument;
 }
 
 pub fn get(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) Result {
@@ -319,7 +317,8 @@ pub fn deleteKey(ctx: ActiveEngine.Context, object: ActiveEngine.Value, backend_
         },
         .jsvm => jsvmBoolOp(@import("../backend/jsvm/c_api.zig").jsvm_delete_key_result(ctx, object, backend_key.ptr)),
         .v8 => v8BoolOp(@import("../backend/v8/c_api.zig").v8_delete_key_result(ctx, object, backend_key.ptr)),
-        .escargot, .hermes => .out_of_memory,
+        .escargot => escargotDeleteKey(ctx, object, backend_key),
+        .hermes => .out_of_memory,
     };
 }
 
@@ -340,12 +339,12 @@ pub fn typeError(ctx: ActiveEngine.Context, message: [:0]const u8) Result {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => .{ .exception = qjsTypeError(ctx, message.ptr) },
         .jsc => jscTypeError(ctx, message[0..message.len]),
-        .escargot => switch (escargotNewError(ctx, message[0..message.len])) {
+        .escargot => switch (escargotNewTypeError(ctx, message[0..message.len])) {
             .ok => |v| .{ .exception = v },
             .exception => |e| .{ .exception = e },
             .out_of_memory => .out_of_memory,
         },
-        .hermes => switch (hermesNewTypeError(ctx, message[0..message.len])) {
+        .hermes => switch (hermesNewError(ctx, message[0..message.len])) {
             .ok => |v| .{ .exception = v },
             .exception => |e| .{ .exception = e },
             .out_of_memory => .out_of_memory,
@@ -1568,6 +1567,17 @@ fn escargotDelete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:
     return escargotBoolOp(c.escargot_delete_property(ctx, object, key.ptr));
 }
 
+fn escargotKeyBytes(backend_key: @import("property_keys.zig").BackendKey) struct { ptr: ?[*]const u8, len: usize } {
+    const ptr: ?[*]const u8 = if (backend_key.ptr) |p| @ptrCast(p) else null;
+    return .{ .ptr = ptr, .len = backend_key.atom };
+}
+
+fn escargotDeleteKey(ctx: ActiveEngine.Context, object: ActiveEngine.Value, backend_key: @import("property_keys.zig").BackendKey) BoolResult {
+    const c = @import("../backend/escargot/c_api.zig");
+    const key = escargotKeyBytes(backend_key);
+    return escargotBoolOp(c.escargot_delete_property_n_result(ctx, object, key.ptr, key.len));
+}
+
 fn escargotKeys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
     const c = @import("../backend/escargot/c_api.zig");
     return escargotOp(c.escargot_own_keys(ctx, object));
@@ -1588,12 +1598,6 @@ fn escargotCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_va
     return escargotOp(c.escargot_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
 }
 
-fn hermesNewTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
-    const c = @import("../backend/hermes/c_api.zig");
-    const v = c.hermes_new_error(ctx, 1, message.ptr, message.len);
-    return if (v == null) .out_of_memory else .{ .ok = v };
-}
-
 fn hermesNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
     const c = @import("../backend/hermes/c_api.zig");
     const v = c.hermes_new_error(ctx, 0, message.ptr, message.len);
@@ -1603,6 +1607,13 @@ fn hermesNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
 fn escargotNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
     const c = @import("../backend/escargot/c_api.zig");
     const v = c.escargot_new_error(ctx, 0, message.ptr, message.len);
+    return if (v == null) .out_of_memory else .{ .ok = v };
+}
+
+fn escargotNewTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
+    const c = @import("../backend/escargot/c_api.zig");
+    // Kind 1 is TypeError (see escargot_new_error). ErrorObjectRef::create uses the intrinsic prototype, so a page-replaced globalThis.TypeError does not change the result.
+    const v = c.escargot_new_error(ctx, 1, message.ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
 

@@ -4,63 +4,84 @@ const helpers = @import("test_helpers.zig");
 const api_value = @import("../abi/api_value.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const value_operation = @import("../abi/value_operation.zig");
-const engine_handle = @import("../abi/engine_handle.zig");
 
 const api_ok: c_int = 0;
 const api_instance_not_found: c_int = 4;
 
-const AccessProbe = struct {
+const GenerationScopeProbe = struct {
     called: bool = false,
 
     fn callback(user_data: ?*anyopaque) callconv(.c) void {
-        const self: *AccessProbe = @ptrCast(@alignCast(user_data.?));
+        const self: *GenerationScopeProbe = @ptrCast(@alignCast(user_data.?));
         self.called = true;
     }
 };
 
-test "c_api: with_access and destroy refuse a destroyed handle" {
-    const first = try helpers.createHandle();
-    var live_probe = AccessProbe{};
-    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_with_access(first, AccessProbe.callback, &live_probe));
+test "c_api: generation scope and destroy refuse a reused instance id" {
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    var original_snapshot: c_api.InstanceSnapshotC = undefined;
+    original_snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &original_snapshot));
+    var live_probe = GenerationScopeProbe{};
+    try std.testing.expectEqual(
+        api_ok,
+        c_api.jsbay_engine_with_generation_scope(id, original_snapshot.generation, GenerationScopeProbe.callback, &live_probe),
+    );
     try std.testing.expect(live_probe.called);
 
-    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_destroy(first));
-    const second = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(second);
-    try std.testing.expect(first != second);
+    c_api.jsbay_engine_destroy(id);
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    var replacement_snapshot: c_api.InstanceSnapshotC = undefined;
+    replacement_snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &replacement_snapshot));
+    try std.testing.expect(original_snapshot.generation != replacement_snapshot.generation);
 
-    var stale_probe = AccessProbe{};
-    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_with_access(first, AccessProbe.callback, &stale_probe));
+    var stale_probe = GenerationScopeProbe{};
+    try std.testing.expectEqual(
+        api_instance_not_found,
+        c_api.jsbay_engine_with_generation_scope(id, original_snapshot.generation, GenerationScopeProbe.callback, &stale_probe),
+    );
     try std.testing.expect(!stale_probe.called);
-    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_destroy(first));
+    c_api.jsbay_engine_destroy_generation(id, original_snapshot.generation);
     var after_stale_destroy: c_api.InstanceSnapshotC = undefined;
     after_stale_destroy.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_snapshot(second, &after_stale_destroy));
-    try std.testing.expectEqual(second, after_stale_destroy.engine);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &after_stale_destroy));
+    try std.testing.expectEqual(replacement_snapshot.generation, after_stale_destroy.generation);
 }
 
-test "c_api: stale handle with_access rejects when another thread creates a new engine" {
+test "c_api: stale generation scope rejects a replacement owned by another thread" {
     const CreateReplacement = struct {
-        eng: u64 = 0,
+        id: i32,
+        created: bool = false,
+
         fn run(self: *@This()) void {
-            _ = c_api.jsbay_engine_create(null, &self.eng);
+            self.created = c_api.jsbay_engine_create(self.id, null, null);
         }
     };
-    const first = try helpers.createHandle();
-    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_destroy(first));
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    var original_snapshot: c_api.InstanceSnapshotC = undefined;
+    original_snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &original_snapshot));
+    c_api.jsbay_engine_destroy_generation(id, original_snapshot.generation);
 
-    var replacement = CreateReplacement{};
+    var replacement = CreateReplacement{ .id = id };
     const thread = try std.Thread.spawn(.{}, CreateReplacement.run, .{&replacement});
     thread.join();
-    try std.testing.expect(replacement.eng != 0);
-    defer _ = c_api.jsbay_engine_destroy(replacement.eng);
+    try std.testing.expect(replacement.created);
 
-    var probe = AccessProbe{};
-    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_with_access(first, AccessProbe.callback, &probe));
+    var probe = GenerationScopeProbe{};
+    try std.testing.expectEqual(
+        api_instance_not_found,
+        c_api.jsbay_engine_with_generation_scope(id, original_snapshot.generation, GenerationScopeProbe.callback, &probe),
+    );
     try std.testing.expect(!probe.called);
 }
 
-test "c_api: with_access reports teardown when owner admission races teardown" {
+test "c_api: generation scope reports teardown when owner admission races teardown" {
     const TeardownAtOwnerCheck = struct {
         id: i32,
         generation: u64,
@@ -74,57 +95,97 @@ test "c_api: with_access reports teardown when owner admission races teardown" {
             if (self.marked) api_value.dropInstance(self.id);
         }
     };
-    const eng = try helpers.createHandle();
-    defer _ = c_api.jsbay_engine_destroy(eng);
-    const decoded = engine_handle.decode(eng).?;
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    var snapshot: c_api.InstanceSnapshotC = undefined;
+    snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &snapshot));
 
-    var race = TeardownAtOwnerCheck{ .id = decoded.id, .generation = decoded.generation };
+    var race = TeardownAtOwnerCheck{ .id = id, .generation = snapshot.generation };
     value_operation.setBeforeOwnerCheckHookForTesting(TeardownAtOwnerCheck.run, &race);
     defer value_operation.setBeforeOwnerCheckHookForTesting(null, null);
-    var probe = AccessProbe{};
-    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_with_access(eng, AccessProbe.callback, &probe));
+    var probe = GenerationScopeProbe{};
+    try std.testing.expectEqual(
+        api_instance_not_found,
+        c_api.jsbay_engine_with_generation_scope(id, snapshot.generation, GenerationScopeProbe.callback, &probe),
+    );
     try std.testing.expect(race.called);
     try std.testing.expect(race.marked);
     try std.testing.expect(!probe.called);
 }
 
-test "c_api: stale mono handle is rejected before backend entry" {
+test "c_api: stale mono generation is rejected before backend entry" {
     const ReplaceAtOwnerCheck = struct {
-        eng: u64,
-        replacement: u64 = 0,
+        id: i32,
+        generation: u64,
         called: bool = false,
+        replacement_created: bool = false,
 
         fn run(user_data: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(user_data.?));
             self.called = true;
-            _ = c_api.jsbay_engine_destroy(self.eng);
-            _ = c_api.jsbay_engine_create(null, &self.replacement);
+            c_api.jsbay_engine_destroy_generation(self.id, self.generation);
+            self.replacement_created = c_api.jsbay_engine_create(self.id, null, null);
         }
     };
     const BackendEntryProbe = struct {
         called: bool = false,
+
         fn run(user_data: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(user_data.?));
             self.called = true;
         }
     };
-    const eng = try helpers.createHandle();
-    var race = ReplaceAtOwnerCheck{ .eng = eng };
-    defer if (race.replacement != 0) {
-        _ = c_api.jsbay_engine_destroy(race.replacement);
-    } else {
-        _ = c_api.jsbay_engine_destroy(eng);
-    };
-    var backend_probe = BackendEntryProbe{};
-    value_operation.setBeforeOwnerCheckHookForTesting(ReplaceAtOwnerCheck.run, &race);
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    var original_snapshot: c_api.InstanceSnapshotC = undefined;
+    original_snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &original_snapshot));
+    var replacement = ReplaceAtOwnerCheck{ .id = id, .generation = original_snapshot.generation };
+    var backend_entry = BackendEntryProbe{};
+    value_operation.setBeforeOwnerCheckHookForTesting(ReplaceAtOwnerCheck.run, &replacement);
     defer value_operation.setBeforeOwnerCheckHookForTesting(null, null);
-    value_operation.setBeforeBackendEnterHookForTesting(BackendEntryProbe.run, &backend_probe);
+    value_operation.setBeforeBackendEnterHookForTesting(BackendEntryProbe.run, &backend_entry);
     defer value_operation.setBeforeBackendEnterHookForTesting(null, null);
 
-    var probe = AccessProbe{};
-    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_with_access(eng, AccessProbe.callback, &probe));
-    try std.testing.expect(race.called);
-    try std.testing.expect(race.replacement != 0);
-    try std.testing.expect(!backend_probe.called);
-    try std.testing.expect(!probe.called);
+    var callback_probe = GenerationScopeProbe{};
+    try std.testing.expectEqual(
+        api_instance_not_found,
+        c_api.jsbay_engine_with_generation_scope(id, original_snapshot.generation, GenerationScopeProbe.callback, &callback_probe),
+    );
+    try std.testing.expect(replacement.called);
+    try std.testing.expect(replacement.replacement_created);
+    try std.testing.expect(!backend_entry.called);
+    try std.testing.expect(!callback_probe.called);
+}
+
+test "c_api: generation scope preserves wrong-thread status for the live generation" {
+    const WrongThreadCall = struct {
+        id: i32,
+        generation: u64,
+        status: c_int = -1,
+
+        fn run(self: *@This()) void {
+            var probe = GenerationScopeProbe{};
+            self.status = c_api.jsbay_engine_with_generation_scope(
+                self.id,
+                self.generation,
+                GenerationScopeProbe.callback,
+                &probe,
+            );
+        }
+    };
+    const id = helpers.nextInstanceId();
+    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    defer c_api.jsbay_engine_destroy(id);
+    var snapshot: c_api.InstanceSnapshotC = undefined;
+    snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
+    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &snapshot));
+
+    var call = WrongThreadCall{ .id = id, .generation = snapshot.generation };
+    const thread = try std.Thread.spawn(.{}, WrongThreadCall.run, .{&call});
+    thread.join();
+    try std.testing.expectEqual(@as(c_int, 3), call.status);
 }

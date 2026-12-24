@@ -55,7 +55,8 @@ async function resourceLimitsAndUsage() {
     assert.ok(Engine.listEngines().includes(engine.id))
 
     const snapshot = engine.snapshot()
-    assert.equal(snapshot.engine, engine.id)
+    assert.equal(snapshot.instanceId, engine.id)
+    assert.equal(snapshot.generation, engine.generation)
     assert.equal(typeof snapshot.ownerThreadId, 'bigint')
     assert.equal(typeof snapshot.timersRegistered, 'bigint')
     assert.equal(typeof snapshot.limits.maxTimers, 'bigint')
@@ -94,7 +95,7 @@ async function consoleCallbacksAndClose() {
     assert.equal(typeof consumerLog[1], 'number')
     assert.match(consumerLog[2], /consumer.*42/)
     const logEvent = events.find(event => event.kind === 0 && event.message?.includes('consumer'))
-    assert.equal(logEvent.engine, engine.id)
+    assert.equal(logEvent.instanceId, engine.id)
     assert.equal(typeof logEvent.status, 'number')
     assert.equal(typeof logEvent.detail, 'bigint')
     assert.equal(logEvent.message, consumerLog[2])
@@ -269,8 +270,9 @@ async function generationControlsAcrossWorker() {
     console.log('extended contract: generation control worker ready')
     await nextMessage(worker, message => message.type === 'evaluating', 'worker evaluation start')
     console.log('extended contract: worker entered evaluate')
-    assert.equal(typeof ready.token.engine, 'bigint')
-    assert.ok(ready.token.engine > 0n)
+    assert.equal(typeof ready.token.instanceId, 'number')
+    assert.equal(typeof ready.token.generation, 'bigint')
+    assert.ok(ready.token.generation > 0n)
     assert.equal(Engine.requestInterrupt(ready.token), true, 'a generation-scoped control can interrupt from another Worker')
     console.log('extended contract: interrupt requested')
     const result = await nextMessage(worker, message => message.type === 'result', 'worker execution interruption')
@@ -284,9 +286,9 @@ async function generationControlsAcrossWorker() {
     console.log('extended contract: interrupted worker terminated')
 
     const stale = ready.token
-    const replacement = Engine.create()
+    const replacement = Engine.create({ instanceId: stale.instanceId })
     try {
-      assert.notEqual(replacement.id, stale.engine, 'creating a new engine allocates a distinct handle')
+      assert.notEqual(replacement.generation, stale.generation, 'reusing an instance id creates a distinct generation')
       assert.equal(Engine.cancel(stale), false, 'a stale token cannot cancel a replacement engine')
       assert.equal(replacement.evaluate('20 + 22'), 42, 'stale controls leave the replacement usable')
     } finally {
