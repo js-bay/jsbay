@@ -3453,9 +3453,8 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
     }
     jsbay_engine_create_result_t create_result{};
     create_result.struct_size = sizeof(create_result);
-    const uint32_t create_flags = synchronous ? JSBAY_CREATE_FLAG_SYNCHRONOUS : 0u;
     const jsbay_status_t create_status = jsbay_engine_create_ex(
-        id, (log_handler || bridge) ? &options : nullptr, limits, create_flags, &create_result);
+        id, (log_handler || bridge) ? &options : nullptr, limits, &create_result);
     if (create_status != JSBAY_OK) {
         if (bridge) {
             releaseBridge(bridge);

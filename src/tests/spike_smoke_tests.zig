@@ -194,59 +194,6 @@ test "spike smoke: public bind mutates userdata counter" {
     try testing.expectEqual(@as(i32, 2), counter);
 }
 
-test "spike smoke: engine_thread start / id / stop" {
-    if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    // Minimal contract only: post/wait still throws on Escargot spike (status=exception) — leave full suite to non-spike.
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer {
-        engine_thread.threadStop(id);
-        engine.destroy(id);
-    }
-    try testing.expect(engine_thread.threadStart(id));
-    var spins: usize = 0;
-    while (engine_thread.threadId(id) == 0 and spins < 10_000) : (spins += 1) {
-        std.Thread.yield() catch {};
-    }
-    try testing.expect(engine_thread.threadId(id) != 0);
-    engine_thread.threadStop(id);
-    try testing.expectEqual(@as(u64, 0), engine_thread.threadId(id));
-}
-
-test "spike smoke: engine_thread post/wait eval" {
-    if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    // Escargot: vendor rebuilt with ENABLE_THREADING + TLS_ACCESS_BY_PTHREAD_KEY;
-    // escargot_thread_enter/leave call Globals::initializeThread/finalizeThread.
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer {
-        engine_thread.threadStop(id);
-        engine.destroy(id);
-    }
-    try testing.expect(engine_thread.threadStart(id));
-    var spins: usize = 0;
-    while (engine_thread.threadId(id) == 0 and spins < 10_000) : (spins += 1) {
-        std.Thread.yield() catch {};
-    }
-    try testing.expect(engine_thread.threadId(id) != 0);
-    const src = "40 + 2";
-    const fname = "<spike-et>";
-    const job = c_api.test_only.threadPost(id, src.ptr, src.len, fname.ptr, fname.len);
-    try testing.expect(job != 0);
-    var result: ?[*:0]u8 = null;
-    var err: ?[*:0]u8 = null;
-    const st = c_api.test_only.threadWait(id, job, 2000, &result, &err);
-    defer if (result) |r| c_api.test_only.freeCString(r);
-    defer if (err) |e| c_api.test_only.freeCString(e);
-    if (st != 0) {
-        const msg = if (err) |e| std.mem.span(e) else "(null)";
-        std.debug.print("spike et post/wait status={d} err={s}\n", .{ st, msg });
-    }
-    try testing.expectEqual(@as(c_int, 0), st);
-    try testing.expect(result != null);
-    try testing.expectEqualStrings("42", std.mem.span(result.?));
-}
-
 test "spike smoke: getMemoryUsage soft stats; setMemoryLimit rejected" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {

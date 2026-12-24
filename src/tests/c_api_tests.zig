@@ -42,8 +42,6 @@ const InterruptDestroyProbe = struct {
 
 var active_interrupt_destroy_probe: ?*InterruptDestroyProbe = null;
 
-const testThreadRun = c_api.test_only.threadRun;
-
 fn waitForFlag(flag: *const std.atomic.Value(bool), timeout_ms: i64) bool {
     const deadline = io.monotonicMilliseconds() + timeout_ms;
     while (!flag.load(.seq_cst)) {
@@ -420,15 +418,10 @@ test "engine: host-callback deferred destroy releases explicit CJS before same-i
         }
     };
     try testing.expect(engine_thread_mod.hostInstall(id, "destroyFromHost", DestroyFromHost.callback, null));
-    try testing.expect(engine_thread_mod.threadStart(id));
 
-    var result: ?[*:0]u8 = null;
-    var err: ?[*:0]u8 = null;
-    const status = testThreadRun(id, "destroyFromHost()".ptr, "destroyFromHost()".len, "<destroy-cjs>".ptr, "<destroy-cjs>".len, 3_000, &result, &err);
-    defer c_api.test_only.freeCString(result);
-    defer c_api.test_only.freeCString(err);
+    const eval_res = engine.evalScript(id, "destroyFromHost()", "<destroy-cjs>");
+    defer helpers.freeEvalResult(eval_res);
     try testing.expect(DestroyFromHost.called.load(.seq_cst));
-    try testing.expect(status == 2 or status == 4);
 
     const deadline = io.monotonicMilliseconds() + 3_000;
     while (!c_api.jsbay_engine_create(id, null, null)) {

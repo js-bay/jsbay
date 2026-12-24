@@ -136,7 +136,6 @@ pub const Task = struct {
 };
 
 pub fn beginExecution(instance_id: i32) ?Execution {
-    if (engine_thread.ownerHasYielded(instance_id)) return null;
     if (!@import("runtime_control.zig").canEnterExecution(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     return .{ .scheduler = instance.loop.scheduler.beginExecution(), .instance_id = instance_id, .budget_armed = @import("runtime_control.zig").beginExecutionBudget(instance_id), .cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else .{} };
@@ -156,26 +155,22 @@ pub fn beginExecutionFast(instance: *instance_map.EngineInstance) ?Execution {
 }
 
 pub fn beginSyncWait(instance_id: i32) ?js_event_loop.Scheduler.SyncWait {
-    if (engine_thread.ownerHasYielded(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     return instance.loop.scheduler.beginSyncWait();
 }
 
 pub fn beginQueuedTask(instance_id: i32) ?Task {
-    if (engine_thread.ownerHasYielded(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     const task = instance.loop.scheduler.beginQueuedTask() orelse return null;
     return .{ .scheduler = task, .instance_id = instance_id, .budget_armed = @import("runtime_control.zig").beginExecutionBudget(instance_id), .cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else .{} };
 }
 
 pub fn beginDebuggerControl(instance_id: i32) ?js_event_loop.Scheduler.DebuggerControl {
-    if (engine_thread.ownerHasYielded(instance_id)) return null;
     const instance = instance_map.getInstance(instance_id) orelse return null;
     return instance.loop.scheduler.beginDebuggerControl();
 }
 
 pub fn allowsQueuedWork(instance_id: i32) bool {
-    if (engine_thread.ownerHasYielded(instance_id)) return false;
     const instance = instance_map.getInstance(instance_id) orelse return false;
     return instance.loop.scheduler.allowsQueuedWork();
 }
@@ -186,14 +181,12 @@ pub fn isTurnActive(instance_id: i32) bool {
 }
 
 pub fn isSynchronouslyWaiting(instance_id: i32) bool {
-    if (engine_thread.ownerHasYielded(instance_id)) return false;
     const instance = instance_map.getInstance(instance_id) orelse return false;
     return instance.loop.scheduler.isSynchronouslyWaiting();
 }
 
 /// Run a backend microtask drain only at an admitted task boundary.
 pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
-    if (engine_thread.ownerHasYielded(instance_id)) return;
     const instance = instance_map.getInstance(instance_id) orelse return;
     var cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else execution_cpu.Scope{};
     defer cpu_scope.end();
@@ -216,7 +209,6 @@ pub fn checkpointInstance(instance_id: i32) void {
     switch (instance.engine_handles) {
         .mono => |m| checkpoint(instance_id, m.ctx),
         .packed_alt => |a| {
-            if (engine_thread.ownerHasYielded(instance_id)) return;
             var guard = instance.loop.scheduler.beginCheckpoint() orelse return;
             defer guard.end();
             if (!instance.loop.scheduler.beginBackendDrain()) return;
@@ -237,7 +229,6 @@ pub fn backendDrainAllowed(raw_ctx: ?*anyopaque) bool {
     // Resolve by stored context address so packed-alt (non-primary) contexts are not passed through the primary ActiveEngine.instanceIdFromCtx.
     const id = instance_map.findByContextAddr(@intFromPtr(raw_ctx orelse return true)) orelse return true;
     const instance = instance_map.getInstance(id) orelse return true;
-    if (engine_thread.ownerHasYielded(id)) return false;
     return instance.loop.scheduler.consumeBackendDrain();
 }
 
@@ -248,7 +239,6 @@ pub fn backendDrainFinished(raw_ctx: ?*anyopaque) void {
 }
 
 pub fn runTurn(instance_id: i32, hooks: @import("js_event_loop").Scheduler.TurnHooks) bool {
-    if (engine_thread.ownerHasYielded(instance_id)) return false;
     const instance = instance_map.getInstance(instance_id) orelse return false;
     return instance.loop.scheduler.runTurn(hooks);
 }

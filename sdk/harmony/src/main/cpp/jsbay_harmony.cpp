@@ -1141,9 +1141,9 @@ static napi_value create(napi_env env, napi_callback_info info) {
     napi_value a[1];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     int32_t id;
-    jsbay_engine_create_result_t res{sizeof(res), 0, 0};
+    jsbay_engine_create_result_t res{sizeof(res), 0};
     if (n != 1 || napi_get_value_int32(env, a[0], &id) != napi_ok ||
-        jsbay_engine_create_ex(id, nullptr, nullptr, 0, &res) != JSBAY_OK)
+        jsbay_engine_create_ex(id, nullptr, nullptr, &res) != JSBAY_OK)
         return makeError(env, "cannot create JsBay Engine");
     return wrapCreatedEngine(env, id, res.generation, false);
 }
@@ -1152,10 +1152,9 @@ static napi_value createSynchronous(napi_env env, napi_callback_info info) {
     napi_value a[1];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     int32_t id;
-    jsbay_engine_create_result_t res{sizeof(res), 0, 0};
+    jsbay_engine_create_result_t res{sizeof(res), 0};
     if (n != 1 || napi_get_value_int32(env, a[0], &id) != napi_ok ||
-        jsbay_engine_create_ex(id, nullptr, nullptr, JSBAY_CREATE_FLAG_SYNCHRONOUS, &res) !=
-            JSBAY_OK)
+        jsbay_engine_create_ex(id, nullptr, nullptr, &res) != JSBAY_OK)
         return makeError(env, "cannot create JsBay Engine");
     return wrapCreatedEngine(env, id, res.generation, true);
 }
@@ -1165,10 +1164,10 @@ static napi_value createWithLimits(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     int32_t id;
     jsbay_resource_limits_t limits;
-    jsbay_engine_create_result_t res{sizeof(res), 0, 0};
+    jsbay_engine_create_result_t res{sizeof(res), 0};
     if (n != 6 || napi_get_value_int32(env, a[0], &id) != napi_ok ||
         !readLimitsArgs(env, a, 1, &limits) ||
-        jsbay_engine_create_ex(id, nullptr, &limits, 0, &res) != JSBAY_OK)
+        jsbay_engine_create_ex(id, nullptr, &limits, &res) != JSBAY_OK)
         return makeError(env, "cannot create JsBay Engine with limits");
     return wrapCreatedEngine(env, id, res.generation, false);
 }

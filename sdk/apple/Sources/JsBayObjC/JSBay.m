@@ -1922,13 +1922,13 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
         return nil;
     }
     jsbay_engine_create_result_t result = {.struct_size = sizeof(result)};
-    uint32_t createFlags = synchronous ? JSBAY_CREATE_FLAG_SYNCHRONOUS : 0u;
+
     jsbay_status_t createdStatus;
     if (limits) {
         jsbay_resource_limits_t c_limits = [limits cLimits];
-        createdStatus = jsbay_engine_create_ex(identifier, NULL, &c_limits, createFlags, &result);
+        createdStatus = jsbay_engine_create_ex(identifier, NULL, &c_limits, &result);
     } else {
-        createdStatus = jsbay_engine_create_ex(identifier, NULL, NULL, createFlags, &result);
+        createdStatus = jsbay_engine_create_ex(identifier, NULL, NULL, &result);
     }
     if (createdStatus != JSBAY_OK) {
         if (error)

@@ -16,15 +16,13 @@ fn textArg(s: []const u8) c_api.Utf8 {
     return .{ .data = s.ptr, .len = s.len };
 }
 
-test "c_api: engine_create_ex returns generation and rejects invalid flags" {
+test "c_api: engine_create_ex returns generation" {
     const id = helpers.nextInstanceId();
-    var res = c_api.EngineCreateResultC{ .struct_size = @sizeOf(c_api.EngineCreateResultC), .flags = 0, .generation = 0 };
-    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_engine_create_ex(id, null, null, 1 << 4, &res));
+    var res = c_api.EngineCreateResultC{ .struct_size = @sizeOf(c_api.EngineCreateResultC), .generation = 0 };
 
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, 1, &res));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, &res));
     defer c_api.jsbay_engine_destroy_generation(id, res.generation);
     try std.testing.expect(res.generation != 0);
-    try std.testing.expectEqual(@as(u32, 1), res.flags);
 
     var snap = c_api.InstanceSnapshotC{
         .struct_size = @sizeOf(c_api.InstanceSnapshotC),
@@ -49,8 +47,8 @@ test "c_api: engine_create_ex returns generation and rejects invalid flags" {
 
 test "c_api: bind_local_f64 executes numeric callbacks without local frame boxing" {
     const id = helpers.nextInstanceId();
-    var res = c_api.EngineCreateResultC{ .struct_size = @sizeOf(c_api.EngineCreateResultC), .flags = 0, .generation = 0 };
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, 1, &res));
+    var res = c_api.EngineCreateResultC{ .struct_size = @sizeOf(c_api.EngineCreateResultC), .generation = 0 };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, &res));
     defer c_api.jsbay_engine_destroy(id);
 
     const State = struct {

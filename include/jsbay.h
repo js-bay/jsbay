@@ -234,16 +234,12 @@ typedef struct {
 bool jsbay_engine_create(int instance_id, jsbay_log_handler_t log_handler, void *log_user_data);
 /* limits may be NULL for the same defaults as jsbay_engine_create. Otherwise struct_size must be sizeof(*limits). */
 bool jsbay_engine_create_with_limits(int instance_id, jsbay_log_handler_t log_handler, void *log_user_data, const jsbay_resource_limits_t *limits);
-enum {
-    JSBAY_CREATE_FLAG_SYNCHRONOUS = 1u << 0,
-};
 typedef struct {
     uint32_t struct_size;
-    uint32_t flags;
     uint64_t generation;
 } jsbay_engine_create_result_t;
-/* Create an engine with optional options, resource limits, and creation flags while returning the assigned instance generation directly. */
-jsbay_status_t jsbay_engine_create_ex(int instance_id, const jsbay_engine_create_options_t *options, const jsbay_resource_limits_t *limits, uint32_t create_flags, jsbay_engine_create_result_t *out_result);
+/* Create an engine with optional options and resource limits while returning the assigned instance generation directly. */
+jsbay_status_t jsbay_engine_create_ex(int instance_id, const jsbay_engine_create_options_t *options, const jsbay_resource_limits_t *limits, jsbay_engine_create_result_t *out_result);
 /* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone (including waking a blocking run_loop). Prefer owner-thread destroy after releasing values when following the embed shutdown checklist. A destroy requested from a JS/native callback on the owner may defer physical cleanup until that callback unwinds; a later destroy joins that work. */
 void jsbay_engine_destroy(int instance_id);
 /* Destroy only when instance_id still names generation. Safe against id reuse. */

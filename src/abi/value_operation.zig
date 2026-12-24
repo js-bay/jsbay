@@ -557,7 +557,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         fn maybePublishFastTurn(inst: *instance_map.EngineInstance, lease: engine_thread.EvalLease, ctx: ActiveEngine.Context) void {
             if (!lease.outermost) return;
             const state = engine_thread.leaseStatePtr(lease) orelse return;
-            if (state.started.load(.acquire)) return;
             if (inst.isTeardownPendingAtomic() or !inst.isPrimaryBackend()) return;
             const owner_tid = api_value.ownerThreadId(inst.instance_id) orelse return;
             const qjs_exec: ?*anyopaque = if (comptime backend.isQuickJsApiBackend(backend.active_backend)) blk: {

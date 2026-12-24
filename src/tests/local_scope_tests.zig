@@ -2034,55 +2034,6 @@ test "c_api: A -> B -> A primed fast Turn defers A teardown until outermost A un
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id_b, FastTurnPrimeProbe.run, null));
 }
 
-const FastTurnThreadStartProbe = struct {
-    id: i32,
-    in_turn_start_ok: bool = true,
-    worker_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    inside_turn: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    worker_saw_overlap: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    worker_start_ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    worker: ?std.Thread = null,
-
-    fn workerStart(self: *@This()) void {
-        self.worker_started.store(true, .release);
-        const ok = engine_thread.threadStart(self.id);
-        if (self.inside_turn.load(.acquire)) {
-            self.worker_saw_overlap.store(true, .release);
-        }
-        self.worker_start_ok.store(ok, .release);
-    }
-
-    fn run(_: u64, raw: ?*anyopaque) callconv(.c) c_int {
-        const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
-        self.in_turn_start_ok = engine_thread.threadStart(self.id);
-        self.inside_turn.store(true, .release);
-        self.worker = std.Thread.spawn(.{}, workerStart, .{self}) catch return API_INVALID_ARGUMENT;
-        while (!self.worker_started.load(.acquire)) {
-            io.sleepMs(1);
-        }
-        io.sleepMs(25);
-        self.inside_turn.store(false, .release);
-        return API_OK;
-    }
-};
-
-test "c_api: primed fast Turn rejects in-turn thread_start and drains before cross-thread thread_start" {
-    const id = nextFastTurnTestId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, FastTurnPrimeProbe.run, null));
-
-    var probe = FastTurnThreadStartProbe{ .id = id };
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, FastTurnThreadStartProbe.run, &probe));
-    if (probe.worker) |t| t.join();
-    engine_thread.threadStop(id);
-
-    try std.testing.expect(!probe.in_turn_start_ok);
-    try std.testing.expect(!probe.worker_saw_overlap.load(.acquire));
-    try std.testing.expect(probe.worker_start_ok.load(.acquire));
-}
-
 const FastTurnBorrowGuardProbe = struct {
     id_a: i32,
     id_b: i32,
@@ -2624,10 +2575,9 @@ test "c_api: bind_local_f64 aborts before callback when coercion triggers cancel
     const id = helpers.nextInstanceId();
     var create_res = c_api.EngineCreateResultC{
         .struct_size = @sizeOf(c_api.EngineCreateResultC),
-        .flags = 0,
         .generation = 0,
     };
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, 0, &create_res));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, &create_res));
     defer c_api.jsbay_engine_destroy(id);
 
     const Probe = struct {

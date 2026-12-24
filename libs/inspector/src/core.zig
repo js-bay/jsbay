@@ -242,9 +242,7 @@ pub fn Module(comptime Host: type) type {
                 return;
             }
             state_mod.waitForTasks(state);
-            const running_owner = engine_thread.threadId(state.instance_id);
-            const owner_thread_id = if (running_owner != 0) running_owner else state.engine_thread_id.load(.seq_cst);
-            state.engine_thread_id.store(owner_thread_id, .seq_cst);
+            const owner_thread_id = state.engine_thread_id.load(.seq_cst);
             if (owner_thread_id == @as(u64, @intCast(std.Thread.getCurrentId()))) {
                 finalizeInspector(state);
                 return;
@@ -311,8 +309,6 @@ pub fn Module(comptime Host: type) type {
         }
 
         fn requeueRetiredFinalization(state: *InspectorState) void {
-            const running_owner = engine_thread.threadId(state.instance_id);
-            if (running_owner != 0) state.engine_thread_id.store(running_owner, .seq_cst);
             _ = state_mod.retireState(state);
             _ = dispatch.postTask(state.instance_id, .{
                 .ctx = @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(state.instance_id)))) + 1),

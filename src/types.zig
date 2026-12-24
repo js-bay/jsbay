@@ -96,8 +96,6 @@ pub const EngineConfig = struct {
     max_heap_size: usize = 0,
     /// Instance-level execution policy. Cooperative instances omit runtime interrupt watchdogs where optional and disable mid-script interrupt/budget APIs.
     execution_policy: ExecutionPolicy = .interruptible,
-    /// When true, the caller runs synchronous turns without host loop scheduling.
-    synchronous_mode: bool = false,
     /// Optional ES module loader vtable. When non-null, top-level `import` statements in sources evaluated through `engine.evalModule` / `engine.importModule` are dispatched here. The pointed-to `ModuleLoader` must outlive the engine instance — the engine does not take ownership.
     ///
     /// QuickJS / QuickJS-NG: `resolve`, `load`, and `free_resolved` are wired through the runtime module callbacks.

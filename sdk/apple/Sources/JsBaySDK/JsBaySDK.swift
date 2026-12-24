@@ -810,15 +810,14 @@ public final class Engine {
       throw JsBayError.status(JsBayStatus.invalidArgument)
     }
     var result = jsbay_engine_create_result_t(
-      struct_size: UInt32(MemoryLayout<jsbay_engine_create_result_t>.size), flags: 0, generation: 0)
-    let createFlags: UInt32 = synchronous ? UInt32(JSBAY_CREATE_FLAG_SYNCHRONOUS) : 0
+      struct_size: UInt32(MemoryLayout<jsbay_engine_create_result_t>.size), generation: 0)
     let createdStatus: jsbay_status_t
     if let limits {
       createdStatus = try limits.withCLimits {
-        jsbay_engine_create_ex(id, nil, $0, createFlags, &result)
+        jsbay_engine_create_ex(id, nil, $0, &result)
       }
     } else {
-      createdStatus = jsbay_engine_create_ex(id, nil, nil, createFlags, &result)
+      createdStatus = jsbay_engine_create_ex(id, nil, nil, &result)
     }
     guard createdStatus.rawValue == JSBAY_OK.rawValue else {
       throw JsBayError.status(Int32(createdStatus.rawValue))

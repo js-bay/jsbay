@@ -37,11 +37,6 @@ pub fn install(
     user_data: ?*anyopaque,
 ) bool {
     if (comptime !backend.isSpikeBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend)) return false;
-    // Escargot: refuse cross-thread install once the engine thread owns the Context.
-    if (comptime backend.active_backend == .escargot) {
-        const et = @import("../runtime/engine_thread.zig");
-        if (et.threadId(instance_id) != 0) return false;
-    }
     const ptrs = instance_map.getPtrs(instance_id) orelse return false;
     const ctx = ptrs.ctx;
 

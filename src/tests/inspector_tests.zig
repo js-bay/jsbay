@@ -167,31 +167,6 @@ pub fn hasResponseIdSince(alloc: std.mem.Allocator, messages: []const u8, start:
 // Tests
 // ---------------------------------------------------------------------------
 
-const InspectorEnabledTests = if (@import("build_options").inspector) struct {
-    test "inspector.start rejects intrinsic capture from a foreign thread after threadStart" {
-        const id = helpers.nextInstanceId();
-        try testing.expect(engine.create(id, .{}));
-        defer engine.destroy(id);
-        try testing.expect(engine_thread.threadStart(id));
-        defer engine_thread.threadStop(id);
-        var spins: usize = 0;
-        while (engine_thread.threadId(id) == 0 and spins < 10_000) : (spins += 1) std.Thread.yield() catch {};
-        try testing.expect(engine_thread.threadId(id) != 0);
-
-        const result = inspector.start(id, .{ .port = 0, .target_id = "foreign-start-owner" });
-        if (result) |handle| {
-            inspector.stop(handle);
-            return error.ForeignInspectorStartWasAccepted;
-        } else |err| {
-            try testing.expectEqualStrings("EngineThreadViolation", @errorName(err));
-        }
-    }
-};
-
-comptime {
-    _ = InspectorEnabledTests;
-}
-
 test "engine destroy cancels queued native tasks before an instance id can be reused" {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
@@ -343,48 +318,6 @@ test "dispatch queue allocation failure releases admission locks once" {
     try testing.expectEqual(@as(u32, 1), runs.load(.seq_cst));
 }
 
-const InspectorStartThreadRace = struct {
-    id: i32,
-    port: u16,
-    capture_entered: std.atomic.Value(bool) = .init(false),
-    release_capture: std.atomic.Value(bool) = .init(false),
-    thread_start_done: std.atomic.Value(bool) = .init(false),
-    thread_started: bool = false,
-    thread_running_during_cleanup: bool = false,
-    start_thread_id: u64 = 0,
-    cleanup_thread_id: u64 = 0,
-    engine_owner_during_cleanup: u64 = 0,
-    start_error_name: []const u8 = "",
-
-    fn afterCapture(ctx: ?*anyopaque) void {
-        const self: *InspectorStartThreadRace = @ptrCast(@alignCast(ctx.?));
-        self.capture_entered.store(true, .seq_cst);
-        while (!self.release_capture.load(.seq_cst)) std.Thread.yield() catch {};
-    }
-
-    fn duringCleanup(ctx: ?*anyopaque) void {
-        const self: *InspectorStartThreadRace = @ptrCast(@alignCast(ctx.?));
-        self.cleanup_thread_id = @intCast(std.Thread.getCurrentId());
-        self.engine_owner_during_cleanup = engine_thread.threadId(self.id);
-        self.thread_running_during_cleanup = self.engine_owner_during_cleanup != 0;
-    }
-
-    fn startInspector(self: *InspectorStartThreadRace) void {
-        self.start_thread_id = @intCast(std.Thread.getCurrentId());
-        const handle = inspector.start(self.id, .{ .port = self.port, .target_id = "start-thread-race" }) catch |err| {
-            self.start_error_name = @errorName(err);
-            return;
-        };
-        inspector.stop(handle);
-        self.start_error_name = "UnexpectedSuccess";
-    }
-
-    fn startEngineThread(self: *InspectorStartThreadRace) void {
-        self.thread_started = engine_thread.threadStart(self.id);
-        self.thread_start_done.store(true, .seq_cst);
-    }
-};
-
 const BoundTestPort = struct {
     fd: std.posix.fd_t,
     port: u16,
@@ -457,42 +390,6 @@ const ReentrantDestroyFinalizer = struct {
     }
 };
 
-const InspectorEnabledTests2 = if (@import("build_options").inspector) struct {
-    test "inspector start holds its context lease through transport failure cleanup" {
-        const id = helpers.nextInstanceId();
-        try testing.expect(engine.create(id, .{}));
-        defer engine.destroy(id);
-        const occupied = try BoundTestPort.open();
-        defer occupied.close();
-        var probe = InspectorStartThreadRace{ .id = id, .port = occupied.port };
-        inspector.setStartHooksForTesting(
-            InspectorStartThreadRace.afterCapture,
-            InspectorStartThreadRace.duringCleanup,
-            &probe,
-        );
-        defer inspector.setStartHooksForTesting(null, null, null);
-        const start_thread = try std.Thread.spawn(.{}, InspectorStartThreadRace.startInspector, .{&probe});
-        try testing.expect(spinUntil(&probe.capture_entered));
-        const engine_thread_start = try std.Thread.spawn(.{}, InspectorStartThreadRace.startEngineThread, .{&probe});
-        var spins: usize = 0;
-        while (spins < 100_000 and !probe.thread_start_done.load(.seq_cst)) : (spins += 1) std.Thread.yield() catch {};
-        const thread_start_escaped_capture_lease = probe.thread_start_done.load(.seq_cst);
-        probe.release_capture.store(true, .seq_cst);
-        start_thread.join();
-        engine_thread_start.join();
-        if (probe.thread_started) engine_thread.threadStop(id);
-        try testing.expect(!thread_start_escaped_capture_lease);
-        try testing.expect(!probe.thread_running_during_cleanup);
-        try testing.expectEqual(probe.start_thread_id, probe.cleanup_thread_id);
-        try testing.expectEqual(@as(u64, 0), probe.engine_owner_during_cleanup);
-        try testing.expectEqualStrings("TransportStartFailed", probe.start_error_name);
-    }
-};
-
-comptime {
-    _ = InspectorEnabledTests2;
-}
-
 test "engine destroy waits for an in-flight native task snapshot" {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
@@ -533,120 +430,6 @@ const InspectorEnabledTests3 = if (@import("build_options").inspector) struct {
         if (b.handle) |handle| inspector.stop(handle);
         try testing.expect(a.started != b.started);
         try testing.expectEqualStrings("AlreadyStarted", if (a.started) b.error_name else a.error_name);
-    }
-
-    const InspectorYieldStopProbe = struct {
-        id: i32,
-        handle: *inspector.Handle,
-        owner_yielded: std.atomic.Value(bool) = .init(false),
-        foreign_entered: std.atomic.Value(bool) = .init(false),
-        release_foreign: std.atomic.Value(bool) = .init(false),
-        owner_stop_started: std.atomic.Value(bool) = .init(false),
-        owner_stop_done: std.atomic.Value(bool) = .init(false),
-        foreign_eval_done: std.atomic.Value(bool) = .init(false),
-        owner_done: std.atomic.Value(bool) = .init(false),
-    };
-
-    fn holdInspectorForeignEval(
-        _: c_int,
-        data: ?*anyopaque,
-        _: u32,
-        _: ?[*]const host_value.HostValue,
-        out: *host_value.HostValue,
-    ) callconv(.c) c_int {
-        const probe: *InspectorYieldStopProbe = @ptrCast(@alignCast(data orelse return 1));
-        probe.foreign_entered.store(true, .seq_cst);
-        while (!probe.release_foreign.load(.seq_cst)) io.sleepMs(1);
-        host_value.clear(out);
-        return 0;
-    }
-
-    fn stopInspectorWhileYielded(data: ?*anyopaque) void {
-        const probe: *InspectorYieldStopProbe = @ptrCast(@alignCast(data orelse return));
-        if (!engine_thread.releaseForExternalEval(probe.id)) return;
-        probe.owner_yielded.store(true, .seq_cst);
-        const deadline = io.monotonicMilliseconds() + 3000;
-        while (!probe.foreign_entered.load(.seq_cst)) {
-            if (io.monotonicMilliseconds() >= deadline) {
-                _ = engine_thread.reacquire(probe.id);
-                probe.owner_done.store(true, .seq_cst);
-                return;
-            }
-            io.sleepMs(1);
-        }
-        probe.owner_stop_started.store(true, .seq_cst);
-        inspector.stop(probe.handle);
-        probe.owner_stop_done.store(true, .seq_cst);
-        _ = engine_thread.reacquire(probe.id);
-        probe.owner_done.store(true, .seq_cst);
-    }
-
-    fn runHeldInspectorForeignEval(probe: *InspectorYieldStopProbe) void {
-        const result = engine.evalScript(probe.id, "holdInspectorStop()", "<held-inspector-eval>");
-        helpers.freeEvalResult(result);
-        probe.foreign_eval_done.store(true, .seq_cst);
-    }
-
-    test "JSC inspector stop on yielded owner waits for foreign eval before freeing JS values" {
-        if (!backend.isJscApiBackend(backend.active_backend)) return error.SkipZigTest;
-        const id = helpers.nextInstanceId();
-        try testing.expect(engine.create(id, .{}));
-        defer engine.destroy(id);
-        const handle = try inspector.start(id, .{ .port = 0, .target_id = "jsc-yield-stop" });
-        var probe = InspectorYieldStopProbe{ .id = id, .handle = handle };
-        try testing.expect(engine_thread.hostInstall(id, "holdInspectorStop", holdInspectorForeignEval, @ptrCast(@constCast(&probe))));
-        try testing.expect(engine_thread.threadStart(id));
-        defer engine_thread.threadStop(id);
-        try testing.expect(engine_thread.postToEngineThread(id, stopInspectorWhileYielded, @ptrCast(@constCast(&probe))));
-
-        try testing.expect(spinUntil(&probe.owner_yielded));
-        const eval_thread = try std.Thread.spawn(.{}, runHeldInspectorForeignEval, .{@constCast(&probe)});
-        const owner_stop_started = spinUntil(&probe.owner_stop_started);
-        // Brief probe only: stop must remain blocked while the foreign eval holds the JSC gate. A long spinUntil would just burn time without proving more.
-        const stop_probe_deadline = io.monotonicMilliseconds() + 50;
-        var stop_finished_while_eval_held = false;
-        while (io.monotonicMilliseconds() < stop_probe_deadline) {
-            if (probe.owner_stop_done.load(.seq_cst)) {
-                stop_finished_while_eval_held = true;
-                break;
-            }
-            io.sleepMs(1);
-        }
-        probe.release_foreign.store(true, .seq_cst);
-        eval_thread.join();
-        const owner_finished = spinUntil(&probe.owner_done);
-        try testing.expect(owner_stop_started);
-        try testing.expect(!stop_finished_while_eval_held);
-        try testing.expect(owner_finished);
-        try testing.expect(probe.foreign_eval_done.load(.seq_cst));
-        try testing.expect(probe.owner_stop_done.load(.seq_cst));
-        try testing.expect(inspector_state.stateByInstance(id) == null);
-    }
-
-    test "threadStop lets the next legal eval take over retired inspector values" {
-        const id = helpers.nextInstanceId();
-        try testing.expect(engine.create(id, .{}));
-        defer engine.destroy(id);
-        const handle = try inspector.start(id, .{ .port = 0, .target_id = "thread-stop-retired-owner" });
-        const state = inspector_state.stateByInstance(id) orelse return error.InspectorStateMissing;
-        try testing.expect(engine_thread.threadStart(id));
-        try testing.expect(inspector_state.postInspectorTask(state, .{
-            .ctx = null,
-            .run = markStopScopeRun,
-        }));
-        var spins: usize = 0;
-        while (state.engine_thread_id.load(.seq_cst) == @as(u64, @intCast(std.Thread.getCurrentId())) and spins < 10_000) : (spins += 1) std.Thread.yield() catch {};
-        const worker_id = state.engine_thread_id.load(.seq_cst);
-        try testing.expect(worker_id != 0);
-        try testing.expect(worker_id != @as(u64, @intCast(std.Thread.getCurrentId())));
-        engine_thread.threadStop(id);
-
-        inspector.stop(handle);
-        try testing.expectEqual(@as(usize, 1), inspector_state.retiredStateCount(id));
-        const result = engine.evalScript(id, "6 * 7", "thread-stop-retired.js");
-        defer if (result.result) |text| std.heap.c_allocator.free(text);
-        try testing.expect(result.err == null);
-        try testing.expectEqual(@as(usize, 0), inspector_state.retiredStateCount(id));
     }
 };
 

@@ -166,23 +166,17 @@ pub fn ensureValueRegistry() void {
 
 pub const EngineCreateResultC = extern struct {
     struct_size: u32,
-    flags: u32,
     generation: u64,
 };
-
-const CREATE_FLAG_SYNCHRONOUS: u32 = 1 << 0;
 
 pub export fn jsbay_engine_create_ex(
     instance_id: c_int,
     options_arg: ?*const EngineCreateOptionsC,
     limits_arg: ?*const ResourceLimitsC,
-    create_flags: u32,
     out_result_arg: ?*EngineCreateResultC,
 ) c_int {
     const out_result = out_result_arg orelse return API_INVALID_ARGUMENT;
     if (out_result.struct_size < @sizeOf(EngineCreateResultC)) return API_INVALID_ARGUMENT;
-    if ((create_flags & ~CREATE_FLAG_SYNCHRONOUS) != 0) return API_INVALID_ARGUMENT;
-    out_result.flags = 0;
     out_result.generation = 0;
 
     var requested = backend.active_backend;
@@ -211,7 +205,6 @@ pub export fn jsbay_engine_create_ex(
     var config = cApiEngineConfig(log_handler, log_user_data, limits);
     config.max_heap_size = max_heap_size;
     config.execution_policy = exec_policy;
-    config.synchronous_mode = (create_flags & CREATE_FLAG_SYNCHRONOUS) != 0;
 
     const created_gen = engine.createWithBackendGeneration(id, config, requested) catch |err| {
         return switch (err) {
@@ -231,7 +224,6 @@ pub export fn jsbay_engine_create_ex(
         engine.destroyGeneration(id, created_gen);
         return API_INVALID_ARGUMENT;
     }
-    out_result.flags = create_flags;
     out_result.generation = created_gen;
     if (log_handler) |lh| lh(id, .info, "jsbay create ok", log_user_data);
     return API_OK;
@@ -557,11 +549,6 @@ pub const test_only = if (builtin.is_test) struct {
     pub const evalCStringFile = testEvalCStringFile;
     pub const evalCStringCached = testEvalCStringCached;
     pub const freeCString = testFreeCString;
-    pub const threadId = testThreadId;
-    pub const threadPost = testThreadPost;
-    pub const threadWait = testThreadWait;
-    pub const threadBarrier = testThreadBarrier;
-    pub const threadRun = testThreadRun;
     pub const threadEvalCString = testThreadEvalCString;
     pub const dispatchCString = testDispatchCString;
     pub const failNextKeyAllocation = api_backend.failNextKeyAllocationForTesting;
@@ -3060,58 +3047,6 @@ pub export fn jsbay_engine_run_bytecode(
 fn bytesOf(ptr: [*]const u8, len: usize) []const u8 {
     if (len == 0) return "";
     return ptr[0..len];
-}
-
-fn testThreadId(instance_id: c_int) u64 {
-    return engine_thread.threadId(@intCast(instance_id));
-}
-
-fn testThreadPost(
-    instance_id: c_int,
-    src: [*]const u8,
-    src_len: usize,
-    filename: [*]const u8,
-    filename_len: usize,
-) u64 {
-    return engine_thread.postScript(
-        @intCast(instance_id),
-        bytesOf(src, src_len),
-        bytesOf(filename, filename_len),
-    );
-}
-
-fn testThreadWait(
-    instance_id: c_int,
-    job_id: u64,
-    timeout_ms: u64,
-    out_result: *?[*:0]u8,
-    out_error: *?[*:0]u8,
-) c_int {
-    return engine_thread.waitJob(@intCast(instance_id), job_id, timeout_ms, out_result, out_error);
-}
-
-fn testThreadBarrier(instance_id: c_int, timeout_ms: u64) c_int {
-    return engine_thread.barrier(@intCast(instance_id), timeout_ms);
-}
-
-fn testThreadRun(
-    instance_id: c_int,
-    src: [*]const u8,
-    src_len: usize,
-    filename: [*]const u8,
-    filename_len: usize,
-    timeout_ms: u64,
-    out_result: *?[*:0]u8,
-    out_error: *?[*:0]u8,
-) c_int {
-    return engine_thread.runScript(
-        @intCast(instance_id),
-        bytesOf(src, src_len),
-        bytesOf(filename, filename_len),
-        timeout_ms,
-        out_result,
-        out_error,
-    );
 }
 
 fn testThreadEvalCString(

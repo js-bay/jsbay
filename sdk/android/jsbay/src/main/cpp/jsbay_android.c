@@ -309,8 +309,7 @@ static jlong create_ex(JNIEnv *e, jclass c, jint id, jlong max_timers, jlong max
                                    max_pending_bytes, max_pending_tasks))
         return 0;
     jsbay_engine_create_result_t res = {.struct_size = sizeof(res)};
-    uint32_t flags = synchronous ? JSBAY_CREATE_FLAG_SYNCHRONOUS : 0u;
-    jsbay_status_t st = jsbay_engine_create_ex(id, NULL, has_limits ? &limits : NULL, flags, &res);
+    jsbay_status_t st = jsbay_engine_create_ex(id, NULL, has_limits ? &limits : NULL, &res);
     return st == JSBAY_OK ? (jlong)res.generation : 0;
 }
 static jboolean create_with_limits(JNIEnv *e, jclass c, jint id, jlong max_timers,

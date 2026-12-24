@@ -101,7 +101,6 @@ pub const EngineInstance = struct {
     generation: u64 = 0,
     op_flags: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     execution_policy: @import("../types.zig").ExecutionPolicy = .interruptible,
-    synchronous_mode: bool = false,
     resources: *@import("resource_limits.zig").Budget,
     execution_cpu: ?*@import("execution_cpu.zig").Ledger = null,
     engine_handles: EngineHandles,

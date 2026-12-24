@@ -199,7 +199,6 @@ pub fn createWithBackendGeneration(instance_id: i32, config: types.EngineConfig,
             .execution_cpu = execution_cpu,
             .instance_id = instance_id,
             .execution_policy = config.execution_policy,
-            .synchronous_mode = config.synchronous_mode,
             .engine_handles = .{ .mono = .{ .runtime = runtime, .ctx = ctx } },
             .loop = loop,
             .timers = timers.TimerRegistry.initWithAllocator(alloc),
@@ -502,7 +501,7 @@ const TurnContext = struct {
     fn beforeTurn(context: ?*anyopaque) bool {
         const id = self(context).instance_id;
         @import("runtime/engine_thread.zig").onLoopAsync(id);
-        return !@import("runtime/engine_thread.zig").ownerHasYielded(id) and !instance_map.isTeardownPending(id);
+        return !instance_map.isTeardownPending(id);
     }
     fn prepare(context: ?*anyopaque, now: u64) bool {
         const id = self(context).instance_id;
@@ -806,8 +805,7 @@ pub fn destroyGeneration(instance_id: i32, generation: u64) void {
     engine_thread.unlockGenerationDestroyGate(&gate_lease);
     if (claim == .stale) return;
     if (claim == .already_claimed) {
-        if (!engine_thread.isTeardownOwnerThread(instance_id, generation) and
-            !engine_thread.isEngineThreadForGeneration(instance_id, generation))
+        if (!engine_thread.isTeardownOwnerThread(instance_id, generation))
             engine_thread.waitGenerationGone(instance_id, generation);
         return;
     }
@@ -816,7 +814,6 @@ pub fn destroyGeneration(instance_id: i32, generation: u64) void {
     engine_thread.enterTeardownOwner(&owner_lease, instance_id, generation);
     defer engine_thread.leaveTeardownOwner(&owner_lease);
     if (prepareDestroy(instance_id, generation)) return;
-    if (engine_thread.beginDestroy(instance_id, generation)) return;
     engine_thread.beforeDestroyClaimed(instance_id, generation);
 }
 
