@@ -1,6 +1,7 @@
 //! Generation-scoped source submissions executed by the owner's native dispatch queue.
 
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const engine = @import("../engine.zig");
 const dispatch = @import("dispatch.zig");
 const engine_thread = @import("owner_admission.zig");
@@ -51,9 +52,9 @@ pub const Submission = struct {
     }
 
     fn fence(instance_id: i32, generation: u64, seal_shutdown: bool, callback: ?Callback, user_data: ?*anyopaque) ?*Submission {
-        const submission = std.heap.c_allocator.create(Submission) catch return null;
+        const submission = process_allocator.allocator.create(Submission) catch return null;
         submission.* = .{
-            .allocator = std.heap.c_allocator,
+            .allocator = process_allocator.allocator,
             .instance_id = instance_id,
             .generation = generation,
             .source = &.{},
@@ -95,8 +96,8 @@ pub fn runScript(ctx: ?*anyopaque) void {
         }
     }
     const result = engine.evalScriptWithOptions(submission.instance_id, submission.source, submission.filename, .{ .stringify_result = false });
-    defer if (result.result) |value| std.heap.c_allocator.free(@constCast(value));
-    defer if (result.err_is_heap) if (result.err) |message| std.heap.c_allocator.free(@constCast(message));
+    defer if (result.result) |value| process_allocator.allocator.free(@constCast(value));
+    defer if (result.err_is_heap) if (result.err) |message| process_allocator.allocator.free(@constCast(message));
     if (result.err) |message| {
         submission.status = .exception;
         const detail = if (message.len == 0) "script exception" else message;
@@ -175,7 +176,7 @@ pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, g
 
 /// Copies source and filename before returning. An accepted submission completes exactly once after the dispatch turn checkpoint.
 pub fn postScript(instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
-    return postScriptWithAllocator(std.heap.c_allocator, instance_id, generation, source, filename, callback, user_data);
+    return postScriptWithAllocator(process_allocator.allocator, instance_id, generation, source, filename, callback, user_data);
 }
 
 /// A fence preserves queue order and can atomically seal a graceful shutdown once it entered the instance queue.
@@ -278,7 +279,7 @@ pub fn postGcWithAllocator(allocator: std.mem.Allocator, instance_id: i32, gener
 
 /// Generation-scoped asynchronous GC request posted to the engine event loop. Redundant requests are debounced.
 pub fn postGc(instance_id: i32, generation: u64) PostGcError!bool {
-    return postGcWithAllocator(std.heap.c_allocator, instance_id, generation);
+    return postGcWithAllocator(process_allocator.allocator, instance_id, generation);
 }
 
 const testing = std.testing;
@@ -345,7 +346,7 @@ test "submission: discards successful object results without invoking toJSON" {
     try testing.expectEqual(Status.completed, probe.status);
 
     const state = engine.evalScript(instance_id, "__submission_json_count + ':' + __submission_checkpoint", "<submission-result-check>");
-    defer if (state.result) |value| std.heap.c_allocator.free(@constCast(value));
+    defer if (state.result) |value| process_allocator.allocator.free(@constCast(value));
     try testing.expect(state.err == null);
     try testing.expectEqualStrings("0:1", state.result.?);
 }

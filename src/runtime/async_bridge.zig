@@ -3,6 +3,7 @@
 //! Call on the engine's owning thread only. Pumps that thread's event loop, so no other work happens on it aside from what the loop drains.
 
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const io = @import("../platform/io.zig");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
@@ -239,8 +240,8 @@ fn deleteGlobalProperty(ctx: ActiveEngine.Context, global: ActiveEngine.Value, k
 }
 
 fn freeEvalResult(res: @import("../types.zig").EvalResult) void {
-    if (res.result) |s| std.heap.c_allocator.free(@constCast(s));
+    if (res.result) |s| process_allocator.allocator.free(@constCast(s));
     if (res.err_is_heap) {
-        if (res.err) |e| std.heap.c_allocator.free(@constCast(e));
+        if (res.err) |e| process_allocator.allocator.free(@constCast(e));
     }
 }

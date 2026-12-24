@@ -6,6 +6,7 @@
 //! - withInstance(): hold the lock for a short closure (no JS callbacks inside)
 
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const builtin = @import("builtin");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
@@ -122,7 +123,7 @@ const TaskQueue = @import("task_queue.zig").TaskQueue;
 
 const InstanceMap = std.AutoHashMap(i32, *EngineInstance);
 
-pub var instances: InstanceMap = InstanceMap.init(std.heap.c_allocator);
+pub var instances: InstanceMap = InstanceMap.init(process_allocator.allocator);
 pub var mutex: sync.Mutex = .{};
 var next_generation: u64 = 1;
 const ref_admission = @import("ref_admission.zig");

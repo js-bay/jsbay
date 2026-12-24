@@ -3,6 +3,7 @@
 //! Consumers should keep protocol semantics outside the engine, but common work like resolving a global function, creating JS argument values, invoking it, and draining pending jobs belongs here.
 
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const tsfn = @import("tsfn.zig");
@@ -408,7 +409,7 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
             if (inst.native_task_queue.closed) return false;
             var admitted_task = self.task;
             admitted_task.resources = self.reservation.resources;
-            inst.native_task_queue.push(std.heap.c_allocator, admitted_task) catch return false;
+            inst.native_task_queue.push(process_allocator.allocator, admitted_task) catch return false;
             self.reservation.resources = null;
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
             inst.loop.wake();
@@ -452,7 +453,7 @@ fn postTaskChecked(instance_id: i32, expected_generation: ?u64, task: NativeTask
             if (!inst.resources.reserve(self.task.resource_kind, self.task.resource_bytes)) return false;
             var admitted_task = self.task;
             admitted_task.resources = inst.resources;
-            inst.native_task_queue.push(std.heap.c_allocator, admitted_task) catch {
+            inst.native_task_queue.push(process_allocator.allocator, admitted_task) catch {
                 inst.resources.release(self.task.resource_kind, self.task.resource_bytes);
                 return false;
             };
@@ -478,7 +479,7 @@ pub fn releaseAllTasksForInstance(instance_id: i32) void {
             return pending;
         }
     }{}) orelse return;
-    defer pending.deinit(std.heap.c_allocator);
+    defer pending.deinit(process_allocator.allocator);
     for (pending.items) |task| {
         defer if (task.resources) |resources| resources.release(task.resource_kind, task.resource_bytes);
         if (task.cancel) |cancel| cancel(task.ctx);
@@ -510,7 +511,7 @@ pub fn closeInstanceTasks(instance_id: i32) bool {
         if (task.complete) |complete| complete(task.completion_ctx);
     }
     var to_free = pending;
-    to_free.deinit(std.heap.c_allocator);
+    to_free.deinit(process_allocator.allocator);
     return true;
 }
 
@@ -664,7 +665,7 @@ pub fn callGlobalRetainedArgs(
     name: [*:0]const u8,
     args: []const DispatchArg,
 ) ?ActiveEngine.Value {
-    const allocator = std.heap.c_allocator;
+    const allocator = process_allocator.allocator;
     const js_args = allocator.alloc(ActiveEngine.Value, args.len) catch return null;
     defer allocator.free(js_args);
 

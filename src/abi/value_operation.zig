@@ -1,5 +1,6 @@
 //! C ABI operation ownership: admission, admitted re-read/pin, publication and release. Primary typed values and packed byte storage retain separate representations. No synchronous-binding policy or handle-table implementation lives here.
 const std = @import("std");
+const process_allocator = @import("../runtime/process_allocator.zig");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const engine_thread = @import("../runtime/owner_admission.zig");
@@ -736,7 +737,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         pub fn discardBytesResult(ctx: ActiveEngine.Context, result: api_backend.BytesResult) void {
             switch (result) {
-                .ok => |bytes| std.heap.c_allocator.free(bytes),
+                .ok => |bytes| process_allocator.allocator.free(bytes),
                 .exception => |exception| ActiveEngine.freeValue(ctx, exception),
                 .out_of_memory, .invalid_argument => {},
             }

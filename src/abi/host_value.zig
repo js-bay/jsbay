@@ -3,6 +3,7 @@
 //! The bytes match the C struct in the engine-thread ABI: tag 0 is undefined, tag 1 is a number, tag 2 is a string of `len` bytes. Input strings live for the callback; output storage must remain valid for the engine's copy after callback return.
 
 const std = @import("std");
+const process_allocator = @import("../runtime/process_allocator.zig");
 
 pub const tag_undefined: u32 = 0;
 pub const tag_number: u32 = 1;
@@ -35,7 +36,7 @@ pub fn clear(out: *HostValue) void {
 }
 
 pub fn dupeCString(slice: []const u8) ?[*:0]u8 {
-    const z = std.heap.c_allocator.allocSentinel(u8, slice.len, 0) catch return null;
+    const z = process_allocator.allocator.allocSentinel(u8, slice.len, 0) catch return null;
     @memcpy(z, slice);
     return z.ptr;
 }

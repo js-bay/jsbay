@@ -1,5 +1,6 @@
 //! Owner-thread eval admission, reentrant lease tracking, loop scopes, and teardown coordination.
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const builtin = @import("builtin");
 const buffer_borrow = @import("buffer_borrow.zig");
 const deferred_drain_mod = @import("deferred_drain.zig");
@@ -76,7 +77,7 @@ const State = struct {
 
 var g_mu: sync.Mutex = .{};
 var g_wake: sync.Condition = .init;
-var g_states: std.AutoHashMap(i32, *State) = std.AutoHashMap(i32, *State).init(std.heap.c_allocator);
+var g_states: std.AutoHashMap(i32, *State) = std.AutoHashMap(i32, *State).init(process_allocator.allocator);
 
 fn claimDestroyOwner(state: *State, owner: DestroyOwner) bool {
     return state.destroy_owner.cmpxchgStrong(
@@ -159,7 +160,7 @@ fn ensureState(instance_id: i32, generation: u64) StateError!*State {
         g_mu.unlock();
         thread_wait.waitRefsDrain(existing, builtin.is_test);
         deinitStateSynchronization(existing);
-        std.heap.c_allocator.destroy(existing);
+        process_allocator.allocator.destroy(existing);
         return ensureState(instance_id, generation);
     }
     if (builtin.is_test and fail_next_state_allocation_for_testing) {
@@ -167,7 +168,7 @@ fn ensureState(instance_id: i32, generation: u64) StateError!*State {
         g_mu.unlock();
         return error.OutOfMemory;
     }
-    const state = std.heap.c_allocator.create(State) catch {
+    const state = process_allocator.allocator.create(State) catch {
         g_mu.unlock();
         return error.OutOfMemory;
     };
@@ -178,7 +179,7 @@ fn ensureState(instance_id: i32, generation: u64) StateError!*State {
     g_states.put(instance_id, state) catch {
         g_mu.unlock();
         deinitStateSynchronization(state);
-        std.heap.c_allocator.destroy(state);
+        process_allocator.allocator.destroy(state);
         return error.OutOfMemory;
     };
     _ = state.refs.fetchAdd(1, .seq_cst);
@@ -748,7 +749,7 @@ fn finishBeforeDestroyClaimed(instance_id: i32, generation: u64, state: *State) 
     turn_directory.waitAndClearOnDestroy(instance_id, generation);
     thread_wait.waitRefsDrain(owned, builtin.is_test);
     deinitStateSynchronization(owned);
-    std.heap.c_allocator.destroy(owned);
+    process_allocator.allocator.destroy(owned);
     releaseHostBindings(instance_id);
     freeRuntimeArmedForGeneration(instance_id, generation);
     notifyGlobal();

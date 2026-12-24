@@ -1,4 +1,5 @@
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const instance_map = @import("instance_map.zig");
@@ -110,7 +111,7 @@ comptime {
 // ---- Module-global state registry --------------------------------------------
 
 pub var registry: std.AutoHashMap(i32, *InterruptState) =
-    std.AutoHashMap(i32, *InterruptState).init(std.heap.c_allocator);
+    std.AutoHashMap(i32, *InterruptState).init(process_allocator.allocator);
 // Lock order: instance_map.mutex may precede this mutex during engine publication; this mutex may precede polling_config.mutex. Never acquire instance_map.mutex or call JSC while holding this mutex.
 pub var registry_mutex: sync.Mutex = .{};
 pub var registry_condition: sync.Condition = .init;
@@ -142,7 +143,7 @@ pub fn init(instance_id: i32) bool {
 
 /// Install control state while an instance is being published under the instance-map lock. It must not look the instance up again: creation uses it before the instance becomes observable to normal readers.
 pub fn initForInstance(instance_id: i32, inst: *instance_map.EngineInstance) bool {
-    return initForInstanceWithHooks(instance_id, inst, std.heap.c_allocator, null, installInterruptHandlerAdapter, null);
+    return initForInstanceWithHooks(instance_id, inst, process_allocator.allocator, null, installInterruptHandlerAdapter, null);
 }
 
 pub const HandlerInstaller = *const fn (*instance_map.EngineInstance, *InterruptState, ?*anyopaque) bool;
@@ -339,7 +340,7 @@ pub fn deinit(instance_id: i32) bool {
 
 /// Remove handler state while the caller owns the instance lifetime, either through a control-plane lease or teardown ownership.
 pub fn deinitForInstance(instance_id: i32, inst: *instance_map.EngineInstance) bool {
-    return deinitForInstanceWithWaitObserver(instance_id, inst, std.heap.c_allocator, null, null);
+    return deinitForInstanceWithWaitObserver(instance_id, inst, process_allocator.allocator, null, null);
 }
 
 const DeinitWaitObserver = *const fn (?*anyopaque) void;

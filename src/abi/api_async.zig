@@ -1,6 +1,7 @@
 //! Thread-safe completion records for the public Promise C ABI.
 
 const std = @import("std");
+const process_allocator = @import("../runtime/process_allocator.zig");
 const builtin = @import("builtin");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
@@ -42,7 +43,7 @@ const Delivery = struct {
 };
 
 var mutex: sync.Mutex = .{};
-var requests = std.AutoHashMap(u64, *Request).init(std.heap.c_allocator);
+var requests = std.AutoHashMap(u64, *Request).init(process_allocator.allocator);
 var next_id: u64 = 1;
 
 var after_claim_hook: ?*const fn (u64, ?*anyopaque) void = null;
@@ -96,8 +97,8 @@ pub fn create(instance_id: types.InstanceId) CreateResult {
     defer if (!committed) {
         _ = api_value.release(public_handle);
     };
-    const request = std.heap.c_allocator.create(Request) catch return .{ .status = 6 };
-    defer if (!committed) std.heap.c_allocator.destroy(request);
+    const request = process_allocator.allocator.create(Request) catch return .{ .status = 6 };
+    defer if (!committed) process_allocator.allocator.destroy(request);
     mutex.lock();
     defer mutex.unlock();
     if (next_id == 0 or next_id == std.math.maxInt(u64)) return .{ .status = 6 };
@@ -152,21 +153,21 @@ pub fn complete(request_id: u64, outcome: Outcome, kind: PayloadKind, bytes: []c
         unclaim(request);
         return if (stale) 5 else 6;
     };
-    const data = std.heap.c_allocator.dupe(u8, bytes) catch {
+    const data = process_allocator.allocator.dupe(u8, bytes) catch {
         reservation.deinit();
         unclaim(request);
         return 6;
     };
-    const delivery = std.heap.c_allocator.create(Delivery) catch {
-        std.heap.c_allocator.free(data);
+    const delivery = process_allocator.allocator.create(Delivery) catch {
+        process_allocator.allocator.free(data);
         reservation.deinit();
         unclaim(request);
         return 6;
     };
     delivery.* = .{ .request = request, .action = .complete, .outcome = outcome, .kind = kind, .data = data };
     if (!dispatch.postReservedTaskWithToken(request.token, &reservation, .{ .ctx = delivery, .owner = request, .run = runDelivery, .cancel = cancelDelivery, .on_admitted = deliveryAdmitted, .resource_bytes = data.len })) {
-        std.heap.c_allocator.free(delivery.data);
-        std.heap.c_allocator.destroy(delivery);
+        process_allocator.allocator.free(delivery.data);
+        process_allocator.allocator.destroy(delivery);
         const stale = expiredGeneration(request.token);
         reservation.deinit();
         unclaim(request);
@@ -181,13 +182,13 @@ pub fn cancel(request_id: u64) c_int {
         .status => |status| return status,
     };
     notifyAfterClaim(request);
-    const delivery = std.heap.c_allocator.create(Delivery) catch {
+    const delivery = process_allocator.allocator.create(Delivery) catch {
         unclaim(request);
         return 6;
     };
     delivery.* = .{ .request = request, .action = .cancel };
     if (!dispatch.postTaskWithToken(request.token, .{ .ctx = delivery, .owner = request, .run = runDelivery, .cancel = cancelDelivery, .on_admitted = deliveryAdmitted })) {
-        std.heap.c_allocator.destroy(delivery);
+        process_allocator.allocator.destroy(delivery);
         const stale = expiredGeneration(request.token);
         unclaim(request);
         return if (stale) 5 else 6;
@@ -264,24 +265,24 @@ fn dropForOwner(request: *Request) void {
 }
 
 fn release(request: *Request) void {
-    if (request.refs.fetchSub(1, .seq_cst) == 1) std.heap.c_allocator.destroy(request);
+    if (request.refs.fetchSub(1, .seq_cst) == 1) process_allocator.allocator.destroy(request);
 }
 
 fn cancelDelivery(context: ?*anyopaque) void {
     const delivery: *Delivery = @ptrCast(@alignCast(context orelse return));
-    if (delivery.data.len != 0) std.heap.c_allocator.free(delivery.data);
+    if (delivery.data.len != 0) process_allocator.allocator.free(delivery.data);
     if (take(delivery.request) != .missing) {
         dropForOwner(delivery.request);
         release(delivery.request); // map reference
     }
     release(delivery.request); // delivery reference
-    std.heap.c_allocator.destroy(delivery);
+    process_allocator.allocator.destroy(delivery);
 }
 
 fn runDelivery(context: ?*anyopaque) void {
     const delivery: *Delivery = @ptrCast(@alignCast(context orelse return));
-    defer std.heap.c_allocator.destroy(delivery);
-    defer if (delivery.data.len != 0) std.heap.c_allocator.free(delivery.data);
+    defer process_allocator.allocator.destroy(delivery);
+    defer if (delivery.data.len != 0) process_allocator.allocator.free(delivery.data);
     const taken = take(delivery.request);
     if (taken == .missing) {
         release(delivery.request); // delivery reference

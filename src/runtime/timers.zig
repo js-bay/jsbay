@@ -1,5 +1,6 @@
 //! Cross-backend JavaScript timer scheduler. Loop owns the sole deadline heap.
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const async_stack = @import("../inspector/async_stack.zig");
 const backend = @import("../backend.zig");
 const instance_map = @import("instance_map.zig");
@@ -96,7 +97,7 @@ pub const TimerRegistry = struct {
     firing_tail: ?*TimerData = null,
     current_callback: ?*TimerData = null,
     pub fn init() TimerRegistry {
-        return initWithAllocator(std.heap.c_allocator);
+        return initWithAllocator(process_allocator.allocator);
     }
     pub fn initWithAllocator(allocator: std.mem.Allocator) TimerRegistry {
         return .{ .allocator = allocator, .entries = std.AutoHashMap(i32, *TimerData).init(allocator) };
@@ -446,7 +447,7 @@ fn fireOne(instance_id: i32, data: *TimerData, now_ms: u64, queued: *@import("js
             else
                 ActiveEngine.callFunctionNoArgs(ctx, dup_val);
             if (call_err) |message| {
-                defer std.heap.c_allocator.free(message);
+                defer process_allocator.allocator.free(message);
                 @import("../inspector/root.zig").exceptions.reportUncaught(instance_id, message, "");
             }
         }

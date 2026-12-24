@@ -3,6 +3,7 @@
 //! Bindings deliberately survive replacement of their global property: an old function can still be held by JavaScript.  They are released only during runtime teardown, after no callback can remain on the JS stack.
 
 const std = @import("std");
+const process_allocator = @import("../runtime/process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const api_value = @import("api_value.zig");
@@ -429,11 +430,11 @@ fn spikeTrampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEn
     defer api_value.revokeBorrowed(borrowed_this);
     var stack_handles: [INLINE_HANDLES_CAP]u64 = undefined;
     var heap_handles: ?[]u64 = null;
-    defer if (heap_handles) |h| std.heap.c_allocator.free(h);
+    defer if (heap_handles) |h| process_allocator.allocator.free(h);
     const handles_slice = if (argc <= INLINE_HANDLES_CAP)
         stack_handles[0..argc]
     else blk: {
-        const h = std.heap.c_allocator.alloc(u64, argc) catch return spikeThrow(ctx, "out of memory");
+        const h = process_allocator.allocator.alloc(u64, argc) catch return spikeThrow(ctx, "out of memory");
         heap_handles = h;
         break :blk h;
     };
