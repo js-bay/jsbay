@@ -16,7 +16,8 @@ pub const Status = enum(c_int) {
     cancelled = 2,
 };
 
-pub const Callback = *const fn (i32, u64, Status, ?[*]const u8, usize, ?*anyopaque) callconv(.c) void;
+const engine_handle = @import("../abi/engine_handle.zig");
+pub const Callback = *const fn (u64, Status, ?[*]const u8, usize, ?*anyopaque) callconv(.c) void;
 
 pub const Submission = struct {
     allocator: std.mem.Allocator,
@@ -119,8 +120,7 @@ pub fn complete(ctx: ?*anyopaque) void {
     if (submission.callback) |callback| {
         const message = submission.error_message;
         callback(
-            submission.instance_id,
-            submission.generation,
+            engine_handle.encode(submission.instance_id, submission.generation),
             submission.status,
             if (message) |text| text.ptr else null,
             if (message) |text| text.len else 0,
@@ -289,9 +289,7 @@ const Probe = struct {
     saw_error: bool = false,
 };
 
-fn record(instance_id: i32, generation: u64, status: Status, error_data: ?[*]const u8, error_len: usize, user_data: ?*anyopaque) callconv(.c) void {
-    _ = instance_id;
-    _ = generation;
+fn record(_: u64, status: Status, error_data: ?[*]const u8, error_len: usize, user_data: ?*anyopaque) callconv(.c) void {
     const probe: *Probe = @ptrCast(@alignCast(user_data orelse unreachable));
     probe.statuses[probe.calls] = status;
     probe.calls += 1;
@@ -333,7 +331,7 @@ test "submission: discards successful object results without invoking toJSON" {
         calls: usize = 0,
         status: Status = .cancelled,
 
-        fn record(_: i32, _: u64, status: Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+        fn record(_: u64, status: Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
             self.calls += 1;
             self.status = status;

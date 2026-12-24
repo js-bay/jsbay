@@ -1,14 +1,15 @@
 type BinarySource = ArrayBuffer | DataView | Int8Array | Uint8Array | Uint8ClampedArray | Int16Array | Uint16Array | Int32Array | Uint32Array | Float32Array | Float64Array | BigInt64Array | BigUint64Array;
 type Raw = object;
 export interface NativeBridge {
-  create(id: number): Raw;
-  createSynchronous(instanceId: number): Raw;
-  createWithLimits(id: number, maxTimers: number | bigint, maxTsfnHandles: number | bigint, maxPendingCalls: number | bigint, maxPendingBytes: number | bigint, maxPendingTasks: number | bigint): Raw;
+  create(): Raw;
+  createSynchronous(): Raw;
+  createWithLimits(maxTimers: number | bigint, maxTsfnHandles: number | bigint, maxPendingCalls: number | bigint, maxPendingBytes: number | bigint, maxPendingTasks: number | bigint): Raw;
   setResourceLimits(engine: Raw, maxTimers: number | bigint, maxTsfnHandles: number | bigint, maxPendingCalls: number | bigint, maxPendingBytes: number | bigint, maxPendingTasks: number | bigint): boolean;
   resourceUsage(engine: Raw): object;
   globalResourceUsage(): object;
-  listEngines(): number[];
-  snapshotEngine(id: number): object | null;
+  engineId(engine: Raw): bigint;
+  listEngines(): bigint[];
+  snapshotEngine(engine: bigint): object | null;
   close(engine: Raw): void;
   evaluate(engine: Raw, source: string | BinarySource, filename: string): Raw;
   evaluate(engine: Raw, source: string | BinarySource, filename: string, cacheDir: string, cacheVersion: string): Raw;
@@ -61,9 +62,9 @@ export interface NativeBridge {
   postScript(engine: Raw, source: string | BinarySource, filename: string, callback: (outcome: { status: number; error: string }) => void): boolean;
   postFence(engine: Raw, sealShutdown: boolean, callback: (outcome: { status: number; error: string }) => void): boolean;
   requestInterrupt(engine: Raw): boolean;
-  cancelEngine(instanceId: number, generation: bigint): boolean;
-  beginShutdown(instanceId: number, generation: bigint, graceMs: bigint): boolean;
-  shutdownStatus(instanceId: number, generation: bigint): { phase: number; remainingMs: bigint } | null;
+  cancelEngine(engine: bigint): boolean;
+  beginShutdown(engine: bigint, graceMs: bigint): boolean;
+  shutdownStatus(engine: bigint): { phase: number; remainingMs: bigint } | null;
   clearInterrupt(engine: Raw): boolean;
   setExecutionTimeLimit(engine: Raw, milliseconds: bigint): boolean;
   setExecutionBudget(engine: Raw, milliseconds: bigint): boolean;

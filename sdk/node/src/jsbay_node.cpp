@@ -62,7 +62,7 @@ struct CallbackBridge {
     std::mutex mutex;
     napi_threadsafe_function log = nullptr;
     napi_threadsafe_function event = nullptr;
-    int instance_id = 0;
+    jsbay_engine_t engine = JSBAY_ENGINE_INVALID;
     uintptr_t token = 0;
     bool closed = false;
     uint64_t log_epoch = 1;
@@ -97,7 +97,7 @@ struct CallbackHandle {
     bool event;
 };
 struct BridgeMessage {
-    int instance_id = 0;
+    jsbay_engine_t engine = JSBAY_ENGINE_INVALID;
     int level = 0;
     int kind = 0;
     int status = 0;
@@ -132,7 +132,7 @@ static void bridgeCallJs(napi_env env, napi_value callback, void *context, void 
     if (napi_get_undefined(env, &receiver) != napi_ok)
         return;
     if (message->level >= 0) {
-        if (napi_create_int32(env, message->instance_id, &args[0]) != napi_ok ||
+        if (napi_create_bigint_uint64(env, message->engine, &args[0]) != napi_ok ||
             napi_create_int32(env, message->level, &args[1]) != napi_ok ||
             napi_create_string_utf8(env, message->message.data(), message->message.size(),
                                     &args[2]) != napi_ok) {
@@ -152,7 +152,10 @@ static void bridgeCallJs(napi_env env, napi_value callback, void *context, void 
         return napi_create_int32(env, number, &value) == napi_ok &&
                napi_set_named_property(env, args[0], name, value) == napi_ok;
     };
-    if (!set_int("kind", message->kind) || !set_int("instanceId", message->instance_id) ||
+    napi_value engine_val;
+    if (napi_create_bigint_uint64(env, message->engine, &engine_val) != napi_ok ||
+        !set_int("kind", message->kind) ||
+        napi_set_named_property(env, args[0], "engine", engine_val) != napi_ok ||
         !set_int("status", message->status) ||
         napi_create_bigint_uint64(env, message->detail, &value) != napi_ok ||
         napi_set_named_property(env, args[0], "detail", value) != napi_ok) {
@@ -188,11 +191,12 @@ static void queueBridgeMessage(void *opaque, BridgeMessage *message, bool event)
         napi_call_threadsafe_function(function, message, napi_tsfn_nonblocking) != napi_ok)
         delete message;
 }
-static void nodeLogHandler(int id, jsbay_log_level_t level, const char *message, void *opaque) {
+static void nodeLogHandler(jsbay_engine_t id, jsbay_log_level_t level, const char *message,
+                           void *opaque) {
     auto *copy = new (std::nothrow) BridgeMessage{};
     if (!copy)
         return;
-    copy->instance_id = id;
+    copy->engine = id;
     copy->level = static_cast<int>(level);
     try {
         if (message)
@@ -209,7 +213,7 @@ static void nodeEventHandler(const jsbay_engine_event_t *event, void *opaque) {
     auto *copy = new (std::nothrow) BridgeMessage{};
     if (!copy)
         return;
-    copy->instance_id = event->instance_id;
+    copy->engine = event->engine;
     copy->level = -1;
     copy->kind = static_cast<int>(event->kind);
     copy->status = event->status;
@@ -370,7 +374,7 @@ static void submissionCallJs(napi_env env, napi_value, void *context, void *data
         (void)napi_reject_deferred(env, state->deferred, fallback);
     napi_release_threadsafe_function(state->function, napi_tsfn_release);
 }
-static void submissionCallback(int, uint64_t, jsbay_submission_status_t status,
+static void submissionCallback(jsbay_engine_t, jsbay_submission_status_t status,
                                const uint8_t *error_data, size_t error_len, void *opaque) {
     auto *state = static_cast<SubmissionState *>(opaque);
     state->status = status;
@@ -412,12 +416,11 @@ struct Engine {
     }
 #endif
     napi_env env = nullptr;
-    int id = 0;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     std::thread::id owner;
     bool closed = false, destroy_pending = false, destroyed = false;
     bool core_destroy_requested = false;
     bool synchronous = false;
-    uint64_t core_generation = 0;
     bool last_cache_hit = false;
     bool wrapper_finalized = false, cleanup_hook_registered = false,
          environment_cleaning_up = false;
@@ -507,7 +510,6 @@ static void releaseCompletion(Completion *completion) {
 static void completionFinalizer(napi_env, void *data, void *) {
     releaseCompletion(static_cast<Completion *>(data));
 }
-static std::atomic_int32_t next_instance_id{1};
 
 static void finishClose(Engine *engine);
 static void maybeDeleteEngine(Engine *engine);
@@ -731,8 +733,7 @@ static void fireTimer(uv_timer_t *timer) {
         if (turn.ready && !loop->owner->closed) {
             LoopTaskInvocation invocation{loop->owner, task, data};
             const jsbay_status_t status =
-                jsbay_engine_with_generation_scope(loop->owner->id, loop->owner->core_generation,
-                                                   invokeLoopTaskInGeneration, &invocation);
+                jsbay_engine_with_access(loop->owner->id, invokeLoopTaskInGeneration, &invocation);
             if (status != JSBAY_OK)
                 requestClose(loop->owner);
         } else
@@ -826,8 +827,8 @@ static void closeLoop(Engine *engine, bool detach_core) {
 static bool snapshotCurrentGeneration(Engine *engine) {
     jsbay_instance_snapshot_t snapshot{};
     snapshot.struct_size = sizeof(snapshot);
-    return jsbay_engine_snapshot(engine->id, &snapshot) &&
-           snapshot.generation == engine->core_generation;
+    return jsbay_engine_snapshot(engine->id, &snapshot) == JSBAY_OK &&
+           snapshot.engine == engine->id;
 }
 
 static void scheduleCloseWake(Engine *engine) {
@@ -863,16 +864,16 @@ static void releaseEngineGenerationInScope(void *user_data) noexcept {
     auto *engine = static_cast<Engine *>(user_data);
     releaseCoreValuesImpl(engine);
     invalidateNodeValues(engine, true);
-    jsbay_engine_destroy_generation(engine->id, engine->core_generation);
+    (void)jsbay_engine_destroy(engine->id);
 }
 
 static void finishCoreGenerationClose(Engine *engine) {
-    const jsbay_status_t status = jsbay_engine_with_generation_scope(
-        engine->id, engine->core_generation, releaseEngineGenerationInScope, engine);
+    const jsbay_status_t status =
+        jsbay_engine_with_access(engine->id, releaseEngineGenerationInScope, engine);
     if (status != JSBAY_OK) {
         releaseTurnKeys(engine);
         invalidateNodeValues(engine, false);
-        jsbay_engine_destroy_generation(engine->id, engine->core_generation);
+        (void)jsbay_engine_destroy(engine->id);
     }
 }
 
@@ -953,7 +954,8 @@ static void finishClose(Engine *engine) {
             engine->core_destroy_requested = true;
             finishCoreGenerationClose(engine);
         }
-        if (!jsbay_engine_is_destroyed(engine->id, engine->core_generation)) {
+        bool is_dest = true;
+        if (jsbay_engine_is_destroyed(engine->id, &is_dest) == JSBAY_OK && !is_dest) {
             scheduleCloseWake(engine);
             return;
         }
@@ -992,7 +994,8 @@ static void finishClose(Engine *engine) {
         engine->core_destroy_requested = true;
         finishCoreGenerationClose(engine);
     }
-    if (!jsbay_engine_is_destroyed(engine->id, engine->core_generation)) {
+    bool is_dest = true;
+    if (jsbay_engine_is_destroyed(engine->id, &is_dest) == JSBAY_OK && !is_dest) {
         scheduleCloseWake(engine);
         return;
     }
@@ -1233,7 +1236,7 @@ static bool sameValue(napi_env env, napi_value left, napi_value right) {
     return napi_strict_equals(env, left, right, &equal) == napi_ok && equal;
 }
 
-template <typename Fn> static jsbay_status_t runInTurn(int32_t id, Fn &&fn) {
+template <typename Fn> static jsbay_status_t runInTurn(jsbay_engine_t id, Fn &&fn) {
     struct Ctx {
         Fn *fn;
         jsbay_status_t inner;
@@ -1297,7 +1300,7 @@ static jsbay_status_t extractLocalBytesInScope(jsbay_scope_t scope, jsbay_local_
     return s;
 }
 
-static jsbay_status_t extractLocalInto(int32_t id, jsbay_value_t handle, NodeLocalIntoFn fn,
+static jsbay_status_t extractLocalInto(jsbay_engine_t id, jsbay_value_t handle, NodeLocalIntoFn fn,
                                        std::vector<uint8_t> *out, jsbay_value_t *out_ex) {
     *out_ex = 0;
     return runInTurn(id, [&](jsbay_scope_t scope) -> jsbay_status_t {
@@ -2015,8 +2018,8 @@ static void finish(napi_env env, Completion *completion, jsbay_status_t outcome,
     if (!engine)
         return;
     CompletionInvocation invocation{env, completion, outcome, value};
-    const jsbay_status_t status = jsbay_engine_with_generation_scope(
-        engine->id, engine->core_generation, finishCompletionInGeneration, &invocation);
+    const jsbay_status_t status =
+        jsbay_engine_with_access(engine->id, finishCompletionInGeneration, &invocation);
     if (status != JSBAY_OK)
         requestClose(engine);
 }
@@ -2243,11 +2246,9 @@ static napi_value evaluate(napi_env env, napi_callback_info info) {
     napi_valuetype filename_type = napi_undefined;
     if (count > 1)
         napi_typeof(env, args[1], &filename_type);
-    if (!requireEngine(env, engine) || engine->synchronous || count < 1)
-        return engine && engine->synchronous
-                   ? throwText(env,
-                               "synchronous engine supports TurnScope, key, and control APIs only")
-                   : throwText(env, "evaluate requires source and optional filename");
+    if (!requireEngine(env, engine) || count < 1)
+        return count < 1 ? throwText(env, "evaluate requires source and optional filename")
+                         : nullptr;
     if (filename_type != napi_undefined) {
         if (!filename.read(env, args[1]))
             return throwText(env, "evaluate requires source and optional filename");
@@ -2687,25 +2688,26 @@ struct EngineSetup {
     bool initialized = false;
 };
 
-static void initializeEngineInGeneration(void *user_data) noexcept {
+static void initializeEngineInAccess(void *user_data) noexcept {
     auto *setup = static_cast<EngineSetup *>(user_data);
     Engine *engine = setup->engine;
-    if (setup->limits && !jsbay_engine_set_resource_limits(engine->id, setup->limits))
+    if (setup->limits && jsbay_engine_set_resource_limits(engine->id, setup->limits) != JSBAY_OK)
         return;
-    if (!initializeIntrinsicsImpl(engine) ||
+    if (!initializeIntrinsicsImpl(engine))
+        return;
+    if (!engine->synchronous &&
         jsbay_engine_attach_loop(engine->id, scheduleLoop, cancelLoop, engine->loop) != JSBAY_OK)
         return;
-    if (engine->callbacks &&
-        !jsbay_engine_set_event_handler(engine->id, nodeEventHandler,
-                                        reinterpret_cast<void *>(engine->callbacks->token)))
+    if (engine->callbacks && jsbay_engine_set_event_handler(
+                                 engine->id, nodeEventHandler,
+                                 reinterpret_cast<void *>(engine->callbacks->token)) != JSBAY_OK)
         return;
     setup->initialized = true;
 }
 
 static bool initializeEngine(Engine *engine, const jsbay_resource_limits_t *limits) {
     EngineSetup setup{engine, limits, false};
-    const auto status = jsbay_engine_with_generation_scope(engine->id, engine->core_generation,
-                                                           initializeEngineInGeneration, &setup);
+    const auto status = jsbay_engine_with_access(engine->id, initializeEngineInAccess, &setup);
     return status == JSBAY_OK && setup.initialized;
 }
 static napi_value closeEngine(napi_env env, napi_callback_info info) {
@@ -2797,7 +2799,7 @@ static napi_value cancelEngine(napi_env env, napi_callback_info info) {
     Engine *engine = engineWithArgs(env, info, &count, args, 0);
     if (!engine || count)
         return throwText(env, "cancel takes no arguments");
-    return boolean(env, jsbay_engine_cancel(engine->id, engine->core_generation));
+    return boolean(env, jsbay_engine_cancel(engine->id) == JSBAY_OK);
 }
 static napi_value interruptEngine(napi_env env, napi_callback_info info) {
     size_t count = 0;
@@ -2805,8 +2807,7 @@ static napi_value interruptEngine(napi_env env, napi_callback_info info) {
     Engine *engine = engineWithArgs(env, info, &count, args, 0);
     if (!engine || count)
         return throwText(env, "requestInterrupt takes no arguments");
-    return boolean(
-        env, jsbay_engine_request_interrupt_for_generation(engine->id, engine->core_generation));
+    return boolean(env, jsbay_engine_request_interrupt(engine->id) == JSBAY_OK);
 }
 static napi_value beginShutdown(napi_env env, napi_callback_info info) {
     size_t count = 1;
@@ -2815,7 +2816,7 @@ static napi_value beginShutdown(napi_env env, napi_callback_info info) {
     uint64_t millis = 0;
     if (!engine || count != 1 || !unsignedArgument(env, args[0], &millis) || millis == 0)
         return throwText(env, "beginShutdown requires a positive grace period in milliseconds");
-    return boolean(env, jsbay_engine_begin_shutdown(engine->id, engine->core_generation, millis));
+    return boolean(env, jsbay_engine_begin_shutdown(engine->id, millis) == JSBAY_OK);
 }
 static napi_value shutdownStatus(napi_env env, napi_callback_info info) {
     size_t count = 0;
@@ -2824,7 +2825,7 @@ static napi_value shutdownStatus(napi_env env, napi_callback_info info) {
     if (!engine || count)
         return throwText(env, "shutdownStatus takes no arguments");
     jsbay_shutdown_status_t status{};
-    if (!jsbay_engine_shutdown_status(engine->id, engine->core_generation, &status))
+    if (jsbay_engine_shutdown_status(engine->id, &status) != JSBAY_OK)
         return undefined(env);
     napi_value out, phase;
     napi_create_object(env, &out);
@@ -2839,7 +2840,7 @@ static napi_value suspendEngine(napi_env env, napi_callback_info info) {
     Engine *engine = engineWithArgs(env, info, &count, args, 0);
     if (!engine || count)
         return throwText(env, "suspend takes no arguments");
-    return boolean(env, jsbay_engine_suspend(engine->id));
+    return boolean(env, jsbay_engine_suspend(engine->id) == JSBAY_OK);
 }
 static napi_value resumeEngine(napi_env env, napi_callback_info info) {
     size_t count = 0;
@@ -2847,7 +2848,7 @@ static napi_value resumeEngine(napi_env env, napi_callback_info info) {
     Engine *engine = engineWithArgs(env, info, &count, args, 0);
     if (!engine || count)
         return throwText(env, "resume takes no arguments");
-    return boolean(env, jsbay_engine_resume(engine->id));
+    return boolean(env, jsbay_engine_resume(engine->id) == JSBAY_OK);
 }
 static napi_value isSuspended(napi_env env, napi_callback_info info) {
     size_t count = 0;
@@ -2855,7 +2856,10 @@ static napi_value isSuspended(napi_env env, napi_callback_info info) {
     Engine *engine = engineWithArgs(env, info, &count, args, 0);
     if (!engine || count)
         return throwText(env, "isSuspended takes no arguments");
-    return boolean(env, jsbay_engine_is_suspended(engine->id));
+    {
+        bool susp = false;
+        return boolean(env, jsbay_engine_is_suspended(engine->id, &susp) == JSBAY_OK && susp);
+    }
 }
 static napi_value runGc(napi_env env, napi_callback_info info) {
     size_t count = 0;
@@ -2863,7 +2867,7 @@ static napi_value runGc(napi_env env, napi_callback_info info) {
     Engine *engine = engineWithArgs(env, info, &count, args, 0);
     if (!engine || count)
         return throwText(env, "runGc takes no arguments");
-    if (!jsbay_engine_run_gc(engine->id))
+    if (jsbay_engine_run_gc(engine->id) != JSBAY_OK)
         return throwStatus(env, JSBAY_UNSUPPORTED);
     return undefined(env);
 }
@@ -2917,8 +2921,8 @@ static napi_value postScript(napi_env env, napi_callback_info info) {
     napi_value promise = createSubmissionPromise(env, &state);
     if (!promise)
         return nullptr;
-    if (!jsbay_engine_post_script(engine->id, engine->core_generation, source_bytes, text(filename),
-                                  submissionCallback, state)) {
+    if (jsbay_engine_post_script(engine->id, source_bytes, text(filename), submissionCallback,
+                                 state) != JSBAY_OK) {
         napi_value error = nullptr, message = nullptr;
         if (napi_create_string_utf8(env, "JsBay rejected the script submission", NAPI_AUTO_LENGTH,
                                     &message) == napi_ok &&
@@ -2961,8 +2965,7 @@ static napi_value postFence(napi_env env, napi_callback_info info) {
     napi_value promise = createSubmissionPromise(env, &state);
     if (!promise)
         return nullptr;
-    if (!jsbay_engine_post_fence(engine->id, engine->core_generation, seal, submissionCallback,
-                                 state)) {
+    if (jsbay_engine_post_fence(engine->id, seal, submissionCallback, state) != JSBAY_OK) {
         napi_value error = nullptr, message = nullptr;
         if (napi_create_string_utf8(env, "JsBay rejected the submission fence", NAPI_AUTO_LENGTH,
                                     &message) == napi_ok &&
@@ -2987,7 +2990,7 @@ static napi_value setResourceLimits(napi_env env, napi_callback_info info) {
         return throwText(env, "resource limits require all five non-negative integer fields");
     if (engine->closed)
         return throwText(env, "JsBay engine closed");
-    return boolean(env, jsbay_engine_set_resource_limits(engine->id, &limits.value));
+    return boolean(env, jsbay_engine_set_resource_limits(engine->id, &limits.value) == JSBAY_OK);
 }
 static napi_value setAdmissionClass(napi_env env, napi_callback_info info) {
     size_t count = 1;
@@ -2997,9 +3000,10 @@ static napi_value setAdmissionClass(napi_env env, napi_callback_info info) {
     if (!engine || count != 1 || !string(env, args[0], &name) ||
         (name != "foreground" && name != "background"))
         return throwText(env, "admission class must be foreground or background");
-    return boolean(env, jsbay_engine_set_admission_class(
-                            engine->id, name == "background" ? JSBAY_ADMISSION_BACKGROUND
-                                                             : JSBAY_ADMISSION_FOREGROUND));
+    return boolean(env,
+                   jsbay_engine_set_admission_class(
+                       engine->id, name == "background" ? JSBAY_ADMISSION_BACKGROUND
+                                                        : JSBAY_ADMISSION_FOREGROUND) == JSBAY_OK);
 }
 static napi_value admissionClass(napi_env env, napi_callback_info info) {
     size_t count = 0;
@@ -3008,7 +3012,7 @@ static napi_value admissionClass(napi_env env, napi_callback_info info) {
     if (!engine || count)
         return throwText(env, "admissionClass takes no arguments");
     jsbay_admission_class_t value;
-    if (!jsbay_engine_get_admission_class(engine->id, &value))
+    if (jsbay_engine_get_admission_class(engine->id, &value) != JSBAY_OK)
         return throwStatus(env, JSBAY_UNSUPPORTED);
     napi_value out;
     napi_create_string_utf8(env, value == JSBAY_ADMISSION_BACKGROUND ? "background" : "foreground",
@@ -3023,7 +3027,7 @@ static napi_value engineSnapshot(napi_env env, napi_callback_info info) {
         return throwText(env, "snapshot takes no arguments");
     jsbay_instance_snapshot_t snapshot{};
     snapshot.struct_size = sizeof(snapshot);
-    if (!jsbay_engine_snapshot(engine->id, &snapshot))
+    if (jsbay_engine_snapshot(engine->id, &snapshot) != JSBAY_OK)
         return undefined(env);
     napi_value out;
     napi_create_object(env, &out);
@@ -3035,8 +3039,7 @@ static napi_value engineSnapshot(napi_env env, napi_callback_info info) {
     auto wide = [&](const char *name, uint64_t value) {
         napi_set_named_property(env, out, name, bigint(env, value));
     };
-    number("instanceId", static_cast<uint32_t>(snapshot.instance_id));
-    wide("generation", snapshot.generation);
+    wide("engine", snapshot.engine);
     wide("ownerThreadId", snapshot.owner_thread_id);
     number("loopMode", snapshot.loop_mode);
     number("flags", snapshot.flags);
@@ -3065,19 +3068,22 @@ static napi_value listEngines(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &count, nullptr, nullptr, nullptr);
     if (count)
         return throwText(env, "listEngines takes no arguments");
-    std::vector<int> ids;
+    std::vector<jsbay_engine_t> ids;
     try {
-        size_t capacity = jsbay_engine_list(nullptr, 0);
+        size_t capacity = 0;
+        if (jsbay_engine_list(nullptr, 0, &capacity) != JSBAY_OK)
+            return throwStatus(env, JSBAY_INVALID_ARGUMENT);
         constexpr size_t kMaxListAttempts = 3;
         for (size_t attempt = 0; attempt < kMaxListAttempts; ++attempt) {
             ids.resize(capacity);
-            const size_t total = jsbay_engine_list(ids.data(), ids.size());
+            size_t total = 0;
+            if (jsbay_engine_list(ids.data(), ids.size(), &total) != JSBAY_OK)
+                return throwStatus(env, JSBAY_INVALID_ARGUMENT);
             if (total <= ids.size()) {
                 ids.resize(total);
                 break;
             }
             if (attempt + 1 == kMaxListAttempts) {
-                // The C API may report more live engines than it copied when another Worker creates an engine concurrently.
                 break;
             }
             capacity = total;
@@ -3088,9 +3094,7 @@ static napi_value listEngines(napi_env env, napi_callback_info info) {
     napi_value out;
     napi_create_array_with_length(env, ids.size(), &out);
     for (size_t i = 0; i < ids.size(); ++i) {
-        napi_value id;
-        napi_create_int32(env, ids[i], &id);
-        napi_set_element(env, out, i, id);
+        napi_set_element(env, out, i, bigint(env, ids[i]));
     }
     return out;
 }
@@ -3101,7 +3105,7 @@ static napi_value globalResourceUsage(napi_env env, napi_callback_info info) {
         return throwText(env, "globalResourceUsage takes no arguments");
     jsbay_resource_global_usage_t usage{};
     usage.struct_size = sizeof(usage);
-    if (!jsbay_resource_global_usage(&usage))
+    if (jsbay_resource_global_usage(&usage) != JSBAY_OK)
         return throwStatus(env, JSBAY_UNSUPPORTED);
     napi_value out;
     napi_create_object(env, &out);
@@ -3158,25 +3162,16 @@ static napi_value setEventHandler(napi_env env, napi_callback_info info) {
     return replaceBridgeCallback(env, info, true);
 }
 struct ControlToken {
-    int32_t instance_id = 0;
-    uint64_t generation = 0;
+    jsbay_engine_t engine = JSBAY_ENGINE_INVALID;
 };
 static bool readControlToken(napi_env env, napi_value value, ControlToken *token) {
-    bool has_id = false, has_generation = false;
-    napi_value id_value, generation_value;
-    double id = 0;
+    bool has_engine = false;
+    napi_value engine_value;
     bool lossless = false;
-    return napi_has_named_property(env, value, "instanceId", &has_id) == napi_ok && has_id &&
-           napi_has_named_property(env, value, "generation", &has_generation) == napi_ok &&
-           has_generation &&
-           napi_get_named_property(env, value, "instanceId", &id_value) == napi_ok &&
-           napi_get_named_property(env, value, "generation", &generation_value) == napi_ok &&
-           napi_get_value_double(env, id_value, &id) == napi_ok && std::isfinite(id) && id >= 1 &&
-           id <= 2147483647 && std::floor(id) == id &&
-           napi_get_value_bigint_uint64(env, generation_value, &token->generation, &lossless) ==
-               napi_ok &&
-           lossless && token->generation != 0 &&
-           ((token->instance_id = static_cast<int32_t>(id)), true);
+    return napi_has_named_property(env, value, "engine", &has_engine) == napi_ok && has_engine &&
+           napi_get_named_property(env, value, "engine", &engine_value) == napi_ok &&
+           napi_get_value_bigint_uint64(env, engine_value, &token->engine, &lossless) == napi_ok &&
+           lossless && token->engine != JSBAY_ENGINE_INVALID;
 }
 static napi_value staticControl(napi_env env, napi_callback_info info, int operation) {
     size_t count = operation == 2 ? 2 : 1;
@@ -3184,21 +3179,20 @@ static napi_value staticControl(napi_env env, napi_callback_info info, int opera
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
     ControlToken token;
     if (count != (operation == 2 ? 2U : 1U) || !readControlToken(env, args[0], &token))
-        return throwText(env, "control requires {instanceId, generation: bigint}");
+        return throwText(env, "control requires {engine: bigint}");
     bool accepted = false;
     if (operation == 0)
-        accepted =
-            jsbay_engine_request_interrupt_for_generation(token.instance_id, token.generation);
+        accepted = jsbay_engine_request_interrupt(token.engine) == JSBAY_OK;
     else if (operation == 1)
-        accepted = jsbay_engine_cancel(token.instance_id, token.generation);
+        accepted = jsbay_engine_cancel(token.engine) == JSBAY_OK;
     else if (operation == 2) {
         uint64_t millis = 0;
         if (!unsignedArgument(env, args[1], &millis) || !millis)
             return throwText(env, "graceMs must be a positive integer");
-        accepted = jsbay_engine_begin_shutdown(token.instance_id, token.generation, millis);
+        accepted = jsbay_engine_begin_shutdown(token.engine, millis) == JSBAY_OK;
     } else {
         jsbay_shutdown_status_t status{};
-        if (!jsbay_engine_shutdown_status(token.instance_id, token.generation, &status))
+        if (jsbay_engine_shutdown_status(token.engine, &status) != JSBAY_OK)
             return undefined(env);
         napi_value out, phase;
         napi_create_object(env, &out);
@@ -3228,7 +3222,7 @@ static napi_value setExecutionLimit(napi_env env, napi_callback_info info) {
     uint64_t value;
     if (!engine || count != 1 || !unsignedArgument(env, args[0], &value))
         return throwText(env, "limit must be a non-negative safe integer in milliseconds");
-    const bool ok = jsbay_engine_set_execution_time_limit(engine->id, value);
+    const bool ok = jsbay_engine_set_execution_time_limit(engine->id, value) == JSBAY_OK;
     return ok ? undefined(env) : throwStatus(env, JSBAY_UNSUPPORTED);
 }
 static napi_value setExecutionBudget(napi_env env, napi_callback_info info) {
@@ -3238,7 +3232,7 @@ static napi_value setExecutionBudget(napi_env env, napi_callback_info info) {
     uint64_t value;
     if (!engine || count != 1 || !unsignedArgument(env, args[0], &value))
         return throwText(env, "budget must be a non-negative safe integer in milliseconds");
-    const bool ok = jsbay_engine_set_execution_budget(engine->id, value);
+    const bool ok = jsbay_engine_set_execution_budget(engine->id, value) == JSBAY_OK;
     return ok ? undefined(env) : throwStatus(env, JSBAY_UNSUPPORTED);
 }
 static napi_value setMemoryLimit(napi_env env, napi_callback_info info) {
@@ -3248,7 +3242,7 @@ static napi_value setMemoryLimit(napi_env env, napi_callback_info info) {
     uint64_t value;
     if (!engine || count != 1 || !unsignedArgument(env, args[0], &value))
         return throwText(env, "memory limit must be a non-negative safe integer in bytes");
-    const bool ok = jsbay_engine_set_memory_limit(engine->id, value);
+    const bool ok = jsbay_engine_set_memory_limit(engine->id, value) == JSBAY_OK;
     return ok ? undefined(env) : throwStatus(env, JSBAY_UNSUPPORTED);
 }
 static napi_value inspectorStart(napi_env env, napi_callback_info info) {
@@ -3259,7 +3253,8 @@ static napi_value inspectorStart(napi_env env, napi_callback_info info) {
     if (!engine || count != 1 || !unsignedArgument(env, args[0], &port) || port > 65535)
         return throwText(env, "inspector port must be an integer from 0 to 65535");
     uint16_t selected = 0;
-    if (!jsbay_engine_inspector_start(engine->id, static_cast<uint16_t>(port), &selected))
+    if (jsbay_engine_inspector_start(engine->id, static_cast<uint16_t>(port), &selected) !=
+        JSBAY_OK)
         return throwText(env, "inspector listener could not start; the transport may be disabled "
                               "or the port unavailable");
     napi_value result;
@@ -3283,7 +3278,7 @@ static napi_value resourceUsage(napi_env env, napi_callback_info info) {
         return throwText(env, "resourceUsage takes no arguments");
     jsbay_resource_usage_t usage{};
     usage.struct_size = sizeof(usage);
-    if (!jsbay_engine_get_resource_usage(engine->id, &usage))
+    if (jsbay_engine_get_resource_usage(engine->id, &usage) != JSBAY_OK)
         return throwStatus(env, JSBAY_UNSUPPORTED);
     napi_value out;
     napi_create_object(env, &out);
@@ -3314,7 +3309,7 @@ static napi_value memoryUsage(napi_env env, napi_callback_info info) {
         return throwText(env, "memoryUsage takes no arguments");
     jsbay_memory_usage_t usage{};
     usage.struct_size = sizeof(usage);
-    if (!jsbay_engine_get_memory_usage(engine->id, &usage))
+    if (jsbay_engine_get_memory_usage(engine->id, &usage) != JSBAY_OK)
         return throwStatus(env, JSBAY_UNSUPPORTED);
     napi_value out;
     napi_create_object(env, &out);
@@ -3395,8 +3390,8 @@ static napi_value engineMethodBoundary(napi_env env, napi_callback_info info) no
     if (!requireEngine(env, engine))
         return nullptr;
     GenerationInvocation invocation{env, info, Callback};
-    const jsbay_status_t status = jsbay_engine_with_generation_scope(
-        engine->id, engine->core_generation, invokeGenerationCallback, &invocation);
+    const jsbay_status_t status =
+        jsbay_engine_with_access(engine->id, invokeGenerationCallback, &invocation);
     if (status != JSBAY_OK) {
         if (status == JSBAY_INSTANCE_NOT_FOUND) {
             requestClose(engine);
@@ -3413,7 +3408,8 @@ static napi_value capabilities(napi_env env, napi_callback_info) {
     value.struct_size = sizeof(value);
     jsbay_engine_version_info_t version{};
     version.struct_size = sizeof(version);
-    if (!jsbay_library_capabilities(&value) || !jsbay_engine_version(&version))
+    if (jsbay_library_capabilities(&value) != JSBAY_OK ||
+        jsbay_engine_version(&version) != JSBAY_OK)
         return throwText(env, "could not read engine capabilities");
     napi_value out, backend, flags;
     napi_create_object(env, &out);
@@ -3437,33 +3433,33 @@ static napi_value capabilities(napi_env env, napi_callback_info) {
     return out;
 }
 
-static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log_handler,
-                               void *user_data, void (*destroy_callback)(void *),
+static napi_value createEngine(napi_env env, jsbay_log_handler_t log_handler, void *user_data,
+                               void (*destroy_callback)(void *),
                                std::shared_ptr<CallbackBridge> bridge = nullptr,
                                const jsbay_resource_limits_t *limits = nullptr,
                                bool synchronous = false) {
-    if (id < 1)
-        return throwText(env, "instanceId must be a positive int32");
-    jsbay_engine_create_options_t options{};
+    jsbay_engine_options_t options{};
     options.struct_size = sizeof(options);
     if (log_handler || bridge) {
         options.log_handler = log_handler ? log_handler : nodeLogHandler;
         options.log_user_data = log_handler ? user_data : reinterpret_cast<void *>(bridge->token);
     }
-    jsbay_engine_create_result_t create_result{};
-    create_result.struct_size = sizeof(create_result);
-    const jsbay_status_t create_status = jsbay_engine_create_ex(
-        id, (log_handler || bridge) ? &options : nullptr, limits, &create_result);
-    if (create_status != JSBAY_OK) {
+    options.limits = limits;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
+    const jsbay_status_t create_status =
+        jsbay_engine_create((log_handler || bridge || limits) ? &options : nullptr, &id);
+    if (create_status != JSBAY_OK || id == JSBAY_ENGINE_INVALID) {
         if (bridge) {
             releaseBridge(bridge);
             eraseCallbackBridge(bridge->token);
         }
         return throwText(env, "could not create JsBay engine");
     }
+    if (bridge)
+        bridge->engine = id;
     napi_value out = nullptr;
     if (napi_create_object(env, &out) != napi_ok) {
-        jsbay_engine_destroy_generation(id, create_result.generation);
+        (void)jsbay_engine_destroy(id);
         if (bridge) {
             releaseBridge(bridge);
             eraseCallbackBridge(bridge->token);
@@ -3472,7 +3468,7 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
     }
     auto *engine = new (std::nothrow) Engine{};
     if (!engine) {
-        jsbay_engine_destroy_generation(id, create_result.generation);
+        (void)jsbay_engine_destroy(id);
         if (bridge) {
             releaseBridge(bridge);
             eraseCallbackBridge(bridge->token);
@@ -3483,7 +3479,6 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
     engine->env = env;
     engine->id = id;
     engine->synchronous = synchronous;
-    engine->core_generation = create_result.generation;
     engine->owner = std::this_thread::get_id();
     engine->turn_slots.reserve(64);
     if (!synchronous) {
@@ -3491,7 +3486,7 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
         if (!engine->loop) {
             engine->wrapper_finalized = true;
             engine->destroyed = true;
-            jsbay_engine_destroy_generation(id, create_result.generation);
+            (void)jsbay_engine_destroy(id);
             if (bridge) {
                 releaseBridge(bridge);
                 eraseCallbackBridge(bridge->token);
@@ -3530,9 +3525,7 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
             requestClose(engine);
             return throwText(env, "could not initialize JsBay engine");
         }
-    } else if (engine->callbacks && !jsbay_engine_set_event_handler(
-                                        engine->id, nodeEventHandler,
-                                        reinterpret_cast<void *>(engine->callbacks->token))) {
+    } else if (!initializeEngine(engine, nullptr)) {
         engine->wrapper_finalized = true;
         requestClose(engine);
         return throwText(env, "could not initialize JsBay engine");
@@ -3659,14 +3652,11 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
         requestClose(engine);
         return throwText(env, "could not define JsBay engine methods");
     }
-    napi_value id_value, generation_value, token;
-    napi_create_int32(env, id, &id_value);
+    napi_value id_value, token;
+    napi_create_bigint_uint64(env, id, &id_value);
     napi_set_named_property(env, out, "id", id_value);
-    napi_create_bigint_uint64(env, engine->core_generation, &generation_value);
-    napi_set_named_property(env, out, "generation", generation_value);
     napi_create_object(env, &token);
-    napi_set_named_property(env, token, "instanceId", id_value);
-    napi_set_named_property(env, token, "generation", generation_value);
+    napi_set_named_property(env, token, "engine", id_value);
     napi_set_named_property(env, out, "controlToken", token);
     engine->embed_user_data = user_data;
     engine->embed_destroy_callback = destroy_callback;
@@ -3676,30 +3666,10 @@ static napi_value create(napi_env env, napi_callback_info info) {
     size_t count = 1;
     napi_value args[1];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
-    int32_t id = 0;
     napi_value log_callback = nullptr, event_callback = nullptr;
     ParsedLimits limits;
     bool synchronous = false;
     if (count == 1) {
-        napi_value value;
-        bool has_id = false;
-        if (napi_has_named_property(env, args[0], "instanceId", &has_id) != napi_ok)
-            return nullptr;
-        if (has_id) {
-            if (napi_get_named_property(env, args[0], "instanceId", &value) != napi_ok)
-                return nullptr;
-            napi_valuetype value_type;
-            double numeric_id = 0;
-            if (napi_typeof(env, value, &value_type) != napi_ok)
-                return nullptr;
-            if (value_type != napi_undefined) {
-                if (napi_get_value_double(env, value, &numeric_id) != napi_ok ||
-                    !std::isfinite(numeric_id) || numeric_id < 1 || numeric_id > 2147483647 ||
-                    std::floor(numeric_id) != numeric_id)
-                    return throwText(env, "instanceId must be a positive int32");
-                id = static_cast<int32_t>(numeric_id);
-            }
-        }
         bool has_log = false, has_event = false;
         if (napi_has_named_property(env, args[0], "onLog", &has_log) != napi_ok ||
             napi_has_named_property(env, args[0], "onEvent", &has_event) != napi_ok)
@@ -3739,24 +3709,12 @@ static napi_value create(napi_env env, napi_callback_info info) {
             synchronous = (mode_str == "synchronous");
         }
     }
-    if (id == 0) {
-        do {
-            id = next_instance_id.fetch_add(1);
-            if (id <= 0)
-                return throwText(env, "could not allocate a JsBay instance id");
-            jsbay_instance_snapshot_t snapshot{};
-            snapshot.struct_size = sizeof(snapshot);
-            if (!jsbay_engine_snapshot(id, &snapshot))
-                break;
-        } while (true);
-    }
     std::shared_ptr<CallbackBridge> bridge;
     try {
         bridge = std::make_shared<CallbackBridge>();
     } catch (...) {
         return throwStatus(env, JSBAY_OUT_OF_MEMORY);
     }
-    bridge->instance_id = id;
     bridge->token = allocateCallbackToken();
     if (!bridge->token)
         return throwText(env, "could not allocate callback token");
@@ -3774,17 +3732,17 @@ static napi_value create(napi_env env, napi_callback_info info) {
         releaseBridge(bridge);
         return throwText(env, "could not register JsBay callback bridge");
     }
-    return createEngine(env, id, nullptr, nullptr, nullptr, std::move(bridge),
+    return createEngine(env, nullptr, nullptr, nullptr, std::move(bridge),
                         limits.present ? &limits.value : nullptr, synchronous);
 }
 } // namespace
 #ifdef JSBAY_NODE_EMBEDDED
-extern "C" napi_value jsbay_node_create(napi_env env, int instance_id,
-                                        jsbay_log_handler_t log_handler, void *user_data,
+extern "C" napi_value jsbay_node_create(napi_env env, jsbay_log_handler_t log_handler,
+                                        void *user_data,
                                         jsbay_node_destroy_callback_t destroy_callback) {
     if (!initBufferValidation(env))
         return throwText(env, "could not initialize buffer validation");
-    return createEngine(env, instance_id, log_handler, user_data, destroy_callback);
+    return createEngine(env, log_handler, user_data, destroy_callback);
 }
 extern "C" void jsbay_node_close(napi_env env, napi_value value) {
     Engine *engine = unwrap(env, value);

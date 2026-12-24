@@ -15,6 +15,8 @@ pub const Backend = enum {
     jsvm,
 };
 
+pub const linkConsumer = build_support.linkConsumer;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});

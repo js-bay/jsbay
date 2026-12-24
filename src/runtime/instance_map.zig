@@ -60,6 +60,10 @@ pub const EngineInstance = struct {
         return backend.active_backend;
     }
 
+    pub fn handle(self: *const EngineInstance) u64 {
+        return @import("../abi/engine_handle.zig").encode(self.instance_id, self.generation);
+    }
+
     pub fn monoCtx(self: *const EngineInstance) ?ActiveEngine.Context {
         return self.engine_handles.mono.ctx;
     }
@@ -141,9 +145,9 @@ pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) bool {
     mutex.lock();
     defer mutex.unlock();
     if (instances.contains(instance.instance_id)) return false;
-    if (next_generation == 0) return false;
+    if (next_generation == 0) next_generation = 1;
     instance.generation = next_generation;
-    next_generation +%= 1;
+    next_generation = if (next_generation >= std.math.maxInt(u32)) 1 else next_generation + 1;
     instances.put(instance.instance_id, instance) catch return false;
     if (!on_inserted.call(instance)) {
         _ = instances.fetchRemove(instance.instance_id);
@@ -347,6 +351,15 @@ pub fn closeAdmissionAndGetGeneration(instance_id: i32) ?u64 {
     return inst.generation;
 }
 
+pub fn closeAdmissionForGeneration(instance_id: i32, expected_generation: u64) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    if (inst.generation != expected_generation) return false;
+    closeInstanceAdmission(inst);
+    return true;
+}
+
 /// Claim the final runtime teardown for one published instance generation.
 pub fn claimTeardown(instance_id: i32, expected_generation: ?u64) ?*EngineInstance {
     mutex.lock();
@@ -454,6 +467,25 @@ pub fn listIds(out_ids: ?[*]i32, cap: usize) usize {
         if (out_ids) |buf| {
             if (written < cap) {
                 buf[written] = entry.key_ptr.*;
+                written += 1;
+            }
+        }
+    }
+    return total;
+}
+
+pub fn listHandles(out_handles: ?[*]u64, cap: usize) usize {
+    mutex.lock();
+    defer mutex.unlock();
+    var total: usize = 0;
+    var written: usize = 0;
+    var it = instances.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.*.teardown_pending) continue;
+        total += 1;
+        if (out_handles) |buf| {
+            if (written < cap) {
+                buf[written] = entry.value_ptr.*.handle();
                 written += 1;
             }
         }

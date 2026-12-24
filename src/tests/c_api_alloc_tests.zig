@@ -14,18 +14,16 @@ fn noopTurn(_: u64, _: ?*anyopaque) callconv(.c) c_int {
 }
 
 test "c_api: turn API reports out of memory when engine thread state allocation fails" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     engine_thread_mod.failNextStateAllocationForTesting();
     try testing.expectEqual(@as(c_int, 6), c_api.jsbay_engine_with_turn(id, noopTurn, null));
 }
 
 test "c_api: evaluate reports out of memory when engine thread state allocation fails" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     engine_thread_mod.failNextStateAllocationForTesting();
     var value: u64 = 99;
@@ -36,16 +34,16 @@ test "c_api: evaluate reports out of memory when engine thread state allocation 
 }
 
 const EscargotCreateDestroyProbe = struct {
-    instance_id: i32,
+    engine: u64 = 0,
     success: std.atomic.Value(bool) = .init(true),
 
     fn run(self: *@This()) void {
         for (0..24) |_| {
-            if (!c_api.jsbay_engine_create(self.instance_id, null, null)) {
+            if (c_api.jsbay_engine_create(null, &self.engine) != 0) {
                 self.success.store(false, .seq_cst);
                 return;
             }
-            c_api.jsbay_engine_destroy(self.instance_id);
+            _ = c_api.jsbay_engine_destroy(self.engine);
         }
     }
 };
@@ -53,7 +51,7 @@ const EscargotCreateDestroyProbe = struct {
 test "c_api: Escargot reuses thread state across repeated engine lifetimes" {
     if (comptime backend.active_backend != .escargot) return error.SkipZigTest;
 
-    var probe = EscargotCreateDestroyProbe{ .instance_id = helpers.nextInstanceId() };
+    var probe = EscargotCreateDestroyProbe{};
     const worker = try std.Thread.spawn(.{}, EscargotCreateDestroyProbe.run, .{&probe});
     worker.join();
     try testing.expect(probe.success.load(.seq_cst));

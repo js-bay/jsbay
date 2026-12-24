@@ -31,7 +31,7 @@ pub const EvalResult = struct {
 };
 
 /// Log handler callback type. Consumers provide this to receive console.log output.
-pub const LogHandler = *const fn (i32, LogLevel, [*:0]const u8, ?*anyopaque) callconv(.c) void;
+pub const LogHandler = *const fn (u64, LogLevel, [*:0]const u8, ?*anyopaque) callconv(.c) void;
 
 /// Telemetry event kinds for `EngineEventHandler` (mirrors jsbay_engine_event_kind_t).
 pub const EngineEventKind = enum(c_int) {
@@ -45,7 +45,7 @@ pub const EngineEventKind = enum(c_int) {
 pub const EngineEvent = extern struct {
     struct_size: u32,
     kind: EngineEventKind,
-    instance_id: c_int,
+    engine: u64,
     status: i32 = 0,
     detail: u64 = 0,
     message: ?[*:0]const u8 = null,
@@ -65,7 +65,7 @@ pub const ErrorKind = enum(c_int) {
 pub const ErrorEvent = extern struct {
     struct_size: u32,
     kind: ErrorKind,
-    instance_id: c_int,
+    engine: u64,
     promise: u64,
     value: u64,
 };

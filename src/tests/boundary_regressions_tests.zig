@@ -101,3 +101,42 @@ test "regression: buffers.dropInstance clears pin_counts on engine teardown" {
     defer ActiveEngine.freeValue(ctx2, ab2);
     try testing.expect(!buffers.isPinned(id, ab2));
 }
+
+test "regression: forged invalid UTF-8 SSO tag is rejected as stale across C ABI" {
+    const forged_sso: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+    const Sso = sso_api.Operations(.{ .ok = 0, .invalid_argument = 2, .stale_value = 5 });
+    var buf: [6]u8 = undefined;
+    var out_len: usize = 99;
+    try testing.expectEqual(@as(c_int, 5), Sso.toUtf8(forged_sso, &buf, &out_len));
+    try testing.expectEqual(@as(usize, 0), out_len);
+
+    var eng: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
+    defer _ = c_api.jsbay_engine_destroy(eng);
+    try testing.expect(api_value.takeOwnedOrSynthesize(helpers.internalId(eng), forged_sso) == null);
+
+    const Probe = struct {
+        ok: bool = false,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return 2));
+            var u8_buf: [16]u8 = undefined;
+            var u8_len: usize = 0;
+            var lex: u64 = 0;
+            if (c_api.jsbay_local_to_utf8_into(scope, forged_sso, &u8_buf, u8_buf.len, &u8_len, &lex) != 5) return 2;
+
+            var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
+            if (c_api.jsbay_local_to_utf16(scope, forged_sso, &u16_buf, &lex) != 5 or u16_buf.data != null) return 2;
+
+            var obj: u64 = 0;
+            if (c_api.jsbay_local_new_object(scope, &obj) != 0) return 2;
+            if (c_api.jsbay_local_set(scope, obj, .{ .data = "k", .len = 1 }, forged_sso, &lex) != 5) return 2;
+
+            self.ok = true;
+            return 0;
+        }
+    };
+    var probe = Probe{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(eng, Probe.run, &probe));
+    try testing.expect(probe.ok);
+}

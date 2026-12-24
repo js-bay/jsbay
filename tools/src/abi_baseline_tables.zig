@@ -17,10 +17,7 @@ pub const baseline_c_symbols = [_][]const u8{
     "jsbay_engine_clear_interrupt",
     "jsbay_engine_compile_bytecode",
     "jsbay_engine_create",
-    "jsbay_engine_create_with_limits",
-    "jsbay_engine_create_with_options",
     "jsbay_engine_destroy",
-    "jsbay_engine_destroy_generation",
     "jsbay_engine_detach_loop",
     "jsbay_engine_evaluate",
     "jsbay_engine_get_admission_class",
@@ -36,7 +33,6 @@ pub const baseline_c_symbols = [_][]const u8{
     "jsbay_engine_post_gc",
     "jsbay_engine_post_script",
     "jsbay_engine_request_interrupt",
-    "jsbay_engine_request_interrupt_for_generation",
     "jsbay_engine_resume",
     "jsbay_engine_run_bytecode",
     "jsbay_engine_run_gc",
@@ -53,7 +49,7 @@ pub const baseline_c_symbols = [_][]const u8{
     "jsbay_engine_stop_loop",
     "jsbay_engine_suspend",
     "jsbay_engine_version",
-    "jsbay_engine_with_generation_scope",
+    "jsbay_engine_with_access",
     "jsbay_engine_with_local_scope",
     "jsbay_engine_with_turn",
     "jsbay_free_bytes",
@@ -151,13 +147,13 @@ pub const baseline_root_exports = [_][]const u8{
 };
 
 pub const baseline_c_api_types = [_][]const u8{
-    "Utf8",                 "Utf16",           "Utf16Buffer",       "Bytes",
-    "EvalOptions",          "VersionInfo",     "BackendC",          "CapabilityFlags",
-    "EngineCapabilitiesC",  "MemoryUsageC",    "Callback",          "Finalize",
-    "NativeSyncStart",      "LoopTask",        "LoopSchedule",      "LoopCancel",
-    "LogHandler",           "bridge_atoms",    "ResourceLimitsC",   "ResourceUsageC",
-    "ResourceGlobalUsageC", "AdmissionClassC", "InstanceSnapshotC", "SyncPayloadKindC",
-    "EngineCreateOptionsC",
+    "Utf8",                 "Utf16",                "Utf16Buffer",       "Bytes",
+    "EvalOptions",          "VersionInfo",          "BackendC",          "CapabilityFlags",
+    "EngineCapabilitiesC",  "MemoryUsageC",         "Callback",          "Finalize",
+    "NativeSyncStart",      "LoopTask",             "LoopSchedule",      "LoopCancel",
+    "LogHandler",           "bridge_atoms",         "ResourceLimitsC",   "ResourceUsageC",
+    "ResourceGlobalUsageC", "AdmissionClassC",      "InstanceSnapshotC", "SyncPayloadKindC",
+    "EngineOptionsC",       "EngineAccessCallback",
 };
 
 pub const baseline_dispatch_exports = [_][]const u8{

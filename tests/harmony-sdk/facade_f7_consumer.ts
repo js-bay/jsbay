@@ -9,8 +9,8 @@ function expect(condition: boolean, message: string): void {
 }
 
 function main(): void {
-  const first = Engine.create(1201);
-  const second = Engine.create(1202);
+  const first = Engine.create();
+  const second = Engine.create();
   let transient: Value | undefined;
   try {
     const inner = second.bind('inner', (_this: Value, _args: Value[]): Value => {

@@ -126,8 +126,7 @@ export declare interface ResourceLimits {
 }
 
 export declare interface InstanceSnapshot {
-  instanceId: number;
-  generation: bigint;
+  engine: bigint;
   ownerThreadId: bigint;
   loopMode: number;
   flags: number;
@@ -208,11 +207,13 @@ export declare enum EngineEventKind {
   LoopFailed = 3,
 }
 
-export type EventHandler = (kind: EngineEventKind, instanceId: number, status: number, detail: bigint, message: string | null) => void;
+export type EventHandler = (kind: EngineEventKind, engine: bigint, status: number, detail: bigint, message: string | null) => void;
 
 export declare class Engine {
   private constructor();
-  static create(instanceId: number, limits?: ResourceLimits): Engine;
+  readonly id: bigint;
+  static create(limits?: ResourceLimits): Engine;
+  static createSynchronous(): Engine;
   static globalResourceUsage(): ResourceGlobalUsage;
   evaluate(source: string | BinarySource, filename: string, cacheDir?: string, cacheVersion?: string): Value;
   postScript(source: string | BinarySource, filename: string, callback?: QueueCallback): boolean;
@@ -246,11 +247,11 @@ export declare class Engine {
   setAdmissionClass(cls: number): boolean;
   getAdmissionClass(): number;
   snapshot(): InstanceSnapshot | null;
-  static listEngines(): number[];
-  static snapshot(id: number): InstanceSnapshot | null;
-  static cancel(instanceId: number, generation: bigint): boolean;
-  static beginShutdown(instanceId: number, generation: bigint, graceMs: bigint): boolean;
-  static shutdownStatus(instanceId: number, generation: bigint): ShutdownStatus | null;
+  static listEngines(): bigint[];
+  static snapshot(engine: bigint): InstanceSnapshot | null;
+  static cancel(engine: bigint): boolean;
+  static beginShutdown(engine: bigint, graceMs: bigint): boolean;
+  static shutdownStatus(engine: bigint): ShutdownStatus | null;
   requestInterrupt(): boolean;
   clearInterrupt(): boolean;
   setExecutionTimeLimit(milliseconds: number | bigint): boolean;

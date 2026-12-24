@@ -15,25 +15,25 @@ var reentrant_context_seen = false;
 var reentrant_instance_id: i32 = 0;
 
 fn reentrantLog(
-    instance_id: i32,
+    instance_id: u64,
     _: types.LogLevel,
     _: [*:0]const u8,
     _: ?*anyopaque,
 ) callconv(.c) void {
-    reentrant_instance_id = instance_id;
-    reentrant_context_seen = engine.getContext(instance_id) != null;
+    reentrant_instance_id = helpers.internalId(instance_id);
+    reentrant_context_seen = engine.getContext(helpers.internalId(instance_id)) != null;
 }
 
 var self_destroyed_instance_id: i32 = 0;
 
 fn destroyFromLog(
-    instance_id: i32,
+    instance_id: u64,
     _: types.LogLevel,
     _: [*:0]const u8,
     _: ?*anyopaque,
 ) callconv(.c) void {
-    self_destroyed_instance_id = instance_id;
-    engine.destroy(instance_id);
+    self_destroyed_instance_id = helpers.internalId(instance_id);
+    engine.destroy(helpers.internalId(instance_id));
 }
 
 // ---------------------------------------------------------------------------
@@ -71,7 +71,7 @@ const LogCapture = struct {
 var g_log_capture: LogCapture = undefined;
 
 fn captureLog(
-    instance_id: i32,
+    instance_id: u64,
     level: types.LogLevel,
     msg: [*:0]const u8,
     user_data: ?*anyopaque,

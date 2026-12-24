@@ -13,7 +13,6 @@ async function main() {
     assert.throws(() => engine.evaluate('while (true) {}'))
     engine.setExecutionTimeLimit(0)
   }
-  assert.equal(addon.tryDuplicate(701), false)
   assert.equal(addon.stats().destroys, 0)
   engine.bindAsync('value', async () => 42)
   assert.equal(await engine.evaluateAsync('value()', 'embed-async.js'), 42)
@@ -46,7 +45,7 @@ async function main() {
   assert.equal(addon.stats().destroys, 5)
   const replaced = addon.create(705)
   const staleValues = [replaced.value({ oldGeneration: true }), replaced.evaluateValue('43')]
-  assert.equal(addon.destroyAndReplace(705), true)
+  assert.equal(addon.destroyAndReplace(replaced.id), true)
   assert.throws(() => replaced.evaluate('globalThis.replacementProbe = true', 'stale.js'))
   assert.throws(() => replaced.evaluateValue('43', 'stale-value.js'))
   assert.throws(() => replaced.value({ fromOldEngine: true }))
@@ -70,7 +69,7 @@ async function main() {
   const raced = addon.create(706)
   try {
     console.log('embedded generation replacement: starting concurrent destroy')
-    assert.equal(addon.raceDestroyAndReplace(706, raced.generation), true)
+    assert.equal(addon.raceDestroyAndReplace(raced.id), true)
     console.log('embedded generation replacement: destroy and replace returned')
     assert.throws(() => raced.evaluate('40 + 2', 'raced-stale.js'))
     console.log('embedded generation replacement: stale evaluation rejected')

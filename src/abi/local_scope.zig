@@ -4355,7 +4355,7 @@ pub const zig_scope = struct {
     };
 
     fn enterTypedScope(
-        instance_id: i32,
+        engine_handle: u64,
         comptime as_turn: bool,
         context: anytype,
         comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void,
@@ -4377,19 +4377,19 @@ pub const zig_scope = struct {
         };
         var state = State{ .ctx = context };
         const status = if (as_turn)
-            @import("../c_api.zig").jsbay_engine_with_turn(@intCast(instance_id), State.run, &state)
+            @import("../c_api.zig").jsbay_engine_with_turn(engine_handle, State.run, &state)
         else
-            @import("../c_api.zig").jsbay_engine_with_local_scope(@intCast(instance_id), State.run, &state);
+            @import("../c_api.zig").jsbay_engine_with_local_scope(engine_handle, State.run, &state);
         try statusToError(status);
         if (state.err) |err| return err;
     }
 
-    pub fn withTurn(instance_id: i32, context: anytype, comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void) !void {
-        return enterTypedScope(instance_id, true, context, callback);
+    pub fn withTurn(engine_handle: u64, context: anytype, comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void) !void {
+        return enterTypedScope(engine_handle, true, context, callback);
     }
 
-    pub fn withLocalScope(instance_id: i32, context: anytype, comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void) !void {
-        return enterTypedScope(instance_id, false, context, callback);
+    pub fn withLocalScope(engine_handle: u64, context: anytype, comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void) !void {
+        return enterTypedScope(engine_handle, false, context, callback);
     }
 };
 

@@ -3,7 +3,7 @@ package io.jsbay
 /** Owns one pending core loop task on the Engine's creating Looper. */
 internal class LoopDriver(
     private val nativeBinding: Long,
-    private val engineId: Int,
+    private val engineId: Long,
 ) {
     private val handler: Any
     private val removeCallbacks: java.lang.reflect.Method

@@ -152,12 +152,16 @@ async function main() {
     first.close()
     second.close()
   }
-  const duplicate = addon.Engine.create({ instanceId: 8137 })
+  const syncEngine = addon.Engine.create({ mode: 'synchronous' })
   try {
-    assert.throws(() => addon.Engine.create({ instanceId: 8137 }))
-    assert.equal(duplicate.evaluate('40 + 2'), 42)
+    assert.equal(typeof syncEngine.id, 'bigint')
+    assert.equal(syncEngine.evaluate('40 + 2'), 42)
+    syncEngine.bind('addTwo', (a, b) => a + b)
+    assert.equal(syncEngine.evaluate('addTwo(20, 22)'), 42)
+    assert.throws(() => syncEngine.evaluate('throw new TypeError("sync boom")'), /sync boom/)
+    assert.equal(await syncEngine.evaluateAsync('Promise.resolve(99)'), 99)
   } finally {
-    duplicate.close()
+    syncEngine.close()
   }
   console.log('node SDK consumer passed')
 }

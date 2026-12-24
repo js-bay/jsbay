@@ -159,7 +159,30 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             callback: @import("local_scope.zig").LocalScopeCallback,
             user_data: ?*anyopaque,
         ) ?c_int {
+            return tryRunFastScopeOrTurnImpl(id, null, as_turn, callback, user_data);
+        }
+
+        pub fn tryRunFastScopeOrTurnForGeneration(
+            id: i32,
+            expected_generation: u64,
+            comptime as_turn: bool,
+            callback: @import("local_scope.zig").LocalScopeCallback,
+            user_data: ?*anyopaque,
+        ) ?c_int {
+            return tryRunFastScopeOrTurnImpl(id, expected_generation, as_turn, callback, user_data);
+        }
+
+        fn tryRunFastScopeOrTurnImpl(
+            id: i32,
+            expected_generation: ?u64,
+            comptime as_turn: bool,
+            callback: @import("local_scope.zig").LocalScopeCallback,
+            user_data: ?*anyopaque,
+        ) ?c_int {
             if (findFastFrame(id)) |frame| {
+                if (expected_generation) |gen| {
+                    if (frame.inst.generation != gen) return API_INSTANCE_NOT_FOUND;
+                }
                 if (frame.is_packed) return API_UNSUPPORTED;
                 if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
                 if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;

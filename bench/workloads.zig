@@ -458,9 +458,9 @@ fn benchCallJsOpts(
         else => unreachable,
     };
 
-    const id = allocId(next_id);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var fn_v: abi.jsbay_value_t = 0;
     {
@@ -642,9 +642,9 @@ fn benchCallJs1Scoped(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32,
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay local scope API" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const fn_v = try jsbayEvalOk(id, "globalThis.__c = 0; globalThis.__f = function(x){ __c++; return x + 1; }; globalThis.__f", "<setup>");
     defer _ = abi.jsbay_value_release(fn_v);
@@ -771,9 +771,9 @@ fn benchHostCallback(
         .json => "globalThis.__jobj = {name:'jsbay',id:42,active:true,tags:['a','b','c']}; globalThis.__drive = function(n){ let s=0; for(let i=0;i<n;i++){ const r = hostJson(__jobj); s += r.id; } return s; }; 0",
     };
 
-    const id = allocId(next_id);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var fn_noop: abi.jsbay_value_t = 0;
     var exc: abi.jsbay_value_t = 0;
@@ -880,9 +880,9 @@ fn benchCallManyF64(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay call_many_f64 ABI" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const fn_v = try jsbayEvalOk(id, "globalThis.__draw4 = function(x,y,w,h){ return x + y + w + h; }; globalThis.__draw4", "<draw>");
     defer _ = abi.jsbay_value_release(fn_v);
@@ -990,9 +990,9 @@ const NativeObjCreateCtx = struct {
 };
 
 fn benchObjectCreate(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: []const u8) !WorkloadOutcome {
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
     var j_ctx: JsbayObjCreateCtx = .{ .id = id };
 
     var nat_eng: ?native_backend.NativeContext = null;
@@ -1103,9 +1103,9 @@ fn benchPropertyAccess(
     skip_rewind: bool,
 ) !WorkloadOutcome {
     const setup_src: [:0]const u8 = "({k0:0,k1:1,k2:2,k3:3,k4:42,k5:5,k6:6,k7:7})";
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const obj = try jsbayEvalOk(id, setup_src, "<prop>");
     defer _ = abi.jsbay_value_release(obj);
@@ -1209,9 +1209,9 @@ fn benchPropGetHitScoped(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay keyed local scope API" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const obj = try jsbayEvalOk(id, "({k0:0,k1:1,k2:2,k3:3,k4:42,k5:5,k6:6,k7:7})", "<prop>");
     defer _ = abi.jsbay_value_release(obj);
@@ -1233,9 +1233,9 @@ fn benchPropGetHitScoped(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i
 }
 fn benchPropKeyPaired(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, is_set: bool) !WorkloadOutcome {
     const setup_src: [:0]const u8 = "({k0:0,k1:1,k2:2,k3:3,k4:42,k5:5,k6:6,k7:7})";
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const obj = try jsbayEvalOk(id, setup_src, "<prop>");
     defer _ = abi.jsbay_value_release(obj);
@@ -1286,9 +1286,9 @@ fn benchRecordCallF64(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32,
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay record_call_f64 ABI" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const fn_v = try jsbayEvalOk(id, "globalThis.__touch = function(e){ return e.x + e.y + e.w + e.h; }; globalThis.__touch", "<touch>");
     defer _ = abi.jsbay_value_release(fn_v);
@@ -1344,9 +1344,9 @@ fn benchRecordCallManyF64(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay columnar record_call_many ABI" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const fn_v = try jsbayEvalOk(id, "(function(o){ return o.x + o.y + o.phase + o.alpha; })", "<record_many>");
     defer _ = abi.jsbay_value_release(fn_v);
@@ -1402,9 +1402,9 @@ fn benchPropSetNew(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _:
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay-only fresh-object isolation" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const batch: usize = 512;
     const MeasureCtx = struct {
@@ -1491,8 +1491,8 @@ const NativeRetainCtx = struct {
 };
 
 fn benchHandleRetainReleaseWithId(a: std.mem.Allocator, cfg: harness.BenchConfig, id: i32) !WorkloadOutcome {
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const obj = try jsbayCreateRetainedEmptyObj(id);
     defer _ = abi.jsbay_value_release(obj);
@@ -1605,9 +1605,9 @@ fn benchStringRoundtrip(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i3
     const scratch = try a.alloc(u8, input.len + 64);
     defer a.free(scratch);
 
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var j_ctx: JsbayStrCtx = .{ .id = id, .input = input, .scratch = scratch };
     var nat_eng: ?native_backend.NativeContext = null;
@@ -1682,9 +1682,9 @@ fn benchStringSso6B(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay-specific register SSO API" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
     var ctx: JsbaySsoCtx = .{ .id = id };
     return try runPairedOrSingle(
         a,
@@ -1764,9 +1764,9 @@ fn benchArrayBufferCopy(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i3
     const scratch = try a.alloc(u8, payload_len);
     defer a.free(scratch);
 
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var j_ctx: JsbayBufCopyCtx = .{ .id = id, .input = input, .scratch = scratch };
     var nat_eng: ?native_backend.NativeContext = null;
@@ -1846,9 +1846,9 @@ const NativeBufNoCopyCtx = struct {
 };
 
 fn benchBufNoCopy64K(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: []const u8) !WorkloadOutcome {
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var j_ctx: JsbayBufNoCopyCtx = .{ .id = id };
     var nat_eng: ?native_backend.NativeContext = null;
@@ -1922,9 +1922,9 @@ const NativeJsonParseCtx = struct {
 };
 
 fn benchJsonParseSmall(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: []const u8) !WorkloadOutcome {
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var j_ctx: JsbayJsonParseCtx = .{ .id = id };
     var nat_eng: ?native_backend.NativeContext = null;
@@ -2001,9 +2001,9 @@ const NativeJsonStringifyCtx = struct {
 };
 
 fn benchJsonStringifySmall(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: []const u8) !WorkloadOutcome {
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const obj = try jsbayCreateRetainedJson(id, JSON_SMALL);
     defer _ = abi.jsbay_value_release(obj);
@@ -2110,9 +2110,9 @@ const NativeEvalCtx = struct {
 };
 
 fn benchEvalScript(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, src: [:0]const u8, expected_num: f64) !WorkloadOutcome {
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var j_ctx: JsbayEvalCtx = .{ .id = id, .src = src, .expected_num = expected_num };
     var nat_eng: ?native_backend.NativeContext = null;
@@ -2180,9 +2180,9 @@ fn benchBytecodeCompile(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i3
     if (!hasCapability(abi.JSBAY_CAP_EXPLICIT_BYTECODE)) {
         return unsupportedOutcome(cfg, "backend lacks JSBAY_CAP_EXPLICIT_BYTECODE", true);
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var j_ctx: JsbayBytecodeCompileCtx = .{ .id = id, .src = BYTECODE_SCRIPT };
     var nat_eng: ?native_backend.NativeContext = null;
@@ -2267,9 +2267,9 @@ fn benchBytecodeRun(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _
     if (!hasCapability(abi.JSBAY_CAP_EXPLICIT_BYTECODE)) {
         return unsupportedOutcome(cfg, "backend lacks JSBAY_CAP_EXPLICIT_BYTECODE", true);
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var bc: abi.jsbay_bytes_t = .{ .data = null, .len = 0 };
     var exc: abi.jsbay_value_t = 0;
@@ -2329,9 +2329,9 @@ const CacheEvalCtx = struct {
                 std.Io.Dir.cwd().deleteTree(bench_io, sub_dir) catch {};
             };
 
-            const id = allocId(self.next_id);
-            if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-            defer abi.jsbay_engine_destroy(id);
+            var id: u64 = 0;
+            if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+            defer _ = abi.jsbay_engine_destroy(id);
 
             var hit = false;
             var opts: abi.jsbay_engine_evaluate_options_t = .{
@@ -2373,9 +2373,9 @@ fn benchEvalCache(
     try std.Io.Dir.cwd().createDirPath(bench_io, hit_dir);
 
     if (expect_hit) {
-        const warm_id = allocId(nid);
-        if (!abi.jsbay_engine_create(warm_id, null, null)) return error.EngineCreateFailed;
-        defer abi.jsbay_engine_destroy(warm_id);
+        var warm_id: u64 = 0;
+        if (abi.jsbay_engine_create(null, &warm_id) != 0) return error.EngineCreateFailed;
+        defer _ = abi.jsbay_engine_destroy(warm_id);
         var hit = false;
         var opts: abi.jsbay_engine_evaluate_options_t = .{
             .struct_size = @sizeOf(abi.jsbay_engine_evaluate_options_t),
@@ -2453,9 +2453,9 @@ fn benchPromiseCreateSettle(a: std.mem.Allocator, cfg: harness.BenchConfig, nid:
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay async request API" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const v = try jsbayEvalOk(id, "1", "<one>");
     defer _ = abi.jsbay_value_release(v);
@@ -2523,9 +2523,9 @@ fn benchPromiseThenDrain(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i
     if (cfg.mode == .native) {
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay async settle drain API" } };
     }
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     const attach_fn = try jsbayEvalOk(
         id,
@@ -2571,9 +2571,9 @@ const JsbayLifecycleCtx = struct {
         const self: *JsbayLifecycleCtx = @ptrCast(@alignCast(raw_ctx));
         var checksum: u64 = 0;
         for (0..target_ops) |_| {
-            const id = allocId(self.next_id);
-            if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-            defer abi.jsbay_engine_destroy(id);
+            var id: u64 = 0;
+            if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+            defer _ = abi.jsbay_engine_destroy(id);
             const v = try jsbayEvalOk(id, "1", "<life>");
             checksum +%= v;
             _ = abi.jsbay_value_release(v);
@@ -2641,7 +2641,7 @@ const JsbayGcCtx = struct {
         const self: *JsbayGcCtx = @ptrCast(@alignCast(raw_ctx));
         var checksum: u64 = 0;
         for (0..target_ops) |_| {
-            if (!abi.jsbay_engine_run_gc(self.id)) return error.GcFailed;
+            if (abi.jsbay_engine_run_gc(self.id) != 0) return error.GcFailed;
             checksum +%= 1;
         }
         return .{ .ops_completed = target_ops, .checksum = checksum };
@@ -2656,14 +2656,14 @@ fn benchMemoryGc(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: [
         return .{ .native = .{ .path = .native, .supported = false, .unsupported_reason = "jsbay memory snapshot API" } };
     }
 
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     _ = abi.jsbay_engine_run_gc(id);
     var before: abi.jsbay_memory_usage_t = std.mem.zeroes(abi.jsbay_memory_usage_t);
     before.struct_size = @sizeOf(abi.jsbay_memory_usage_t);
-    if (!abi.jsbay_engine_get_memory_usage(id, &before)) return error.MemoryUsageFailed;
+    if (abi.jsbay_engine_get_memory_usage(id, &before) != 0) return error.MemoryUsageFailed;
 
     const live_count: usize = 2000;
     _ = abi.jsbay_value_release(try jsbayEvalOk(
@@ -2673,7 +2673,7 @@ fn benchMemoryGc(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: [
     ));
     var live: abi.jsbay_memory_usage_t = std.mem.zeroes(abi.jsbay_memory_usage_t);
     live.struct_size = @sizeOf(abi.jsbay_memory_usage_t);
-    if (!abi.jsbay_engine_get_memory_usage(id, &live)) return error.MemoryUsageFailed;
+    if (abi.jsbay_engine_get_memory_usage(id, &live) != 0) return error.MemoryUsageFailed;
 
     const live_delta: f64 = if (live.memory_used_size > before.memory_used_size)
         @floatFromInt(live.memory_used_size - before.memory_used_size)
@@ -2778,9 +2778,9 @@ fn benchMixedBridgeChurn(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i
     defer a.free(payload);
     var scratch: [512]u8 = undefined;
 
-    const id = allocId(nid);
-    if (!abi.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-    defer abi.jsbay_engine_destroy(id);
+    var id: u64 = 0;
+    if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
+    defer _ = abi.jsbay_engine_destroy(id);
 
     var fn_add: abi.jsbay_value_t = 0;
     var exc: abi.jsbay_value_t = 0;

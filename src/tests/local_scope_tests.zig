@@ -21,7 +21,7 @@ fn textArg(s: []const u8) c_api.Utf8 {
     return .{ .data = s.ptr, .len = s.len };
 }
 
-fn evalLocalNumber(id: i32, src: []const u8) !f64 {
+fn evalLocalNumber(id: u64, src: []const u8) !f64 {
     const Ctx = struct {
         src: []const u8,
         num: f64 = 0,
@@ -38,7 +38,7 @@ fn evalLocalNumber(id: i32, src: []const u8) !f64 {
     return ctx.num;
 }
 
-fn evalLocal(id: i32, src: []const u8) !u64 {
+fn evalLocal(id: u64, src: []const u8) !u64 {
     var val: u64 = 0;
     var exc: u64 = 0;
     const st = c_api.jsbay_engine_evaluate(id, textArg(src), textArg("local_test.js"), null, &val, &exc);
@@ -50,7 +50,7 @@ fn evalLocal(id: i32, src: []const u8) !u64 {
 }
 
 const OverflowRewindProbe = struct {
-    id: i32,
+    id: u64,
     key_x: u64,
     failed: bool = false,
 
@@ -118,9 +118,8 @@ const OverflowRewindProbe = struct {
 };
 
 test "c_api: local_scope 127/128/129 overflow, rewind, reuse, and hint >= 1023 scan" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var key_x: u64 = 0;
     try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("x"), &key_x));
@@ -132,7 +131,7 @@ test "c_api: local_scope 127/128/129 overflow, rewind, reuse, and hint >= 1023 s
 }
 
 const EscapeProbe = struct {
-    id: i32,
+    id: u64,
     key_v: u64,
     escaped_inline: u64 = 0,
     escaped_overflow: u64 = 0,
@@ -200,9 +199,8 @@ const EscapeProbe = struct {
 };
 
 test "c_api: local_scope nesting and escape promotion keep overflow lifetimes valid" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var key_v: u64 = 0;
     try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("v"), &key_v));
@@ -214,7 +212,7 @@ test "c_api: local_scope nesting and escape promotion keep overflow lifetimes va
 }
 
 const Utf8Probe = struct {
-    id: i32,
+    id: u64,
     failed: bool = false,
 
     fn checkUtf8(self: *Utf8Probe, scope: u64, expr: []const u8, expected: []const u8) void {
@@ -290,9 +288,8 @@ const Utf8Probe = struct {
 };
 
 test "c_api: local_to_utf8_into handles probes, undersized buffers, NUL, unpaired surrogates, and throwing toString" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var probe = Utf8Probe{ .id = id };
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_local_scope(id, Utf8Probe.run, &probe));
@@ -300,8 +297,8 @@ test "c_api: local_to_utf8_into handles probes, undersized buffers, NUL, unpaire
 }
 
 const KeyPinProbe = struct {
-    id: i32,
-    other_id: i32,
+    id: u64,
+    other_id: u64,
     key_victim: u64,
     key_other: u64,
     released_mid_getter: bool = false,
@@ -382,12 +379,10 @@ const KeyPinProbe = struct {
 };
 
 test "c_api: jsbay_key_t proxy has semantics, mid-getter pin defer, and foreign rejection" {
-    const id = helpers.nextInstanceId();
-    const other_id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-    try std.testing.expect(c_api.jsbay_engine_create(other_id, null, null));
-    defer c_api.jsbay_engine_destroy(other_id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    const other_id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(other_id);
 
     var key_victim: u64 = 0;
     var key_other: u64 = 0;
@@ -415,7 +410,7 @@ test "c_api: jsbay_key_t proxy has semantics, mid-getter pin defer, and foreign 
 }
 
 const BindLocalProbe = struct {
-    id: i32,
+    id: u64,
     key_tag: u64,
     retained_out: u64 = 0,
     destroyed_early: bool = false,
@@ -534,9 +529,8 @@ const BindLocalProbe = struct {
 };
 
 test "c_api: bind_local, retain escape, 10-arg call, exception return, and invalid local rejection" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var key_tag: u64 = 0;
     try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("tag"), &key_tag));
@@ -578,7 +572,7 @@ test "c_api: bind_local, retain escape, 10-arg call, exception return, and inval
     const is_neg_zero = evalLocal(id, "(v) => Object.is(v, -0)") catch unreachable;
     defer _ = c_api.jsbay_value_release(is_neg_zero);
     var neg_arg_probe = struct {
-        id: i32,
+        id: u64,
         fn_hv: u64,
         nz: u64,
         ok: bool = false,
@@ -609,7 +603,7 @@ test "c_api: bind_local, retain escape, 10-arg call, exception return, and inval
 }
 
 const DestroyReentryProbe = struct {
-    id: i32,
+    id: u64,
     ctx_alive_in_scope: bool = false,
     post_destroy_status: c_int = -1,
     finalized: bool = false,
@@ -621,8 +615,8 @@ const DestroyReentryProbe = struct {
         while (i < 132) : (i += 1) {
             _ = c_api.jsbay_local_new_object(scope, &hold);
         }
-        c_api.jsbay_engine_destroy(self.id);
-        self.ctx_alive_in_scope = engine.getContext(self.id) != null;
+        _ = c_api.jsbay_engine_destroy(self.id);
+        self.ctx_alive_in_scope = engine.getContext(helpers.internalId(self.id)) != null;
         var g: u64 = 0;
         self.post_destroy_status = c_api.jsbay_local_global(scope, &g);
         return API_OK;
@@ -645,8 +639,8 @@ const DestroyReentryProbe = struct {
         _ = .{ this_val, argc, args, out_exc };
         const self: *DestroyReentryProbe = @ptrCast(@alignCast(user_data.?));
         out_val.* = hyper_value.VAL_UNDEFINED.raw;
-        c_api.jsbay_engine_destroy(self.id);
-        self.ctx_alive_in_scope = engine.getContext(self.id) != null;
+        _ = c_api.jsbay_engine_destroy(self.id);
+        self.ctx_alive_in_scope = engine.getContext(helpers.internalId(self.id)) != null;
         var g: u64 = 0;
         self.post_destroy_status = c_api.jsbay_local_global(scope, &g);
         return API_OK;
@@ -654,16 +648,14 @@ const DestroyReentryProbe = struct {
 };
 
 test "c_api: deferred destroy inside with_local_scope and bind_local unwinds without leak" {
-    const id1 = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id1, null, null));
+    const id1 = try helpers.createHandle();
     var p1 = DestroyReentryProbe{ .id = id1 };
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_local_scope(id1, DestroyReentryProbe.scopeDestroy, &p1));
     try std.testing.expect(p1.ctx_alive_in_scope);
     try std.testing.expectEqual(API_INSTANCE_NOT_FOUND, p1.post_destroy_status);
-    try std.testing.expect(engine.getContext(id1) == null);
+    try std.testing.expect(engine.getContext(helpers.internalId(id1)) == null);
 
-    const id2 = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id2, null, null));
+    const id2 = try helpers.createHandle();
     var p2 = DestroyReentryProbe{ .id = id2 };
     var fn_val: u64 = 0;
     var exc: u64 = 0;
@@ -676,20 +668,19 @@ test "c_api: deferred destroy inside with_local_scope and bind_local unwinds wit
     try std.testing.expect(p2.ctx_alive_in_scope);
     try std.testing.expectEqual(API_INSTANCE_NOT_FOUND, p2.post_destroy_status);
     try std.testing.expect(p2.finalized);
-    try std.testing.expect(engine.getContext(id2) == null);
+    try std.testing.expect(engine.getContext(helpers.internalId(id2)) == null);
 
-    // Same-ID recreate succeeds after deferred destroy finishes.
-    try std.testing.expect(c_api.jsbay_engine_create(id2, null, null));
-    c_api.jsbay_engine_destroy(id2);
+    // Recreate succeeds after deferred destroy finishes.
+    const id2_again = try helpers.createHandle();
+    _ = c_api.jsbay_engine_destroy(id2_again);
 }
 
 test "c_api: cross-thread key creation is rejected as wrong thread" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Worker = struct {
-        engine_id: i32,
+        engine_id: u64,
         status: c_int = -1,
         fn run(self: *@This()) void {
             var key: u64 = 0;
@@ -703,7 +694,7 @@ test "c_api: cross-thread key creation is rejected as wrong thread" {
 }
 
 const RewindPinProbe = struct {
-    id: i32,
+    id: u64,
     fn_hv: u64,
     outer_scope: u64 = 0,
     mark_before_pinned: u64 = 0,
@@ -770,9 +761,8 @@ const RewindPinProbe = struct {
 };
 
 test "c_api: scope_rewind blocks rewinding past pinned operands during re-entrant local_call" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var probe = RewindPinProbe{ .id = id, .fn_hv = 0 };
     var exc: u64 = 0;
@@ -789,7 +779,7 @@ test "c_api: scope_rewind blocks rewinding past pinned operands during re-entran
 }
 
 const ReclaimRewindProbe = struct {
-    id: i32,
+    id: u64,
     scope: u64 = 0,
     mark_before: u64 = 0,
     in_sync_rewind: bool = false,
@@ -841,12 +831,11 @@ const ReclaimRewindProbe = struct {
 };
 
 test "c_api: scope_rewind rejects re-entrant rewind and child escape during slot reclamation" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
     var probe = ReclaimRewindProbe{ .id = id };
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_local_scope(id, ReclaimRewindProbe.run, &probe));
     _ = c_api.jsbay_engine_run_gc(id);
-    c_api.jsbay_engine_destroy(id);
+    _ = c_api.jsbay_engine_destroy(id);
     try std.testing.expect(!probe.failed);
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         try std.testing.expect(probe.deallocator_called);
@@ -859,7 +848,7 @@ test "c_api: scope_rewind rejects re-entrant rewind and child escape during slot
 }
 
 const StrictAndSsoGcProbe = struct {
-    id: i32,
+    id: u64,
     strict_fn: u64,
     gc_fn: u64,
     gc_arg_ok: bool = false,
@@ -899,7 +888,7 @@ const StrictAndSsoGcProbe = struct {
         _: *u64,
     ) callconv(.c) c_int {
         const self: *StrictAndSsoGcProbe = @ptrCast(@alignCast(user_data.?));
-        if (!c_api.jsbay_engine_run_gc(self.id)) {
+        if (c_api.jsbay_engine_run_gc(self.id) != 0) {
             out_val.* = hyper_value.Value.fromInt32(0).raw;
             return API_OK;
         }
@@ -989,9 +978,8 @@ const StrictAndSsoGcProbe = struct {
 };
 
 test "c_api: strict undefined/null sentinel handling, >8 SSO GC survival, and non-zero NULL probe" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const strict_hv = try evalLocal(id, "(function(a, b) { 'use strict'; return (this === undefined && a === null && b === undefined) ? 1 : 0; })");
     defer _ = c_api.jsbay_value_release(strict_hv);
@@ -1035,12 +1023,10 @@ test "c_api: strict undefined/null sentinel handling, >8 SSO GC survival, and no
 }
 
 test "c_api: promise_settle rejects cross-instance and cross-thread value handles" {
-    const id1 = helpers.nextInstanceId();
-    const id2 = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id1, null, null));
-    defer c_api.jsbay_engine_destroy(id1);
-    try std.testing.expect(c_api.jsbay_engine_create(id2, null, null));
-    defer c_api.jsbay_engine_destroy(id2);
+    const id1 = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id1);
+    const id2 = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id2);
 
     var req_id: u64 = 0;
     var prom: u64 = 0;
@@ -1106,9 +1092,8 @@ const UnicodeKeyProbe = struct {
 };
 
 test "c_api: non-ASCII property keys distinguish UTF-8 sequences matching Latin-1 bytes" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const obj_hv = try evalLocal(id, "globalThis.__ukObj = { '\\u00e9': 111, '\\u00c3\\u00a9': 222 }; __ukObj");
     defer _ = c_api.jsbay_value_release(obj_hv);
@@ -1134,14 +1119,13 @@ var mid_arg_gc_all_ok: bool = true;
 fn midArgGcHook(engine_id: i32, resolved_len: usize) void {
     if (resolved_len == 64) {
         mid_arg_gc_hits += 1;
-        if (!c_api.jsbay_engine_run_gc(engine_id)) mid_arg_gc_all_ok = false;
+        if (c_api.jsbay_engine_run_gc(helpers.handleForInstance(engine_id)) != 0) mid_arg_gc_all_ok = false;
     }
 }
 
 test "c_api: local_call mid-construction GC protects heap_ops SSO strings" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var probe = StrictAndSsoGcProbe{ .id = id, .strict_fn = 0, .gc_fn = 0 };
     var exc: u64 = 0;
@@ -1238,9 +1222,8 @@ const TurnMicrotaskProbe = struct {
 };
 
 test "c_api: with_turn defers microtask drain until outer turn exit while with_local_scope drains per call" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const fn_a = try evalLocal(id, "globalThis.__turnX = 0; function turnA() { Promise.resolve().then(() => { __turnX = 1; }); } turnA");
     defer _ = c_api.jsbay_value_release(fn_a);
@@ -1296,14 +1279,13 @@ const TurnBudgetProbe = struct {
 };
 
 test "c_api: with_turn enforces outer execution_budget across rapid short calls without refresh" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const fn_hv = try evalLocal(id, "(function(){ return 7; })");
     defer _ = c_api.jsbay_value_release(fn_hv);
 
-    try std.testing.expect(c_api.jsbay_engine_set_execution_budget(id, 12));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_budget(id, 12));
     var probe = TurnBudgetProbe{ .fn_hv = fn_hv };
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, TurnBudgetProbe.run, &probe));
     try std.testing.expect(!probe.failed);
@@ -1312,7 +1294,7 @@ test "c_api: with_turn enforces outer execution_budget across rapid short calls 
     try std.testing.expect(probe.post_abort_status != API_OK);
 
     // Clearing the budget immediately permits the next independent turn.
-    try std.testing.expect(c_api.jsbay_engine_set_execution_budget(id, 0));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_budget(id, 0));
     var clean = TurnBudgetProbe{ .fn_hv = fn_hv };
     const single = struct {
         p: *TurnBudgetProbe,
@@ -1376,9 +1358,8 @@ const TurnInterruptProbe = struct {
 
 test "c_api: with_turn breaks infinite JS loop on cross-thread interrupt and recovers cleanly after clear" {
     if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const spin_hv = try evalLocal(id, "(function(){ while (true) {} })");
     defer _ = c_api.jsbay_value_release(spin_hv);
@@ -1386,7 +1367,7 @@ test "c_api: with_turn breaks infinite JS loop on cross-thread interrupt and rec
     defer _ = c_api.jsbay_value_release(ok_hv);
 
     const Interrupter = struct {
-        engine_id: i32,
+        engine_id: u64,
         fn run(self: *@This()) void {
             io.sleepMs(20);
             _ = c_api.jsbay_engine_request_interrupt(self.engine_id);
@@ -1404,7 +1385,7 @@ test "c_api: with_turn breaks infinite JS loop on cross-thread interrupt and rec
     try std.testing.expect(probe.spin_has_exc);
     try std.testing.expect(probe.post_irq_in_turn_status != API_OK);
 
-    try std.testing.expect(c_api.jsbay_engine_clear_interrupt(id));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, TurnInterruptProbe.runOk, &probe));
     try std.testing.expect(!probe.failed);
     try std.testing.expectEqual(@as(f64, 42), probe.recovered_num);
@@ -1414,7 +1395,7 @@ test "c_api: with_turn breaks infinite JS loop on cross-thread interrupt and rec
 }
 
 const TurnNestedDestroyProbe = struct {
-    id: i32,
+    id: u64,
     cb_hv: u64 = 0,
     nested_turn_ran: bool = false,
     post_destroy_status: c_int = -1,
@@ -1429,7 +1410,7 @@ const TurnNestedDestroyProbe = struct {
     fn innerTurn(scope: u64, user_data: ?*anyopaque) callconv(.c) c_int {
         const self: *TurnNestedDestroyProbe = @ptrCast(@alignCast(user_data.?));
         self.nested_turn_ran = true;
-        c_api.jsbay_engine_destroy(self.id);
+        _ = c_api.jsbay_engine_destroy(self.id);
         var g: u64 = 0;
         self.post_destroy_status = c_api.jsbay_local_global(scope, &g);
         return API_OK;
@@ -1475,8 +1456,7 @@ const TurnNestedDestroyProbe = struct {
 };
 
 test "c_api: with_turn nested turn and bind_local callback share turn cleanly under deferred destroy" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
 
     var probe = TurnNestedDestroyProbe{ .id = id };
     var exc: u64 = 0;
@@ -1488,42 +1468,43 @@ test "c_api: with_turn nested turn and bind_local callback share turn cleanly un
     try std.testing.expect(probe.nested_turn_ran);
     try std.testing.expectEqual(API_INSTANCE_NOT_FOUND, probe.post_destroy_status);
     try std.testing.expect(probe.finalized);
-    try std.testing.expect(engine.getContext(id) == null);
+    try std.testing.expect(engine.getContext(helpers.internalId(id)) == null);
 
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    c_api.jsbay_engine_destroy(id);
+    const id_handle = try helpers.createHandle();
+    _ = id_handle;
+    _ = c_api.jsbay_engine_destroy(id);
 }
 
 test "c_api: cooperative execution_policy clears interrupt capability and refuses interruptControls while running turns" {
-    const id = helpers.nextInstanceId();
-    var opts = c_api.EngineCreateOptionsC{
-        .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
+    var opts = c_api.EngineOptionsC{
+        .struct_size = @sizeOf(c_api.EngineOptionsC),
         .execution_policy = 1, // JSBAY_EXECUTION_COOPERATIVE
     };
-    try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandleWithOptions(&opts);
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var caps = c_api.EngineCapabilitiesC{ .struct_size = @sizeOf(c_api.EngineCapabilitiesC) };
-    try std.testing.expect(c_api.jsbay_engine_capabilities(id, &caps));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_capabilities(id, &caps));
     try std.testing.expectEqual(@as(u32, 0), caps.flags & c_api.CapabilityFlags.interrupt_deadline);
 
-    try std.testing.expect(!c_api.jsbay_engine_request_interrupt(id));
-    try std.testing.expect(!c_api.jsbay_engine_set_execution_time_limit(id, 50));
-    try std.testing.expect(!c_api.jsbay_engine_set_execution_budget(id, 50));
-    try std.testing.expect(c_api.jsbay_engine_set_execution_time_limit(id, 0));
-    try std.testing.expect(c_api.jsbay_engine_set_execution_budget(id, 0));
+    try std.testing.expect(c_api.jsbay_engine_request_interrupt(id) != 0);
+    try std.testing.expect(c_api.jsbay_engine_set_execution_time_limit(id, 50) != 0);
+    try std.testing.expect(c_api.jsbay_engine_set_execution_budget(id, 50) != 0);
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 0));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_budget(id, 0));
 
     // Reject unknown execution_policy values.
     var bad_opts = opts;
     bad_opts.execution_policy = 99;
-    try std.testing.expect(!c_api.jsbay_engine_create_with_options(helpers.nextInstanceId(), &bad_opts));
+    var bad_eng: u64 = 0;
+    try std.testing.expect(c_api.jsbay_engine_create(&bad_opts, &bad_eng) != 0);
 
     const n = try evalLocalNumber(id, "20 + 22");
     try std.testing.expectEqual(@as(f64, 42), n);
 }
 
 const IndexConstructJsonProbe = struct {
-    id: i32,
+    id: u64,
     ctor_hv: u64 = 0,
     non_ctor_hv: u64 = 0,
     throw_ctor_hv: u64 = 0,
@@ -1614,9 +1595,8 @@ const IndexConstructJsonProbe = struct {
 };
 
 test "c_api: local_get_index local_set_index local_construct local_new_json and local_to_json_into" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var probe = IndexConstructJsonProbe{ .id = id };
     probe.ctor_hv = try evalLocal(id, "(function SumBox(){ let s = 0; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return [s]; })");
@@ -1633,7 +1613,7 @@ test "c_api: local_get_index local_set_index local_construct local_new_json and 
 }
 
 const LocalBufferProbe = struct {
-    id: i32,
+    id: u64,
     sub_hv: u64 = 0,
     dv_hv: u64 = 0,
     detached_hv: u64 = 0,
@@ -1682,8 +1662,8 @@ const LocalBufferProbe = struct {
             }
         };
         self.val_call_in_borrow_status = c_api.jsbay_engine_with_local_scope(self.id, Reenter.run, null);
-        self.run_gc_in_borrow = c_api.jsbay_engine_run_gc(self.id);
-        c_api.jsbay_engine_destroy(self.id);
+        self.run_gc_in_borrow = c_api.jsbay_engine_run_gc(self.id) == 0;
+        _ = c_api.jsbay_engine_destroy(self.id);
         return API_OK;
     }
 
@@ -1764,9 +1744,10 @@ const LocalBufferProbe = struct {
 };
 
 test "c_api: local_new_array_buffer local_new_array_buffer_no_copy local_copy_buffer_into and local_with_buffer_bytes" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer if (engine.getContext(id) != null) c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer if (engine.getContext(helpers.internalId(id)) != null) {
+        _ = c_api.jsbay_engine_destroy(id);
+    };
 
     var probe = LocalBufferProbe{ .id = id };
     probe.sub_hv = try evalLocal(id, "new Uint8Array([9,2,3,8]).subarray(1,3)");
@@ -1784,12 +1765,12 @@ test "c_api: local_new_array_buffer local_new_array_buffer_no_copy local_copy_bu
     try std.testing.expect(!probe.failed);
     // Releasing engine runs finalizer for live no_copy buffer once.
     _ = c_api.jsbay_engine_run_gc(id);
-    c_api.jsbay_engine_destroy(id);
+    _ = c_api.jsbay_engine_destroy(id);
     try std.testing.expectEqual(@as(usize, 4), LocalBufferProbe.dealloc_count);
 }
 
 const Chunk4095Probe = struct {
-    id: i32,
+    id: u64,
     failed: bool = false,
 
     fn check(self: *@This(), ok_flag: bool) bool {
@@ -1843,9 +1824,8 @@ const Chunk4095Probe = struct {
 };
 
 test "c_api: local_scope chunked slots >4095 O(1) lookup, epoch sharing, and rewind staleness" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var probe = Chunk4095Probe{ .id = id };
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Chunk4095Probe.run, &probe));
@@ -1853,8 +1833,8 @@ test "c_api: local_scope chunked slots >4095 O(1) lookup, epoch sharing, and rew
 }
 
 const NestedBorrowProbe = struct {
-    id_a: i32,
-    id_b: i32,
+    id_a: u64,
+    id_b: u64,
     nested_eval_a_status: c_int = 0,
     nested_gc_a_ok: bool = true,
     exc_return_status: c_int = 0,
@@ -1870,7 +1850,7 @@ const NestedBorrowProbe = struct {
         var res: u64 = 0;
         var exc: u64 = 0;
         self.nested_eval_a_status = c_api.jsbay_engine_evaluate(self.id_a, textArg("1+1"), textArg("re.js"), null, &res, &exc);
-        self.nested_gc_a_ok = c_api.jsbay_engine_run_gc(self.id_a);
+        self.nested_gc_a_ok = c_api.jsbay_engine_run_gc(self.id_a) == 0;
         return API_OK;
     }
 
@@ -1911,12 +1891,10 @@ const NestedBorrowProbe = struct {
 };
 
 test "c_api: nested cross-instance buffer borrow keeps outer instance guarded and maps exception return" {
-    const id_a = helpers.nextInstanceId();
-    const id_b = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id_a, null, null));
-    defer c_api.jsbay_engine_destroy(id_a);
-    try std.testing.expect(c_api.jsbay_engine_create(id_b, null, null));
-    defer c_api.jsbay_engine_destroy(id_b);
+    const id_a = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_a);
+    const id_b = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_b);
 
     var probe = NestedBorrowProbe{ .id_a = id_a, .id_b = id_b };
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id_a, NestedBorrowProbe.turnA, &probe));
@@ -1940,8 +1918,8 @@ const FastTurnPrimeProbe = struct {
 };
 
 const CrossTurnNestedDestroyProbe = struct {
-    id_a: i32,
-    id_b: i32,
+    id_a: u64,
+    id_b: u64,
     inner_a_scope_post_destroy_status: c_int = -1,
     finalized_during_inner_a: bool = true,
     finalized_during_turn_b: bool = true,
@@ -1971,7 +1949,7 @@ const CrossTurnNestedDestroyProbe = struct {
 
     fn innerA(scope_a2: u64, raw: ?*anyopaque) callconv(.c) c_int {
         const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
-        c_api.jsbay_engine_destroy(self.id_a);
+        _ = c_api.jsbay_engine_destroy(self.id_a);
         self.finalized_during_inner_a = self.a_finalized;
         var obj: u64 = 0;
         self.inner_a_scope_post_destroy_status = c_api.jsbay_local_new_object(scope_a2, &obj);
@@ -2004,12 +1982,10 @@ const CrossTurnNestedDestroyProbe = struct {
 };
 
 test "c_api: A -> B -> A primed fast Turn defers A teardown until outermost A unwinds" {
-    const id_a = nextFastTurnTestId();
-    const id_b = nextFastTurnTestId();
-    try std.testing.expect(c_api.jsbay_engine_create(id_a, null, null));
-    defer c_api.jsbay_engine_destroy(id_a);
-    try std.testing.expect(c_api.jsbay_engine_create(id_b, null, null));
-    defer c_api.jsbay_engine_destroy(id_b);
+    const id_a = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_a);
+    const id_b = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_b);
 
     var probe = CrossTurnNestedDestroyProbe{ .id_a = id_a, .id_b = id_b };
     var fn_hv: u64 = 0;
@@ -2034,8 +2010,8 @@ test "c_api: A -> B -> A primed fast Turn defers A teardown until outermost A un
 }
 
 const FastTurnBorrowGuardProbe = struct {
-    id_a: i32,
-    id_b: i32,
+    id_a: u64,
+    id_b: u64,
     same_reentry_status: c_int = 0,
     sibling_turn_status: c_int = -1,
     failed: bool = false,
@@ -2061,12 +2037,10 @@ const FastTurnBorrowGuardProbe = struct {
 };
 
 test "c_api: BufferBorrowGuard blocks primed fast Turn re-entry on same id while allowing sibling id" {
-    const id_a = nextFastTurnTestId();
-    const id_b = nextFastTurnTestId();
-    try std.testing.expect(c_api.jsbay_engine_create(id_a, null, null));
-    defer c_api.jsbay_engine_destroy(id_a);
-    try std.testing.expect(c_api.jsbay_engine_create(id_b, null, null));
-    defer c_api.jsbay_engine_destroy(id_b);
+    const id_a = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_a);
+    const id_b = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_b);
 
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id_a, FastTurnPrimeProbe.run, null));
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id_b, FastTurnPrimeProbe.run, null));
@@ -2101,9 +2075,8 @@ const CopyThenTransferProbe = struct {
 };
 
 test "c_api: local_copy_buffer_into keeps ArrayBuffer transferable" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const ab_hv = try evalLocal(id, "globalThis.__ab = new Uint8Array([11, 22, 33, 44]).buffer; globalThis.__ab");
     defer _ = c_api.jsbay_value_release(ab_hv);
@@ -2120,19 +2093,18 @@ test "c_api: local_copy_buffer_into keeps ArrayBuffer transferable" {
 
 test "c_api: turn_directory reacquires fast-ready slot after evaluate and re-prime" {
     const turn_directory = @import("../runtime/turn_directory.zig");
-    const id = nextFastTurnTestId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const tid = engine_thread.currentThreadIdFast();
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, FastTurnPrimeProbe.run, null));
-    const lease1 = turn_directory.acquireFastTurn(id, tid) orelse return error.TestUnexpectedResult;
+    const lease1 = turn_directory.acquireFastTurn(helpers.internalId(id), tid) orelse return error.TestUnexpectedResult;
     lease1.release();
 
     const res_hv = try evalLocal(id, "({k4: 42})");
     defer _ = c_api.jsbay_value_release(res_hv);
 
-    const lease2 = turn_directory.acquireFastTurn(id, tid) orelse return error.TestUnexpectedResult;
+    const lease2 = turn_directory.acquireFastTurn(helpers.internalId(id), tid) orelse return error.TestUnexpectedResult;
     lease2.release();
 }
 
@@ -2141,15 +2113,15 @@ test "c_api: dense route turn_directory fast path handles high IDs, ABA, and con
     const tid = engine_thread.currentThreadIdFast();
     const high_ids = [_]i32{ 8191, 8192, 200_000, std.math.maxInt(i32), -77 };
 
-    for (high_ids) |id| {
-        try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-        defer c_api.jsbay_engine_destroy(id);
+    for (high_ids) |_| {
+        const id_handle = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(id_handle);
 
-        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, FastTurnPrimeProbe.run, null));
-        const lease = turn_directory.acquireFastTurn(id, tid) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id_handle, FastTurnPrimeProbe.run, null));
+        const lease = turn_directory.acquireFastTurn(helpers.internalId(id_handle), tid) orelse return error.TestUnexpectedResult;
         lease.release();
 
-        const handle = try evalLocal(id, "({ value: 123 })");
+        const handle = try evalLocal(id_handle, "({ value: 123 })");
         var retained: u64 = 0;
         try std.testing.expectEqual(API_OK, c_api.jsbay_value_retain(handle, &retained));
         try std.testing.expectEqual(API_OK, c_api.jsbay_value_release(retained));
@@ -2157,34 +2129,33 @@ test "c_api: dense route turn_directory fast path handles high IDs, ABA, and con
         try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(handle));
     }
 
-    // Recreate on same high ID must invalidate old route handles and leases cleanly.
-    const aba_id: i32 = 200_000;
-    try std.testing.expect(c_api.jsbay_engine_create(aba_id, null, null));
+    // Recreate must invalidate old route handles and leases cleanly.
+    const aba_id = try helpers.createHandle();
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(aba_id, FastTurnPrimeProbe.run, null));
     const old_handle = try evalLocal(aba_id, "({ gen: 1 })");
-    c_api.jsbay_engine_destroy(aba_id);
+    _ = c_api.jsbay_engine_destroy(aba_id);
 
     try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(old_handle));
 
-    try std.testing.expect(c_api.jsbay_engine_create(aba_id, null, null));
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(aba_id, FastTurnPrimeProbe.run, null));
-    const fresh_lease = turn_directory.acquireFastTurn(aba_id, tid) orelse return error.TestUnexpectedResult;
-    const new_handle = try evalLocal(aba_id, "({ gen: 2 })");
+    const aba_id2 = try helpers.createHandle();
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(aba_id2, FastTurnPrimeProbe.run, null));
+    const fresh_lease = turn_directory.acquireFastTurn(helpers.internalId(aba_id2), tid) orelse return error.TestUnexpectedResult;
+    const new_handle = try evalLocal(aba_id2, "({ gen: 2 })");
     try std.testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(old_handle));
 
     // Concurrent destroy must wait while a fast turn lease on high ID is active.
     const DestroyWorker = struct {
-        id: i32,
+        id: u64,
         started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         fn run(self: *@This()) void {
             self.started.store(true, .release);
-            c_api.jsbay_engine_destroy(self.id);
+            _ = c_api.jsbay_engine_destroy(self.id);
             self.finished.store(true, .release);
         }
     };
-    var worker = DestroyWorker{ .id = aba_id };
+    var worker = DestroyWorker{ .id = aba_id2 };
     const thread = try std.Thread.spawn(.{}, DestroyWorker.run, .{&worker});
     while (!worker.started.load(.acquire)) std.Thread.yield() catch {};
     io.sleepMs(2);
@@ -2232,9 +2203,8 @@ const ToJsonSingleEvalProbe = struct {
 };
 
 test "c_api: local_to_json_into executes toJSON once when probing and retrying large payload" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const obj_hv = try evalLocal(
         id,
@@ -2251,7 +2221,7 @@ test "c_api: local_to_json_into executes toJSON once when probing and retrying l
 }
 
 const ReentrantEvalInTurnProbe = struct {
-    id: i32,
+    id: u64,
     failed: bool = false,
 
     fn run(_: u64, raw: ?*anyopaque) callconv(.c) c_int {
@@ -2270,17 +2240,16 @@ const ReentrantEvalInTurnProbe = struct {
 };
 
 test "c_api: pre-start fast turn re-entering evaluate avoids AB-BA deadlock under concurrent foreign evaluate" {
-    const id = nextFastTurnTestId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     // Prime fast-turn slot on main thread before spawning concurrent foreign evaluator.
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, FastTurnPrimeProbe.run, null));
 
     const Worker = struct {
-        fn run(target_id: i32, stop: *std.atomic.Value(bool), ok_flag: *std.atomic.Value(bool)) void {
+        fn run(target_id: u64, stop: *std.atomic.Value(bool), ok_flag: *std.atomic.Value(bool)) void {
             while (!stop.load(.acquire)) {
-                const lease = engine_thread.beginEval(target_id);
+                const lease = engine_thread.beginEval(helpers.internalId(target_id));
                 if (!lease.allowed) {
                     ok_flag.store(false, .release);
                     return;
@@ -2309,9 +2278,8 @@ test "c_api: pre-start fast turn re-entering evaluate avoids AB-BA deadlock unde
 }
 
 test "c_api: detached ArrayBuffer copy and borrow reject cleanly without leaking a pending exception" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const ab_hv = try evalLocal(id, "(() => { const b = new ArrayBuffer(8); b.transfer(); return b; })()");
     defer _ = c_api.jsbay_value_release(ab_hv);
@@ -2370,9 +2338,8 @@ test "c_api: detached ArrayBuffer copy and borrow reject cleanly without leaking
 }
 
 test "zig_scope: typed native Scope executes turn ops, batching, and typed exception mapping" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var key_val: u64 = 0;
     try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("val"), &key_val));
@@ -2407,9 +2374,8 @@ test "zig_scope: typed native Scope executes turn ops, batching, and typed excep
 }
 
 test "c_api: local_call_with_flags keeps strict undefined default and rejects invalid flags" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Probe = struct {
         fn run(scope: u64, _: ?*anyopaque) callconv(.c) c_int {
@@ -2449,9 +2415,8 @@ test "c_api: local_call_with_flags keeps strict undefined default and rejects in
 }
 
 test "c_api: bind_local callback frame reclaims temporaries while preserving scope_escape" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Probe = struct {
         fn_hv: u64 = 0,
@@ -2530,9 +2495,8 @@ test "c_api: bind_local callback frame reclaims temporaries while preserving sco
 }
 
 test "c_api: local_to_utf8_into preserves stateful object toString across buffer retry" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const State = struct {
         calls: f64 = 0,
@@ -2571,24 +2535,18 @@ test "c_api: local_to_utf8_into preserves stateful object toString across buffer
 }
 
 test "c_api: bind_local_f64 aborts before callback when coercion triggers cancel" {
-    const id = helpers.nextInstanceId();
-    var create_res = c_api.EngineCreateResultC{
-        .struct_size = @sizeOf(c_api.EngineCreateResultC),
-        .generation = 0,
-    };
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create_ex(id, null, null, &create_res));
-    defer c_api.jsbay_engine_destroy(id);
+    const id_cancel = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_cancel);
 
     const Probe = struct {
-        id: i32,
-        generation: u64,
+        id: u64,
         f64_calls: usize = 0,
 
         fn triggerCancel(_: u64, raw: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_val: *u64, out_exc: *u64) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             out_exc.* = 0;
             out_val.* = hyper_value.VAL_UNDEFINED.raw;
-            _ = c_api.jsbay_engine_cancel(self.id, self.generation);
+            _ = c_api.jsbay_engine_cancel(self.id) == 0;
             return API_OK;
         }
 
@@ -2601,18 +2559,18 @@ test "c_api: bind_local_f64 aborts before callback when coercion triggers cancel
         }
     };
 
-    var probe = Probe{ .id = id, .generation = create_res.generation };
+    var probe = Probe{ .id = id_cancel };
     var cancel_fn: u64 = 0;
     var f64_fn: u64 = 0;
     var exc: u64 = 0;
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(id, textArg("__abortFromCoercion"), Probe.triggerCancel, &probe, null, &cancel_fn, &exc));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(id_cancel, textArg("__abortFromCoercion"), Probe.triggerCancel, &probe, null, &cancel_fn, &exc));
     defer _ = c_api.jsbay_value_release(cancel_fn);
-    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local_f64(id, textArg("__hostF64CancelProbe"), Probe.f64Cb, &probe, null, &f64_fn, &exc));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local_f64(id_cancel, textArg("__hostF64CancelProbe"), Probe.f64Cb, &probe, null, &f64_fn, &exc));
     defer _ = c_api.jsbay_value_release(f64_fn);
 
     var val: u64 = 0;
     const status = c_api.jsbay_engine_evaluate(
-        id,
+        id_cancel,
         textArg("__hostF64CancelProbe({ valueOf() { __abortFromCoercion(); return 21; } })"),
         textArg("coerce-abort.js"),
         null,

@@ -22,7 +22,7 @@ test "public module: event loops expose lifecycle controls without manual clock 
 }
 
 test "public module: resource limit C surface is re-exported" {
-    inline for (.{ "ResourceLimitsC", "ResourceUsageC", "ResourceGlobalUsageC", "jsbay_engine_create_with_limits", "jsbay_engine_set_resource_limits", "jsbay_engine_get_resource_usage", "jsbay_resource_global_usage" }) |name| {
+    inline for (.{ "ResourceLimitsC", "ResourceUsageC", "ResourceGlobalUsageC", "jsbay_engine_set_resource_limits", "jsbay_engine_get_resource_usage", "jsbay_resource_global_usage" }) |name| {
         try testing.expect(@hasDecl(jsbay.c_api, name));
     }
 }

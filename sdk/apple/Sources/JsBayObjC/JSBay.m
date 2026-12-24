@@ -134,7 +134,7 @@ static NSError *JSBayStatusError(jsbay_status_t status);
 @property(nonatomic) uint64_t generation;
 @property(nonatomic) BOOL attached;
 @property(nonatomic) int32_t identifier;
-- (instancetype)initWithRunLoop:(CFRunLoopRef)runLoop identifier:(int32_t)identifier;
+- (instancetype)initWithRunLoop:(CFRunLoopRef)runLoop identifier:(uint64_t)identifier;
 - (BOOL)scheduleAfter:(uint64_t)delay task:(jsbay_loop_task_t)task data:(void *)data;
 - (void)cancel;
 - (void)shutdown;
@@ -1921,30 +1921,30 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
             *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
         return nil;
     }
-    jsbay_engine_create_result_t result = {.struct_size = sizeof(result)};
-
+    jsbay_engine_t createdHandle = JSBAY_ENGINE_INVALID;
     jsbay_status_t createdStatus;
     if (limits) {
         jsbay_resource_limits_t c_limits = [limits cLimits];
-        createdStatus = jsbay_engine_create_ex(identifier, NULL, &c_limits, &result);
+        jsbay_engine_options_t opts = {.struct_size = sizeof(opts), .limits = &c_limits};
+        createdStatus = jsbay_engine_create(&opts, &createdHandle);
     } else {
-        createdStatus = jsbay_engine_create_ex(identifier, NULL, NULL, &result);
+        createdStatus = jsbay_engine_create(NULL, &createdHandle);
     }
     if (createdStatus != JSBAY_OK) {
         if (error)
             *error = JSBayStatusError(createdStatus);
         return nil;
     }
-    _generation = result.generation;
+    _identifier = createdHandle;
     if (!synchronous) {
         JSBayLoopBinding *binding = [[JSBayLoopBinding alloc] initWithRunLoop:CFRunLoopGetCurrent()
-                                                                   identifier:identifier];
+                                                                   identifier:_identifier];
         void *user = (void *)CFBridgingRetain(binding);
         jsbay_status_t attached =
-            jsbay_engine_attach_loop(identifier, JSBayLoopSchedule, JSBayLoopCancel, user);
+            jsbay_engine_attach_loop(_identifier, JSBayLoopSchedule, JSBayLoopCancel, user);
         if (attached != JSBAY_OK) {
             CFBridgingRelease(user);
-            jsbay_engine_destroy(identifier);
+            (void)(void)jsbay_engine_destroy(_identifier);
             if (error)
                 *error = JSBayStatusError(attached);
             return nil;
@@ -2482,7 +2482,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         [lock unlock];
         return NO;
     }
-    BOOL result = jsbay_engine_stop_loop(_identifier);
+    BOOL result = jsbay_engine_stop_loop(_identifier) == JSBAY_OK;
     [lock unlock];
     return result;
 }
@@ -2493,7 +2493,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         [lock unlock];
         return NO;
     }
-    BOOL result = jsbay_engine_suspend(_identifier);
+    BOOL result = jsbay_engine_suspend(_identifier) == JSBAY_OK;
     [lock unlock];
     return result;
 }
@@ -2504,7 +2504,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         [lock unlock];
         return NO;
     }
-    BOOL result = jsbay_engine_resume(_identifier);
+    BOOL result = jsbay_engine_resume(_identifier) == JSBAY_OK;
     [lock unlock];
     return result;
 }
@@ -2515,7 +2515,8 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         [lock unlock];
         return NO;
     }
-    BOOL result = jsbay_engine_is_suspended(_identifier);
+    bool susp = false;
+    BOOL result = jsbay_engine_is_suspended(_identifier, &susp) == JSBAY_OK && susp;
     [lock unlock];
     return result;
 }
@@ -2526,8 +2527,8 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         [lock unlock];
         return NO;
     }
-    BOOL result =
-        jsbay_engine_set_admission_class(_identifier, (jsbay_admission_class_t)admissionClass);
+    BOOL result = jsbay_engine_set_admission_class(
+                      _identifier, (jsbay_admission_class_t)admissionClass) == JSBAY_OK;
     [lock unlock];
     return result;
 }
@@ -2568,7 +2569,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
 }
 + (JSBayInstanceSnapshot *)snapshotForIdentifier:(int32_t)identifier {
     jsbay_instance_snapshot_t snap = {.struct_size = sizeof(snap)};
-    if (!jsbay_engine_snapshot(identifier, &snap))
+    if (jsbay_engine_snapshot(identifier, &snap) != JSBAY_OK)
         return nil;
     JSBayInstanceSnapshot *out = [JSBayInstanceSnapshot new];
     out.instanceId = snap.instance_id;
@@ -2605,29 +2606,29 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         [lock unlock];
         return NO;
     }
-    BOOL result = jsbay_engine_request_interrupt(_identifier);
+    BOOL result = jsbay_engine_request_interrupt(_identifier) == JSBAY_OK;
     [lock unlock];
     return result;
 }
 - (BOOL)clearInterrupt:(NSError **)e {
     if (![self requireOpen:e])
         return NO;
-    return jsbay_engine_clear_interrupt(_identifier);
+    return jsbay_engine_clear_interrupt(_identifier) == JSBAY_OK;
 }
 - (BOOL)setExecutionTimeLimitMilliseconds:(uint64_t)x error:(NSError **)e {
     if (![self requireOpen:e])
         return NO;
-    return jsbay_engine_set_execution_time_limit(_identifier, x);
+    return jsbay_engine_set_execution_time_limit(_identifier, x) == JSBAY_OK;
 }
 - (BOOL)setExecutionBudgetMilliseconds:(uint64_t)x error:(NSError **)e {
     if (![self requireOpen:e])
         return NO;
-    return jsbay_engine_set_execution_budget(_identifier, x);
+    return jsbay_engine_set_execution_budget(_identifier, x) == JSBAY_OK;
 }
 - (BOOL)setMemoryLimitBytes:(uint64_t)x error:(NSError **)e {
     if (![self requireOpen:e])
         return NO;
-    return jsbay_engine_set_memory_limit(_identifier, x);
+    return jsbay_engine_set_memory_limit(_identifier, x) == JSBAY_OK;
 }
 - (BOOL)postScriptUTF8Bytes:(jsbay_utf8_t)sourceText
                    filename:(NSString *)filename
@@ -2641,7 +2642,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         completion ? (void *)CFBridgingRetain([[JSBaySubmissionBinding alloc] init]) : NULL;
     if (completion)
         ((__bridge JSBaySubmissionBinding *)user).completion = completion;
-    BOOL accepted = jsbay_engine_post_script(_identifier, _generation, sourceText, filenameText,
+    BOOL accepted = jsbay_engine_post_script(_identifier, sourceText, filenameText,
                                              completion ? JSBaySubmissionComplete : NULL, user);
     if (!accepted && user)
         CFBridgingRelease(user);
@@ -2690,7 +2691,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         completion ? (void *)CFBridgingRetain([[JSBaySubmissionBinding alloc] init]) : NULL;
     if (completion)
         ((__bridge JSBaySubmissionBinding *)user).completion = completion;
-    BOOL accepted = jsbay_engine_post_fence(_identifier, _generation, sealShutdown,
+    BOOL accepted = jsbay_engine_post_fence(_identifier, sealShutdown,
                                             completion ? JSBaySubmissionComplete : NULL, user);
     if (!accepted && user)
         CFBridgingRelease(user);
@@ -2699,14 +2700,14 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
 - (BOOL)postGc:(NSError **)error {
     if (![self requireOpenCrossThread:error])
         return NO;
-    return jsbay_engine_post_gc(_identifier, _generation);
+    return jsbay_engine_post_gc(_identifier) == JSBAY_OK;
 }
 - (BOOL)beginShutdownWithGraceMilliseconds:(uint64_t)milliseconds error:(NSError **)error {
     if (!milliseconds)
         return NO;
     NSLock *lock = JSBayEngineStateLock();
     [lock lock];
-    BOOL result = self.open && jsbay_engine_begin_shutdown(_identifier, _generation, milliseconds);
+    BOOL result = self.open && jsbay_engine_begin_shutdown(_identifier, milliseconds) == JSBAY_OK;
     [lock unlock];
     return result;
 }
@@ -2718,7 +2719,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         return nil;
     }
     jsbay_shutdown_status_t status;
-    BOOL found = jsbay_engine_shutdown_status(_identifier, _generation, &status);
+    BOOL found = jsbay_engine_shutdown_status(_identifier, &status) == JSBAY_OK;
     [lock unlock];
     if (!found)
         return nil;
@@ -2730,7 +2731,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
 - (BOOL)cancel {
     NSLock *lock = JSBayEngineStateLock();
     [lock lock];
-    BOOL result = self.open && jsbay_engine_cancel(_identifier, _generation);
+    BOOL result = self.open && jsbay_engine_cancel(_identifier) == JSBAY_OK;
     [lock unlock];
     return result;
 }
@@ -2743,13 +2744,13 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         return NO;
     }
     jsbay_resource_limits_t c_limits = [limits cLimits];
-    return jsbay_engine_set_resource_limits(_identifier, &c_limits);
+    return jsbay_engine_set_resource_limits(_identifier, &c_limits) == JSBAY_OK;
 }
 - (JSBayResourceUsage *)resourceUsage:(NSError **)e {
     if (![self requireOpen:e])
         return nil;
     jsbay_resource_usage_t usage = {.struct_size = sizeof(usage)};
-    if (!jsbay_engine_get_resource_usage(_identifier, &usage)) {
+    if (jsbay_engine_get_resource_usage(_identifier, &usage) != JSBAY_OK) {
         if (e)
             *e = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
         return nil;
@@ -2772,7 +2773,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
 }
 + (JSBayResourceGlobalUsage *)globalResourceUsage:(NSError **)e {
     jsbay_resource_global_usage_t usage = {.struct_size = sizeof(usage)};
-    if (!jsbay_resource_global_usage(&usage)) {
+    if (jsbay_resource_global_usage(&usage) != JSBAY_OK) {
         if (e)
             *e = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
         return nil;
@@ -2811,7 +2812,7 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     jsbay_memory_usage_t u;
     memset(&u, 0, sizeof(u));
     u.struct_size = (uint32_t)sizeof(u);
-    if (!jsbay_engine_get_memory_usage(_identifier, &u)) {
+    if (jsbay_engine_get_memory_usage(_identifier, &u) != JSBAY_OK) {
         if (e)
             *e = [NSError errorWithDomain:@"JSBay" code:JSBAY_INSTANCE_NOT_FOUND userInfo:nil];
         return nil;
@@ -2832,18 +2833,18 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
 - (BOOL)runGc:(NSError **)e {
     if (![self requireOpen:e])
         return NO;
-    return jsbay_engine_run_gc(_identifier);
+    return jsbay_engine_run_gc(_identifier) == JSBAY_OK;
 }
 - (NSNumber *)startInspectorOnPort:(uint16_t)port error:(NSError **)error {
     if (![self requireOpen:error])
         return nil;
     uint16_t actual = 0;
-    return jsbay_engine_inspector_start(_identifier, port, &actual) ? @(actual) : nil;
+    return jsbay_engine_inspector_start(_identifier, port, &actual) == JSBAY_OK ? @(actual) : nil;
 }
 - (BOOL)stopInspector:(NSError **)error {
     if (![self requireOpen:error])
         return NO;
-    jsbay_engine_inspector_stop(_identifier);
+    (void)jsbay_engine_inspector_stop(_identifier);
     return YES;
 }
 - (JSBayCallbackScope *)beginCallbackScope {

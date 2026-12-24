@@ -6,10 +6,9 @@ const submission = @import("../runtime/submission.zig");
 const helpers = @import("test_helpers.zig");
 
 test "submission: cancelled work does not invoke its host side effect" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-    const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    const token = dispatch.captureInstanceToken(helpers.internalId(id)) orelse return error.MissingToken;
     var side_effects: usize = 0;
     const SideEffect = struct {
         fn call(_: u64, user_data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
@@ -28,76 +27,73 @@ test "submission: cancelled work does not invoke its host side effect" {
         calls: usize = 0,
         status: submission.Status = .completed,
 
-        fn record(_: i32, _: u64, status: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+        fn record(_: u64, status: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
             self.calls += 1;
             self.status = status;
         }
     }{};
-    try std.testing.expect(submission.postScript(id, token.generation, "submissionSideEffect()", "<cancelled-submission>", @TypeOf(probe).record, @ptrCast(&probe)));
-    try std.testing.expect(c_api.jsbay_engine_cancel(id, token.generation));
-    try std.testing.expect(dispatch.tickInstance(id) >= 1);
+    try std.testing.expect(submission.postScript(helpers.internalId(id), token.generation, "submissionSideEffect()", "<cancelled-submission>", @TypeOf(probe).record, @ptrCast(&probe)));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_cancel(id));
+    try std.testing.expect(dispatch.tickInstance(helpers.internalId(id)) >= 1);
     try std.testing.expectEqual(@as(usize, 0), side_effects);
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expectEqual(submission.Status.cancelled, probe.status);
 }
 
 test "submission: public C API accepts primary and rejects stale generation" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
     var snapshot: c_api.InstanceSnapshotC = undefined;
     snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try std.testing.expect(c_api.jsbay_engine_snapshot(id, &snapshot));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snapshot));
     var callbacks: usize = 0;
     const Callback = struct {
-        fn record(_: i32, _: u64, _: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+        fn record(_: u64, _: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
             const count: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
             count.* += 1;
         }
     };
     const source = "globalThis.publicSubmit = true";
     const filename = "public-submit.js";
-    try std.testing.expect(c_api.jsbay_engine_post_script(id, snapshot.generation, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Callback.record, @ptrCast(&callbacks)));
-    try std.testing.expect(c_api.jsbay_engine_post_fence(id, snapshot.generation, false, Callback.record, @ptrCast(&callbacks)));
-    try std.testing.expect(dispatch.tickInstance(id) >= 1);
-    try std.testing.expect(dispatch.tickInstance(id) >= 1);
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_script(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Callback.record, @ptrCast(&callbacks)));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_fence(id, false, Callback.record, @ptrCast(&callbacks)));
+    try std.testing.expect(dispatch.tickInstance(helpers.internalId(id)) >= 1);
+    try std.testing.expect(dispatch.tickInstance(helpers.internalId(id)) >= 1);
     try std.testing.expectEqual(@as(usize, 2), callbacks);
-    c_api.jsbay_engine_destroy(id);
+    _ = c_api.jsbay_engine_destroy(id);
 
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-    try std.testing.expect(!c_api.jsbay_engine_post_script(id, snapshot.generation, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Callback.record, @ptrCast(&callbacks)));
-    try std.testing.expect(!c_api.jsbay_engine_post_fence(id, snapshot.generation, false, Callback.record, @ptrCast(&callbacks)));
+    const id_new = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_new);
+    try std.testing.expect(c_api.jsbay_engine_post_script(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Callback.record, @ptrCast(&callbacks)) != 0);
+    try std.testing.expect(c_api.jsbay_engine_post_fence(id, false, Callback.record, @ptrCast(&callbacks)) != 0);
     try std.testing.expectEqual(@as(usize, 2), callbacks);
 }
 
 test "submission: destroy caller completes queued work on its own thread" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
+    const id = try helpers.createHandle();
     const Probe = struct {
         callbacks: usize = 0,
         callback_thread_id: u64 = 0,
         destroy_thread_id: u64 = 0,
         cancelled: usize = 0,
 
-        fn complete(_: i32, _: u64, status: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+        fn complete(_: u64, status: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
             self.callbacks += 1;
             self.callback_thread_id = @intCast(std.Thread.getCurrentId());
             if (status == .cancelled) self.cancelled += 1;
         }
 
-        fn destroy(self: *@This(), instance_id: i32) void {
+        fn destroy(self: *@This(), instance_id: u64) void {
             self.destroy_thread_id = @intCast(std.Thread.getCurrentId());
-            c_api.jsbay_engine_destroy(instance_id);
+            _ = c_api.jsbay_engine_destroy(instance_id);
         }
     };
     var probe = Probe{};
     const source = "globalThis.mustNotRun = true";
     const filename = "destroy-cancel.js";
-    try std.testing.expect(c_api.jsbay_engine_post_script(id, token.generation, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Probe.complete, @ptrCast(&probe)));
-    try std.testing.expect(c_api.jsbay_engine_post_fence(id, token.generation, false, Probe.complete, @ptrCast(&probe)));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_script(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Probe.complete, @ptrCast(&probe)));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_fence(id, false, Probe.complete, @ptrCast(&probe)));
 
     const owner_thread_id: u64 = @intCast(std.Thread.getCurrentId());
     const worker = try std.Thread.spawn(.{}, Probe.destroy, .{ &probe, id });
@@ -121,17 +117,16 @@ test "submission: surrogate throws have UTF-8 diagnostics" {
 
 fn expectThrowDiagnostic(source: []const u8) !void {
     {
-        const id = helpers.nextInstanceId();
-        var options = c_api.EngineCreateOptionsC{ .struct_size = @sizeOf(c_api.EngineCreateOptionsC) };
-        try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
-        defer c_api.jsbay_engine_destroy(id);
-        const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
+        var options = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC) };
+        const id = try helpers.createHandleWithOptions(&options);
+        defer _ = c_api.jsbay_engine_destroy(id);
+        const token = dispatch.captureInstanceToken(helpers.internalId(id)) orelse return error.MissingToken;
         var probe = struct {
             calls: usize = 0,
             status: submission.Status = .completed,
             valid_utf8: bool = false,
             has_message: bool = false,
-            fn record(_: i32, _: u64, status: submission.Status, bytes: ?[*]const u8, length: usize, user_data: ?*anyopaque) callconv(.c) void {
+            fn record(_: u64, status: submission.Status, bytes: ?[*]const u8, length: usize, user_data: ?*anyopaque) callconv(.c) void {
                 const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
                 self.calls += 1;
                 self.status = status;
@@ -139,8 +134,8 @@ fn expectThrowDiagnostic(source: []const u8) !void {
                 self.valid_utf8 = if (bytes) |ptr| std.unicode.utf8ValidateSlice(ptr[0..length]) else false;
             }
         }{};
-        try std.testing.expect(submission.postScript(id, token.generation, source, "<throw-submission>", @TypeOf(probe).record, @ptrCast(&probe)));
-        try std.testing.expect(dispatch.tickInstance(id) >= 1);
+        try std.testing.expect(submission.postScript(helpers.internalId(id), token.generation, source, "<throw-submission>", @TypeOf(probe).record, @ptrCast(&probe)));
+        try std.testing.expect(dispatch.tickInstance(helpers.internalId(id)) >= 1);
         try std.testing.expectEqual(@as(usize, 1), probe.calls);
         try std.testing.expectEqual(submission.Status.exception, probe.status);
         try std.testing.expect(probe.has_message);

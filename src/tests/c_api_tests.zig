@@ -7,6 +7,7 @@ const testing = std.testing;
 
 const helpers = @import("test_helpers.zig");
 const c_api = @import("../c_api.zig");
+const generation_scope = @import("../abi/generation_scope.zig");
 const engine = @import("../engine.zig");
 const bytecode = @import("../script/bytecode.zig");
 const backend = @import("../backend.zig");
@@ -28,13 +29,13 @@ const build_options = @import("build_options");
 const ActiveEngine = backend.ActiveEngine;
 
 const InterruptDestroyProbe = struct {
-    instance_id: i32,
+    instance_id: u64,
     entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn onSample(instance_id: i32) void {
         const probe = active_interrupt_destroy_probe orelse return;
-        if (instance_id != probe.instance_id) return;
+        if (instance_id != helpers.internalId(probe.instance_id)) return;
         probe.entered.store(true, .seq_cst);
         while (!probe.release.load(.seq_cst)) std.Thread.yield() catch {};
     }
@@ -59,14 +60,13 @@ fn expectMissingInstanceError(err: ?[*:0]const u8) !void {
 
 test "c_api: lifecycle arms and tears down runtime interrupt control" {
     if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    try testing.expect(runtime_control.requestInterrupt(id));
-    try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
-    try testing.expect(c_api.jsbay_engine_set_execution_time_limit(id, 25));
+    const id = try helpers.createHandle();
+    try testing.expect(runtime_control.requestInterrupt(helpers.internalId(id)));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 25));
 
-    c_api.jsbay_engine_destroy(id);
-    try testing.expect(!runtime_control.requestInterrupt(id));
+    _ = c_api.jsbay_engine_destroy(id);
+    try testing.expect(!runtime_control.requestInterrupt(helpers.internalId(id)));
 }
 
 test "c_api: destroy query waits for callback unwind and distinguishes reuse" {
@@ -75,49 +75,53 @@ test "c_api: destroy query waits for callback unwind and distinguishes reuse" {
         var armed = false;
         var saw_live_during_callback = false;
 
-        fn log(instance_id: i32, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+        fn log(instance_id: u64, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
             if (!armed) return;
-            c_api.jsbay_engine_destroy(instance_id);
-            saw_live_during_callback = !c_api.jsbay_engine_is_destroyed(instance_id, generation);
+            _ = c_api.jsbay_engine_destroy(instance_id);
+            var d = true;
+            saw_live_during_callback = c_api.jsbay_engine_is_destroyed(instance_id, &d) == 0 and !d;
         }
     };
-    const id = helpers.nextInstanceId();
-    try testing.expect(!c_api.jsbay_engine_is_destroyed(id, 0));
-    try testing.expect(c_api.jsbay_engine_create(id, Probe.log, null));
+    {
+        var d = false;
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_is_destroyed(0, &d));
+        try testing.expect(d);
+    }
+    var p_opts = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .log_handler = Probe.log };
+    const id_p = try helpers.createHandleWithOptions(&p_opts);
+    defer _ = c_api.jsbay_engine_destroy(id_p);
 
     var snap: c_api.InstanceSnapshotC = undefined;
     snap.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expect(c_api.jsbay_engine_snapshot(id, &snap));
-    Probe.generation = snap.generation;
-    try testing.expect(!c_api.jsbay_engine_is_destroyed(id, snap.generation));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id_p, &snap));
+    var d_p = true;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_is_destroyed(id_p, &d_p));
+    try testing.expect(!d_p);
     Probe.armed = true;
     const source = "console.info('destroy')";
     const filename = "destroy.js";
     var value: u64 = 0;
     var exception: u64 = 0;
-    _ = c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception);
+    _ = c_api.jsbay_engine_evaluate(id_p, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception);
     if (value != 0) _ = c_api.jsbay_value_release(value);
     if (exception != 0) _ = c_api.jsbay_value_release(exception);
     try testing.expect(Probe.saw_live_during_callback);
-    try testing.expect(c_api.jsbay_engine_is_destroyed(id, snap.generation));
+    var d_after = false;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_is_destroyed(id_p, &d_after));
+    try testing.expect(d_after);
 
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id_p2 = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id_p2);
     var replacement: c_api.InstanceSnapshotC = undefined;
     replacement.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expect(c_api.jsbay_engine_snapshot(id, &replacement));
-    try testing.expect(c_api.jsbay_engine_is_destroyed(id, snap.generation));
-    try testing.expect(!c_api.jsbay_engine_is_destroyed(id, replacement.generation));
-
-    for ([_]i32{ 0, -1 }) |special_id| {
-        try testing.expect(c_api.jsbay_engine_create(special_id, null, null));
-        var special: c_api.InstanceSnapshotC = undefined;
-        special.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-        try testing.expect(c_api.jsbay_engine_snapshot(special_id, &special));
-        try testing.expect(!c_api.jsbay_engine_is_destroyed(special_id, special.generation));
-        c_api.jsbay_engine_destroy(special_id);
-        try testing.expect(c_api.jsbay_engine_is_destroyed(special_id, special.generation));
-    }
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id_p2, &replacement));
+    try testing.expect(replacement.engine == id_p2);
+    var d_old = false;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_is_destroyed(id_p, &d_old));
+    try testing.expect(d_old);
+    var d_new = true;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_is_destroyed(id_p2, &d_new));
+    try testing.expect(!d_new);
 }
 
 test "c_api: missing instances are errors across public evaluation entry points" {
@@ -155,24 +159,22 @@ test "c_api: missing instances are errors across public evaluation entry points"
 
     var bytecode_value: u64 = 1;
     var bytecode_exception: u64 = 1;
-    try testing.expectEqual(@as(c_int, 4), c_api.jsbay_engine_run_bytecode(id, "bad".ptr, 3, &bytecode_value, &bytecode_exception));
+    try testing.expectEqual(@as(c_int, 4), c_api.jsbay_engine_run_bytecode(0xdead_beef, "bad".ptr, 3, &bytecode_value, &bytecode_exception));
     try testing.expect(bytecode_value == 0 and bytecode_exception == 0);
 }
 
 test "c_api: live undefined remains a successful empty result" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var err: ?[*:0]const u8 = @ptrFromInt(1);
     defer if (err) |message| c_api.test_only.freeCString(message);
-    try testing.expect(c_api.test_only.evalCString(id, "undefined", "<undefined>", &err) == null);
+    try testing.expect(c_api.test_only.evalCString(helpers.internalId(id), "undefined", "<undefined>", &err) == null);
     try testing.expect(err == null);
 }
 
 test "c_api: destroyed instance cannot report a cached bytecode hit" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "cache");
@@ -183,31 +185,30 @@ test "c_api: destroyed instance cannot report a cached bytecode hit" {
     @memcpy(source[0..9], "undefined");
     var err: ?[*:0]const u8 = null;
     var hit = false;
-    const cold = c_api.test_only.evalCStringCached(id, &source, source.len, "<cached-missing>", cache_dir.ptr, cache_dir.len, "test".ptr, "test".len, &err, &hit);
+    const cold = c_api.test_only.evalCStringCached(helpers.internalId(id), &source, source.len, "<cached-missing>", cache_dir.ptr, cache_dir.len, "test".ptr, "test".len, &err, &hit);
     defer c_api.test_only.freeCString(cold);
     try testing.expect(err == null and !hit);
-    c_api.jsbay_engine_destroy(id);
+    _ = c_api.jsbay_engine_destroy(id);
 
     err = @ptrFromInt(1);
     hit = true;
-    try testing.expect(c_api.test_only.evalCStringCached(id, &source, source.len, "<cached-missing>", cache_dir.ptr, cache_dir.len, "test".ptr, "test".len, &err, &hit) == null);
+    try testing.expect(c_api.test_only.evalCStringCached(helpers.internalId(id), &source, source.len, "<cached-missing>", cache_dir.ptr, cache_dir.len, "test".ptr, "test".len, &err, &hit) == null);
     try testing.expect(!hit);
     try expectMissingInstanceError(err);
 }
 
 test "c_api: destroyed instances are errors across public evaluation entry points" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    _ = c_api.jsbay_engine_destroy(id);
     const sentinel: [*:0]const u8 = @ptrFromInt(1);
 
     var err: ?[*:0]const u8 = sentinel;
-    try testing.expect(c_api.test_only.evalCString(id, "undefined", "<destroyed>", &err) == null);
+    try testing.expect(c_api.test_only.evalCString(helpers.internalId(id), "undefined", "<destroyed>", &err) == null);
     try testing.expect(err != sentinel);
     try expectMissingInstanceError(err);
 
     err = sentinel;
-    try testing.expect(c_api.test_only.evalCStringBytes(id, "undefined".ptr, "undefined".len, "<destroyed>", &err) == null);
+    try testing.expect(c_api.test_only.evalCStringBytes(helpers.internalId(id), "undefined".ptr, "undefined".len, "<destroyed>", &err) == null);
     try testing.expect(err != sentinel);
     try expectMissingInstanceError(err);
 
@@ -219,13 +220,13 @@ test "c_api: destroyed instances are errors across public evaluation entry point
     const path_z = try testing.allocator.dupeSentinel(u8, path, 0);
     defer testing.allocator.free(path_z);
     err = sentinel;
-    try testing.expect(c_api.test_only.evalCStringFile(id, path_z.ptr, &err) == null);
+    try testing.expect(c_api.test_only.evalCStringFile(helpers.internalId(id), path_z.ptr, &err) == null);
     try testing.expect(err != sentinel);
     try expectMissingInstanceError(err);
 
     var cache_hit = true;
     err = sentinel;
-    try testing.expect(c_api.test_only.evalCStringCached(id, "undefined".ptr, "undefined".len, "<destroyed>", ".zig-cache".ptr, ".zig-cache".len, "test".ptr, "test".len, &err, &cache_hit) == null);
+    try testing.expect(c_api.test_only.evalCStringCached(helpers.internalId(id), "undefined".ptr, "undefined".len, "<destroyed>", ".zig-cache".ptr, ".zig-cache".len, "test".ptr, "test".len, &err, &cache_hit) == null);
     try testing.expect(err != sentinel);
     try testing.expect(!cache_hit);
     try expectMissingInstanceError(err);
@@ -256,10 +257,9 @@ test "c_api: Zig evaluation entry points report missing instances" {
 }
 
 test "c_api: log handler receives engine info output" {
-    const id = helpers.nextInstanceId();
     const LogProbe = struct {
         var got: bool = false;
-        fn cb(_id: i32, _level: @import("../types.zig").LogLevel, _msg: [*:0]const u8, _ud: ?*anyopaque) callconv(.c) void {
+        fn cb(_id: u64, _level: @import("../types.zig").LogLevel, _msg: [*:0]const u8, _ud: ?*anyopaque) callconv(.c) void {
             _ = _id;
             _ = _level;
             _ = _msg;
@@ -267,32 +267,32 @@ test "c_api: log handler receives engine info output" {
             got = true;
         }
     };
-    try testing.expect(c_api.jsbay_engine_create(id, LogProbe.cb, null));
+    var log_opts = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .log_handler = LogProbe.cb };
+    const id_log = try helpers.createHandleWithOptions(&log_opts);
+    defer _ = c_api.jsbay_engine_destroy(id_log);
     try testing.expect(LogProbe.got);
-    c_api.jsbay_engine_destroy(id);
 }
 
 test "c_api: interrupt request aborts an infinite evaluation from another thread" {
     if (!runtime_control.supportsMidScriptUserInterrupt()) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Interrupt = struct {
-        fn run(instance_id: i32) void {
+        fn run(instance_id: u64) void {
             io.sleepMs(50);
             _ = c_api.jsbay_engine_request_interrupt(instance_id);
         }
     };
     var thread = try std.Thread.spawn(.{}, Interrupt.run, .{id});
     const started = io.milliTimestamp();
-    const result = engine.evalScript(id, "while (true) {}", "<c-api-interrupt>");
+    const result = engine.evalScript(helpers.internalId(id), "while (true) {}", "<c-api-interrupt>");
     defer helpers.freeEvalResult(result);
     thread.join();
 
     try testing.expect(result.err != null);
     try testing.expect(io.milliTimestamp() - started < 5_000);
-    try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
 }
 
 const cjs = @import("../script/cjs.zig");
@@ -306,45 +306,42 @@ const cjs_test_loader = @import("../types.zig").ModuleLoader{
 };
 
 test "c_api: create installs standard scheduling globals without product module globals" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-    try helpers.expectEvalEquals(id, "typeof require", "undefined");
-    try helpers.expectEvalEquals(id, "typeof setTimeout + ',' + typeof setInterval + ',' + typeof queueMicrotask", "function,function,function");
-    try helpers.evalOk(id, "globalThis.microtaskRan = false; queueMicrotask(() => microtaskRan = true)");
-    try helpers.expectEvalEquals(id, "String(microtaskRan)", "true");
-    try helpers.evalOk(id,
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof require", "undefined");
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof setTimeout + ',' + typeof setInterval + ',' + typeof queueMicrotask", "function,function,function");
+    try helpers.evalOk(helpers.internalId(id), "globalThis.microtaskRan = false; queueMicrotask(() => microtaskRan = true)");
+    try helpers.expectEvalEquals(helpers.internalId(id), "String(microtaskRan)", "true");
+    try helpers.evalOk(helpers.internalId(id),
         \\const localRequire = name => ({answer: 42});
         \\const module = {exports:{}};
         \\new Function('module','exports','require','module.exports = {run: () => require("local").answer}')
         \\(module,module.exports,localRequire);
         \\globalThis.liveExports = module.exports;
     );
-    try helpers.expectEvalEquals(id, "liveExports.run()", "42");
+    try helpers.expectEvalEquals(helpers.internalId(id), "liveExports.run()", "42");
 }
 
 test "c_api: destroy releases explicitly installed CJS state before same-id recreate" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    try testing.expect(cjs.install(id, &cjs_test_loader));
-    try helpers.expectEvalEquals(id, "typeof require", "function");
-    c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    try testing.expect(cjs.install(helpers.internalId(id), &cjs_test_loader));
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof require", "function");
+    _ = c_api.jsbay_engine_destroy(id);
 
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-    try helpers.expectEvalEquals(id, "typeof require", "undefined");
-    try testing.expect(cjs.install(id, &cjs_test_loader));
-    try helpers.expectEvalEquals(id, "typeof require", "function");
+    const id2 = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id2);
+    try helpers.expectEvalEquals(helpers.internalId(id2), "typeof require", "undefined");
+    try testing.expect(cjs.install(helpers.internalId(id2), &cjs_test_loader));
+    try helpers.expectEvalEquals(helpers.internalId(id2), "typeof require", "function");
     if (backend.isQuickJsApiBackend(backend.active_backend)) {
-        try helpers.expectEvalEquals(id, "typeof __jsbay_cjsCache", "function");
+        try helpers.expectEvalEquals(helpers.internalId(id2), "typeof __jsbay_cjsCache", "function");
     }
 }
 
 test "engine: destroy keeps interrupt state alive until an active evaluation unwinds" {
     if (backend.isJscApiBackend(backend.active_backend)) return error.SkipZigTest;
 
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
 
     var probe = InterruptDestroyProbe{ .instance_id = id };
     active_interrupt_destroy_probe = &probe;
@@ -355,14 +352,14 @@ test "engine: destroy keeps interrupt state alive until an active evaluation unw
     }
 
     const Eval = struct {
-        instance_id: i32,
+        instance_id: u64,
         done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         fn run(self: *@This()) void {
             const loop_src = if (comptime backend.isV8Backend(backend.active_backend))
                 "globalThis.__destroy_spin = 0; for (let i = 0; i < 20000000; i++) globalThis.__destroy_spin = i;"
             else
                 "for (let i = 0; i < 1000000; i++) {}";
-            const result = engine.evalScript(self.instance_id, loop_src, "<destroy-interrupt-state>");
+            const result = engine.evalScript(helpers.internalId(self.instance_id), loop_src, "<destroy-interrupt-state>");
             helpers.freeEvalResult(result);
             self.done.store(true, .seq_cst);
         }
@@ -378,10 +375,10 @@ test "engine: destroy keeps interrupt state alive until an active evaluation unw
     try testing.expect(waitForFlag(&probe.entered, 1_000));
 
     const Destroy = struct {
-        instance_id: i32,
+        instance_id: u64,
         done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         fn run(self: *@This()) void {
-            engine.destroy(self.instance_id);
+            engine.destroy(helpers.internalId(self.instance_id));
             self.done.store(true, .seq_cst);
         }
     };
@@ -390,24 +387,23 @@ test "engine: destroy keeps interrupt state alive until an active evaluation unw
 
     // Teardown has closed new JS admission, but this admitted evaluation still owns the interrupt state while its sample hook is paused.
     const deadline = io.monotonicMilliseconds() + 1_000;
-    while (!instance_map.isTeardownPending(id)) {
+    while (!instance_map.isTeardownPending(helpers.internalId(id))) {
         if (io.monotonicMilliseconds() >= deadline) return error.DestroyDidNotCloseAdmission;
         std.Thread.yield() catch {};
     }
-    try testing.expect(runtime_control.requestInterrupt(id));
+    try testing.expect(runtime_control.requestInterrupt(helpers.internalId(id)));
     try testing.expect(!destruction.done.load(.seq_cst));
 
     probe.release.store(true, .seq_cst);
     try testing.expect(waitForFlag(&evaluation.done, 3_000));
     try testing.expect(waitForFlag(&destruction.done, 3_000));
-    try testing.expect(!runtime_control.requestInterrupt(id));
+    try testing.expect(!runtime_control.requestInterrupt(helpers.internalId(id)));
 }
 
 test "engine: host-callback deferred destroy releases explicit CJS before same-id recreate" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
 
-    try testing.expect(cjs.install(id, &cjs_test_loader));
+    try testing.expect(cjs.install(helpers.internalId(id), &cjs_test_loader));
     const DestroyFromHost = struct {
         var called = std.atomic.Value(bool).init(false);
         fn callback(instance_id: c_int, _: ?*anyopaque, _: u32, _: ?[*]const host_value.HostValue, out: *host_value.HostValue) callconv(.c) c_int {
@@ -417,24 +413,25 @@ test "engine: host-callback deferred destroy releases explicit CJS before same-i
             return 0;
         }
     };
-    try testing.expect(engine_thread_mod.hostInstall(id, "destroyFromHost", DestroyFromHost.callback, null));
+    try testing.expect(engine_thread_mod.hostInstall(helpers.internalId(id), "destroyFromHost", DestroyFromHost.callback, null));
 
-    const eval_res = engine.evalScript(id, "destroyFromHost()", "<destroy-cjs>");
+    const eval_res = engine.evalScript(helpers.internalId(id), "destroyFromHost()", "<destroy-cjs>");
     defer helpers.freeEvalResult(eval_res);
     try testing.expect(DestroyFromHost.called.load(.seq_cst));
 
     const deadline = io.monotonicMilliseconds() + 3_000;
-    while (!c_api.jsbay_engine_create(id, null, null)) {
+    var eng_retry: u64 = 0;
+    while (c_api.jsbay_engine_create(null, &eng_retry) != 0) {
         if (io.monotonicMilliseconds() >= deadline) return error.TimedOutWaitingForDeferredDestroy;
         std.Thread.yield() catch {};
     }
-    defer c_api.jsbay_engine_destroy(id);
-    try helpers.expectEvalEquals(id, "typeof require", "undefined");
-    try testing.expect(cjs.install(id, &cjs_test_loader));
-    try helpers.expectEvalEquals(id, "typeof require", "function");
+    defer _ = c_api.jsbay_engine_destroy(eng_retry);
+    try helpers.expectEvalEquals(helpers.internalId(eng_retry), "typeof require", "undefined");
+    try testing.expect(cjs.install(helpers.internalId(eng_retry), &cjs_test_loader));
+    try helpers.expectEvalEquals(helpers.internalId(eng_retry), "typeof require", "function");
     if (backend.isQuickJsApiBackend(backend.active_backend)) {
-        try helpers.evalOk(id, "globalThis.__cjs_cache_after_host_destroy__ = typeof __jsbay_cjsCache;");
-        try helpers.expectEvalEquals(id, "globalThis.__cjs_cache_after_host_destroy__", "function");
+        try helpers.evalOk(helpers.internalId(eng_retry), "globalThis.__cjs_cache_after_host_destroy__ = typeof __jsbay_cjsCache;");
+        try helpers.expectEvalEquals(helpers.internalId(eng_retry), "globalThis.__cjs_cache_after_host_destroy__", "function");
     }
 }
 
@@ -513,9 +510,8 @@ test "c_api: direct error inspection releases owned copies" {
 // ---------------------------------------------------------------------------
 
 test "c_api: typed bytecode compile and run preserve value ownership" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var bytes: c_api.Bytes = .{ .data = @ptrFromInt(1), .len = 99 };
     var exception: u64 = 1;
     const compile_status = c_api.jsbay_engine_compile_bytecode(
@@ -558,9 +554,8 @@ test "c_api: typed bytecode compile and run preserve value ownership" {
 }
 
 test "c_api: typed bytecode returns raw compile and run exceptions" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var bytes: c_api.Bytes = .{ .data = @ptrFromInt(1), .len = 99 };
     var syntax_exception: u64 = 1;
     const syntax_status = c_api.jsbay_engine_compile_bytecode(
@@ -609,9 +604,8 @@ test "c_api: typed bytecode returns raw compile and run exceptions" {
 }
 
 test "c_api: typed bytecode clears outputs for invalid bytecode" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var value: u64 = 1;
     var exception: u64 = 1;
     const status = c_api.jsbay_engine_run_bytecode(id, null, 0, &value, &exception);
@@ -813,14 +807,13 @@ test "c_api: direct promise new + resolve reaches JS then" {
 // ---------------------------------------------------------------------------
 
 test "c_api: eval_bytes returns the value of a pointer+length script" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     // The length stops before the tail. A C-string read would execute the throw.
     const src = "40+2;throw new Error('tail')";
     var err: ?[*:0]const u8 = null;
-    const result = c_api.test_only.evalCStringBytes(id, src.ptr, 4, "bytes.js", &err);
+    const result = c_api.test_only.evalCStringBytes(helpers.internalId(id), src.ptr, 4, "bytes.js", &err);
     defer if (err) |e| c_api.test_only.freeCString(e);
     defer if (result) |r| c_api.test_only.freeCString(r);
 
@@ -830,9 +823,8 @@ test "c_api: eval_bytes returns the value of a pointer+length script" {
 }
 
 test "c_api: eval_cached clears a reused error pointer on fallback and cache hits" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var path_buf: [96]u8 = undefined;
     const cache_dir = try std.fmt.bufPrint(&path_buf, ".zig-cache/c-api-cache-{d}", .{id});
@@ -852,7 +844,7 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
     var err: ?[*:0]const u8 = null;
     var cache_hit = true;
     const failed_small = c_api.test_only.evalCStringCached(
-        id,
+        helpers.internalId(id),
         bad.ptr,
         bad.len,
         filename,
@@ -868,7 +860,7 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
     c_api.test_only.freeCString(err.?);
 
     const small_result = c_api.test_only.evalCStringCached(
-        id,
+        helpers.internalId(id),
         small.ptr,
         small.len,
         filename,
@@ -885,7 +877,7 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
     try testing.expectEqualStrings("42", std.mem.span(small_value));
 
     const failed_cold = c_api.test_only.evalCStringCached(
-        id,
+        helpers.internalId(id),
         bad.ptr,
         bad.len,
         filename,
@@ -900,7 +892,7 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
     try testing.expect(err != null);
     c_api.test_only.freeCString(err.?);
     const cold_result = c_api.test_only.evalCStringCached(
-        id,
+        helpers.internalId(id),
         large[0..].ptr,
         large.len,
         filename,
@@ -917,7 +909,7 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
     defer c_api.test_only.freeCString(cold_value);
 
     const failed_warm = c_api.test_only.evalCStringCached(
-        id,
+        helpers.internalId(id),
         bad.ptr,
         bad.len,
         filename,
@@ -932,7 +924,7 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
     try testing.expect(err != null);
     c_api.test_only.freeCString(err.?);
     const warm_result = c_api.test_only.evalCStringCached(
-        id,
+        helpers.internalId(id),
         large[0..].ptr,
         large.len,
         filename,
@@ -950,9 +942,8 @@ test "c_api: eval_cached clears a reused error pointer on fallback and cache hit
 }
 
 test "c_api: eval_file returns the value of a script on disk" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -963,7 +954,7 @@ test "c_api: eval_file returns the value of a script on disk" {
     defer testing.allocator.free(path_z);
 
     var err: ?[*:0]const u8 = null;
-    const result = c_api.test_only.evalCStringFile(id, path_z.ptr, &err);
+    const result = c_api.test_only.evalCStringFile(helpers.internalId(id), path_z.ptr, &err);
     defer if (err) |e| c_api.test_only.freeCString(e);
     defer if (result) |r| c_api.test_only.freeCString(r);
 
@@ -973,38 +964,36 @@ test "c_api: eval_file returns the value of a script on disk" {
 }
 
 test "c_api: inspector start and stop preserve the build-mode contract" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var port: u16 = 99;
     if (comptime !build_options.inspector or !build_options.inspector_transport) {
         const original_port = port;
-        try testing.expect(!c_api.jsbay_engine_inspector_start(id, 0, &port));
+        try testing.expect(c_api.jsbay_engine_inspector_start(id, 0, &port) != 0);
         try testing.expectEqual(original_port, port);
-        c_api.jsbay_engine_inspector_stop(id);
-        c_api.jsbay_engine_inspector_stop(id);
+        _ = c_api.jsbay_engine_inspector_stop(id);
+        _ = c_api.jsbay_engine_inspector_stop(id);
         return;
     }
     port = 0;
-    try testing.expect(c_api.jsbay_engine_inspector_start(id, 0, &port));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_inspector_start(id, 0, &port));
     try testing.expect(port != 0);
-    try testing.expect(!c_api.jsbay_engine_inspector_start(id, 0, &port));
-    c_api.jsbay_engine_inspector_stop(id);
-    c_api.jsbay_engine_inspector_stop(id);
+    try testing.expect(c_api.jsbay_engine_inspector_start(id, 0, &port) != 0);
+    _ = c_api.jsbay_engine_inspector_stop(id);
+    _ = c_api.jsbay_engine_inspector_stop(id);
 
     port = 0;
-    try testing.expect(c_api.jsbay_engine_inspector_start(id, 0, &port));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_inspector_start(id, 0, &port));
     try testing.expect(port != 0);
-    c_api.jsbay_engine_inspector_stop(id);
+    _ = c_api.jsbay_engine_inspector_stop(id);
 
-    try testing.expect(!c_api.jsbay_engine_inspector_start(id + 100000, 0, &port));
+    try testing.expect(c_api.jsbay_engine_inspector_start(id + 100000, 0, &port) != 0);
 }
 
 test "typed constructors clear outputs and leave the engine usable after allocation failure" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var value: u64 = 99;
     var exception: u64 = 98;
 
@@ -1068,7 +1057,7 @@ test "typed constructors clear outputs and leave the engine usable after allocat
 // Exception identity across the C ABI.
 // ---------------------------------------------------------------------------
 
-fn expectEvalTrue(id: i32, source: []const u8) !void {
+fn expectEvalTrue(id: u64, source: []const u8) !void {
     const Ctx = struct {
         source: []const u8,
         flag: bool = false,
@@ -1086,9 +1075,8 @@ fn expectEvalTrue(id: i32, source: []const u8) !void {
 }
 
 test "c_api: thrown object returned through out_exception is the same JS object" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const source = "globalThis.__thrown = { marker: 'original' }; throw globalThis.__thrown;";
     var value: u64 = 99;
@@ -1126,9 +1114,8 @@ test "c_api: thrown object returned through out_exception is the same JS object"
 }
 
 test "c_api: thrown Error instance keeps its identity and own properties across out_exception" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const source =
         \\class TaggedError extends Error {}
@@ -1170,7 +1157,7 @@ test "c_api: thrown Error instance keeps its identity and own properties across 
 // Value kinds that have no dedicated C ABI kind, and receiver semantics.
 // ---------------------------------------------------------------------------
 
-fn evalHandle(id: i32, source: []const u8) !u64 {
+fn evalHandle(id: u64, source: []const u8) !u64 {
     var value: u64 = 0;
     var exception: u64 = 0;
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(
@@ -1192,7 +1179,7 @@ fn publish(scope: u64, global: u64, name: []const u8, value: u64) !void {
     try testing.expectEqual(@as(u64, 0), exception);
 }
 
-fn expectKind(id: i32, handle: u64, expected: c_int) !void {
+fn expectKind(id: u64, handle: u64, expected: c_int) !void {
     const Ctx = struct {
         handle: u64,
         kind: c_int = -1,
@@ -1210,9 +1197,8 @@ fn expectKind(id: i32, handle: u64, expected: c_int) !void {
 
 // Numeric values are the C ABI: the original eight never move and Symbol and BigInt are appended after them.
 test "c_api: value kinds keep their ABI numbers and Symbol/BigInt are not Object" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Case = struct { source: []const u8, kind: c_int };
     const cases = [_]Case{
@@ -1247,9 +1233,8 @@ test "c_api: value kinds keep their ABI numbers and Symbol/BigInt are not Object
 
 // A Symbol or BigInt handle reports its own kind and stays a usable, releasable reference to the original primitive: it survives being stored, passed through a call and handed back, and the engine is clean afterwards.
 test "c_api: Symbol and BigInt handles round-trip to the same primitive" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const sym = try evalHandle(id, "globalThis.__sym = Symbol.for('round-trip'); __sym");
     defer _ = c_api.jsbay_value_release(sym);
@@ -1330,9 +1315,8 @@ test "c_api: Symbol and BigInt handles round-trip to the same primitive" {
 
 // A host call that passes undefined as the receiver follows the callee's language rules: a sloppy function sees globalThis and a strict one sees undefined.
 test "c_api: call with an undefined receiver follows the callee's strictness" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Check = struct {
         strict_kind: c_int = -1,
@@ -1377,9 +1361,8 @@ test "c_api: call with an undefined receiver follows the callee's strictness" {
 }
 
 test "c_api: to_utf8 of an object whose toString throws reports the thrown value" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Check = struct {
         err: ?anyerror = null,
@@ -1428,9 +1411,8 @@ test "c_api: to_utf8 of an object whose toString throws reports the thrown value
 
 // docs/api-contract.md: JSON text conversion must not depend on the script-visible globalThis.JSON.
 test "c_api: to_json and new_json ignore a script that replaces JSON" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Check = struct {
         err: ?anyerror = null,
@@ -1484,9 +1466,8 @@ test "c_api: to_json and new_json ignore a script that replaces JSON" {
 }
 
 test "c_api: to_json of a symbol is an invalid argument with no output" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const Check = struct {
         status: c_int = 0,
@@ -1508,24 +1489,23 @@ test "c_api: to_json of a symbol is an invalid argument with no output" {
 }
 
 test "c_api: get_memory_usage and run_gc are owner-thread observability hooks" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
-    try testing.expect(!c_api.jsbay_engine_get_memory_usage(id, null));
-    try testing.expect(!c_api.jsbay_engine_run_gc(99_992));
+    try testing.expect(c_api.jsbay_engine_get_memory_usage(id, null) != 0);
+    try testing.expect(c_api.jsbay_engine_run_gc(99_992) != 0);
 
     var usage = c_api.MemoryUsageC{ .struct_size = @sizeOf(c_api.MemoryUsageC) };
-    try testing.expect(c_api.jsbay_engine_get_memory_usage(id, &usage));
-    try testing.expect(c_api.jsbay_engine_run_gc(id));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_memory_usage(id, &usage));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_run_gc(id));
 
-    _ = try helpers.evalOk(id,
+    _ = try helpers.evalOk(helpers.internalId(id),
         \\const xs = [];
         \\for (let i = 0; i < 200; i++) xs.push({i});
         \\xs.length;
     );
     usage = .{ .struct_size = @sizeOf(c_api.MemoryUsageC) };
-    try testing.expect(c_api.jsbay_engine_get_memory_usage(id, &usage));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_memory_usage(id, &usage));
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => try testing.expect(usage.obj_count > 0 or usage.malloc_size > 0),
         .jsc => {},
@@ -1545,17 +1525,16 @@ const EventCapture = struct {
 };
 
 test "c_api: set_event_handler receives interrupt telemetry" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var capture: EventCapture = .{};
-    try testing.expect(c_api.jsbay_engine_set_event_handler(id, EventCapture.handler, &capture));
-    try testing.expect(c_api.jsbay_engine_request_interrupt(id));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_event_handler(id, EventCapture.handler, &capture));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_request_interrupt(id));
     try testing.expect(capture.count.load(.seq_cst) >= 1);
     try testing.expectEqual(@as(i32, @backingInt(types.EngineEventKind.execution_interrupted)), capture.last_kind.load(.seq_cst));
-    try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
-    try testing.expect(c_api.jsbay_engine_set_event_handler(id, null, null));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_event_handler(id, null, null));
 }
 
 test "c_api: library_backend and capabilities match compile-time backend" {
@@ -1570,13 +1549,12 @@ test "c_api: library_backend and capabilities match compile-time backend" {
         .v8 => try std.testing.expectEqual(@as(c_int, @backingInt(c_api.BackendC.v8)), tag),
     }
 
-    try std.testing.expect(!c_api.jsbay_library_capabilities(null));
+    try std.testing.expect(c_api.jsbay_library_capabilities(null) != 0);
     var too_small = c_api.EngineCapabilitiesC{ .struct_size = 0 };
-    try std.testing.expect(!c_api.jsbay_library_capabilities(&too_small));
+    try std.testing.expect(c_api.jsbay_library_capabilities(&too_small) != 0);
 
     var caps = c_api.EngineCapabilitiesC{ .struct_size = @sizeOf(c_api.EngineCapabilitiesC) };
-    try std.testing.expect(c_api.jsbay_library_capabilities(&caps));
-    try std.testing.expectEqual(backend.libraryBackendC(), caps.backend);
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_library_capabilities(&caps));
     try std.testing.expectEqual(backend.libraryCapabilityFlags(), caps.flags);
 
     const F = c_api.CapabilityFlags;
@@ -1611,13 +1589,12 @@ test "c_api: library_backend and capabilities match compile-time backend" {
 }
 
 test "c_api: create_with_options succeeds with valid struct_size" {
-    const id = helpers.nextInstanceId();
-    const opts = c_api.EngineCreateOptionsC{
-        .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
+    const opts = c_api.EngineOptionsC{
+        .struct_size = @sizeOf(c_api.EngineOptionsC),
     };
-    try testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));
-    defer c_api.jsbay_engine_destroy(id);
-    try helpers.expectEvalEquals(id, "1 + 2", "3");
+    const id_opt = try helpers.createHandleWithOptions(&opts);
+    defer _ = c_api.jsbay_engine_destroy(id_opt);
+    try helpers.expectEvalEquals(helpers.internalId(id_opt), "1 + 2", "3");
 }
 
 test "c_api: engine version reports package backend and stable pointers" {
@@ -1626,7 +1603,7 @@ test "c_api: engine version reports package backend and stable pointers" {
     try std.testing.expectEqual(@offsetOf(c_api.VersionInfo, "version") + @sizeOf(?[*:0]const u8), @offsetOf(c_api.VersionInfo, "commit"));
     try std.testing.expectEqual(@offsetOf(c_api.VersionInfo, "commit") + @sizeOf(?[*:0]const u8), @offsetOf(c_api.VersionInfo, "backend"));
     var info = c_api.VersionInfo{ .struct_size = @sizeOf(c_api.VersionInfo) };
-    try std.testing.expect(c_api.jsbay_engine_version(&info));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_version(&info));
     const version = info.version orelse return error.MissingVersion;
     const commit = info.commit orelse return error.MissingCommit;
     const backend_name = info.backend orelse return error.MissingBackend;
@@ -1636,14 +1613,14 @@ test "c_api: engine version reports package backend and stable pointers" {
     try std.testing.expectEqualStrings(@tagName(backend.active_backend), std.mem.span(backend_name));
 
     var again = c_api.VersionInfo{ .struct_size = @sizeOf(c_api.VersionInfo) };
-    try std.testing.expect(c_api.jsbay_engine_version(&again));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_version(&again));
     try std.testing.expect(info.version == again.version);
     try std.testing.expect(info.commit == again.commit);
     try std.testing.expect(info.backend == again.backend);
 
     var too_small = c_api.VersionInfo{ .struct_size = 0 };
-    try std.testing.expect(!c_api.jsbay_engine_version(&too_small));
-    try std.testing.expect(!c_api.jsbay_engine_version(null));
+    try std.testing.expect(c_api.jsbay_engine_version(&too_small) != 0);
+    try std.testing.expect(c_api.jsbay_engine_version(null) != 0);
 }
 
 const LocalScopeJsProbe = struct {
@@ -1683,7 +1660,7 @@ const LocalScopeJsProbe = struct {
 };
 
 const LocalScopeWrongThreadProbe = struct {
-    instance_id: c_int,
+    instance_id: u64,
     status: c_int = -1,
     called: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -1699,9 +1676,8 @@ const LocalScopeWrongThreadProbe = struct {
 };
 
 test "c_api: local turn scope continues after a throwing getter" {
-    const id = @import("test_helpers.zig").nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var probe = LocalScopeJsProbe{};
     try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, LocalScopeJsProbe.callback, &probe));
@@ -1715,9 +1691,8 @@ test "c_api: local turn scope continues after a throwing getter" {
 }
 
 test "c_api: local turn scope rejects null callback, missing instance, and wrong thread" {
-    const id = @import("test_helpers.zig").nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     try std.testing.expectEqual(@as(c_int, 2), c_api.jsbay_engine_with_turn(id, null, null));
 
@@ -1740,7 +1715,6 @@ test "c_api: local turn scope rejects null callback, missing instance, and wrong
 }
 
 test "c_api: resource limit helpers reject bad struct_size and null set" {
-    const id = helpers.nextInstanceId();
     var bad = c_api.ResourceLimitsC{
         .struct_size = 4,
         .max_timers = 1,
@@ -1749,12 +1723,38 @@ test "c_api: resource limit helpers reject bad struct_size and null set" {
         .max_pending_bytes = 1,
         .max_pending_tasks = 1,
     };
-    try std.testing.expect(!c_api.jsbay_engine_create_with_limits(id, null, null, &bad));
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
-    try std.testing.expect(!c_api.jsbay_engine_set_resource_limits(id, null));
+    var bad_opts = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .limits = &bad };
+    var bad_eng: u64 = 0;
+    try std.testing.expect(c_api.jsbay_engine_create(&bad_opts, &bad_eng) != 0);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    try std.testing.expect(c_api.jsbay_engine_set_resource_limits(id, null) != 0);
     var usage = c_api.ResourceUsageC{ .struct_size = 4, .timers = 0, .tsfn_handles = 0, .pending_calls = 0, .native_tasks = 0, .script_tasks = 0, .pending_bytes = 0, .max_timers = 0, .max_tsfn_handles = 0, .max_pending_calls = 0, .max_pending_bytes = 0, .max_pending_tasks = 0 };
-    try std.testing.expect(!c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try std.testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage) != 0);
     var global = c_api.ResourceGlobalUsageC{ .struct_size = 4, .timers = 0, .tsfn_handles = 0, .pending_calls = 0, .native_tasks = 0, .script_tasks = 0, .pending_bytes = 0, .max_timers = 0, .max_tsfn_handles = 0, .max_pending_calls = 0, .max_native_tasks = 0, .max_script_tasks = 0, .max_pending_bytes = 0 };
-    try std.testing.expect(!c_api.jsbay_resource_global_usage(&global));
+    try std.testing.expect(c_api.jsbay_resource_global_usage(&global) != 0);
+}
+
+test "c_api: with_access preserves wrong-thread status for a live handle" {
+    var eng: u64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
+    defer _ = c_api.jsbay_engine_destroy(eng);
+
+    const Probe = struct {
+        eng: u64,
+        status: c_int = -1,
+        called: bool = false,
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.called = true;
+        }
+        fn run(self: *@This()) void {
+            self.status = c_api.jsbay_engine_with_access(self.eng, cb, self);
+        }
+    };
+    var probe = Probe{ .eng = eng };
+    const t = try std.Thread.spawn(.{}, Probe.run, .{&probe});
+    t.join();
+    try std.testing.expectEqual(@as(c_int, 3), probe.status);
+    try std.testing.expect(!probe.called);
 }

@@ -5,7 +5,7 @@ const c_api = @import("../c_api.zig");
 const helpers = @import("test_helpers.zig");
 
 test "async boundary: invalid output pointers clear every provided output" {
-    const id = helpers.nextInstanceId();
+    const id: u64 = 0;
     var request: u64 = 99;
     var value: u64 = 98;
     var exception: u64 = 97;
