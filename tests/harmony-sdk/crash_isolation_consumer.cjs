@@ -73,11 +73,10 @@ if (!isMainThread && workerData && workerData.mode) {
 function runWorkerMode(data) {
   const addon = data.addon
   const mode = data.mode
-  const id = data.instanceId
   const n = require(addon)
   try {
     if (mode === 'owner-close') {
-      const engine = n.create(id)
+      const engine = n.create()
       n.attachLoop(engine, (delay, generation) => {
         setTimeout(() => {
           try {
@@ -106,7 +105,7 @@ function runWorkerMode(data) {
     }
     if (mode === 'no-close-terminate') {
       /* Deliberately omit Engine.close — rely on napi envCleanup when Worker dies. */
-      const engine = n.create(id)
+      const engine = n.create()
       n.attachLoop(engine, (delay, generation) => {
         setTimeout(() => {
           try {
@@ -124,7 +123,7 @@ function runWorkerMode(data) {
       return
     }
     if (mode === 'wrong-thread-target') {
-      const engine = n.create(id)
+      const engine = n.create()
       n.attachLoop(engine, (delay, generation) =>
         setTimeout(() => {
           try {
@@ -252,7 +251,7 @@ async function caseTerminateBeforeDestroyAckProbe() {
   try {
     const addon = process.env.JSBAY_HARMONY_NODE
     const worker = new Worker(__filename, {
-      workerData: { mode: 'owner-close', addon, instanceId: 9203 },
+      workerData: { mode: 'owner-close', addon },
     })
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('worker ready timeout')), 5000)
@@ -286,7 +285,7 @@ async function caseNoCloseTerminateEnvCleanup() {
   try {
     const addon = process.env.JSBAY_HARMONY_NODE
     const worker = new Worker(__filename, {
-      workerData: { mode: 'no-close-terminate', addon, instanceId: 9204 },
+      workerData: { mode: 'no-close-terminate', addon },
     })
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('ready timeout')), 5000)
@@ -299,13 +298,13 @@ async function caseNoCloseTerminateEnvCleanup() {
     })
     /* Anti-pattern happy path for envCleanup: terminate without explicit close. */
     await worker.terminate()
-    /* Reuse same instance id on this thread — envCleanup should have destroyed 9204. */
-    const engine = native.create(9204)
+    /* Create a fresh engine on this thread — envCleanup should have destroyed 9204. */
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     const v = native.evaluate(engine, '3*3', 'reuse.js')
     try {
       if (native.toNumber(v) !== 9) {
-        fail(name, 'instanceId not reusable after worker envCleanup')
+        fail(name, 'engine not creatable after worker envCleanup')
         clear()
         return
       }
@@ -314,7 +313,7 @@ async function caseNoCloseTerminateEnvCleanup() {
     }
     native.close(engine)
     clear()
-    pass(name, 'terminate without close; envCleanup; instanceId 9204 reusable')
+    pass(name, 'terminate without close; envCleanup; new engine creatable')
   } catch (error) {
     fail(name, String(error))
   }
@@ -390,7 +389,7 @@ async function caseWrongThreadClose() {
          Use atomic: create engine on main. Start a Worker. Worker creates ITS engine and
          posts nothing. Main uses `process.binding` — no.
          I'll implement wrong-thread by using the fact that `requestInterrupt` is cross-thread
-         safe, while `close` from a worker that received instanceId and tries create? no.
+         safe, while `close` from a worker that received an engine handle and tries create? no.
          Reading jsbay_harmony again: owner is std::thread::id at create. The JS wrapper
          lives in one env. Calling native.close(engine) always happens on the JS thread of
          that env when invoked from JS. To get WRONG_THREAD from JS alone you need another
@@ -464,7 +463,7 @@ async function caseWrongThreadCloseAbi() {
         const { workerData, parentPort } = require('worker_threads');
         const native = require(workerData.addon);
         /* Control-plane: requestInterrupt is allowed cross-thread at C ABI.
-           We only have instance id — interrupt by id is C API, not exposed on N-API bridge
+           We only have the engine handle inside its wrapper; interrupt by handle is C API, not exposed on N-API bridge
            without an engine wrapper. Try creating nothing; report skip path. */
         parentPort.postMessage({ canInterruptWrapper: false });
         `,
@@ -715,7 +714,7 @@ async function caseObservabilityAroundClose() {
 }
 
 async function caseDoubleCloseIdReuse() {
-  const name = 'happy-close-then-reuse-instanceId'
+  const name = 'happy-close-then-create-again'
   try {
     const engine = native.create(9212)
     const clear = attachIdleLoop(engine)

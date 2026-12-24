@@ -11,7 +11,7 @@ The gaps below are ranked by their impact on embedding hosts. Escargot and Herme
 | Stable Hermes host errors | Errors from `NativeResult.err`, missing CommonJS modules, and value `.err` | `libhermes_bridge.so` + `throw jsi::JSError` | Works when the bridge and Hermes use the same `libstdc++` and `libgcc_s` libraries |
 | Native handles | Objects created by the host that JavaScript can call | `*/native_handle.zig` + ExtraData/NativeState; MethodBox `*_dup` on setMethod | Method `this` binding works; finalizers run during teardown |
 | C API behavior on an engine thread | Multiple instances and host callbacks from other threads | Smoke and full test suites | Hermes passes host install, deferred destroy, nested calls, filenames, and after-stop cases. Escargot skips host install and dispatch cases because its Context must stay on one thread. |
-| Heap limits and interrupts | Limiting memory and stopping scripts | `runtime_control` | Hermes can stop a running script during stop or destroy. User `requestInterrupt` cannot stop a running script on either backend. `setMemoryLimit` returns false for Escargot and Hermes. Hermes accepts a heap limit at creation through Zig or `jsbay_engine_create_with_options`; memory usage reports are approximate. |
+| Heap limits and interrupts | Limiting memory and stopping scripts | `runtime_control` | Hermes can stop a running script during stop or destroy. User `requestInterrupt` cannot stop a running script on either backend. `setMemoryLimit` returns false for Escargot and Hermes. Hermes accepts a heap limit at creation through Zig or `jsbay_engine_create`; memory usage reports are approximate. |
 
 ## Useful improvements
 
@@ -32,7 +32,7 @@ The gaps below are ranked by their impact on embedding hosts. Escargot and Herme
 | Run weak and external finalizers during garbage collection | They currently run only during teardown |
 | Escargot interrupt (permanent) | `EscargotPublic` has no interrupt / ExecutionTimeLimit / async-break API; approximate only at job/host boundaries |
 | Runtime heap limits | Escargot and Hermes return false from `setMemoryLimit`. Escargot has no heap-cap API. Hermes has no runtime setter; use `EngineConfig.max_heap_size` or `-Dhermes-max-heap` to set `GCConfig.MaxHeapSize` at creation. |
-| Hermes create-time MaxHeapSize | `hermes_runtime_new(max)` + `EngineConfig` + `jsbay_engine_create_with_options`; `0` → `-Dhermes-max-heap` → 3GiB |
+| Hermes create-time MaxHeapSize | `hermes_runtime_new(max)` + `EngineConfig` + `jsbay_engine_create`; `0` → `-Dhermes-max-heap` → 3GiB |
 | Stop-script behavior for `requestInterrupt` | Both experimental backends return `false` (`supportsMidScriptUserInterrupt`). Hermes can still stop a running script during stop or destroy. |
 | Fresh-clone rebuild scripts | `scripts/rebuild-icu-prefix.sh`, `scripts/rebuild-hermes-install.sh`, and `scripts/rebuild-escargot-install.sh` |
 | Accurate memory readings | The fields do not match QuickJS's layout; `malloc_size` is an estimate of heap or allocated memory. `setMemoryLimit` remains unsupported. |

@@ -9,7 +9,7 @@ static unsigned done_count;
 static int done_failed;
 static jsbay_value_t type_check;
 static jsbay_value_t undefined_this;
-extern bool jsbay_test262_watch(int instance_id);
+extern bool jsbay_test262_watch(jsbay_engine_t engine);
 static jsbay_engine_t g_engine_id = JSBAY_ENGINE_INVALID;
 extern size_t jsbay_test262_unhandled(void);
 

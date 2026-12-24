@@ -1,8 +1,8 @@
 import { Engine, JsException } from '@js-bay/harmony';
 
-/* Call this from a dedicated ArkTS Worker per instance id. Never move the Engine to another Worker; the native bridge rejects off-owner calls with WrongThread. */
-export function evaluateInWorker(instanceId: number, source: string): ArrayBuffer {
-  const engine = Engine.create(instanceId);
+/* Call this from a dedicated ArkTS Worker per Engine. Never move the Engine to another Worker; the native bridge rejects off-owner calls with WrongThread. */
+export function evaluateInWorker(source: string): ArrayBuffer {
+  const engine = Engine.create();
   try {
     const nativeIdentity = engine.bind('nativeIdentity', (_this, args) => args[0]);
     try {

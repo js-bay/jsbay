@@ -582,7 +582,7 @@ class Engine
             }
 
         companion object {
-            /** Live non-teardown-pending instance ids (arbitrary order). Any thread. */
+            /** Live non-teardown-pending engine handles (arbitrary order). Any thread. */
             fun listEngines(): LongArray = Native.listEngines()
 
             /** Any-thread snapshot by id; null if missing or teardown-pending. */

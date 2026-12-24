@@ -7,7 +7,7 @@ let engine: Engine | undefined = undefined;
 
 workerPort.onmessage = (message: MessageEvents): void => {
   if (message.data === 'start' && engine === undefined) {
-    engine = Engine.create(7133);
+    engine = Engine.create();
     const port = engine.inspectorStart(0);
     if (port === 0) {
       engine.close();

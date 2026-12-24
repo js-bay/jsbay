@@ -17,7 +17,7 @@ static jsbay_status_t jsbay_probe_read_number(jsbay_scope_t scope, void *user_da
 }
 
 int jsbay_apple_consumer_probe(void) {
-    const int instance_id = 9173;
+    jsbay_engine_t instance_id = JSBAY_ENGINE_INVALID;
     jsbay_value_t error = 0;
     jsbay_value_t result = 0;
     const char source[] = "40 + 2";
@@ -25,7 +25,7 @@ int jsbay_apple_consumer_probe(void) {
     jsbay_probe_read_ctx_t read_ctx = {0, 0.0, 0};
     int status = 0;
 
-    if (!jsbay_engine_create(instance_id, NULL, NULL)) return 10;
+    if (jsbay_engine_create(NULL, &instance_id) != JSBAY_OK) return 10;
     if (jsbay_engine_evaluate(instance_id,
             (jsbay_utf8_t){(const uint8_t *)source, sizeof(source) - 1},
             (jsbay_utf8_t){(const uint8_t *)filename, sizeof(filename) - 1},

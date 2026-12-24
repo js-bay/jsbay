@@ -188,7 +188,7 @@ async function workerEnvironmentCleanup() {
       expect(typeof code === 'number', `worker ${id}: termination has no exit code`)
       const engine = native.create()
       const value = native.evaluate(engine, '6 * 7', 'worker-reuse.js')
-      try { expect(native.toNumber(value) === 42, `worker ${id}: instance id is not reusable`) } finally { release(value) }
+      try { expect(native.toNumber(value) === 42, `worker ${id}: engine cannot be created again`) } finally { release(value) }
       native.close(engine)
     }
     assertGlobalIdle(`worker-environment-cleanup-${batch}`)

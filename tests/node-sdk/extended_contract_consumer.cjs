@@ -36,7 +36,6 @@ function nextMessage(target, predicate, label) {
 
 async function resourceLimitsAndUsage() {
   const engine = Engine.create({
-    instanceId: 17101,
     limits: { maxTimers: 3, maxTsfnHandles: 4, maxPendingCalls: 5, maxPendingBytes: 4096, maxPendingTasks: 6 }
   })
   try {
@@ -72,7 +71,6 @@ async function consoleCallbacksAndClose() {
   const logs = []
   const events = []
   const engine = Engine.create({
-    instanceId: 17102,
     onLog: (...args) => logs.push(args),
     onEvent: event => events.push(event)
   })
@@ -114,8 +112,7 @@ async function closeFromHostCallback() {
   let resolveClosed
   const closed = new Promise(resolve => { resolveClosed = resolve })
   engine = Engine.create({
-    instanceId: 17107,
-    onLog: (_instanceId, _level, message) => {
+    onLog: (_engine, _level, message) => {
       if (message.includes('reentrant-close') && !closing) {
         closing = engine.closeAsync()
         closing.then(resolveClosed)
@@ -131,11 +128,11 @@ async function closeFromHostCallback() {
 async function staleQueuedCallbackDoesNotReachReplacement() {
   const oldLogs = []
   const newLogs = []
-  const oldEngine = Engine.create({ instanceId: 17108, onLog: (...args) => oldLogs.push(args) })
+  const oldEngine = Engine.create({ onLog: (...args) => oldLogs.push(args) })
   oldEngine.evaluate("console.log('old-instance')")
   const oldLogsBeforeClose = oldLogs.length
   const oldClose = oldEngine.closeAsync()
-  const replacement = Engine.create({ instanceId: 17108, onLog: (...args) => newLogs.push(args) })
+  const replacement = Engine.create({ onLog: (...args) => newLogs.push(args) })
   try {
     replacement.evaluate("console.log('new-instance')")
     await oldClose
@@ -161,7 +158,7 @@ async function callbackReplacementAndClear() {
   const secondLogs = []
   const firstEvents = []
   const secondEvents = []
-  const engine = Engine.create({ instanceId: 17109, onLog: (...args) => firstLogs.push(args), onEvent: event => firstEvents.push(event) })
+  const engine = Engine.create({ onLog: (...args) => firstLogs.push(args), onEvent: event => firstEvents.push(event) })
   try {
     engine.evaluate("console.log('before-replacement')")
     assert.equal(engine.setLogHandler((...args) => secondLogs.push(args)), true)
@@ -217,7 +214,7 @@ async function engineListDuringWorkerCreation() {
     const { Engine } = require(process.env.JSBAY_NODE_ADDON)
     const engines = []
     for (let index = 0; index < 96; index++) {
-      engines.push(Engine.create({ instanceId: 18100 + index }))
+      engines.push(Engine.create())
     }
     parentPort.postMessage({ type: 'ready', ids: engines.map(engine => engine.id) })
     parentPort.once('message', message => {
@@ -250,7 +247,7 @@ async function generationControlsAcrossWorker() {
   const worker = new Worker(`
     const { parentPort } = require('node:worker_threads')
     const { Engine } = require(process.env.JSBAY_NODE_ADDON)
-    const engine = Engine.create({ instanceId: 17103 })
+    const engine = Engine.create()
     engine.bind('notifyEvaluation', () => parentPort.postMessage({ type: 'evaluating' }))
     parentPort.postMessage({ type: 'ready', token: engine.controlToken })
     try {
@@ -297,7 +294,7 @@ async function generationControlsAcrossWorker() {
     const cancelWorker = new Worker(`
       const { parentPort } = require('node:worker_threads')
       const { Engine } = require(process.env.JSBAY_NODE_ADDON)
-      const engine = Engine.create({ instanceId: 17106 })
+      const engine = Engine.create()
       parentPort.postMessage({ type: 'ready', token: engine.controlToken })
       try {
         engine.evaluate('while (true) {}')
@@ -326,7 +323,7 @@ async function generationControlsAcrossWorker() {
 }
 
 async function submissionsFenceAndShutdown() {
-  const engine = Engine.create({ instanceId: 17104 })
+  const engine = Engine.create()
   try {
     const source = Buffer.from('globalThis.posted = 40 + 2')
     const submissionPromise = engine.postScript(source, 'posted.js')
@@ -358,7 +355,7 @@ async function submissionsFenceAndShutdown() {
 
 async function cachePauseAndGc() {
   const cacheDir = await mkdtemp(path.join(os.tmpdir(), 'jsbay-node-cache-'))
-  const engine = Engine.create({ instanceId: 17105 })
+  const engine = Engine.create()
   try {
     const options = { cacheDir, cacheVersion: 'consumer-contract-v1' }
     assert.equal(engine.evaluate('6 * 7', 'cache.js', options), 42)
@@ -422,7 +419,7 @@ function proxyClosingOnOwnKeys(close) {
 }
 
 async function valueReceiverAndReentrantConversionSafety() {
-  const receiverEngine = Engine.create({ instanceId: 17108 })
+  const receiverEngine = Engine.create()
   const nodeValue = receiverEngine.object()
   const value = receiverEngine.object()
   try {
@@ -435,7 +432,7 @@ async function valueReceiverAndReentrantConversionSafety() {
     await receiverEngine.closeAsync()
   }
 
-  const setEngine = Engine.create({ instanceId: 17109 })
+  const setEngine = Engine.create()
   const setTarget = setEngine.object()
   const closingEngineProxy = proxyClosingOnOwnKeys(() => setEngine.close())
   try {
@@ -444,7 +441,7 @@ async function valueReceiverAndReentrantConversionSafety() {
     await setEngine.closeAsync()
   }
 
-  const setValueEngine = Engine.create({ instanceId: 17110 })
+  const setValueEngine = Engine.create()
   const closingTarget = setValueEngine.object()
   const closingTargetProxy = proxyClosingOnOwnKeys(() => closingTarget.close())
   try {
@@ -455,7 +452,7 @@ async function valueReceiverAndReentrantConversionSafety() {
     await setValueEngine.closeAsync()
   }
 
-  const callEngine = Engine.create({ instanceId: 17111 })
+  const callEngine = Engine.create()
   const objectConstructor = callEngine.global().get('Object')
   const callClosingEngineProxy = proxyClosingOnOwnKeys(() => callEngine.close())
   try {
@@ -464,7 +461,7 @@ async function valueReceiverAndReentrantConversionSafety() {
     await callEngine.closeAsync()
   }
 
-  const callValueEngine = Engine.create({ instanceId: 17112 })
+  const callValueEngine = Engine.create()
   const callTarget = callValueEngine.global().get('Object')
   const closedArgument = callValueEngine.value(7)
   const closingArgumentProxy = proxyClosingOnOwnKeys(() => closedArgument.close())

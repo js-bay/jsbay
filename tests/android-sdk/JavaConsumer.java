@@ -188,7 +188,6 @@ public final class JavaConsumer {
     require(
         new JsBayException(io.jsbay.Status.INVALID_ARGUMENT).getValue() == null,
         "Java status-only exception constructor");
-    final int mainInstanceId = 7101;
     try (Engine engine = new Engine()) {
       byte[] source = new byte[] {52, 48, 43, 50};
       try (Value result = engine.evaluate(source)) {
@@ -579,8 +578,8 @@ public final class JavaConsumer {
     Engine closed = new Engine();
     closed.close();
     try (Engine replacement = new Engine();
-        Value result = replacement.evaluate("40+2", "java-reused-id.js")) {
-      require(!closed.requestInterrupt(), "Java closed Engine requestInterrupt rejects reused id");
+        Value result = replacement.evaluate("40+2", "java-replacement.js")) {
+      require(!closed.requestInterrupt(), "Java closed Engine requestInterrupt rejects stale handle");
       require(result.number() == 42, "Java replacement Engine remains runnable");
       try (io.jsbay.PropertyKey key = replacement.createKey("total");
           Value localFn =

@@ -106,7 +106,7 @@ public final class ExtremeMatrixMain {
     }
   }
 
-  /** Spin evaluate; interrupt from another thread; then close on owner and reuse id. */
+  /** Spin evaluate; interrupt from another thread; then close on owner and create again. */
   private static void caseCloseWhileSpinning() throws Exception {
     final String name = "close-while-spinning";
     final CountDownLatch ownerReady = new CountDownLatch(1);
@@ -168,7 +168,7 @@ public final class ExtremeMatrixMain {
       return;
     }
 
-    // Reuse instance id on a fresh background owner.
+    // Create a fresh engine on a new background owner.
     final CountDownLatch reuseDone = new CountDownLatch(1);
     final AtomicReference<Throwable> reuseErr = new AtomicReference<>();
     HandlerThread ht2 =
@@ -206,7 +206,7 @@ public final class ExtremeMatrixMain {
   /** Flood WRONG_THREAD probes from many threads against one owner engine. */
   private static void caseWrongThreadStorm() throws Exception {
     final String name = "wrong-thread-storm-" + WRONG_STORM;
-    try (Engine engine = new Engine(9401)) {
+    try (Engine engine = new Engine()) {
       final CountDownLatch start = new CountDownLatch(1);
       final CountDownLatch done = new CountDownLatch(WRONG_STORM);
       final AtomicInteger wrong = new AtomicInteger();
@@ -261,7 +261,7 @@ public final class ExtremeMatrixMain {
   /** Alternate memory-limit OOM and time-limit interrupt, recover each round. */
   private static void caseMemoryTimeHammerRecover() throws Exception {
     final String name = "memory-time-hammer-" + HAMMER_ROUNDS;
-    try (Engine engine = new Engine(9501)) {
+    try (Engine engine = new Engine()) {
       int recovered = 0;
       for (int round = 0; round < HAMMER_ROUNDS; round++) {
         MemoryUsage before = engine.getMemoryUsage();
@@ -338,7 +338,7 @@ public final class ExtremeMatrixMain {
             () -> {
               try {
                 for (int i = 0; i < rounds; i++) {
-                  Engine engine = new Engine(9601);
+                  Engine engine = new Engine();
                   try (Value v = engine.evaluate("1+1", "rapid.js")) {
                     if (v.number() != 2.0) throw new AssertionError("rapid eval");
                   }

@@ -21,7 +21,7 @@ static void EvalNumber(TurnScope scope, string source)
         scope.Rewind(mark);
     }
 }
-using var engine = new Engine(810001);
+using var engine = new Engine();
 using var binding = engine.BindLocal("benchCallback", (_, _, _) => TurnScope.Int32(42));
 var eval = engine.WithTurn(scope => Measure(() => EvalNumber(scope, "var n=0; for(var i=0;i<64;i++)n+=i; 42")));
 var callback = engine.WithTurn(scope => Measure(() => EvalNumber(scope, "benchCallback()")));
@@ -55,7 +55,7 @@ var buffer = engine.WithTurn(scope => Measure(() =>
 engine.Close();
 Action lifecycleOperation = () =>
 {
-    using var valueEngine = new Engine(820000 + Random.Shared.Next(100000));
+    using var valueEngine = new Engine();
     valueEngine.WithTurn(scope => EvalNumber(scope, "42"));
 };
 for (var i = 0; i < Warmup; i++) lifecycleOperation();

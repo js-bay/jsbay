@@ -4,7 +4,7 @@
 
 Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dbackend=jsvm` (OpenHarmony targets), or `-Dbackend=v8` (local V8 prefix). All backends support engine lifecycle, ordinary evaluation, values, host objects, timers, references, finalizers, explicit GC, and the common C ABI.
 
-`jsbay_library_capabilities` describes the library's primary backend. When a multi-backend artifact creates an instance with `jsbay_engine_create_with_options`, call `jsbay_engine_capabilities` for that instance; primary-only APIs such as bytecode operations and inspectors are not reported for secondary instances. Multi-engine `-Dbackends=` builds combine `quickjs_ng`, `quickjs`, and `jsc`; `jsvm`, `v8`, `escargot`, and `hermes` are single-backend builds (`-Dbackend=`).
+`jsbay_library_capabilities` describes the library's primary backend. When a multi-backend artifact creates an instance with `jsbay_engine_create`, call `jsbay_engine_capabilities` for that instance; primary-only APIs such as bytecode operations and inspectors are not reported for secondary instances. Multi-engine `-Dbackends=` builds combine `quickjs_ng`, `quickjs`, and `jsc`; `jsvm`, `v8`, `escargot`, and `hermes` are single-backend builds (`-Dbackend=`).
 
 | Capability | JSC | QuickJS | QuickJS-NG | JSVM | V8 |
 | --- | --- | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dback
 | CDP Runtime and Performance | Partial | Partial | Partial | Runtime + Performance | Native Runtime + Profiler; shared Performance |
 | Safari Web Inspector | JSC only | No | No | No | No |
 
-`setMemoryLimit(id, 0)` means unlimited through the common API. QuickJS needs an adapter because its native zero means a zero-byte limit; QuickJS-NG already treats zero as unlimited. JSVM returns `false` from `setMemoryLimit`; V8 returns `false` from `setMemoryLimit` and accepts create-time `EngineConfig.max_heap_size` (`jsbay_engine_create_with_options`). Engine limits are not process-memory limits. [Runtime limits](runtime-limits.md) explains the admission and isolation boundaries; [Inspector](inspector.md) describes its optional build switches and protocol limits.
+`setMemoryLimit(engine, 0)` means unlimited through the common API. QuickJS needs an adapter because its native zero means a zero-byte limit; QuickJS-NG already treats zero as unlimited. JSVM returns `false` from `setMemoryLimit`; V8 returns `false` from `setMemoryLimit` and accepts create-time `EngineConfig.max_heap_size` (`jsbay_engine_create`). Engine limits are not process-memory limits. [Runtime limits](runtime-limits.md) explains the admission and isolation boundaries; [Inspector](inspector.md) describes its optional build switches and protocol limits.
 
 ## JavaScriptCore polling on macOS arm64
 
@@ -29,14 +29,14 @@ Before JS Bay creates its first JavaScriptCore context group, `jsbay_library_cap
 
 ## Zig
 
-Import `jsbay`, choose a backend with `-Dbackend=quickjs_ng`, `quickjs`, `jsc`, `jsvm` (with `-Dtarget=…-ohos` and `-Dohos-sysroot=…`), or `v8` (with `-Dv8-install=…`), then use the typed `jsbay.c_api` namespace. The instance ID is supplied by the host and must be unique while the instance is alive.
+Import `jsbay`, choose a backend with `-Dbackend=quickjs_ng`, `quickjs`, `jsc`, `jsvm` (with `-Dtarget=…-ohos` and `-Dohos-sysroot=…`), or `v8` (with `-Dv8-install=…`), then use the typed `jsbay.c_api` namespace. The library allocates an opaque `jsbay_engine_t` handle for each engine; pass that handle to every later call.
 
 ```zig
 const js = @import("jsbay");
 
-const id = 1;
-if (!js.c_api.jsbay_engine_create(id, null, null)) return error.EngineCreateFailed;
-defer js.c_api.jsbay_engine_destroy(id);
+var engine: u64 = 0;
+if (js.c_api.jsbay_engine_create(null, &engine) != 0) return error.EngineCreateFailed;
+defer _ = js.c_api.jsbay_engine_destroy(engine);
 ```
 
 The public Zig API mirrors the typed C ABI. Owner-thread observability includes `jsbay_engine_get_memory_usage`, `jsbay_engine_run_gc`, and `jsbay_engine_set_event_handler` (see [host-isolation.md](host-isolation.md)). Use `js.c_api.jsbay_engine_evaluate` for top-level evaluation, `js.c_api.jsbay_engine_with_turn` or `js.c_api.jsbay_engine_with_local_scope` for scoped local operations (`jsbay_local_*`), `js.c_api.jsbay_key_create` / `js.c_api.jsbay_key_release` for pre-interned property keys, and `js.c_api.jsbay_value_release` to release every persistent `jsbay_value_t`. The header and [api-contract.md](api-contract.md) define output ownership and exceptions.
@@ -45,7 +45,7 @@ The public Zig API mirrors the typed C ABI. Owner-thread observability includes 
 
 Create, evaluate, run the loop, access values, and release values on the owner thread. Prefer destroying there too; `jsbay_engine_destroy` also supports a joining control-thread call as described in the [API contract](api-contract.md#instances-and-threads). Do not send value handles to another thread. Cross-thread controls and queued submissions are listed in the contract. For native Promise completion, send only the request ID and copied result data through `jsbay_async_complete`; the synchronous-native extension has its separate completion API.
 
-`destroy` closes the instance to new public work. If it is called from JavaScript or a native callback, cleanup may wait until the callback unwinds. A destroyed value is never valid again, even if the same instance ID is reused.
+`destroy` closes the instance to new public work. If it is called from JavaScript or a native callback, cleanup may wait until the callback unwinds. A destroyed value or engine handle is never valid again; a stale handle is rejected rather than reaching a later engine.
 
 The advanced `reference` helpers are available to Zig consumers that need retained backend values. Release or deinitialize those references on the owner thread.
 
@@ -89,5 +89,5 @@ These backends are **not** production-default. Hard rules:
 
 - **Escargot engine_thread × host**: Context is **thread-affine**. `hostInstall` is refused while the engine thread is running; `threadStart` is refused if hosts are already installed. The refuse path is the supported constraint, not a temporary Skip.
 - **`jsbay_engine_request_interrupt`**: returns **false** on Escargot/Hermes (no mid-script user interrupt). Hermes stop/destroy still cancels via lifecycle interrupt.
-- **`jsbay_engine_set_memory_limit`**: always **false** on spike. Hermes create-time heap: `jsbay_engine_create_with_options` / Zig `EngineConfig.max_heap_size` / `-Dhermes-max-heap`.
+- **`jsbay_engine_set_memory_limit`**: always **false** on spike. Hermes create-time heap: `jsbay_engine_create` / Zig `EngineConfig.max_heap_size` / `-Dhermes-max-heap`.
 - Rebuild prefixes: `scripts/rebuild-icu-prefix.sh`, `scripts/rebuild-hermes-install.sh`, `scripts/rebuild-escargot-install.sh`. See [capability.md](capability.md).

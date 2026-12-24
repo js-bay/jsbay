@@ -34,7 +34,7 @@ public final class MavenConsumerInstrumentation extends Instrumentation {
       if (expectedBackend == null || !expectedBackend.equals(packagedBackend)) {
         throw new AssertionError("Unexpected packaged backend: " + packagedBackend);
       }
-      try (Engine engine = new Engine(1);
+      try (Engine engine = new Engine();
           Value value = engine.evaluate("6 * 7", "maven-consumer.js")) {
         if (value.number() != 42) {
           throw new AssertionError("Unexpected JavaScript result: " + value.number());

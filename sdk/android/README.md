@@ -41,25 +41,25 @@ For a USB-connected device, forward the returned loopback port before opening Ch
 
 ## Owner thread and multi-instance hosts
 
-Create one `Engine` per instance id on a **dedicated** Looper thread. Do not create engines on the process main/UI thread: automatic LoopDriver attach would schedule JavaScript there and share one thread across many instances.
+Create each `Engine` on its own **dedicated** Looper thread. Do not create engines on the process main/UI thread: automatic LoopDriver attach would schedule JavaScript there and share one thread across many instances.
 
-By default, `new Engine(id)` refuses automatic attach when `Looper.myLooper() == Looper.getMainLooper()` and throws `JsBayException(INVALID_ARGUMENT)`. Opt in only when you intentionally own that risk:
+By default, `new Engine()` refuses automatic attach when `Looper.myLooper() == Looper.getMainLooper()` and throws `JsBayException(INVALID_ARGUMENT)`. Opt in only when you intentionally own that risk:
 
 ```kotlin
-Engine(id, EngineOptions(allowMainLooperAttach = true))
+Engine(EngineOptions(allowMainLooperAttach = true))
 ```
 
 Prefer the factory that starts a dedicated owner thread:
 
 ```kotlin
-DedicatedEngineThread.start(instanceId).use { dedicated ->
+DedicatedEngineThread.start().use { dedicated ->
   dedicated.runOnOwner { engine ->
     engine.evaluate("1 + 2", "boot.js").use { println(it.number()) }
   }
 }
 ```
 
-`DedicatedEngineThread.post` / `runOnOwner` marshal work onto the owner thread. `close()` closes the engine on that thread and quits its Looper. Calling `close(timeoutMillis)` waits for shutdown completion and throws `DedicatedEngineThreadTimeoutException` when the deadline expires before shutdown completes; callers cannot assume the engine is destroyed or that its instance ID is safe for reuse until shutdown completes. Threads without a Looper still use `runLoop()` on the owner thread; never call `runLoop()` on the main/UI thread.
+`DedicatedEngineThread.post` / `runOnOwner` marshal work onto the owner thread. `close()` closes the engine on that thread and quits its Looper. Calling `close(timeoutMillis)` waits for shutdown completion and throws `DedicatedEngineThreadTimeoutException` when the deadline expires before shutdown completes; callers cannot assume the engine is destroyed or that its handle can no longer be observed until shutdown completes. Threads without a Looper still use `runLoop()` on the owner thread; never call `runLoop()` on the main/UI thread.
 
 JavaScript throws are `JsBayException` values. The original thrown `Value` is available through `getValue()` in Java and `value` in Kotlin. Use `describeAndClose()` when only display text is needed: it reads and closes the original value, preserves embedded NUL and Unicode, and returns `"JavaScript exception"` if coercion throws another JavaScript value. Owner-thread, borrowed, and stale-value errors still throw instead of becoming fallback text.
 

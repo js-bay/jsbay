@@ -153,7 +153,6 @@ fun runKotlinConsumer() {
             ) { "$message: ${error.status}" }
         }
     }
-    val mainInstanceId = 7102
     Engine().use { engine ->
         Engine().use { extra -> check(extra.id != engine.id) { "Kotlin handles must be unique" } }
         engine
@@ -694,8 +693,8 @@ fun runKotlinConsumer() {
     val closed = Engine()
     closed.close()
     Engine().use { replacement ->
-        replacement.evaluate("40+2", "kotlin-reused-id.js").use { result ->
-            check(!closed.requestInterrupt()) { "Kotlin closed Engine requestInterrupt rejects reused id" }
+        replacement.evaluate("40+2", "kotlin-replacement.js").use { result ->
+            check(!closed.requestInterrupt()) { "Kotlin closed Engine requestInterrupt rejects stale handle" }
             check(result.number() == 42.0) { "Kotlin replacement Engine remains runnable" }
         }
     }

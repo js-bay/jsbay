@@ -68,7 +68,7 @@ main().catch(console.error)
 | `engine.inspectorStart(port)` / `engine.inspectorStop()` | Starts or stops the backend inspector; start returns its selected port |
 | `engine.resourceUsage()` / `engine.memoryUsage()` | Returns snapshots with exact `bigint` counters |
 | `engine.setLogHandler(callbackOrNull)` / `engine.setEventHandler(callbackOrNull)` | Replaces or clears one listener; queued notifications from a previous listener are discarded |
-| `Engine.globalResourceUsage()` / `Engine.listEngines()` | Reads process-wide resource reservations or lists live instance IDs |
+| `Engine.globalResourceUsage()` / `Engine.listEngines()` | Reads process-wide resource reservations or lists live engine handles |
 | `Engine.capabilities()` | Reports backend identity and supported optional features |
 
 Engine handles are allocated by the library as opaque `bigint` values (`engine.id`). Setting `mode: 'synchronous'` skips attaching the libuv event loop so timers and async host callbacks are not driven, while synchronous `evaluate`, `bind`, `withTurn`, and control APIs remain available. Resource limit options require all five non-negative integer fields: `maxTimers`, `maxTsfnHandles`, `maxPendingCalls`, `maxPendingBytes`, and `maxPendingTasks`. `Engine` is a factory object, not a constructor. `JsBayError` is a TypeScript interface, not an exported Error class; native status errors may carry a numeric `status`. A guest can throw or reject with a primitive value, so callers must not assume every failure is an Error. Optional backend features are reported by `Engine.capabilities()`; `sourceDebugger` reports debugger hooks, while `inspectorStart()` confirms that the build includes a listener transport and can bind the requested port. Other unsupported operations throw an error with status `JSBAY_UNSUPPORTED`.
@@ -107,7 +107,7 @@ An existing Node-API addon can compile `src/jsbay_node.cpp` into its own module 
 
 Native addons can group related synchronous operations into one local execution turn with `jsbay_engine_with_turn`. The Node.js SDK uses turn-scoped local values for intrinsic setup, host callback arguments/results, and value conversion without persistent handle churn. The callback runs synchronously inside the VM turn, reuses an active turn safely when nested, and invalidates non-retained local handles when the turn exits.
 
-Call `jsbay_node_create` with a positive instance id, optional native log handler, and a destruction callback. After creation succeeds, the destruction callback owns the supplied user data and runs once after the core engine has been destroyed. It can release native and Node-API references but must not call JavaScript or use JsBay values. `jsbay_node_set_task_observer` is for native metrics only; its callbacks must not call Node-API or JsBay APIs. `jsbay_node_close` requests the same deferred close used by `Engine.close` and is safe during a log callback or host callback.
+Call `jsbay_node_create` with an optional native log handler and a destruction callback. After creation succeeds, the destruction callback owns the supplied user data and runs once after the core engine has been destroyed. It can release native and Node-API references but must not call JavaScript or use JsBay values. `jsbay_node_set_task_observer` is for native metrics only; its callbacks must not call Node-API or JsBay APIs. `jsbay_node_close` requests the same deferred close used by `Engine.close` and is safe during a log callback or host callback.
 
 ## UTF-8 script sources
 

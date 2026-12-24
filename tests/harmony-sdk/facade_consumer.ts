@@ -463,9 +463,9 @@ try {
   }
   const rebuilt = Engine.create();
   try {
-    const answer = rebuilt.evaluate('40 + 2', 'recreated-id.js');
+    const answer = rebuilt.evaluate('40 + 2', 'recreated.js');
     try {
-      expect(answer.toNumber() === 42, 'destroyed instance ID can be recreated');
+      expect(answer.toNumber() === 42, 'engine can be created again after destroy');
     } finally {
       answer.close();
     }

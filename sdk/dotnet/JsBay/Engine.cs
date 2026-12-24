@@ -825,7 +825,7 @@ public sealed class Engine : IDisposable
         };
     }
 
-    /// <summary>Live non-teardown-pending instance ids (arbitrary order). Any thread.</summary>
+    /// <summary>Live non-teardown-pending engine handles (arbitrary order). Any thread.</summary>
     public static ulong[] ListEngines()
     {
         if (Native.ListEngines(IntPtr.Zero, 0, out var need) != Status.Ok || need == 0)

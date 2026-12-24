@@ -32,7 +32,7 @@ static bool received = false;
 static jsbay_status_t finished(jsbay_scope_t scope, void *data, jsbay_local_t receiver,
                                size_t argc, const jsbay_local_t *args,
                                jsbay_local_t *out, jsbay_local_t *exception) {
-    int id = *(int *)data;
+    jsbay_engine_t id = *(jsbay_engine_t *)data;
     (void)receiver;
     jsbay_engine_stop_loop(id);
     if (argc != 1) return JSBAY_INVALID_ARGUMENT;
@@ -68,12 +68,12 @@ static jsbay_status_t complete_read(uint64_t request) {
 }
 
 int main(void) {
-    int id = 1;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     uint64_t request = 0;
     jsbay_value_t promise = 0, function = 0, value = 0, exception = 0;
     struct setup_ctx setup = {0, 0};
     int result = 1;
-    if (!jsbay_engine_create(id, NULL, NULL)) return result;
+    if (jsbay_engine_create(NULL, &id) != JSBAY_OK) return result;
     if (jsbay_engine_bind_local(id, TEXT("finished"), finished, &id, NULL,
                                 &function, &exception) != JSBAY_OK) goto done;
     if (jsbay_promise_create(id, &request, &promise, &exception) != JSBAY_OK) goto done;

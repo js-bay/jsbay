@@ -48,16 +48,17 @@ const uint8_t source[] = "1 + 2";
 const uint8_t filename[] = "app.js";
 jsbay_value_t value = 0;
 jsbay_value_t exception = 0;
+jsbay_engine_t engine = JSBAY_ENGINE_INVALID;
 
-if (!jsbay_engine_create(1, NULL, NULL)) return 1;
+if (jsbay_engine_create(NULL, &engine) != JSBAY_OK) return 1;
 jsbay_status_t status = jsbay_engine_evaluate(
-    1,
+    engine,
     (jsbay_utf8_t){source, sizeof(source) - 1},
     (jsbay_utf8_t){filename, sizeof(filename) - 1},
     NULL, &value, &exception);
 if (status == JSBAY_OK) jsbay_value_release(value);
 if (status == JSBAY_EXCEPTION) jsbay_value_release(exception);
-jsbay_engine_destroy(1);
+jsbay_engine_destroy(engine);
 ```
 
 The JavaScript event loop owns its monotonic clock, timers, waiting, and wakeups. Call `jsbay_engine_run_loop` on a dedicated owner thread, or let the SDK connect it to the platform owner thread. `jsbay_engine_stop_loop` is thread-safe. Each queued JavaScript task finishes with a microtask checkpoint; callers do not supply timestamps or compute deadlines.

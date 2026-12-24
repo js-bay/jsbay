@@ -5,7 +5,7 @@
 ```csharp
 using JsBay;
 
-using var engine = new Engine(42);
+using var engine = new Engine();
 using var value = engine.Evaluate("6 * 7", "main.js");
 Console.WriteLine(value.Number());
 ```

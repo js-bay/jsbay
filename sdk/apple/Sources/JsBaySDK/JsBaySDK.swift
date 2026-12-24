@@ -769,7 +769,6 @@ public final class Engine {
   private let owner: pthread_t
   private let allowMainRunLoopAttach: Bool
   private let synchronous: Bool
-  private let generation: UInt64
   private var callbackScopes: [CallbackScope] = []
   private var loopBinding: UnsafeMutableRawPointer?
   private var loopRestoreFailure: Int32?
@@ -777,22 +776,6 @@ public final class Engine {
 
   public convenience init() throws {
     try self.init(limits: nil, allowMainRunLoopAttach: false, synchronous: false)
-  }
-
-  /// Compatibility shim: caller-chosen instance ids are ignored under the opaque-handle ABI.
-  public convenience init(id: Int32, limits: ResourceLimits? = nil, allowMainRunLoopAttach: Bool = false, synchronous: Bool = false) throws {
-    _ = id
-    try self.init(limits: limits, allowMainRunLoopAttach: allowMainRunLoopAttach, synchronous: synchronous)
-  }
-
-  public convenience init(id: Int32, allowMainRunLoopAttach: Bool) throws {
-    _ = id
-    try self.init(limits: nil, allowMainRunLoopAttach: allowMainRunLoopAttach, synchronous: false)
-  }
-
-  public convenience init(id: Int32, synchronous: Bool) throws {
-    _ = id
-    try self.init(limits: nil, allowMainRunLoopAttach: false, synchronous: synchronous)
   }
 
   /// Creates an engine on the calling thread and attaches the automatic CFRunLoop driver.
@@ -835,7 +818,6 @@ public final class Engine {
       throw JsBayError.status(Int32(createdStatus.rawValue))
     }
     self.id = createdHandle
-    self.generation = createdHandle >> 32
     if !synchronous {
       let binding = LoopBinding(CFRunLoopGetCurrent(), id: createdHandle)
       let pointer = Unmanaged.passRetained(binding).toOpaque()

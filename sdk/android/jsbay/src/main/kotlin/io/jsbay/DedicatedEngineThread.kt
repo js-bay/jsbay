@@ -16,7 +16,7 @@ enum class DedicatedEngineThreadState {
     FAILED,
 }
 
-/** One [Engine] owned by a dedicated Looper thread. Matches the multi-instance host pattern: one owner thread per instance id, never the process main/UI thread. Construct with [start], post work with [post], and [close] on any thread (close runs on the owner thread). */
+/** One [Engine] owned by a dedicated Looper thread. Matches the multi-instance host pattern: one owner thread per Engine, never the process main/UI thread. Construct with [start], post work with [post], and [close] on any thread (close runs on the owner thread). */
 class DedicatedEngineThread private constructor(
     val id: Long,
     private val thread: Thread,

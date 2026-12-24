@@ -19,7 +19,7 @@ public final class JavaInteropBench {
 
   private static long lifecycle() {
     for (int index = 0; index < WARMUP; ++index) {
-      try (Engine engine = new Engine(2_300_000 + index)) {
+      try (Engine engine = new Engine()) {
         engine.withTurn(
             scope -> {
               if (scope.numberValue(scope.evaluate("42", "interop.js")) != 42.0)
@@ -30,7 +30,7 @@ public final class JavaInteropBench {
     }
     long started = System.nanoTime();
     for (int index = 0; index < 100; ++index) {
-      try (Engine engine = new Engine(2_310_000 + index)) {
+      try (Engine engine = new Engine()) {
         engine.withTurn(
             scope -> {
               if (scope.numberValue(scope.evaluate("42", "interop.js")) != 42.0)
@@ -43,7 +43,7 @@ public final class JavaInteropBench {
   }
 
   public static void main(String[] args) {
-    try (Engine engine = new Engine(2_200_001);
+    try (Engine engine = new Engine();
         Value callback = engine.bindLocal("benchCallback", (s, self, a) -> TurnScope.int32(42))) {
       long eval =
           engine.withTurn(

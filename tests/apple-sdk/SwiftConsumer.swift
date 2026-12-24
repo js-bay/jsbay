@@ -113,7 +113,7 @@ struct SwiftConsumer {
     } catch let error as JsBayError {
       guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
     }
-    // Opaque handles allocate instance ids internally, so a second engine create must succeed.
+    // The library allocates engine handles, so a second engine create must succeed.
     let sibling = try Engine(allowMainRunLoopAttach: true)
     defer { try? sibling.close() }
     guard sibling.id != engine.id else {

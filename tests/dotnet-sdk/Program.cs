@@ -272,7 +272,7 @@ using (var engine = new Engine())
 using (var rebuilt = new Engine())
 {
     using var value = rebuilt.Evaluate("40 + 2", "rebuilt-after-timer-close.js");
-    Check.Equal(42d, value.Number(), "timer close releases the instance ID");
+    Check.Equal(42d, value.Number(), "timer close releases the engine");
 }
 
 using (var submitted = new Engine())

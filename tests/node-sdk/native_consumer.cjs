@@ -16,7 +16,7 @@ async function main() {
     try { assert.throws(() => noTransportEngine.inspectorStart(0), /transport may be disabled/) }
     finally { noTransportEngine.close() }
   }
-  const engine = addon.Engine.create({ instanceId: 4111 })
+  const engine = addon.Engine.create()
   for (const source of [Buffer.from('40+2'), new Uint8Array([255, 52, 48, 43, 50, 255]).subarray(1, 5), new DataView(new Uint8Array([255, 52, 48, 43, 50, 255]).buffer, 1, 4), new Uint8Array([52, 48, 43, 50]).buffer]) {
     assert.equal(engine.evaluate(source), 42)
     const value = engine.evaluateValue(source)

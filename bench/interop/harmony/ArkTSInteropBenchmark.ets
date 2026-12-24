@@ -30,7 +30,7 @@ function number(engine: Engine, source: string): void {
 
 /** Runs the public Harmony facade only. Pass a monotonic native clock such as CLOCK_MONOTONIC exposed by the host application; Date.now() is deliberately not accepted because it cannot support nanosecond benchmark reporting. */
 export function runArkTSInteropBenchmark(nowNanoseconds: () => bigint): ArkTSInteropMeasurement {
-  const engine = Engine.create(1900001);
+  const engine = Engine.create();
   try {
     const callback = engine.bind('benchCallback', (_self: Value, _args: Value[]): Value => engine.newNumber(42));
     try {
@@ -49,7 +49,7 @@ export function runArkTSInteropBenchmark(nowNanoseconds: () => bigint): ArkTSInt
         finally { value.close(); }
       });
       const lifecycleNs = elapsed(nowNanoseconds, () => {
-        const life = Engine.create(1950000 + Math.floor(Math.random() * 10000));
+        const life = Engine.create();
         try { number(life, '42'); } finally { life.close(); }
       }, 100);
       return { evalComputeNs, hostCallbackNs, textJsonNs, bufferCopyNs, lifecycleNs };

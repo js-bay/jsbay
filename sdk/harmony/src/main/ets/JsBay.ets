@@ -469,7 +469,7 @@ export interface ResourceGlobalUsage {
   bgEffectiveMaxPendingBytes: bigint;
 }
 
-/** Create, evaluate, access values, and close on one ArkTS Worker. The native bridge pins the owner to the creating thread and returns `JsBayStatus.WrongThread` for Engine/Value work elsewhere. Never transfer `Engine` or `Value` wrappers (or their N-API handles) to another Worker; multi-instance hosts use one Worker per instance id. The SDK returns queued loop work to the creating Worker automatically. */
+/** Create, evaluate, access values, and close on one ArkTS Worker. The native bridge pins the owner to the creating thread and returns `JsBayStatus.WrongThread` for Engine/Value work elsewhere. Never transfer `Engine` or `Value` wrappers (or their N-API handles) to another Worker; multi-instance hosts use one Worker per Engine. The SDK returns queued loop work to the creating Worker automatically. */
 /** Create, evaluate, access values, and close on one ArkTS Worker. The SDK returns queued work to that Worker automatically. Never transfer Engine or Value wrappers between Workers. */
 export interface MemoryUsage {
   mallocCount: bigint;

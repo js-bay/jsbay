@@ -66,16 +66,6 @@ public final class DedicatedEngineThread: @unchecked Sendable {
     try DedicatedEngineThread(limits: limits)
   }
 
-  public static func start(id: Int32, limits: ResourceLimits? = nil) throws -> DedicatedEngineThread {
-    _ = id
-    return try DedicatedEngineThread(limits: limits)
-  }
-
-  public convenience init(id: Int32, limits: ResourceLimits? = nil) throws {
-    _ = id
-    try self.init(limits: limits)
-  }
-
   /// Returns the current lifecycle state of the dedicated engine thread.
   public var lifecycleState: DedicatedEngineThreadState {
     worker.lifecycleState

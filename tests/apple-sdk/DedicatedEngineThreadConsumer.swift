@@ -94,7 +94,7 @@ struct DedicatedEngineThreadConsumer {
         if case .success(let value) = result { queuedResult.set(value == 42) }
       })
 
-    // Opaque handles allocate instance ids internally, so a second owner must start successfully.
+    // The library allocates engine handles, so a second owner must start successfully.
     let siblingOwner = try DedicatedEngineThread.start()
     try siblingOwner.close()
 

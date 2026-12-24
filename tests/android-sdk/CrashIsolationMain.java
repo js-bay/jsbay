@@ -50,7 +50,7 @@ public final class CrashIsolationMain {
 
   private static void caseSoftException() {
     final String name = "soft-exception";
-    try (Engine engine = new Engine(9101)) {
+    try (Engine engine = new Engine()) {
       try (Value ignored = engine.evaluate("throw 1", "soft.js")) {
         fail(name, "evaluate should have thrown");
         return;
@@ -77,7 +77,7 @@ public final class CrashIsolationMain {
 
   private static void caseTimeLimitInterrupt() throws Exception {
     final String name = "time-limit-interrupt";
-    try (Engine engine = new Engine(9102)) {
+    try (Engine engine = new Engine()) {
       if (!engine.setExecutionTimeLimit(50)) {
         fail(name, "setExecutionTimeLimit rejected");
         return;
@@ -120,7 +120,7 @@ public final class CrashIsolationMain {
 
   private static void caseMemoryLimit() {
     final String name = "memory-limit";
-    try (Engine engine = new Engine(9103)) {
+    try (Engine engine = new Engine()) {
       MemoryUsage before = engine.getMemoryUsage();
       if (!engine.setMemoryLimit(Math.max(before.getMallocSize() + 64 * 1024, 256 * 1024))) {
         skip(name, "backend rejected setMemoryLimit (e.g. JSC)");
@@ -152,7 +152,7 @@ public final class CrashIsolationMain {
 
   private static void caseWrongThread() throws Exception {
     final String name = "wrong-thread";
-    try (Engine engine = new Engine(9104)) {
+    try (Engine engine = new Engine()) {
       final AtomicReference<Status> status = new AtomicReference<>();
       final CountDownLatch done = new CountDownLatch(1);
       Thread other =

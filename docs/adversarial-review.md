@@ -19,7 +19,7 @@ This page lists known risks in the experimental Escargot and Hermes backends (`-
 
 | Severity | Finding | Mitigation / note |
 |----------|---------|-------------------|
-| Major | `setMemoryLimit` always false. Hermes heap cap is create-time `GCConfig.MaxHeapSize` via Zig `EngineConfig` / `-Dhermes-max-heap` / `jsbay_engine_create_with_options` — not `jsbay_engine_create`. | Document; C hosts must use create2 for a heap cap. |
+| Major | `setMemoryLimit` always false. Hermes heap cap is create-time `GCConfig.MaxHeapSize` via Zig `EngineConfig` / `-Dhermes-max-heap` / `jsbay_engine_options_t.max_heap_size` passed to `jsbay_engine_create`. | Document; C hosts set the heap cap in the create options. |
 | Major | Soft `getMemoryUsage` reuses fields (`malloc_size` ← heap/allocated); not QuickJS layout. | Observation-only; warn SDK consumers. |
 | Major | Hermes ESM is a host shim (not native module codegen); CJS is text-only (no QJS bytecode CJS cache). | Keep capability rows partial / text-only. |
 | Major | Importing the full `engine_thread` suite ≠ all green: Hermes mostly green; Escargot has many EtHost / Interrupt / DestroyDefer Skips. | Publish Skip class tables, not only pass counts. |
@@ -54,6 +54,6 @@ An Android NDK and emulator smoke test can evaluate basic scripts with QuickJS, 
 2. `requestInterrupt` returns `false` because these backends cannot interrupt a running script through that API.
 3. Escargot cannot safely use its context and host calls across threads; skipping the test does not fix this.
 4. Escargot LGPL + missing CI.
-5. C ABI heap cap only via `jsbay_engine_create_with_options`, not `jsbay_engine_create`.
+5. C ABI heap cap is set through `jsbay_engine_options_t.max_heap_size` in `jsbay_engine_create`.
 
 Most remaining gaps need changes to the upstream engines or to JS Bay's design. Making more skipped tests pass will not address those gaps by itself.
