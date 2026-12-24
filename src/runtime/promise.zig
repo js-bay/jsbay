@@ -696,6 +696,12 @@ fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.Ac
     entry.observer(&event, entry.userdata);
 }
 
+/// Drop a destroyed Hermes instance's typed observer entry so the fixed table does not fill with entries of dead instances.
+pub fn dropHermesErrorObserver(instance_id: i32) void {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    hermesRemoveObserver(instance_id);
+}
+
 fn hermesRemoveObserver(instance_id: i32) void {
     var i: usize = 0;
     while (i < hermes_observer_count) {

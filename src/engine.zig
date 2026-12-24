@@ -903,6 +903,7 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     @import("abi/packed_api_value.zig").dropInstance(instance_id);
     @import("runtime/tsfn.zig").releaseAllForInstance(instance_id);
     @import("script/cjs.zig").uninstall(instance_id);
+    @import("runtime/promise.zig").dropHermesErrorObserver(instance_id);
     _ = @import("runtime/runtime_control.zig").deinitForInstance(instance_id, instance);
     @import("runtime/ref_admission.zig").forceResetBookkeeping(&instance.ref_bookkeeping);
     @import("backend/console_timers.zig").deinitInstance(instance_id);
