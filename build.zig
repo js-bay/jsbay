@@ -418,6 +418,28 @@ pub fn build(b: *std.Build) void {
     wireImports(internal_tools_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| internal_tools_module.addIncludePath(root);
 
+    // Out-of-tree whitebox suites import this module directly with backend C sources attached so they share a single instance of global runtime state instead of linking `libjsbay` twice.
+    const test_api_module = b.addModule("jsbay_test_api", .{
+        .root_source_file = b.path("src/test_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    wireImports(test_api_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
+    if (qjs_root) |root| test_api_module.addIncludePath(root);
+    if (ohos) {
+        if (ohos_sysroot) |sysroot| {
+            const triple = ohosLibTriple(target.result.cpu.arch);
+            test_api_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include/{s}", .{ sysroot, triple }) });
+            test_api_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sysroot}) });
+            test_api_module.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib/{s}", .{ sysroot, triple }) });
+        }
+    }
+    build_support.applyAppleSysroot(b, test_api_module, apple_sysroot);
+    addPlatformCompatSources(b, test_api_module);
+    addBackendSources(b, test_api_module, packed_backends, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
+    build_support.linkMathLibrary(test_api_module, os);
+
     const test_module = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,

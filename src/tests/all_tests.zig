@@ -23,6 +23,7 @@ comptime {
     }
     _ = @import("../script/typed_eval.zig");
     _ = @import("test_helpers.zig");
+    _ = @import("../test_api.zig");
     _ = @import("value_tests.zig");
     _ = @import("string_roundtrip_tests.zig");
     _ = @import("backend_dispatch_tests.zig");
@@ -222,6 +223,7 @@ comptime {
         _ = @import("primjs_patch_semantics_tests.zig");
         _ = @import("async_bridge_tests.zig");
         _ = @import("resource_limit_tests.zig");
+        _ = @import("observability_tests.zig");
         _ = @import("host_wake_tests.zig");
         _ = @import("js_event_loop_contract_tests.zig");
         if (build_options.state_tcas) {
