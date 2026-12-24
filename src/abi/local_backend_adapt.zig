@@ -19,6 +19,7 @@ const FLAG_IS_STR = ls.FLAG_IS_STR;
 const FLAG_JSC_STRING_REF = ls.FLAG_JSC_STRING_REF;
 const LocalFrame = ls.LocalFrame;
 const isBridgeLocalBackend = ls.isBridgeLocalBackend;
+const isHandleLocalBackend = ls.isHandleLocalBackend;
 const OpExecution = ls.OpExecution;
 
 pub fn qjsInt32FromVal(raw: ActiveEngine.Value) i32 {
@@ -145,7 +146,7 @@ pub inline fn captureOwnedBackendResult(frame: *LocalFrame, raw_val: ActiveEngin
     if (comptime backend.active_traits.uses_jsc_c_api) {
         return boxJscValue(frame, raw_val);
     }
-    if (comptime isBridgeLocalBackend()) {
+    if (comptime isHandleLocalBackend()) {
         return boxBridgeValue(frame, raw_val, true);
     }
     _ = .{ frame, raw_val };
@@ -173,7 +174,7 @@ pub fn captureProtectedBackendResult(frame: *LocalFrame, val: ActiveEngine.Value
             else => frame.pushBackendWithFlags(val, FLAG_OWNED),
         };
     }
-    if (comptime isBridgeLocalBackend()) {
+    if (comptime isHandleLocalBackend()) {
         return boxBridgeValue(frame, val, true);
     }
     _ = .{ frame, val };
@@ -213,7 +214,7 @@ pub inline fn boxBorrowedToLocal(frame: *LocalFrame, raw_val: ActiveEngine.Value
     if (comptime backend.active_traits.uses_jsc_c_api) {
         return boxJscValue(frame, raw_val);
     }
-    if (comptime isBridgeLocalBackend()) {
+    if (comptime isHandleLocalBackend()) {
         return boxBridgeValue(frame, raw_val, false);
     }
     _ = .{ frame, raw_val };
@@ -393,18 +394,18 @@ pub noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_sl
     if (hv.isNull()) return .{ .ok = .{ .val = ActiveEngine.nullValue(), .needs_free = false } };
     if (hv.isBool()) {
         const v = ActiveEngine.newBoolVal(frame.ctx, hv.asBool());
-        if (comptime isBridgeLocalBackend()) if (v == null) return .oom;
-        return .{ .ok = .{ .val = v, .needs_free = comptime isBridgeLocalBackend() } };
+        if (comptime isHandleLocalBackend()) if (v == null) return .oom;
+        return .{ .ok = .{ .val = v, .needs_free = comptime isHandleLocalBackend() } };
     }
     if (hv.isInt32()) {
         const v = ActiveEngine.newInt32Val(frame.ctx, hv.asInt32());
-        if (comptime isBridgeLocalBackend()) if (v == null) return .oom;
-        return .{ .ok = .{ .val = v, .needs_free = comptime isBridgeLocalBackend() } };
+        if (comptime isHandleLocalBackend()) if (v == null) return .oom;
+        return .{ .ok = .{ .val = v, .needs_free = comptime isHandleLocalBackend() } };
     }
     if (hv.isDouble()) {
         const v = ActiveEngine.newFloat64Val(frame.ctx, hv.asFloat());
-        if (comptime isBridgeLocalBackend()) if (v == null) return .oom;
-        return .{ .ok = .{ .val = v, .needs_free = comptime isBridgeLocalBackend() } };
+        if (comptime isHandleLocalBackend()) if (v == null) return .oom;
+        return .{ .ok = .{ .val = v, .needs_free = comptime isHandleLocalBackend() } };
     }
     if (hv.isSso()) {
         var sso_buf: [6]u8 = undefined;
@@ -430,7 +431,7 @@ pub noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_sl
                 ActiveEngine.freeValue(frame.ctx, exc);
                 return .oom;
             }
-        } else if (comptime isBridgeLocalBackend()) {
+        } else if (comptime isHandleLocalBackend()) {
             if (str_val == null) return .oom;
         }
         return .{ .ok = .{ .val = str_val, .needs_free = true, .is_str = true } };

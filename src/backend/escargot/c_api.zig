@@ -95,6 +95,11 @@ pub extern fn escargot_call(ctx: ?*Context, fn_val: Value, this_val: Value, args
 pub extern fn escargot_process_pending_jobs(ctx: ?*Context) void;
 
 pub const RejectionTrackerFn = *const fn (instance_id: i32, handled: bool, reason: [*]const u8, reason_len: usize, userdata: ?*anyopaque) callconv(.c) void;
+/// Typed asynchronous-error observer trampoline target. `kind` matches types.ErrorKind. Handles are borrowed Escargot values owned by the bridge for the callback duration.
+pub const ErrorObserverBridgeFn = *const fn (instance_id: i32, kind: i32, promise: Value, value: Value, userdata: ?*anyopaque) callconv(.c) void;
+pub extern fn escargot_set_error_observer(ctx: ?*Context, instance_id: i32, fn_ptr: ?ErrorObserverBridgeFn, userdata: ?*anyopaque) bool;
+pub extern fn escargot_report_async_uncaught(ctx: ?*Context, value: Value) void;
+
 pub extern fn escargot_set_rejection_tracker(ctx: ?*Context, instance_id: i32, fn_ptr: ?RejectionTrackerFn, userdata: ?*anyopaque) void;
 
 pub const ValueResultC = extern struct {
@@ -183,6 +188,12 @@ pub extern fn escargot_json_parse_result(ctx: ?*Context, utf8: [*]const u8, len:
 pub extern fn escargot_json_stringify_result(ctx: ?*Context, v: Value) OpResult;
 pub extern fn escargot_value_to_string_result(ctx: ?*Context, v: Value) OpResult;
 pub extern fn escargot_set_property_result(ctx: ?*Context, obj: Value, key: [*:0]const u8, val: Value) OpResult;
+pub extern fn escargot_get_property_n_result(ctx: ?*Context, obj: Value, key: ?[*]const u8, len: usize) OpResult;
+pub extern fn escargot_set_property_n_result(ctx: ?*Context, obj: Value, key: ?[*]const u8, len: usize, val: Value) OpResult;
+pub extern fn escargot_has_n_result(ctx: ?*Context, obj: Value, key: ?[*]const u8, len: usize) BoolOpResult;
+pub extern fn escargot_delete_property_n_result(ctx: ?*Context, obj: Value, key: ?[*]const u8, len: usize) BoolOpResult;
+pub extern fn escargot_get_index_result(ctx: ?*Context, obj: Value, index: u32) OpResult;
+pub extern fn escargot_set_index_result(ctx: ?*Context, obj: Value, index: u32, val: Value) OpResult;
 pub extern fn escargot_construct(ctx: ?*Context, ctor: Value, args: ?[*]const Value, argc: usize) OpResult;
 pub extern fn escargot_has_in(ctx: ?*Context, obj: Value, key: [*:0]const u8) BoolOpResult;
 pub extern fn escargot_delete_property(ctx: ?*Context, obj: Value, key: [*:0]const u8) BoolOpResult;

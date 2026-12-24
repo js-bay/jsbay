@@ -70,6 +70,7 @@ pub const TurnState = local_turn.TurnState;
 pub const JscTurnLaunch = local_turn.JscTurnLaunch;
 pub const jscTurnTrampoline = local_turn.jscTurnTrampoline;
 pub const isBridgeLocalBackend = local_turn.isBridgeLocalBackend;
+pub const isHandleLocalBackend = local_turn.isHandleLocalBackend;
 pub const BridgeLocalValC = local_turn.BridgeLocalValC;
 pub const BridgeTurnLaunch = local_turn.BridgeTurnLaunch;
 pub const bridgeTurnTrampoline = local_turn.bridgeTurnTrampoline;
@@ -133,9 +134,9 @@ pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) ScopeError!void {
     if (decodeLocalSlot(val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         const type_flags = found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF);
-        if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
+        if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
             const duped = ActiveEngine.dupValue(parent.ctx, found.val);
-            if (comptime isBridgeLocalBackend()) {
+            if (comptime isHandleLocalBackend()) {
                 if (duped == null and !ActiveEngine.isUndefined(parent.ctx, found.val)) return error.OutOfMemory;
             }
             out_escaped.* = parent.pushBackendWithFlags(duped, FLAG_OWNED | type_flags) orelse return error.OutOfMemory;
@@ -193,7 +194,7 @@ pub inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_lo
                 out_local.* = boxJscValue(frame, bv) orelse return error.OutOfMemory;
                 return;
             }
-            if (comptime isBridgeLocalBackend()) {
+            if (comptime isHandleLocalBackend()) {
                 out_local.* = boxBridgeValue(frame, bv, false) orelse return error.OutOfMemory;
                 return;
             }
@@ -275,9 +276,9 @@ pub fn localGlobal(scope: u64, out_global: *u64) ScopeError!void {
 
 pub inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) ScopeError!void {
     out_global.* = 0;
-    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
         const g = ActiveEngine.getGlobalObject(frame.ctx);
-        if (comptime isBridgeLocalBackend()) if (g == null) return error.OutOfMemory;
+        if (comptime isHandleLocalBackend()) if (g == null) return error.OutOfMemory;
         out_global.* = frame.pushBackendWithFlags(g, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory;
         return;
     }
@@ -299,7 +300,7 @@ pub fn localNewObject(scope: u64, out_obj: *u64) ScopeError!void {
 
 pub inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeError!void {
     out_obj.* = 0;
-    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
         switch (api_backend.newObject(frame.ctx)) {
             .ok => |v| out_obj.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
             .exception => |e| {
@@ -329,7 +330,7 @@ pub fn localNewArray(scope: u64, out_arr: *u64) ScopeError!void {
 
 pub inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeError!void {
     out_arr.* = 0;
-    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
         switch (api_backend.newArray(frame.ctx, 0)) {
             .ok => |v| out_arr.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
             .exception => |e| {
@@ -384,7 +385,7 @@ pub inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out
     }
     const is_ascii = isAsciiSliceFast(input);
     if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
-    if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
+    if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
         const res = if (is_ascii) api_backend.newAsciiString(frame.ctx, input) else api_backend.newString(frame.ctx, input);
         switch (res) {
             .ok => |v| out_local.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_STR) orelse return error.OutOfMemory,
@@ -650,7 +651,81 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
     if (comptime isBridgeLocalBackend()) {
         return bridgeToUtf8Into(frame, local_val, op.val, op.is_str, dst, capacity, out_len, out_exception);
     }
+    if (comptime backend.active_backend == .escargot) {
+        return escargotToUtf8Into(frame, local_val, op.val, op.is_str, dst, capacity, out_len, out_exception);
+    }
     return error.Unsupported;
+}
+
+pub fn escargotOpResult(result: @import("../backend/escargot/c_api.zig").OpResult) api_backend.Result {
+    if (result.exception != null) return .{ .exception = result.exception };
+    if (result.value != null) return .{ .ok = result.value };
+    return .out_of_memory;
+}
+
+fn escargotBoolResult(result: @import("../backend/escargot/c_api.zig").BoolOpResult) api_backend.BoolResult {
+    if (result.exception != null) return .{ .exception = result.exception };
+    return .{ .ok = result.value };
+}
+
+fn escargotStringUtf8(frame: *LocalFrame, v: ActiveEngine.Value) ?[]u8 {
+    const c = @import("../backend/escargot/c_api.zig");
+    var len: usize = 0;
+    const ptr = c.escargot_value_to_utf8_n(frame.ctx, v, &len) orelse return null;
+    defer std.c.free(ptr);
+    return frame.allocator.dupe(u8, ptr[0..len]) catch null;
+}
+
+/// Writes the string form of an Escargot value as UTF-8, caching converted non-string results when the destination is too small.
+fn escargotToUtf8Into(
+    frame: *LocalFrame,
+    local_val: u64,
+    val: ActiveEngine.Value,
+    is_str_hint: bool,
+    dst: ?[*]u8,
+    capacity: usize,
+    out_len: *usize,
+    out_exception: *u64,
+) ScopeError!void {
+    const c = @import("../backend/escargot/c_api.zig");
+    const is_str = is_str_hint or ActiveEngine.isString(frame.ctx, val);
+    var owned_str: ActiveEngine.Value = null;
+    defer if (owned_str) |sv| ActiveEngine.freeValue(frame.ctx, sv);
+    var str_val = val;
+    if (!is_str) {
+        var op_exec = try OpExecution.begin(frame, out_exception);
+        defer op_exec.abortEarly();
+        const str_res = c.escargot_value_to_string_result(frame.ctx, val);
+        if (str_res.exception != null) op_exec.noteException();
+        if (!op_exec.finishOkOrTeardown()) {
+            if (str_res.exception != null) ActiveEngine.freeValue(frame.ctx, str_res.exception) else ActiveEngine.freeValue(frame.ctx, str_res.value);
+            return error.InstanceNotFound;
+        }
+        if (str_res.exception != null) {
+            out_exception.* = captureOwnedBackendResult(frame, str_res.exception) orelse return error.OutOfMemory;
+            return error.Exception;
+        }
+        str_val = str_res.value orelse return error.OutOfMemory;
+        owned_str = str_val;
+    } else if (frame.inst.isTeardownPendingAtomic()) {
+        return error.InstanceNotFound;
+    }
+    const bytes = escargotStringUtf8(frame, str_val) orelse return error.OutOfMemory;
+    defer frame.allocator.free(bytes);
+    switch (api_backend.copyValidatedUtf8(dst, capacity, out_len, bytes)) {
+        .ok => return,
+        .invalid_argument => return error.InvalidArgument,
+        .buffer_too_small => {
+            if (!is_str and out_len.* > 0 and (dst == null or capacity < out_len.*)) {
+                const cached = frame.allocator.dupe(u8, bytes) catch return error.OutOfMemory;
+                frame.clearPendingUtf8();
+                frame.pending_utf8_local = local_val;
+                frame.pending_utf8_bytes = cached;
+                frame.has_cleanup = true;
+            }
+            return error.InvalidArgument;
+        },
+    }
 }
 
 inline fn bridgeStringCopyUtf8Into(ctx: ActiveEngine.Context, v: ActiveEngine.Value, dst: ?[*]u8, capacity: usize, out_len: *usize) c_int {
@@ -989,6 +1064,12 @@ pub inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         out_value.* = captureOwnedBackendResult(frame, val) orelse return error.OutOfMemory;
         return;
     }
+    if (comptime backend.active_backend == .escargot) {
+        const c = @import("../backend/escargot/c_api.zig");
+        const key_ptr: ?[*]const u8 = if (key_pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
+        const key_len: usize = key_pin.backend_key.atom;
+        return finishBackendResult(frame, &op_exec, escargotOpResult(c.escargot_get_property_n_result(frame.ctx, obj_op.val, key_ptr, key_len)), out_value, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -1078,6 +1159,13 @@ pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         }
         return;
     }
+    if (comptime backend.active_backend == .escargot) {
+        const c = @import("../backend/escargot/c_api.zig");
+        const key_ptr: ?[*]const u8 = if (key_pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
+        const key_len: usize = key_pin.backend_key.atom;
+        var dummy: u64 = 0;
+        return finishBackendResult(frame, &op_exec, escargotOpResult(c.escargot_set_property_n_result(frame.ctx, obj_op.val, key_ptr, key_len, val_op.val)), &dummy, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -1165,6 +1253,12 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
             @import("../backend/jsvm/c_api.zig").jsvm_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr);
         return handleBridgeBoolResult(frame, &op_exec, res, out_has, out_exception);
     }
+    if (comptime backend.active_backend == .escargot) {
+        const c = @import("../backend/escargot/c_api.zig");
+        const key_ptr: ?[*]const u8 = if (key_pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
+        const key_len: usize = key_pin.backend_key.atom;
+        return finishBackendBool(frame, &op_exec, escargotBoolResult(c.escargot_has_n_result(frame.ctx, obj_op.val, key_ptr, key_len)), out_has, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -1205,13 +1299,13 @@ fn materializeForVmReturn(frame: *LocalFrame, raw_local: u64) union(enum) { ok: 
     if (decodeLocalSlot(raw_local)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return .invalid;
         var val = found.val;
-        if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
+        if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
             if (found.owner_frame == frame and (found.flags & FLAG_OWNED) != 0) {
                 frame.clearSlotOwnedFlag(found.slot_idx);
                 return .{ .ok = val };
             }
             const duped = ActiveEngine.dupValue(frame.ctx, val);
-            if (comptime isBridgeLocalBackend()) {
+            if (comptime isHandleLocalBackend()) {
                 if (duped == null and !ActiveEngine.isUndefined(frame.ctx, val)) return .oom;
             }
             return .{ .ok = duped };
@@ -1467,7 +1561,7 @@ const LocalKeyScratch = struct {
     }
 };
 
-fn finishBackendResult(
+pub fn finishBackendResult(
     frame: *LocalFrame,
     op_exec: *OpExecution,
     res: api_backend.Result,

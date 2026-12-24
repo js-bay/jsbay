@@ -18,6 +18,9 @@ const findActiveScope = ls.findActiveScope;
 const checkScopeOperationalWithFlags = ls.checkScopeOperationalWithFlags;
 const checkScopeOperational = ls.checkScopeOperational;
 const isBridgeLocalBackend = ls.isBridgeLocalBackend;
+const isHandleLocalBackend = ls.isHandleLocalBackend;
+const finishBackendResult = ls.finishBackendResult;
+const escargotOpResult = ls.escargotOpResult;
 const BridgeLocalValC = ls.BridgeLocalValC;
 const OpExecution = ls.OpExecution;
 const qjsMkValInt32 = ls.qjsMkValInt32;
@@ -528,6 +531,9 @@ pub inline fn executeLocalCallFlags(
         return;
     }
 
+    if (comptime backend.active_backend == .escargot) {
+        return finishBackendResult(frame, &op_exec, api_backend.call(frame.allocator, frame.ctx, fn_op.val, this_op.val, call_args), out_value, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -704,6 +710,10 @@ pub inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_l
         out_value.* = captureOwnedBackendResult(frame, val) orelse return error.OutOfMemory;
         return;
     }
+    if (comptime backend.active_backend == .escargot) {
+        const c = @import("../backend/escargot/c_api.zig");
+        return finishBackendResult(frame, &op_exec, escargotOpResult(c.escargot_get_index_result(frame.ctx, obj_op.val, index)), out_value, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -788,6 +798,11 @@ pub inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, inde
         }
         return;
     }
+    if (comptime backend.active_backend == .escargot) {
+        const c = @import("../backend/escargot/c_api.zig");
+        var dummy: u64 = 0;
+        return finishBackendResult(frame, &op_exec, escargotOpResult(c.escargot_set_index_result(frame.ctx, obj_op.val, index, val_op.val)), &dummy, out_exception);
+    }
     return error.Unsupported;
 }
 
@@ -864,6 +879,12 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         if (ret == null) return error.OutOfMemory;
         out_value.* = captureOwnedBackendResult(frame, ret) orelse return error.OutOfMemory;
         return;
+    }
+    if (comptime backend.active_backend == .escargot) {
+        if ((!fn_op.is_obj and !ActiveEngine.isObjectVal(frame.ctx, fn_op.val)) or !ActiveEngine.isConstructor(frame.ctx, fn_op.val)) {
+            return finishTypeError(frame, &op_exec, "value is not a constructor", out_exception);
+        }
+        return finishBackendResult(frame, &op_exec, api_backend.construct(frame.allocator, frame.ctx, fn_op.val, ctor_args), out_value, out_exception);
     }
     return error.Unsupported;
 }

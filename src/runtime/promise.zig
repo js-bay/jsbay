@@ -267,6 +267,24 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
         },
+        .escargot => {
+            const ctx = ctxFor(instance_id) orelse return .unsupported;
+            const c = @import("../backend/escargot/c_api.zig");
+            if (observer) |func| {
+                escargotRemoveObserver(instance_id);
+                if (escargot_observer_count == max_escargot_observers) return .out_of_memory;
+                escargot_observers[escargot_observer_count] = .{ .instance_id = instance_id, .observer = func, .userdata = userdata };
+                escargot_observer_count += 1;
+                if (!c.escargot_set_error_observer(ctx, instance_id, &escargotObserverTrampoline, null)) {
+                    escargotRemoveObserver(instance_id);
+                    return .out_of_memory;
+                }
+            } else {
+                _ = c.escargot_set_error_observer(ctx, instance_id, null, null);
+                escargotRemoveObserver(instance_id);
+            }
+            return .applied;
+        },
         .hermes => {
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             const c = @import("../backend/hermes/c_api.zig");
@@ -285,8 +303,54 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             }
             return .applied;
         },
-        .jsc, .escargot, .jsvm, .v8 => return .unsupported,
+        .jsc, .jsvm, .v8 => return .unsupported,
     }
+}
+
+// Escargot typed observers are kept per instance; the bridge calls back with borrowed Escargot values and the instance id.
+const EscargotObserverEntry = struct { instance_id: i32, observer: ErrorObserver, userdata: ?*anyopaque };
+const max_escargot_observers = 256;
+var escargot_observers: [max_escargot_observers]EscargotObserverEntry = undefined;
+var escargot_observer_count: usize = 0;
+
+fn escargotObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.ActiveEngine.Value, value_val: backend.ActiveEngine.Value, _: ?*anyopaque) callconv(.c) void {
+    var found: ?EscargotObserverEntry = null;
+    for (escargot_observers[0..escargot_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) found = entry;
+    }
+    const entry = found orelse return;
+    const api_value = @import("../abi/api_value.zig");
+    const types = @import("../types.zig");
+    const promise_handle: u64 = if (kind == 0 or promise_val == null) 0 else api_value.putBorrowed(instance_id, promise_val) orelse return;
+    defer if (promise_handle != 0) api_value.revokeBorrowed(promise_handle);
+    // A null Escargot handle is the undefined sentinel.
+    const value_handle = api_value.putBorrowed(instance_id, value_val orelse backend.ActiveEngine.undefinedValue()) orelse return;
+    defer api_value.revokeBorrowed(value_handle);
+    var event = types.ErrorEvent{
+        .struct_size = @sizeOf(types.ErrorEvent),
+        .kind = @fromBackingInt(@intCast(kind)),
+        .engine = @import("../abi/engine_handle.zig").handleForInstance(instance_id),
+        .promise = promise_handle,
+        .value = value_handle,
+    };
+    entry.observer(&event, entry.userdata);
+}
+
+fn escargotRemoveObserver(instance_id: i32) void {
+    var i: usize = 0;
+    while (i < escargot_observer_count) {
+        if (escargot_observers[i].instance_id == instance_id) {
+            escargot_observer_count -= 1;
+            escargot_observers[i] = escargot_observers[escargot_observer_count];
+        } else i += 1;
+    }
+}
+
+pub fn escargotHasErrorObserver(instance_id: i32) bool {
+    for (escargot_observers[0..escargot_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) return true;
+    }
+    return false;
 }
 
 // ----------------------------------------------------------------------

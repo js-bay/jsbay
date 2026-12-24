@@ -127,6 +127,9 @@ inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Va
         if (comptime @sizeOf(usize) == 8) if (jsc_val.hasVerifiedNanBox()) return jsc_val.nanBoxDouble(v);
         return @import("../backend/jsc.zig").jsc.JSValueMakeNumber(@ptrCast(ctx), v);
     }
+    if (comptime backend.active_backend == .escargot) {
+        return ActiveEngine.newFloat64Val(ctx, v);
+    }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
         return @import("../backend/hermes/c_api.zig").hermes_new_float64(ctx, v);
     }
@@ -242,6 +245,19 @@ inline fn callAndExtractOptionalF64(
         if (out_value) |dst| return backendValueToF64(frame.ctx, ret, dst);
         return;
     }
+    if (comptime backend.active_backend == .escargot) {
+        const c = @import("../backend/escargot/c_api.zig");
+        const r = c.escargot_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
+        if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
+        // A null result handle is the undefined sentinel.
+        defer ActiveEngine.freeValue(frame.ctx, r.value);
+        if (r.value == null) return;
+        if (out_value) |dst| {
+            if (ActiveEngine.isUndefined(frame.ctx, r.value)) return;
+            return backendValueToF64(frame.ctx, r.value, dst);
+        }
+        return;
+    }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
         const hc = @import("../backend/hermes/c_api.zig");
         const r = hc.hermes_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
@@ -281,12 +297,15 @@ inline fn buildAndCallRecordRow(
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             break :blk @import("../backend/jsc.zig").jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
         }
+        if (comptime backend.active_backend == .escargot) {
+            break :blk ActiveEngine.newObject(frame.ctx) orelse return error.OutOfMemory;
+        }
         if (comptime backend.isHermesBackend(backend.active_backend)) {
             break :blk @import("../backend/hermes/c_api.zig").hermes_new_object(frame.ctx) orelse return error.OutOfMemory;
         }
         return error.Unsupported;
     };
-    defer if (comptime backend.isQuickJsApiBackend(backend.active_backend) or backend.isHermesBackend(backend.active_backend)) ActiveEngine.freeValue(frame.ctx, obj);
+    defer if (comptime backend.isQuickJsApiBackend(backend.active_backend) or backend.active_backend == .escargot or backend.isHermesBackend(backend.active_backend)) ActiveEngine.freeValue(frame.ctx, obj);
 
     for (pins, 0..) |pin, fi| {
         if (fi > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
@@ -296,6 +315,15 @@ inline fn buildAndCallRecordRow(
             if (m.qjs.JS_SetProperty(frame.ctx, obj, @intCast(pin.backend_key.atom), val) < 0) {
                 return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), null, out_exception);
             }
+        } else if (comptime backend.active_backend == .escargot) {
+            defer ActiveEngine.freeValue(frame.ctx, val);
+            const c = @import("../backend/escargot/c_api.zig");
+            const key_ptr: ?[*]const u8 = if (pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
+            const key_len: usize = pin.backend_key.atom;
+            const r = c.escargot_set_property_n_result(frame.ctx, obj, key_ptr, key_len, val);
+            if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
+            if (r.value == null and r.exception == null) return error.OutOfMemory;
+            ActiveEngine.freeValue(frame.ctx, r.value);
         } else if (comptime backend.isHermesBackend(backend.active_backend)) {
             defer ActiveEngine.freeValue(frame.ctx, val);
             const hc = @import("../backend/hermes/c_api.zig");

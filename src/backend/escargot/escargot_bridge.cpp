@@ -111,6 +111,80 @@ static void queueReclaimedPack(NoCopyPack *pk) {
     g_reclaimed_packs_head = pk;
 }
 
+
+struct EscargotContextOpaque {
+    EscargotRuntimeOpaque *rt = nullptr;
+    PersistentRefHolder<ContextRef> ctx;
+    void *opaque = nullptr;
+    std::mutex protect_mu;
+    std::unordered_map<ValueRef *, std::pair<int, PersistentRefHolder<ValueRef>>> protect;
+    std::string pending_throw;
+    // True when escargot_throw recorded a pending string error (message may be empty).
+    bool pending_throw_set = false;
+    // Owned exception Value for host trampoline (takes precedence over pending_throw string).
+    EscargotValue pending_throw_value = nullptr;
+    std::mutex buffers_mu;
+    std::condition_variable buffers_cv;
+    std::unordered_set<NoCopyPack *> pending_buffers;
+    size_t in_flight_deallocators = 0;
+    struct PendingFinal {
+        void (*fire)(void *);
+        void *data;
+        bool fired;
+    };
+    std::mutex finals_mu;
+    std::vector<PendingFinal *> pending_finals;
+    // ES module loader (set via escargot_install_module_loader)
+    void *mod_ud = nullptr;
+    EscargotModResolveFn mod_resolve = nullptr;
+    EscargotModLoadFn mod_load = nullptr;
+    EscargotModFreeResolvedFn mod_free_resolved = nullptr;
+    // path -> cached ScriptRef (client must cache per Escargot Platform contract)
+    std::vector<std::pair<std::string, PersistentRefHolder<ScriptRef>>> module_cache;
+
+    // Host promise-rejection tracker (VMInstanceRef::registerPromiseRejectCallback). Queue unhandled rejects; flush after microtask drain (process_pending_jobs).
+    struct PendingRejection {
+        ValueRef *promise = nullptr; // retained via protect map
+        ValueRef *reason = nullptr;
+    };
+    std::mutex rejection_mu;
+    std::vector<PendingRejection> pending_rejections;
+    using RejectionTrackerFn = void (*)(int32_t, bool, const char *, size_t, void *);
+    RejectionTrackerFn rejection_fn = nullptr;
+    void *rejection_userdata = nullptr;
+    int32_t rejection_instance_id = 0;
+    bool rejection_hook_on_vm = false;
+    bool flushing_rejections = false;
+    // Typed asynchronous-error observer. The Zig trampoline turns the borrowed handles into callback-local views.
+    using ErrorObserverFn = void (*)(int32_t, int32_t, EscargotValue, EscargotValue, void *);
+    ErrorObserverFn error_observer_fn = nullptr;
+    void *error_observer_ud = nullptr;
+    int32_t error_observer_instance_id = 0;
+    // Rejections already reported to the observer as unhandled, kept so a later handler reports late handling.
+    std::vector<PendingRejection> observer_reported;
+    // Pristine JSON.parse / JSON.stringify (C ABI must ignore script-replaced globalThis.JSON).
+    PersistentRefHolder<ValueRef> pristine_json_parse;
+    PersistentRefHolder<ValueRef> pristine_json_stringify;
+#ifdef ESCARGOT_DEBUGGER
+    EscargotDebugSourceFn debug_source_cb = nullptr;
+    EscargotDebugBreakLocationsFn debug_break_locations_cb = nullptr;
+    EscargotDebugLocationFn debug_location_cb = nullptr;
+    EscargotDebuggerStatementFn debug_statement_cb = nullptr;
+    void *debug_user = nullptr;
+    bool debug_execution_enabled = false;
+    DebuggerOperationsRef::BreakpointOperations *debug_operations = nullptr;
+    int debug_depth = 0;
+    bool debug_location_repeat = false;
+    bool debug_location_breakpoint_target = false;
+    struct DebugCode {
+        uint64_t tag;
+        std::string filename;
+        std::vector<std::pair<uint32_t, uint32_t>> first_breakpoints;
+    };
+    std::unordered_map<void *, DebugCode> debug_codes;
+#endif
+};
+
 static void drainReclaimedBufferDeleters() {
     NoCopyPack *head = nullptr;
     {
@@ -156,72 +230,6 @@ static void drainReclaimedBufferDeleters() {
         }
     }
 }
-
-struct EscargotContextOpaque {
-    EscargotRuntimeOpaque *rt = nullptr;
-    PersistentRefHolder<ContextRef> ctx;
-    void *opaque = nullptr;
-    std::mutex protect_mu;
-    std::unordered_map<ValueRef *, std::pair<int, PersistentRefHolder<ValueRef>>> protect;
-    std::string pending_throw;
-    // True when escargot_throw recorded a pending string error (message may be empty).
-    bool pending_throw_set = false;
-    // Owned exception Value for host trampoline (takes precedence over pending_throw string).
-    EscargotValue pending_throw_value = nullptr;
-    std::mutex buffers_mu;
-    std::condition_variable buffers_cv;
-    std::unordered_set<NoCopyPack *> pending_buffers;
-    size_t in_flight_deallocators = 0;
-    struct PendingFinal {
-        void (*fire)(void *);
-        void *data;
-        bool fired;
-    };
-    std::mutex finals_mu;
-    std::vector<PendingFinal *> pending_finals;
-    // ES module loader (set via escargot_install_module_loader)
-    void *mod_ud = nullptr;
-    EscargotModResolveFn mod_resolve = nullptr;
-    EscargotModLoadFn mod_load = nullptr;
-    EscargotModFreeResolvedFn mod_free_resolved = nullptr;
-    // path -> cached ScriptRef (client must cache per Escargot Platform contract)
-    std::vector<std::pair<std::string, PersistentRefHolder<ScriptRef>>> module_cache;
-
-    // Host promise-rejection tracker (VMInstanceRef::registerPromiseRejectCallback). Queue unhandled rejects; flush after microtask drain (process_pending_jobs).
-    struct PendingRejection {
-        ValueRef *promise = nullptr; // retained via protect map
-        ValueRef *reason = nullptr;
-    };
-    std::mutex rejection_mu;
-    std::vector<PendingRejection> pending_rejections;
-    using RejectionTrackerFn = void (*)(int32_t, bool, const char *, size_t, void *);
-    RejectionTrackerFn rejection_fn = nullptr;
-    void *rejection_userdata = nullptr;
-    int32_t rejection_instance_id = 0;
-    bool rejection_hook_on_vm = false;
-    bool flushing_rejections = false;
-    // Pristine JSON.parse / JSON.stringify (C ABI must ignore script-replaced globalThis.JSON).
-    PersistentRefHolder<ValueRef> pristine_json_parse;
-    PersistentRefHolder<ValueRef> pristine_json_stringify;
-#ifdef ESCARGOT_DEBUGGER
-    EscargotDebugSourceFn debug_source_cb = nullptr;
-    EscargotDebugBreakLocationsFn debug_break_locations_cb = nullptr;
-    EscargotDebugLocationFn debug_location_cb = nullptr;
-    EscargotDebuggerStatementFn debug_statement_cb = nullptr;
-    void *debug_user = nullptr;
-    bool debug_execution_enabled = false;
-    DebuggerOperationsRef::BreakpointOperations *debug_operations = nullptr;
-    int debug_depth = 0;
-    bool debug_location_repeat = false;
-    bool debug_location_breakpoint_target = false;
-    struct DebugCode {
-        uint64_t tag;
-        std::string filename;
-        std::vector<std::pair<uint32_t, uint32_t>> first_breakpoints;
-    };
-    std::unordered_map<void *, DebugCode> debug_codes;
-#endif
-};
 
 
 static std::mutex g_ctx_map_mu;
@@ -346,6 +354,8 @@ static EscargotValue debuggerError(EscargotContextOpaque *context, const char *m
 #endif
 
 static ValueRef *asVal(EscargotValue v) { return static_cast<ValueRef *>(v); }
+// A null EscargotValue handle is the undefined sentinel used by the Zig backend (see escargot_is_undefined).
+static ValueRef *asValOrUndefined(EscargotValue v) { return v ? static_cast<ValueRef *>(v) : ValueRef::createUndefined(); }
 
 static EscargotValue retain(EscargotContextOpaque *c, ValueRef *v) {
     if (!v) return nullptr;
@@ -442,12 +452,34 @@ static char *stringRefToUtf8(StringRef *s) {
     return dupCString(s->toStdUTF8String());
 }
 
+static bool shouldStopPendingJobDrain(EscargotContextOpaque *c);
+
 static void clearPendingRejectionsLocked(EscargotContextOpaque *c) {
     for (auto &p : c->pending_rejections) {
         release(c, p.promise);
         release(c, p.reason);
     }
     c->pending_rejections.clear();
+}
+
+static void clearObserverReportedLocked(EscargotContextOpaque *c) {
+    for (auto &p : c->observer_reported) {
+        release(c, p.promise);
+        release(c, p.reason);
+    }
+    c->observer_reported.clear();
+}
+
+// Deliver one typed event. Handles are retained for the callback duration only; the observer retains what it keeps.
+static void notifyErrorObserver(EscargotContextOpaque *c, int32_t kind, ValueRef *promise, ValueRef *value) {
+    EscargotContextOpaque::ErrorObserverFn fn = c->error_observer_fn;
+    if (!fn) return;
+    EscargotValue p = (kind != 0 && promise) ? retain(c, promise) : nullptr;
+    // A null handle is the undefined sentinel, so an undefined reason is passed through as null.
+    EscargotValue v = value ? retain(c, value) : nullptr;
+    fn(c->error_observer_instance_id, kind, p, v, c->error_observer_ud);
+    if (p) release(c, asVal(p));
+    if (v) release(c, asVal(v));
 }
 
 static void dispatchRejection(EscargotContextOpaque *c, bool handled, ValueRef *reason) {
@@ -466,6 +498,7 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
     EscargotContextOpaque *c = lookupCtx(state->context());
     if (!c) return;
     std::unique_lock<std::mutex> lock(c->rejection_mu);
+    if (!c->rejection_fn && !c->error_observer_fn) return;
     if (event == VMInstanceRef::PromiseRejectWithNoHandler) {
         ValueRef *p = static_cast<ValueRef *>(promise);
         ValueRef *r = value ? value : ValueRef::createUndefined();
@@ -482,6 +515,16 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
                 release(c, c->pending_rejections[i].reason);
                 c->pending_rejections.erase(c->pending_rejections.begin() + static_cast<std::ptrdiff_t>(i));
                 return; // caught before flush — stay quiet
+            }
+        }
+        for (size_t i = 0; i < c->observer_reported.size(); ++i) {
+            if (c->observer_reported[i].promise == p) {
+                EscargotContextOpaque::PendingRejection item = c->observer_reported[i];
+                c->observer_reported.erase(c->observer_reported.begin() + static_cast<std::ptrdiff_t>(i));
+                notifyErrorObserver(c, 2, item.promise, item.reason);
+                release(c, item.promise);
+                release(c, item.reason);
+                break;
             }
         }
         EscargotContextOpaque::RejectionTrackerFn fn = c->rejection_fn;
@@ -501,23 +544,66 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
 
 static void flushPendingRejections(EscargotContextOpaque *c) {
     if (!c || c->flushing_rejections) return;
+    if (!c->rejection_fn && !c->error_observer_fn) return;
+    // An interrupted checkpoint does not report: candidates stay queued for a later checkpoint.
+    if (shouldStopPendingJobDrain(c)) return;
     c->flushing_rejections = true;
-    std::vector<EscargotContextOpaque::PendingRejection> queued;
-    {
-        std::lock_guard<std::mutex> lock(c->rejection_mu);
-        queued.swap(c->pending_rejections);
-    }
-    for (auto &item : queued) {
+    for (;;) {
+        EscargotContextOpaque::PendingRejection item;
+        {
+            std::lock_guard<std::mutex> lock(c->rejection_mu);
+            if (c->pending_rejections.empty()) break;
+            item = c->pending_rejections.front();
+            c->pending_rejections.erase(c->pending_rejections.begin());
+        }
+        bool stopped = false;
+        if (c->error_observer_fn) {
+            {
+                std::lock_guard<std::mutex> lock(c->rejection_mu);
+                c->observer_reported.push_back({static_cast<ValueRef *>(retain(c, item.promise)),
+                                               static_cast<ValueRef *>(retain(c, item.reason))});
+            }
+            notifyErrorObserver(c, 1, item.promise, item.reason);
+            // An interrupt requested by the observer stops the batch; later candidates stay queued.
+            stopped = shouldStopPendingJobDrain(c);
+        }
         dispatchRejection(c, false, item.reason);
         release(c, item.promise);
         release(c, item.reason);
-    }
-    // Drop anything queued re-entrantly during dispatch without another convert loop.
-    {
-        std::lock_guard<std::mutex> lock(c->rejection_mu);
-        clearPendingRejectionsLocked(c);
+        if (stopped || shouldStopPendingJobDrain(c)) break;
     }
     c->flushing_rejections = false;
+}
+
+extern "C" bool escargot_set_error_observer(EscargotContext *c, int32_t instance_id,
+                                           void (*fn)(int32_t, int32_t, EscargotValue, EscargotValue, void *),
+                                           void *userdata) {
+    if (!c) return false;
+    std::lock_guard<std::mutex> lock(c->rejection_mu);
+    if (!fn) {
+        c->error_observer_fn = nullptr;
+        c->error_observer_ud = nullptr;
+        c->error_observer_instance_id = 0;
+        clearObserverReportedLocked(c);
+        if (!c->rejection_fn) clearPendingRejectionsLocked(c);
+        return true;
+    }
+    clearObserverReportedLocked(c);
+    c->error_observer_fn = fn;
+    c->error_observer_ud = userdata;
+    c->error_observer_instance_id = instance_id;
+    if (!c->rejection_hook_on_vm && c->rt && c->rt->vm.get()) {
+        c->rt->vm.get()->registerPromiseRejectCallback(&onPromiseRejectCallback);
+        c->rejection_hook_on_vm = true;
+    }
+    return true;
+}
+
+// Report an uncaught exception thrown by an asynchronous callback (timer, queueMicrotask) with the original value.
+extern "C" void escargot_report_async_uncaught(EscargotContext *c, EscargotValue value) {
+    if (!c || !c->error_observer_fn) return;
+    if (shouldStopPendingJobDrain(c)) return;
+    notifyErrorObserver(c, 0, nullptr, asValOrUndefined(value));
 }
 
 extern "C" void escargot_globals_ensure(void) { ensureGlobals(); }
@@ -648,6 +734,8 @@ extern "C" void escargot_context_free(EscargotContext *ctx) {
         ctx->rejection_fn = nullptr;
         ctx->rejection_userdata = nullptr;
         clearPendingRejectionsLocked(ctx);
+        ctx->error_observer_fn = nullptr;
+        clearObserverReportedLocked(ctx);
         if (ctx->rejection_hook_on_vm && ctx->rt && ctx->rt->vm.get()) {
             ctx->rt->vm.get()->unregisterPromiseRejectCallback();
             ctx->rejection_hook_on_vm = false;
@@ -1170,8 +1258,9 @@ extern "C" bool escargot_is_function(EscargotContext *, EscargotValue v) {
 }
 
 extern "C" bool escargot_is_constructor(EscargotContext *, EscargotValue v) {
-    if (!v || !asVal(v)->isFunctionObject()) return false;
-    return asVal(v)->asFunctionObject()->isConstructor();
+    // IsConstructor: bound functions and constructible Proxies are constructors even though neither is a plain function object.
+    if (!v) return false;
+    return asVal(v)->isConstructible();
 }
 
 // ECMAScript ToBoolean. Objects/symbols are always true; 0/NaN/-0, "", 0n, null, undefined are false.
@@ -1293,7 +1382,6 @@ extern "C" uint16_t *escargot_value_to_utf16_n(EscargotContext *c, EscargotValue
     if (!c || !v || !asVal(v)->isString()) return nullptr;
     try {
 #ifdef JSBAY_TESTING
-    extern bool escargotTestFailUtf16Extraction();
     if (escargotTestFailUtf16Extraction()) throw std::bad_alloc();
 #endif
         StringRef::StringBufferAccessDataRef data = asVal(v)->asString()->stringBufferAccessData();
@@ -1392,7 +1480,7 @@ extern "C" EscargotValue escargot_call(EscargotContext *c, EscargotValue fn, Esc
         return nullptr;
     }
     std::vector<ValueRef *> argv(argc);
-    for (size_t i = 0; i < argc; i++) argv[i] = asVal(args[i]);
+    for (size_t i = 0; i < argc; i++) argv[i] = args[i] ? asVal(args[i]) : ValueRef::createUndefined();
     CallPack pack{asVal(fn), this_val ? asVal(this_val) : nullptr, argv.data(), argc};
     auto er = Evaluator::execute(c->ctx.get(),
         [](ExecutionStateRef *state, CallPack *p) -> ValueRef * {
@@ -1446,7 +1534,7 @@ extern "C" void escargot_set_rejection_tracker(EscargotContext *c, int32_t insta
         c->rejection_fn = nullptr;
         c->rejection_userdata = nullptr;
         c->rejection_instance_id = 0;
-        clearPendingRejectionsLocked(c);
+        if (!c->error_observer_fn) clearPendingRejectionsLocked(c);
         return;
     }
     c->rejection_fn = fn;
@@ -1615,7 +1703,8 @@ extern "C" uint32_t escargot_get_length(EscargotContext *c, EscargotValue obj) {
         },
         asVal(obj));
     if (!er.isSuccessful() || !er.result || !er.result->isNumber()) return 0;
-    return er.result->asUInt32();
+    // Lengths above INT32_MAX are stored as doubles, and ValueRef::asUInt32 only accepts int32/uint32 values.
+    return static_cast<uint32_t>(er.result->asNumber());
 }
 
 extern "C" bool escargot_is_date(EscargotContext *c, EscargotValue v) {
@@ -2389,7 +2478,7 @@ extern "C" EscargotOpResult escargot_call_result(EscargotContext *c, EscargotVal
     if (!c || !fn) return out;
     try {
         std::vector<ValueRef *> argv(argc);
-        for (size_t i = 0; i < argc; i++) argv[i] = asVal(args[i]);
+        for (size_t i = 0; i < argc; i++) argv[i] = args[i] ? asVal(args[i]) : ValueRef::createUndefined();
         CallPack pack{asVal(fn), this_val ? asVal(this_val) : nullptr, argv.data(), argc};
         auto er = Evaluator::execute(c->ctx.get(),
             [](ExecutionStateRef *state, CallPack *p) -> ValueRef * {
@@ -2471,10 +2560,10 @@ extern "C" EscargotOpResult escargot_set_property_result(EscargotContext *c, Esc
 extern "C" EscargotOpResult escargot_construct(EscargotContext *c, EscargotValue ctor,
                                                const EscargotValue *args, size_t argc) {
     EscargotOpResult out{nullptr, nullptr};
-    if (!c || !ctor) return out;
+    if (!c) return out;
     std::vector<ValueRef *> argv(argc);
-    for (size_t i = 0; i < argc; i++) argv[i] = asVal(args[i]);
-    struct Pack { ValueRef *fn; ValueRef **argv; size_t argc; } pack{asVal(ctor), argv.data(), argc};
+    for (size_t i = 0; i < argc; i++) argv[i] = args[i] ? asVal(args[i]) : ValueRef::createUndefined();
+    struct Pack { ValueRef *fn; ValueRef **argv; size_t argc; } pack{asValOrUndefined(ctor), argv.data(), argc};
     auto er = Evaluator::execute(c->ctx.get(),
         [](ExecutionStateRef *state, Pack *p) -> ValueRef * {
             if (!p->fn->isConstructible()) {
@@ -2490,7 +2579,7 @@ extern "C" EscargotOpResult escargot_construct(EscargotContext *c, EscargotValue
 }
 
 extern "C" EscargotBoolOpResult escargot_has_in(EscargotContext *c, EscargotValue obj, const char *key) {
-    if (!c || !obj || !key) return boolOk(false);
+    if (!c || !key) return boolOk(false);
     auto er = Evaluator::execute(c->ctx.get(),
         [](ExecutionStateRef *state, ValueRef *o, const char *k) -> ValueRef * {
             if (!o->isObject()) {
@@ -2501,29 +2590,162 @@ extern "C" EscargotBoolOpResult escargot_has_in(EscargotContext *c, EscargotValu
             bool found = o->asObject()->has(state, StringRef::createFromUTF8(k, std::strlen(k)));
             return ValueRef::create(found);
         },
-        asVal(obj), key);
+        asValOrUndefined(obj), key);
     if (!er.isSuccessful()) return boolFail(c, retainedErrorOrNull(c, er));
     bool v = er.result && er.result->isBoolean() && er.result->asBoolean();
     return boolOk(v);
 }
 
 extern "C" EscargotBoolOpResult escargot_delete_property(EscargotContext *c, EscargotValue obj, const char *key) {
-    if (!c || !obj || !key) return boolOk(false);
+    if (!c || !key) return boolOk(false);
     auto er = Evaluator::execute(c->ctx.get(),
         [](ExecutionStateRef *state, ValueRef *o, const char *k) -> ValueRef * {
             ObjectRef *target = o->toObject(state);
             bool ok = target->deleteOwnProperty(state, StringRef::createFromUTF8(k, std::strlen(k)));
             return ValueRef::create(ok);
         },
-        asVal(obj), key);
+        asValOrUndefined(obj), key);
     if (!er.isSuccessful()) return boolFail(c, retainedErrorOrNull(c, er));
     bool v = er.result && er.result->isBoolean() && er.result->asBoolean();
     return boolOk(v);
 }
 
+struct EscargotKeyPack {
+    ValueRef *obj;
+    const char *key;
+    size_t len;
+    ValueRef *val;
+};
+
+extern "C" EscargotOpResult escargot_get_property_n_result(EscargotContext *c, EscargotValue obj, const char *key, size_t len) {
+    EscargotOpResult out{nullptr, nullptr};
+    if (!c || (!key && len != 0)) return out;
+    try {
+        EscargotKeyPack pack{asValOrUndefined(obj), key, len, nullptr};
+        auto er = Evaluator::execute(c->ctx.get(),
+            [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
+                // GetV: null/undefined TypeError via toObject; other primitives box then get.
+                ObjectRef *target = p->obj->toObject(state);
+                return target->get(state, StringRef::createFromUTF8(p->key ? p->key : "", p->len));
+            },
+            &pack);
+        if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
+        return opOk(c, er.result);
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" EscargotOpResult escargot_set_property_n_result(EscargotContext *c, EscargotValue obj, const char *key, size_t len, EscargotValue val) {
+    EscargotOpResult out{nullptr, nullptr};
+    if (!c || (!key && len != 0)) return out;
+    try {
+        EscargotKeyPack pack{asValOrUndefined(obj), key, len, asVal(val)};
+        auto er = Evaluator::execute(c->ctx.get(),
+            [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
+                if (!p->obj->isObject()) {
+                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+                        StringRef::createFromUTF8("cannot set property of non-object", 33)));
+                    return ValueRef::createUndefined();
+                }
+                p->obj->asObject()->set(state, StringRef::createFromUTF8(p->key ? p->key : "", p->len),
+                    p->val ? p->val : ValueRef::createUndefined());
+                return ValueRef::createUndefined();
+            },
+            &pack);
+        if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
+        return opOk(c, ValueRef::createUndefined());
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" EscargotBoolOpResult escargot_has_n_result(EscargotContext *c, EscargotValue obj, const char *key, size_t len) {
+    EscargotBoolOpResult out{false, nullptr};
+    if (!c || (!key && len != 0)) return out;
+    try {
+        EscargotKeyPack pack{asValOrUndefined(obj), key, len, nullptr};
+        auto er = Evaluator::execute(c->ctx.get(),
+            [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
+                if (!p->obj->isObject()) {
+                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+                        StringRef::createFromUTF8("cannot use 'in' operator to search for a key in a non-object", 58)));
+                    return ValueRef::createUndefined();
+                }
+                bool found = p->obj->asObject()->has(state, StringRef::createFromUTF8(p->key ? p->key : "", p->len));
+                return ValueRef::create(found);
+            },
+            &pack);
+        if (!er.isSuccessful()) return boolFail(c, retainedErrorOrNull(c, er));
+        bool v = er.result && er.result->isBoolean() && er.result->asBoolean();
+        return boolOk(v);
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" EscargotBoolOpResult escargot_delete_property_n_result(EscargotContext *c, EscargotValue obj, const char *key, size_t len) {
+    EscargotBoolOpResult out{false, nullptr};
+    if (!c || (!key && len != 0)) return out;
+    try {
+        EscargotKeyPack pack{asValOrUndefined(obj), key, len, nullptr};
+        auto er = Evaluator::execute(c->ctx.get(),
+            [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
+                ObjectRef *target = p->obj->toObject(state);
+                bool ok = target->deleteOwnProperty(state, StringRef::createFromUTF8(p->key ? p->key : "", p->len));
+                return ValueRef::create(ok);
+            },
+            &pack);
+        if (!er.isSuccessful()) return boolFail(c, retainedErrorOrNull(c, er));
+        bool v = er.result && er.result->isBoolean() && er.result->asBoolean();
+        return boolOk(v);
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" EscargotOpResult escargot_get_index_result(EscargotContext *c, EscargotValue obj, uint32_t index) {
+    EscargotOpResult out{nullptr, nullptr};
+    if (!c) return out;
+    try {
+        auto er = Evaluator::execute(c->ctx.get(),
+            [](ExecutionStateRef *state, ValueRef *o, uint32_t i) -> ValueRef * {
+                ObjectRef *target = o->toObject(state);
+                return target->getIndexedProperty(state, ValueRef::create(i));
+            },
+            asValOrUndefined(obj), index);
+        if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
+        return opOk(c, er.result);
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" EscargotOpResult escargot_set_index_result(EscargotContext *c, EscargotValue obj, uint32_t index, EscargotValue val) {
+    EscargotOpResult out{nullptr, nullptr};
+    if (!c) return out;
+    try {
+        auto er = Evaluator::execute(c->ctx.get(),
+            [](ExecutionStateRef *state, ValueRef *o, uint32_t i, ValueRef *v) -> ValueRef * {
+                if (!o->isObject()) {
+                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+                        StringRef::createFromUTF8("cannot set property of non-object", 33)));
+                    return ValueRef::createUndefined();
+                }
+                o->asObject()->setIndexedProperty(state, ValueRef::create(i), v ? v : ValueRef::createUndefined());
+                return ValueRef::createUndefined();
+            },
+            asValOrUndefined(obj), index, asVal(val));
+        if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
+        return opOk(c, ValueRef::createUndefined());
+    } catch (...) {
+        return out;
+    }
+}
+
 extern "C" EscargotOpResult escargot_own_keys(EscargotContext *c, EscargotValue obj) {
     EscargotOpResult out{nullptr, nullptr};
-    if (!c || !obj) return out;
+    if (!c) return out;
     auto er = Evaluator::execute(c->ctx.get(),
         [](ExecutionStateRef *state, ValueRef *o) -> ValueRef * {
             ObjectRef *target = o->toObject(state);
@@ -2543,7 +2765,7 @@ extern "C" EscargotOpResult escargot_own_keys(EscargotContext *c, EscargotValue 
             }
             return arr;
         },
-        asVal(obj));
+        asValOrUndefined(obj));
     if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
     return opOk(c, er.result);
 }

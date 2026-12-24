@@ -24,8 +24,84 @@ index 57be7e25..1cb2a89a 100644
  ENDIF()
  
  
+diff --git a/src/api/EscargotPublic.cpp b/src/api/EscargotPublic.cpp
+index 7eb5910c..b4dc0266 100644
+--- a/src/api/EscargotPublic.cpp
++++ b/src/api/EscargotPublic.cpp
+@@ -664,6 +664,29 @@ size_t Memory::totalSize()
+ void Memory::addGCEventListener(GCEventType type, OnGCEventListener l, void* data)
+ {
+     GCEventListenerSet& list = ThreadLocal::gcEventListenerSet();
++#if defined(GC_THREADS)
++    GCEventListenerSet::EventSlot slot;
++    switch (type) {
++    case MARK_START:
++        slot = GCEventListenerSet::SlotMarkStart;
++        break;
++    case MARK_END:
++        slot = GCEventListenerSet::SlotMarkEnd;
++        break;
++    case RECLAIM_START:
++        slot = GCEventListenerSet::SlotReclaimStart;
++        break;
++    case RECLAIM_END:
++        slot = GCEventListenerSet::SlotReclaimEnd;
++        break;
++    default:
++        ASSERT_NOT_REACHED();
++        return;
++    }
++    bool added = list.addEventListener(slot, l, data);
++    ASSERT(added);
++    UNUSED_VARIABLE(added);
++#else
+     GCEventListenerSet::EventListenerVector* listeners = nullptr;
+ 
+     switch (type) {
+@@ -690,11 +713,33 @@ void Memory::addGCEventListener(GCEventType type, OnGCEventListener l, void* dat
+ #endif
+ 
+     listeners->push_back(std::make_pair(l, data));
++#endif
+ }
+ 
+ bool Memory::removeGCEventListener(GCEventType type, OnGCEventListener l, void* data)
+ {
+     GCEventListenerSet& list = ThreadLocal::gcEventListenerSet();
++#if defined(GC_THREADS)
++    GCEventListenerSet::EventSlot slot;
++    switch (type) {
++    case MARK_START:
++        slot = GCEventListenerSet::SlotMarkStart;
++        break;
++    case MARK_END:
++        slot = GCEventListenerSet::SlotMarkEnd;
++        break;
++    case RECLAIM_START:
++        slot = GCEventListenerSet::SlotReclaimStart;
++        break;
++    case RECLAIM_END:
++        slot = GCEventListenerSet::SlotReclaimEnd;
++        break;
++    default:
++        ASSERT_NOT_REACHED();
++        return false;
++    }
++    return list.removeEventListener(slot, l, data);
++#else
+     Optional<GCEventListenerSet::EventListenerVector*> listeners;
+ 
+     switch (type) {
+@@ -724,6 +769,7 @@ bool Memory::removeGCEventListener(GCEventType type, OnGCEventListener l, void*
+     }
+ 
+     return false;
++#endif
+ }
+ 
+ #define GC_ATOMIC_UNCOLLECTABLE_KIND 3 // see mark.c
 diff --git a/src/heap/CustomAllocator.cpp b/src/heap/CustomAllocator.cpp
-index 4158410e..cb19a868 100644
+index 4158410e..47e9b973 100644
 --- a/src/heap/CustomAllocator.cpp
 +++ b/src/heap/CustomAllocator.cpp
 @@ -44,9 +44,9 @@ typedef int(GC_get_sub_pointer_proc)(void* ptr,
@@ -41,8 +117,22 @@ index 4158410e..cb19a868 100644
  
  GC_ms_entry* markValueVector(GC_word* addr,
                               struct GC_ms_entry* mark_stack_ptr,
+@@ -294,7 +294,12 @@ constexpr const T& clamp(const T& v, const T& lo, const T& hi)
+ static ByteCodeBlock* byteCodeBlockToTrace(InterpretedCodeBlock* codeBlock)
+ {
+     ByteCodeBlock* block = codeBlock->byteCodeBlock();
+-    if (block && codeBlock->parent() && ThreadLocal::pruningCompiledByteCodesVMCount() > 0 && codeBlock->context()->vmInstance()->isPruningCompiledByteCodes()) {
++#if defined(GC_THREADS)
++    const bool anyPruning = ThreadLocal::pruningCompiledByteCodesVMCountLoad() > 0;
++#else
++    const bool anyPruning = ThreadLocal::pruningCompiledByteCodesVMCount() > 0;
++#endif
++    if (block && codeBlock->parent() && anyPruning && codeBlock->context()->vmInstance()->isPruningCompiledByteCodes()) {
+         if (!codeBlock->context()->vmInstance()->inIdleMode()) {
+             size_t bytecodeSize = block->currentCodeSize();
+             uint32_t pruningCount = codeBlock->pruningCount();
 diff --git a/src/heap/Heap.cpp b/src/heap/Heap.cpp
-index 01f50b08..9e964552 100644
+index 01f50b08..e753d089 100644
 --- a/src/heap/Heap.cpp
 +++ b/src/heap/Heap.cpp
 @@ -72,13 +72,14 @@ static bool isTizenTV()
@@ -83,9 +173,14 @@ index 01f50b08..9e964552 100644
      }
  }
  
-@@ -110,9 +113,7 @@ void Heap::initializeCompressedType(CompressedType type, size_t size,
+@@ -109,10 +112,12 @@ void Heap::initializeCompressedType(CompressedType type, size_t size,
+ 
  void Heap::initialize()
  {
++#if defined(GC_THREADS)
++    static std::once_flag s_heapInitOnce;
++    std::call_once(s_heapInitOnce, []() {
++#endif
  #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
 -    for (auto& descriptor : s_compressedDescriptors) {
 -        descriptor.reset();
@@ -94,6 +189,16 @@ index 01f50b08..9e964552 100644
  #endif
      COMPILE_ASSERT(GC_GRANULE_BYTES >= 8, "BDWGC allocations must be 8-byte aligned");
      COMPILE_ASSERT((GC_GRANULE_BYTES & PointerKindMask) == 0, "BDWGC granule must preserve pointer-kind bits");
+@@ -180,6 +185,9 @@ void Heap::initialize()
+ #ifdef PROFILE_BDWGC
+     GCUtil::HeapUsageVisualizer::initialize();
+ #endif
++#if defined(GC_THREADS)
++    });
++#endif
+ }
+ 
+ void Heap::finalize()
 diff --git a/src/heap/Heap.h b/src/heap/Heap.h
 index ff0521d8..0859218b 100644
 --- a/src/heap/Heap.h
@@ -139,6 +244,139 @@ index ff0521d8..0859218b 100644
  
  public:
  #endif
+diff --git a/src/parser/Script.cpp b/src/parser/Script.cpp
+index 5bdbd06c..14f4b1bd 100644
+--- a/src/parser/Script.cpp
++++ b/src/parser/Script.cpp
+@@ -752,6 +752,15 @@ Script::ModuleExecutionResult Script::innerModuleLinking(ExecutionState& state,
+     // Append module to stack.
+     stack.push_back(this);
+ 
++    // Create this module's environment record and exported bindings before linking dependencies, so a
++    // dependency that imports from this module through a cycle binds to this record.
++    {
++        auto created = moduleCreateEnvironment(state);
++        if (!created.isEmpty()) {
++            return Script::ModuleExecutionResult(true, created);
++        }
++    }
++
+     // For each String required that is an element of module.[[RequestedModules]], do
+     size_t rmLength = moduleRequestsLength();
+     for (size_t i = 0; i < rmLength; i++) {
+@@ -1019,7 +1028,11 @@ Script::ModuleExecutionResult Script::innerModuleEvaluation(ExecutionState& stat
+     return Script::ModuleExecutionResult(false, Value(index));
+ }
+ 
+-Value Script::moduleInitializeEnvironment(ExecutionState& state)
++// Creates this module's environment record and its local/exported bindings.
++// This runs before the module's dependencies are linked, so that a dependency that imports from this
++// module through a cycle can create an indirect binding to it. Import entries are resolved later, once
++// every module in the cycle has its bindings.
++Value Script::moduleCreateEnvironment(ExecutionState& state)
+ {
+     ASSERT(m_moduleData->m_moduleRecord == nullptr);
+ 
+@@ -1057,6 +1070,14 @@ Value Script::moduleInitializeEnvironment(ExecutionState& state)
+         }
+     }
+ 
++    return Value(Value::EmptyValue);
++}
++
++Value Script::moduleInitializeEnvironment(ExecutionState& state)
++{
++    ASSERT(m_moduleData->m_moduleRecord != nullptr);
++    ModuleEnvironmentRecord* moduleRecord = m_moduleData->m_moduleRecord;
++
+     // For each ImportEntry Record in in module.[[ImportEntries]], do
+     for (size_t i = 0; i < m_moduleData->m_importEntries.size(); i++) {
+         auto& in = m_moduleData->m_importEntries[i];
+diff --git a/src/parser/Script.h b/src/parser/Script.h
+index ae5ae486..5ebe4ebf 100644
+--- a/src/parser/Script.h
++++ b/src/parser/Script.h
+@@ -309,6 +309,7 @@ private:
+     ModuleExecutionResult innerModuleEvaluation(ExecutionState& state, std::vector<Script*>& stack, uint32_t index);
+ 
+     // https://tc39.es/ecma262/#sec-source-text-module-record-initialize-environment
++    Value moduleCreateEnvironment(ExecutionState& state);
+     Value moduleInitializeEnvironment(ExecutionState& state);
+ 
+     // https://tc39.es/ecma262/#sec-source-text-module-record-execute-module
+diff --git a/src/parser/esprima_cpp/esprima.cpp b/src/parser/esprima_cpp/esprima.cpp
+index d5bf5e15..e6ac8223 100644
+--- a/src/parser/esprima_cpp/esprima.cpp
++++ b/src/parser/esprima_cpp/esprima.cpp
+@@ -6926,8 +6926,20 @@ public:
+                     exportDeclaration = this->finalize(node, builder.createExportDefaultDeclarationNode(classNode, entry.m_exportName.value(), entry.m_localName.value()));
+                 }
+             } else if (this->matchContextualKeyword(AsyncKeyword)) {
+-                // TODO
+-                this->throwUnexpectedToken(this->lookahead, "async keyword in export is not supported yet");
++                // export default async function foo () {}
++                // export default async function () {}
++                // parseFunctionDeclaration consumes the async keyword itself.
++                ASTNode declaration = this->parseFunctionDeclaration<ASTBuilder, true>(builder);
++
++                if (builder.willGenerateByteCode()) {
++                    Script::ExportEntry entry;
++                    entry.m_exportName = this->escargotContext->staticStrings().stringDefault;
++                    AtomicString fnName = declaration->asFunctionDeclaration()->functionName();
++                    entry.m_localName = fnName.string()->length() ? fnName : this->escargotContext->staticStrings().stringStarDefaultStar;
++                    checkDuplicateExportName(this->moduleData->m_localExportEntries, entry.m_exportName.value());
++                    addExportDeclarationEntry(entry);
++                    exportDeclaration = this->finalize(node, builder.createExportDefaultDeclarationNode(declaration, entry.m_exportName.value(), entry.m_localName.value()));
++                }
+             } else {
+                 if (this->matchContextualKeyword(FromKeyword)) {
+                     this->throwUnexpectedToken(this->lookahead);
+diff --git a/src/runtime/CompressibleString.cpp b/src/runtime/CompressibleString.cpp
+index a1d0a561..ef78984b 100644
+--- a/src/runtime/CompressibleString.cpp
++++ b/src/runtime/CompressibleString.cpp
+@@ -47,8 +47,13 @@ CompressibleString::CompressibleString(VMInstance* instance)
+ {
+     m_bufferData.hasSpecialImpl = true;
+ 
+-    auto& v = instance->compressibleStrings();
+-    v.push_back(this);
++    {
++#if defined(GC_THREADS)
++        std::lock_guard<std::mutex> lock(VMInstance::compressibleStringsMutex());
++#endif
++        auto& v = instance->compressibleStrings();
++        v.push_back(this);
++    }
+     GC_REGISTER_FINALIZER_NO_ORDER(this, [](void* obj, void*) {
+         CompressibleString* self = (CompressibleString*)obj;
+         ASSERT(self->refCount() == 0);
+@@ -60,13 +65,18 @@ CompressibleString::CompressibleString(VMInstance* instance)
+         self->m_isChunkDecompressed.~vector<char>();
+         self->m_chunkLastUsedTicks.~vector<uint64_t>();
+ 
+-        if (!self->m_isOwnerMayFreed) {
+-            self->m_vmInstance->compressibleStringsUncomressedBufferSize() -= self->decomressedBufferSize();
+-
+-            auto& v = self->m_vmInstance->compressibleStrings();
+-            auto it = std::find(v.begin(), v.end(), self);
+-            if (it != v.end()) {
+-                v.erase(it);
++        {
++#if defined(GC_THREADS)
++            std::lock_guard<std::mutex> lock(VMInstance::compressibleStringsMutex());
++#endif
++            if (!self->m_isOwnerMayFreed) {
++                self->m_vmInstance->compressibleStringsUncomressedBufferSize() -= self->decomressedBufferSize();
++
++                auto& v = self->m_vmInstance->compressibleStrings();
++                auto it = std::find(v.begin(), v.end(), self);
++                if (it != v.end()) {
++                    v.erase(it);
++                }
+             }
+         } }, nullptr, nullptr, nullptr);
+ }
 diff --git a/src/runtime/Global.h b/src/runtime/Global.h
 index 3472997a..4e89c456 100644
 --- a/src/runtime/Global.h
@@ -156,20 +394,41 @@ index 3472997a..4e89c456 100644
  #endif
      }
  
-diff --git i/src/runtime/ThreadLocal.cpp w/src/runtime/ThreadLocal.cpp
-index 22885794..abf5fb06 100644
---- i/src/runtime/ThreadLocal.cpp
-+++ w/src/runtime/ThreadLocal.cpp
-@@ -121,7 +121,7 @@ MAY_THREAD_LOCAL std::vector<VMInstance*>* ThreadLocal::g_asyncWaiterVMInstances
+diff --git a/src/runtime/ThreadLocal.cpp b/src/runtime/ThreadLocal.cpp
+index 22885794..ee378a64 100644
+--- a/src/runtime/ThreadLocal.cpp
++++ b/src/runtime/ThreadLocal.cpp
+@@ -108,6 +108,9 @@ MAY_THREAD_LOCAL bf_context_t ThreadLocal::g_bfContext;
+ MAY_THREAD_LOCAL WASMContext ThreadLocal::g_wasmContext;
+ #endif
+ MAY_THREAD_LOCAL GCEventListenerSet* ThreadLocal::g_gcEventListenerSet;
++#if defined(GC_THREADS)
++MAY_THREAD_LOCAL std::shared_ptr<GCEventListenerSet>* ThreadLocal::g_gcEventListenerSetShared;
++#endif
+ static MAY_THREAD_LOCAL GC_on_mark_stack_empty_proc g_previousMarkStackEmptyListener;
+ MAY_THREAD_LOCAL ASTAllocator* ThreadLocal::g_astAllocator;
+ MAY_THREAD_LOCAL WTF::BumpPointerAllocator* ThreadLocal::g_bumpPointerAllocator;
+@@ -118,10 +121,18 @@ MAY_THREAD_LOCAL void* ThreadLocal::g_customData;
+ #if defined(ENABLE_THREADING)
+ MAY_THREAD_LOCAL std::vector<VMInstance*>* ThreadLocal::g_asyncWaiterVMInstances;
+ #endif
++#if defined(GC_THREADS)
++std::atomic<int> ThreadLocal::g_pruningCompiledByteCodesVMCount{ 0 };
++size_t ThreadLocal::g_gcEpoch = 0;
++#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
++static String* s_sharedEmptyStringInstance = nullptr;
++#endif
++#else
  MAY_THREAD_LOCAL int ThreadLocal::g_pruningCompiledByteCodesVMCount = 0;
  MAY_THREAD_LOCAL size_t ThreadLocal::g_gcEpoch = 0;
++#endif
  
 -#if !defined(OS_BAREMETAL)
 +#if !defined(OS_BAREMETAL) && !defined(GC_THREADS)
  class GlobalDeleteChecker {
  public:
      GlobalDeleteChecker();
-@@ -274,17 +274,85 @@ bool GCEventListenerSet::hasMarkStackEmptyListener(OnMarkStackEmptyListener list
+@@ -274,17 +285,154 @@ bool GCEventListenerSet::hasMarkStackEmptyListener(OnMarkStackEmptyListener list
      return std::find(listeners.begin(), listeners.end(), std::make_pair(listener, data)) != listeners.end();
  }
  
@@ -186,6 +445,75 @@ index 22885794..abf5fb06 100644
 +static EphemeronRegistry s_ephemeronBuffers[2];
 +static size_t s_activeEphemeronBufferIndex = 0;
 +static std::atomic<const EphemeronRegistry*> s_publishedEphemerons{nullptr};
++
++bool GCEventListenerSet::addEventListener(EventSlot slot, OnEventListener listener, void* data)
++{
++    std::lock_guard<std::mutex> lock(m_eventMutex);
++    const size_t current = m_activeEventBuffer[slot];
++    const size_t next = 1 - current;
++    const auto& src = m_eventBuffers[slot][current];
++    if (std::find(src.begin(), src.end(), std::make_pair(listener, data)) != src.end()) {
++        return false;
++    }
++    auto& dst = m_eventBuffers[slot][next];
++    dst.clear();
++    if (dst.capacity() < src.size() + 1) {
++        dst.reserve((src.size() + 1) * 2);
++    }
++    for (const auto& entry : src) {
++        dst.push_back(entry);
++    }
++    dst.push_back(std::make_pair(listener, data));
++    m_publishedEvents[slot].store(&dst, std::memory_order_release);
++    m_activeEventBuffer[slot] = next;
++    return true;
++}
++
++bool GCEventListenerSet::removeEventListener(EventSlot slot, OnEventListener listener, void* data)
++{
++    std::lock_guard<std::mutex> lock(m_eventMutex);
++    const size_t current = m_activeEventBuffer[slot];
++    const size_t next = 1 - current;
++    const auto& src = m_eventBuffers[slot][current];
++    auto& dst = m_eventBuffers[slot][next];
++    dst.clear();
++    bool found = false;
++    for (const auto& entry : src) {
++        if (!found && entry.first == listener && entry.second == data) {
++            found = true;
++            continue;
++        }
++        dst.push_back(entry);
++    }
++    if (found) {
++        m_publishedEvents[slot].store(&dst, std::memory_order_release);
++        m_activeEventBuffer[slot] = next;
++        return true;
++    }
++    return false;
++}
++
++void GCEventListenerSet::addAsyncWaiterVMInstance(VMInstance* instance)
++{
++    std::lock_guard<std::mutex> lock(m_asyncWaitersMutex);
++    m_asyncWaiterVMInstances.push_back(instance);
++}
++
++void GCEventListenerSet::removeAsyncWaiterVMInstance(VMInstance* instance)
++{
++    std::lock_guard<std::mutex> lock(m_asyncWaitersMutex);
++    m_asyncWaiterVMInstances.erase(
++        std::remove(m_asyncWaiterVMInstances.begin(), m_asyncWaiterVMInstances.end(), instance),
++        m_asyncWaiterVMInstances.end());
++}
++
++void GCEventListenerSet::cancelAllAsyncWaiters()
++{
++    std::lock_guard<std::mutex> lock(m_asyncWaitersMutex);
++    for (auto* instance : m_asyncWaiterVMInstances) {
++        instance->cancelAsyncWaiters();
++    }
++}
 +
 +bool GCEventListenerSet::removeEphemeronGlobalListener(OnMarkStackEmptyListener listener, void* data)
 +{
@@ -255,7 +583,7 @@ index 22885794..abf5fb06 100644
      if (!m_markStackEmptyListeners) {
          return false;
      }
-@@ -295,6 +363,7 @@ bool GCEventListenerSet::removeMarkStackEmptyListener(OnMarkStackEmptyListener l
+@@ -295,6 +443,7 @@ bool GCEventListenerSet::removeMarkStackEmptyListener(OnMarkStackEmptyListener l
      }
      listeners.erase(iter);
      return true;
@@ -263,7 +591,7 @@ index 22885794..abf5fb06 100644
  }
  
  void GCEventListenerSet::reset()
-@@ -323,6 +392,9 @@ void GCEventListenerSet::reset()
+@@ -323,6 +472,9 @@ void GCEventListenerSet::reset()
  
  static void genericGCFullGCStartCallback()
  {
@@ -273,17 +601,68 @@ index 22885794..abf5fb06 100644
      if (!ThreadLocal::isInited()) {
          return;
      }
-@@ -361,6 +433,9 @@ static void genericGCEventListener(GC_EventType evtType)
+@@ -335,6 +487,55 @@ static void genericGCEventListener(GC_EventType evtType)
+         return;
      }
- 
-     if (evtType == GC_EVENT_RECLAIM_END) {
+     GCEventListenerSet& list = ThreadLocal::gcEventListenerSet();
 +#if defined(GC_THREADS)
++    switch (evtType) {
++    case GC_EVENT_MARK_START: {
++        // World is stopped: read published snapshot lock-free.
++        const auto* listeners = list.publishedEventListeners(GCEventListenerSet::SlotMarkStart);
++        if (listeners) {
++            for (const auto& entry : *listeners) {
++                entry.first(entry.second);
++            }
++        }
++        break;
++    }
++    case GC_EVENT_MARK_END: {
++        // World is stopped: read published snapshot lock-free.
++        const auto* listeners = list.publishedEventListeners(GCEventListenerSet::SlotMarkEnd);
++        if (listeners) {
++            for (const auto& entry : *listeners) {
++                entry.first(entry.second);
++            }
++        }
++        break;
++    }
++    case GC_EVENT_RECLAIM_START: {
++        // World is running (GC lock held): serialize against cross-thread ~VMInstance().
++        std::lock_guard<std::mutex> lock(list.eventMutex());
++        const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
++        for (const auto& entry : listeners) {
++            entry.first(entry.second);
++        }
++        break;
++    }
++    case GC_EVENT_RECLAIM_END: {
++        // World is running (GC lock held): serialize against cross-thread ~VMInstance().
++        {
++            std::lock_guard<std::mutex> lock(list.eventMutex());
++            const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
++            for (const auto& entry : listeners) {
++                entry.first(entry.second);
++            }
++        }
++        ThreadLocal::gcEpoch() = GC_get_gc_no();
 +        s_isFullGC.store(false, std::memory_order_release);
-+#endif
-         // the full GC cycle (if any) is finished now. clearing the flag here (instead of
++        list.clearFullGCFlag();
++        break;
++    }
++    default:
++        break;
++    }
++#else
+     Optional<GCEventListenerSet::EventListenerVector*> listeners;
+ 
+     switch (evtType) {
+@@ -365,10 +566,25 @@ static void genericGCEventListener(GC_EventType evtType)
          // consuming it in a listener) lets every listener of this cycle observe it
          list.clearFullGCFlag();
-@@ -369,6 +444,20 @@ static void genericGCEventListener(GC_EventType evtType)
+     }
++#endif
+ }
  
  static GC_ms_entry* genericGCMarkStackEmptyListener(GC_ms_entry* markStackTop, GC_ms_entry* markStackLimit)
  {
@@ -304,7 +683,7 @@ index 22885794..abf5fb06 100644
      if (g_previousMarkStackEmptyListener != nullptr) {
          markStackTop = g_previousMarkStackEmptyListener(markStackTop, markStackLimit);
      }
-@@ -382,6 +471,7 @@ static GC_ms_entry* genericGCMarkStackEmptyListener(GC_ms_entry* markStackTop, G
+@@ -382,6 +598,7 @@ static GC_ms_entry* genericGCMarkStackEmptyListener(GC_ms_entry* markStackTop, G
              markStackTop = listener.first(markStackTop, markStackLimit, listener.second);
          }
      }
@@ -312,10 +691,67 @@ index 22885794..abf5fb06 100644
      return markStackTop;
  }
  
-@@ -784,6 +874,20 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
+@@ -623,7 +840,7 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
+ 
+     initGcFlags(static_cast<Globals::InitializeOption>(optionFromGlobal));
+ 
+-#if !defined(OS_BAREMETAL)
++#if !defined(OS_BAREMETAL) && !defined(GC_THREADS)
+     if (!g_globalDeleteChecker) {
+ #if defined(ENABLE_THREADING)
+         g_globalDeleteChecker = new GlobalDeleteChecker();
+@@ -639,6 +856,33 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
+     g_cageBase = GC_get_cage_base();
+     ESCARGOT_RELEASE_ASSERT(g_cageBase && !(g_cageBase & 0xffffffffULL));
+ #endif
++#if defined(GC_THREADS)
++    {
++        std::lock_guard<std::mutex> lock(s_gcInitMutex);
++        static bool s_displacementsRegistered = false;
++        if (!s_displacementsRegistered) {
++            GC_REGISTER_DISPLACEMENT(OtherPointerKind);
++            GC_REGISTER_DISPLACEMENT(NumberPointerKind);
++            s_displacementsRegistered = true;
++        }
++#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
++        if (!s_sharedEmptyStringInstance) {
++            String* emptyStr = new (NoGC) ASCIIStringFromExternalMemory("");
++            emptyStr->setAtomicStringSource(emptyStr);
++            ASSERT(emptyStr->isAtomicStringSource());
++            s_sharedEmptyStringInstance = emptyStr;
++        }
++        ThreadLocal::g_emptyStringInstance = s_sharedEmptyStringInstance;
++#else
++        if (!ThreadLocal::g_emptyStringInstance) {
++            String* emptyStr = &g_emptyString;
++            emptyStr->setAtomicStringSource(emptyStr);
++            ASSERT(emptyStr->isAtomicStringSource());
++            ThreadLocal::g_emptyStringInstance = emptyStr;
++        }
++#endif
++    }
++#else
+     // GC_THREAD_ISOLATE owns the valid-offset table per ThreadLocal GC.
+     // Heap::initialize() creates that table; register tagged displacements
+     // before this thread performs any application allocation.
+@@ -657,6 +901,7 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
+         ASSERT(emptyStr->isAtomicStringSource());
+         ThreadLocal::g_emptyStringInstance = emptyStr;
+     }
++#endif
+ 
+ #if defined(ENABLE_TLS_ACCESS_BY_ADDRESS)
+     // Computed as an unsigned integer difference, not pointer subtraction:
+@@ -783,7 +1028,26 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
+ #endif
  
      // g_gcEventListenerSet
++#if defined(GC_THREADS)
++    g_gcEventListenerSetShared = new std::shared_ptr<GCEventListenerSet>(std::make_shared<GCEventListenerSet>());
++    g_gcEventListenerSet = g_gcEventListenerSetShared->get();
++#else
      g_gcEventListenerSet = new GCEventListenerSet();
++#endif
 +#if defined(GC_THREADS)
 +    {
 +        std::lock_guard<std::mutex> lock(s_gcInitMutex);
@@ -333,7 +769,7 @@ index 22885794..abf5fb06 100644
      // in addition, register genericGCEventListener here too
      GC_set_on_collection_event(genericGCEventListener);
      g_previousMarkStackEmptyListener = GC_get_on_mark_stack_empty();
-@@ -791,6 +895,7 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
+@@ -791,6 +1055,7 @@ void ThreadLocal::initialize(uint32_t optionFromGlobal)
      if (GC_is_incremental_mode()) {
          GC_set_start_callback(genericGCFullGCStartCallback);
      }
@@ -341,10 +777,55 @@ index 22885794..abf5fb06 100644
  
      // g_astAllocator
      g_astAllocator = new ASTAllocator();
-@@ -912,12 +1017,29 @@ void ThreadLocal::finalize()
+@@ -820,6 +1085,9 @@ void ThreadLocal::destroyRuntimeForSharedLibraryUnload()
+     ESCARGOT_RELEASE_ASSERT(!inited);
+ #if defined(OS_BAREMETAL)
+     GC_deinit();
++#elif defined(GC_THREADS)
++    // The shared collector serves every thread; it is retired below by
++    // GC_destroy_runtime_for_shared_library_unload().
+ #elif defined(ENABLE_THREADING)
+     // Even a finalized foreign thread retains its heap and cached descriptors.
+     // Such threads must exit before the containing library can be unloaded.
+@@ -863,15 +1131,26 @@ void ThreadLocal::finalize()
+     ESCARGOT_RELEASE_ASSERT(inited);
+ 
+ #if defined(ENABLE_THREADING)
++#if defined(GC_THREADS)
++    if (g_gcEventListenerSet) {
++        g_gcEventListenerSet->cancelAllAsyncWaiters();
++    }
++#else
+     // Finish workers before contexts, platform data and GC memory are destroyed.
+     for (auto* instance : *g_asyncWaiterVMInstances) {
+         instance->cancelAsyncWaiters();
+     }
+ #endif
++#endif
+ 
+ #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
++#if defined(GC_THREADS)
++    // Shared across all threads in the single GC cage; never free on worker exit.
++    ThreadLocal::g_emptyStringInstance = nullptr;
++#else
+     delete ThreadLocal::g_emptyStringInstance;
+     ThreadLocal::g_emptyStringInstance = nullptr;
++#endif
+ #endif
+ 
+     // g_customData
+@@ -910,14 +1189,37 @@ void ThreadLocal::finalize()
+ #endif
+ 
      // g_gcEventListenerSet
++#if defined(GC_THREADS)
++    delete g_gcEventListenerSetShared;
++    g_gcEventListenerSetShared = nullptr;
++    g_gcEventListenerSet = nullptr;
++#else
      delete g_gcEventListenerSet;
      g_gcEventListenerSet = nullptr;
++#endif
 +#if defined(GC_THREADS)
 +    {
 +        std::lock_guard<std::mutex> lock(s_gcInitMutex);
@@ -371,20 +852,349 @@ index 22885794..abf5fb06 100644
  
      // g_astAllocator
      delete g_astAllocator;
+@@ -927,8 +1229,10 @@ void ThreadLocal::finalize()
+     delete g_bumpPointerAllocator;
+     g_bumpPointerAllocator = nullptr;
+ 
++#if !defined(GC_THREADS)
+     // g_gcEpoch
+     g_gcEpoch = 0;
++#endif
+ 
+ #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
+ #if defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
 diff --git a/src/runtime/ThreadLocal.h b/src/runtime/ThreadLocal.h
-index f9a0403f..43146b6f 100644
+index f9a0403f..ce97c949 100644
 --- a/src/runtime/ThreadLocal.h
 +++ b/src/runtime/ThreadLocal.h
-@@ -68,6 +68,9 @@ public:
+@@ -34,6 +34,12 @@ struct WASMContext {
+ };
+ #endif
+ 
++#if defined(GC_THREADS)
++#include <atomic>
++#include <memory>
++#include <mutex>
++#endif
++
+ struct GC_ms_entry;
+ namespace Escargot {
+ 
+@@ -53,6 +59,12 @@ public:
+     GCEventListenerSet()
+         : m_isFullGC(false)
+     {
++#if defined(GC_THREADS)
++        for (size_t i = 0; i < 4; i++) {
++            m_activeEventBuffer[i] = 0;
++            m_publishedEvents[i].store(nullptr, std::memory_order_relaxed);
++        }
++#endif
+     }
+     ~GCEventListenerSet()
+     {
+@@ -68,6 +80,32 @@ public:
      bool hasMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data) const;
      bool addMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data);
      bool removeMarkStackEmptyListener(OnMarkStackEmptyListener listener, void* data);
 +#if defined(GC_THREADS)
++    enum EventSlot {
++        SlotMarkStart = 0,
++        SlotMarkEnd = 1,
++        SlotReclaimStart = 2,
++        SlotReclaimEnd = 3,
++    };
 +    static bool removeEphemeronGlobalListener(OnMarkStackEmptyListener listener, void* data);
++    bool addEventListener(EventSlot slot, OnEventListener listener, void* data);
++    bool removeEventListener(EventSlot slot, OnEventListener listener, void* data);
++    const EventListenerVector* publishedEventListeners(EventSlot slot) const
++    {
++        return m_publishedEvents[slot].load(std::memory_order_acquire);
++    }
++    std::mutex& eventMutex()
++    {
++        return m_eventMutex;
++    }
++    const EventListenerVector& activeEventListenersLocked(EventSlot slot) const
++    {
++        return m_eventBuffers[slot][m_activeEventBuffer[slot]];
++    }
++    void addAsyncWaiterVMInstance(VMInstance* instance);
++    void removeAsyncWaiterVMInstance(VMInstance* instance);
++    void cancelAllAsyncWaiters();
 +#endif
  
      Optional<EventListenerVector*> markStartListeners() const
      {
+@@ -121,6 +159,14 @@ private:
+     Optional<EventListenerVector*> m_reclaimEndListeners;
+     Optional<MarkStackEmptyListenerVector*> m_markStackEmptyListeners;
+     bool m_isFullGC;
++#if defined(GC_THREADS)
++    std::mutex m_eventMutex;
++    EventListenerVector m_eventBuffers[4][2];
++    size_t m_activeEventBuffer[4];
++    std::atomic<const EventListenerVector*> m_publishedEvents[4];
++    std::mutex m_asyncWaitersMutex;
++    std::vector<VMInstance*> m_asyncWaiterVMInstances;
++#endif
+ };
+ 
+ // ThreadLocal has thread-local values
+@@ -172,6 +218,9 @@ class ThreadLocal {
+     static MAY_THREAD_LOCAL WASMContext g_wasmContext;
+ #endif
+     static MAY_THREAD_LOCAL GCEventListenerSet* g_gcEventListenerSet;
++#if defined(GC_THREADS)
++    static MAY_THREAD_LOCAL std::shared_ptr<GCEventListenerSet>* g_gcEventListenerSetShared;
++#endif
+     static MAY_THREAD_LOCAL ASTAllocator* g_astAllocator;
+     static MAY_THREAD_LOCAL WTF::BumpPointerAllocator* g_bumpPointerAllocator;
+ #if defined(ENABLE_TCO)
+@@ -183,8 +232,13 @@ class ThreadLocal {
+     // Native storage intentionally does not root VMs in the GC heap.
+     static MAY_THREAD_LOCAL std::vector<VMInstance*>* g_asyncWaiterVMInstances;
+ #endif
++#if defined(GC_THREADS)
++    static std::atomic<int> g_pruningCompiledByteCodesVMCount;
++    static size_t g_gcEpoch;
++#else
+     static MAY_THREAD_LOCAL int g_pruningCompiledByteCodesVMCount;
+     static MAY_THREAD_LOCAL size_t g_gcEpoch;
++#endif
+ 
+ #if defined(ENABLE_TLS_ACCESS_BY_ADDRESS) || defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
+     static ALWAYS_INLINE char* tlsBaseAddress()
+@@ -366,11 +420,30 @@ public:
+         ASSERT(inited && !!g_gcEventListenerSet);
+         return *g_gcEventListenerSet;
+     }
+-
++#if defined(GC_THREADS)
++    static std::shared_ptr<GCEventListenerSet> gcEventListenerSetShared()
++    {
++        ASSERT(inited && !!g_gcEventListenerSetShared);
++        return *g_gcEventListenerSetShared;
++    }
++    static ALWAYS_INLINE int pruningCompiledByteCodesVMCountLoad()
++    {
++        return g_pruningCompiledByteCodesVMCount.load(std::memory_order_acquire);
++    }
++    static ALWAYS_INLINE int pruningCompiledByteCodesVMCountFetchAdd()
++    {
++        return g_pruningCompiledByteCodesVMCount.fetch_add(1, std::memory_order_acq_rel);
++    }
++    static ALWAYS_INLINE int pruningCompiledByteCodesVMCountFetchSub()
++    {
++        return g_pruningCompiledByteCodesVMCount.fetch_sub(1, std::memory_order_acq_rel);
++    }
++#else
+     static ALWAYS_INLINE int& pruningCompiledByteCodesVMCount()
+     {
+         return g_pruningCompiledByteCodesVMCount;
+     }
++#endif
+ 
+     static ALWAYS_INLINE size_t& gcEpoch()
+     {
+@@ -379,9 +452,11 @@ public:
+         ASSERT(g_gcEpoch == *reinterpret_cast<size_t*>(tlsValueAddress(g_gcEpochTlsOffset)));
+         return *reinterpret_cast<size_t*>(tlsValueAddress(g_gcEpochTlsOffset));
+ #elif defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
+-        auto base = tlsBaseAddress();
+-        size_t** ptr = reinterpret_cast<size_t**>(base + g_gcEpochKeyOffset);
+-        return **ptr;
++        // Read the thread_local directly. The pthread key slot holds the address
++        // of g_gcEpoch, but libc clears pthread key slots before running key
++        // destructors, and thread-exit cleanup collects garbage while it
++        // finalizes the thread, so the slot cannot be dereferenced there.
++        return g_gcEpoch;
+ #else
+         return g_gcEpoch;
+ #endif
+diff --git a/src/runtime/VMInstance.cpp b/src/runtime/VMInstance.cpp
+index 5888c21c..9f44b95d 100644
+--- a/src/runtime/VMInstance.cpp
++++ b/src/runtime/VMInstance.cpp
+@@ -112,8 +112,19 @@ static ObjectPropertyNativeGetterSetterData regexpLastIndexGetterSetterData(
+ #define ESCARGOT_COMPRESSIBLE_COMPRESS_MIN_SIZE 1024 * 128
+ #endif
+ 
++#if defined(GC_THREADS)
++std::mutex& VMInstance::compressibleStringsMutex()
++{
++    static std::mutex s_compressibleStringsMutex;
++    return s_compressibleStringsMutex;
++}
++#endif
++
+ void VMInstance::compressStringsIfNeeds(uint64_t currentTickCount)
+ {
++#if defined(GC_THREADS)
++    std::lock_guard<std::mutex> lock(compressibleStringsMutex());
++#endif
+     auto& currentAllocatedCompressibleStrings = compressibleStrings();
+     const size_t& currentAllocatedCompressibleStringsCount = currentAllocatedCompressibleStrings.size();
+     size_t mostBigIndex = SIZE_MAX;
+@@ -267,10 +278,16 @@ void vmMarkStartCallback(void* data)
+         // MARK_START can be fired multiple times in one incremental cycle (each stopped-mark
+         // attempt), so the flag guards against re-entering
+         self->m_isPruningCompiledByteCodes = true;
++#if defined(GC_THREADS)
++        if (ThreadLocal::pruningCompiledByteCodesVMCountFetchAdd() == 0) {
++            setInterpretedCodeBlockDescriptorToProc();
++        }
++#else
+         if (ThreadLocal::pruningCompiledByteCodesVMCount() == 0) {
+             setInterpretedCodeBlockDescriptorToProc();
+         }
+         ThreadLocal::pruningCompiledByteCodesVMCount()++;
++#endif
+     }
+ #endif
+ }
+@@ -304,10 +321,16 @@ void vmReclaimEndCallback(void* data)
+         // compiledByteCodeSize() through the disclaim callback (this kind is swept
+         // eagerly through GC_new_kind_enumerable())
+         self->m_isPruningCompiledByteCodes = false;
++#if defined(GC_THREADS)
++        if (ThreadLocal::pruningCompiledByteCodesVMCountFetchSub() == 1) {
++            setInterpretedCodeBlockDescriptorToTyped();
++        }
++#else
+         ThreadLocal::pruningCompiledByteCodesVMCount()--;
+         if (ThreadLocal::pruningCompiledByteCodesVMCount() == 0) {
+             setInterpretedCodeBlockDescriptorToTyped();
+         }
++#endif
+     }
+ 
+     /*
+@@ -369,12 +392,24 @@ ObjectStructure* VMInstance::regExpResultStructure(bool hasIndices)
+ #endif
+ VMInstance::~VMInstance()
+ {
++#if defined(GC_THREADS)
++    // Detach from the owning thread's GC event and async-waiter registries first,
++    // before mutating or tearing down any VMInstance state.
++    if (auto owner = m_ownerGCEventListenerSet.lock()) {
++        owner->removeEventListener(GCEventListenerSet::SlotMarkStart, vmMarkStartCallback, this);
++        owner->removeEventListener(GCEventListenerSet::SlotReclaimEnd, vmReclaimEndCallback, this);
++        owner->removeAsyncWaiterVMInstance(this);
++    }
++    m_ownerGCEventListenerSet.reset();
++#endif
+ #if defined(ENABLE_THREADING)
+     cancelAsyncWaiters();
++#if !defined(GC_THREADS)
+     if (ThreadLocal::isInited()) {
+         auto& instances = ThreadLocal::asyncWaiterVMInstances();
+         instances.erase(std::remove(instances.begin(), instances.end(), this), instances.end());
+     }
++#endif
+ #endif
+     // set this first; the ByteCodeBlock disclaim callback reads it (through
+     // CodeBlocks which outlive this VMInstance) to skip touching dead owners
+@@ -383,6 +418,9 @@ VMInstance::~VMInstance()
+ 
+ #if defined(ENABLE_COMPRESSIBLE_STRING)
+     {
++#if defined(GC_THREADS)
++        std::lock_guard<std::mutex> lock(compressibleStringsMutex());
++#endif
+         auto& v = compressibleStrings();
+         for (size_t i = 0; i < v.size(); i++) {
+             v[i]->m_isOwnerMayFreed = true;
+@@ -406,11 +444,16 @@ VMInstance::~VMInstance()
+     if (m_isPruningCompiledByteCodes) {
+         m_isPruningCompiledByteCodes = false;
+         // we cannot modify gc-decsriptor here since there is no guarantee this timing is safe
++#if defined(GC_THREADS)
++        ThreadLocal::pruningCompiledByteCodesVMCountFetchSub();
++#else
+         ThreadLocal::pruningCompiledByteCodesVMCount()--;
++#endif
+     } else {
+         m_isPruningCompiledByteCodes = false;
+     }
+ 
++#if !defined(GC_THREADS)
+     // remove gc event callback
+     if (ThreadLocal::isInited()) {
+         GCEventListenerSet& list = ThreadLocal::gcEventListenerSet();
+@@ -434,6 +477,7 @@ VMInstance::~VMInstance()
+             }
+         }
+     }
++#endif
+ 
+     if (m_onVMInstanceDestroy) {
+         m_onVMInstanceDestroy(this, m_onVMInstanceDestroyData);
+@@ -510,7 +554,13 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
+         self->~VMInstance(); }, nullptr, nullptr, nullptr);
+ 
+ #if defined(ENABLE_THREADING)
++#if defined(GC_THREADS)
++    auto ownerListeners = ThreadLocal::gcEventListenerSetShared();
++    m_ownerGCEventListenerSet = ownerListeners;
++    ownerListeners->addAsyncWaiterVMInstance(this);
++#else
+     ThreadLocal::asyncWaiterVMInstances().push_back(this);
++#endif
+ #endif
+     m_staticStrings.initStaticStrings();
+ 
+@@ -565,9 +615,16 @@ VMInstance::VMInstance(const char* locale, const char* timezone, const char* bas
+ #endif
+ 
+     // add gc event callback
++#if defined(GC_THREADS)
++    if (auto owner = m_ownerGCEventListenerSet.lock()) {
++        owner->addEventListener(GCEventListenerSet::SlotMarkStart, vmMarkStartCallback, this);
++        owner->addEventListener(GCEventListenerSet::SlotReclaimEnd, vmReclaimEndCallback, this);
++    }
++#else
+     GCEventListenerSet& list = ThreadLocal::gcEventListenerSet();
+     list.ensureMarkStartListeners()->push_back(std::make_pair(vmMarkStartCallback, this));
+     list.ensureReclaimEndListeners()->push_back(std::make_pair(vmReclaimEndCallback, this));
++#endif
+ 
+ #define DECLARE_GLOBAL_SYMBOLS(name) m_globalSymbols.name = new Symbol(new ASCIIStringFromExternalMemory("Symbol." #name, sizeof("Symbol." #name) - 1));
+     DEFINE_GLOBAL_SYMBOLS(DECLARE_GLOBAL_SYMBOLS);
+@@ -999,6 +1056,9 @@ void VMInstance::enterIdleMode()
+ 
+ #if defined(ENABLE_COMPRESSIBLE_STRING)
+     if (m_config & (size_t)VMInstance::ConfigFlag::CompressCompressibleStringsEnterIdle) {
++#if defined(GC_THREADS)
++        std::lock_guard<std::mutex> lock(compressibleStringsMutex());
++#endif
+         // ESCARGOT_LOG_INFO("compressibleStringsUncomressedBufferSize before %lfKB\n", m_compressibleStringsUncomressedBufferSize/1024.f);
+         auto& currentAllocatedCompressibleStrings = compressibleStrings();
+         const size_t& currentAllocatedCompressibleStringsCount = currentAllocatedCompressibleStrings.size();
+diff --git a/src/runtime/VMInstance.h b/src/runtime/VMInstance.h
+index 69da9c28..50c5ab03 100644
+--- a/src/runtime/VMInstance.h
++++ b/src/runtime/VMInstance.h
+@@ -339,6 +339,9 @@ public:
+     {
+         return m_compressibleStrings;
+     }
++#if defined(GC_THREADS)
++    static std::mutex& compressibleStringsMutex();
++#endif
+ 
+     size_t& compressibleStringsUncomressedBufferSize()
+     {
+@@ -600,6 +603,9 @@ private:
+ 
+     NEVER_INLINE void compressStringsIfNeeds(uint64_t currentTickCount = fastTickCount());
+ #endif
++#if defined(GC_THREADS)
++    std::weak_ptr<GCEventListenerSet> m_ownerGCEventListenerSet;
++#endif
+ #if defined(ENABLE_RELOADABLE_STRING)
+     std::vector<ReloadableString*> m_reloadableStrings;
+     std::vector<ReloadableSourceString*> m_reloadableSourceStrings;
 diff --git a/src/runtime/WeakMapObject.cpp b/src/runtime/WeakMapObject.cpp
 index f601443e..39fe9b7e 100644
 --- a/src/runtime/WeakMapObject.cpp
@@ -404,7 +1214,7 @@ index f601443e..39fe9b7e 100644
  
  WeakMapObject::WeakMapObject(ExecutionState& state)
 diff --git a/third_party/GCutil/CMakeLists.txt b/third_party/GCutil/CMakeLists.txt
-index b35eac77..8e52a495 100644
+index b35eac7..8e52a49 100644
 --- a/third_party/GCutil/CMakeLists.txt
 +++ b/third_party/GCutil/CMakeLists.txt
 @@ -223,7 +223,7 @@ ELSE()

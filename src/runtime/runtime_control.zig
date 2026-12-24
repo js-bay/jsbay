@@ -118,9 +118,11 @@ pub fn requestInterrupt(instance_id: i32) bool {
         if (comptime backend.active_traits.supports_jsc_interrupt) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
         break :blk false;
     } else true;
+    // Escargot cannot abort a running script mid-way, but an armed request still stops pending job drains and asynchronous error delivery, so accept and latch the request while a typed observer is registered.
+    const escargot_latch = state.backend_tag == .escargot and @import("promise.zig").escargotHasErrorObserver(instance_id);
     // Hermes cannot abort a running script mid-way, but an armed request still stops pending job drains and asynchronous error delivery, so accept and latch the request there.
     const hermes_latch = state.backend_tag == .hermes and !state.cooperative and @import("promise.zig").hermesHasErrorObserver(instance_id);
-    if (!hermes_latch and !supportsMidScriptUserInterruptForState(state, polling_enabled)) {
+    if (!escargot_latch and !hermes_latch and !supportsMidScriptUserInterruptForState(state, polling_enabled)) {
         registry_mutex.unlock();
         return false;
     }

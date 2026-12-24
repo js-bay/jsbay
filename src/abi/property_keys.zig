@@ -133,6 +133,13 @@ fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
         const ptr = @import("../backend/v8/c_api.zig").v8_key_create(ctx, name.ptr, name.len) orelse return null;
         return .{ .ptr = ptr };
     }
+    if (comptime backend.active_backend == .escargot) {
+        // Escargot atoms are not exposed through the bridge, so a key keeps an owned copy of its UTF-8 bytes and length.
+        const stored = std.heap.smp_allocator.alloc(u8, name.len + 1) catch return null;
+        if (name.len > 0) @memcpy(stored[0..name.len], name);
+        stored[name.len] = 0;
+        return .{ .atom = @intCast(name.len), .ptr = stored.ptr };
+    }
     if (comptime backend.isJsvmBackend(backend.active_backend)) {
         const ptr_arg: [*]const u8 = if (name.len > 0) name.ptr else @as([*]const u8, @ptrCast(""));
         const ptr = @import("../backend/jsvm/c_api.zig").jsvm_key_create(ctx, ptr_arg, name.len) orelse return null;
@@ -167,6 +174,12 @@ fn freeBackendKey(ctx: ActiveEngine.Context, bk: BackendKey) void {
         if (bk.ptr) |p| @import("../backend/jsvm/c_api.zig").jsvm_key_free(ctx, p);
         return;
     }
+    if (comptime backend.active_backend == .escargot) {
+        if (bk.ptr) |p| {
+            const stored: [*]u8 = @ptrCast(p);
+            std.heap.smp_allocator.free(stored[0 .. bk.atom + 1]);
+        }
+    }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
         @import("../backend/hermes/c_api.zig").hermes_atom_free(bk.ptr);
         return;
@@ -197,7 +210,7 @@ pub fn ensureTableForInstance(inst: *instance_map.EngineInstance) ?*KeyTable {
 
 /// Create an interned key for an admitted primary-backend instance on its owner thread.
 pub fn createKey(table: *KeyTable, ctx: ActiveEngine.Context, name: []const u8) error{ OutOfMemory, Unsupported }!u64 {
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and !backend.isHermesBackend(backend.active_backend)) {
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and backend.active_backend != .escargot and !backend.isHermesBackend(backend.active_backend)) {
         return error.Unsupported;
     }
     const bk = allocBackendKey(ctx, name) orelse return error.OutOfMemory;

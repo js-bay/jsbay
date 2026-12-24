@@ -9,6 +9,7 @@ const js_scheduler = ls.js_scheduler;
 const runtime_control = ls.runtime_control;
 const api_value = ls.api_value;
 const ActiveEngine = ls.ActiveEngine;
+const api_backend = ls.api_backend;
 const ScopeError = ls.ScopeError;
 const statusToScopeError = ls.statusToScopeError;
 const LocalScopeCallback = ls.LocalScopeCallback;
@@ -114,6 +115,10 @@ pub fn bridgeTurnTrampoline(raw_launch: ?*anyopaque) callconv(.c) c_int {
     return launch.cb_status;
 }
 
+pub inline fn isHandleLocalBackend() bool {
+    return isBridgeLocalBackend() or backend.active_backend == .escargot;
+}
+
 pub fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError {
     if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
@@ -150,6 +155,20 @@ pub fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError 
         else
             @import("../backend/jsvm/c_api.zig").jsvm_new_error(frame.ctx, 0, msg.ptr, msg.len);
         if (err_val == null) return error.OutOfMemory;
+        if (frame.inst.isTeardownPendingAtomic()) {
+            ActiveEngine.freeValue(frame.ctx, err_val);
+            return error.InstanceNotFound;
+        }
+        out_exception.* = captureOwnedBackendResult(frame, err_val) orelse return error.OutOfMemory;
+        return error.Exception;
+    }
+    if (comptime backend.active_backend == .escargot) {
+        const msg = "Execution interrupted";
+        const err_val: ActiveEngine.Value = switch (api_backend.newError(frame.ctx, msg)) {
+            .ok => |v| v,
+            .exception => |e| e,
+            .out_of_memory => return error.OutOfMemory,
+        };
         if (frame.inst.isTeardownPendingAtomic()) {
             ActiveEngine.freeValue(frame.ctx, err_val);
             return error.InstanceNotFound;

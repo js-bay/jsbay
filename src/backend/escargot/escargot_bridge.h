@@ -143,6 +143,11 @@ typedef void (*EscargotRejectionTrackerFn)(int32_t instance_id, bool handled,
                                            const char *reason, size_t reason_len, void *userdata);
 void escargot_set_rejection_tracker(EscargotContext *ctx, int32_t instance_id,
                                     EscargotRejectionTrackerFn fn, void *userdata);
+// Typed asynchronous-error observer: kind 0 async uncaught, 1 unhandled rejection, 2 late handling. Handles are borrowed for the callback duration.
+bool escargot_set_error_observer(EscargotContext *ctx, int32_t instance_id,
+                                void (*fn)(int32_t, int32_t, EscargotValue, EscargotValue, void *),
+                                void *userdata);
+void escargot_report_async_uncaught(EscargotContext *ctx, EscargotValue value);
 
 /* ---- Value-returning eval (typed_eval) ---- */
 typedef struct {
@@ -260,6 +265,12 @@ EscargotOpResult escargot_json_parse_result(EscargotContext *ctx, const char *ut
 EscargotOpResult escargot_json_stringify_result(EscargotContext *ctx, EscargotValue v);
 EscargotOpResult escargot_value_to_string_result(EscargotContext *ctx, EscargotValue v);
 EscargotOpResult escargot_set_property_result(EscargotContext *ctx, EscargotValue obj, const char *key, EscargotValue val);
+EscargotOpResult escargot_get_property_n_result(EscargotContext *ctx, EscargotValue obj, const char *key, size_t len);
+EscargotOpResult escargot_set_property_n_result(EscargotContext *ctx, EscargotValue obj, const char *key, size_t len, EscargotValue val);
+EscargotBoolOpResult escargot_has_n_result(EscargotContext *ctx, EscargotValue obj, const char *key, size_t len);
+EscargotBoolOpResult escargot_delete_property_n_result(EscargotContext *ctx, EscargotValue obj, const char *key, size_t len);
+EscargotOpResult escargot_get_index_result(EscargotContext *ctx, EscargotValue obj, uint32_t index);
+EscargotOpResult escargot_set_index_result(EscargotContext *ctx, EscargotValue obj, uint32_t index, EscargotValue val);
 EscargotOpResult escargot_construct(EscargotContext *ctx, EscargotValue ctor,
                                     const EscargotValue *args, size_t argc);
 EscargotBoolOpResult escargot_has_in(EscargotContext *ctx, EscargotValue obj, const char *key);
