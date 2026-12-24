@@ -21,7 +21,7 @@ const hyper_value = @import("hyper_value");
 const sso_api = @import("sso_api.zig");
 
 const ActiveEngine = backend.ActiveEngine;
-const HyperValue = hyper_value.Value;
+pub const HyperValue = hyper_value.Value;
 
 pub const LOCAL_KIND_BITS: u64 = @as(u64, 0b01) << 20;
 pub const LOCAL_KIND_MASK: u64 = @as(u64, 0b11) << 20;
@@ -53,7 +53,7 @@ pub const ScopeError = error{
     LoopFailed,
 };
 
-const FrameError = ScopeError;
+pub const FrameError = ScopeError;
 
 pub fn statusToScopeError(status: c_int) ScopeError!void {
     return switch (status) {
@@ -496,7 +496,7 @@ pub const LocalFrame = struct {
     }
 };
 
-inline fn findActiveScope(scope_token: u64) ?*LocalFrame {
+pub inline fn findActiveScope(scope_token: u64) ?*LocalFrame {
     if (scope_token == 0) return null;
     if (top_local_frame) |top| {
         if (top.scope_id == scope_token) return top;
@@ -521,7 +521,7 @@ noinline fn hasReclaimingFrameForInstance(instance_id: i32) bool {
     return false;
 }
 
-inline fn checkScopeOperationalWithFlags(frame: *LocalFrame) ScopeError!u32 {
+pub inline fn checkScopeOperationalWithFlags(frame: *LocalFrame) ScopeError!u32 {
     if (host_wake.isNotifying() or frame.reclaiming or (tl_reclaiming_depth != 0 and hasReclaimingFrameForInstance(frame.instance_id)) or engine_thread.isBufferBorrowActive(frame.instance_id)) return error.InvalidArgument;
     const flags = frame.inst.op_flags.load(.acquire);
     if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) return error.InstanceNotFound;
@@ -530,7 +530,7 @@ inline fn checkScopeOperationalWithFlags(frame: *LocalFrame) ScopeError!u32 {
     return flags;
 }
 
-inline fn checkScopeOperational(frame: *LocalFrame) ScopeError!void {
+pub inline fn checkScopeOperational(frame: *LocalFrame) ScopeError!void {
     _ = try checkScopeOperationalWithFlags(frame);
 }
 
@@ -1421,7 +1421,7 @@ pub fn localImport(scope: u64, value_handle: u64, out_local: *u64) ScopeError!vo
     return localImportWithFrame(frame, value_handle, out_local);
 }
 
-inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_local: *u64) ScopeError!void {
+pub inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_local: *u64) ScopeError!void {
     out_local.* = 0;
     const hv = HyperValue{ .raw = value_handle };
     if (hv.isEmpty()) return error.StaleValue;
@@ -1461,7 +1461,7 @@ pub fn localRetain(scope: u64, local_val: u64, out_value: *u64) ScopeError!void 
     return localRetainWithFrame(frame, local_val, out_value);
 }
 
-inline fn localRetainWithFrame(frame: *LocalFrame, local_val: u64, out_value: *u64) ScopeError!void {
+pub inline fn localRetainWithFrame(frame: *LocalFrame, local_val: u64, out_value: *u64) ScopeError!void {
     out_value.* = 0;
     const shard = frame.shard orelse api_value.shardForInstance(frame.instance_id) orelse return error.StaleValue;
     if (local_val == 0) return error.StaleValue;
@@ -1525,7 +1525,7 @@ pub fn localGlobal(scope: u64, out_global: *u64) ScopeError!void {
     return localGlobalWithFrame(frame, out_global);
 }
 
-inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) ScopeError!void {
+pub inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) ScopeError!void {
     out_global.* = 0;
     if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
         const g = ActiveEngine.getGlobalObject(frame.ctx);
@@ -1549,7 +1549,7 @@ pub fn localNewObject(scope: u64, out_obj: *u64) ScopeError!void {
     return localNewObjectWithFrame(frame, out_obj);
 }
 
-inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeError!void {
+pub inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeError!void {
     out_obj.* = 0;
     if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
         switch (api_backend.newObject(frame.ctx)) {
@@ -1579,7 +1579,7 @@ pub fn localNewArray(scope: u64, out_arr: *u64) ScopeError!void {
     return localNewArrayWithFrame(frame, out_arr);
 }
 
-inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeError!void {
+pub inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeError!void {
     out_arr.* = 0;
     if (comptime backend.active_traits.uses_quickjs_c_api or isBridgeLocalBackend()) {
         switch (api_backend.newArray(frame.ctx, 0)) {
@@ -1626,7 +1626,7 @@ pub fn localNewString(scope: u64, input: []const u8, out_local: *u64) ScopeError
     return localNewStringWithFrame(frame, input, out_local);
 }
 
-inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_local: *u64) ScopeError!void {
+pub inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out_local: *u64) ScopeError!void {
     out_local.* = 0;
     if (input.len <= 6) {
         // Inline UTF-8 SSO validates and encodes <=6 bytes directly without entering any frame or backend VM.
@@ -1717,7 +1717,7 @@ pub fn localToBool(scope: u64, local_val: u64, out_flag: *bool) ScopeError!void 
     return localToBoolWithFrame(frame, local_val, out_flag);
 }
 
-inline fn localToBoolWithFrame(frame: *LocalFrame, local_val: u64, out_flag: *bool) ScopeError!void {
+pub inline fn localToBoolWithFrame(frame: *LocalFrame, local_val: u64, out_flag: *bool) ScopeError!void {
     out_flag.* = false;
     if (local_val == 0) return error.StaleValue;
     if (decodeLocalSlot(local_val)) |decoded| {
@@ -1740,7 +1740,7 @@ pub fn localToNumber(scope: u64, local_val: u64, out_num: *f64) ScopeError!void 
     return localToNumberWithFrame(frame, local_val, out_num);
 }
 
-inline fn localToNumberWithFrame(frame: *LocalFrame, local_val: u64, out_num: *f64) ScopeError!void {
+pub inline fn localToNumberWithFrame(frame: *LocalFrame, local_val: u64, out_num: *f64) ScopeError!void {
     out_num.* = 0;
     if (local_val == 0) return error.StaleValue;
     if (decodeLocalSlot(local_val)) |decoded| {
@@ -1764,7 +1764,7 @@ pub fn localToUtf8Into(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize,
     return localToUtf8IntoWithFrame(frame, local_val, dst, capacity, out_len, out_exception);
 }
 
-inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
+pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
     if (local_val == 0) return error.StaleValue;
@@ -2168,7 +2168,7 @@ pub fn localGetKey(scope: u64, object_local: u64, key_handle: u64, out_value: *u
     return localGetKeyWithFrame(frame, op_flags, object_local, key_handle, out_value, out_exception);
 }
 
-inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, out_value: *u64, out_exception: *u64) ScopeError!void {
+pub inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
     const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
@@ -2245,7 +2245,7 @@ pub fn localSetKey(scope: u64, object_local: u64, key_handle: u64, value_local: 
     return localSetKeyWithFrame(frame, op_flags, object_local, key_handle, value_local, out_exception);
 }
 
-inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, value_local: u64, out_exception: *u64) ScopeError!void {
+pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
     const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
     const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
@@ -2598,7 +2598,7 @@ inline fn defaultUndefinedBackendValue(ctx: ActiveEngine.Context) ActiveEngine.V
     return ActiveEngine.undefinedValue();
 }
 
-inline fn localCallFixedWithFrame(
+pub inline fn localCallFixedWithFrame(
     comptime argc: usize,
     frame: *LocalFrame,
     op_flags: u32,
@@ -2693,7 +2693,7 @@ pub fn localCallWithBehaviorFlags(scope: u64, fn_local: u64, this_local: u64, ar
     return localCallWithFrame(frame, op_flags, call_flags, fn_local, this_local, args, argc, out_value, out_exception);
 }
 
-inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) ScopeError!void {
+pub inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: u32, fn_local: u64, this_local: u64, args: ?[*]const u64, argc: usize, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
 
@@ -3013,7 +3013,7 @@ pub fn localGetIndex(scope: u64, object_local: u64, index: u32, out_value: *u64,
     return localGetIndexWithFrame(frame, op_flags, object_local, index, out_value, out_exception);
 }
 
-inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, index: u32, out_value: *u64, out_exception: *u64) ScopeError!void {
+pub inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, index: u32, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
     if (comptime isBridgeLocalBackend()) {
@@ -3086,7 +3086,7 @@ pub fn localSetIndex(scope: u64, object_local: u64, index: u32, value_local: u64
     return localSetIndexWithFrame(frame, object_local, index, value_local, out_exception);
 }
 
-inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u32, value_local: u64, out_exception: *u64) ScopeError!void {
+pub inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, index: u32, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
     if (comptime isBridgeLocalBackend()) {
         var obj_bv: BridgeLocalValC = undefined;
@@ -3276,7 +3276,7 @@ pub fn localToJsonInto(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize,
     return localToJsonIntoWithFrame(frame, local_val, dst, capacity, out_len, out_exception);
 }
 
-inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
+pub inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
     if (local_val == hyper_value.VAL_UNDEFINED.raw) return error.InvalidArgument;
@@ -3786,7 +3786,7 @@ fn finishBackendBool(
     }
 }
 
-fn noEmbeddedNul(bytes: []const u8) bool {
+pub fn noEmbeddedNul(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, bytes, 0) == null;
 }
 
@@ -3812,7 +3812,7 @@ pub fn localEvaluate(
     return localEvaluateWithFrame(frame, source, filename, cache_dir, cache_version, out_cache_hit, out_value, out_exception);
 }
 
-inline fn localEvaluateWithFrame(
+pub inline fn localEvaluateWithFrame(
     frame: *LocalFrame,
     source: []const u8,
     filename: []const u8,
@@ -4173,227 +4173,7 @@ noinline fn finishBatchOpFailure(
     return error.InvalidArgument;
 }
 
-pub const zig_scope = struct {
-    pub const ScopeError = FrameError;
-    pub const Local = u64;
-    pub const Key = u64;
-    pub const Persistent = u64;
-    pub const undefined_local: Local = hyper_value.VAL_UNDEFINED.raw;
-    pub const null_local: Local = hyper_value.VAL_NULL.raw;
-    pub const statusToError = statusToScopeError;
-
-    pub const Scope = struct {
-        frame: *LocalFrame,
-        last_exception: Local = 0,
-
-        pub inline fn handle(self: *const Scope) u64 {
-            return self.frame.scope_id;
-        }
-
-        pub inline fn global(self: *Scope) FrameError!Local {
-            var out: u64 = 0;
-            try localGlobalWithFrame(self.frame, &out);
-            return out;
-        }
-
-        pub inline fn newObject(self: *Scope) FrameError!Local {
-            var out: u64 = 0;
-            try localNewObjectWithFrame(self.frame, &out);
-            return out;
-        }
-
-        pub inline fn newArray(self: *Scope) FrameError!Local {
-            var out: u64 = 0;
-            try localNewArrayWithFrame(self.frame, &out);
-            return out;
-        }
-
-        pub inline fn newString(self: *Scope, input: []const u8) FrameError!Local {
-            var out: u64 = 0;
-            try localNewStringWithFrame(self.frame, input, &out);
-            return out;
-        }
-
-        pub inline fn retain(self: *Scope, val: Local) FrameError!Persistent {
-            var out: u64 = 0;
-            try localRetainWithFrame(self.frame, val, &out);
-            return out;
-        }
-
-        pub inline fn importValue(self: *Scope, val: Persistent) FrameError!Local {
-            var out: u64 = 0;
-            try localImportWithFrame(self.frame, val, &out);
-            return out;
-        }
-
-        pub inline fn eval(self: *Scope, source: []const u8, filename: []const u8) FrameError!Local {
-            self.last_exception = 0;
-            if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return error.InvalidArgument;
-            try checkScopeOperational(self.frame);
-            var out: u64 = 0;
-            var exc: u64 = 0;
-            localEvaluateWithFrame(self.frame, source, filename, "", "", null, &out, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-            return out;
-        }
-
-        pub inline fn getKey(self: *Scope, obj: Local, key: Key) FrameError!Local {
-            self.last_exception = 0;
-            const op_flags = try checkScopeOperationalWithFlags(self.frame);
-            var out: u64 = 0;
-            var exc: u64 = 0;
-            localGetKeyWithFrame(self.frame, op_flags, obj, key, &out, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-            return out;
-        }
-
-        pub inline fn setKey(self: *Scope, obj: Local, key: Key, val: Local) FrameError!void {
-            self.last_exception = 0;
-            const op_flags = try checkScopeOperationalWithFlags(self.frame);
-            var exc: u64 = 0;
-            localSetKeyWithFrame(self.frame, op_flags, obj, key, val, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-        }
-
-        pub inline fn getIndex(self: *Scope, obj: Local, index: u32) FrameError!Local {
-            self.last_exception = 0;
-            const op_flags = try checkScopeOperationalWithFlags(self.frame);
-            var out: u64 = 0;
-            var exc: u64 = 0;
-            localGetIndexWithFrame(self.frame, op_flags, obj, index, &out, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-            return out;
-        }
-
-        pub inline fn setIndex(self: *Scope, obj: Local, index: u32, val: Local) FrameError!void {
-            self.last_exception = 0;
-            try checkScopeOperational(self.frame);
-            var exc: u64 = 0;
-            localSetIndexWithFrame(self.frame, obj, index, val, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-        }
-
-        pub inline fn callFixed(self: *Scope, comptime argc: usize, func: Local, this_val: Local, args: [argc]Local) FrameError!Local {
-            self.last_exception = 0;
-            const op_flags = try checkScopeOperationalWithFlags(self.frame);
-            var out: u64 = 0;
-            var exc: u64 = 0;
-            localCallFixedWithFrame(argc, self.frame, op_flags, func, this_val, args, &out, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-            return out;
-        }
-
-        pub inline fn call(self: *Scope, func: Local, this_val: Local, args: []const Local) FrameError!Local {
-            self.last_exception = 0;
-            const op_flags = try checkScopeOperationalWithFlags(self.frame);
-            var out: u64 = 0;
-            var exc: u64 = 0;
-            const ptr: ?[*]const u64 = if (args.len == 0) null else args.ptr;
-            localCallWithFrame(self.frame, op_flags, 0, func, this_val, ptr, args.len, &out, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-            return out;
-        }
-
-        pub inline fn toNumber(self: *Scope, val: Local) FrameError!f64 {
-            var out: f64 = 0;
-            try localToNumberWithFrame(self.frame, val, &out);
-            return out;
-        }
-
-        pub inline fn toBool(self: *Scope, val: Local) FrameError!bool {
-            var out: bool = false;
-            try localToBoolWithFrame(self.frame, val, &out);
-            return out;
-        }
-
-        pub inline fn toUtf8Into(self: *Scope, val: Local, dst: []u8) FrameError!usize {
-            self.last_exception = 0;
-            var len: usize = 0;
-            var exc: u64 = 0;
-            localToUtf8IntoWithFrame(self.frame, val, dst.ptr, dst.len, &len, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-            return len;
-        }
-
-        pub inline fn toJsonInto(self: *Scope, val: Local, dst: []u8) FrameError!usize {
-            self.last_exception = 0;
-            try checkScopeOperational(self.frame);
-            var len: usize = 0;
-            var exc: u64 = 0;
-            localToJsonIntoWithFrame(self.frame, val, dst.ptr, dst.len, &len, &exc) catch |err| {
-                self.last_exception = exc;
-                return err;
-            };
-            return len;
-        }
-
-        pub inline fn int32(v: i32) Local {
-            return HyperValue.fromInt32(v).raw;
-        }
-
-        pub inline fn float64(v: f64) Local {
-            return HyperValue.fromFloat(v).raw;
-        }
-
-        pub inline fn boolean(v: bool) Local {
-            return HyperValue.fromBool(v).raw;
-        }
-    };
-
-    fn enterTypedScope(
-        engine_handle: u64,
-        comptime as_turn: bool,
-        context: anytype,
-        comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void,
-    ) !void {
-        const Ctx = @TypeOf(context);
-        const State = struct {
-            ctx: Ctx,
-            err: ?anyerror = null,
-            fn run(scope_id: u64, raw: ?*anyopaque) callconv(.c) c_int {
-                const self: *@This() = @ptrCast(@alignCast(raw orelse return 2));
-                const frame = findActiveScope(scope_id) orelse return 5;
-                var typed_scope = Scope{ .frame = frame };
-                callback(&typed_scope, self.ctx) catch |err| {
-                    self.err = err;
-                    return 0;
-                };
-                return 0;
-            }
-        };
-        var state = State{ .ctx = context };
-        const status = if (as_turn)
-            @import("../c_api.zig").jsbay_engine_with_turn(engine_handle, State.run, &state)
-        else
-            @import("../c_api.zig").jsbay_engine_with_local_scope(engine_handle, State.run, &state);
-        try statusToError(status);
-        if (state.err) |err| return err;
-    }
-
-    pub fn withTurn(engine_handle: u64, context: anytype, comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void) !void {
-        return enterTypedScope(engine_handle, true, context, callback);
-    }
-
-    pub fn withLocalScope(engine_handle: u64, context: anytype, comptime callback: fn (*Scope, @TypeOf(context)) anyerror!void) !void {
-        return enterTypedScope(engine_handle, false, context, callback);
-    }
-};
+pub const zig_scope = @import("local_zig_scope.zig");
 
 pub const plan_host = struct {
     pub const LocalFrame = @import("local_scope.zig").LocalFrame;
