@@ -599,8 +599,7 @@ public struct ResourceUsage: Equatable, Sendable {
 }
 
 public struct InstanceSnapshot: Equatable, Sendable {
-  public var instanceId: UInt64
-  public var generation: UInt64
+  public var engine: UInt64
   public var ownerThreadId: UInt64
   public var loopMode: UInt8
   public var flags: UInt8
@@ -1297,8 +1296,7 @@ public final class Engine {
     snap.struct_size = UInt32(MemoryLayout<jsbay_instance_snapshot_t>.size)
     guard jsbay_engine_snapshot(identifier, &snap) == JSBAY_OK else { return nil }
     return InstanceSnapshot(
-      instanceId: snap.engine,
-      generation: 0,
+      engine: snap.engine,
       ownerThreadId: snap.owner_thread_id,
       loopMode: snap.loop_mode,
       flags: snap.flags,

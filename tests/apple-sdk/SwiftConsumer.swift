@@ -803,7 +803,7 @@ struct SwiftConsumer {
     guard engine.setAdmissionClass(.foreground) else { fatalError("P0 set FOREGROUND") }
     let listed = Engine.listEngines()
     guard listed.contains(engine.id) else { fatalError("P0 listEngines missing id") }
-    guard let snap = engine.snapshot(), snap.instanceId == engine.id else {
+    guard let snap = engine.snapshot(), snap.engine == engine.id else {
       fatalError("P0 snapshot missing")
     }
 

@@ -12,7 +12,6 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 @interface JSBayEngine ()
 @property(nonatomic) pthread_t owner;
 @property(atomic) BOOL open;
-@property(nonatomic) uint64_t generation;
 @property(nonatomic) BOOL allowMainRunLoopAttach;
 @property(nonatomic) void *loopUserData;
 @property(nonatomic) jsbay_status_t loopRestoreFailure;
@@ -39,11 +38,9 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 @implementation JSBaySubmissionBinding
 @end
 
-static void JSBaySubmissionComplete(int instanceID, uint64_t generation,
-                                    jsbay_submission_status_t status, const uint8_t *errorData,
-                                    size_t errorLength, void *userData) {
-    (void)instanceID;
-    (void)generation;
+static void JSBaySubmissionComplete(jsbay_engine_t engineHandle, jsbay_submission_status_t status,
+                                    const uint8_t *errorData, size_t errorLength, void *userData) {
+    (void)engineHandle;
     if (!userData)
         return;
     JSBaySubmissionBinding *binding = CFBridgingRelease(userData);
@@ -133,7 +130,7 @@ static NSError *JSBayStatusError(jsbay_status_t status);
 @property(nonatomic) CFRunLoopTimerRef timer;
 @property(nonatomic) uint64_t generation;
 @property(nonatomic) BOOL attached;
-@property(nonatomic) int32_t identifier;
+@property(nonatomic) uint64_t identifier;
 - (instancetype)initWithRunLoop:(CFRunLoopRef)runLoop identifier:(uint64_t)identifier;
 - (BOOL)scheduleAfter:(uint64_t)delay task:(jsbay_loop_task_t)task data:(void *)data;
 - (void)cancel;
@@ -141,7 +138,7 @@ static NSError *JSBayStatusError(jsbay_status_t status);
 @end
 
 @implementation JSBayLoopBinding
-- (instancetype)initWithRunLoop:(CFRunLoopRef)runLoop identifier:(int32_t)identifier {
+- (instancetype)initWithRunLoop:(CFRunLoopRef)runLoop identifier:(uint64_t)identifier {
     if ((self = [super init])) {
         _runLoop = (CFRunLoopRef)CFRetain(runLoop);
         _lock = [NSLock new];
@@ -1716,14 +1713,14 @@ static void JSBayHostFinalize(void *userData) {
     CFBridgingRelease(userData);
 }
 
-static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uint64_t thisHandle,
-                           size_t argc, const uint64_t *args) {
+static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t requestID,
+                           uint64_t thisHandle, size_t argc, const uint64_t *args) {
     JSBaySyncBinding *binding = (__bridge JSBaySyncBinding *)userData;
     CFRetain((__bridge CFTypeRef)binding);
     JSBaySyncCompletion *completion = [[JSBaySyncCompletion alloc] initWithRequestID:requestID];
     @try {
         JSBayEngine *engine = binding.engine;
-        if (!engine.open || engine.identifier != instance)
+        if (!engine.open || engine.identifier != engineHandle)
             return;
         JSBayCallbackScope *scope = [engine beginCallbackScope];
         @try {
@@ -1818,8 +1815,7 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
 @end
 
 @interface JSBayInstanceSnapshot ()
-@property(nonatomic, readwrite) int32_t instanceId;
-@property(nonatomic, readwrite) uint64_t generation;
+@property(nonatomic, readwrite) uint64_t engine;
 @property(nonatomic, readwrite) uint64_t ownerThreadId;
 @property(nonatomic, readwrite) uint8_t loopMode;
 @property(nonatomic, readwrite) uint8_t flags;
@@ -1869,49 +1865,40 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
     [lock unlock];
     return JSBAY_OK;
 }
-- (instancetype)initWithIdentifier:(int32_t)identifier error:(NSError **)error {
-    return [self initWithIdentifier:identifier limits:nil allowMainRunLoopAttach:NO error:error];
+- (instancetype)initWithError:(NSError **)error {
+    return [self initWithLimits:nil allowMainRunLoopAttach:NO synchronous:NO error:error];
 }
-- (instancetype)initWithIdentifier:(int32_t)identifier
-                            limits:(JSBayResourceLimits *)limits
-                             error:(NSError **)error {
-    return [self initWithIdentifier:identifier limits:limits allowMainRunLoopAttach:NO error:error];
+- (instancetype)initWithLimits:(JSBayResourceLimits *)limits error:(NSError **)error {
+    return [self initWithLimits:limits allowMainRunLoopAttach:NO synchronous:NO error:error];
 }
-- (instancetype)initWithIdentifier:(int32_t)identifier
-            allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
-                             error:(NSError **)error {
-    return [self initWithIdentifier:identifier
-                             limits:nil
-             allowMainRunLoopAttach:allowMainRunLoopAttach
-                              error:error];
+- (instancetype)initWithAllowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
+                                         error:(NSError **)error {
+    return [self initWithLimits:nil
+         allowMainRunLoopAttach:allowMainRunLoopAttach
+                    synchronous:NO
+                          error:error];
 }
-- (instancetype)initWithIdentifier:(int32_t)identifier
-                            limits:(JSBayResourceLimits *)limits
-            allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
-                             error:(NSError **)error {
-    return [self initWithIdentifier:identifier
-                             limits:limits
-             allowMainRunLoopAttach:allowMainRunLoopAttach
-                        synchronous:NO
-                              error:error];
+- (instancetype)initWithLimits:(JSBayResourceLimits *)limits
+        allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
+                         error:(NSError **)error {
+    return [self initWithLimits:limits
+         allowMainRunLoopAttach:allowMainRunLoopAttach
+                    synchronous:NO
+                          error:error];
 }
-- (instancetype)initSynchronousWithIdentifier:(int32_t)identifier
-                                       limits:(JSBayResourceLimits *)limits
-                                        error:(NSError **)error {
-    return [self initWithIdentifier:identifier
-                             limits:limits
-             allowMainRunLoopAttach:NO
-                        synchronous:YES
-                              error:error];
+- (instancetype)initSynchronousWithError:(NSError **)error {
+    return [self initSynchronousWithLimits:nil error:error];
 }
-- (instancetype)initWithIdentifier:(int32_t)identifier
-                            limits:(JSBayResourceLimits *)limits
-            allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
-                       synchronous:(BOOL)synchronous
-                             error:(NSError **)error {
+- (instancetype)initSynchronousWithLimits:(JSBayResourceLimits *)limits error:(NSError **)error {
+    return [self initWithLimits:limits allowMainRunLoopAttach:NO synchronous:YES error:error];
+}
+- (instancetype)initWithLimits:(JSBayResourceLimits *)limits
+        allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
+                   synchronous:(BOOL)synchronous
+                         error:(NSError **)error {
     if (!(self = [super init]))
         return nil;
-    _identifier = identifier;
+    _identifier = JSBAY_ENGINE_INVALID;
     _owner = pthread_self();
     _allowMainRunLoopAttach = allowMainRunLoopAttach;
     _scopes = [NSMutableArray array];
@@ -1944,7 +1931,7 @@ static void JSBaySyncStart(int instance, void *userData, uint64_t requestID, uin
             jsbay_engine_attach_loop(_identifier, JSBayLoopSchedule, JSBayLoopCancel, user);
         if (attached != JSBAY_OK) {
             CFBridgingRelease(user);
-            (void)(void)jsbay_engine_destroy(_identifier);
+            (void)jsbay_engine_destroy(_identifier);
             if (error)
                 *error = JSBayStatusError(attached);
             return nil;
@@ -2546,34 +2533,31 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
 }
 
 + (NSArray<NSNumber *> *)listEngines {
-    size_t need = jsbay_engine_list(NULL, 0);
-    if (need == 0)
+    size_t need = 0;
+    if (jsbay_engine_list(NULL, 0, &need) != JSBAY_OK || need == 0)
         return @[];
-    int *buf = (int *)malloc(need * sizeof(int));
+    jsbay_engine_t *buf = (jsbay_engine_t *)malloc(need * sizeof(jsbay_engine_t));
     if (!buf)
         return @[];
-    size_t n = jsbay_engine_list(buf, need);
-    if (n > need) {
+    size_t n = 0;
+    if (jsbay_engine_list(buf, need, &n) != JSBAY_OK) {
         free(buf);
-        need = n;
-        buf = (int *)malloc(need * sizeof(int));
-        if (!buf)
-            return @[];
-        n = jsbay_engine_list(buf, need);
+        return @[];
     }
+    if (n > need)
+        n = need;
     NSMutableArray<NSNumber *> *out = [NSMutableArray arrayWithCapacity:n];
-    for (size_t i = 0; i < n && i < need; i++)
+    for (size_t i = 0; i < n; i++)
         [out addObject:@(buf[i])];
     free(buf);
     return out;
 }
-+ (JSBayInstanceSnapshot *)snapshotForIdentifier:(int32_t)identifier {
++ (JSBayInstanceSnapshot *)snapshotForIdentifier:(uint64_t)identifier {
     jsbay_instance_snapshot_t snap = {.struct_size = sizeof(snap)};
     if (jsbay_engine_snapshot(identifier, &snap) != JSBAY_OK)
         return nil;
     JSBayInstanceSnapshot *out = [JSBayInstanceSnapshot new];
-    out.instanceId = snap.instance_id;
-    out.generation = snap.generation;
+    out.engine = snap.engine;
     out.ownerThreadId = snap.owner_thread_id;
     out.loopMode = snap.loop_mode;
     out.flags = snap.flags;
@@ -2595,9 +2579,9 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         [lock unlock];
         return nil;
     }
-    int32_t id = _identifier;
+    uint64_t handle = _identifier;
     [lock unlock];
-    return [JSBayEngine snapshotForIdentifier:id];
+    return [JSBayEngine snapshotForIdentifier:handle];
 }
 - (BOOL)requestInterrupt {
     NSLock *lock = JSBayEngineStateLock();
@@ -2642,8 +2626,9 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         completion ? (void *)CFBridgingRetain([[JSBaySubmissionBinding alloc] init]) : NULL;
     if (completion)
         ((__bridge JSBaySubmissionBinding *)user).completion = completion;
-    BOOL accepted = jsbay_engine_post_script(_identifier, sourceText, filenameText,
-                                             completion ? JSBaySubmissionComplete : NULL, user);
+    BOOL accepted =
+        jsbay_engine_post_script(_identifier, sourceText, filenameText,
+                                 completion ? JSBaySubmissionComplete : NULL, user) == JSBAY_OK;
     if (!accepted && user)
         CFBridgingRelease(user);
     return accepted;
@@ -2691,8 +2676,9 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
         completion ? (void *)CFBridgingRetain([[JSBaySubmissionBinding alloc] init]) : NULL;
     if (completion)
         ((__bridge JSBaySubmissionBinding *)user).completion = completion;
-    BOOL accepted = jsbay_engine_post_fence(_identifier, sealShutdown,
-                                            completion ? JSBaySubmissionComplete : NULL, user);
+    BOOL accepted =
+        jsbay_engine_post_fence(_identifier, sealShutdown,
+                                completion ? JSBaySubmissionComplete : NULL, user) == JSBAY_OK;
     if (!accepted && user)
         CFBridgingRelease(user);
     return accepted;

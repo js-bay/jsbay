@@ -318,15 +318,15 @@ typedef void (^JSBaySyncStarter)(JSBayValue *thisValue, NSArray<JSBayValue *> *a
 - (nullable instancetype)initWithError:(NSError *_Nullable *_Nullable)error;
 - (nullable instancetype)initWithLimits:(nullable JSBayResourceLimits *)limits
                                   error:(NSError *_Nullable *_Nullable)error;
-/// Same as initWithIdentifier:error:, and allows attaching the automatic driver to the process main run loop when allowMainRunLoopAttach is YES. Default init refuses that attach.
+/// Creates an engine and attaches the automatic CFRunLoop driver. Pass YES for allowMainRunLoopAttach only when intentionally attaching to the process main run loop.
 - (nullable instancetype)initWithAllowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
                                                   error:(NSError *_Nullable *_Nullable)error;
 - (nullable instancetype)initWithLimits:(nullable JSBayResourceLimits *)limits
                  allowMainRunLoopAttach:(BOOL)allowMainRunLoopAttach
                                   error:(NSError *_Nullable *_Nullable)error;
-- (nullable instancetype)initSynchronousWithIdentifier:(int32_t)identifier
-                                                limits:(nullable JSBayResourceLimits *)limits
-                                                 error:(NSError *_Nullable *_Nullable)error;
+- (nullable instancetype)initSynchronousWithLimits:(nullable JSBayResourceLimits *)limits
+                                             error:(NSError *_Nullable *_Nullable)error;
+- (nullable instancetype)initSynchronousWithError:(NSError *_Nullable *_Nullable)error;
 - (BOOL)close:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayValue *)evaluate:(NSString *)source
                          filename:(NSString *)filename
@@ -405,12 +405,12 @@ typedef void (^JSBayBytesDeallocator)(void *_Nullable bytes, NSUInteger length);
 - (BOOL)beginShutdownWithGraceMilliseconds:(uint64_t)milliseconds
                                      error:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayShutdownStatus *)shutdownStatus;
-/// Cancels only the generation created by this object.
+/// Cancels work for this engine handle.
 - (BOOL)cancel;
 - (BOOL)setResourceLimits:(JSBayResourceLimits *)limits error:(NSError *_Nullable *_Nullable)error;
 - (nullable JSBayResourceUsage *)resourceUsage:(NSError *_Nullable *_Nullable)error;
 + (nullable JSBayResourceGlobalUsage *)globalResourceUsage:(NSError *_Nullable *_Nullable)error;
-/// Live non-teardown-pending instance ids (arbitrary order). Any thread.
+/// Live non-teardown-pending opaque engine handles (arbitrary order). Any thread.
 + (NSArray<NSNumber *> *)listEngines;
 /// Any-thread snapshot by id; nil if missing or teardown-pending.
 + (nullable JSBayInstanceSnapshot *)snapshotForIdentifier:(uint64_t)identifier;
