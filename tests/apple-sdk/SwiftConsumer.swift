@@ -113,14 +113,17 @@ struct SwiftConsumer {
     } catch let error as JsBayError {
       guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
     }
-    do {
-      _ = try Engine(allowMainRunLoopAttach: true)
-      fatalError("duplicate engine ID was accepted")
-    } catch let error as JsBayError {
-      guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
+    // Opaque handles allocate instance ids internally, so a second engine create must succeed.
+    let sibling = try Engine(allowMainRunLoopAttach: true)
+    defer { try? sibling.close() }
+    guard sibling.id != engine.id else {
+      fatalError("sibling engine reused the first opaque handle")
     }
-    guard try engine.evaluate("40+2", filename: "duplicate-id.js").number() == 42 else {
-      fatalError("duplicate create disturbed the original engine")
+    guard try sibling.evaluate("1+1", filename: "sibling-engine.js").number() == 2 else {
+      fatalError("sibling engine evaluate failed")
+    }
+    guard try engine.evaluate("40+2", filename: "original-engine.js").number() == 42 else {
+      fatalError("sibling create disturbed the original engine")
     }
     let sync = try engine.bindSync("swiftSync", timeoutMilliseconds: 1_000) { _, _, completion in
       DispatchQueue.global().async { try? completion.resolveString("42") }

@@ -10,9 +10,8 @@ struct DedicatedEngineThreadConsumer {
     precondition(!owner.isClosing && !owner.isClosed)
     let stateReturned = try owner.runOnOwner { _ in owner.lifecycleState }
     precondition(stateReturned == .running)
-    let ownerName = "jsbay-owner-81550"
     let threadName = try owner.runOnOwner { _ in Thread.current.name ?? "" }
-    precondition(threadName == ownerName)
+    precondition(threadName.hasPrefix("jsbay-owner"))
     let value = try owner.runOnOwner { engine in
       let value = try engine.evaluate("6 * 7", filename: "owner-consumer.js")
       defer { try? value.close() }
@@ -95,12 +94,9 @@ struct DedicatedEngineThreadConsumer {
         if case .success(let value) = result { queuedResult.set(value == 42) }
       })
 
-    do {
-      _ = try DedicatedEngineThread.start()
-      preconditionFailure("a duplicate engine ID must fail during owner initialization")
-    } catch let error as JsBayError {
-      precondition(error.statusCode == JsBayStatus.invalidArgument)
-    }
+    // Opaque handles allocate instance ids internally, so a second owner must start successfully.
+    let siblingOwner = try DedicatedEngineThread.start()
+    try siblingOwner.close()
 
     let closingReentrantValue = try owner.runOnOwner { _ in
       try owner.close()
