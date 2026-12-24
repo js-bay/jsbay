@@ -34,33 +34,34 @@ test "spike smoke: create/destroy engine cycle" {
 }
 
 test "spike smoke: foreign destroy joins after creator thread exits" {
-    const id = helpers.nextInstanceId();
     const Create = struct {
-        fn run(instance_id: i32, created: *bool) void {
-            created.* = c_api.jsbay_engine_create(instance_id, null, null);
+        fn run(out_handle: *u64, ok: *bool) void {
+            ok.* = c_api.jsbay_engine_create(null, out_handle) == 0;
         }
     };
+    var handle: u64 = 0;
     var created = false;
-    const creator = try std.Thread.spawn(.{}, Create.run, .{ id, &created });
+    const creator = try std.Thread.spawn(.{}, Create.run, .{ &handle, &created });
     creator.join();
-    try testing.expect(created);
-    c_api.jsbay_engine_destroy(id);
-    try testing.expect(engine.getContext(id) == null);
+    try testing.expect(created and handle != 0);
+    const internal = helpers.internalId(handle);
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_destroy(handle));
+    try testing.expect(engine.getContext(internal) == null);
 }
 
 test "spike smoke: repeated engine lifetimes on one worker" {
-    const id = helpers.nextInstanceId();
     const Cycles = struct {
-        fn run(instance_id: i32, completed: *usize) void {
+        fn run(completed: *usize) void {
             for (0..30) |_| {
-                if (!c_api.jsbay_engine_create(instance_id, null, null)) return;
-                c_api.jsbay_engine_destroy(instance_id);
+                var handle: u64 = 0;
+                if (c_api.jsbay_engine_create(null, &handle) != 0) return;
+                _ = c_api.jsbay_engine_destroy(handle);
                 completed.* += 1;
             }
         }
     };
     var completed: usize = 0;
-    const worker = try std.Thread.spawn(.{}, Cycles.run, .{ id, &completed });
+    const worker = try std.Thread.spawn(.{}, Cycles.run, .{&completed});
     worker.join();
     try testing.expectEqual(@as(usize, 30), completed);
 }
@@ -117,8 +118,7 @@ fn bindIncCounter(_: u64, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64,
 test "spike smoke: public bind finalize on teardown" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     g_bind_fin_count = 0;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "spikeBindFin";
@@ -133,15 +133,14 @@ test "spike smoke: public bind finalize on teardown" {
     ));
     if (function != 0) _ = c_api.jsbay_value_release(function);
     if (exception != 0) _ = c_api.jsbay_value_release(exception);
-    c_api.jsbay_engine_destroy(id);
+    _ = c_api.jsbay_engine_destroy(id);
     try testing.expect(g_bind_fin_count >= 1);
 }
 
 test "spike smoke: public bind callable returns 42" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "nh";
@@ -160,15 +159,14 @@ test "spike smoke: public bind callable returns 42" {
     defer if (exception != 0) {
         _ = c_api.jsbay_value_release(exception);
     };
-    try helpers.expectEvalEquals(id, "nh()", "42");
-    try helpers.expectEvalEquals(id, "typeof nh", "function");
+    try helpers.expectEvalEquals(helpers.internalId(id), "nh()", "42");
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof nh", "function");
 }
 
 test "spike smoke: public bind mutates userdata counter" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var counter: i32 = 0;
     var function: u64 = 0;
     var exception: u64 = 0;
@@ -188,9 +186,9 @@ test "spike smoke: public bind mutates userdata counter" {
     defer if (exception != 0) {
         _ = c_api.jsbay_value_release(exception);
     };
-    try helpers.expectEvalEquals(id, "typeof inc", "function");
-    try helpers.expectEvalEquals(id, "inc()", "1");
-    try helpers.expectEvalEquals(id, "inc()", "2");
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof inc", "function");
+    try helpers.expectEvalEquals(helpers.internalId(id), "inc()", "1");
+    try helpers.expectEvalEquals(helpers.internalId(id), "inc()", "2");
     try testing.expectEqual(@as(i32, 2), counter);
 }
 
@@ -229,23 +227,22 @@ test "spike smoke: Hermes/V8 create-time MaxHeapSize; setMemoryLimit still false
     }.run);
 }
 
-test "spike smoke: C ABI create_with_options MaxHeapSize; set_memory_limit false; interrupt follows backend" {
+test "spike smoke: C ABI create options MaxHeapSize; set_memory_limit rejected; interrupt follows backend" {
     if (comptime !(backend.isHermesBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend))) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    var opts = c_api.EngineCreateOptionsC{
-        .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-        .backend = .primary,
+    var opts = c_api.EngineOptionsC{
+        .struct_size = @sizeOf(c_api.EngineOptionsC),
         .log_handler = null,
         .log_user_data = null,
         .max_heap_size = 64 * 1024 * 1024,
     };
-    try testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));
-    defer engine.destroy(id);
-    try helpers.expectEvalEquals(id, "2+2", "4");
-    try testing.expect(!c_api.jsbay_engine_set_memory_limit(id, 1));
-    try testing.expectEqual(backend.isV8Backend(backend.active_backend), c_api.jsbay_engine_request_interrupt(id));
+    var id: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(&opts, &id));
+    defer _ = c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(helpers.internalId(id), "2+2", "4");
+    try testing.expect(c_api.jsbay_engine_set_memory_limit(id, 1) != 0);
+    try testing.expectEqual(backend.isV8Backend(backend.active_backend), c_api.jsbay_engine_request_interrupt(id) == 0);
     try testing.expectEqual(backend.isV8Backend(backend.active_backend), runtime_control.supportsMidScriptUserInterrupt());
     if (backend.isV8Backend(backend.active_backend)) {
-        try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
     }
 }

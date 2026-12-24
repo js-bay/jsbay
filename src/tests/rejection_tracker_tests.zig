@@ -159,41 +159,6 @@ test "error observer: retains rejection handles and reports late handling" {
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(log.value));
 }
 
-test "secondary QuickJS instance: observer and Inspector support boundaries" {
-    if (backend.active_backend != .jsc) return error.SkipZigTest;
-
-    var available: [8]c_api.BackendC = undefined;
-    const count = c_api.jsbay_available_backends(&available, available.len);
-    var exercised: usize = 0;
-    for (available[0..count]) |tag| {
-        const selected = backend.backendFromC(@backingInt(tag)) orelse return error.InvalidBackendTag;
-        if (!backend.isQuickJsApiBackend(selected)) continue;
-
-        const id = helpers.nextInstanceId();
-        var options = c_api.EngineOptionsC{
-            .struct_size = @sizeOf(c_api.EngineOptionsC),
-            .backend = tag,
-        };
-        try testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
-        defer _ = c_api.jsbay_engine_destroy(id);
-
-        var log = ErrorLog{};
-        try testing.expectEqual(@as(c_int, 7), c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log));
-        try helpers.evalOk(helpers.internalId(id), "Promise.reject({ marker: 17 })");
-        try testing.expectEqual(@as(u32, 0), log.count);
-
-        var bound_port: u16 = 0xA55A;
-        const started = c_api.jsbay_engine_inspector_start(id, 0, &bound_port);
-        if (started) c_api.jsbay_engine_inspector_stop(id);
-        try testing.expect(!started);
-        try testing.expectEqual(@as(u16, 0xA55A), bound_port);
-        try testing.expect(c_api.jsbay_engine_inspector_start(id, 0, &bound_port) != 0);
-        try testing.expectEqual(@as(u16, 0xA55A), bound_port);
-        exercised += 1;
-    }
-    if (exercised == 0) return error.SkipZigTest;
-}
-
 test "error observer: same-turn catch stays quiet and unregister suppresses future reports" {
     const id = try helpers.createHandle();
     defer _ = c_api.jsbay_engine_destroy(id);

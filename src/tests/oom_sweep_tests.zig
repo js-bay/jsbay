@@ -323,7 +323,7 @@ test "oom sweep: host APIs stay valid and the engine recovers at every memory he
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
         // JSC has no heap cap; the rejection itself is the contract (see runtime_control_tests).
         try testing.expect(!rc.setMemoryLimit(id, 1));
-        try testing.expect(!c_api.jsbay_engine_set_memory_limit(eng, 1));
+        try testing.expect(c_api.jsbay_engine_set_memory_limit(eng, 1) != 0);
         return;
     }
 

@@ -1226,7 +1226,7 @@ test "object ops: memory pressure yields only typed statuses and leaks no object
     defer f.deinit();
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
         // JSC exposes no heap cap, so allocation pressure cannot be injected.
-        try testing.expect(!c_api.jsbay_engine_set_memory_limit(f.id, 1));
+        try testing.expect(c_api.jsbay_engine_set_memory_limit(f.id, 1) != 0);
         return;
     }
     var sweep: Sweep = .{
