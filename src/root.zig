@@ -1,6 +1,6 @@
 //! JS Bay: Cross-engine JS runtime abstraction layer.
 //!
-//! Provides a unified API for embedding JavaScript engines (QuickJS / JSC) with an event loop, timers, and console support. Host apps build on top of this.
+//! Provides a unified API for embedding JavaScript engines (QuickJS, QuickJS-NG, JavaScriptCore, Escargot, Hermes, JSVM, and V8) with an event loop, timers, and console support. Host apps build on top of this.
 
 const backend_mod = @import("backend.zig");
 
@@ -62,11 +62,11 @@ pub const symbol = @import("value/symbol.zig");
 // Arbitrary-name host property trap.
 pub const host_object = @import("value/host_object.zig");
 // QuickJS-only embedding helpers used by consumers that host QuickJS directly.
-pub const quickjs_host = if (backend_mod.isQuickJsApiBackend(backend_mod.active_backend)) @import("backend/quickjs/host.zig") else struct {};
+pub const quickjs_host = if (backend_mod.active_traits.uses_quickjs_c_api) @import("backend/quickjs/host.zig") else struct {};
 /// Raw QuickJS C declarations for the selected QuickJS-family backend.
 ///
 /// This is intentionally unavailable on JSC builds: `qjs` is an empty type there, so attempting to use a QuickJS declaration fails at compile time.
-pub const qjs = if (backend_mod.isQuickJsApiBackend(backend_mod.active_backend))
+pub const qjs = if (backend_mod.active_traits.uses_quickjs_c_api)
     backend_mod.ActiveEngineModule.qjs
 else
     struct {};
@@ -81,7 +81,7 @@ pub const native_handle = switch (backend_mod.active_backend) {
 // Chrome DevTools Protocol inspector: start/stop an attach-ready debugger endpoint glued to the transport + console tap machinery.
 pub const inspector = @import("inspector/root.zig");
 // JSC-only: expose JavaScriptCore's built-in WebKit Inspector so Safari's Develop menu can attach with full breakpoint/stepping. Under QJS this is a struct{} placeholder — the parallel CDP inspector above handles QJS.
-pub const jsc_remote_inspector = if (backend_mod.active_backend == .jsc)
+pub const jsc_remote_inspector = if (backend_mod.active_traits.supports_jsc_remote_inspector)
     @import("backend/jsc/remote_inspector.zig")
 else
     struct {};

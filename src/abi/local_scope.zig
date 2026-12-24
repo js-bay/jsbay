@@ -3,6 +3,7 @@
 //! Primitive numbers, booleans, undefined, null, and <=6B UTF-8 strings travel inline as HyperValue values without touching any slot store or backend VM. Heap-backed JS values reside on stack-scoped LocalFrames indexed by non-wrapping 34-bit monotonic epoch tokens and O(1) direct 12-bit chunk indices up to 4094 slots; inline slots [0..127] avoid JSC JSValueProtect while >=128 stable 128-slot chunks maintain explicit VM protection until rewind or frame exit.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const engine_thread = @import("../runtime/owner_admission.zig");
@@ -37,6 +38,7 @@ const MAX_LOCAL_TOKEN: LocalToken = std.math.maxInt(LocalToken);
 var after_arg_resolved_hook_for_testing: ?*const fn (i32, usize) void = null;
 
 pub fn setAfterArgResolvedHookForTesting(hook: ?*const fn (i32, usize) void) void {
+    if (!builtin.is_test) return;
     after_arg_resolved_hook_for_testing = hook;
 }
 

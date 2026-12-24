@@ -51,6 +51,7 @@ var after_claim_context: ?*anyopaque = null;
 
 /// Run test interleavings after pinning metadata and before taking an instance lease.
 pub fn setAfterClaimHookForTesting(hook: ?*const fn (u64, ?*anyopaque) void, context: ?*anyopaque) void {
+    if (!builtin.is_test) return;
     if (builtin.is_test) {
         after_claim_hook = hook;
         after_claim_context = context;

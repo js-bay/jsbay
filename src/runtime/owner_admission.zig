@@ -145,6 +145,7 @@ const StateError = error{ InstanceNotFound, OutOfMemory };
 
 threadlocal var fail_next_state_allocation_for_testing = false;
 pub fn failNextStateAllocationForTesting() void {
+    if (!builtin.is_test) return;
     if (builtin.is_test) fail_next_state_allocation_for_testing = true;
 }
 
@@ -209,6 +210,7 @@ fn detach(instance_id: i32) ?*State {
 }
 
 pub fn setRefsDrainHookForTesting(instance_id: i32, hook: ?*const fn (?*anyopaque) void, data: ?*anyopaque) bool {
+    if (!builtin.is_test) return false;
     if (!builtin.is_test) return false;
     const state = retain(instance_id) orelse return false;
     defer release(state);

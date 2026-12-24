@@ -3,6 +3,7 @@
 //! Consumers should keep protocol semantics outside the engine, but common work like resolving a global function, creating JS argument values, invoking it, and draining pending jobs belongs here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const process_allocator = @import("process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
@@ -317,11 +318,13 @@ pub fn isRunningTaskForInstance(instance_id: i32) bool {
 }
 
 pub fn setPostCheckedHookForTesting(hook: ?*const fn (?*anyopaque) void, ctx: ?*anyopaque) void {
+    if (!builtin.is_test) return;
     post_checked_hook = hook;
     post_checked_hook_ctx = ctx;
 }
 
 pub fn failNextQueueAllocationForTesting() void {
+    if (!builtin.is_test) return;
     fail_next_queue_allocation_for_testing = true;
 }
 
