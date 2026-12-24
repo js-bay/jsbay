@@ -593,7 +593,7 @@ pub fn runOneTask(instance_id: i32, completion: *?TaskCompletion) bool {
 
 /// Run only Inspector control tasks while the debugger has paused an ordinary JavaScript execution. This deliberately does not touch TSFN work, timers, application dispatch, or the backend microtask queue. Non-control tasks remain in their original queue order for the next normal owner turn.
 pub fn drainPausedDebuggerControl(instance_id: i32) usize {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const eval_lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, eval_lease);
     if (!eval_lease.allowed) return 0;
@@ -700,7 +700,7 @@ pub fn emitGlobal(
 ///
 /// Returns the total number of async calls dispatched. Idempotent and safe to call when there is nothing pending.
 pub fn tickInstance(instance_id: i32) usize {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const eval_lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, eval_lease);
     if (!eval_lease.allowed) return 0;

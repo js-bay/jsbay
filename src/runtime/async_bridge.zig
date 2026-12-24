@@ -7,7 +7,7 @@ const io = @import("../platform/io.zig");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const dispatch = @import("dispatch.zig");
-const engine_thread = @import("engine_thread.zig");
+const engine_thread = @import("owner_admission.zig");
 const instance_map = @import("instance_map.zig");
 const runtime_control = @import("runtime_control.zig");
 
@@ -48,7 +48,7 @@ pub fn awaitPromise(
     opts: AwaitOptions,
 ) AwaitError!ActiveEngine.Value {
     if (@import("js_scheduler.zig").isSynchronouslyWaiting(instance_id)) return error.SyncNativeWait;
-    const lease = @import("engine_thread.zig").beginEval(instance_id);
+    const lease = @import("owner_admission.zig").beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return error.InstanceGone;
     if (abortReason(instance_id, lease)) |err| return err;

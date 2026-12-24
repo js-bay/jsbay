@@ -4,7 +4,7 @@ const testing = std.testing;
 const backend = @import("../backend.zig");
 const helpers = @import("test_helpers.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const c_api = @import("../c_api.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
 

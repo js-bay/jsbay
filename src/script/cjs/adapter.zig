@@ -133,7 +133,7 @@ pub fn install(instance_id: i32, loader: *const types.ModuleLoader) bool {
 ///
 /// Returned `result` is JSON-stringified (objects) or toString'd (primitives), matching `engine.evalScript`'s contract. `err` is populated on exception.
 pub fn evalAsCjs(instance_id: i32, source: []const u8, filename: []const u8) types.EvalResult {
-    const lease = @import("../../runtime/engine_thread.zig").beginEval(instance_id);
+    const lease = @import("../../runtime/owner_admission.zig").beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return .{ .err = "Engine is unavailable", .err_is_heap = false };
     var execution = @import("../../runtime/js_scheduler.zig").beginExecution(instance_id) orelse
@@ -288,7 +288,7 @@ pub fn compileCommonJS(instance_id: i32, source: []const u8, filename: []const u
 ///
 /// Returns an `EvalResult`-shaped struct. On any inability to decode or invoke, `err` is populated (and `err_is_heap` set when heap-allocated).
 pub fn runCommonJS(instance_id: i32, bytes: []const u8, filename: []const u8) CjsCacheResult {
-    const lease = @import("../../runtime/engine_thread.zig").beginEval(instance_id);
+    const lease = @import("../../runtime/owner_admission.zig").beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return .{ .err = "Engine is unavailable", .err_is_heap = false };
     var execution = @import("../../runtime/js_scheduler.zig").beginExecution(instance_id) orelse

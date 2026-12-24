@@ -6,7 +6,7 @@ const c_api = @import("../c_api.zig");
 const backend = @import("../backend.zig");
 const helpers = @import("test_helpers.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const engine_thread_mod = @import("../runtime/engine_thread.zig");
+const engine_thread_mod = @import("../runtime/owner_admission.zig");
 const build_options = @import("build_options");
 
 fn noopTurn(_: u64, _: ?*anyopaque) callconv(.c) c_int {

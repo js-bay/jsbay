@@ -285,7 +285,7 @@ pub inline fn ownerThreadId(instance_id: i32) ?u64 {
 /// Public Value operations use this to enforce the owner-thread contract.
 pub inline fn isOwner(instance_id: i32) bool {
     const tid = ownerThreadId(instance_id) orelse return false;
-    return tid == @import("../runtime/engine_thread.zig").currentThreadIdFast();
+    return tid == @import("../runtime/owner_admission.zig").currentThreadIdFast();
 }
 
 /// True while noteCreated has recorded an owner and dropInstance has not yet cleared it.

@@ -43,7 +43,7 @@ pub fn hermesDrainAsyncTimeout(instance_id: i32) void {
 
 pub fn softRearmHermesStopAfterHost(instance_id: i32) void {
     if (comptime !backend.isHermesBackend(backend.active_backend)) return;
-    const et = @import("engine_thread.zig");
+    const et = @import("owner_admission.zig");
     rearmOneHermesStop(instance_id);
     et.forEachEvalActiveOnCurrentThread(rearmOneHermesStop);
 }

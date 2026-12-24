@@ -6,7 +6,7 @@ const engine = @import("../engine.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const submission = @import("../runtime/submission.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
 const host_value = @import("../abi/host_value.zig");
 

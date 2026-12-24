@@ -91,7 +91,7 @@ test "typed bytecode: compile and run preserve live values and throw values" {
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
     const ctx = engine.getContext(id) orelse return error.MissingContext;
-    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
+    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
     const entered_js = if (comptime backend.isQuickJsApiBackend(backend.active_backend))

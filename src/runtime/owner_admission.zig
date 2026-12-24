@@ -1,37 +1,10 @@
-//! Owner-thread admission, evaluation leases, loop scopes, buffer borrow guards, and teardown gating for engine instances.
-
+//! Owner-thread eval admission, reentrant lease tracking, loop scopes, and teardown coordination.
 const std = @import("std");
 const builtin = @import("builtin");
-
-threadlocal var tl_borrow_top: ?*BufferBorrowGuard = null;
-
-pub const BufferBorrowGuard = struct {
-    instance_id: i32,
-    prev: ?*BufferBorrowGuard = null,
-
-    pub fn enter(self: *BufferBorrowGuard) void {
-        self.prev = tl_borrow_top;
-        tl_borrow_top = self;
-    }
-
-    pub fn exit(self: *BufferBorrowGuard) void {
-        tl_borrow_top = self.prev;
-    }
-};
-
-pub inline fn isBufferBorrowActive(instance_id: i32) bool {
-    const top = tl_borrow_top orelse return false;
-    return isBufferBorrowActiveSlow(top, instance_id);
-}
-
-noinline fn isBufferBorrowActiveSlow(top: *BufferBorrowGuard, instance_id: i32) bool {
-    var cur: ?*BufferBorrowGuard = top;
-    while (cur) |node| : (cur = node.prev) {
-        if (node.instance_id == instance_id) return true;
-    }
-    return false;
-}
-
+const buffer_borrow = @import("buffer_borrow.zig");
+const deferred_drain_mod = @import("deferred_drain.zig");
+pub const BufferBorrowGuard = buffer_borrow.BufferBorrowGuard;
+pub const isBufferBorrowActive = buffer_borrow.isBufferBorrowActive;
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const debugger_mod = @import("../inspector/debugger.zig");
@@ -651,42 +624,12 @@ pub fn beginExclusiveTeardown(instance_id: i32) EvalLease {
 }
 
 /// `weakcb` installs this so `processPendingJobs` can run deferred finalizers without a container-level import cycle.
-var deferred_drain_mu: sync.Mutex = .{};
-var deferred_drain: ?*const fn (instance_id: i32, generation: u64) void = null;
-var deferred_pending_count = std.atomic.Value(usize).init(0);
-
-pub fn setDeferredDrain(f: *const fn (instance_id: i32, generation: u64) void) void {
-    deferred_drain_mu.lock();
-    defer deferred_drain_mu.unlock();
-    deferred_drain = f;
-}
-
-pub fn noteDeferredQueued() void {
-    _ = deferred_pending_count.fetchAdd(1, .release);
-}
-
-pub fn noteDeferredConsumed() void {
-    _ = deferred_pending_count.fetchSub(1, .release);
-}
-
-pub fn hasPendingDeferredDrain() bool {
-    return deferred_pending_count.load(.acquire) != 0;
-}
-
-pub fn runDeferredDrain(instance_id: i32) void {
-    if (!hasPendingDeferredDrain()) return;
-    const generation = instance_map.generationOf(instance_id) orelse return;
-    runDeferredDrainGeneration(instance_id, generation);
-}
-
-pub fn runDeferredDrainGeneration(instance_id: i32, generation: u64) void {
-    if (!hasPendingDeferredDrain()) return;
-    deferred_drain_mu.lock();
-    const f = deferred_drain;
-    deferred_drain_mu.unlock();
-    if (f) |cb| cb(instance_id, generation);
-}
-
+pub const setDeferredDrain = deferred_drain_mod.setDeferredDrain;
+pub const noteDeferredQueued = deferred_drain_mod.noteDeferredQueued;
+pub const noteDeferredConsumed = deferred_drain_mod.noteDeferredConsumed;
+pub const hasPendingDeferredDrain = deferred_drain_mod.hasPendingDeferredDrain;
+pub const runDeferredDrain = deferred_drain_mod.runDeferredDrain;
+pub const runDeferredDrainGeneration = deferred_drain_mod.runDeferredDrainGeneration;
 pub fn freeRuntimeArmedForGeneration(instance_id: i32, generation: u64) void {
     const previous = teardown_gate.enterGenerationDestroy(instance_id, generation);
     defer teardown_gate.leaveGenerationDestroy(previous);

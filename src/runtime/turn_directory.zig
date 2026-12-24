@@ -6,7 +6,7 @@ const std = @import("std");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const instance_map = @import("instance_map.zig");
-const engine_thread = @import("engine_thread.zig");
+const engine_thread = @import("owner_admission.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 

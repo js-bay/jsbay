@@ -7,7 +7,7 @@ const io = @import("../platform/io.zig");
 const testing = std.testing;
 
 const engine = @import("../engine.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const inspector = @import("../inspector/root.zig");

@@ -159,7 +159,7 @@ fn releaseRef(entry: *HandleEntry) void {
 /// Returns null if the instance is not live, the value is not callable, or allocation fails.
 pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
     // Retain the context for the entire pin operation. Destruction waits for this lease before freeing JS values, including if a foreign thread starts teardown immediately after we entered.
-    const lease = @import("engine_thread.zig").beginEval(instance_id);
+    const lease = @import("owner_admission.zig").beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return null;
     const ctx = engine.getContext(instance_id) orelse return null;
@@ -310,7 +310,7 @@ pub fn hasPending(instance_id: i32) bool {
 
 /// Run the oldest payload for this instance across all live handles. The caller owns the microtask checkpoint.
 pub fn runOne(instance_id: i32) bool {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed or engine_thread.deferredDestroyRequested(lease)) return false;
@@ -374,7 +374,7 @@ pub fn runOne(instance_id: i32) bool {
 
 pub fn drainPending(instance_id: i32) usize {
     // The Driver may reach this path outside engine.evalScript. Keep the context admitted across callback and microtask execution.
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return 0;

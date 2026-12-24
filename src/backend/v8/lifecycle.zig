@@ -55,7 +55,7 @@ pub fn processPendingJobs(ctx: Context) void {
         @bitCast(@as(u32, @truncate(@intFromPtr(p))))
     else
         @import("../../runtime/instance_map.zig").findByContextAddr(@intFromPtr(ctx.?)) orelse return;
-    @import("../../runtime/engine_thread.zig").runDeferredDrain(instance_id);
+    @import("../../runtime/owner_admission.zig").runDeferredDrain(instance_id);
 }
 
 fn toEvalResult(raw: c_api.EvalResultC, discard_result: bool) types.EvalResult {

@@ -1,4 +1,4 @@
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const host_wake = @import("js_event_loop").host_wake;
 const instance_map = @import("../runtime/instance_map.zig");
 const engine_handle = @import("engine_handle.zig");

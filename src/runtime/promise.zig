@@ -29,7 +29,7 @@
 const std = @import("std");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("engine_thread.zig");
+const engine_thread = @import("owner_admission.zig");
 const instance_map = @import("instance_map.zig");
 const reference = @import("../value/reference.zig");
 

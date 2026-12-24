@@ -372,7 +372,7 @@ pub fn cancelAll(instance: *instance_map.EngineInstance) void {
     }
 }
 pub fn fireDue(instance_id: i32, now_ms: u64) void {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, lease);
     if (!lease.allowed or engine_thread.deferredDestroyRequested(lease)) return;
@@ -386,7 +386,7 @@ pub fn fireDue(instance_id: i32, now_ms: u64) void {
 
 /// Run one ready timer callback. The caller owns the microtask checkpoint.
 pub fn fireOneDue(instance_id: i32, now_ms: u64) bool {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, lease);
     if (!lease.allowed or engine_thread.deferredDestroyRequested(lease)) return false;

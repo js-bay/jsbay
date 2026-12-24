@@ -44,7 +44,7 @@ pub fn compile(
     if (instance_map.isTeardownPending(instance_id)) {
         return .{ .err = "Engine is tearing down", .err_is_heap = false };
     }
-    const engine_thread = @import("../runtime/engine_thread.zig");
+    const engine_thread = @import("../runtime/owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) {
@@ -121,7 +121,7 @@ pub fn runBytecode(instance_id: i32, bytes: []const u8) types.EvalResult {
     if (instance_map.isTeardownPending(instance_id)) {
         return .{ .result = null, .err = "Engine is tearing down", .err_is_heap = false };
     }
-    const engine_thread = @import("../runtime/engine_thread.zig");
+    const engine_thread = @import("../runtime/owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) {

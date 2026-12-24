@@ -297,7 +297,7 @@ test "typed eval: keeps live functions and raw exceptions" {
     const id = @import("../tests/test_helpers.zig").nextInstanceId();
     try std.testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
+    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try std.testing.expect(lease.allowed);
     const ctx = engine.getContext(id).?;
@@ -322,7 +322,7 @@ test "typed eval: cache preserves live exports and never repeats side effects" {
     const id = @import("../tests/test_helpers.zig").nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
+    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
     const ctx = engine.getContext(id).?;
@@ -388,7 +388,7 @@ test "typed eval: exact dot and dotdot versions do not publish a cache artifact"
     const id = @import("../tests/test_helpers.zig").nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
+    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
     const ctx = engine.getContext(id).?;

@@ -5,7 +5,7 @@ const js_event_loop = @import("js_event_loop");
 
 const ActiveEngine = backend.ActiveEngine;
 
-const engine_thread = @import("engine_thread.zig");
+const engine_thread = @import("owner_admission.zig");
 const execution_cpu = @import("execution_cpu.zig");
 
 /// Admission for stable host helpers that accept either an engine-owned or a standalone context. Engine-owned contexts keep their runtime alive until all retained values and scheduler scopes have been released.
