@@ -3,34 +3,34 @@
 //! The public typed C ABI uses length-delimited UTF-8 and owned Value handles.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const engine = @import("engine.zig");
-const types = @import("types.zig");
-const value_mod = @import("value/root.zig");
-const backend = @import("backend.zig");
+pub const builtin = @import("builtin");
+pub const engine = @import("engine.zig");
+pub const types = @import("types.zig");
+pub const value_mod = @import("value/root.zig");
+pub const backend = @import("backend.zig");
 const cache_mod = @import("script/cache.zig");
-const runtime_control = @import("runtime/runtime_control.zig");
-const engine_thread = @import("runtime/owner_admission.zig");
+pub const runtime_control = @import("runtime/runtime_control.zig");
+pub const engine_thread = @import("runtime/owner_admission.zig");
 const inspector_mod = @import("inspector/root.zig");
-const api_value = @import("abi/api_value.zig");
-const typed_eval = @import("script/typed_eval.zig");
-const api_backend = @import("abi/api_backend.zig");
-const api_bind = @import("abi/api_bind.zig");
-const typed_bytecode = @import("script/typed_bytecode.zig");
-const native_sync = @import("js_event_loop").native_sync;
-const host_wake = @import("js_event_loop").host_wake;
-const submission = @import("runtime/submission.zig");
-const instance_registry = @import("runtime/instance_map.zig");
-const api_async = @import("abi/api_async.zig");
+pub const api_value = @import("abi/api_value.zig");
+pub const typed_eval = @import("script/typed_eval.zig");
+pub const api_backend = @import("abi/api_backend.zig");
+pub const api_bind = @import("abi/api_bind.zig");
+pub const typed_bytecode = @import("script/typed_bytecode.zig");
+pub const native_sync = @import("js_event_loop").native_sync;
+pub const host_wake = @import("js_event_loop").host_wake;
+pub const submission = @import("runtime/submission.zig");
+pub const instance_registry = @import("runtime/instance_map.zig");
+pub const api_async = @import("abi/api_async.zig");
 const value_buffers = @import("value/buffers.zig");
-const interrupt_control = @import("abi/interrupt_control.zig");
-const generation_scope = @import("abi/generation_scope.zig");
-const engine_handle = @import("abi/engine_handle.zig");
+pub const interrupt_control = @import("abi/interrupt_control.zig");
+pub const generation_scope = @import("abi/generation_scope.zig");
+pub const engine_handle = @import("abi/engine_handle.zig");
 pub const property_keys = @import("abi/property_keys.zig");
-const local_scope = @import("abi/local_scope.zig");
+pub const local_scope = @import("abi/local_scope.zig");
 pub const fused_calls = @import("abi/fused_calls.zig");
 
-const ActiveEngine = backend.ActiveEngine;
+pub const ActiveEngine = backend.ActiveEngine;
 
 var destroy_admission_hook_for_testing: ?*const fn (i32, ?*anyopaque) void = null;
 var destroy_admission_hook_context_for_testing: ?*anyopaque = null;
@@ -251,7 +251,7 @@ pub const test_only = if (builtin.is_test) struct {
 // QuickJS measures this budget against the native stack pointer, so it must stay below common host thread stack sizes.
 const C_API_ENGINE_MAX_STACK_SIZE: usize = 1 * 1024 * 1024;
 
-const resource_limits = @import("runtime/resource_limits.zig");
+pub const resource_limits = @import("runtime/resource_limits.zig");
 
 pub const ResourceLimitsC = extern struct {
     struct_size: u32,
@@ -331,7 +331,7 @@ pub const InstanceSnapshotC = extern struct {
     max_pending_bytes: usize,
 };
 
-fn limitsFromC(limits: ?*const ResourceLimitsC) ?resource_limits.Limits {
+pub fn limitsFromC(limits: ?*const ResourceLimitsC) ?resource_limits.Limits {
     const l = limits orelse return resource_limits.Limits{};
     if (l.struct_size < @sizeOf(ResourceLimitsC)) return null;
     return .{
@@ -534,507 +534,46 @@ pub const LoopTask = *const fn (?*anyopaque) callconv(.c) void;
 pub const LoopSchedule = *const fn (?*anyopaque, u64, LoopTask, ?*anyopaque) callconv(.c) bool;
 pub const LoopCancel = *const fn (?*anyopaque) callconv(.c) void;
 
-pub export fn jsbay_engine_attach_loop(engine_raw: u64, schedule: ?LoopSchedule, cancel: ?LoopCancel, user_data: ?*anyopaque) c_int {
-    if (schedule == null or cancel == null) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (engine.getContext(id) == null or instance_registry.isTeardownPending(id)) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    engine.attachLoop(id, .{ .context = user_data, .schedule = schedule.?, .cancel = cancel.? }) catch |err| {
-        if (err == error.ScheduleFailed) {
-            @import("runtime/engine_events.zig").fireLoopFailed(id);
-            return API_LOOP_FAILED;
-        }
-        return API_INVALID_ARGUMENT;
-    };
-    return API_OK;
+const c_api_loop = @import("c_api_loop.zig");
+pub const jsbay_engine_request_interrupt = c_api_loop.jsbay_engine_request_interrupt;
+pub const MemoryUsageC = c_api_loop.MemoryUsageC;
+pub const engine_events = c_api_loop.engine_events;
+pub const testSetWakeHandler = c_api_loop.testSetWakeHandler;
+pub const jsbay_engine_attach_loop = c_api_loop.jsbay_engine_attach_loop;
+pub const jsbay_engine_detach_loop = c_api_loop.jsbay_engine_detach_loop;
+pub const jsbay_engine_loop_status = c_api_loop.jsbay_engine_loop_status;
+pub const jsbay_engine_run_loop = c_api_loop.jsbay_engine_run_loop;
+pub const jsbay_engine_stop_loop = c_api_loop.jsbay_engine_stop_loop;
+pub const jsbay_engine_suspend = c_api_loop.jsbay_engine_suspend;
+pub const jsbay_engine_resume = c_api_loop.jsbay_engine_resume;
+pub const jsbay_engine_is_suspended = c_api_loop.jsbay_engine_is_suspended;
+pub const jsbay_engine_cancel = c_api_loop.jsbay_engine_cancel;
+pub const jsbay_engine_clear_interrupt = c_api_loop.jsbay_engine_clear_interrupt;
+pub const jsbay_engine_set_execution_time_limit = c_api_loop.jsbay_engine_set_execution_time_limit;
+pub const jsbay_engine_set_execution_budget = c_api_loop.jsbay_engine_set_execution_budget;
+pub const jsbay_engine_begin_shutdown = c_api_loop.jsbay_engine_begin_shutdown;
+pub const jsbay_engine_shutdown_status = c_api_loop.jsbay_engine_shutdown_status;
+pub const jsbay_engine_post_script = c_api_loop.jsbay_engine_post_script;
+pub const jsbay_engine_post_fence = c_api_loop.jsbay_engine_post_fence;
+pub const jsbay_engine_set_memory_limit = c_api_loop.jsbay_engine_set_memory_limit;
+pub const jsbay_engine_set_resource_limits = c_api_loop.jsbay_engine_set_resource_limits;
+pub const jsbay_engine_get_resource_usage = c_api_loop.jsbay_engine_get_resource_usage;
+pub const jsbay_resource_global_usage = c_api_loop.jsbay_resource_global_usage;
+pub const jsbay_engine_set_admission_class = c_api_loop.jsbay_engine_set_admission_class;
+pub const jsbay_engine_get_admission_class = c_api_loop.jsbay_engine_get_admission_class;
+pub const jsbay_engine_list = c_api_loop.jsbay_engine_list;
+pub const jsbay_engine_snapshot = c_api_loop.jsbay_engine_snapshot;
+pub const jsbay_engine_is_destroyed = c_api_loop.jsbay_engine_is_destroyed;
+pub const jsbay_engine_get_memory_usage = c_api_loop.jsbay_engine_get_memory_usage;
+pub const jsbay_engine_run_gc = c_api_loop.jsbay_engine_run_gc;
+pub const jsbay_engine_post_gc = c_api_loop.jsbay_engine_post_gc;
+pub const jsbay_engine_set_event_handler = c_api_loop.jsbay_engine_set_event_handler;
+pub const jsbay_engine_set_error_observer = c_api_loop.jsbay_engine_set_error_observer;
+comptime {
+    _ = c_api_loop;
 }
 
-pub export fn jsbay_engine_detach_loop(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (engine.getContext(id) == null) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    engine.detachLoop(id);
-    return API_OK;
-}
-
-pub export fn jsbay_engine_loop_status(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    // LOOP_FAILED events are emitted from attach/run failure paths to avoid per-poll spam.
-    return if (inst.loop.lastError() != null) API_LOOP_FAILED else API_OK;
-}
-
-pub export fn jsbay_engine_run_loop(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (engine.getContext(id) == null or instance_registry.isTeardownPending(id)) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    if (inst.loop.lastError() != null) return API_LOOP_FAILED;
-    if (inst.loop.isAttached()) return API_INVALID_ARGUMENT;
-    engine.runEventLoopChecked(id) catch |err| {
-        if (err == error.ScheduleFailed) {
-            @import("runtime/engine_events.zig").fireLoopFailed(id);
-            return API_LOOP_FAILED;
-        }
-        return API_INVALID_ARGUMENT;
-    };
-    return API_OK;
-}
-
-pub export fn jsbay_engine_stop_loop(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    // Control-plane lease: refuse teardown_pending and keep Driver alive until this returns.
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    lease.ptrs.loop.requestStop();
-    return API_OK;
-}
-
-/// Thread-safe keep-alive pause. Soft-cancels a pending platform schedule (Host.cancel must remain reusable) without detaching or clearing timers/tasks/VM state.
-pub export fn jsbay_engine_suspend(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    lease.ptrs.loop.suspendScheduling();
-    return API_OK;
-}
-
-/// Thread-safe resume after `jsbay_engine_suspend`. Re-schedules attached work for monotonic catch-up; does not recreate the engine.
-pub export fn jsbay_engine_resume(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    lease.ptrs.loop.resumeScheduling();
-    return API_OK;
-}
-
-/// Thread-safe. Writes suspension state to *out_suspended.
-pub export fn jsbay_engine_is_suspended(engine_raw: u64, out_suspended: ?*bool) c_int {
-    const slot = out_suspended orelse return API_INVALID_ARGUMENT;
-    slot.* = false;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    slot.* = lease.ptrs.loop.isSuspended();
-    return API_OK;
-}
-
-fn testSetWakeHandler(instance_id: c_int, handler: ?host_wake.Handler, user_data: ?*anyopaque) c_int {
-    if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id);
-    if (instance_registry.isTeardownPending(id) or engine.getContext(id) == null) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    host_wake.set(id, handler, user_data) catch return API_OUT_OF_MEMORY;
-    return API_OK;
-}
-
-pub const jsbay_engine_request_interrupt = interrupt_control.jsbay_engine_request_interrupt;
-
-pub export fn jsbay_engine_cancel(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const lease = instance_registry.beginControlPlane(id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const accepted = runtime_control.requestShutdownCancel(id);
-    if (!accepted) return API_INSTANCE_NOT_FOUND;
-    native_sync.cancelForInstance(id);
-    api_async.cancelGeneration(types.InstanceId.fromInt(id), decoded.generation);
-    return API_OK;
-}
-
-/// Clear a previously requested interrupt before evaluating more JavaScript.
-pub export fn jsbay_engine_clear_interrupt(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    return if (runtime_control.clearInterrupt(id)) API_OK else API_INSTANCE_NOT_FOUND;
-}
-
-/// Arm a relative execution limit without blocking the caller. Zero disables the limit.
-pub export fn jsbay_engine_set_execution_time_limit(engine_raw: u64, millis: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const accepted = runtime_control.setExecutionTimeLimit(id, millis);
-    if (!accepted) {
-        const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-        return if (inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
-    }
-    if (runtime_control.executionDeadlineMillis(id)) |deadline| {
-        native_sync.tightenDeadlinesForInstance(id, deadline);
-    }
-    return API_OK;
-}
-
-pub export fn jsbay_engine_set_execution_budget(engine_raw: u64, millis: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (!runtime_control.setExecutionBudget(id, millis)) {
-        const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-        return if (inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
-    }
-    return API_OK;
-}
-
-/// Thread-safe shutdown deadline. A successful begin also tightens native synchronous waits that were already in progress.
-pub export fn jsbay_engine_begin_shutdown(engine_raw: u64, millis: u64) c_int {
-    if (millis == 0) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const lease = instance_registry.beginControlPlane(id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const accepted = runtime_control.beginShutdown(id, millis);
-    if (!accepted) return API_INVALID_ARGUMENT;
-    if (runtime_control.effectiveExecutionDeadlineMillis(id)) |deadline| {
-        native_sync.tightenDeadlinesForInstance(id, deadline);
-    }
-    return API_OK;
-}
-
-/// Thread-safe shutdown status query.
-pub export fn jsbay_engine_shutdown_status(engine_raw: u64, out: ?*ShutdownStatusC) c_int {
-    const destination = out orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const lease = instance_registry.beginControlPlane(id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const status = runtime_control.shutdownStatus(id) orelse return API_INSTANCE_NOT_FOUND;
-    destination.* = .{ .phase = @backingInt(status.phase), .remaining_ms = status.remaining_ms };
-    return API_OK;
-}
-
-fn acceptsPublicSubmission(instance_id: i32, generation: u64) bool {
-    return instance_registry.withInstanceReturn(instance_id, struct {
-        expected_generation: u64,
-
-        pub fn call(self: @This(), inst: *instance_registry.EngineInstance) ?bool {
-            return inst.generation == self.expected_generation and
-                !inst.teardown_pending and
-                !inst.task_admission_closed;
-        }
-    }{ .expected_generation = generation }) orelse false;
-}
-
-pub export fn jsbay_engine_post_script(engine_raw: u64, source_arg: Utf8, filename_arg: Utf8, callback: ?submission.Callback, user_data: ?*anyopaque) c_int {
-    const source = checkedUtf8(source_arg) orelse return API_INVALID_ARGUMENT;
-    const filename = checkedUtf8(filename_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    if (!acceptsPublicSubmission(decoded.id, decoded.generation)) return API_INSTANCE_NOT_FOUND;
-    return if (submission.postScript(decoded.id, decoded.generation, source, filename, callback, user_data)) API_OK else API_OUT_OF_MEMORY;
-}
-
-pub export fn jsbay_engine_post_fence(engine_raw: u64, seal_shutdown: bool, callback: ?submission.Callback, user_data: ?*anyopaque) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    if (!acceptsPublicSubmission(decoded.id, decoded.generation)) return API_INSTANCE_NOT_FOUND;
-    return if (submission.postFence(decoded.id, decoded.generation, seal_shutdown, callback, user_data)) API_OK else API_OUT_OF_MEMORY;
-}
-
-/// Cap the runtime's heap at `bytes` (0 = unlimited). QuickJS enforces it via JS_SetMemoryLimit. Backends without a heap-cap API return JSBAY_UNSUPPORTED.
-pub export fn jsbay_engine_set_memory_limit(engine_raw: u64, bytes: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    return if (runtime_control.setMemoryLimit(id, bytes)) API_OK else API_UNSUPPORTED;
-}
-
-pub export fn jsbay_engine_set_resource_limits(engine_raw: u64, limits: ?*const ResourceLimitsC) c_int {
-    // limitsFromC(null) yields defaults; set requires an explicit struct.
-    if (limits == null) return API_INVALID_ARGUMENT;
-    const parsed = limitsFromC(limits) orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    inst.resources.setLimits(parsed);
-    return API_OK;
-}
-
-pub export fn jsbay_engine_get_resource_usage(engine_raw: u64, out: ?*ResourceUsageC) c_int {
-    const slot = out orelse return API_INVALID_ARGUMENT;
-    if (slot.struct_size < @sizeOf(ResourceUsageC)) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const snap = inst.resources.usage();
-    slot.* = .{
-        .struct_size = @sizeOf(ResourceUsageC),
-        .timers = snap.counts[@backingInt(resource_limits.Kind.timer)],
-        .tsfn_handles = snap.counts[@backingInt(resource_limits.Kind.tsfn_handle)],
-        .pending_calls = snap.counts[@backingInt(resource_limits.Kind.tsfn_call)],
-        .native_tasks = snap.counts[@backingInt(resource_limits.Kind.native_task)],
-        .script_tasks = snap.counts[@backingInt(resource_limits.Kind.script_task)],
-        .pending_bytes = snap.bytes,
-        .max_timers = snap.limits.max_timers,
-        .max_tsfn_handles = snap.limits.max_tsfn_handles,
-        .max_pending_calls = snap.limits.max_pending_calls,
-        .max_pending_bytes = snap.limits.max_pending_bytes,
-        .max_pending_tasks = snap.limits.max_pending_tasks,
-    };
-    return API_OK;
-}
-
-pub export fn jsbay_resource_global_usage(out: ?*ResourceGlobalUsageC) c_int {
-    const slot = out orelse return API_INVALID_ARGUMENT;
-    if (slot.struct_size < resource_global_usage_legacy_size) return API_INVALID_ARGUMENT;
-    const snap = resource_limits.globalUsage();
-    const want_headroom = slot.struct_size >= @sizeOf(ResourceGlobalUsageC);
-    const written_size: u32 = if (want_headroom) @sizeOf(ResourceGlobalUsageC) else @intCast(resource_global_usage_legacy_size);
-    // Fill legacy fields first (always).
-    slot.timers = snap.counts[@backingInt(resource_limits.Kind.timer)];
-    slot.tsfn_handles = snap.counts[@backingInt(resource_limits.Kind.tsfn_handle)];
-    slot.pending_calls = snap.counts[@backingInt(resource_limits.Kind.tsfn_call)];
-    slot.native_tasks = snap.counts[@backingInt(resource_limits.Kind.native_task)];
-    slot.script_tasks = snap.counts[@backingInt(resource_limits.Kind.script_task)];
-    slot.pending_bytes = snap.bytes;
-    slot.max_timers = snap.caps[@backingInt(resource_limits.Kind.timer)];
-    slot.max_tsfn_handles = snap.caps[@backingInt(resource_limits.Kind.tsfn_handle)];
-    slot.max_pending_calls = snap.caps[@backingInt(resource_limits.Kind.tsfn_call)];
-    slot.max_native_tasks = snap.caps[@backingInt(resource_limits.Kind.native_task)];
-    slot.max_script_tasks = snap.caps[@backingInt(resource_limits.Kind.script_task)];
-    slot.max_pending_bytes = snap.byte_cap;
-    if (want_headroom) {
-        slot.fg_headroom_timers = snap.fg_headrooms[@backingInt(resource_limits.Kind.timer)];
-        slot.fg_headroom_tsfn_handles = snap.fg_headrooms[@backingInt(resource_limits.Kind.tsfn_handle)];
-        slot.fg_headroom_pending_calls = snap.fg_headrooms[@backingInt(resource_limits.Kind.tsfn_call)];
-        slot.fg_headroom_native_tasks = snap.fg_headrooms[@backingInt(resource_limits.Kind.native_task)];
-        slot.fg_headroom_script_tasks = snap.fg_headrooms[@backingInt(resource_limits.Kind.script_task)];
-        slot.fg_headroom_pending_bytes = snap.fg_byte_headroom;
-        slot.bg_effective_max_timers = snap.bg_effective_caps[@backingInt(resource_limits.Kind.timer)];
-        slot.bg_effective_max_tsfn_handles = snap.bg_effective_caps[@backingInt(resource_limits.Kind.tsfn_handle)];
-        slot.bg_effective_max_pending_calls = snap.bg_effective_caps[@backingInt(resource_limits.Kind.tsfn_call)];
-        slot.bg_effective_max_native_tasks = snap.bg_effective_caps[@backingInt(resource_limits.Kind.native_task)];
-        slot.bg_effective_max_script_tasks = snap.bg_effective_caps[@backingInt(resource_limits.Kind.script_task)];
-        slot.bg_effective_max_pending_bytes = snap.bg_effective_byte_cap;
-    }
-    slot.struct_size = written_size;
-    return API_OK;
-}
-
-/// Any thread. Future admissions only; does not drop live reservations. Does not auto-flip on suspend/resume.
-pub export fn jsbay_engine_set_admission_class(engine_raw: u64, cls: c_int) c_int {
-    const class: resource_limits.AdmissionClass = switch (cls) {
-        @backingInt(AdmissionClassC.foreground) => .foreground,
-        @backingInt(AdmissionClassC.background) => .background,
-        else => return API_INVALID_ARGUMENT,
-    };
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    lease.inst.resources.setAdmissionClass(class);
-    return API_OK;
-}
-
-pub export fn jsbay_engine_get_admission_class(engine_raw: u64, out: ?*AdmissionClassC) c_int {
-    const slot = out orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    slot.* = switch (lease.inst.resources.admissionClass()) {
-        .foreground => .foreground,
-        .background => .background,
-    };
-    return API_OK;
-}
-
-/// Any thread. Writes up to `cap` live handles into `out_engines` and stores the total live count in `out_count`.
-pub export fn jsbay_engine_list(out_engines: ?[*]u64, cap: usize, out_count: ?*usize) c_int {
-    const count_slot = out_count orelse return API_INVALID_ARGUMENT;
-    if (cap > 0 and out_engines == null) return API_INVALID_ARGUMENT;
-    count_slot.* = instance_registry.listHandles(out_engines, cap);
-    return API_OK;
-}
-
-/// Any thread. Control-plane lease refuses teardown_pending and keeps Driver alive for the scalar copy.
-pub export fn jsbay_engine_snapshot(engine_raw: u64, out: ?*InstanceSnapshotC) c_int {
-    const slot = out orelse return API_INVALID_ARGUMENT;
-    if (slot.struct_size < @sizeOf(InstanceSnapshotC)) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const inst = lease.inst;
-    const ctrl = lease.ptrs.loop.controlSnapshot();
-    // bit2 teardown_pending is intentionally unused: beginControlPlane refuses teardown, so it is never observable here.
-    const flags = ctrl.flags;
-
-    inst.task_mutex.lock();
-    const script_queued = inst.task_queue.items.items.len;
-    inst.task_mutex.unlock();
-
-    inst.native_task_queue.mutex.lock();
-    const native_queued = inst.native_task_queue.items.items.len;
-    inst.native_task_queue.mutex.unlock();
-
-    // Timer HashMap put/remove/cancelAll mutate under the instance-map registry mutex (withInstance). Sample under that lock.
-    const timers_reg = instance_registry.withInstanceReturn(decoded.id, struct {
-        pub fn call(_: @This(), sample: *instance_registry.EngineInstance) ?usize {
-            return sample.timers.entries.count();
-        }
-    }{}) orelse 0;
-    const usage = inst.resources.usage();
-    const owner_tid = api_value.ownerThreadId(decoded.id) orelse 0;
-    const class: AdmissionClassC = switch (inst.resources.admissionClass()) {
-        .foreground => .foreground,
-        .background => .background,
-    };
-
-    slot.* = .{
-        .struct_size = @sizeOf(InstanceSnapshotC),
-        .engine = engine_raw,
-        .owner_thread_id = owner_tid,
-        .loop_mode = ctrl.mode,
-        .flags = flags,
-        .admission_class = class,
-        .timers_reserved = usage.counts[@backingInt(resource_limits.Kind.timer)],
-        .timers_registered = timers_reg,
-        .script_tasks_queued = script_queued,
-        .native_tasks_queued = native_queued,
-        .pending_bytes = usage.bytes,
-        .max_timers = usage.limits.max_timers,
-        .max_pending_tasks = usage.limits.max_pending_tasks,
-        .max_pending_bytes = usage.limits.max_pending_bytes,
-    };
-    return API_OK;
-}
-
-pub export fn jsbay_engine_is_destroyed(engine_raw: u64, out_destroyed: ?*bool) c_int {
-    const slot = out_destroyed orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse {
-        slot.* = true;
-        return API_OK;
-    };
-    slot.* = instance_registry.isDestroyed(decoded.id, decoded.generation);
-    return API_OK;
-}
-
-/// Owner-thread memory snapshot. Fills zeros first.
-pub const MemoryUsageC = extern struct {
-    struct_size: u32,
-    malloc_count: u64 = 0,
-    malloc_size: u64 = 0,
-    malloc_limit: u64 = 0,
-    memory_used_count: u64 = 0,
-    memory_used_size: u64 = 0,
-    atom_count: u64 = 0,
-    atom_size: u64 = 0,
-    obj_count: u64 = 0,
-    obj_size: u64 = 0,
-    shape_count: u64 = 0,
-};
-
-pub export fn jsbay_engine_get_memory_usage(engine_raw: u64, out_usage: ?*MemoryUsageC) c_int {
-    const out = out_usage orelse return API_INVALID_ARGUMENT;
-    const caller_size = out.struct_size;
-    if (caller_size < 4) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const snap = runtime_control.getMemoryUsage(id) orelse return API_INSTANCE_NOT_FOUND;
-    var filled = MemoryUsageC{
-        .struct_size = caller_size,
-        .malloc_count = snap.malloc_count,
-        .malloc_size = snap.malloc_size,
-        .malloc_limit = snap.malloc_limit,
-        .memory_used_count = snap.memory_used_count,
-        .memory_used_size = snap.memory_used_size,
-        .atom_count = snap.atom_count,
-        .atom_size = snap.atom_size,
-        .obj_count = snap.obj_count,
-        .obj_size = snap.obj_size,
-        .shape_count = snap.shape_count,
-    };
-    const copy_len = @min(caller_size, @sizeOf(MemoryUsageC));
-    const src: [*]const u8 = @ptrCast(&filled);
-    const dst: [*]u8 = @ptrCast(out);
-    @memset(dst[0..caller_size], 0);
-    @memcpy(dst[0..copy_len], src[0..copy_len]);
-    out.struct_size = caller_size;
-    return API_OK;
-}
-
-/// Owner-thread forced GC.
-pub export fn jsbay_engine_run_gc(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    return if (runtime_control.runGc(id)) API_OK else API_INSTANCE_NOT_FOUND;
-}
-
-/// Asynchronous GC request posted to the engine event loop. Redundant requests are debounced.
-pub export fn jsbay_engine_post_gc(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    _ = submission.postGc(decoded.id, decoded.generation) catch |err| return switch (err) {
-        error.InstanceNotFound, error.StaleGeneration, error.ShutdownInProgress => API_INSTANCE_NOT_FOUND,
-        error.OutOfMemory, error.QueueRejected => API_OUT_OF_MEMORY,
-    };
-    return API_OK;
-}
-
-const engine_events = @import("runtime/engine_events.zig");
-
-/// Owner-thread telemetry handler registration. Pass null handler to clear.
-pub export fn jsbay_engine_set_event_handler(
-    engine_raw: u64,
-    handler: ?types.EngineEventHandler,
-    user_data: ?*anyopaque,
-) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (instance_registry.getInstance(id) == null) return API_INSTANCE_NOT_FOUND;
-    return if (engine_events.setHandler(id, handler, user_data)) API_OK else API_INSTANCE_NOT_FOUND;
-}
-
-/// Owner-thread typed asynchronous-error observer registration.
-pub export fn jsbay_engine_set_error_observer(
-    engine_raw: u64,
-    observer: ?types.ErrorObserver,
-    user_data: ?*anyopaque,
-) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (instance_registry.isTeardownPending(id) or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const lease = engine_thread.beginEval(id);
-    if (!lease.allowed) {
-        if (lease.failure == .out_of_memory) return API_OUT_OF_MEMORY;
-        return if (@import("runtime/instance_map.zig").isTeardownPending(id) or !api_value.hasOwner(id)) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
-    }
-    defer engine.finishEvalEntry(id, lease);
-    if (@import("runtime/instance_map.zig").getInstance(id)) |inst| {
-        if (inst.loop.lastError() != null) return API_LOOP_FAILED;
-    } else return API_INSTANCE_NOT_FOUND;
-    return switch (@import("runtime/promise.zig").setErrorObserver(id, observer, user_data)) {
-        .applied => API_OK,
-        .out_of_memory => API_OUT_OF_MEMORY,
-        .unsupported => API_UNSUPPORTED,
-    };
-}
-
-fn maybeFireInterrupted(id: i32) void {
+pub fn maybeFireInterrupted(id: i32) void {
     if (runtime_control.isInterruptRequested(id)) {
         engine_events.fireInterrupted(id, 0, "interrupt requested");
         return;
@@ -1044,7 +583,7 @@ fn maybeFireInterrupted(id: i32) void {
     }
 }
 
-fn maybeFireMemoryLimit(id: i32, status: c_int) void {
+pub fn maybeFireMemoryLimit(id: i32, status: c_int) void {
     const usage = runtime_control.getMemoryUsage(id) orelse return;
     if (usage.malloc_limit == 0) return;
     engine_events.fireMemoryLimit(id, usage.malloc_limit, @intCast(status));
@@ -1204,16 +743,16 @@ fn testAdvance(instance_id: c_int, now_ms: i64) i64 {
 }
 
 pub const API_OK: c_int = 0;
-const API_EXCEPTION: c_int = 1;
+pub const API_EXCEPTION: c_int = 1;
 pub const API_INVALID_ARGUMENT: c_int = 2;
-const API_WRONG_THREAD: c_int = 3;
+pub const API_WRONG_THREAD: c_int = 3;
 pub const API_INSTANCE_NOT_FOUND: c_int = 4;
 pub const API_STALE_VALUE: c_int = 5;
 pub const API_OUT_OF_MEMORY: c_int = 6;
 pub const API_UNSUPPORTED: c_int = 7;
-const API_LOOP_FAILED: c_int = 8;
+pub const API_LOOP_FAILED: c_int = 8;
 
-const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
+pub const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
     .API_OK = API_OK,
     .API_EXCEPTION = API_EXCEPTION,
     .API_INVALID_ARGUMENT = API_INVALID_ARGUMENT,
@@ -1231,7 +770,7 @@ const ApiOpResult = value_operation.ApiOpResult;
 
 const beginApiOpMode = value_operation.beginApiOpMode;
 
-const beginApiOp = value_operation.beginApiOp;
+pub const beginApiOp = value_operation.beginApiOp;
 
 pub const beginCleanupApiOp = value_operation.beginCleanupApiOp;
 const beginGenerationScopeOp = value_operation.beginGenerationScopeOp;
@@ -1249,427 +788,33 @@ const pinValue = value_operation.pinValue;
 
 const duplicateForConsume = value_operation.duplicateForConsume;
 
-const apiStore = value_operation.apiStore;
+pub const apiStore = value_operation.apiStore;
 
 const apiStoreOp = value_operation.apiStoreOp;
 
 const apiStoreScalarOp = value_operation.apiStoreScalarOp;
 
-const drainApiJobs = value_operation.drainApiJobs;
+pub const drainApiJobs = value_operation.drainApiJobs;
 
-const discardBackendResult = value_operation.discardBackendResult;
+pub const discardBackendResult = value_operation.discardBackendResult;
 
 const discardBytesResult = value_operation.discardBytesResult;
 
-const discardTypedBytecodeResult = value_operation.discardTypedBytecodeResult;
+pub const discardTypedBytecodeResult = value_operation.discardTypedBytecodeResult;
 
-pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
-    out_value.* = 0;
-    const val = value_mod.HyperValue{ .raw = value };
-    if (val.isEmpty()) return API_STALE_VALUE;
-    if (val.isPrimitive()) {
-        out_value.* = value;
-        return API_OK;
-    }
-    _ = api_value.ensureInitialized(std.heap.c_allocator);
-    const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
-    const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
-    if (!value_operation.hasAdmissionTestHooks()) {
-        if (value_operation.tryRunFastValueRetainRef(route.instance_id, route.turn_route_id, h, out_value)) |status| return status;
-    }
-    var op = switch (beginCleanupApiOp(route.instance_id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    if (op.shard) |shard| {
-        out_value.* = api_value.retainRefInShard(shard, op.ctx, h.ref) orelse return API_OUT_OF_MEMORY;
-        return API_OK;
-    }
-    out_value.* = api_value.retain(value) orelse return API_OUT_OF_MEMORY;
-    return API_OK;
-}
-
-pub export fn jsbay_value_release(value: u64) c_int {
-    const val = value_mod.HyperValue{ .raw = value };
-    if (val.isEmpty()) return API_STALE_VALUE;
-    if (val.isPrimitive()) return API_OK;
-    _ = api_value.ensureInitialized(std.heap.c_allocator);
-    if (!val.isHandle()) {
-        if (host_string_values.take(value)) |entry| {
-            std.heap.c_allocator.free(entry.bytes);
-            return API_OK;
-        }
-        return API_STALE_VALUE;
-    }
-    const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
-    const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
-    if (!value_operation.hasAdmissionTestHooks()) {
-        if (value_operation.tryRunFastValueReleaseRef(route.instance_id, route.turn_route_id, h)) |status| return status;
-    }
-    var op = switch (beginCleanupApiOp(route.instance_id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    if (op.shard) |shard| {
-        return if (api_value.releaseRefInShard(shard, op.ctx, h.ref)) API_OK else API_STALE_VALUE;
-    }
-    return if (api_value.release(value)) API_OK else API_STALE_VALUE;
-}
-
-pub const BytesDeallocatorFn = ?*const fn (user_data: ?*anyopaque, bytes: ?*anyopaque, len: usize) callconv(.c) void;
-
-// Shared validation and output-storage helpers for C value operations.
-fn noEmbeddedNul(bytes: []const u8) bool {
-    return std.mem.indexOfScalar(u8, bytes, 0) == null;
-}
-
-/// Host-owned UTF-8 result storage; packed-alt evaluation publishes typed packed_api_value handles.
-const host_string_values = struct {
-    var mutex: @import("zev").Mutex = .{};
-    var map = std.AutoHashMap(u64, Entry).init(std.heap.c_allocator);
-    var next: u64 = 1;
-    var active_count = std.atomic.Value(usize).init(0);
-
-    const Entry = struct {
-        instance_id: i32,
-        bytes: []u8,
-    };
-
-    fn put(instance_id: i32, text_bytes: []const u8) ?u64 {
-        const owned = std.heap.c_allocator.dupe(u8, text_bytes) catch return null;
-        mutex.lock();
-        defer mutex.unlock();
-        if (next == 0 or next > std.math.maxInt(i64)) {
-            std.heap.c_allocator.free(owned);
-            return null;
-        }
-        const handle = next;
-        next += 1;
-        map.put(handle, .{ .instance_id = instance_id, .bytes = owned }) catch {
-            std.heap.c_allocator.free(owned);
-            return null;
-        };
-        _ = active_count.fetchAdd(1, .release);
-        return handle;
-    }
-
-    fn take(handle: u64) ?Entry {
-        if (active_count.load(.acquire) == 0) return null;
-        mutex.lock();
-        defer mutex.unlock();
-        const kv = map.fetchRemove(handle) orelse return null;
-        _ = active_count.fetchSub(1, .release);
-        return kv.value;
-    }
-
-    fn get(handle: u64) ?Entry {
-        if (active_count.load(.acquire) == 0) return null;
-        mutex.lock();
-        defer mutex.unlock();
-        return map.get(handle);
-    }
-
-    fn dropInstance(instance_id: i32) void {
-        if (active_count.load(.acquire) == 0) return;
-        mutex.lock();
-        defer mutex.unlock();
-        var to_free = std.ArrayList(u64).empty;
-        defer to_free.deinit(std.heap.c_allocator);
-        var it = map.iterator();
-        while (it.next()) |item| {
-            if (item.value_ptr.instance_id == instance_id) {
-                to_free.append(std.heap.c_allocator, item.key_ptr.*) catch {};
-            }
-        }
-        for (to_free.items) |h| {
-            if (map.fetchRemove(h)) |kv| {
-                _ = active_count.fetchSub(1, .release);
-                std.heap.c_allocator.free(kv.value.bytes);
-            }
-        }
-    }
-};
-
-pub const EngineAccessCallback = ?*const fn (?*anyopaque) callconv(.c) void;
-
-pub export fn jsbay_engine_with_access(
-    engine_raw: u64,
-    callback: EngineAccessCallback,
-    user_data: ?*anyopaque,
-) c_int {
-    return generation_scope.run(value_operation, API_INVALID_ARGUMENT, API_INSTANCE_NOT_FOUND, API_OK, engine_raw, callback, user_data);
-}
-
-threadlocal var evaluate_lookup_test_hook: ?*const fn (u64) void = null;
-
-test "c_api: evaluate rejects an instance destroyed before admission" {
-    var eng: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_create(null, &eng));
-    const Probe = struct {
-        var destroyed = false;
-        fn destroyOnWorker(handle: u64) void {
-            destroyed = jsbay_engine_destroy(handle) == API_OK;
-        }
-        fn replace(handle: u64) void {
-            const worker = std.Thread.spawn(.{}, destroyOnWorker, .{handle}) catch unreachable;
-            worker.join();
-        }
-    };
-    Probe.destroyed = false;
-    evaluate_lookup_test_hook = Probe.replace;
-    defer evaluate_lookup_test_hook = null;
-    var value: u64 = 0;
-    var exception: u64 = 0;
-    const status = jsbay_engine_evaluate(eng, .{ .data = "1", .len = 1 }, .{ .data = "test", .len = 4 }, null, &value, &exception);
-    if (status == API_OK) _ = jsbay_value_release(value);
-    try std.testing.expect(Probe.destroyed);
-    try std.testing.expectEqual(API_INSTANCE_NOT_FOUND, status);
-}
-
-pub export fn jsbay_engine_evaluate(engine_raw: u64, source_arg: Utf8, filename_arg: Utf8, options: ?*const EvalOptions, out_value: *u64, out_exception: *u64) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    const source = checkedUtf8(source_arg) orelse return API_INVALID_ARGUMENT;
-    const filename = checkedUtf8(filename_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return API_INVALID_ARGUMENT;
-    var cache_dir: []const u8 = "";
-    var cache_version: []const u8 = "";
-    if (options) |opts| {
-        if (opts.struct_size < @sizeOf(EvalOptions)) return API_INVALID_ARGUMENT;
-        if (opts.out_cache_hit) |hit| hit.* = false;
-        cache_dir = checkedUtf8(opts.cache_dir) orelse return API_INVALID_ARGUMENT;
-        cache_version = checkedUtf8(opts.cache_version) orelse return API_INVALID_ARGUMENT;
-        if (!noEmbeddedNul(cache_dir) or !noEmbeddedNul(cache_version)) return API_INVALID_ARGUMENT;
-        if ((cache_dir.len == 0) != (cache_version.len == 0)) return API_INVALID_ARGUMENT;
-    }
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const generation = decoded.generation;
-    const instance_map = @import("runtime/instance_map.zig");
-    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (instance_map.captureGeneration(id) != generation) return API_INSTANCE_NOT_FOUND;
-    if (builtin.is_test) if (evaluate_lookup_test_hook) |hook| hook(engine_raw);
-    if (!api_value.isOwner(id)) {
-        return if (instance_map.captureGeneration(id) == generation) API_WRONG_THREAD else API_INSTANCE_NOT_FOUND;
-    }
-    const lease = engine_thread.beginEvalForGeneration(id, generation);
-    if (!lease.allowed) {
-        if (instance_map.captureGeneration(id) != generation) return API_INSTANCE_NOT_FOUND;
-        return switch (lease.failure) {
-            .none => API_WRONG_THREAD,
-            .out_of_memory => API_OUT_OF_MEMORY,
-        };
-    }
-    const inst = instance_map.getInstance(id) orelse {
-        engine.finishEvalEntry(id, lease);
-        return API_INSTANCE_NOT_FOUND;
-    };
-    var op = switch (value_operation.beginAdmittedApiOp(inst, lease, true)) {
-        .status => |status| return status,
-        .ok => |value| value,
-    };
-    defer op.deinit();
-    @import("inspector/debugger.zig").clearExceptionHold(id);
-    const result = typed_eval.evaluateForInstanceNoDrain(op.ctx, inst, source, filename, cache_dir, cache_version);
-    if (!drainApiJobs(&op)) {
-        if (result.value) |value| ActiveEngine.freeValue(op.ctx, value);
-        if (result.exception) |exception| ActiveEngine.freeValue(op.ctx, exception);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    if (options) |opts| {
-        if (opts.out_cache_hit) |hit| hit.* = result.cache_hit;
-    }
-    if (result.out_of_memory) {
-        maybeFireMemoryLimit(id, API_OUT_OF_MEMORY);
-        return API_OUT_OF_MEMORY;
-    }
-    if (result.exception) |exception| {
-        // Time-limit / requestInterrupt both surface as JS exceptions; memory-limit OOM may also.
-        maybeFireInterrupted(id);
-        const stored = apiStore(id, exception, out_exception);
-        return if (stored == API_OK) 1 else stored;
-    }
-    if (result.value) |value| return apiStore(id, value, out_value);
-    maybeFireMemoryLimit(id, API_OUT_OF_MEMORY);
-    return API_OUT_OF_MEMORY;
-}
-test "c_api: inspector startup preserves backend source collection policy" {
-    const testing = std.testing;
-    const debugger = @import("inspector/debugger.zig");
-    var eng: u64 = 0;
-    try testing.expectEqual(API_OK, jsbay_engine_create(null, &eng));
-    defer _ = jsbay_engine_destroy(eng);
-    const id = engine_handle.decode(eng).?.id;
-    if (comptime !@import("build_options").inspector or !backend.supportsSourceJournal(backend.active_backend)) return error.SkipZigTest;
-    var port: u16 = 0;
-    if (comptime !@import("build_options").inspector_transport) {
-        try testing.expect(jsbay_engine_inspector_start(eng, 0, &port) != API_OK);
-        try testing.expectEqual(@as(u16, 0), port);
-        const result = engine.evalScript(id, "42", "inspector-without-http.js");
-        defer @import("tests/test_helpers.zig").freeEvalResult(result);
-        try testing.expect(result.err == null);
-        try testing.expectEqualStrings("42", result.result.?);
-        try testing.expectEqual(@as(u64, 0), debugger.scriptIdForUrl(id, "inspector-without-http.js"));
-        return;
-    }
-    try testing.expectEqual(API_OK, jsbay_engine_inspector_start(eng, 0, &port));
-    defer _ = jsbay_engine_inspector_stop(eng);
-    try testing.expect(port != 0);
-    const source = "globalThis.inspectorStartSource = 1;";
-    const filename = "inspector-start-source.js";
-    var value: u64 = 0;
-    var exception: u64 = 0;
-    try testing.expectEqual(API_OK, jsbay_engine_evaluate(eng, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
-    defer _ = jsbay_value_release(value);
-    try testing.expectEqual(@as(u64, 0), exception);
-    const script_id = debugger.scriptIdForUrl(id, filename);
-    if (comptime backend.supportsDebugger(backend.active_backend)) {
-        try testing.expect(script_id != 0);
-        try testing.expectEqual(@as(u64, 0), debugger.handlerInstallThreadId(id));
-    }
-    try testing.expect(script_id != 0);
-    const script = debugger.scriptById(id, script_id) orelse return error.MissingDebuggerSource;
-    defer debugger.freeScriptInfo(script);
-    try testing.expectEqualStrings(source, script.source);
-}
-
-test "c_api: evaluation and cache preserve inspector source contract" {
-    const testing = std.testing;
-    const debugger = @import("inspector/debugger.zig");
-    const instance_map = @import("runtime/instance_map.zig");
-    var eng: u64 = 0;
-    try testing.expectEqual(API_OK, jsbay_engine_create(null, &eng));
-    defer _ = jsbay_engine_destroy(eng);
-    const id = engine_handle.decode(eng).?.id;
-    const instance = instance_map.getInstance(id) orelse return error.MissingEngine;
-    const inspector_enabled = @import("build_options").inspector;
-    var attached = false;
-    if (comptime inspector_enabled) {
-        if (comptime !backend.supportsSourceJournal(backend.active_backend)) return error.SkipZigTest;
-        if (comptime backend.active_backend != .quickjs) {
-            try testing.expect(debugger.attach(id, @ptrCast(@constCast(instance.monoRuntime().?))));
-            attached = true;
-        }
-    } else {
-        try testing.expect(!debugger.attach(id, @ptrCast(@constCast(instance.monoRuntime().?))));
-    }
-    var temp = testing.tmpDir(.{});
-    defer temp.cleanup();
-    const directory = try temp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
-    defer testing.allocator.free(directory);
-    const requested_filename = "c-api-inspector-source.js";
-    const source_url = "c-api-cache-source-url.js";
-    const source = "globalThis.apiDebugRuns=(globalThis.apiDebugRuns||0)+1;apiDebugRuns\n//# sourceURL=c-api-cache-source-url.js\n<!-- ignored\n--> ignored\n";
-    const effective_filename = source_url;
-    var hit = false;
-    var options = EvalOptions{
-        .struct_size = @sizeOf(EvalOptions),
-        .cache_dir = .{ .data = directory.ptr, .len = directory.len },
-        .cache_version = .{ .data = "v1", .len = 2 },
-        .out_cache_hit = &hit,
-    };
-    try testing.expectEqual(@as(u32, 0), debugger.scriptIdForUrl(id, effective_filename));
-    try testing.expectEqual(@as(u32, 0), debugger.scriptIdForUrl(id, requested_filename));
-    for (0..3) |index| {
-        if (comptime inspector_enabled and backend.active_backend == .quickjs) {
-            if (index == 1) {
-                try testing.expect(debugger.attach(id, @ptrCast(@constCast(instance.monoRuntime().?))));
-                attached = true;
-            }
-        }
-        var value: u64 = 0;
-        var exception: u64 = 0;
-        hit = false;
-        try testing.expectEqual(API_OK, jsbay_engine_evaluate(eng, .{ .data = source.ptr, .len = source.len }, .{ .data = requested_filename.ptr, .len = requested_filename.len }, if (index < 2) &options else null, &value, &exception));
-        defer _ = jsbay_value_release(value);
-        try testing.expectEqual(@as(u64, 0), exception);
-        try testing.expectEqual(@import("build_options").bytecode_cache and backend.active_traits.uses_quickjs_c_api and index == 1, hit);
-        const script_id = debugger.scriptIdForUrl(id, effective_filename);
-        if (comptime inspector_enabled) {
-            if (!attached) {
-                try testing.expectEqual(@as(u32, 0), script_id);
-                continue;
-            }
-            try testing.expect(script_id != 0);
-            const script = debugger.scriptById(id, script_id) orelse return error.MissingDebuggerSource;
-            defer debugger.freeScriptInfo(script);
-            try testing.expectEqualStrings(source, script.source);
-            try testing.expectEqualStrings(effective_filename, script.url);
-            try testing.expectEqual(@as(u32, 0), debugger.scriptIdForUrl(id, requested_filename));
-        } else {
-            try testing.expectEqual(@as(u32, 0), script_id);
-        }
-        var runs: f64 = 0;
-        const ReadNum = struct {
-            handle: u64,
-            out: *f64,
-            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
-                const s: *@This() = @ptrCast(@alignCast(raw.?));
-                var lv: u64 = 0;
-                const imp_st = jsbay_local_import(scope, s.handle, &lv);
-                if (imp_st != API_OK) return imp_st;
-                return jsbay_local_to_number(scope, lv, s.out);
-            }
-        };
-        var rn = ReadNum{ .handle = value, .out = &runs };
-        try testing.expectEqual(API_OK, jsbay_engine_with_turn(eng, ReadNum.run, &rn));
-        try testing.expectEqual(@as(f64, @floatFromInt(index + 1)), runs);
-    }
-}
-
-fn valueNewJsonInternal(instance_id_raw: c_int, input_arg: Utf8, out_value: *u64, out_exception: *u64) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    const input = checkedUtf8(input_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(input)) return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id_raw);
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |value| value,
-    };
-    defer op.deinit();
-    const result = api_backend.parseJson(op.allocator, op.ctx, input);
-    if (!drainApiJobs(&op)) {
-        discardBackendResult(op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    return switch (result) {
-        .ok => |val| apiStore(id, val, out_value),
-        .exception => |exception| {
-            const stored = apiStore(id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-fn valueNewErrorInternal(instance_id_raw: c_int, message_arg: Utf8, out_value: *u64) c_int {
-    out_value.* = 0;
-    const message = checkedUtf8(message_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(message)) return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id_raw);
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |value| value,
-    };
-    defer op.deinit();
-    const result = api_backend.newError(op.ctx, message);
-    return switch (result) {
-        .ok => |val| apiStore(id, val, out_value),
-        .exception => |exception| {
-            // Constructors report an internal failure as a non-exception status; no out_exception exists on this API surface.
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-pub export fn jsbay_free_utf16(text: Utf16Buffer) void {
-    if (text.data) |data| std.heap.c_allocator.free(data[0..text.len]);
-}
-pub export fn jsbay_free_bytes(bytes: Bytes) void {
-    if (bytes.data) |data| std.heap.c_allocator.free(data[0..bytes.len]);
+const c_api_value = @import("c_api_value.zig");
+pub const BytesDeallocatorFn = c_api_value.BytesDeallocatorFn;
+pub const jsbay_value_retain = c_api_value.jsbay_value_retain;
+pub const jsbay_value_release = c_api_value.jsbay_value_release;
+pub const jsbay_engine_with_access = c_api_value.jsbay_engine_with_access;
+pub const jsbay_engine_evaluate = c_api_value.jsbay_engine_evaluate;
+pub const jsbay_free_utf16 = c_api_value.jsbay_free_utf16;
+pub const jsbay_free_bytes = c_api_value.jsbay_free_bytes;
+pub const noEmbeddedNul = c_api_value.noEmbeddedNul;
+pub const valueNewJsonInternal = c_api_value.valueNewJsonInternal;
+pub const valueNewErrorInternal = c_api_value.valueNewErrorInternal;
+comptime {
+    _ = c_api_value;
 }
 
 test "c_api: local_set key allocation failure clears outputs cleanly" {
@@ -1780,7 +925,7 @@ test "c_api: bind_local OOM clears the pending QuickJS exception" {
     return error.NoOom;
 }
 
-fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
+pub fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
     out_function.* = 0;
     out_exception.* = 0;
     const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
@@ -1807,123 +952,18 @@ fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bin
     }
 }
 
-pub export fn jsbay_engine_bind_local(engine_raw: u64, name_arg: Utf8, callback: ?api_bind.LocalCallback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
-    out_function.* = 0;
-    out_exception.* = 0;
-    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
-    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
-    const cb = callback orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const installed = api_bind.installLocal(op.allocator, id, op.ctx, name, cb, user_data, finalize);
-    switch (installed) {
-        .out_of_memory => return API_OUT_OF_MEMORY,
-        .exception => |exception| {
-            const stored = apiStore(id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .installed => |ok| {
-            const stored = apiStore(id, ok.function, out_function);
-            if (stored == API_OK) api_bind.commit(ok.binding) else api_bind.abort(ok.binding);
-            return stored;
-        },
-    }
-}
-
-pub export fn jsbay_engine_bind_local_f64(engine_raw: u64, name_arg: Utf8, callback: ?api_bind.LocalF64Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
-    out_function.* = 0;
-    out_exception.* = 0;
-    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
-    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
-    const cb = callback orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const installed = api_bind.installLocalF64(op.allocator, id, op.ctx, name, cb, user_data, finalize);
-    switch (installed) {
-        .out_of_memory => return API_OUT_OF_MEMORY,
-        .exception => |exception| {
-            const stored = apiStore(id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .installed => |ok| {
-            const stored = apiStore(id, ok.function, out_function);
-            if (stored == API_OK) api_bind.commit(ok.binding) else api_bind.abort(ok.binding);
-            return stored;
-        },
-    }
-}
-
-fn runScopeOrTurn(engine_raw: u64, as_turn: bool, callback: ?local_scope.LocalScopeCallback, user_data: ?*anyopaque) c_int {
-    const cb = callback orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    var op = switch (beginCleanupApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    if (op.inst) |inst| {
-        if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    }
-    return if (as_turn)
-        value_operation.runWithTurn(&op, cb, user_data)
-    else
-        value_operation.runWithLocalScope(&op, cb, user_data);
-}
-
-pub export fn jsbay_engine_with_local_scope(engine_raw: u64, callback: ?local_scope.LocalScopeCallback, user_data: ?*anyopaque) c_int {
-    if (!value_operation.hasAdmissionTestHooks()) {
-        const cb = callback orelse return API_INVALID_ARGUMENT;
-        const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-        if (value_operation.tryRunFastScopeOrTurnForGeneration(decoded.id, decoded.generation, false, cb, user_data)) |status| {
-            return status;
-        }
-    }
-    return runScopeOrTurn(engine_raw, false, callback, user_data);
-}
-
-pub export fn jsbay_engine_with_turn(engine_raw: u64, callback: ?local_scope.LocalScopeCallback, user_data: ?*anyopaque) c_int {
-    if (!value_operation.hasAdmissionTestHooks()) {
-        const cb = callback orelse return API_INVALID_ARGUMENT;
-        const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-        if (value_operation.tryRunFastScopeOrTurnForGeneration(decoded.id, decoded.generation, true, cb, user_data)) |status| {
-            return status;
-        }
-    }
-    return runScopeOrTurn(engine_raw, true, callback, user_data);
-}
-
-pub fn mapScopeError(err: local_scope.ScopeError) c_int {
-    return switch (err) {
-        error.Exception => API_EXCEPTION,
-        error.InvalidArgument => API_INVALID_ARGUMENT,
-        error.WrongThread => API_WRONG_THREAD,
-        error.InstanceNotFound => API_INSTANCE_NOT_FOUND,
-        error.StaleValue => API_STALE_VALUE,
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.Unsupported => API_UNSUPPORTED,
-        error.LoopFailed => API_LOOP_FAILED,
-    };
-}
-
-pub export fn jsbay_scope_mark(scope: u64, out_mark: *u64) c_int {
-    local_scope.scopeMark(scope, out_mark) catch |err| return mapScopeError(err);
-    return API_OK;
-}
-
-pub export fn jsbay_scope_rewind(scope: u64, mark: u64) c_int {
-    local_scope.scopeRewind(scope, mark) catch |err| return mapScopeError(err);
-    return API_OK;
+const c_api_bind_async = @import("c_api_bind_async.zig");
+pub const AsyncPayloadKindC = c_api_bind_async.AsyncPayloadKindC;
+pub const SyncPayloadKindC = c_api_bind_async.SyncPayloadKindC;
+pub const mapScopeError = c_api_bind_async.mapScopeError;
+pub const jsbay_engine_bind_local = c_api_bind_async.jsbay_engine_bind_local;
+pub const jsbay_engine_bind_local_f64 = c_api_bind_async.jsbay_engine_bind_local_f64;
+pub const jsbay_engine_with_local_scope = c_api_bind_async.jsbay_engine_with_local_scope;
+pub const jsbay_engine_with_turn = c_api_bind_async.jsbay_engine_with_turn;
+pub const jsbay_scope_mark = c_api_bind_async.jsbay_scope_mark;
+pub const jsbay_scope_rewind = c_api_bind_async.jsbay_scope_rewind;
+comptime {
+    _ = c_api_bind_async;
 }
 
 const c_api_local = @import("c_api_local.zig");
@@ -1979,14 +1019,14 @@ comptime {
 
 pub const NativeSyncStart = *const fn (u64, ?*anyopaque, u64, u64, usize, ?[*]const u64) callconv(.c) void;
 
-const SyncBinding = struct {
+pub const SyncBinding = struct {
     start: NativeSyncStart,
     user_data: ?*anyopaque,
     finalize: ?api_bind.Finalize,
     timeout_ms: u64,
 };
 
-fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
+pub fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
     const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return));
     if (binding.finalize) |finalize| finalize(binding.user_data);
     std.heap.c_allocator.destroy(binding);
@@ -2055,7 +1095,7 @@ fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) 
     };
 }
 
-fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc: usize, args: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
+pub fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc: usize, args: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_value.* = 0;
     out_exception.* = 0;
     const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return API_INSTANCE_NOT_FOUND));
@@ -2134,122 +1174,12 @@ fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc: us
 }
 
 /// Publish a native operation that synchronously waits for a data-only completion. See include/jsbay_sync.h for the cross-thread contract.
-pub export fn jsbay_engine_bind_sync(engine_raw: u64, name_arg: Utf8, start: ?NativeSyncStart, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, timeout_ms: u64, out_function: *u64, out_exception: *u64) c_int {
-    out_function.* = 0;
-    out_exception.* = 0;
-    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
-    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name) or timeout_ms == 0) return API_INVALID_ARGUMENT;
-    const start_fn = start orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const binding = std.heap.c_allocator.create(SyncBinding) catch return API_OUT_OF_MEMORY;
-    binding.* = .{ .start = start_fn, .user_data = user_data, .finalize = finalize, .timeout_ms = timeout_ms };
-    const status = engineBindInternal(@intCast(decoded.id), name_arg, &syncTrampoline, binding, &syncBindingFinalize, out_function, out_exception);
-    if (status != API_OK) std.heap.c_allocator.destroy(binding);
-    return status;
-}
-
-pub const SyncPayloadKindC = enum(c_int) {
-    utf8_string = 0,
-    bytes = 1,
-    json = 2,
-    _,
-};
-
-/// Typed data-only completion. Safe on a non-owner thread. Never enters a VM. Kind is required (no JSON-only alias).
-pub export fn jsbay_sync_complete(request_id: u64, outcome_status: c_int, kind_raw: c_int, data_arg: Utf8) c_int {
-    const data = checkedUtf8(data_arg) orelse return API_INVALID_ARGUMENT;
-    const kind: native_sync.PayloadKind = switch (kind_raw) {
-        @backingInt(SyncPayloadKindC.utf8_string) => .utf8_string,
-        @backingInt(SyncPayloadKindC.bytes) => .bytes,
-        @backingInt(SyncPayloadKindC.json) => .json,
-        else => return API_INVALID_ARGUMENT,
-    };
-    const outcome: native_sync.Outcome = switch (outcome_status) {
-        API_OK => .ok,
-        API_EXCEPTION => .exception,
-        else => return API_INVALID_ARGUMENT,
-    };
-    // UTF8_STRING and JSON always require valid UTF-8. BYTES+OK is opaque; EXCEPTION is always a UTF-8 error message.
-    const needs_utf8 = kind != .bytes or outcome == .exception;
-    if (needs_utf8 and !std.unicode.utf8ValidateSlice(data)) return API_INVALID_ARGUMENT;
-    return switch (native_sync.complete(request_id, outcome, kind, data)) {
-        .ok => API_OK,
-        .stale => API_STALE_VALUE,
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-pub const AsyncPayloadKindC = enum(c_int) {
-    utf8_string = 0,
-    bytes = 1,
-    json = 2,
-    undefined = 3,
-    _,
-};
-
-/// Create a Promise associated with one native completion request. Owner thread only.
-pub export fn jsbay_promise_create(engine_raw: u64, out_request_id: ?*u64, out_promise: ?*u64, out_exception: ?*u64) c_int {
-    if (out_request_id) |request| request.* = 0;
-    if (out_promise) |value| value.* = 0;
-    if (out_exception) |exception| exception.* = 0;
-    const request_id = out_request_id orelse return API_INVALID_ARGUMENT;
-    const promise_handle = out_promise orelse return API_INVALID_ARGUMENT;
-    if (out_exception == null) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |value| value,
-    };
-    defer op.deinit();
-    switch (api_async.create(types.InstanceId.fromInt(id))) {
-        .status => |status| return status,
-        .ok => |created| {
-            request_id.* = created.request_id;
-            promise_handle.* = created.promise;
-            return API_OK;
-        },
-    }
-}
-
-/// Settle a pending native Promise with an owner-thread Value. The value is borrowed.
-pub export fn jsbay_promise_settle(request_id: u64, outcome_status: c_int, value: u64) c_int {
-    const outcome: api_async.Outcome = switch (outcome_status) {
-        API_OK => .ok,
-        API_EXCEPTION => .exception,
-        else => return API_INVALID_ARGUMENT,
-    };
-    const instance_id = api_async.instanceFor(request_id) orelse return API_STALE_VALUE;
-    var op = switch (beginApiOp(instance_id.toInt())) {
-        .status => |status| return status,
-        .ok => |value_op| value_op,
-    };
-    defer op.deinit();
-    return api_async.settle(request_id, outcome, value);
-}
-
-/// Copy a typed result and queue its Promise settlement on the owning JavaScript thread. Safe on any thread.
-pub export fn jsbay_async_complete(request_id: u64, outcome_status: c_int, kind_raw: c_int, data_arg: Utf8) c_int {
-    const data = checkedUtf8(data_arg) orelse return API_INVALID_ARGUMENT;
-    const outcome: api_async.Outcome = switch (outcome_status) {
-        API_OK => .ok,
-        API_EXCEPTION => .exception,
-        else => return API_INVALID_ARGUMENT,
-    };
-    const kind: api_async.PayloadKind = switch (kind_raw) {
-        @backingInt(AsyncPayloadKindC.utf8_string) => .utf8_string,
-        @backingInt(AsyncPayloadKindC.bytes) => .bytes,
-        @backingInt(AsyncPayloadKindC.json) => .json,
-        @backingInt(AsyncPayloadKindC.undefined) => .undefined,
-        else => return API_INVALID_ARGUMENT,
-    };
-    return api_async.complete(request_id, outcome, kind, data);
-}
-
-/// Queue rejection with a neutral cancellation Error. Safe on any thread.
-pub export fn jsbay_async_cancel(request_id: u64) c_int {
-    return api_async.cancel(request_id);
-}
+pub const jsbay_engine_bind_sync = c_api_bind_async.jsbay_engine_bind_sync;
+pub const jsbay_sync_complete = c_api_bind_async.jsbay_sync_complete;
+pub const jsbay_promise_create = c_api_bind_async.jsbay_promise_create;
+pub const jsbay_promise_settle = c_api_bind_async.jsbay_promise_settle;
+pub const jsbay_async_complete = c_api_bind_async.jsbay_async_complete;
+pub const jsbay_async_cancel = c_api_bind_async.jsbay_async_cancel;
 
 // ---- Event loop (optional, for platforms that need it) ----
 
@@ -2281,72 +1211,11 @@ fn sliceToCString(slice: []const u8) ?[*:0]const u8 {
 // bytecode.zig
 // ===========================================================================
 
-pub export fn jsbay_engine_compile_bytecode(
-    engine_raw: u64,
-    source_arg: Utf8,
-    filename_arg: Utf8,
-    out_bytes: *Bytes,
-    out_exception: *u64,
-) c_int {
-    out_bytes.* = .{ .data = null, .len = 0 };
-    out_exception.* = 0;
-    const source = checkedUtf8(source_arg) orelse return API_INVALID_ARGUMENT;
-    const filename = checkedUtf8(filename_arg) orelse return API_INVALID_ARGUMENT;
-    if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const result = typed_bytecode.compile(op.ctx, source, filename);
-    if (!drainApiJobs(&op)) {
-        discardTypedBytecodeResult(op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    if (result.out_of_memory) return API_OUT_OF_MEMORY;
-    if (result.unsupported) return API_UNSUPPORTED;
-    if (result.invalid_argument) return API_INVALID_ARGUMENT;
-    if (result.exception) |exception| {
-        const stored = apiStore(id, exception, out_exception);
-        return if (stored == API_OK) API_EXCEPTION else stored;
-    }
-    const bytes = result.bytes orelse return API_OUT_OF_MEMORY;
-    out_bytes.* = .{ .data = bytes.ptr, .len = bytes.len };
-    return API_OK;
-}
-
-pub export fn jsbay_engine_run_bytecode(
-    engine_raw: u64,
-    bytes: ?[*]const u8,
-    bytes_len: usize,
-    out_value: *u64,
-    out_exception: *u64,
-) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    const input: []const u8 = if (bytes) |ptr| ptr[0..bytes_len] else if (bytes_len == 0) "" else return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const result = typed_bytecode.run(op.ctx, input);
-    if (!drainApiJobs(&op)) {
-        discardTypedBytecodeResult(op.ctx, result);
-        return API_INSTANCE_NOT_FOUND;
-    }
-    if (result.out_of_memory) return API_OUT_OF_MEMORY;
-    if (result.unsupported) return API_UNSUPPORTED;
-    if (result.invalid_argument) return API_INVALID_ARGUMENT;
-    if (result.exception) |exception| {
-        const stored = apiStore(id, exception, out_exception);
-        return if (stored == API_OK) API_EXCEPTION else stored;
-    }
-    return apiStore(id, result.value orelse return API_OUT_OF_MEMORY, out_value);
+const c_api_bytecode = @import("c_api_bytecode.zig");
+pub const jsbay_engine_compile_bytecode = c_api_bytecode.jsbay_engine_compile_bytecode;
+pub const jsbay_engine_run_bytecode = c_api_bytecode.jsbay_engine_run_bytecode;
+comptime {
+    _ = c_api_bytecode;
 }
 
 // ---------------------------------------------------------------------------
