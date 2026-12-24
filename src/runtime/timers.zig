@@ -6,6 +6,25 @@ const instance_map = @import("instance_map.zig");
 const event_loop = @import("js_event_loop");
 const ActiveEngine = backend.ActiveEngine;
 
+fn restoreCtx(ctx_addr: usize) ActiveEngine.Context {
+    return switch (@typeInfo(ActiveEngine.Context)) {
+        .optional => |info| if (ctx_addr == 0) null else @as(info.child, @ptrFromInt(ctx_addr)),
+        .pointer => @ptrFromInt(ctx_addr),
+        else => @compileError("ActiveEngine.Context must be a pointer or optional pointer"),
+    };
+}
+
+fn loadTimerVal(bytes: []const u8) ActiveEngine.Value {
+    var val: ActiveEngine.Value = undefined;
+    @memcpy(std.mem.asBytes(&val), bytes);
+    return val;
+}
+
+fn freeTimerValBytes(ctx_addr: usize, bytes: []const u8) void {
+    if (bytes.len != @sizeOf(ActiveEngine.Value)) return;
+    ActiveEngine.freeValue(restoreCtx(ctx_addr), loadTimerVal(bytes));
+}
+
 pub fn normalizeDelay(delay: f64) u64 {
     if (std.math.isNan(delay) or delay <= 0) return 0;
     const max: f64 = @floatFromInt(std.math.maxInt(i32));
@@ -27,13 +46,13 @@ test "timer delay normalization handles zero, fractions, and the maximum delay" 
 
 pub const TimerData = struct {
     const ReadyState = enum { none, ready, firing };
-    const dispatch = @import("../backend_dispatch.zig");
+    const value_storage_size: usize = @sizeOf(ActiveEngine.Value);
     timer: event_loop.Timer = .{},
     allocator: std.mem.Allocator,
     resources: *@import("resource_limits.zig").Budget,
     backend_tag: backend.BackendType,
     ctx_addr: usize,
-    callback_storage: [dispatch.value_storage_size]u8 = undefined,
+    callback_storage: [value_storage_size]u8 = undefined,
     callback_len: u8,
     timer_id: i32,
     delay_ms: u64,
@@ -60,7 +79,7 @@ pub const TimerData = struct {
     }
 
     fn clearCallback(self: *TimerData) void {
-        self.callback_len = @intCast(dispatch.timerStoreUndefined(self.backend_tag, self.callback_storage[0..]));
+        self.callback_len = 0;
     }
 };
 pub const TimerRegistry = struct {
@@ -193,7 +212,6 @@ pub fn scheduleOpaque(
     is_interval: bool,
     async_trace: ?async_stack.Trace,
 ) ?i32 {
-    const dispatch = @import("../backend_dispatch.zig");
     return instance_map.withInstanceReturn(instance_id, struct {
         ctx_addr: usize,
         callback_bytes: []const u8,
@@ -202,8 +220,8 @@ pub fn scheduleOpaque(
         async_trace: ?async_stack.Trace,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?i32 {
             const tag = inst.backendTag();
-            const expected = dispatch.valueByteSize(tag);
-            if (expected == 0 or self.callback_bytes.len != expected or self.callback_bytes.len > dispatch.value_storage_size) return null;
+            const expected = @sizeOf(ActiveEngine.Value);
+            if (expected == 0 or self.callback_bytes.len != expected) return null;
             if (inst.teardown_pending or !inst.resources.reserve(.timer, 0)) return null;
             var committed = false;
             defer if (!committed) inst.resources.release(.timer, 0);
@@ -310,8 +328,7 @@ pub fn cancel(instance_id: i32, timer_id: i32) void {
             return data;
         }
     }{ .timer_id = timer_id }) orelse return;
-    const dispatch = @import("../backend_dispatch.zig");
-    dispatch.timerFreeValue(data.backend_tag, data.ctx_addr, data.callbackBytes());
+    freeTimerValBytes(data.ctx_addr, data.callbackBytes());
     data.clearCallback();
     if (!data.in_callback) destroyTimerData(data);
 }
@@ -320,7 +337,6 @@ pub fn cancel(instance_id: i32, timer_id: i32) void {
 /// (no JS callbacks under the registry lock). Destroy still sequences this after teardown mark
 /// + control-plane drain; the mutex is hardening, not a substitute for that order.
 pub fn cancelAll(instance: *instance_map.EngineInstance) void {
-    const dispatch = @import("../backend_dispatch.zig");
     var free_head: ?*TimerData = null;
     instance_map.withInstance(instance.instance_id, struct {
         free_head: *?*TimerData,
@@ -349,7 +365,7 @@ pub fn cancelAll(instance: *instance_map.EngineInstance) void {
     while (cur) |data| {
         const next = data.pending_next;
         data.pending_next = null;
-        dispatch.timerFreeValue(data.backend_tag, data.ctx_addr, data.callbackBytes());
+        freeTimerValBytes(data.ctx_addr, data.callbackBytes());
         data.clearCallback();
         destroyTimerData(data);
         cur = next;
@@ -415,16 +431,21 @@ fn fireOne(instance_id: i32, data: *TimerData, now_ms: u64, queued: *@import("js
             if (inst.timers.current_callback == self.data) inst.timers.current_callback = null;
         }
     }{ .data = data });
-    const dispatch = @import("../backend_dispatch.zig");
-    if (!data.closing and dispatch.timerIsFunction(data.backend_tag, data.ctx_addr, data.callbackBytes())) {
-        var dup_buf: [dispatch.value_storage_size]u8 = undefined;
-        const dup_len = dispatch.timerDupValue(data.backend_tag, data.ctx_addr, data.callbackBytes(), dup_buf[0..]) orelse 0;
-        defer if (dup_len != 0) dispatch.timerFreeValue(data.backend_tag, data.ctx_addr, dup_buf[0..dup_len]);
-        if (dup_len != 0) {
+    const ctx = restoreCtx(data.ctx_addr);
+    const cb_bytes = data.callbackBytes();
+    if (!data.closing and cb_bytes.len == @sizeOf(ActiveEngine.Value)) {
+        const cb_val = loadTimerVal(cb_bytes);
+        if (ActiveEngine.isFunction(ctx, cb_val)) {
+            const dup_val = ActiveEngine.dupValue(ctx, cb_val);
+            defer ActiveEngine.freeValue(ctx, dup_val);
             const label: []const u8 = if (data.is_interval) "setInterval" else "setTimeout";
             const entered = if (data.async_trace) |parent| async_stack.enter(instance_id, label, parent) else false;
             defer if (entered) async_stack.leave(instance_id);
-            if (dispatch.timerCallNoArgsObserved(data.backend_tag, data.ctx_addr, dup_buf[0..dup_len], instance_id)) |message| {
+            const call_err = if (comptime backend.isQuickJsApiBackend(backend.active_backend))
+                ActiveEngine.callFunctionNoArgsObserved(ctx, dup_val, instance_id)
+            else
+                ActiveEngine.callFunctionNoArgs(ctx, dup_val);
+            if (call_err) |message| {
                 defer std.heap.c_allocator.free(message);
                 @import("../inspector/root.zig").exceptions.reportUncaught(instance_id, message, "");
             }
@@ -435,7 +456,7 @@ fn fireOne(instance_id: i32, data: *TimerData, now_ms: u64, queued: *@import("js
     if (data.closing or !data.is_interval) {
         if (!data.closing) {
             data.closing = true;
-            dispatch.timerFreeValue(data.backend_tag, data.ctx_addr, data.callbackBytes());
+            freeTimerValBytes(data.ctx_addr, data.callbackBytes());
             data.clearCallback();
         }
         destroyTimerData(data);

@@ -8,7 +8,6 @@ pub const AllocatorLimit = struct {
 pub const baseline_c_symbols = [_][]const u8{
     "jsbay_async_cancel",
     "jsbay_async_complete",
-    "jsbay_available_backends",
     "jsbay_engine_attach_loop",
     "jsbay_engine_begin_shutdown",
     "jsbay_engine_bind_local",
@@ -119,7 +118,6 @@ pub const baseline_c_symbols = [_][]const u8{
 
 /// Top-level public Zig exports tracked by the baseline gate in `src/root.zig`.
 pub const baseline_root_exports = [_][]const u8{
-    "multi_pack",
     "types",
     "value",
     "backend",

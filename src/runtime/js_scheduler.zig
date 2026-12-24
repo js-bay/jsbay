@@ -102,7 +102,6 @@ pub fn checkpointInstanceAfterExecution(execution: *Execution) void {
     const instance = instance_map.getInstance(execution.instance_id);
     if (instance) |inst| switch (inst.engine_handles) {
         .mono => |m| if (ActiveEngine.hasPendingCheckpointWork(m.ctx)) checkpoint(execution.instance_id, m.ctx),
-        .packed_alt => |a| if (@import("../backend_dispatch.zig").hasPendingCheckpointWorkPacked(a.tag, .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr })) checkpointInstance(execution.instance_id),
     };
     execution.endBudget();
 }
@@ -208,20 +207,6 @@ pub fn checkpointInstance(instance_id: i32) void {
     defer cpu_scope.end();
     switch (instance.engine_handles) {
         .mono => |m| checkpoint(instance_id, m.ctx),
-        .packed_alt => |a| {
-            var guard = instance.loop.scheduler.beginCheckpoint() orelse return;
-            defer guard.end();
-            if (!instance.loop.scheduler.beginBackendDrain()) return;
-            defer instance.loop.scheduler.endBackendDrain();
-            if (!instance_map.isTeardownPending(instance_id)) {
-                if (!@import("runtime_control.zig").beginExecutionBudget(instance_id)) return;
-                defer @import("runtime_control.zig").endExecutionBudget(instance_id);
-                @import("../backend_dispatch.zig").processPendingJobsPacked(a.tag, .{
-                    .runtime_addr = a.runtime_addr,
-                    .ctx_addr = a.ctx_addr,
-                });
-            }
-        },
     }
 }
 

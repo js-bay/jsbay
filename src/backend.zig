@@ -6,23 +6,6 @@ pub const BackendType = @TypeOf(build_options.backend);
 
 pub const active_backend = build_options.backend;
 
-/// Bitmask of engines linked into this artifact (`-Dbackends=` / single `-Dbackend=`).
-pub const packed_backend_bits: u32 = build_options.packed_backend_bits;
-pub const multi_pack: bool = build_options.multi_pack;
-
-pub fn isPacked(tag: BackendType) bool {
-    const bit: u32 = switch (tag) {
-        .quickjs_ng => 1 << 0,
-        .quickjs => 1 << 1,
-        .jsc => 1 << 2,
-        .escargot => 1 << 3,
-        .hermes => 1 << 4,
-        .jsvm => 1 << 5,
-        .v8 => 1 << 6,
-    };
-    return (packed_backend_bits & bit) != 0;
-}
-
 /// Whether the engine exposes the QuickJS C-value API used by these shared host capabilities.
 pub fn isQuickJsApiBackend(tag: BackendType) bool {
     return tag == .quickjs or tag == .quickjs_ng;
@@ -99,7 +82,6 @@ pub fn EngineModule(comptime tag: BackendType) type {
 
 /// C ABI `jsbay_backend_t` values (keep in sync with include/jsbay.h).
 pub const BackendC = enum(c_int) {
-    primary = 0,
     quickjs_ng = 1,
     quickjs = 2,
     jsc = 3,
@@ -134,21 +116,6 @@ pub fn backendToC(tag: BackendType) BackendC {
     };
 }
 
-/// Map a C backend tag to Zig. `primary` (0) resolves to the pack primary. Unknown integers return null.
-pub fn backendFromC(raw: c_int) ?BackendType {
-    if (raw == @backingInt(BackendC.primary)) return active_backend;
-    return switch (raw) {
-        @backingInt(BackendC.quickjs_ng) => .quickjs_ng,
-        @backingInt(BackendC.quickjs) => .quickjs,
-        @backingInt(BackendC.jsc) => .jsc,
-        @backingInt(BackendC.escargot) => .escargot,
-        @backingInt(BackendC.hermes) => .hermes,
-        @backingInt(BackendC.jsvm) => .jsvm,
-        @backingInt(BackendC.v8) => .v8,
-        else => null,
-    };
-}
-
 /// Capability bits for `jsbay_engine_capabilities_t.flags` (docs/embedding.md rows + draft §3.2).
 pub const CapabilityFlags = struct {
     pub const heap_stack_limit: u32 = 1 << 0;
@@ -162,16 +129,11 @@ pub const CapabilityFlags = struct {
 
 /// Derive capability flags from existing backend predicates / branches — not a parallel myth table.
 pub fn libraryCapabilityFlags() u32 {
-    return capabilityFlagsFor(active_backend, true);
-}
-
-/// Derive capabilities for an instance using the selected backend and primary-only public API limits.
-pub fn capabilityFlagsFor(tag: BackendType, primary: bool) u32 {
-    return capabilityFlagsForInstance(tag, primary, false);
+    return capabilityFlagsForInstance(active_backend, false);
 }
 
 /// Derive instance capabilities including per-instance cooperative execution policy.
-pub fn capabilityFlagsForInstance(tag: BackendType, primary: bool, cooperative: bool) u32 {
+pub fn capabilityFlagsForInstance(tag: BackendType, cooperative: bool) u32 {
     var flags: u32 = 0;
     // Interrupt + execution deadline only when mid-script requestInterrupt is real (QJS interrupt handler / JSC time-limit / V8 TerminateExecution). Escargot/Hermes/JSVM and cooperative instances refuse requestInterrupt — clear CAP_INTERRUPT_DEADLINE so capability discovery matches runtime_control.supportsMidScriptUserInterrupt.
     const interrupt_supported = !cooperative and ((!isSpikeBackend(tag) and tag != .jsvm and (tag != .jsc or
@@ -184,8 +146,8 @@ pub fn capabilityFlagsForInstance(tag: BackendType, primary: bool, cooperative: 
         flags |= CapabilityFlags.heap_stack_limit;
         flags |= CapabilityFlags.heap_usage_snapshot;
         // Typed bytecode and cache evaluation use the primary typed context.
-        if (primary) flags |= CapabilityFlags.explicit_bytecode;
-        if (primary and build_options.bytecode_cache) {
+        flags |= CapabilityFlags.explicit_bytecode;
+        if (build_options.bytecode_cache) {
             flags |= CapabilityFlags.persistent_bytecode_cache;
         }
     } else if (tag == .jsvm) {
@@ -193,15 +155,15 @@ pub fn capabilityFlagsForInstance(tag: BackendType, primary: bool, cooperative: 
     } else if (isV8Backend(tag)) {
         // V8 exposes Isolate heap stats cleanly, while dynamic mid-runtime memory limits remain unsupported (create-time max_heap_size is separate).
         flags |= CapabilityFlags.heap_usage_snapshot;
-        if (primary) flags |= CapabilityFlags.explicit_bytecode;
-        if (primary and build_options.bytecode_cache) {
+        flags |= CapabilityFlags.explicit_bytecode;
+        if (build_options.bytecode_cache) {
             flags |= CapabilityFlags.persistent_bytecode_cache;
         }
     }
-    if (primary and (supportsDebugger(tag) or isHermesBackend(tag) or isV8Backend(tag)) and build_options.inspector) {
+    if ((supportsDebugger(tag) or isHermesBackend(tag) or isV8Backend(tag)) and build_options.inspector) {
         flags |= CapabilityFlags.cdp_source_debugger;
     }
-    if (primary and tag == .jsc) {
+    if (tag == .jsc) {
         flags |= CapabilityFlags.safari_web_inspector;
     }
     return flags;

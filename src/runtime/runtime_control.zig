@@ -48,7 +48,7 @@ const isHandlerReady = control_registry.isHandlerReady;
 const takeState = control_registry.takeState;
 
 fn jscPollingControlsUnavailable(state: *const InterruptState) bool {
-    if (comptime !backend.isPacked(.jsc)) return false;
+    if (comptime !(backend.active_backend == .jsc)) return false;
     return state.backend_tag == .jsc and !@import("../backend/jsc/polling_config.zig").supportsInterrupt();
 }
 
@@ -115,7 +115,7 @@ pub fn requestInterrupt(instance_id: i32) bool {
         return false;
     }
     const polling_enabled = if (state.backend_tag == .jsc) blk: {
-        if (comptime backend.isPacked(.jsc)) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
+        if (comptime (backend.active_backend == .jsc)) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
         break :blk false;
     } else true;
     if (!supportsMidScriptUserInterruptForState(state, polling_enabled)) {
@@ -675,7 +675,7 @@ pub fn clearStopInterrupt(instance_id: i32) bool {
 }
 
 fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
-    if (comptime !(backend.active_backend == .jsc or backend.isPacked(.jsc))) return;
+    if (comptime !(backend.active_backend == .jsc or (backend.active_backend == .jsc))) return;
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
     const inst = lease.inst;
@@ -710,12 +710,6 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
         .mono => |m| if (backend.active_backend == .jsc) {
             const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(interrupt_state);
             const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
-            jsc_mod.jscArmWatchdogPeriod(group, jsc_state, period_sec);
-        },
-        .packed_alt => |a| if (a.tag == .jsc) {
-            const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(interrupt_state);
-            const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
-            const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(ctx));
             jsc_mod.jscArmWatchdogPeriod(group, jsc_state, period_sec);
         },
     }

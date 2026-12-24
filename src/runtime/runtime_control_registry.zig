@@ -62,7 +62,7 @@ pub const InterruptState = extern struct {
     generation: u64 = 0,
     cooperative: bool = false,
     /// Backend tag used by control-plane calls while holding registry_mutex.
-    backend_tag: backend.BackendC = .primary,
+    backend_tag: backend.BackendC = backend.libraryBackendC(),
     handler_status: HandlerStatus = .ready,
     registration_waiters: usize = 0,
     active_handler_users: usize = 0,
@@ -96,13 +96,13 @@ fn assertTrampolinePrefix(comptime Shadow: type) void {
 }
 
 comptime {
-    if (backend.isPacked(.quickjs)) {
+    if ((backend.active_backend == .quickjs)) {
         assertTrampolinePrefix(@import("../backend/quickjs/runtime_control.zig").QjsInterruptState);
     }
-    if (backend.isPacked(.quickjs_ng)) {
+    if ((backend.active_backend == .quickjs_ng)) {
         assertTrampolinePrefix(@import("../backend/quickjs_ng/runtime_control.zig").QjsInterruptState);
     }
-    if (backend.isPacked(.jsc)) {
+    if ((backend.active_backend == .jsc)) {
         assertTrampolinePrefix(@import("../backend/jsc/runtime_control.zig").JscInterruptState);
     }
 }
@@ -325,28 +325,6 @@ fn installInterruptHandler(inst: *instance_map.EngineInstance, state: *Interrupt
             },
             .escargot, .hermes, .jsvm, .v8 => {},
         },
-        .packed_alt => |a| {
-            // Dispatch by the instance backend so non-primary packs get interrupt/time-limit handlers too.
-            inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
-                if (a.tag == cand) {
-                    if (comptime !(backend.isPacked(cand) or cand == backend.active_backend)) return false;
-                    if (comptime backend.isQuickJsApiBackend(cand)) {
-                        const E = backend.Engine(cand);
-                        const Mod = backend.EngineModule(cand);
-                        const qjs_state: *Mod.QjsInterruptState = @ptrCast(state);
-                        const rt: E.Runtime = @ptrFromInt(a.runtime_addr);
-                        Mod.qjsInstallInterruptHandler(rt, qjs_state);
-                    } else if (!state.cooperative) {
-                        const jsc_mod = @import("../backend/jsc.zig");
-                        const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(state);
-                        const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
-                        const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(ctx));
-                        jsc_mod.jscInstallInterruptHandler(group, jsc_state);
-                    }
-                    break;
-                }
-            } else return false;
-        },
     }
 
     return true;
@@ -416,25 +394,6 @@ pub fn deinitForInstanceWithWaitObserver(
                 },
                 .escargot, .hermes, .jsvm, .v8 => {},
             },
-            .packed_alt => |a| {
-                inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
-                    if (a.tag == cand) {
-                        if (comptime !(backend.isPacked(cand) or cand == backend.active_backend)) break;
-                        if (comptime backend.isQuickJsApiBackend(cand)) {
-                            const E = backend.Engine(cand);
-                            const Mod = backend.EngineModule(cand);
-                            const rt: E.Runtime = @ptrFromInt(a.runtime_addr);
-                            Mod.qjsUninstallInterruptHandler(rt);
-                        } else if (!state.cooperative) {
-                            const jsc_mod = @import("../backend/jsc.zig");
-                            const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
-                            const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(ctx));
-                            jsc_mod.jscUninstallInterruptHandler(group);
-                        }
-                        break;
-                    }
-                }
-            },
         }
     }
 
@@ -494,7 +453,16 @@ pub fn supportsMidScriptUserInterruptForBackend(tag: backend.BackendType, jsc_po
 
 pub fn supportsMidScriptUserInterruptForState(state: *const InterruptState, jsc_polling_enabled: bool) bool {
     if (state.cooperative) return false;
-    const tag = backend.backendFromC(@backingInt(state.backend_tag)) orelse return false;
+    const tag: backend.BackendType = switch (state.backend_tag) {
+        .quickjs_ng => .quickjs_ng,
+        .quickjs => .quickjs,
+        .jsc => .jsc,
+        .escargot => .escargot,
+        .hermes => .hermes,
+        .jsvm => .jsvm,
+        .v8 => .v8,
+        _ => return false,
+    };
     return supportsMidScriptUserInterruptForBackend(tag, jsc_polling_enabled);
 }
 

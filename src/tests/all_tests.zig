@@ -26,9 +26,7 @@ comptime {
     _ = @import("../test_api.zig");
     _ = @import("value_tests.zig");
     _ = @import("string_roundtrip_tests.zig");
-    _ = @import("backend_dispatch_tests.zig");
     _ = @import("engine_tests.zig");
-    _ = @import("engine_alt_tests.zig");
     // engine_thread: spike smoke already covers start/id/stop/post/wait; import full suite and Skip only cases that need interrupt/heap/bind-sync not yet green on Escargot/Hermes.
     _ = @import("engine_thread_value_tests.zig");
     _ = @import("engine_thread_boundary_tests.zig");
@@ -102,7 +100,6 @@ comptime {
     _ = @import("mapset_tests.zig");
     // ESM: Escargot ModuleLoader; Hermes skips inside modules_tests.
     _ = @import("modules_tests.zig");
-    _ = @import("modules_pack_tests.zig");
     if (!spike or backend.isV8Backend(backend.active_backend)) {
         _ = @import("c_api_tests.zig");
         if (!spike) _ = @import("generation_scope_tests.zig");

@@ -1498,7 +1498,6 @@ test "c_api: cooperative execution_policy clears interrupt capability and refuse
     const id = helpers.nextInstanceId();
     var opts = c_api.EngineCreateOptionsC{
         .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-        .backend = .primary,
         .execution_policy = 1, // JSBAY_EXECUTION_COOPERATIVE
     };
     try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));

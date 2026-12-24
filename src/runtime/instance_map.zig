@@ -37,16 +37,9 @@ pub const RefBookkeeping = struct {
 };
 
 pub const EngineHandles = union(enum) {
-    /// Pack primary — typed ActiveEngine handles used by the monomorphic shared layers.
     mono: struct {
         runtime: ActiveEngine.Runtime,
         ctx: ActiveEngine.Context,
-    },
-    /// Non-primary packed backend — erased pointers; lifecycle via `backend_dispatch`.
-    packed_alt: struct {
-        tag: backend.BackendType,
-        runtime_addr: usize,
-        ctx_addr: usize,
     },
 };
 
@@ -63,29 +56,16 @@ pub const EngineInstance = struct {
         self.ref_bookkeeping.mutex.deinit();
     }
 
-    pub fn backendTag(self: *const EngineInstance) backend.BackendType {
-        return switch (self.engine_handles) {
-            .mono => backend.active_backend,
-            .packed_alt => |a| a.tag,
-        };
-    }
-
-    pub fn isPrimaryBackend(self: *const EngineInstance) bool {
-        return self.engine_handles == .mono;
+    pub fn backendTag(_: *const EngineInstance) backend.BackendType {
+        return backend.active_backend;
     }
 
     pub fn monoCtx(self: *const EngineInstance) ?ActiveEngine.Context {
-        return switch (self.engine_handles) {
-            .mono => |m| m.ctx,
-            .packed_alt => null,
-        };
+        return self.engine_handles.mono.ctx;
     }
 
     pub fn monoRuntime(self: *const EngineInstance) ?ActiveEngine.Runtime {
-        return switch (self.engine_handles) {
-            .mono => |m| m.runtime,
-            .packed_alt => null,
-        };
+        return self.engine_handles.mono.runtime;
     }
 
     pub fn isTeardownPendingAtomic(self: *const EngineInstance) bool {
@@ -196,7 +176,6 @@ pub fn backendTagOf(instance_id: i32) ?backend.BackendType {
     const inst = instances.get(instance_id) orelse return null;
     return switch (inst.engine_handles) {
         .mono => null,
-        .packed_alt => |a| a.tag,
     };
 }
 
@@ -279,15 +258,7 @@ pub fn getPtrs(instance_id: i32) ?InstancePtrs {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    return switch (inst.engine_handles) {
-        .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
-        // Existence must succeed for packed-alt; ctx is a typed placeholder and must not be used with ActiveEngine.* — use backend_dispatch instead.
-        .packed_alt => |a| .{
-            .ctx = @ptrFromInt(0),
-            .loop = inst.loop,
-            .backend_tag = a.tag,
-        },
-    };
+    return .{ .ctx = inst.engine_handles.mono.ctx, .loop = inst.loop, .backend_tag = backend.active_backend };
 }
 
 /// Short-lived lease for cross-thread control-plane entry points that touch `loop` outside the registry lock.
@@ -312,14 +283,7 @@ pub fn beginControlPlane(instance_id: i32) ?ControlLease {
     inst.dispatch_mutex.unlock();
     return .{
         .inst = inst,
-        .ptrs = switch (inst.engine_handles) {
-            .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
-            .packed_alt => |a| .{
-                .ctx = @ptrFromInt(0),
-                .loop = inst.loop,
-                .backend_tag = a.tag,
-            },
-        },
+        .ptrs = .{ .ctx = inst.engine_handles.mono.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
     };
 }
 
@@ -336,7 +300,6 @@ pub fn beginTeardownSignals(instance_id: i32, generation: u64) ?ControlLease {
         .inst = inst,
         .ptrs = switch (inst.engine_handles) {
             .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
-            .packed_alt => |a| .{ .ctx = @ptrFromInt(0), .loop = inst.loop, .backend_tag = a.tag },
         },
     };
 }
@@ -510,7 +473,6 @@ pub fn findByContextAddr(ctx_addr: usize) ?i32 {
         if (inst.teardown_pending) continue;
         const match = switch (inst.engine_handles) {
             .mono => |m| @intFromPtr(m.ctx) == ctx_addr,
-            .packed_alt => |a| a.ctx_addr == ctx_addr,
         };
         if (match) return entry.key_ptr.*;
     }

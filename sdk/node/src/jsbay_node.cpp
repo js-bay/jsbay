@@ -3446,7 +3446,6 @@ static napi_value createEngine(napi_env env, int32_t id, jsbay_log_handler_t log
         return throwText(env, "instanceId must be a positive int32");
     jsbay_engine_create_options_t options{};
     options.struct_size = sizeof(options);
-    options.backend = JSBAY_BACKEND_PRIMARY;
     if (log_handler || bridge) {
         options.log_handler = log_handler ? log_handler : nodeLogHandler;
         options.log_user_data = log_handler ? user_data : reinterpret_cast<void *>(bridge->token);

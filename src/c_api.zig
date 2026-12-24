@@ -13,7 +13,6 @@ const runtime_control = @import("runtime/runtime_control.zig");
 const engine_thread = @import("runtime/engine_thread.zig");
 const inspector_mod = @import("inspector/root.zig");
 const api_value = @import("abi/api_value.zig");
-const packed_api_value = @import("abi/packed_api_value.zig");
 const typed_eval = @import("script/typed_eval.zig");
 const api_backend = @import("abi/api_backend.zig");
 const api_bind = @import("abi/api_bind.zig");
@@ -122,7 +121,7 @@ pub export fn jsbay_engine_capabilities(instance_id: c_int, out_caps: ?*EngineCa
     const filled = EngineCapabilitiesC{
         .struct_size = caller_size,
         .backend = backend.backendToC(tag),
-        .flags = backend.capabilityFlagsForInstance(tag, lease.inst.isPrimaryBackend(), lease.inst.execution_policy == .cooperative),
+        .flags = backend.capabilityFlagsForInstance(tag, lease.inst.execution_policy == .cooperative),
     };
     const copy_len = @min(caller_size, @sizeOf(EngineCapabilitiesC));
     const src: [*]const u8 = @ptrCast(&filled);
@@ -133,31 +132,14 @@ pub export fn jsbay_engine_capabilities(instance_id: c_int, out_caps: ?*EngineCa
     return true;
 }
 
-const multi_pack = @import("multi_pack.zig");
-
 pub const EngineCreateOptionsC = extern struct {
     struct_size: u32,
-    backend: BackendC = .primary,
     log_handler: ?types.LogHandler = null,
     log_user_data: ?*anyopaque = null,
     /// Create-time heap cap in bytes (Hermes MaxHeapSize). Ignored by other backends when zero.
     max_heap_size: u64 = 0,
     execution_policy: c_int = 0,
 };
-
-/// Packed backends in this artifact (create-time select candidates). Writes up to `cap` tags into `out` when non-NULL; always returns the packed count (required capacity). Callers must clamp iteration to `min(returned, cap)`.
-pub export fn jsbay_available_backends(out_backends: ?[*]BackendC, cap: usize) usize {
-    var buf: [8]multi_pack.Backend = undefined;
-    const n = multi_pack.availableBackends(&buf);
-    if (out_backends) |out| {
-        const write_n = @min(n, cap);
-        var i: usize = 0;
-        while (i < write_n) : (i += 1) {
-            out[i] = backend.backendToC(buf[i]);
-        }
-    }
-    return n;
-}
 
 pub fn ensureValueRegistry() void {
     _ = api_value.ensureInitialized(std.heap.c_allocator);
@@ -179,15 +161,12 @@ pub export fn jsbay_engine_create_ex(
     if (out_result.struct_size < @sizeOf(EngineCreateResultC)) return API_INVALID_ARGUMENT;
     out_result.generation = 0;
 
-    var requested = backend.active_backend;
     var log_handler: ?types.LogHandler = null;
     var log_user_data: ?*anyopaque = null;
     var max_heap_size: usize = 0;
     var exec_policy: types.ExecutionPolicy = .interruptible;
     if (options_arg) |options| {
-        if (options.struct_size < 8) return API_INVALID_ARGUMENT;
-        requested = backend.backendFromC(@backingInt(options.backend)) orelse return API_INVALID_ARGUMENT;
-        if (!backend.isPacked(requested)) return API_UNSUPPORTED;
+        if (options.struct_size < @sizeOf(u32)) return API_INVALID_ARGUMENT;
         if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "log_handler") + @sizeOf(?types.LogHandler)) log_handler = options.log_handler;
         if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "log_user_data") + @sizeOf(?*anyopaque)) log_user_data = options.log_user_data;
         if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "max_heap_size") + @sizeOf(u64)) max_heap_size = @intCast(options.max_heap_size);
@@ -206,18 +185,15 @@ pub export fn jsbay_engine_create_ex(
     config.max_heap_size = max_heap_size;
     config.execution_policy = exec_policy;
 
-    const created_gen = engine.createWithBackendGeneration(id, config, requested) catch |err| {
+    const created_gen = engine.createWithError(id, config) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.ResourceInitFailed, error.ExecutionCpuInitFailed => API_OUT_OF_MEMORY,
-            error.BackendNotPacked => API_UNSUPPORTED,
             error.InstanceAlreadyExists, error.RuntimeInitFailed, error.ContextInitFailed, error.InstanceInsertFailed, error.TeardownWorkerStartFailed => API_INVALID_ARGUMENT,
         };
     };
-    if (requested == backend.active_backend) {
-        if (!runtime_control.init(id)) {
-            engine.destroyGeneration(id, created_gen);
-            return API_INVALID_ARGUMENT;
-        }
+    if (!runtime_control.init(id)) {
+        engine.destroyGeneration(id, created_gen);
+        return API_INVALID_ARGUMENT;
     }
     ensureValueRegistry();
     if (!api_value.noteCreatedForGeneration(id, created_gen)) {
@@ -229,18 +205,12 @@ pub export fn jsbay_engine_create_ex(
     return API_OK;
 }
 
-/// Create-time engine select. `backend == .primary` (0) selects the pack primary. Any packed backend (including non-primary) creates an instance; non-packed tags fail. Non-primary packed instances support create/eval/destroy plus the typed Value surface wired through packed_api_value; bytecode cache and bind/inspector remain primary-only.
 pub export fn jsbay_engine_create_with_options(
     instance_id: c_int,
     options_arg: ?*const EngineCreateOptionsC,
 ) bool {
     const options = options_arg orelse return false;
     if (options.struct_size < @sizeOf(u32)) return false;
-    if (options.struct_size < 8) return false;
-
-    const raw_backend: c_int = @backingInt(options.backend);
-    const requested = backend.backendFromC(raw_backend) orelse return false;
-    if (!backend.isPacked(requested)) return false;
 
     const log_handler: ?types.LogHandler = if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "log_handler") + @sizeOf(?types.LogHandler))
         options.log_handler
@@ -264,10 +234,9 @@ pub export fn jsbay_engine_create_with_options(
             else => return false,
         };
     }
-    const created_gen = engine.createWithBackendGeneration(id, config, requested) catch |err| {
+    const created_gen = engine.createWithError(id, config) catch |err| {
         if (log_handler) |lh| switch (err) {
             error.OutOfMemory => lh(id, .err, "engine creation failed: out of memory", log_user_data),
-            error.BackendNotPacked => lh(id, .err, "engine creation failed: backend not packed", log_user_data),
             error.ContextInitFailed => lh(id, .err, "engine creation failed: context init failed", log_user_data),
             error.ExecutionCpuInitFailed => lh(id, .err, "engine creation failed: cpu init failed", log_user_data),
             error.InstanceAlreadyExists => lh(id, .err, "engine creation failed: instance already exists", log_user_data),
@@ -278,12 +247,9 @@ pub export fn jsbay_engine_create_with_options(
         };
         return false;
     };
-    // runtime_control is mono-only; packed-alt skips it inside createWithBackend.
-    if (requested == backend.active_backend) {
-        if (!runtime_control.init(id)) {
-            engine.destroyGeneration(id, created_gen);
-            return false;
-        }
+    if (!runtime_control.init(id)) {
+        engine.destroyGeneration(id, created_gen);
+        return false;
     }
     ensureValueRegistry();
     if (!api_value.noteCreatedForGeneration(id, created_gen)) {
@@ -292,221 +258,6 @@ pub export fn jsbay_engine_create_with_options(
     }
     if (log_handler) |lh| lh(id, .info, "jsbay create ok", log_user_data);
     return true;
-}
-
-test "c_api: available_backends matches packed bits" {
-    const n = jsbay_available_backends(null, 0);
-    try std.testing.expectEqual(multi_pack.packedCount(), n);
-    try std.testing.expect(n >= 1);
-
-    var buf: [8]BackendC = undefined;
-    const written = jsbay_available_backends(&buf, buf.len);
-    try std.testing.expectEqual(n, written);
-    var i: usize = 0;
-    while (i < written) : (i += 1) {
-        const tag = backend.backendFromC(@backingInt(buf[i])) orelse return error.BadBackendTag;
-        try std.testing.expect(backend.isPacked(tag));
-        try std.testing.expect(buf[i] != .primary);
-    }
-
-    // Cap smaller than packed count still returns full count.
-    if (n >= 1) {
-        var one: [1]BackendC = undefined;
-        const reported = jsbay_available_backends(&one, 1);
-        try std.testing.expectEqual(n, reported);
-        try std.testing.expect(one[0] != .primary);
-    }
-}
-
-test "c_api: create_with_options non-primary packed create eval destroy" {
-    // When multi-pack includes a non-primary engine, create/eval/destroy must work (Apple NG+JSC).
-    var buf: [8]BackendC = undefined;
-    const n = jsbay_available_backends(&buf, buf.len);
-    const primary = backend.libraryBackendC();
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (buf[i] == primary) continue;
-        const id = @import("tests/test_helpers.zig").nextInstanceId();
-        var opts = EngineCreateOptionsC{
-            .struct_size = @sizeOf(EngineCreateOptionsC),
-            .backend = buf[i],
-        };
-        try std.testing.expect(jsbay_engine_create_with_options(id, &opts));
-        defer jsbay_engine_destroy(id);
-        const tag = backend.backendFromC(@backingInt(buf[i])).?;
-        const ev = engine.evalScript(id, "1+1", "<c-api-alt>");
-        defer {
-            if (ev.result) |s| std.heap.c_allocator.free(@constCast(s));
-            if (ev.err_is_heap) {
-                if (ev.err) |e| std.heap.c_allocator.free(@constCast(e));
-            }
-        }
-        try std.testing.expect(ev.err == null);
-        try std.testing.expectEqualStrings("2", ev.result.?);
-        _ = tag;
-    }
-    // Single-pack Linux: loop body skipped; dual pack (Apple NG+JSC) exercises create/eval/destroy here.
-}
-
-test "c_api: packed-alt typed evaluate + retain/release (real non-primary when packed)" {
-    var buf: [8]BackendC = undefined;
-    const n = jsbay_available_backends(&buf, buf.len);
-    const primary = backend.libraryBackendC();
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (buf[i] == primary) continue;
-        const id = @import("tests/test_helpers.zig").nextInstanceId();
-        var opts = EngineCreateOptionsC{
-            .struct_size = @sizeOf(EngineCreateOptionsC),
-            .backend = buf[i],
-        };
-        try std.testing.expect(jsbay_engine_create_with_options(id, &opts));
-        defer jsbay_engine_destroy(id);
-        var value: u64 = 0;
-        var exception: u64 = 0;
-        const source = "40+2";
-        const filename = "<alt-eval>";
-        try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
-        defer _ = jsbay_value_release(value);
-        try std.testing.expectEqual(@as(u64, 0), exception);
-        try std.testing.expect(packed_api_value.isPackedHandle(value));
-        var retained: u64 = 0;
-        try std.testing.expectEqual(API_OK, jsbay_value_retain(value, &retained));
-        try std.testing.expectEqual(API_OK, jsbay_value_release(retained));
-    }
-}
-
-const TestPackedAltInstance = struct {
-    id: i32,
-    const NoteCreatedFn = *const fn (i32, ?*anyopaque) bool;
-
-    fn create() !TestPackedAltInstance {
-        return createWith(std.heap.c_allocator, registerValueOwner, null);
-    }
-
-    fn registerValueOwner(id: i32, _: ?*anyopaque) bool {
-        return api_value.noteCreated(id);
-    }
-
-    fn createWith(allocator: std.mem.Allocator, note_created: NoteCreatedFn, note_created_context: ?*anyopaque) !TestPackedAltInstance {
-        const helpers = @import("tests/test_helpers.zig");
-        const instance_map = @import("runtime/instance_map.zig");
-        const event_loop = @import("js_event_loop");
-        const timers = @import("runtime/timers.zig");
-        const backend_dispatch = @import("backend_dispatch.zig");
-        const id = helpers.nextInstanceId();
-        const tag = backend.active_backend;
-
-        const loop = event_loop.Driver.create(allocator) catch return error.LoopCreateFailed;
-
-        const handles = backend_dispatch.createPacked(tag) orelse {
-            loop.destroy();
-            return error.CreatePackedFailed;
-        };
-
-        backend_dispatch.finishCreate(tag, handles, id, 256 * 1024);
-        const instance = allocator.create(instance_map.EngineInstance) catch {
-            backend_dispatch.destroyPacked(tag, handles);
-            loop.destroy();
-            return error.Oom;
-        };
-
-        const resources = @import("runtime/resource_limits.zig").Budget.create(allocator, .{}) orelse {
-            backend_dispatch.destroyPacked(tag, handles);
-            loop.destroy();
-            allocator.destroy(instance);
-            return error.BudgetFailed;
-        };
-
-        instance.* = .{
-            .allocator = allocator,
-            .resources = resources,
-            .execution_cpu = null,
-            .instance_id = id,
-            .engine_handles = .{ .packed_alt = .{ .tag = tag, .runtime_addr = handles.runtime_addr, .ctx_addr = handles.ctx_addr } },
-            .loop = loop,
-            .timers = timers.TimerRegistry.init(),
-        };
-
-        if (!instance_map.insert(instance)) {
-            backend_dispatch.destroyPacked(tag, handles);
-            loop.destroy();
-            resources.deinit();
-            instance.deinitSynchronization();
-            allocator.destroy(instance);
-            return error.InsertFailed;
-        }
-        errdefer if (instance_map.getInstance(id) != null) jsbay_engine_destroy(id);
-
-        ensureValueRegistry();
-        try std.testing.expect(note_created(id, note_created_context));
-        return .{ .id = id };
-    }
-
-    fn deinit(self: TestPackedAltInstance) void {
-        const instance_map = @import("runtime/instance_map.zig");
-        if (instance_map.getInstance(self.id) != null) jsbay_engine_destroy(self.id);
-    }
-};
-
-test "c_api: packed-alt fixture destroys instance when value registration fails" {
-    if (comptime backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    const instance_map = @import("runtime/instance_map.zig");
-    const RejectedRegistration = struct {
-        id: ?i32 = null,
-
-        fn reject(id: i32, context: ?*anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(context.?));
-            self.id = id;
-            return false;
-        }
-    };
-
-    var rejected = RejectedRegistration{};
-    const result = TestPackedAltInstance.createWith(std.testing.allocator, RejectedRegistration.reject, &rejected);
-    try std.testing.expectError(error.TestUnexpectedResult, result);
-    const id = rejected.id orelse return error.RegistrationNotAttempted;
-    defer if (instance_map.getInstance(id) != null) jsbay_engine_destroy(id);
-    try std.testing.expect(instance_map.getInstance(id) == null);
-    try std.testing.expect(!api_value.hasOwner(id));
-}
-
-test "c_api: forced packed_alt evaluate, retain/release, loop UNSUPPORTED, and destroy stale" {
-    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) return error.SkipZigTest;
-    var fixture = try TestPackedAltInstance.create();
-    defer fixture.deinit();
-    const id = fixture.id;
-
-    var empty_opts = EvalOptions{
-        .struct_size = @sizeOf(EvalOptions),
-        .cache_dir = .{ .data = null, .len = 0 },
-        .cache_version = .{ .data = null, .len = 0 },
-        .out_cache_hit = null,
-    };
-    var value: u64 = 0;
-    var exception: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_evaluate(id, .{ .data = "40+2", .len = 4 }, .{ .data = "<forced-alt>", .len = 12 }, &empty_opts, &value, &exception));
-    try std.testing.expectEqual(@as(u64, 0), exception);
-    try std.testing.expect(packed_api_value.isPackedHandle(value));
-
-    var retained: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_value_retain(value, &retained));
-    try std.testing.expectEqual(API_OK, jsbay_value_release(retained));
-
-    var fn_out: u64 = 0;
-    const unsupported_cb = struct {
-        fn run(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, _: *u64, _: *u64) callconv(.c) c_int {
-            return API_OK;
-        }
-    }.run;
-    try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_bind_local(id, .{ .data = "host", .len = 4 }, &unsupported_cb, null, null, &fn_out, &exception));
-    try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_attach_loop(id, &noopLoopSchedule, &noopLoopCancel, null));
-    try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_detach_loop(id));
-    try std.testing.expectEqual(API_UNSUPPORTED, jsbay_engine_run_loop(id));
-
-    jsbay_engine_destroy(id);
-    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_retain(value, &retained));
-    try std.testing.expectEqual(API_STALE_VALUE, jsbay_value_release(value));
 }
 
 pub const ShutdownStatusC = extern struct {
@@ -865,7 +616,6 @@ pub const LoopCancel = *const fn (?*anyopaque) callconv(.c) void;
 pub export fn jsbay_engine_attach_loop(instance_id: c_int, schedule: ?LoopSchedule, cancel: ?LoopCancel, user_data: ?*anyopaque) c_int {
     const id: i32 = @intCast(instance_id);
     if (schedule == null or cancel == null) return API_INVALID_ARGUMENT;
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     if (engine.getContext(id) == null or @import("runtime/instance_map.zig").isTeardownPending(id)) return API_INSTANCE_NOT_FOUND;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     engine.attachLoop(id, .{ .context = user_data, .schedule = schedule.?, .cancel = cancel.? }) catch |err| {
@@ -880,7 +630,6 @@ pub export fn jsbay_engine_attach_loop(instance_id: c_int, schedule: ?LoopSchedu
 
 pub export fn jsbay_engine_detach_loop(instance_id: c_int) c_int {
     const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     if (engine.getContext(id) == null) return API_INSTANCE_NOT_FOUND;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     engine.detachLoop(id);
@@ -897,7 +646,6 @@ pub export fn jsbay_engine_loop_status(instance_id: c_int) c_int {
 
 pub export fn jsbay_engine_run_loop(instance_id: c_int) c_int {
     const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     if (engine.getContext(id) == null or @import("runtime/instance_map.zig").isTeardownPending(id)) return API_INSTANCE_NOT_FOUND;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     const inst = @import("runtime/instance_map.zig").getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
@@ -1025,7 +773,6 @@ fn acceptsPublicSubmission(instance_id: i32, generation: u64) bool {
 
         pub fn call(self: @This(), inst: *instance_registry.EngineInstance) ?bool {
             return inst.generation == self.expected_generation and
-                inst.isPrimaryBackend() and
                 !inst.teardown_pending and
                 !inst.task_admission_closed;
         }
@@ -1309,7 +1056,6 @@ pub export fn jsbay_engine_set_error_observer(
         return if (@import("runtime/instance_map.zig").isTeardownPending(id) or !api_value.hasOwner(id)) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
     }
     defer engine.finishEvalEntry(id, lease);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     if (@import("runtime/instance_map.zig").getInstance(id)) |inst| {
         if (inst.loop.lastError() != null) return API_LOOP_FAILED;
     } else return API_INSTANCE_NOT_FOUND;
@@ -1558,18 +1304,6 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
         return API_OK;
     }
     _ = api_value.ensureInitialized(std.heap.c_allocator);
-    if (!val.isHandle() and packed_api_value.isPackedHandle(value)) {
-        const instance_id = packed_api_value.instanceFor(value) orelse return API_STALE_VALUE;
-        if (!api_value.isOwner(instance_id)) return API_WRONG_THREAD;
-        const entry = packed_api_value.get(value) orelse return API_STALE_VALUE;
-        var op = switch (beginPackedCleanupOp(entry.instance_id, entry.tag, entry.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer op.deinit();
-        out_value.* = packed_api_value.retain(value) orelse return API_OUT_OF_MEMORY;
-        return API_OK;
-    }
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
     const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
     if (!value_operation.hasAdmissionTestHooks()) {
@@ -1597,17 +1331,6 @@ pub export fn jsbay_value_release(value: u64) c_int {
         if (host_string_values.take(value)) |entry| {
             std.heap.c_allocator.free(entry.bytes);
             return API_OK;
-        }
-        if (packed_api_value.isPackedHandle(value)) {
-            const instance_id = packed_api_value.instanceFor(value) orelse return API_STALE_VALUE;
-            if (!api_value.isOwner(instance_id)) return API_WRONG_THREAD;
-            const entry = packed_api_value.get(value) orelse return API_STALE_VALUE;
-            var op = switch (beginPackedCleanupOp(entry.instance_id, entry.tag, entry.ctx_addr)) {
-                .status => |status| return status,
-                .ok => |ok| ok,
-            };
-            defer op.deinit();
-            return if (packed_api_value.release(value)) API_OK else API_STALE_VALUE;
         }
         return API_STALE_VALUE;
     }
@@ -1701,19 +1424,6 @@ const host_string_values = struct {
     }
 };
 
-const packedHandlesOf = value_operation.packedHandlesOf;
-
-const PackedJsOp = value_operation.PackedJsOp;
-
-/// Admission lease for packed-alt value ops that may execute JavaScript (mirrors beginApiOp / beginValueOp).
-const PackedJsOpResult = value_operation.PackedJsOpResult;
-
-const beginPackedJsOpMode = value_operation.beginPackedJsOpMode;
-
-const beginPackedJsOp = value_operation.beginPackedJsOp;
-
-const beginPackedCleanupOp = value_operation.beginPackedCleanupOp;
-
 pub const ValueScopeCallback = ?*const fn (?*anyopaque) callconv(.c) void;
 
 pub export fn jsbay_engine_with_generation_scope(
@@ -1726,40 +1436,6 @@ pub export fn jsbay_engine_with_generation_scope(
 }
 
 pub const jsbay_engine_destroy_generation = generation_scope.jsbay_engine_destroy_generation;
-
-const PackedValueOp = value_operation.PackedValueOp;
-
-/// Pin a packed handle's backend value for the op lifetime (mirrors beginValueOp for primary).
-const beginPackedValueOp = value_operation.beginPackedValueOp;
-
-const drainPackedJobs = value_operation.drainPackedJobs;
-
-const discardPackedEvalResult = value_operation.discardPackedEvalResult;
-
-const discardPackedBytesResult = value_operation.discardPackedBytesResult;
-
-const discardPackedBoolResult = value_operation.discardPackedBoolResult;
-
-const packedTagOf = value_operation.packedTagOf;
-
-const packedNewFromResult = value_operation.packedNewFromResult;
-
-const packedStore = value_operation.packedStore;
-
-const packedPublish = value_operation.packedPublish;
-
-const packedPublishBool = value_operation.packedPublishBool;
-
-const packedPublishBytes = value_operation.packedPublishBytes;
-
-const packedDupBytes = value_operation.packedDupBytes;
-
-const packedInstanceReady = value_operation.packedInstanceReady;
-
-fn isPackedOperand(handle: u64) bool {
-    const val = value_mod.HyperValue{ .raw = handle };
-    return packed_api_value.isPackedHandle(handle) or val.isSso();
-}
 
 threadlocal var evaluate_lookup_test_hook: ?*const fn (i32) void = null;
 
@@ -1787,37 +1463,6 @@ test "c_api: evaluate rejects an instance replaced before admission" {
     if (status == API_OK) _ = jsbay_value_release(value);
     try std.testing.expect(Probe.recreated);
     try std.testing.expectEqual(API_INSTANCE_NOT_FOUND, status);
-}
-
-fn evaluatePackedAlt(inst: *@import("runtime/instance_map.zig").EngineInstance, lease: engine_thread.EvalLease, source: []const u8, filename: []const u8, cache_requested: bool, out_value: *u64, out_exception: *u64) c_int {
-    const instance_id = inst.instance_id;
-    defer engine.finishEvalEntry(instance_id, lease);
-    if (cache_requested) return API_UNSUPPORTED;
-    if (inst.loop.lastError() != null) return API_LOOP_FAILED;
-    const alt = inst.engine_handles.packed_alt;
-    const tag = alt.tag;
-    const handles: @import("backend_dispatch.zig").Handles = .{ .runtime_addr = alt.runtime_addr, .ctx_addr = alt.ctx_addr };
-    var execution = @import("runtime/js_scheduler.zig").beginExecution(instance_id) orelse return API_INSTANCE_NOT_FOUND;
-    @import("inspector/debugger.zig").noteScript(instance_id, filename, source);
-    @import("inspector/debugger.zig").clearExceptionHold(instance_id);
-    const result = @import("backend_dispatch.zig").evalValuePacked(tag, handles, source, filename);
-    @import("runtime/js_scheduler.zig").checkpointInstanceAfterExecution(&execution);
-    if (@import("runtime/instance_map.zig").isTeardownPending(instance_id)) {
-        if (result.value) |v| @import("backend_dispatch.zig").timerFreeValue(tag, handles.ctx_addr, v.slice());
-        if (result.exception) |e| @import("backend_dispatch.zig").timerFreeValue(tag, handles.ctx_addr, e.slice());
-        return API_INSTANCE_NOT_FOUND;
-    }
-    if (result.out_of_memory) {
-        if (result.value) |v| @import("backend_dispatch.zig").timerFreeValue(tag, handles.ctx_addr, v.slice());
-        if (result.exception) |e| @import("backend_dispatch.zig").timerFreeValue(tag, handles.ctx_addr, e.slice());
-        return API_OUT_OF_MEMORY;
-    }
-    if (result.exception) |exc| {
-        const stored = packedStore(instance_id, tag, handles.ctx_addr, exc, out_exception);
-        return if (stored == API_OK) 1 else stored;
-    }
-    if (result.value) |value| return packedStore(instance_id, tag, handles.ctx_addr, value, out_value);
-    return API_OUT_OF_MEMORY;
 }
 
 pub export fn jsbay_engine_evaluate(instance_id_raw: c_int, source_arg: Utf8, filename_arg: Utf8, options: ?*const EvalOptions, out_value: *u64, out_exception: *u64) c_int {
@@ -1856,9 +1501,6 @@ pub export fn jsbay_engine_evaluate(instance_id_raw: c_int, source_arg: Utf8, fi
         engine.finishEvalEntry(id, lease);
         return API_INSTANCE_NOT_FOUND;
     };
-    if (inst.engine_handles == .packed_alt) {
-        return evaluatePackedAlt(inst, lease, source, filename, cache_dir.len != 0, out_value, out_exception);
-    }
     var op = switch (value_operation.beginAdmittedApiOp(inst, lease, true)) {
         .status => |status| return status,
         .ok => |value| value,
@@ -2016,23 +1658,6 @@ fn valueNewJsonInternal(instance_id_raw: c_int, input_arg: Utf8, out_value: *u64
     const input = checkedUtf8(input_arg) orelse return API_INVALID_ARGUMENT;
     if (!std.unicode.utf8ValidateSlice(input)) return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewJson(packed_js.allocator, ready.tag, ready.ctx_addr, input);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedPublish(id, ready.tag, ready.ctx_addr, result, out_value, out_exception);
-    }
     var op = switch (beginApiOp(id)) {
         .status => |status| return status,
         .ok => |value| value,
@@ -2057,23 +1682,6 @@ fn valueNewErrorInternal(instance_id_raw: c_int, message_arg: Utf8, out_value: *
     const message = checkedUtf8(message_arg) orelse return API_INVALID_ARGUMENT;
     if (!std.unicode.utf8ValidateSlice(message)) return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) {
-        const ready = switch (packedInstanceReady(id)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        var packed_js = switch (beginPackedJsOp(id, ready.tag, ready.ctx_addr)) {
-            .status => |status| return status,
-            .ok => |ok| ok,
-        };
-        defer packed_js.deinit();
-        const result = @import("backend_dispatch.zig").valueNewError(ready.tag, ready.ctx_addr, message);
-        if (!drainPackedJobs(&packed_js)) {
-            discardPackedEvalResult(ready.tag, ready.ctx_addr, result);
-            return API_INSTANCE_NOT_FOUND;
-        }
-        return packedNewFromResult(id, result, ready.tag, ready.ctx_addr, out_value);
-    }
     var op = switch (beginApiOp(id)) {
         .status => |status| return status,
         .ok => |value| value,
@@ -2211,7 +1819,6 @@ fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bin
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     var op = switch (beginApiOp(id)) {
         .status => |status| return status,
         .ok => |ok| ok,
@@ -2239,7 +1846,6 @@ pub export fn jsbay_engine_bind_local(instance_id_raw: c_int, name_arg: Utf8, ca
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     var op = switch (beginApiOp(id)) {
         .status => |status| return status,
         .ok => |ok| ok,
@@ -2267,7 +1873,6 @@ pub export fn jsbay_engine_bind_local_f64(instance_id_raw: c_int, name_arg: Utf8
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     var op = switch (beginApiOp(id)) {
         .status => |status| return status,
         .ok => |ok| ok,
@@ -2291,7 +1896,6 @@ pub export fn jsbay_engine_bind_local_f64(instance_id_raw: c_int, name_arg: Utf8
 fn runScopeOrTurn(instance_id: c_int, as_turn: bool, callback: ?local_scope.LocalScopeCallback, user_data: ?*anyopaque) c_int {
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     var op = switch (beginCleanupApiOp(id)) {
         .status => |status| return status,
         .ok => |ok| ok,
@@ -2444,7 +2048,6 @@ pub export fn jsbay_key_create(instance_id_raw: c_int, name_arg: Utf8, out_key: 
     const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
     if (!std.unicode.utf8ValidateSlice(name)) return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     var op = switch (beginCleanupApiOp(id)) {
         .status => |status| return status,
         .ok => |ok| ok,
@@ -2888,7 +2491,6 @@ pub export fn jsbay_promise_create(instance_id_raw: c_int, out_request_id: ?*u64
     const promise_handle = out_promise orelse return API_INVALID_ARGUMENT;
     if (out_exception == null) return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    if (packedTagOf(id) != null) return API_UNSUPPORTED;
     var op = switch (beginApiOp(id)) {
         .status => |status| return status,
         .ok => |value| value,
@@ -2917,7 +2519,6 @@ pub export fn jsbay_promise_settle(request_id: u64, outcome_status: c_int, value
         .ok => |value_op| value_op,
     };
     defer op.deinit();
-    if (packed_api_value.isPackedHandle(value)) return API_INVALID_ARGUMENT;
     return api_async.settle(request_id, outcome, value);
 }
 

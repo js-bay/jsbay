@@ -1610,55 +1610,14 @@ test "c_api: library_backend and capabilities match compile-time backend" {
     }
 }
 
-test "c_api: create_with_options primary packed succeeds; non-packed fails" {
-
-    // Default / primary tag → full create.
-    {
-        const id = helpers.nextInstanceId();
-        var opts = c_api.EngineCreateOptionsC{
-            .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-            .backend = .primary,
-        };
-        try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));
-        defer c_api.jsbay_engine_destroy(id);
-    }
-    {
-        const id = helpers.nextInstanceId();
-        var opts = c_api.EngineCreateOptionsC{
-            .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-            .backend = backend.libraryBackendC(),
-        };
-        try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));
-        defer c_api.jsbay_engine_destroy(id);
-    }
-
-    try std.testing.expect(!c_api.jsbay_engine_create_with_options(helpers.nextInstanceId(), null));
-    var too_small = c_api.EngineCreateOptionsC{ .struct_size = 0, .backend = .primary };
-    try std.testing.expect(!c_api.jsbay_engine_create_with_options(helpers.nextInstanceId(), &too_small));
-
-    // Pick a backend that is not packed in this artifact.
-    const candidates = [_]c_api.BackendC{ .quickjs_ng, .quickjs, .jsc };
-    var found_unpacked = false;
-    for (candidates) |cand| {
-        const tag = backend.backendFromC(@backingInt(cand)).?;
-        if (backend.isPacked(tag)) continue;
-        found_unpacked = true;
-        var opts = c_api.EngineCreateOptionsC{
-            .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-            .backend = cand,
-        };
-        try std.testing.expect(!c_api.jsbay_engine_create_with_options(helpers.nextInstanceId(), &opts));
-        break;
-    }
-    // With a single packed engine, at least one of the three tags is unpacked.
-    try std.testing.expect(found_unpacked);
-
-    // Unknown backend enum value.
-    var bogus = c_api.EngineCreateOptionsC{
+test "c_api: create_with_options succeeds with valid struct_size" {
+    const id = helpers.nextInstanceId();
+    const opts = c_api.EngineCreateOptionsC{
         .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-        .backend = @fromBackingInt(@intCast(99)),
     };
-    try std.testing.expect(!c_api.jsbay_engine_create_with_options(helpers.nextInstanceId(), &bogus));
+    try testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));
+    defer c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(id, "1 + 2", "3");
 }
 
 test "c_api: engine version reports package backend and stable pointers" {

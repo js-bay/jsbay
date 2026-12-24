@@ -3,7 +3,6 @@
 //! Provides a unified API for embedding JavaScript engines (QuickJS / JSC) with an event loop, timers, and console support. Host apps build on top of this.
 
 const backend_mod = @import("backend.zig");
-pub const multi_pack = @import("multi_pack.zig");
 
 pub const types = @import("types.zig");
 pub const value = @import("value/root.zig");
@@ -137,7 +136,6 @@ pub const c_api = struct {
     pub const jsbay_library_backend = c_api_impl.jsbay_library_backend;
     pub const jsbay_library_capabilities = c_api_impl.jsbay_library_capabilities;
     pub const jsbay_engine_capabilities = c_api_impl.jsbay_engine_capabilities;
-    pub const jsbay_available_backends = c_api_impl.jsbay_available_backends;
     pub const jsbay_engine_create_with_options = c_api_impl.jsbay_engine_create_with_options;
     pub const EngineCreateOptionsC = c_api_impl.EngineCreateOptionsC;
     pub const jsbay_engine_request_interrupt = c_api_impl.jsbay_engine_request_interrupt;
@@ -294,7 +292,6 @@ comptime {
 comptime {
     if (@import("builtin").is_test) {
         _ = @import("tests/all_tests.zig");
-        _ = @import("multi_pack.zig");
     }
 }
 

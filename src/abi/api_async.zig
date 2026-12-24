@@ -72,7 +72,6 @@ pub fn create(instance_id: types.InstanceId) CreateResult {
     const raw_id = instance_id.toInt();
     if (!api_value.isOwner(raw_id)) return .{ .status = 3 };
     const instance = instance_map.getInstance(raw_id) orelse return .{ .status = 4 };
-    if (!instance.isPrimaryBackend()) return .{ .status = 7 };
     const token = dispatch.captureInstanceToken(raw_id) orelse return .{ .status = 4 };
     if (!instance.resources.reserve(.tsfn_call, 0)) return .{ .status = 6 };
     var committed = false;

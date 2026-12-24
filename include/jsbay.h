@@ -89,7 +89,6 @@ typedef struct {
  * Pack multiple engines with -Dbackends=quickjs_ng,jsc (Apple). Create-time select picks one
  * packed engine per instance; this is not a live hot-switch of an existing instance. */
 typedef enum {
-    JSBAY_BACKEND_PRIMARY = 0,
     JSBAY_BACKEND_QUICKJS_NG = 1,
     JSBAY_BACKEND_QUICKJS = 2,
     JSBAY_BACKEND_JSC = 3,
@@ -109,7 +108,6 @@ enum {
 };
 typedef struct {
     uint32_t struct_size;
-    jsbay_backend_t backend;
     uint32_t flags;
 } jsbay_engine_capabilities_t;
 jsbay_backend_t jsbay_library_backend(void);

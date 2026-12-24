@@ -42,84 +42,6 @@ test "submission: cancelled work does not invoke its host side effect" {
     try std.testing.expectEqual(submission.Status.cancelled, probe.status);
 }
 
-test "submission: packed-alt script and fence complete after its promise checkpoint" {
-    var backends: [4]c_api.BackendC = undefined;
-    const n = c_api.jsbay_available_backends(&backends, backends.len);
-    const primary = c_api.jsbay_library_backend();
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (@backingInt(backends[i]) == primary) continue;
-        const id = helpers.nextInstanceId();
-        var options = c_api.EngineCreateOptionsC{ .struct_size = @sizeOf(c_api.EngineCreateOptionsC), .backend = backends[i] };
-        try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
-        defer c_api.jsbay_engine_destroy(id);
-        const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
-        var probe = struct {
-            calls: usize = 0,
-            statuses: [2]submission.Status = undefined,
-
-            fn record(_: i32, _: u64, status: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
-                const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
-                self.statuses[self.calls] = status;
-                self.calls += 1;
-            }
-        }{};
-        const script = "globalThis.__packedSubmission = 0; Promise.resolve().then(() => { globalThis.__packedSubmission = 42; });";
-        try std.testing.expect(submission.postScript(id, token.generation, script, "<packed-submission>", @TypeOf(probe).record, @ptrCast(&probe)));
-        try std.testing.expect(submission.postFence(id, token.generation, false, @TypeOf(probe).record, @ptrCast(&probe)));
-        try std.testing.expect(dispatch.tickInstance(id) >= 1);
-        try std.testing.expect(dispatch.tickInstance(id) >= 1);
-        try std.testing.expectEqual(@as(usize, 2), probe.calls);
-        try std.testing.expectEqual(submission.Status.completed, probe.statuses[0]);
-        try std.testing.expectEqual(submission.Status.completed, probe.statuses[1]);
-        var value: u64 = 0;
-        var exception: u64 = 0;
-        const check_src = "if (globalThis.__packedSubmission !== 42) throw new Error('expected 42, got ' + globalThis.__packedSubmission);";
-        const filename = "<packed-submission-check>";
-        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(id, .{ .data = check_src.ptr, .len = check_src.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
-        defer _ = c_api.jsbay_value_release(value);
-        try std.testing.expectEqual(@as(u64, 0), exception);
-    }
-}
-
-test "submission: public C API rejects packed-alt submissions without callbacks" {
-    var backends: [4]c_api.BackendC = undefined;
-    const n = c_api.jsbay_available_backends(&backends, backends.len);
-    if (n < 2) return error.SkipZigTest;
-    const primary = c_api.jsbay_library_backend();
-    var found_secondary_jsc = false;
-    for (backends[0..n]) |tag| {
-        if (tag != .jsc or @backingInt(tag) == primary) continue;
-        found_secondary_jsc = true;
-        const id = helpers.nextInstanceId();
-        var options = c_api.EngineCreateOptionsC{ .struct_size = @sizeOf(c_api.EngineCreateOptionsC), .backend = tag };
-        try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
-        defer c_api.jsbay_engine_destroy(id);
-        const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
-        var callbacks: usize = 0;
-        const Callback = struct {
-            fn record(_: i32, _: u64, _: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
-                const count: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
-                count.* += 1;
-            }
-            fn schedule(_: ?*anyopaque, _: u64, _: c_api.LoopTask, _: ?*anyopaque) callconv(.c) bool {
-                return false;
-            }
-            fn cancel(_: ?*anyopaque) callconv(.c) void {}
-        };
-        const source = "globalThis.shouldNotRun = true";
-        const filename = "packed-submit.js";
-        try std.testing.expect(!c_api.jsbay_engine_post_script(id, token.generation, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Callback.record, @ptrCast(&callbacks)));
-        try std.testing.expect(!c_api.jsbay_engine_post_fence(id, token.generation, false, Callback.record, @ptrCast(&callbacks)));
-        try std.testing.expectEqual(@as(usize, 0), callbacks);
-        try std.testing.expectEqual(@as(c_int, 7), c_api.jsbay_engine_run_loop(id));
-        try std.testing.expectEqual(@as(c_int, 7), c_api.jsbay_engine_attach_loop(id, Callback.schedule, Callback.cancel, null));
-        c_api.jsbay_engine_destroy(id);
-        try std.testing.expectEqual(@as(usize, 0), callbacks);
-    }
-    if (!found_secondary_jsc) return error.SkipZigTest;
-}
-
 test "submission: public C API accepts primary and rejects stale generation" {
     const id = helpers.nextInstanceId();
     try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
@@ -198,11 +120,9 @@ test "submission: surrogate throws have UTF-8 diagnostics" {
 }
 
 fn expectThrowDiagnostic(source: []const u8) !void {
-    var backends: [4]c_api.BackendC = undefined;
-    const count = c_api.jsbay_available_backends(&backends, backends.len);
-    for (backends[0..count]) |backend_tag| {
+    {
         const id = helpers.nextInstanceId();
-        var options = c_api.EngineCreateOptionsC{ .struct_size = @sizeOf(c_api.EngineCreateOptionsC), .backend = backend_tag };
+        var options = c_api.EngineCreateOptionsC{ .struct_size = @sizeOf(c_api.EngineCreateOptionsC) };
         try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
         defer c_api.jsbay_engine_destroy(id);
         const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;

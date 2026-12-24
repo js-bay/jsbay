@@ -83,7 +83,6 @@ pub fn finishDeferredEvalDestroyForGeneration(instance_id: i32, generation: u64)
 
 pub const CreateError = error{
     InstanceAlreadyExists,
-    BackendNotPacked,
     OutOfMemory,
     RuntimeInitFailed,
     ContextInitFailed,
@@ -93,36 +92,27 @@ pub const CreateError = error{
     TeardownWorkerStartFailed,
 };
 
-/// Convenience wrapper preserving boolean return for existing callers; calls createWithBackend with the active backend.
 pub fn create(instance_id: i32, config: types.EngineConfig) bool {
-    createWithBackend(instance_id, config, backend.active_backend) catch return false;
+    _ = createWithError(instance_id, config) catch return false;
     return true;
 }
 
 /// Create an instance on the active backend and return the registry generation assigned at insertion time.
 pub fn createGeneration(instance_id: i32, config: types.EngineConfig) ?u64 {
-    return createWithBackendGeneration(instance_id, config, backend.active_backend) catch null;
+    return createWithError(instance_id, config) catch null;
 }
 
-/// Create-time engine select. `tag` must be packed into this artifact. The pack primary uses the monomorphic ActiveEngine path; other packed tags use erased handles + `backend_dispatch`.
-pub fn createWithBackend(instance_id: i32, config: types.EngineConfig, tag: backend.BackendType) CreateError!void {
-    _ = try createWithBackendGeneration(instance_id, config, tag);
-}
-
-/// Create-time engine select returning the exact instance generation captured under the registry insertion mutex.
-pub fn createWithBackendGeneration(instance_id: i32, config: types.EngineConfig, tag: backend.BackendType) CreateError!u64 {
+/// Create an instance on the active backend returning the assigned generation or a structured error.
+pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError!u64 {
     try dispatch.ensureTeardownWorkerStarted();
     @import("runtime/scheduler_gate.zig").set(.{ .enter = @import("runtime/js_scheduler.zig").backendDrainAllowed, .leave = @import("runtime/js_scheduler.zig").backendDrainFinished });
     if (instance_map.getPtrs(instance_id) != null) return error.InstanceAlreadyExists;
-    if (!backend.isPacked(tag)) return error.BackendNotPacked;
 
     const alloc = config.allocator orelse std.heap.c_allocator;
     const loop = event_loop.Driver.create(alloc) catch return error.OutOfMemory;
     errdefer loop.destroy();
 
-    const backend_dispatch = @import("backend_dispatch.zig");
-
-    if (tag == backend.active_backend) {
+    {
         const runtime = blk: {
             if (comptime backend.isHermesBackend(backend.active_backend)) {
                 const build_opts = @import("build_options");
@@ -225,52 +215,6 @@ pub fn createWithBackendGeneration(instance_id: i32, config: types.EngineConfig,
         }
         return assigned_generation;
     }
-
-    // Non-primary packed backend: bare lifecycle for create/eval/destroy plus the typed Value surface.
-    const handles = backend_dispatch.createPacked(tag) orelse return error.RuntimeInitFailed;
-    errdefer backend_dispatch.destroyPacked(tag, handles);
-
-    backend_dispatch.finishCreate(tag, handles, instance_id, config.max_stack_size);
-
-    const instance = alloc.create(instance_map.EngineInstance) catch return error.OutOfMemory;
-    errdefer alloc.destroy(instance);
-
-    const resources = @import("runtime/resource_limits.zig").Budget.create(alloc, config.resource_limits) orelse return error.ResourceInitFailed;
-    errdefer resources.deinit();
-
-    const execution_cpu = @import("runtime/execution_cpu.zig").Ledger.create(alloc) orelse return error.ExecutionCpuInitFailed;
-    errdefer execution_cpu.close();
-
-    instance.* = .{
-        .allocator = alloc,
-        .resources = resources,
-        .execution_cpu = execution_cpu,
-        .instance_id = instance_id,
-        .execution_policy = config.execution_policy,
-        .engine_handles = .{ .packed_alt = .{ .tag = tag, .runtime_addr = handles.runtime_addr, .ctx_addr = handles.ctx_addr } },
-        .loop = loop,
-        .timers = timers.TimerRegistry.initWithAllocator(alloc),
-        .log_handler = config.log_handler,
-        .log_user_data = config.log_user_data,
-    };
-    errdefer instance.deinitSynchronization();
-
-    if (!@import("builtin").is_test) instance.timers.clock_now = loop.now();
-
-    // Install interrupt/time-limit control for packed-alt by instance backend (same as primary). Debugger attach remains primary-only.
-    var packed_generation: u64 = 0;
-    if (!instance_map.insertWith(instance, struct {
-        gen_out: *u64,
-        pub fn call(self: @This(), registered: *instance_map.EngineInstance) bool {
-            if (!@import("runtime/runtime_control.zig").initForInstance(registered.instance_id, registered)) return false;
-            if (create_after_insert_hook_for_testing) |hook| hook(registered.instance_id, create_after_insert_context_for_testing);
-            self.gen_out.* = registered.generation;
-            return true;
-        }
-    }{ .gen_out = &packed_generation })) {
-        return error.InstanceInsertFailed;
-    }
-    return packed_generation;
 }
 
 pub const EvalScriptOptions = struct {
@@ -313,11 +257,9 @@ pub fn evalScriptWithOptions(instance_id: i32, script: []const u8, filename: []c
     const result = if (options.stringify_result)
         switch (inst.engine_handles) {
             .mono => |m| ActiveEngine.eval(m.ctx, script, filename),
-            .packed_alt => |a| @import("backend_dispatch.zig").evalPacked(a.tag, .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr }, script, filename),
         }
     else switch (inst.engine_handles) {
         .mono => |m| ActiveEngine.evalDiscardingResult(m.ctx, script, filename),
-        .packed_alt => |a| @import("backend_dispatch.zig").evalPackedDiscardingResult(a.tag, .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr }, script, filename),
     };
     @import("runtime/js_scheduler.zig").checkpointInstanceAfterExecution(&execution);
     _ = ptrs;
@@ -350,8 +292,6 @@ pub fn evalModule(instance_id: i32, source: []const u8, filename: []const u8) Ev
             .err_is_heap = false,
         };
     }
-    const instance = instance_map.getInstance(instance_id) orelse return missingInstanceResult();
-    if (!instance.isPrimaryBackend()) return unsupportedModuleEntryResult();
     const ptrs = instance_map.getPtrs(instance_id) orelse
         return missingInstanceResult();
     var execution = @import("runtime/js_scheduler.zig").beginExecution(instance_id) orelse return missingInstanceResult();
@@ -398,8 +338,6 @@ pub fn importModule(instance_id: i32, entry_specifier: []const u8) EvalResult {
         if (instance_map.getPtrs(instance_id) == null) return missingInstanceResult();
         return .{ .result = null, .err = engine_thread.foreign_eval_err, .err_is_heap = false };
     }
-    const instance = instance_map.getInstance(instance_id) orelse return missingInstanceResult();
-    if (!instance.isPrimaryBackend()) return unsupportedModuleEntryResult();
     const ptrs = instance_map.getPtrs(instance_id) orelse
         return missingInstanceResult();
     var execution = @import("runtime/js_scheduler.zig").beginExecution(instance_id) orelse return missingInstanceResult();
@@ -743,10 +681,6 @@ pub fn runGc(instance_id: i32) void {
             },
             .escargot, .hermes, .jsvm, .v8 => ActiveEngine.runGc(m.runtime),
         },
-        .packed_alt => |a| @import("backend_dispatch.zig").runGcPacked(a.tag, .{
-            .runtime_addr = a.runtime_addr,
-            .ctx_addr = a.ctx_addr,
-        }),
     }
 }
 
@@ -897,7 +831,6 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     @import("abi/property_keys.zig").dropInstance(instance_id);
     @import("abi/api_value.zig").dropInstance(instance_id);
     @import("value/buffers.zig").dropInstance(instance_id);
-    @import("abi/packed_api_value.zig").dropInstance(instance_id);
     @import("runtime/tsfn.zig").releaseAllForInstance(instance_id);
     @import("script/cjs.zig").uninstall(instance_id);
     _ = @import("runtime/runtime_control.zig").deinitForInstance(instance_id, instance);
@@ -916,7 +849,6 @@ fn freeInstanceRuntime(instance_id: i32, instance: *instance_map.EngineInstance)
                 ActiveEngine.freeRuntime(m.runtime);
             }
         },
-        .packed_alt => |a| @import("backend_dispatch.zig").destroyPacked(a.tag, .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr }),
     }
     @import("inspector/async_stack.zig").deinitInstance(instance_id);
 }

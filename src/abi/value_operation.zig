@@ -6,16 +6,12 @@ const engine_thread = @import("../runtime/engine_thread.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const api_value = @import("api_value.zig");
 const sso_api = @import("sso_api.zig");
-const packed_api_value = @import("packed_api_value.zig");
 const api_backend = @import("api_backend.zig");
 const typed_bytecode = @import("../script/typed_bytecode.zig");
 const host_wake = @import("js_event_loop").host_wake;
 const hyper_value = @import("hyper_value");
 const HyperValue = hyper_value.Value;
 const ActiveEngine = backend.ActiveEngine;
-const packed_value_bytes = @import("packed_value_bytes.zig");
-const packed_readiness = @import("packed_readiness.zig");
-const packed_generation_scope = @import("packed_generation_scope.zig");
 const admission = @import("value_operation_admission.zig");
 const finish_bool = @import("value_operation_finish.zig");
 const turn_directory = @import("../runtime/turn_directory.zig");
@@ -37,6 +33,7 @@ pub const StatusCodes = struct {
 };
 
 pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
+    _ = Bytes;
     return struct {
         const API_OK = codes.API_OK;
         const API_EXCEPTION = codes.API_EXCEPTION;
@@ -407,34 +404,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 @import("local_scope.zig").runWithScopeFrame(inst, thread_state, op.ctx, op.allocator, callback, user_data);
         }
 
-        pub fn runWithPackedScope(
-            op: *const PackedJsOp,
-            callback: *const fn (?*anyopaque) callconv(.c) void,
-            user_data: ?*anyopaque,
-        ) void {
-            const inst = op.inst;
-            const thread_state = engine_thread.leaseStatePtr(op.lease);
-            if (inst == null or thread_state == null) {
-                callback(user_data);
-                return;
-            }
-            var frame = AccessFrame{
-                .previous = active_access_frame,
-                .id = op.id,
-                .generation = op.generation,
-                .inst = inst.?,
-                .thread_state = thread_state.?,
-                .ctx = undefined,
-                .is_packed = true,
-                .packed_tag = op.tag,
-                .packed_ctx_addr = op.ctx_addr,
-                .allocator = op.allocator,
-            };
-            active_access_frame = &frame;
-            defer active_access_frame = frame.previous;
-            callback(user_data);
-        }
-
         pub const ApiOpResult = union(enum) { ok: ApiOp, status: c_int };
 
         pub fn beginApiOpMode(id: i32, require_execution: bool) ApiOpResult {
@@ -557,7 +526,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         fn maybePublishFastTurn(inst: *instance_map.EngineInstance, lease: engine_thread.EvalLease, ctx: ActiveEngine.Context) void {
             if (!lease.outermost) return;
             const state = engine_thread.leaseStatePtr(lease) orelse return;
-            if (inst.isTeardownPendingAtomic() or !inst.isPrimaryBackend()) return;
+            if (inst.isTeardownPendingAtomic()) return;
             const owner_tid = api_value.ownerThreadId(inst.instance_id) orelse return;
             const qjs_exec: ?*anyopaque = if (comptime backend.isQuickJsApiBackend(backend.active_backend)) blk: {
                 const rt = inst.monoRuntime() orelse return;
@@ -754,294 +723,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             if (result.bytes) |bytes| typed_bytecode.freeBytes(bytes);
             if (result.value) |value| ActiveEngine.freeValue(ctx, value);
             if (result.exception) |exception| ActiveEngine.freeValue(ctx, exception);
-        }
-
-        pub fn packedNewFromResult(instance_id: i32, result: @import("../backend_dispatch.zig").EvalValueResult, tag: backend.BackendType, ctx_addr: usize, out_value: *u64) c_int {
-            return packedPublish(instance_id, tag, ctx_addr, result, out_value, null);
-        }
-
-        pub fn packedHandlesOf(instance_id: i32) ?@import("../backend_dispatch.zig").Handles {
-            const inst = @import("../runtime/instance_map.zig").getInstance(instance_id) orelse return null;
-            return switch (inst.engine_handles) {
-                .packed_alt => |a| .{ .runtime_addr = a.runtime_addr, .ctx_addr = a.ctx_addr },
-                .mono => null,
-            };
-        }
-
-        pub const PackedJsOp = struct {
-            id: i32,
-            generation: u64 = 0,
-            tag: backend.BackendType,
-            ctx_addr: usize,
-            inst: ?*instance_map.EngineInstance = null,
-            lease: engine_thread.EvalLease,
-            owns_lease: bool = true,
-            entered_js: bool,
-            allocator: std.mem.Allocator,
-            execution: ?@import("../runtime/js_scheduler.zig").Execution = null,
-
-            pub fn deinit(self: *PackedJsOp) void {
-                if (self.execution) |*execution| @import("../runtime/js_scheduler.zig").checkpointInstanceAfterExecution(execution);
-                self.execution = null;
-                if (!self.owns_lease) return;
-                if (self.entered_js) @import("../backend_dispatch.zig").leaveJsPacked(self.tag, self.ctx_addr);
-                engine.finishEvalEntry(self.id, self.lease);
-            }
-        };
-
-        pub const PackedJsOpResult = union(enum) { ok: PackedJsOp, status: c_int };
-
-        pub fn beginPackedJsOpMode(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, require_execution: bool) PackedJsOpResult {
-            return beginPackedJsOpModeWithLoopCheck(instance_id, tag, ctx_addr, require_execution, true);
-        }
-
-        fn beginPackedJsOpModeWithLoopCheck(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, require_execution: bool, check_loop_error: bool) PackedJsOpResult {
-            if (findFastFrame(instance_id)) |frame| {
-                if (frame.is_packed and frame.packed_tag == tag and frame.packed_ctx_addr == ctx_addr) {
-                    if (host_wake.isNotifying()) return .{ .status = API_INVALID_ARGUMENT };
-                    if (frame.inst.isTeardownPendingAtomic()) return .{ .status = API_INSTANCE_NOT_FOUND };
-                    if (check_loop_error and frame.inst.loop.hasFailedFast()) return .{ .status = API_LOOP_FAILED };
-                    if (engine_thread.canUseFastFrame(frame.thread_state)) {
-                        if (!require_execution) {
-                            return .{ .ok = .{
-                                .id = instance_id,
-                                .generation = frame.generation,
-                                .tag = tag,
-                                .ctx_addr = ctx_addr,
-                                .inst = frame.inst,
-                                .lease = .{},
-                                .owns_lease = false,
-                                .entered_js = false,
-                                .allocator = frame.allocator,
-                            } };
-                        }
-                        const execution = @import("../runtime/js_scheduler.zig").beginExecutionFast(frame.inst) orelse return .{ .status = API_INSTANCE_NOT_FOUND };
-                        return .{ .ok = .{
-                            .id = instance_id,
-                            .generation = frame.generation,
-                            .tag = tag,
-                            .ctx_addr = ctx_addr,
-                            .inst = frame.inst,
-                            .lease = .{},
-                            .owns_lease = false,
-                            .entered_js = false,
-                            .allocator = frame.allocator,
-                            .execution = execution,
-                        } };
-                    }
-                }
-            }
-            if (host_wake.isNotifying()) return .{ .status = API_INVALID_ARGUMENT };
-            if (@import("../runtime/instance_map.zig").isTeardownPending(instance_id)) return .{ .status = API_INSTANCE_NOT_FOUND };
-            if (!api_value.isOwner(instance_id)) return .{ .status = if (@import("../runtime/instance_map.zig").getPtrs(instance_id) == null) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD };
-            const lease = engine_thread.beginEval(instance_id);
-            if (!lease.allowed) {
-                if (lease.failure == .out_of_memory) return .{ .status = API_OUT_OF_MEMORY };
-                return .{ .status = if (instance_map.getPtrs(instance_id) == null) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD };
-            }
-            const inst = @import("../runtime/instance_map.zig").getInstance(instance_id) orelse {
-                engine.finishEvalEntry(instance_id, lease);
-                return .{ .status = API_INSTANCE_NOT_FOUND };
-            };
-            if (check_loop_error and inst.loop.hasFailedFast()) {
-                engine.finishEvalEntry(instance_id, lease);
-                return .{ .status = API_LOOP_FAILED };
-            }
-            if (!@import("../backend_dispatch.zig").enterJsPacked(tag, ctx_addr)) {
-                engine.finishEvalEntry(instance_id, lease);
-                return .{ .status = API_WRONG_THREAD };
-            }
-            if (!require_execution) return .{ .ok = .{ .id = instance_id, .generation = inst.generation, .tag = tag, .ctx_addr = ctx_addr, .inst = inst, .lease = lease, .entered_js = true, .allocator = inst.allocator } };
-            const execution = @import("../runtime/js_scheduler.zig").beginExecution(instance_id) orelse {
-                @import("../backend_dispatch.zig").leaveJsPacked(tag, ctx_addr);
-                engine.finishEvalEntry(instance_id, lease);
-                return .{ .status = API_INSTANCE_NOT_FOUND };
-            };
-            return .{ .ok = .{
-                .id = instance_id,
-                .generation = inst.generation,
-                .tag = tag,
-                .ctx_addr = ctx_addr,
-                .inst = inst,
-                .lease = lease,
-                .entered_js = true,
-                .allocator = inst.allocator,
-                .execution = execution,
-            } };
-        }
-
-        pub fn beginPackedJsOp(instance_id: i32, tag: backend.BackendType, ctx_addr: usize) PackedJsOpResult {
-            return beginPackedJsOpMode(instance_id, tag, ctx_addr, true);
-        }
-
-        pub fn beginPackedCleanupOp(instance_id: i32, tag: backend.BackendType, ctx_addr: usize) PackedJsOpResult {
-            return beginPackedJsOpMode(instance_id, tag, ctx_addr, false);
-        }
-
-        pub fn beginPackedGenerationScopeOp(instance_id: i32, expected_generation: u64) PackedJsOpResult {
-            return packed_generation_scope.begin(@This(), instance_id, expected_generation, API_INVALID_ARGUMENT, API_INSTANCE_NOT_FOUND, API_WRONG_THREAD);
-        }
-
-        pub const PackedValueOp = struct {
-            js: PackedJsOp,
-            value_buf: [@import("../backend_dispatch.zig").value_storage_size]u8 = undefined,
-            value_len: usize = 0,
-
-            pub fn bytes(self: *const PackedValueOp) []const u8 {
-                return self.value_buf[0..self.value_len];
-            }
-
-            pub fn deinit(self: *PackedValueOp) void {
-                if (self.value_len != 0) {
-                    @import("../backend_dispatch.zig").timerFreeValue(self.js.tag, self.js.ctx_addr, self.bytes());
-                    self.value_len = 0;
-                }
-                self.js.deinit();
-            }
-        };
-
-        pub fn beginPackedValueOp(handle: u64) union(enum) { ok: PackedValueOp, status: c_int } {
-            const entry = packed_api_value.get(handle) orelse return .{ .status = API_STALE_VALUE };
-            if (!api_value.isOwner(entry.instance_id)) {
-                return .{ .status = if (@import("../runtime/instance_map.zig").getPtrs(entry.instance_id) == null) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD };
-            }
-            var js = switch (beginPackedJsOp(entry.instance_id, entry.tag, entry.ctx_addr)) {
-                .status => |status| return .{ .status = status },
-                .ok => |ok| ok,
-            };
-            // Re-read while admitted, then pin. A toPrimitive / getter can re-enter and release the public handle.
-            const live = packed_api_value.get(handle) orelse {
-                js.deinit();
-                return .{ .status = API_STALE_VALUE };
-            };
-            if (live.instance_id != js.id or live.tag != js.tag) {
-                js.deinit();
-                return .{ .status = API_STALE_VALUE };
-            }
-            var op: PackedValueOp = .{ .js = js, .value_len = 0 };
-            op.value_len = @import("../backend_dispatch.zig").timerDupValue(live.tag, live.ctx_addr, live.bytes(), op.value_buf[0..]) orelse {
-                op.js.deinit();
-                return .{ .status = API_STALE_VALUE };
-            };
-            return .{ .ok = op };
-        }
-
-        pub fn drainPackedJobs(js: *PackedJsOp) bool {
-            const map = @import("../runtime/instance_map.zig");
-            if (js.execution) |*execution| {
-                if (!map.isTeardownPending(js.id)) @import("../runtime/js_scheduler.zig").checkpointInstanceAfterExecution(execution) else execution.end();
-                js.execution = null;
-            }
-            return !map.isTeardownPending(js.id);
-        }
-
-        pub fn discardPackedEvalResult(tag: backend.BackendType, ctx_addr: usize, result: @import("../backend_dispatch.zig").EvalValueResult) void {
-            if (result.value) |v| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, v.slice());
-            if (result.exception) |e| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, e.slice());
-        }
-
-        pub fn discardPackedBytesResult(tag: backend.BackendType, ctx_addr: usize, result: @import("../backend_dispatch.zig").BytesValueResult) void {
-            if (result.bytes) |b| std.heap.c_allocator.free(b);
-            if (result.exception) |e| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, e.slice());
-        }
-
-        pub fn discardPackedBoolResult(tag: backend.BackendType, ctx_addr: usize, result: @import("../backend_dispatch.zig").BoolValueResult) void {
-            if (result.exception) |e| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, e.slice());
-        }
-
-        pub fn packedTagOf(instance_id: i32) ?backend.BackendType {
-            if (comptime !@import("build_options").multi_pack and !@import("builtin").is_test) return null;
-            if (findFastFrame(instance_id)) |frame| {
-                return if (frame.is_packed) frame.packed_tag else null;
-            }
-            return @import("../runtime/instance_map.zig").backendTagOf(instance_id);
-        }
-
-        pub fn packedStore(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, erased: @import("../backend_dispatch.zig").ErasedValue, out: *u64) c_int {
-            out.* = 0;
-            if (@import("../runtime/instance_map.zig").isTeardownPending(instance_id)) {
-                @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, erased.slice());
-                return API_INSTANCE_NOT_FOUND;
-            }
-            out.* = packed_api_value.putOwned(instance_id, tag, ctx_addr, erased.slice()) orelse {
-                @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, erased.slice());
-                return API_OUT_OF_MEMORY;
-            };
-            return API_OK;
-        }
-
-        pub fn packedPublish(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, result: @import("../backend_dispatch.zig").EvalValueResult, out_value: *u64, out_exception: ?*u64) c_int {
-            if (out_exception) |exc| exc.* = 0;
-            if (result.out_of_memory) {
-                if (result.value) |v| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, v.slice());
-                if (result.exception) |e| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, e.slice());
-                return API_OUT_OF_MEMORY;
-            }
-            if (result.exception) |exc| {
-                if (out_exception) |slot| {
-                    const stored = packedStore(instance_id, tag, ctx_addr, exc, slot);
-                    return if (stored == API_OK) 1 else stored;
-                }
-                @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, exc.slice());
-                return API_OUT_OF_MEMORY;
-            }
-            if (result.value) |value| return packedStore(instance_id, tag, ctx_addr, value, out_value);
-            // set-style ops succeed with empty result
-            out_value.* = 0;
-            return API_OK;
-        }
-
-        pub fn packedPublishBool(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, result: @import("../backend_dispatch.zig").BoolValueResult, out_flag: *bool, out_exception: *u64) c_int {
-            out_exception.* = 0;
-            if (@import("../runtime/instance_map.zig").isTeardownPending(instance_id)) {
-                if (result.exception) |e| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, e.slice());
-                return API_INSTANCE_NOT_FOUND;
-            }
-            if (result.out_of_memory) {
-                if (result.exception) |e| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, e.slice());
-                return API_OUT_OF_MEMORY;
-            }
-            if (result.exception) |exc| {
-                const stored = packedStore(instance_id, tag, ctx_addr, exc, out_exception);
-                return if (stored == API_OK) 1 else stored;
-            }
-            out_flag.* = result.value;
-            return API_OK;
-        }
-
-        pub fn packedPublishBytes(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, result: @import("../backend_dispatch.zig").BytesValueResult, out_bytes: *Bytes, out_exception: *u64) c_int {
-            out_exception.* = 0;
-            if (instance_map.isTeardownPending(instance_id) or result.out_of_memory or result.invalid_argument) {
-                if (result.bytes) |b| std.heap.c_allocator.free(b);
-                if (result.exception) |e| @import("../backend_dispatch.zig").timerFreeValue(tag, ctx_addr, e.slice());
-                if (instance_map.isTeardownPending(instance_id)) return API_INSTANCE_NOT_FOUND;
-                return if (result.out_of_memory) API_OUT_OF_MEMORY else API_INVALID_ARGUMENT;
-            }
-            if (result.exception) |exc| {
-                if (result.bytes) |b| std.heap.c_allocator.free(b);
-                const stored = packedStore(instance_id, tag, ctx_addr, exc, out_exception);
-                return if (stored == API_OK) 1 else stored;
-            }
-            const bytes = result.bytes orelse return API_OUT_OF_MEMORY;
-            out_bytes.* = .{ .data = bytes.ptr, .len = bytes.len };
-            return API_OK;
-        }
-
-        pub const PackedDupResult = packed_value_bytes.PackedDupResult;
-        pub const packedDupBytes = packed_value_bytes.packedDupBytes;
-
-        pub const PackedReadyResult = packed_readiness.Result(backend.BackendType);
-
-        pub fn packedInstanceReady(instance_id: i32) PackedReadyResult {
-            return packed_readiness.check(@This(), instance_id, true, API_INVALID_ARGUMENT, API_INSTANCE_NOT_FOUND, API_WRONG_THREAD, API_LOOP_FAILED);
-        }
-
-        pub fn finishBoolOp(op: *ApiOp, result: api_backend.BoolResult, out_flag: *bool, out_exception: *u64) c_int {
-            return finish_bool.finishBoolOp(@This(), ActiveEngine.freeValue, op, result, out_flag, out_exception, .{
-                .instance_not_found = API_INSTANCE_NOT_FOUND,
-                .ok = API_OK,
-                .out_of_memory = API_OUT_OF_MEMORY,
-            });
         }
     };
 }

@@ -338,7 +338,6 @@ pub fn noteFastReady(
     owner_tid: u64,
 ) void {
     if (owner_tid == 0) return;
-    if (!inst.isPrimaryBackend()) return;
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         if (qjs_exec_state == null) return;
     }
