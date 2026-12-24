@@ -66,6 +66,16 @@ public final class DedicatedEngineThread: @unchecked Sendable {
     try DedicatedEngineThread(limits: limits)
   }
 
+  public static func start(id: Int32, limits: ResourceLimits? = nil) throws -> DedicatedEngineThread {
+    _ = id
+    return try DedicatedEngineThread(limits: limits)
+  }
+
+  public convenience init(id: Int32, limits: ResourceLimits? = nil) throws {
+    _ = id
+    try self.init(limits: limits)
+  }
+
   /// Returns the current lifecycle state of the dedicated engine thread.
   public var lifecycleState: DedicatedEngineThreadState {
     worker.lifecycleState
@@ -193,8 +203,7 @@ private final class DedicatedEngineThreadWorker: @unchecked Sendable {
   private var shutdownCompleted = false
   private var thread: Thread!
 
-  private init(id: Int32, limits: ResourceLimits?) {
-    self.id = id
+  private init(limits: ResourceLimits?) {
     self.limits = limits
     shutdown.enter()
   }
@@ -203,7 +212,7 @@ private final class DedicatedEngineThreadWorker: @unchecked Sendable {
   static func start(limits: ResourceLimits?) throws -> DedicatedEngineThreadWorker {
     let owner = DedicatedEngineThreadWorker(limits: limits)
     owner.thread = Thread { [weak owner] in owner?.runOwnerLoop() }
-    owner.thread.name = "jsbay-owner-\(id)"
+    owner.thread.name = "jsbay-owner"
     owner.thread.start()
     owner.started.wait()
     if let error = owner.startupError { throw error }
@@ -448,7 +457,7 @@ private final class DedicatedEngineThreadWorker: @unchecked Sendable {
 
   private func runOwnerLoop() {
     do {
-      engine = try Engine(id: id, limits: limits)
+      engine = try Engine(limits: limits)
     } catch {
       lock.lock()
       startupError = error
@@ -497,3 +506,62 @@ private final class DedicatedEngineThreadWorker: @unchecked Sendable {
     lock.lock()
     runLoop = loop
     keepAliveSource = source
+    state = .running
+    lock.unlock()
+    started.signal()
+    CFRunLoopRun()
+
+    var loopCloseError: Error?
+    lock.lock()
+    state = .closing
+    let lingeringEngine = engine
+    engine = nil
+    let lingeringSource = keepAliveSource
+    keepAliveSource = nil
+    lock.unlock()
+
+    if let lingeringEngine {
+      do { try lingeringEngine.close() } catch { loopCloseError = error }
+    }
+    if let lingeringSource {
+      CFRunLoopRemoveSource(CFRunLoopGetCurrent(), lingeringSource, CFRunLoopMode.defaultMode)
+      CFRunLoopSourceInvalidate(lingeringSource)
+    }
+    lock.lock()
+    state = .closed
+    if shutdownError == nil {
+      shutdownError = loopCloseError
+    }
+    let pending = jobs
+    jobs.removeAll(keepingCapacity: false)
+    lock.unlock()
+    for job in pending { job(nil) }
+    lock.lock()
+    let complete = !shutdownCompleted
+    shutdownCompleted = true
+    lock.unlock()
+    if complete { shutdown.leave() }
+  }
+}
+
+private final class OwnerResult<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private let ready = DispatchSemaphore(value: 0)
+  private var result: Result<Value, Error>?
+
+  func set(_ result: Result<Value, Error>) {
+    lock.lock()
+    self.result = result
+    lock.unlock()
+    ready.signal()
+  }
+
+  func wait() throws -> Value {
+    ready.wait()
+    lock.lock()
+    let result = self.result
+    lock.unlock()
+    guard let result else { throw DedicatedEngineThreadError.closed }
+    return try result.get()
+  }
+}

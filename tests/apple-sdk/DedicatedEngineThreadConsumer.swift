@@ -5,7 +5,7 @@ import JsBaySDK
 @main
 struct DedicatedEngineThreadConsumer {
   static func main() async throws {
-    let owner = try DedicatedEngineThread.start(id: 81_550)
+    let owner = try DedicatedEngineThread.start()
     precondition(owner.lifecycleState == .running)
     precondition(!owner.isClosing && !owner.isClosed)
     let stateReturned = try owner.runOnOwner { _ in owner.lifecycleState }
@@ -96,7 +96,7 @@ struct DedicatedEngineThreadConsumer {
       })
 
     do {
-      _ = try DedicatedEngineThread.start(id: 81_550)
+      _ = try DedicatedEngineThread.start()
       preconditionFailure("a duplicate engine ID must fail during owner initialization")
     } catch let error as JsBayError {
       precondition(error.statusCode == JsBayStatus.invalidArgument)
@@ -128,13 +128,13 @@ struct DedicatedEngineThreadConsumer {
 
     weak var releasedOwner: DedicatedEngineThread?
     do {
-      releasedOwner = try DedicatedEngineThread.start(id: 81_551)
+      releasedOwner = try DedicatedEngineThread.start()
     }
     precondition(releasedOwner == nil)
-    let reusedOwner = try DedicatedEngineThread.start(id: 81_551)
+    let reusedOwner = try DedicatedEngineThread.start()
     try reusedOwner.close()
 
-    let parityOwner = try DedicatedEngineThread.start(id: 81_552)
+    let parityOwner = try DedicatedEngineThread.start()
     let limitSet = try parityOwner.setExecutionTimeLimit(milliseconds: 10_000)
     precondition(limitSet)
     let budgetSet = try parityOwner.setExecutionBudget(milliseconds: 5_000)
@@ -151,7 +151,7 @@ struct DedicatedEngineThreadConsumer {
     precondition(parityOwner.cancel() || true)
     try parityOwner.close()
 
-    let infiniteLoopOwner = try DedicatedEngineThread.start(id: 81_553)
+    let infiniteLoopOwner = try DedicatedEngineThread.start()
     let loopStarted = LockedFlag()
     let loopTask = Task.detached {
       do {
@@ -175,7 +175,7 @@ struct DedicatedEngineThreadConsumer {
     try infiniteLoopOwner.close(timeout: .seconds(5))
     _ = await loopTask.result
 
-    let queuedDrainOwner = try DedicatedEngineThread.start(id: 81_554)
+    let queuedDrainOwner = try DedicatedEngineThread.start()
     let queuedDrainResult = LockedFlag()
     try queuedDrainOwner.post(
       { engine in
@@ -189,7 +189,7 @@ struct DedicatedEngineThreadConsumer {
     try queuedDrainOwner.close(timeout: .seconds(5))
     precondition(queuedDrainResult.get())
 
-    let directInitOwner = try DedicatedEngineThread(id: 81_552)
+    let directInitOwner = try DedicatedEngineThread()
     let directValue = try directInitOwner.runOnOwner { engine in
       let evaluated = try engine.evaluate("10 + 32")
       defer { try? evaluated.close() }

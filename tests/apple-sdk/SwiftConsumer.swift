@@ -5,7 +5,7 @@ import JsBaySDK
 // This is an executable consumer, not an SDK-internal unit test. The Apple package test compiles and runs it against the packaged archive.
 struct SwiftConsumer {
   static func run() throws {
-    let engine = try Engine(id: 81_001, allowMainRunLoopAttach: true)
+    let engine = try Engine(allowMainRunLoopAttach: true)
     defer { try? engine.close() }
     let byteAnswer = try engine.evaluate(Data("40+2".utf8))
     guard try byteAnswer.number() == 42 else { fatalError("UTF-8 source result") }
@@ -108,13 +108,13 @@ struct SwiftConsumer {
       try error.value.close()
     }
     do {
-      _ = try Engine(id: 81_090)
+      _ = try Engine()
       fatalError("main run loop attach must be refused without opt-in")
     } catch let error as JsBayError {
       guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
     }
     do {
-      _ = try Engine(id: 81_001, allowMainRunLoopAttach: true)
+      _ = try Engine(allowMainRunLoopAttach: true)
       fatalError("duplicate engine ID was accepted")
     } catch let error as JsBayError {
       guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
@@ -199,7 +199,7 @@ struct SwiftConsumer {
         fatalError("negative-length raw no-copy deallocation contract")
       }
     }
-    let closedEngine = try Engine(id: 88_776, allowMainRunLoopAttach: true)
+    let closedEngine = try Engine(allowMainRunLoopAttach: true)
     try closedEngine.close()
     final class ClosedFlag: @unchecked Sendable {
       var freed = false
@@ -491,7 +491,7 @@ struct SwiftConsumer {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
     guard automaticTimerCount == 2 else { fatalError("CFRunLoop driver did not run both timers") }
 
-    let submissionEngine = try Engine(id: 81_008, allowMainRunLoopAttach: true)
+    let submissionEngine = try Engine(allowMainRunLoopAttach: true)
     defer { try? submissionEngine.close() }
     var submissionOutcomes: [SubmissionStatus] = []
     var sourceBytes = Data("globalThis.__swiftSubmission = 40 + 2".utf8)
@@ -557,7 +557,7 @@ struct SwiftConsumer {
       fatalError("Swift sealed shutdown accepted a script")
     }
 
-    let busySubmissionEngine = try Engine(id: 81_009, allowMainRunLoopAttach: true)
+    let busySubmissionEngine = try Engine(allowMainRunLoopAttach: true)
     defer { try? busySubmissionEngine.close() }
     let busyEntered = DispatchSemaphore(value: 0)
     let controllerFinished = DispatchSemaphore(value: 0)
@@ -584,7 +584,7 @@ struct SwiftConsumer {
     }
 
     for _ in 0..<8 {
-      let pollingEngine = try Engine(id: 81_010, allowMainRunLoopAttach: true)
+      let pollingEngine = try Engine(allowMainRunLoopAttach: true)
       let pollingState = PollingState()
       let pollingStarted = DispatchSemaphore(value: 0)
       let pollingFinished = DispatchSemaphore(value: 0)
@@ -600,7 +600,7 @@ struct SwiftConsumer {
         fatalError("Swift shutdown poll controller did not start")
       }
       try pollingEngine.close()
-      let replacement = try Engine(id: 81_010, allowMainRunLoopAttach: true)
+      let replacement = try Engine(allowMainRunLoopAttach: true)
       let replacementValue = try replacement.evaluate("40 + 2", filename: "polling-replacement.js")
       guard try replacementValue.number() == 42 else {
         fatalError("Swift same-id replacement after polling")
@@ -615,7 +615,7 @@ struct SwiftConsumer {
       try replacement.close()
     }
 
-    let pending = try Engine(id: 81_006, allowMainRunLoopAttach: true)
+    let pending = try Engine(allowMainRunLoopAttach: true)
     var closedTimerFired = false
     _ = try pending.bind("swiftClosedTimer") { _, _ in
       closedTimerFired = true
@@ -657,7 +657,7 @@ struct SwiftConsumer {
       fatalError("rejected runLoop did not restore the automatic driver")
     }
 
-    let other = try Engine(id: 81_003, allowMainRunLoopAttach: true)
+    let other = try Engine(allowMainRunLoopAttach: true)
     defer { try? other.close() }
     var wrongThreadException: JsException?
     do {
@@ -714,7 +714,7 @@ struct SwiftConsumer {
       fatalError("foreign callback value accepted")
     } catch {}
 
-    let closing = try Engine(id: 81_005, allowMainRunLoopAttach: true)
+    let closing = try Engine(allowMainRunLoopAttach: true)
     let closingValue = try closing.number(1)
     _ = try closing.bind("closeDuringCallback") { _, arguments in
       try closing.close()
@@ -737,7 +737,7 @@ struct SwiftConsumer {
     } catch let error as JsBayError {
       guard error.statusCode == JsBayStatus.staleValue else { throw error }
     }
-    let replacement = try Engine(id: engine.id, allowMainRunLoopAttach: true)
+    let replacement = try Engine(allowMainRunLoopAttach: true)
     defer { try? replacement.close() }
     guard !engine.stopLoop() else {
       fatalError("closed engine stopped same-id replacement")
@@ -761,7 +761,7 @@ struct SwiftConsumer {
 
   /// Device/simulator P0: soft-cancel suspend/resume, admission class, typed sync bytes.
   static func runP0KeepAlive() throws {
-    let engine = try Engine(id: 81_050, allowMainRunLoopAttach: true)
+    let engine = try Engine(allowMainRunLoopAttach: true)
     defer { try? engine.close() }
 
     _ = try engine.evaluate("globalThis.__p0Keep = 42", filename: "p0-keep.js")

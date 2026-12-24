@@ -599,7 +599,7 @@ public struct ResourceUsage: Equatable, Sendable {
 }
 
 public struct InstanceSnapshot: Equatable, Sendable {
-  public var instanceId: Int32
+  public var instanceId: UInt64
   public var generation: UInt64
   public var ownerThreadId: UInt64
   public var loopMode: UInt8
@@ -700,9 +700,9 @@ public final class Engine {
     private var attached = true
     private var generation: UInt64 = 0
     private var timer: CFRunLoopTimer?
-    private let id: Int32
+    private let id: jsbay_engine_t
 
-    init(_ runLoop: CFRunLoop, id: UInt64) {
+    init(_ runLoop: CFRunLoop, id: jsbay_engine_t) {
       self.runLoop = runLoop
       self.id = id
     }
@@ -766,7 +766,7 @@ public final class Engine {
     }
   }
 
-  public let id: Int32
+  public let id: jsbay_engine_t
   private let owner: pthread_t
   private let allowMainRunLoopAttach: Bool
   private let synchronous: Bool
@@ -780,8 +780,20 @@ public final class Engine {
     try self.init(limits: nil, allowMainRunLoopAttach: false, synchronous: false)
   }
 
-  public convenience init(id: Int32, limits: ResourceLimits?) throws {
-    try self.init(id: id, limits: limits, allowMainRunLoopAttach: false, synchronous: false)
+  /// Compatibility shim: caller-chosen instance ids are ignored under the opaque-handle ABI.
+  public convenience init(id: Int32, limits: ResourceLimits? = nil, allowMainRunLoopAttach: Bool = false, synchronous: Bool = false) throws {
+    _ = id
+    try self.init(limits: limits, allowMainRunLoopAttach: allowMainRunLoopAttach, synchronous: synchronous)
+  }
+
+  public convenience init(id: Int32, allowMainRunLoopAttach: Bool) throws {
+    _ = id
+    try self.init(limits: nil, allowMainRunLoopAttach: allowMainRunLoopAttach, synchronous: false)
+  }
+
+  public convenience init(id: Int32, synchronous: Bool) throws {
+    _ = id
+    try self.init(limits: nil, allowMainRunLoopAttach: false, synchronous: synchronous)
   }
 
   /// Creates an engine on the calling thread and attaches the automatic CFRunLoop driver.
@@ -824,6 +836,7 @@ public final class Engine {
       throw JsBayError.status(Int32(createdStatus.rawValue))
     }
     self.id = createdHandle
+    self.generation = createdHandle >> 32
     if !synchronous {
       let binding = LoopBinding(CFRunLoopGetCurrent(), id: createdHandle)
       let pointer = Unmanaged.passRetained(binding).toOpaque()
@@ -1263,27 +1276,29 @@ public final class Engine {
 
   /// Future admissions only. Pair Hide→background and Show→foreground with suspend/resume.
 
-  public static func listEngines() -> [Int32] {
-    let total = jsbay_engine_list(nil, 0)
-    guard total > 0 else { return [] }
-    var ids = [Int32](repeating: 0, count: Int(total))
-    let written = ids.withUnsafeMutableBufferPointer { buf in
-      jsbay_engine_list(buf.baseAddress, buf.count)
+  public static func listEngines() -> [jsbay_engine_t] {
+    var total: Int = 0
+    let countStatus = jsbay_engine_list(nil, 0, &total)
+    guard countStatus == JSBAY_OK, total > 0 else { return [] }
+    var engines = [jsbay_engine_t](repeating: 0, count: total)
+    var written: Int = 0
+    let status = engines.withUnsafeMutableBufferPointer { buf in
+      jsbay_engine_list(buf.baseAddress, buf.count, &written)
     }
+    guard status == JSBAY_OK else { return [] }
     if written < total {
-      // Raced with destroy; truncate to what we received on the second pass.
-      return Array(ids.prefix(Int(written)))
+      return Array(engines.prefix(written))
     }
-    return ids
+    return engines
   }
 
-  public static func snapshot(identifier: Int32) -> InstanceSnapshot? {
+  public static func snapshot(identifier: jsbay_engine_t) -> InstanceSnapshot? {
     var snap = jsbay_instance_snapshot_t()
     snap.struct_size = UInt32(MemoryLayout<jsbay_instance_snapshot_t>.size)
-    guard jsbay_engine_snapshot(identifier, &snap) else { return nil }
+    guard jsbay_engine_snapshot(identifier, &snap) == JSBAY_OK else { return nil }
     return InstanceSnapshot(
-      instanceId: snap.instance_id,
-      generation: snap.generation,
+      instanceId: snap.engine,
+      generation: 0,
       ownerThreadId: snap.owner_thread_id,
       loopMode: snap.loop_mode,
       flags: snap.flags,
@@ -1434,7 +1449,7 @@ public final class Engine {
     _ submit: (
       (
         @convention(c) (
-          Int32, UInt64, jsbay_submission_status_t, UnsafePointer<UInt8>?, Int,
+          jsbay_engine_t, jsbay_submission_status_t, UnsafePointer<UInt8>?, Int,
           UnsafeMutableRawPointer?
         ) -> Void
       )?, UnsafeMutableRawPointer?
@@ -1569,17 +1584,17 @@ public final class Engine {
 
   /// Creates an `Engine` on a dedicated thread that runs its own `CFRunLoop`.
   /// The `ready` closure runs on that owner thread; keep all Engine/Value use there.
-  public static func createOnBackground(id: Int32, ready: @escaping (Engine) -> Void) -> Thread {
+  public static func createOnBackground(ready: @escaping (Engine) -> Void) -> Thread {
     let thread = Thread {
       do {
-        let engine = try Engine(id: id)
+        let engine = try Engine()
         ready(engine)
         CFRunLoopRun()
       } catch {
         // Host observes via ready not being called with a live engine; prefer setEventHandler for telemetry.
       }
     }
-    thread.name = "jsbay-\(id)"
+    thread.name = "jsbay-owner"
     thread.start()
     return thread
   }
@@ -2477,13 +2492,13 @@ private func jsbaySwiftNumberFinalize(_ userData: UnsafeMutableRawPointer?) {
 }
 
 private func jsbaySwiftSyncStart(
-  _ instance: Int32, _ userData: UnsafeMutableRawPointer?, _ requestID: UInt64,
+  _ engineHandle: jsbay_engine_t, _ userData: UnsafeMutableRawPointer?, _ requestID: UInt64,
   _ thisHandle: UInt64, _ argc: Int, _ args: UnsafePointer<UInt64>?
 ) {
   guard let userData else { return }
   let retained = Unmanaged<Engine.SyncBinding>.fromOpaque(userData).retain()
   defer { retained.release() }
-  guard let engine = Engine.lookup(instance), engine.isOpen else { return }
+  guard let engine = Engine.lookup(engineHandle), engine.isOpen else { return }
   let scope = engine.beginCallbackScope()
   defer { engine.endCallbackScope(scope) }
   let thisValue = Value(engine: engine, handle: thisHandle, ownership: .borrowed)
@@ -2500,3 +2515,52 @@ private func jsbaySwiftSyncStart(
 }
 
 private func jsbaySwiftSyncFinalize(_ userData: UnsafeMutableRawPointer?) {
+  guard let userData else { return }
+  Unmanaged<Engine.SyncBinding>.fromOpaque(userData).release()
+}
+
+private func jsbaySwiftSubmissionComplete(
+  _ engineHandle: jsbay_engine_t, _ status: jsbay_submission_status_t,
+  _ errorData: UnsafePointer<UInt8>?, _ errorLength: Int, _ userData: UnsafeMutableRawPointer?
+) {
+  _ = engineHandle
+  guard let userData else { return }
+  let binding = Unmanaged<Engine.SubmissionBinding>.fromOpaque(userData).takeRetainedValue()
+  guard let outcome = SubmissionStatus(rawValue: Int32(status.rawValue)) else { return }
+  let bytes = errorData.map { Array(UnsafeBufferPointer(start: $0, count: errorLength)) } ?? []
+  binding.completion(SubmissionResult(status: outcome, errorData: bytes))
+}
+
+private func jsbaySwiftLoopSchedule(
+  _ userData: UnsafeMutableRawPointer?, _ delay: UInt64,
+  _ task: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?, _ taskData: UnsafeMutableRawPointer?
+) -> Bool {
+  guard let userData, let task else { return false }
+  return Unmanaged<Engine.LoopBinding>.fromOpaque(userData).takeUnretainedValue().schedule(
+    delay, task, taskData)
+}
+
+private func jsbaySwiftLoopCancel(_ userData: UnsafeMutableRawPointer?) {
+  guard let userData else { return }
+  Unmanaged<Engine.LoopBinding>.fromOpaque(userData).takeUnretainedValue().cancel()
+}
+
+extension Engine {
+  fileprivate static var live: [jsbay_engine_t: WeakBox] = [:]
+  fileprivate static let liveLock = NSLock()
+  fileprivate final class WeakBox {
+    weak var value: Engine?
+    init(_ value: Engine) { self.value = value }
+  }
+  fileprivate static func lookup(_ id: jsbay_engine_t) -> Engine? {
+    liveLock.lock()
+    defer { liveLock.unlock() }
+    return live[id]?.value
+  }
+  fileprivate static func isCurrentMainRunLoop() -> Bool {
+    CFEqual(CFRunLoopGetCurrent(), CFRunLoopGetMain())
+  }
+  fileprivate static func isMainThread() -> Bool {
+    pthread_main_np() != 0
+  }
+}
