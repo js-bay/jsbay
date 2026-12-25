@@ -103,7 +103,7 @@ pub fn supportsMidScriptUserInterrupt() bool {
     };
 }
 
-/// Request mid-script interrupt when the backend supports it. Returns true only when the instance exists **and** mid-script user interrupt is supported (bit armed). Escargot: always false (no Public hook). Hermes: always false for this API — mid-script abort is stop/destroy via `requestStopInterrupt` → `asyncTriggerTimeout` (sticky; softRearm/drain required). V8: arms interrupt bit and terminates active execution via `Isolate::TerminateExecution`.
+/// Request mid-script interrupt when the backend supports it. Returns true when the instance exists and either mid-script user interrupt is supported (QuickJS/QuickJS-NG, V8 via `Isolate::TerminateExecution`, JSC with polling enabled) or an Escargot / non-cooperative Hermes instance has a typed error observer registered (latching the request to stop pending job drains and async error delivery without mid-script abort). Hermes mid-script abort during stop/destroy uses `requestStopInterrupt` → `asyncTriggerTimeout` (sticky; softRearm/drain required).
 pub fn requestInterrupt(instance_id: i32) bool {
     registry_mutex.lock();
     const state = registry.get(instance_id) orelse {

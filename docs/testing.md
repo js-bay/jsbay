@@ -84,7 +84,7 @@ zig build test-engine -Dbackend=quickjs -Dtest-filter='async promise:' --summary
 zig build test-engine -Dbackend=jsc -Dtest-filter='async promise:' --summary all
 ```
 
-The Promise tests exercise cross-thread completion, original rejection values, binary and JSON payloads, duplicate calls, admission failures and retry, generation cancellation, shutdown deadlines, reentrant destruction, and stale-handle rejection after destruction. The boundary tests verify invalid output pointers and `JSBAY_UNSUPPORTED` for non-primary packed instances. A single-backend build skips the packed-instance case; the dual-pack command exercises it. `tests/run-value-consumers.sh` also compiles and runs `tests/async_promise_consumer.c` against a real archive.
+The Promise tests exercise cross-thread completion, original rejection values, binary and JSON payloads, duplicate calls, admission failures and retry, generation cancellation, shutdown deadlines, reentrant destruction, and stale-handle rejection after destruction. The boundary tests verify invalid output pointers and stale-handle rejection. `tests/run-value-consumers.sh` also compiles and runs `tests/async_promise_consumer.c` against a real archive.
 
 Run the Node.js SDK consumers with a compatible host archive:
 
