@@ -161,6 +161,7 @@ pub export fn jsbay_available_backends(out_backends: ?[*]BackendC, cap: usize) u
 
 pub fn ensureValueRegistry() void {
     _ = api_value.ensureInitialized(std.heap.c_allocator);
+    _ = property_keys.ensureInitialized(std.heap.c_allocator);
     api_bind.ensureInitialized(std.heap.c_allocator);
 }
 
@@ -2390,6 +2391,7 @@ pub export fn jsbay_key_create(instance_id_raw: c_int, name_arg: Utf8, out_key: 
     };
     defer op.deinit();
     const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
+    _ = property_keys.ensureInitialized(std.heap.c_allocator);
     const table = property_keys.ensureTableForInstance(inst) orelse return API_OUT_OF_MEMORY;
     out_key.* = property_keys.createKey(table, op.ctx, name) catch |err| switch (err) {
         error.Unsupported => return API_UNSUPPORTED,
