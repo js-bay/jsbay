@@ -87,7 +87,7 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja \
   -DESCARGOT_DEBUGGER=ON \
   -DESCARGOT_CODE_CACHE=OFF \
   -DESCARGOT_ENABLE_SHELL="$ESCARGOT_SHELL" \
-  "${CMAKE_PLATFORM_ARGS[@]}"
+  ${CMAKE_PLATFORM_ARGS[@]+"${CMAKE_PLATFORM_ARGS[@]}"}
 ninja -C "$BUILD" -j"$JOBS"
 
 # Install headers + static libs into prefix (layout expected by build.zig addEscargotSources).
