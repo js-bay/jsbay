@@ -9,6 +9,7 @@ pub const PackedDupResult = union(enum) {
     ok: usize,
     stale: void,
     out_of_memory: void,
+    buffer_too_small: void,
 };
 
 fn packedHandlesOf(instance_id: i32) ?backend_dispatch.Handles {
@@ -31,7 +32,7 @@ pub fn packedDupBytes(handle: u64, expect_instance: i32, expect_tag: backend.Bac
         if (res.value) |v| {
             if (out.len < v.len) {
                 backend_dispatch.timerFreeValue(expect_tag, handles.ctx_addr, v.slice());
-                return .out_of_memory;
+                return .buffer_too_small;
             }
             @memcpy(out[0..v.len], v.bytes[0..v.len]);
             return .{ .ok = v.len };

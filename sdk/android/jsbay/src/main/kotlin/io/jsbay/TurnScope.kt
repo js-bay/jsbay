@@ -350,26 +350,37 @@ class TurnScope internal constructor(
 
         @JvmStatic fun isNull(v: Long): Boolean = v == NULL
 
-        @JvmStatic fun isBool(v: Long): Boolean = (v ushr 48) == 0xFFF9L
+        @JvmStatic fun isBool(v: Long): Boolean = (v and 1L.inv()) == FALSE
 
         @JvmStatic fun asBool(v: Long): Boolean = (v and 1L) != 0L
 
-        @JvmStatic fun isInt32(v: Long): Boolean = (v ushr 48) == 0xFFF8L
+        @JvmStatic fun isInt32(v: Long): Boolean = (v ushr 32) == 0xFFF80000L
 
         @JvmStatic fun asInt32(v: Long): Int = v.toInt()
 
-        @JvmStatic fun isDouble(v: Long): Boolean = v != 0L && (v ushr 48) < 0xFFF8L
+        @JvmStatic fun isDouble(v: Long): Boolean {
+            if (v == 0L || (v ushr 48) >= 0xFFF8L) return false
+            val expMask = 0x7FF00000L shl 32
+            val mantissaMask = NAN_MANTISSA_HI or 0xFFFFFFFFL
+            val canonicalNaN = 0x7FF80000L shl 32
+            return !((v and expMask) == expMask && (v and mantissaMask) != 0L && v != canonicalNaN)
+        }
 
         @JvmStatic fun isNumber(v: Long): Boolean = isInt32(v) || isDouble(v)
 
         @JvmStatic fun asNumber(v: Long): Double =
-            if (isInt32(
-                    v,
-                )
-            ) {
+            if (isInt32(v)) {
                 v.toInt().toDouble()
             } else {
-                java.lang.Double.longBitsToDouble(v)
+                val expMask = 0x7FF00000L shl 32
+                val mantissaMask = NAN_MANTISSA_HI or 0xFFFFFFFFL
+                val bits =
+                    if ((v and expMask) == expMask && (v and mantissaMask) != 0L) {
+                        0x7FF80000L shl 32
+                    } else {
+                        v
+                    }
+                java.lang.Double.longBitsToDouble(bits)
             }
     }
 }

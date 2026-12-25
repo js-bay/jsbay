@@ -16,15 +16,47 @@ const Binding = struct {
     alive: bool,
 };
 
+const Gen = switch (@bitSizeOf(usize)) {
+    64 => u32,
+    32 => u16,
+    else => @compileError("unsupported pointer width"),
+};
+const slot_bits = @bitSizeOf(Gen);
+const slot_mask: usize = (@as(usize, 1) << slot_bits) - 1;
+const max_gen: Gen = std.math.maxInt(Gen);
+
+const SlotEntry = struct {
+    binding: ?*Binding = null,
+    generation: Gen = 1,
+    next_free: ?usize = null,
+};
+
+const DecodedToken = struct {
+    slot: usize,
+    generation: Gen,
+};
+
+fn packToken(slot: usize, generation: Gen) usize {
+    return (@as(usize, generation) << slot_bits) | slot;
+}
+
+fn unpackToken(token: usize) DecodedToken {
+    return .{
+        .slot = token & slot_mask,
+        .generation = @intCast(token >> slot_bits),
+    };
+}
+
 var mutex: sync.Mutex = .{};
-var slots: std.ArrayList(?*Binding) = .empty;
+var slots: std.ArrayList(SlotEntry) = .empty;
+var free_head: ?usize = null;
 
 /// True when this instance still has a live spike_host_abi binding.
 pub fn hasBindings(instance_id: i32) bool {
     mutex.lock();
     defer mutex.unlock();
     for (slots.items) |entry| {
-        const binding = entry orelse continue;
+        const binding = entry.binding orelse continue;
         if (binding.instance_id == instance_id and binding.alive) return true;
     }
     return false;
@@ -61,24 +93,33 @@ pub fn install(
     };
 
     mutex.lock();
-    const slot = slots.items.len;
-    if (slot > std.math.maxInt(usize) - 2) {
-        mutex.unlock();
-        std.heap.c_allocator.free(name_z);
-        std.heap.c_allocator.destroy(binding);
-        return false;
-    }
-    slots.append(std.heap.c_allocator, binding) catch {
-        mutex.unlock();
-        std.heap.c_allocator.free(name_z);
-        std.heap.c_allocator.destroy(binding);
-        return false;
+    const slot_info: DecodedToken = blk: {
+        if (free_head) |idx| {
+            free_head = slots.items[idx].next_free;
+            slots.items[idx].next_free = null;
+            slots.items[idx].binding = binding;
+            break :blk .{ .slot = idx, .generation = slots.items[idx].generation };
+        }
+        const idx = slots.items.len;
+        if (idx > slot_mask) {
+            mutex.unlock();
+            std.heap.c_allocator.free(name_z);
+            std.heap.c_allocator.destroy(binding);
+            return false;
+        }
+        slots.append(std.heap.c_allocator, .{ .binding = binding, .generation = 1, .next_free = null }) catch {
+            mutex.unlock();
+            std.heap.c_allocator.free(name_z);
+            std.heap.c_allocator.destroy(binding);
+            return false;
+        };
+        break :blk .{ .slot = idx, .generation = 1 };
     };
     mutex.unlock();
 
-    const ud: ?*anyopaque = @ptrFromInt(slot + 1);
+    const ud: ?*anyopaque = @ptrFromInt(packToken(slot_info.slot, slot_info.generation));
     const js_fn = backend.ActiveEngine.makeNativeFunction(ctx, name, &trampoline, ud) orelse {
-        killSlot(slot);
+        killSlot(slot_info.slot, slot_info.generation);
         return false;
     };
     const global = backend.ActiveEngine.getGlobalObject(ctx);
@@ -87,34 +128,42 @@ pub fn install(
     backend.ActiveEngine.freeValue(ctx, js_fn);
     backend.ActiveEngine.freeValue(ctx, global);
     if (!installed) {
-        killSlot(slot);
+        killSlot(slot_info.slot, slot_info.generation);
         return false;
     }
     return true;
 }
 
-pub fn releaseInstance(instance_id: i32) void {
-    mutex.lock();
-    defer mutex.unlock();
-    for (slots.items) |*entry| {
-        const binding = entry.* orelse continue;
-        if (binding.instance_id != instance_id) continue;
-        binding.alive = false;
-        std.heap.c_allocator.free(binding.name);
-        std.heap.c_allocator.destroy(binding);
-        entry.* = null;
-    }
-}
-
-fn killSlot(slot: usize) void {
-    mutex.lock();
-    defer mutex.unlock();
-    if (slot >= slots.items.len) return;
-    const binding = slots.items[slot] orelse return;
+fn retireSlotLocked(slot: usize, entry: *SlotEntry, binding: *Binding) void {
     binding.alive = false;
     std.heap.c_allocator.free(binding.name);
     std.heap.c_allocator.destroy(binding);
-    slots.items[slot] = null;
+    entry.binding = null;
+    if (entry.generation < max_gen) {
+        entry.generation += 1;
+        entry.next_free = free_head;
+        free_head = slot;
+    }
+}
+
+pub fn releaseInstance(instance_id: i32) void {
+    mutex.lock();
+    defer mutex.unlock();
+    for (slots.items, 0..) |*entry, slot| {
+        const binding = entry.binding orelse continue;
+        if (binding.instance_id != instance_id) continue;
+        retireSlotLocked(slot, entry, binding);
+    }
+}
+
+fn killSlot(slot: usize, generation: Gen) void {
+    mutex.lock();
+    defer mutex.unlock();
+    if (slot >= slots.items.len) return;
+    const entry = &slots.items[slot];
+    if (entry.generation != generation) return;
+    const binding = entry.binding orelse return;
+    retireSlotLocked(slot, entry, binding);
 }
 
 const CopiedCall = struct {
@@ -123,11 +172,13 @@ const CopiedCall = struct {
     instance_id: i32,
 };
 
-fn lookup(slot: usize) ?CopiedCall {
+fn lookup(slot: usize, generation: Gen) ?CopiedCall {
     mutex.lock();
     defer mutex.unlock();
     if (slot >= slots.items.len) return null;
-    const binding = slots.items[slot] orelse return null;
+    const entry = &slots.items[slot];
+    if (entry.generation != generation) return null;
+    const binding = entry.binding orelse return null;
     if (!binding.alive) return null;
     return .{
         .func = binding.func,
@@ -147,6 +198,7 @@ fn throwMsg(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend.A
     }
     if (comptime backend.active_backend == .jsvm) {
         @import("../backend/jsvm/c_api.zig").jsvm_throw(ctx, message);
+        return null;
     }
     if (comptime backend.active_backend == .v8) {
         @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
@@ -162,9 +214,10 @@ fn trampoline(
     argc: usize,
     user_data: ?*anyopaque,
 ) callconv(.c) backend.ActiveEngine.Value {
-    const slot_addr = @intFromPtr(user_data orelse return throwMsg(ctx, "host binding is gone"));
-    if (slot_addr == 0) return throwMsg(ctx, "host binding is gone");
-    const call = lookup(slot_addr - 1) orelse return throwMsg(ctx, "host binding is gone");
+    const token = @intFromPtr(user_data orelse return throwMsg(ctx, "host binding is gone"));
+    if (token == 0) return throwMsg(ctx, "host binding is gone");
+    const decoded = unpackToken(token);
+    const call = lookup(decoded.slot, decoded.generation) orelse return throwMsg(ctx, "host binding is gone");
 
     var small: [8]host_value.HostValue = undefined;
     var owned_strings: [8]?[]u8 = @splat(null);
@@ -228,7 +281,8 @@ fn trampoline(
     var out: host_value.HostValue = undefined;
     host_value.clear(&out);
     const argv_ptr: ?[*]const host_value.HostValue = if (argc == 0) null else hv.ptr;
-    const rc = call.func(call.instance_id, call.user_data, @intCast(argc), argv_ptr, &out);
+    const argc_u32 = std.math.cast(u32, argc) orelse return throwMsg(ctx, "too many arguments");
+    const rc = call.func(call.instance_id, call.user_data, argc_u32, argv_ptr, &out);
     if (rc != 0) return throwMsg(ctx, "host function failed");
 
     // See runtime_control.softRearmHermesStopAfterHost — peel destroy-defer on Hermes.
@@ -236,14 +290,50 @@ fn trampoline(
 
     return switch (out.tag) {
         host_value.tag_undefined => backend.ActiveEngine.undefinedValue(),
-        host_value.tag_number => backend.ActiveEngine.newFloat64Val(ctx, out.number),
+        host_value.tag_number => @import("api_value.zig").validateCreatedValue(ctx, backend.ActiveEngine.newFloat64Val(ctx, out.number)) orelse throwMsg(ctx, "out of memory"),
         host_value.tag_string => blk: {
             const slice: []const u8 = if (out.len == 0 or out.ptr == null)
                 ""
             else
                 out.ptr.?[0..out.len];
-            break :blk backend.ActiveEngine.newStringVal(ctx, slice);
+            break :blk @import("api_value.zig").validateCreatedValue(ctx, backend.ActiveEngine.newStringVal(ctx, slice)) orelse throwMsg(ctx, "out of memory");
         },
         else => backend.ActiveEngine.undefinedValue(),
     };
+}
+
+test "spike_host_abi: stale killSlot generation cannot retire reused slot" {
+    const Dummy = struct {
+        fn call(_: i32, _: ?*anyopaque, _: u32, _: ?[*]const host_value.HostValue, _: *host_value.HostValue) callconv(.c) c_int {
+            return 0;
+        }
+    };
+    const alloc = std.heap.c_allocator;
+    const b1 = try alloc.create(Binding);
+    b1.* = .{ .instance_id = 9001, .name = try alloc.dupeZ(u8, "f1"), .func = Dummy.call, .user_data = null, .alive = true };
+    mutex.lock();
+    const slot_idx = slots.items.len;
+    try slots.append(alloc, .{ .binding = b1, .generation = 1, .next_free = null });
+    mutex.unlock();
+
+    releaseInstance(9001);
+
+    const b2 = try alloc.create(Binding);
+    b2.* = .{ .instance_id = 9002, .name = try alloc.dupeZ(u8, "f2"), .func = Dummy.call, .user_data = null, .alive = true };
+    mutex.lock();
+    const reused_slot = free_head.?;
+    free_head = slots.items[reused_slot].next_free;
+    slots.items[reused_slot].binding = b2;
+    slots.items[reused_slot].next_free = null;
+    const new_gen = slots.items[reused_slot].generation;
+    mutex.unlock();
+
+    try std.testing.expectEqual(slot_idx, reused_slot);
+    try std.testing.expectEqual(@as(Gen, 2), new_gen);
+    // Stale rollback from the previous occupant must be a no-op.
+    killSlot(reused_slot, 1);
+    try std.testing.expect(lookup(reused_slot, new_gen) != null);
+    // Matching generation retires the new binding cleanly.
+    killSlot(reused_slot, new_gen);
+    try std.testing.expect(lookup(reused_slot, new_gen) == null);
 }

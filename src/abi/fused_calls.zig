@@ -332,7 +332,7 @@ pub fn localRecordCallManyF64(
 
     const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
     const op_flags = try ph.checkScopeOperationalWithFlags(frame);
-    const kt = if (field_count == 0) null else (property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue);
+    const kt = if (field_count == 0) null else (property_keys.tableForInst(frame.inst) orelse return error.StaleValue);
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
         .stale => return error.StaleValue,

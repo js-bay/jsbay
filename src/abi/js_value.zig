@@ -12,9 +12,14 @@ pub const Tag = enum(u3) {
     special = 2,
     handle = 3,
     heap_obj = 4,
-    reserved = 5,
+    // Slot 5 (0xFFFD) is intentionally omitted so Word.tag() returns null for it.
     sso_0_5 = 6,
     sso_6 = 7,
+};
+
+pub const Special = enum(u1) {
+    undefined = 0,
+    null_value = 1,
 };
 
 pub const Word = hv.Word(Tag, .{
@@ -56,10 +61,16 @@ comptime {
     if (TAG_SPECIAL != 0xFFFA_0000_0000_0000) @compileError("JSBAY_LOCAL_SPECIAL ABI prefix changed");
     if (TAG_HANDLE != 0xFFFB_0000_0000_0000) @compileError("TAG_HANDLE ABI prefix changed");
     if (TAG_HEAP_OBJ != 0xFFFC_0000_0000_0000) @compileError("TAG_HEAP_OBJ ABI prefix changed");
-    if (Word.prefix(.reserved) != 0xFFFD_0000_0000_0000) @compileError("reserved prefix changed");
+    if ((Word{ .raw = 0xFFFD_0000_0000_0000 }).tag() != null) @compileError("reserved prefix 0xFFFD must remain unassigned");
     if (TAG_SSO_0_5 != 0xFFFE_0000_0000_0000) @compileError("TAG_SSO_0_5 ABI prefix changed");
     if (TAG_SSO_6 != 0xFFFF_0000_0000_0000) @compileError("TAG_SSO_6 ABI prefix changed");
     if (VAL_EMPTY.raw != 0) @compileError("VAL_EMPTY must remain 0");
+    if (CANONICAL_NAN != 0x7FF8_0000_0000_0000) @compileError("CANONICAL_NAN changed");
+    if (NEGATIVE_ZERO != 0x8000_0000_0000_0000) @compileError("NEGATIVE_ZERO changed");
+    if (VAL_UNDEFINED.raw != 0xFFFA_0000_0000_0000) @compileError("VAL_UNDEFINED changed");
+    if (VAL_NULL.raw != 0xFFFA_0000_0000_0001) @compileError("VAL_NULL changed");
+    if (VAL_FALSE.raw != 0xFFF9_0000_0000_0000) @compileError("VAL_FALSE changed");
+    if (VAL_TRUE.raw != 0xFFF9_0000_0000_0001) @compileError("VAL_TRUE changed");
 }
 
 /// Safe by-value container for small inline UTF-8 string data.
@@ -141,10 +152,37 @@ pub const Value = packed struct(u64) {
         }
     }
 
+    inline fn hasValidSsoPayload(self: Value) bool {
+        if (self.raw >= TAG_SSO_6) {
+            const sso_buf = self.asSsoBytes();
+            return std.unicode.utf8ValidateSlice(sso_buf.slice());
+        }
+        if (self.raw >= TAG_SSO_0_5) {
+            const len: usize = @intCast((self.raw >> 40) & 0xFF);
+            if (len > 5) return false;
+            const raw_bytes: [8]u8 = @bitCast(self.raw);
+            if (builtin.cpu.arch.endian() == .little) {
+                for (raw_bytes[len..5]) |b| {
+                    if (b != 0) return false;
+                }
+                return std.unicode.utf8ValidateSlice(raw_bytes[0..len]);
+            } else {
+                for (raw_bytes[3 + len .. 8]) |b| {
+                    if (b != 0) return false;
+                }
+                return std.unicode.utf8ValidateSlice(raw_bytes[3 .. 3 + len]);
+            }
+        }
+        return false;
+    }
+
     // ---- Fast-path Predicates ----
 
     pub inline fn isValid(self: Value) bool {
-        return self.word().isValid();
+        return switch (self.view()) {
+            .empty, .malformed => false,
+            else => true,
+        };
     }
 
     pub inline fn isEmpty(self: Value) bool {
@@ -152,11 +190,12 @@ pub const Value = packed struct(u64) {
     }
 
     pub inline fn isDouble(self: Value) bool {
-        return self.word().isF64();
+        if (!self.word().isF64()) return false;
+        return !(hv.nan_box64.isNanBits(self.raw) and self.raw != CANONICAL_NAN);
     }
 
     pub inline fn isInt32(self: Value) bool {
-        return self.word().is(.int32);
+        return self.word().asPayload(.int32, i32) != null;
     }
 
     pub inline fn isNumber(self: Value) bool {
@@ -164,7 +203,7 @@ pub const Value = packed struct(u64) {
     }
 
     pub inline fn isBool(self: Value) bool {
-        return self.word().is(.boolean) and (self.raw & PAYLOAD_MASK) <= 1;
+        return self.word().asPayload(.boolean, bool) != null;
     }
 
     pub inline fn isUndefined(self: Value) bool {
@@ -176,7 +215,7 @@ pub const Value = packed struct(u64) {
     }
 
     pub inline fn isSpecial(self: Value) bool {
-        return self.isUndefined() or self.isNull();
+        return self.word().asPayload(.special, Special) != null;
     }
 
     pub inline fn isHandle(self: Value) bool {
@@ -187,13 +226,12 @@ pub const Value = packed struct(u64) {
         return self.word().is(.heap_obj);
     }
 
+    pub inline fn hasSsoTag(self: Value) bool {
+        return self.raw >= TAG_SSO_0_5;
+    }
+
     pub inline fn isSso(self: Value) bool {
-        if (self.raw >= TAG_SSO_6) return true;
-        if (self.raw >= TAG_SSO_0_5) {
-            const len = (self.raw >> 40) & 0xFF;
-            return len <= 5;
-        }
-        return false;
+        return self.hasValidSsoPayload();
     }
 
     pub inline fn isPrimitive(self: Value) bool {
@@ -210,7 +248,7 @@ pub const Value = packed struct(u64) {
     }
 
     pub inline fn asInt32(self: Value) i32 {
-        return self.word().asI32();
+        return self.word().asPayload(.int32, i32).?;
     }
 
     pub inline fn asBool(self: Value) bool {
@@ -261,17 +299,21 @@ pub const Value = packed struct(u64) {
     /// Decode into an exhaustive domain union for dispatch sites.
     pub inline fn view(self: Value) View {
         if (self.isEmpty()) return .empty;
-        if (self.isDouble()) return .{ .double = self.word().asF64() };
+        if (self.word().isF64()) {
+            if (hv.nan_box64.isNanBits(self.raw) and self.raw != CANONICAL_NAN) return .malformed;
+            return .{ .double = self.word().asF64() };
+        }
         const t = self.word().tag() orelse return .malformed;
         return switch (t) {
-            .int32 => if ((self.raw & 0x0000_FFFF_0000_0000) == 0) .{ .int32 = self.asInt32() } else .malformed,
-            .boolean => if ((self.raw & PAYLOAD_MASK) <= 1) .{ .boolean = self.asBool() } else .malformed,
-            .special => if (self.isUndefined()) .undefined else if (self.isNull()) .null_value else .malformed,
+            .int32 => if (self.word().asPayload(.int32, i32)) |v| .{ .int32 = v } else .malformed,
+            .boolean => if (self.word().asPayload(.boolean, bool)) |v| .{ .boolean = v } else .malformed,
+            .special => if (self.word().asPayload(.special, Special)) |s| switch (s) {
+                .undefined => .undefined,
+                .null_value => .null_value,
+            } else .malformed,
             .handle => .{ .handle = self.word().asU48() },
             .heap_obj => .{ .packed_handle = self.word().asU48() },
-            .reserved => .malformed,
-            .sso_0_5 => if (((self.raw >> 40) & 0xFF) <= 5) .sso else .malformed,
-            .sso_6 => .sso,
+            .sso_0_5, .sso_6 => if (self.hasValidSsoPayload()) .sso else .malformed,
         };
     }
 
@@ -348,11 +390,33 @@ test "js_value View exhaustively decodes valid and malformed words" {
     try std.testing.expectEqual(View.sso, Value.fromSso("abc").?.view());
     try std.testing.expectEqual(View{ .handle = 0x1234 }, (Value{ .raw = TAG_HANDLE | 0x1234 }).view());
     try std.testing.expectEqual(View{ .packed_handle = 0x5678 }, (Value{ .raw = TAG_HEAP_OBJ | 0x5678 }).view());
-    try std.testing.expectEqual(View.malformed, (Value{ .raw = Word.prefix(.reserved) | 1 }).view());
+    try std.testing.expectEqual(View.malformed, (Value{ .raw = 0xFFFD_0000_0000_0001 }).view());
+    try std.testing.expect(!((Value{ .raw = 0xFFFD_0000_0000_0001 }).isValid()));
     try std.testing.expectEqual(View.malformed, (Value{ .raw = TAG_SPECIAL | 2 }).view());
+    try std.testing.expect(!((Value{ .raw = TAG_SPECIAL | 2 }).isValid()));
     try std.testing.expectEqual(View.malformed, (Value{ .raw = TAG_BOOL | 2 }).view());
     try std.testing.expect(!((Value{ .raw = TAG_BOOL | 2 }).isBool()));
-    try std.testing.expectEqual(View.malformed, (Value{ .raw = TAG_INT32 | 0x0001_0000_0000 }).view());
+    try std.testing.expect(!((Value{ .raw = TAG_BOOL | 2 }).isValid()));
+    const dirty_i32 = Value{ .raw = TAG_INT32 | 0xDEAD_0000_0005 };
+    try std.testing.expectEqual(View.malformed, dirty_i32.view());
+    try std.testing.expect(!dirty_i32.isInt32());
+    try std.testing.expect(!dirty_i32.isNumber());
+    try std.testing.expect(!dirty_i32.isPrimitive());
+    try std.testing.expect(!dirty_i32.isValid());
+    const bad_sso_utf8 = Value{ .raw = 0xFFFF_FFFF_FFFF_FFFF };
+    try std.testing.expect(!bad_sso_utf8.isSso());
+    try std.testing.expect(!bad_sso_utf8.isPrimitive());
+    try std.testing.expectEqual(View.malformed, bad_sso_utf8.view());
+    try std.testing.expect(!bad_sso_utf8.isValid());
+    const dirty_sso_pad = Value{
+        .raw = if (builtin.cpu.arch.endian() == .little) 0xFFFE_01DE_ADBE_EF61 else 0xFFFE_0161_0000_00FF,
+    };
+    try std.testing.expect(!dirty_sso_pad.isSso());
+    try std.testing.expectEqual(View.malformed, dirty_sso_pad.view());
+    const bad_nan = Value{ .raw = 0x7FF8_0000_0000_0001 };
+    try std.testing.expect(!bad_nan.isDouble());
+    try std.testing.expectEqual(View.malformed, bad_nan.view());
+    try std.testing.expect(!bad_nan.isValid());
     try std.testing.expectEqual(View.malformed, (Value{ .raw = 0xFFFE_0700_0000_0000 }).view());
     try std.testing.expect(!Value.empty().ssoEquals(Value.empty()));
     const sso_a = Value.fromSso("abc").?;

@@ -200,18 +200,30 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
                 if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
                 if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
-                const shard = api_value.shardFromOpaque(frame.inst.value_shard) orelse api_value.shardForInstance(id) orelse return null;
-                out_value.* = api_value.retainRefInShard(shard, frame.ctx, ref.ref) orelse return API_OUT_OF_MEMORY;
-                return API_OK;
+                const shard = api_value.shardForInst(frame.inst) orelse api_value.shardForInstance(id) orelse return null;
+                return switch (api_value.retainRefInShard(shard, frame.ctx, ref.ref)) {
+                    .ok => |h| blk: {
+                        out_value.* = h;
+                        break :blk API_OK;
+                    },
+                    .stale => API_STALE_VALUE,
+                    .out_of_memory => API_OUT_OF_MEMORY,
+                };
             }
             const Action = struct {
                 id: i32,
                 ref: api_value.HandleRef,
                 out_value: *u64,
                 pub inline fn call(self: @This(), inst: *instance_map.EngineInstance, _: *engine_thread.InstanceThreadState, ctx: ActiveEngine.Context) c_int {
-                    const shard = api_value.shardFromOpaque(inst.value_shard) orelse api_value.shardForInstance(self.id) orelse return API_STALE_VALUE;
-                    self.out_value.* = api_value.retainRefInShard(shard, ctx, self.ref.ref) orelse return API_OUT_OF_MEMORY;
-                    return API_OK;
+                    const shard = api_value.shardForInst(inst) orelse api_value.shardForInstance(self.id) orelse return API_STALE_VALUE;
+                    return switch (api_value.retainRefInShard(shard, ctx, self.ref.ref)) {
+                        .ok => |h| blk: {
+                            self.out_value.* = h;
+                            break :blk API_OK;
+                        },
+                        .stale => API_STALE_VALUE,
+                        .out_of_memory => API_OUT_OF_MEMORY,
+                    };
                 }
             };
             return runUnderFastTurnLease(id, turn_route_id, false, false, Action{ .id = id, .ref = ref, .out_value = out_value });
@@ -225,13 +237,13 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
                 if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
                 if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
-                const shard = api_value.shardFromOpaque(frame.inst.value_shard) orelse api_value.shardForInstance(id) orelse return null;
+                const shard = api_value.shardForInst(frame.inst) orelse api_value.shardForInstance(id) orelse return null;
                 return if (api_value.releaseRefInShard(shard, frame.ctx, ref.ref)) API_OK else API_STALE_VALUE;
             }
             if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
             const tid = engine_thread.currentThreadIdFast();
             const lease = acquireFastTurnPreferred(id, turn_route_id, tid) orelse return null;
-            const shard = api_value.shardFromOpaque(lease.inst.value_shard) orelse api_value.shardForInstance(id) orelse {
+            const shard = api_value.shardForInst(lease.inst) orelse api_value.shardForInstance(id) orelse {
                 lease.release();
                 return null;
             };
@@ -424,7 +436,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 .generation = op.generation,
                 .inst = inst.?,
                 .thread_state = thread_state.?,
-                .ctx = undefined,
+                .ctx = null,
                 .is_packed = true,
                 .packed_tag = op.tag,
                 .packed_ctx_addr = op.ctx_addr,
@@ -447,7 +459,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         fn beginApiOpModeWithLoopCheck(id: i32, require_execution: bool, check_loop_error: bool, expected_generation: ?u64) ApiOpResult {
             if (findFastFrame(id)) |frame| {
-                if (frame.is_packed) return .{ .status = API_INSTANCE_NOT_FOUND };
+                if (frame.is_packed) return .{ .status = API_UNSUPPORTED };
                 if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return .{ .status = API_INVALID_ARGUMENT };
                 if (frame.inst.isTeardownPendingAtomic()) return .{ .status = API_INSTANCE_NOT_FOUND };
                 if (expected_generation) |expected| {
@@ -466,7 +478,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                             .generation = frame.generation,
                             .ctx = frame.ctx,
                             .inst = frame.inst,
-                            .shard = api_value.shardFromOpaque(frame.inst.value_shard),
+                            .shard = api_value.shardForInst(frame.inst),
                             .lease = .{},
                             .owns_lease = false,
                             .entered_js = false,
@@ -479,7 +491,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                         .generation = frame.generation,
                         .ctx = frame.ctx,
                         .inst = frame.inst,
-                        .shard = api_value.shardFromOpaque(frame.inst.value_shard),
+                        .shard = api_value.shardForInst(frame.inst),
                         .lease = .{},
                         .owns_lease = false,
                         .entered_js = false,
@@ -545,13 +557,13 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 return .{ .status = API_INSTANCE_NOT_FOUND };
             }
             maybePublishFastTurn(inst, lease, ctx);
-            if (!require_execution) return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .inst = inst, .shard = api_value.shardFromOpaque(inst.value_shard), .lease = lease, .entered_js = entered_js, .allocator = inst.allocator } };
+            if (!require_execution) return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .inst = inst, .shard = api_value.shardForInst(inst), .lease = lease, .entered_js = entered_js, .allocator = inst.allocator } };
             const execution = @import("../runtime/js_scheduler.zig").beginExecution(id) orelse {
                 if (comptime backend.isQuickJsApiBackend(backend.active_backend)) if (entered_js) backend.ActiveEngineModule.lifecycle.leaveJs(ctx);
                 engine.finishEvalEntry(id, lease);
                 return .{ .status = API_INSTANCE_NOT_FOUND };
             };
-            return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .inst = inst, .shard = api_value.shardFromOpaque(inst.value_shard), .lease = lease, .entered_js = entered_js, .allocator = inst.allocator, .execution = execution } };
+            return .{ .ok = .{ .id = id, .generation = inst.generation, .ctx = ctx, .inst = inst, .shard = api_value.shardForInst(inst), .lease = lease, .entered_js = entered_js, .allocator = inst.allocator, .execution = execution } };
         }
 
         fn maybePublishFastTurn(inst: *instance_map.EngineInstance, lease: engine_thread.EvalLease, ctx: ActiveEngine.Context) void {
@@ -633,13 +645,28 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             }
             if (val.isUndefined()) return .{ .ok = .{ .value = ActiveEngine.undefinedValue(), .owns_backend = true } };
             if (val.isNull()) return .{ .ok = .{ .value = ActiveEngine.nullValue(), .owns_backend = true } };
-            if (val.isBool()) return .{ .ok = .{ .value = ActiveEngine.newBoolVal(op.ctx, val.asBool()), .owns_backend = true } };
-            if (val.isInt32()) return .{ .ok = .{ .value = ActiveEngine.newInt32Val(op.ctx, val.asInt32()), .owns_backend = true } };
+            if (val.isBool()) {
+                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newBoolVal(op.ctx, val.asBool())) orelse return .{ .status = API_OUT_OF_MEMORY };
+                return .{ .ok = .{ .value = v, .owns_backend = true } };
+            }
+            if (val.isInt32()) {
+                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newInt32Val(op.ctx, val.asInt32())) orelse return .{ .status = API_OUT_OF_MEMORY };
+                return .{ .ok = .{ .value = v, .owns_backend = true } };
+            }
+            if (val.isDouble()) {
+                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newFloat64Val(op.ctx, val.asFloat())) orelse return .{ .status = API_OUT_OF_MEMORY };
+                return .{ .ok = .{ .value = v, .owns_backend = true } };
+            }
             if (val.isSso()) {
-                const sso_buf = val.asSsoBytes();
-                return switch (api_backend.newString(op.ctx, sso_buf.slice())) {
+                var sso_buf: [6]u8 = undefined;
+                const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return .{ .status = API_STALE_VALUE };
+                return switch (api_backend.newString(op.ctx, slice)) {
                     .ok => |str_val| .{ .ok = .{ .value = str_val, .owns_backend = true } },
-                    else => .{ .status = API_OUT_OF_MEMORY },
+                    .exception => |exc| blk: {
+                        ActiveEngine.freeValue(op.ctx, exc);
+                        break :blk .{ .status = API_OUT_OF_MEMORY };
+                    },
+                    .out_of_memory => .{ .status = API_OUT_OF_MEMORY },
                 };
             }
             return .{ .status = API_STALE_VALUE };
@@ -649,19 +676,33 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             const val = HyperValue{ .raw = handle };
             if (val.isHandle()) {
                 const shard = op.shard orelse api_value.shardForInstance(op.id) orelse return .{ .status = API_STALE_VALUE };
-                const dup = api_value.dupInShard(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
+                const dup = api_value.getLiveValue(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
                 return .{ .ok = dup };
             }
             if (val.isUndefined()) return .{ .ok = ActiveEngine.undefinedValue() };
             if (val.isNull()) return .{ .ok = ActiveEngine.nullValue() };
-            if (val.isBool()) return .{ .ok = ActiveEngine.newBoolVal(op.ctx, val.asBool()) };
-            if (val.isInt32()) return .{ .ok = ActiveEngine.newInt32Val(op.ctx, val.asInt32()) };
+            if (val.isBool()) {
+                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newBoolVal(op.ctx, val.asBool())) orelse return .{ .status = API_OUT_OF_MEMORY };
+                return .{ .ok = v };
+            }
+            if (val.isInt32()) {
+                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newInt32Val(op.ctx, val.asInt32())) orelse return .{ .status = API_OUT_OF_MEMORY };
+                return .{ .ok = v };
+            }
+            if (val.isDouble()) {
+                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newFloat64Val(op.ctx, val.asFloat())) orelse return .{ .status = API_OUT_OF_MEMORY };
+                return .{ .ok = v };
+            }
             if (val.isSso()) {
                 var sso_buf: [6]u8 = undefined;
                 const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return .{ .status = API_STALE_VALUE };
                 return switch (api_backend.newString(op.ctx, slice)) {
                     .ok => |str_val| .{ .ok = str_val },
-                    else => .{ .status = API_OUT_OF_MEMORY },
+                    .exception => |exc| blk: {
+                        ActiveEngine.freeValue(op.ctx, exc);
+                        break :blk .{ .status = API_OUT_OF_MEMORY };
+                    },
+                    .out_of_memory => .{ .status = API_OUT_OF_MEMORY },
                 };
             }
             return .{ .status = API_STALE_VALUE };
@@ -671,7 +712,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             out.* = 0;
             if (op.inst) |inst| {
                 if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-                if (op.shard orelse api_value.shardFromOpaque(inst.value_shard)) |shard| {
+                if (op.shard orelse api_value.shardForInst(inst)) |shard| {
                     out.* = api_value.putScalarOnShard(shard, scalar) orelse return API_OUT_OF_MEMORY;
                     return API_OK;
                 }
@@ -688,7 +729,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                     ActiveEngine.freeValue(op.ctx, value);
                     return API_INSTANCE_NOT_FOUND;
                 }
-                if (op.shard orelse api_value.shardFromOpaque(inst.value_shard)) |shard| {
+                if (op.shard orelse api_value.shardForInst(inst)) |shard| {
                     out.* = api_value.putOwnedOnShard(shard, value) orelse {
                         ActiveEngine.freeValue(op.ctx, value);
                         return API_OUT_OF_MEMORY;
@@ -703,16 +744,18 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             out.* = 0;
             // A getter/native callback may request destroy while raw backend work is re-entered. Never publish a value that is invalid as soon as this C call returns; retain the backend ownership only long enough to release it.
             if (findFastFrame(instance_id)) |frame| {
-                if (frame.inst.isTeardownPendingAtomic()) {
-                    ActiveEngine.freeValue(frame.ctx, value);
-                    return API_INSTANCE_NOT_FOUND;
-                }
-                if (api_value.shardFromOpaque(frame.inst.value_shard)) |shard| {
-                    out.* = api_value.putOwnedOnShard(shard, value) orelse {
+                if (!frame.is_packed) {
+                    if (frame.inst.isTeardownPendingAtomic()) {
                         ActiveEngine.freeValue(frame.ctx, value);
-                        return API_OUT_OF_MEMORY;
-                    };
-                    return API_OK;
+                        return API_INSTANCE_NOT_FOUND;
+                    }
+                    if (api_value.shardForInst(frame.inst)) |shard| {
+                        out.* = api_value.putOwnedOnShard(shard, value) orelse {
+                            ActiveEngine.freeValue(frame.ctx, value);
+                            return API_OUT_OF_MEMORY;
+                        };
+                        return API_OK;
+                    }
                 }
             }
             if (@import("../runtime/instance_map.zig").isTeardownPending(instance_id)) {

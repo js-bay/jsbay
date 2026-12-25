@@ -1857,7 +1857,6 @@ public final class TurnScope {
   public static let falseValue: UInt64 = 0xFFF9_0000_0000_0000
   public static let trueValue: UInt64 = 0xFFF9_0000_0000_0001
   private static let intTag: UInt64 = 0xFFF8_0000_0000_0000
-  private static let tagMask: UInt64 = 0xFFFF_0000_0000_0000
   private static let quietNaN: UInt64 = 0x7FF8_0000_0000_0000
 
   public static func bool(_ value: Bool) -> UInt64 { value ? trueValue : falseValue }
@@ -1871,8 +1870,13 @@ public final class TurnScope {
     return value.bitPattern
   }
   public static func asNumber(_ value: UInt64) -> Double? {
-    if (value &- 1) < (intTag &- 1) { return Double(bitPattern: value) }
-    if (value & tagMask) == intTag {
+    if (value &- 1) < (intTag &- 1) {
+      let expMask: UInt64 = 0x7FF0_0000_0000_0000
+      let mantMask: UInt64 = 0x000F_FFFF_FFFF_FFFF
+      if (value & expMask) == expMask && (value & mantMask) != 0 && value != quietNaN { return nil }
+      return Double(bitPattern: value)
+    }
+    if (value & 0xFFFF_FFFF_0000_0000) == intTag {
       return Double(Int32(bitPattern: UInt32(truncatingIfNeeded: value)))
     }
     return nil

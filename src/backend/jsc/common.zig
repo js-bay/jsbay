@@ -39,7 +39,10 @@ var opaque_mutex: sync.Mutex = .{};
 pub fn setContextOpaque(ctx: jsc.JSGlobalContextRef, data: ?*anyopaque) void {
     opaque_mutex.lock();
     defer opaque_mutex.unlock();
-    context_opaque.put(@intFromPtr(ctx), @intFromPtr(data)) catch {};
+    // Signature must stay `void` until `engine.zig`, `backend_dispatch.zig`, and sibling backends adopt fallible registration.
+    context_opaque.put(@intFromPtr(ctx), @intFromPtr(data)) catch |err| {
+        std.log.err("jsc.setContextOpaque: failed to record opaque pointer for ctx {x}: {s}", .{ @intFromPtr(ctx), @errorName(err) });
+    };
 }
 
 pub fn getContextOpaque(ctx: jsc.JSGlobalContextRef) ?*anyopaque {

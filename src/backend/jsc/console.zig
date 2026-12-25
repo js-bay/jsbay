@@ -19,7 +19,7 @@ fn appendPart(buf: *std.ArrayList(u8), part: []const u8) void {
 pub fn registerConsole(ctx: jsc.JSGlobalContextRef) void {
     const jsc_ctx: jsc.JSContextRef = @ptrCast(ctx);
     const global = jsc.JSContextGetGlobalObject(jsc_ctx);
-    const console = jsc.JSObjectMake(jsc_ctx, null, null);
+    const console = jsc.JSObjectMake(jsc_ctx, null, null) orelse return;
     const log = common.makeFunction(jsc_ctx, "log", jsConsoleLog) orelse return;
     const debug = common.makeFunction(jsc_ctx, "debug", jsConsoleDebug) orelse return;
     const info = common.makeFunction(jsc_ctx, "info", jsConsoleInfo) orelse return;

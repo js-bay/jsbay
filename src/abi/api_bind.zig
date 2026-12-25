@@ -577,10 +577,11 @@ fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Conte
     }
     if (!@import("../backend/jsc/weak.zig").jsbay_qjsStrictEqual(ctx_ref, published, function)) {
         // JSObjectSetProperty is intentionally non-strict.  A readonly global can therefore ignore the assignment without throwing.  Use JSC's direct Error constructor, rather than a mutable global constructor.
-        const failed = @import("../backend/jsc/common.zig").throwError(ctx_ref, &exception, "native binding was not published");
-        m.jsc.JSValueProtect(ctx_ref, failed);
+        _ = @import("../backend/jsc/common.zig").throwError(ctx_ref, &exception, "native binding was not published");
         killFunction(binding.function_key);
-        return .{ .exception = failed };
+        if (exception == null) return .out_of_memory;
+        m.jsc.JSValueProtect(ctx_ref, exception);
+        return .{ .exception = exception };
     }
     // Transfer a second root to apiStore()/the returned public Value.
     m.jsc.JSValueProtect(ctx_ref, function);
@@ -749,8 +750,7 @@ inline fn dispatchQjsLocal(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: 
 }
 
 fn localMagicTrampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, magic: c_int) callconv(.c) qjs.JSValue {
-    const m = backend.ActiveEngineModule;
-    if (magic < 0) return m.c_api.JS_EXCEPTION;
+    if (magic < 0) return statusException(ctx, "invalid native binding slot");
     const binding = lookupQjsBindingPtr(@intCast(magic)) orelse return statusException(ctx, "native binding is gone");
     if (binding.vm_ctx != ctx) return statusException(ctx, "native binding is gone");
     return dispatchQjsLocal(ctx, this_value, argc, argv, binding);
@@ -759,7 +759,8 @@ fn localMagicTrampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_i
 fn trampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, _: c_int, func_data: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
     const m = backend.ActiveEngineModule;
     var slot_i64: i64 = 0;
-    if (m.qjs.JS_ToInt64(ctx, &slot_i64, func_data[0]) < 0 or slot_i64 < 0) return m.c_api.JS_EXCEPTION;
+    if (m.qjs.JS_ToInt64(ctx, &slot_i64, func_data[0]) < 0) return m.c_api.JS_EXCEPTION;
+    if (slot_i64 < 0) return statusException(ctx, "invalid native binding slot");
     const binding = lookupQjsBindingPtr(@intCast(slot_i64)) orelse return statusException(ctx, "native binding is gone");
     if (binding.vm_ctx != ctx) return statusException(ctx, "native binding is gone");
     const count: usize = if (argc > 0) @intCast(argc) else 0;

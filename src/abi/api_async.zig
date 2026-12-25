@@ -103,9 +103,9 @@ pub fn create(instance_id: types.InstanceId) CreateResult {
     defer mutex.unlock();
     if (next_id == 0 or next_id == std.math.maxInt(u64)) return .{ .status = 6 };
     const id = next_id;
-    next_id += 1;
     request.* = .{ .id = id, .instance_id = instance_id, .token = token, .deferred = deferred, .failure = failure, .budget = instance.resources };
     requests.put(id, request) catch return .{ .status = 6 };
+    next_id += 1;
     committed = true;
     return .{ .ok = .{ .request_id = id, .promise = public_handle } };
 }

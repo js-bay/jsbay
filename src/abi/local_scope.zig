@@ -1226,7 +1226,7 @@ fn runTurnScopeFrame(
         .ctx = ctx,
         .inst = inst,
         .thread_state = thread_state,
-        .shard = api_value.shardFromOpaque(inst.value_shard),
+        .shard = api_value.shardForInst(inst),
         .in_turn = turn_state != null,
         .turn_state = turn_state,
     };
@@ -1471,7 +1471,7 @@ inline fn localRetainWithFrame(frame: *LocalFrame, local_val: u64, out_value: *u
                 val = promoteJscStringSlot(found.owner_frame, found.slot_idx, val) orelse return error.OutOfMemory;
             }
         }
-        const duped = ActiveEngine.dupValue(frame.ctx, val);
+        const duped = api_value.validateDuplicatedValue(frame.ctx, val, ActiveEngine.dupValue(frame.ctx, val)) orelse return error.OutOfMemory;
         out_value.* = api_value.putOwnedOnShard(shard, duped) orelse {
             ActiveEngine.freeValue(frame.ctx, duped);
             return error.OutOfMemory;
@@ -2169,7 +2169,7 @@ pub fn localGetKey(scope: u64, object_local: u64, key_handle: u64, out_value: *u
 inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, out_value: *u64, out_exception: *u64) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_table = property_keys.tableForInst(frame.inst) orelse return error.StaleValue;
     const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     if (comptime isBridgeLocalBackend()) {
@@ -2245,7 +2245,7 @@ pub fn localSetKey(scope: u64, object_local: u64, key_handle: u64, value_local: 
 
 inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_local: u64, key_handle: u64, value_local: u64, out_exception: *u64) ScopeError!void {
     out_exception.* = 0;
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_table = property_keys.tableForInst(frame.inst) orelse return error.StaleValue;
     const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     if (comptime isBridgeLocalBackend()) {
@@ -2328,7 +2328,7 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
     out_exception.* = 0;
     const frame = findActiveScope(scope) orelse return error.StaleValue;
     try checkScopeOperational(frame);
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_table = property_keys.tableForInst(frame.inst) orelse return error.StaleValue;
     const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     if (comptime isBridgeLocalBackend()) {
@@ -2837,7 +2837,8 @@ inline fn executeLocalCallFlags(
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         const argv_ptr: [*c]m.qjs.JSValue = if (call_args.len == 0) null else @ptrCast(@constCast(call_args.ptr));
-        const raw = m.qjs.JS_Call(frame.ctx, fn_op.val, this_op.val, @intCast(call_args.len), argv_ptr);
+        const argc_c = std.math.cast(c_int, call_args.len) orelse return error.InvalidArgument;
+        const raw = m.qjs.JS_Call(frame.ctx, fn_op.val, this_op.val, argc_c, argv_ptr);
         const caught_exc: ?ActiveEngine.Value = if (m.c_api.jsIsException(raw)) m.qjs.JS_GetException(frame.ctx) else null;
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
@@ -3198,7 +3199,8 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         const argv_ptr: [*c]m.qjs.JSValue = @ptrCast(@constCast(if (ctor_args.len == 0) null else ctor_args.ptr));
-        const raw = m.qjs.JS_CallConstructor(frame.ctx, fn_op.val, @intCast(ctor_args.len), argv_ptr);
+        const argc_c = std.math.cast(c_int, ctor_args.len) orelse return error.InvalidArgument;
+        const raw = m.qjs.JS_CallConstructor(frame.ctx, fn_op.val, argc_c, argv_ptr);
         const caught_exc: ?ActiveEngine.Value = if (m.c_api.jsIsException(raw)) m.qjs.JS_GetException(frame.ctx) else null;
         if (caught_exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) {
@@ -3479,10 +3481,7 @@ fn materializeForVmReturn(frame: *LocalFrame, raw_local: u64) union(enum) { ok: 
                 frame.clearSlotOwnedFlag(found.slot_idx);
                 return .{ .ok = val };
             }
-            const duped = ActiveEngine.dupValue(frame.ctx, val);
-            if (comptime isBridgeLocalBackend()) {
-                if (duped == null and !ActiveEngine.isUndefined(frame.ctx, val)) return .oom;
-            }
+            const duped = api_value.validateDuplicatedValue(frame.ctx, val, ActiveEngine.dupValue(frame.ctx, val)) orelse return .oom;
             return .{ .ok = duped };
         }
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
@@ -4100,7 +4099,7 @@ pub fn localDeleteKey(scope: u64, object_local: u64, key_handle: u64, out_delete
     out_exception.* = 0;
     const frame = findActiveScope(scope) orelse return error.StaleValue;
     try checkScopeOperational(frame);
-    const key_table = property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue;
+    const key_table = property_keys.tableForInst(frame.inst) orelse return error.StaleValue;
     const key_pin = property_keys.pinInTable(key_table, key_handle) orelse return error.StaleValue;
     defer key_pin.unpin(frame.ctx);
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {

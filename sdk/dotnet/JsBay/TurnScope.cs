@@ -60,7 +60,6 @@ public sealed class TurnScope
     public const ulong False = 0xFFF9_0000_0000_0000UL;
     public const ulong True = 0xFFF9_0000_0000_0001UL;
     private const ulong IntTag = 0xFFF8_0000_0000_0000UL;
-    private const ulong TagMask = 0xFFFF_0000_0000_0000UL;
     private const ulong QuietNaN = 0x7FF8_0000_0000_0000UL;
 
     private readonly Engine engine;
@@ -104,10 +103,17 @@ public sealed class TurnScope
     {
         if (unchecked(value - 1UL) < unchecked(IntTag - 1UL))
         {
+            const ulong ExpMask = 0x7FF0_0000_0000_0000UL;
+            const ulong MantMask = 0x000F_FFFF_FFFF_FFFFUL;
+            if ((value & ExpMask) == ExpMask && (value & MantMask) != 0UL && value != QuietNaN)
+            {
+                number = 0;
+                return false;
+            }
             number = BitConverter.UInt64BitsToDouble(value);
             return true;
         }
-        if ((value & TagMask) == IntTag)
+        if ((value & 0xFFFF_FFFF_0000_0000UL) == IntTag)
         {
             number = unchecked((int)(uint)value);
             return true;
