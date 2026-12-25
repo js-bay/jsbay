@@ -164,7 +164,7 @@ pub export fn jsbay_engine_create(
         log_handler = options.log_handler;
         log_user_data = options.log_user_data;
         limits_arg = options.limits;
-        max_heap_size = @intCast(options.max_heap_size);
+        max_heap_size = std.math.cast(usize, options.max_heap_size) orelse return API_INVALID_ARGUMENT;
         exec_policy = switch (options.execution_policy) {
             0 => .interruptible,
             1 => .cooperative,
@@ -508,10 +508,14 @@ pub export fn jsbay_engine_destroy(engine_raw: u64) c_int {
 
 /// Listen for a DevTools connection. `port` 0 picks an ephemeral port. On success, `out_port` receives the bound port when it is non-NULL.
 pub export fn jsbay_engine_inspector_start(engine_raw: u64, port: u16, out_port: ?*u16) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    if (out_port) |slot| slot.* = 0;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (engine.getContext(id) == null) return API_INSTANCE_NOT_FOUND;
+    if (lease.inst.monoCtx() == null) return API_INSTANCE_NOT_FOUND;
     const handle = inspector_mod.start(id, .{ .port = port }) catch |err| return switch (err) {
         error.UnsupportedFeature => API_UNSUPPORTED,
         error.OutOfMemory => API_OUT_OF_MEMORY,
@@ -523,7 +527,10 @@ pub export fn jsbay_engine_inspector_start(engine_raw: u64, port: u16, out_port:
 
 /// Close the inspector for this instance. Safe if none is running.
 pub export fn jsbay_engine_inspector_stop(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     inspector_mod.dropInstance(id);
@@ -773,6 +780,7 @@ const beginApiOpMode = value_operation.beginApiOpMode;
 pub const beginApiOp = value_operation.beginApiOp;
 
 pub const beginCleanupApiOp = value_operation.beginCleanupApiOp;
+pub const beginReleaseApiOp = value_operation.beginReleaseApiOp;
 const beginGenerationScopeOp = value_operation.beginGenerationScopeOp;
 
 const apiContext = value_operation.apiContext;
