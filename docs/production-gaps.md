@@ -33,7 +33,7 @@ The gaps below are ranked by their impact on embedding hosts. Escargot and Herme
 | Escargot interrupt (permanent) | `EscargotPublic` has no interrupt / ExecutionTimeLimit / async-break API; approximate only at job/host boundaries |
 | Runtime heap limits | Escargot and Hermes return false from `setMemoryLimit`. Escargot has no heap-cap API. Hermes has no runtime setter; use `EngineConfig.max_heap_size` or `-Dhermes-max-heap` to set `GCConfig.MaxHeapSize` at creation. |
 | Hermes create-time MaxHeapSize | `hermes_runtime_new(max)` + `EngineConfig` + `jsbay_engine_create`; `0` → `-Dhermes-max-heap` → 3GiB |
-| Stop-script behavior for `requestInterrupt` | Both experimental backends return `false` (`supportsMidScriptUserInterrupt`). Hermes can still stop a running script during stop or destroy. |
+| Stop-script behavior for `requestInterrupt` | Neither experimental backend supports mid-script user interruption (`supportsMidScriptUserInterrupt` is `false`; `requestInterrupt` returns `false` unless a typed error observer is registered to latch job-drain/async-error stopping on Escargot or non-cooperative Hermes). Hermes can still stop a running script during stop or destroy. |
 | Fresh-clone rebuild scripts | `scripts/rebuild-icu-prefix.sh`, `scripts/rebuild-hermes-install.sh`, and `scripts/rebuild-escargot-install.sh` |
 | Accurate memory readings | The fields do not match QuickJS's layout; `malloc_size` is an estimate of heap or allocated memory. `setMemoryLimit` remains unsupported. |
 | CI coverage and stable ABI | Needed before calling a backend production-ready |

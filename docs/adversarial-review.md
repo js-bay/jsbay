@@ -51,7 +51,7 @@ An Android NDK and emulator smoke test can evaluate basic scripts with QuickJS, 
 ## Top blockers before mainline / production claims
 
 1. A fresh checkout needs generated install directories, ICU, and toolchain setup in addition to the submodules.
-2. `requestInterrupt` returns `false` because these backends cannot interrupt a running script through that API.
+2. Neither backend can abort a running script mid-way through user `requestInterrupt` (`requestInterrupt` returns `false` unless a typed error observer is registered to latch pending job-drain and async-error stopping on Escargot or non-cooperative Hermes).
 3. Escargot cannot safely use its context and host calls across threads; skipping the test does not fix this.
 4. Escargot LGPL + missing CI.
 5. C ABI heap cap is set through `jsbay_engine_options_t.max_heap_size` in `jsbay_engine_create`.
