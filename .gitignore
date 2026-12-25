@@ -36,6 +36,7 @@ vendor/escargot-build
 vendor/hermes-install
 vendor/hermes-build
 vendor/icu-prefix
+vendor/icu-build
 
 # Local scratch / gate run logs
 /*.txt
