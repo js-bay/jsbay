@@ -37,6 +37,7 @@ const API_OUT_OF_MEMORY = c_api.API_OUT_OF_MEMORY;
 const value_operation = c_api.value_operation;
 const beginApiOp = c_api.beginApiOp;
 const beginCleanupApiOp = c_api.beginCleanupApiOp;
+const beginReleaseApiOp = c_api.beginReleaseApiOp;
 const apiStore = c_api.apiStore;
 const drainApiJobs = c_api.drainApiJobs;
 const discardBackendResult = c_api.discardBackendResult;
@@ -73,19 +74,13 @@ pub export fn jsbay_value_release(value: u64) c_int {
     if (val.isEmpty()) return API_STALE_VALUE;
     if (val.isPrimitive()) return API_OK;
     _ = api_value.ensureInitialized(process_allocator.allocator);
-    if (!val.isHandle()) {
-        if (host_string_values.take(value)) |entry| {
-            process_allocator.allocator.free(entry.bytes);
-            return API_OK;
-        }
-        return API_STALE_VALUE;
-    }
+    if (!val.isHandle()) return API_STALE_VALUE;
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
     const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
     if (!value_operation.hasAdmissionTestHooks()) {
         if (value_operation.tryRunFastValueReleaseRef(route.instance_id, route.turn_route_id, h)) |status| return status;
     }
-    var op = switch (beginCleanupApiOp(route.instance_id)) {
+    var op = switch (beginReleaseApiOp(route.instance_id)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
@@ -102,73 +97,6 @@ pub const BytesDeallocatorFn = ?*const fn (user_data: ?*anyopaque, bytes: ?*anyo
 pub fn noEmbeddedNul(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, bytes, 0) == null;
 }
-
-/// Host-owned UTF-8 result storage; packed-alt evaluation publishes typed packed_api_value handles.
-const host_string_values = struct {
-    var mutex: @import("zev").Mutex = .{};
-    var map = std.AutoHashMap(u64, Entry).init(process_allocator.allocator);
-    var next: u64 = 1;
-    var active_count = std.atomic.Value(usize).init(0);
-
-    const Entry = struct {
-        instance_id: i32,
-        bytes: []u8,
-    };
-
-    fn put(instance_id: i32, text_bytes: []const u8) ?u64 {
-        const owned = process_allocator.allocator.dupe(u8, text_bytes) catch return null;
-        mutex.lock();
-        defer mutex.unlock();
-        if (next == 0 or next > std.math.maxInt(i64)) {
-            process_allocator.allocator.free(owned);
-            return null;
-        }
-        const handle = next;
-        next += 1;
-        map.put(handle, .{ .instance_id = instance_id, .bytes = owned }) catch {
-            process_allocator.allocator.free(owned);
-            return null;
-        };
-        _ = active_count.fetchAdd(1, .release);
-        return handle;
-    }
-
-    fn take(handle: u64) ?Entry {
-        if (active_count.load(.acquire) == 0) return null;
-        mutex.lock();
-        defer mutex.unlock();
-        const kv = map.fetchRemove(handle) orelse return null;
-        _ = active_count.fetchSub(1, .release);
-        return kv.value;
-    }
-
-    fn get(handle: u64) ?Entry {
-        if (active_count.load(.acquire) == 0) return null;
-        mutex.lock();
-        defer mutex.unlock();
-        return map.get(handle);
-    }
-
-    fn dropInstance(instance_id: i32) void {
-        if (active_count.load(.acquire) == 0) return;
-        mutex.lock();
-        defer mutex.unlock();
-        var to_free = std.ArrayList(u64).empty;
-        defer to_free.deinit(process_allocator.allocator);
-        var it = map.iterator();
-        while (it.next()) |item| {
-            if (item.value_ptr.instance_id == instance_id) {
-                to_free.append(process_allocator.allocator, item.key_ptr.*) catch {};
-            }
-        }
-        for (to_free.items) |h| {
-            if (map.fetchRemove(h)) |kv| {
-                _ = active_count.fetchSub(1, .release);
-                process_allocator.allocator.free(kv.value.bytes);
-            }
-        }
-    }
-};
 
 pub const EngineAccessCallback = ?*const fn (?*anyopaque) callconv(.c) void;
 

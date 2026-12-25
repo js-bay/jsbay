@@ -120,11 +120,11 @@ typedef enum {
 } jsbay_execution_policy_t;
 
 
-/* All out_* arguments in this header are required and must be non-NULL unless a declaration explicitly says otherwise. The only optional output is evaluate_options.out_cache_hit. */
+/* All out_* arguments in this header are required and must be non-NULL unless a declaration explicitly says otherwise. Optional outputs (such as evaluate_options.out_cache_hit, out_engines when cap is 0, and out_last/out_completed on batch f64 calls) are noted on their declarations. */
 
 /* engine is an opaque handle allocated by jsbay_engine_create. Except handle-scoped submission/shutdown controls, request_interrupt, stop_loop, suspend, resume, is_suspended, list, snapshot, set/get_admission_class, resource_global_usage, and destroy, every API here runs on the owning thread, including release. Every output is cleared before work begins. On JSBAY_OK, out_value is non-zero and out_exception is zero; on JSBAY_EXCEPTION, out_value is zero and out_exception is a non-zero live thrown JS value (it need not be an Error); all other failures leave both outputs zero. */
 
-/* Process-wide build identity. No instance required; thread-safe. out must be non-NULL and struct_size must be at least sizeof(*out). On success the string pointers are library-owned NUL-terminated C strings that remain valid for the lifetime of the loaded library (do not free them). commit is "" when the build did not record a git revision. backend is the compile-time -Dbackend tag: "quickjs_ng", "quickjs", "jsc", "escargot", "hermes", "jsvm", or "v8". Returns false when out is NULL or struct_size is too small. */
+/* Process-wide build identity. No instance required; thread-safe. out must be non-NULL and struct_size must be at least sizeof(*out). On success the string pointers are library-owned NUL-terminated C strings that remain valid for the lifetime of the loaded library (do not free them). commit is "" when the build did not record a git revision. backend is the compile-time -Dbackend tag: "quickjs_ng", "quickjs", "jsc", "escargot", "hermes", "jsvm", or "v8". Returns JSBAY_INVALID_ARGUMENT when out is NULL or struct_size is too small. */
 typedef struct {
     uint32_t struct_size;
     const char *version;
@@ -224,7 +224,7 @@ jsbay_status_t jsbay_engine_create(const jsbay_engine_options_t *options, jsbay_
 /* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone (including waking a blocking run_loop). Returns JSBAY_INSTANCE_NOT_FOUND for stale/unknown handles. */
 jsbay_status_t jsbay_engine_destroy(jsbay_engine_t engine);
 typedef void (*jsbay_engine_access_callback_t)(void *user_data);
-/* Run a synchronous callback on the owner thread only while the handle's engine is admitted and pinned. */
+/* Run a synchronous callback on the owner thread while the handle's engine is admitted and pinned. Does not enter JavaScript execution, remains available after loop failure (JSBAY_LOOP_FAILED) so hosts can release values during teardown, and installs a fast access frame so nested C ABI calls inside the callback skip repeated admission. */
 jsbay_status_t jsbay_engine_with_access(jsbay_engine_t engine,
                                         jsbay_engine_access_callback_t callback,
                                         void *user_data);
@@ -319,7 +319,7 @@ typedef struct {
     const char *message; /* optional UTF-8; may be NULL; valid only for the callback */
 } jsbay_engine_event_t;
 typedef void (*jsbay_engine_event_handler_t)(const jsbay_engine_event_t *event, void *user_data);
-/* Owner-thread registration. Pass NULL handler to clear. Returns false if missing/wrong thread. */
+/* Owner-thread registration. Pass NULL handler to clear. Returns JSBAY_INSTANCE_NOT_FOUND or JSBAY_WRONG_THREAD if missing or called off the owner thread. */
 jsbay_status_t jsbay_engine_set_event_handler(jsbay_engine_t engine, jsbay_engine_event_handler_t handler, void *user_data);
 
 typedef enum {
@@ -423,13 +423,13 @@ jsbay_status_t jsbay_local_new_array_buffer_no_copy(jsbay_scope_t scope, void *b
 jsbay_status_t jsbay_local_copy_buffer_into(jsbay_scope_t scope, jsbay_local_t value, uint8_t *dst, size_t capacity, size_t *out_len, jsbay_local_t *out_exception);
 typedef jsbay_status_t (*jsbay_local_buffer_borrow_t)(const uint8_t *bytes, size_t len, void *user_data);
 /* Synchronously lend the backing bytes of an ArrayBuffer, TypedArray, or DataView to callback without copying. Callback must not re-enter the engine, allocate JS objects, run GC, rewind scope, or destroy the instance while the pointer is borrowed. On JavaScriptCore, acquiring the backing pointer permanently pins the buffer so subsequent ArrayBuffer.prototype.transfer calls copy instead of detaching. Callback returning JSBAY_EXCEPTION is mapped to JSBAY_INVALID_ARGUMENT so out_exception remains empty unless buffer validation itself threw. */
+jsbay_status_t jsbay_local_with_buffer_bytes(jsbay_scope_t scope, jsbay_local_t value, jsbay_local_buffer_borrow_t callback, void *user_data, jsbay_local_t *out_exception);
 /* Construct a temporary record object with numeric properties, call function(this_value, record), and return its numeric result in one boundary crossing. */
 jsbay_status_t jsbay_local_record_call_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const jsbay_key_t *keys, const double *values, size_t field_count, uint32_t call_flags, double *out_value, jsbay_local_t *out_exception);
 /* Construct run_count temporary record objects from columnar double rows (each of stride f64_stride), call function(this_value, record) for each row inside one scope crossing, and store the final numeric result when out_last is non-NULL. */
 jsbay_status_t jsbay_local_record_call_many_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const jsbay_key_t *keys, size_t field_count, const double *values, size_t run_count, size_t f64_stride, uint32_t call_flags, double *out_last, size_t *out_completed, jsbay_local_t *out_exception);
 /* Invoke function repeatedly with flat numeric arguments inside one scope crossing, discarding intermediate returns and optionally returning the final numeric result. */
 jsbay_status_t jsbay_local_call_many_f64(jsbay_scope_t scope, jsbay_local_t function, jsbay_local_t this_value, const double *args, size_t call_count, size_t argc_per_call, uint32_t call_flags, double *out_last, size_t *out_completed, jsbay_local_t *out_exception);
-jsbay_status_t jsbay_local_with_buffer_bytes(jsbay_scope_t scope, jsbay_local_t value, jsbay_local_buffer_borrow_t callback, void *user_data, jsbay_local_t *out_exception);
 jsbay_status_t jsbay_engine_bind_local(jsbay_engine_t engine, jsbay_utf8_t name,
                                          jsbay_local_callback_t callback, void *user_data,
                                          jsbay_host_finalize_t finalize,

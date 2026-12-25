@@ -34,6 +34,7 @@ const API_OUT_OF_MEMORY = c_api.API_OUT_OF_MEMORY;
 const API_UNSUPPORTED = c_api.API_UNSUPPORTED;
 const API_LOOP_FAILED = c_api.API_LOOP_FAILED;
 const noEmbeddedNul = c_api.noEmbeddedNul;
+const beginReleaseApiOp = c_api.beginReleaseApiOp;
 
 pub export fn jsbay_engine_attach_loop(engine_raw: u64, schedule: ?LoopSchedule, cancel: ?LoopCancel, user_data: ?*anyopaque) c_int {
     if (schedule == null or cancel == null) return API_INVALID_ARGUMENT;
@@ -61,13 +62,13 @@ pub export fn jsbay_engine_detach_loop(engine_raw: u64) c_int {
 }
 
 pub export fn jsbay_engine_loop_status(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
+    if (!api_value.isOwner(decoded.id)) return API_WRONG_THREAD;
     // LOOP_FAILED events are emitted from attach/run failure paths to avoid per-poll spam.
-    return if (inst.loop.lastError() != null) API_LOOP_FAILED else API_OK;
+    return if (lease.ptrs.loop.lastError() != null) API_LOOP_FAILED else API_OK;
 }
 
 pub export fn jsbay_engine_run_loop(engine_raw: u64) c_int {
@@ -157,7 +158,10 @@ pub export fn jsbay_engine_cancel(engine_raw: u64) c_int {
 
 /// Clear a previously requested interrupt before evaluating more JavaScript.
 pub export fn jsbay_engine_clear_interrupt(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     return if (runtime_control.clearInterrupt(id)) API_OK else API_INSTANCE_NOT_FOUND;
@@ -165,13 +169,15 @@ pub export fn jsbay_engine_clear_interrupt(engine_raw: u64) c_int {
 
 /// Arm a relative execution limit without blocking the caller. Zero disables the limit.
 pub export fn jsbay_engine_set_execution_time_limit(engine_raw: u64, millis: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     const accepted = runtime_control.setExecutionTimeLimit(id, millis);
     if (!accepted) {
-        const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-        return if (inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
+        return if (lease.inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
     }
     if (runtime_control.executionDeadlineMillis(id)) |deadline| {
         native_sync.tightenDeadlinesForInstance(id, deadline);
@@ -180,12 +186,14 @@ pub export fn jsbay_engine_set_execution_time_limit(engine_raw: u64, millis: u64
 }
 
 pub export fn jsbay_engine_set_execution_budget(engine_raw: u64, millis: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     if (!runtime_control.setExecutionBudget(id, millis)) {
-        const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-        return if (inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
+        return if (lease.inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
     }
     return API_OK;
 }
@@ -209,6 +217,7 @@ pub export fn jsbay_engine_begin_shutdown(engine_raw: u64, millis: u64) c_int {
 /// Thread-safe shutdown status query.
 pub export fn jsbay_engine_shutdown_status(engine_raw: u64, out: ?*ShutdownStatusC) c_int {
     const destination = out orelse return API_INVALID_ARGUMENT;
+    destination.* = .{ .phase = 0, .remaining_ms = 0 };
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     const lease = instance_registry.beginControlPlane(id) orelse return API_INSTANCE_NOT_FOUND;
@@ -237,18 +246,23 @@ pub export fn jsbay_engine_post_script(engine_raw: u64, source_arg: Utf8, filena
     if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     if (!acceptsPublicSubmission(decoded.id, decoded.generation)) return API_INSTANCE_NOT_FOUND;
-    return if (submission.postScript(decoded.id, decoded.generation, source, filename, callback, user_data)) API_OK else API_OUT_OF_MEMORY;
+    if (submission.postScript(decoded.id, decoded.generation, source, filename, callback, user_data)) return API_OK;
+    return if (!acceptsPublicSubmission(decoded.id, decoded.generation)) API_INSTANCE_NOT_FOUND else API_OUT_OF_MEMORY;
 }
 
 pub export fn jsbay_engine_post_fence(engine_raw: u64, seal_shutdown: bool, callback: ?submission.Callback, user_data: ?*anyopaque) c_int {
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     if (!acceptsPublicSubmission(decoded.id, decoded.generation)) return API_INSTANCE_NOT_FOUND;
-    return if (submission.postFence(decoded.id, decoded.generation, seal_shutdown, callback, user_data)) API_OK else API_OUT_OF_MEMORY;
+    if (submission.postFence(decoded.id, decoded.generation, seal_shutdown, callback, user_data)) return API_OK;
+    return if (!acceptsPublicSubmission(decoded.id, decoded.generation)) API_INSTANCE_NOT_FOUND else API_OUT_OF_MEMORY;
 }
 
 /// Cap the runtime's heap at `bytes` (0 = unlimited). QuickJS enforces it via JS_SetMemoryLimit. Backends without a heap-cap API return JSBAY_UNSUPPORTED.
 pub export fn jsbay_engine_set_memory_limit(engine_raw: u64, bytes: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     return if (runtime_control.setMemoryLimit(id, bytes)) API_OK else API_UNSUPPORTED;
@@ -258,24 +272,24 @@ pub export fn jsbay_engine_set_resource_limits(engine_raw: u64, limits: ?*const 
     // limitsFromC(null) yields defaults; set requires an explicit struct.
     if (limits == null) return API_INVALID_ARGUMENT;
     const parsed = limitsFromC(limits) orelse return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    inst.resources.setLimits(parsed);
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
+    if (!api_value.isOwner(decoded.id)) return API_WRONG_THREAD;
+    lease.inst.resources.setLimits(parsed);
     return API_OK;
 }
 
 pub export fn jsbay_engine_get_resource_usage(engine_raw: u64, out: ?*ResourceUsageC) c_int {
     const slot = out orelse return API_INVALID_ARGUMENT;
     if (slot.struct_size < @sizeOf(ResourceUsageC)) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const snap = inst.resources.usage();
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
+    if (!api_value.isOwner(decoded.id)) return API_WRONG_THREAD;
+    const snap = lease.inst.resources.usage();
     slot.* = .{
         .struct_size = @sizeOf(ResourceUsageC),
         .timers = snap.counts[@backingInt(resource_limits.Kind.timer)],
@@ -347,6 +361,7 @@ pub export fn jsbay_engine_set_admission_class(engine_raw: u64, cls: c_int) c_in
 
 pub export fn jsbay_engine_get_admission_class(engine_raw: u64, out: ?*AdmissionClassC) c_int {
     const slot = out orelse return API_INVALID_ARGUMENT;
+    slot.* = .foreground;
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
     defer lease.end();
@@ -361,6 +376,7 @@ pub export fn jsbay_engine_get_admission_class(engine_raw: u64, out: ?*Admission
 /// Any thread. Writes up to `cap` live handles into `out_engines` and stores the total live count in `out_count`.
 pub export fn jsbay_engine_list(out_engines: ?[*]u64, cap: usize, out_count: ?*usize) c_int {
     const count_slot = out_count orelse return API_INVALID_ARGUMENT;
+    count_slot.* = 0;
     if (cap > 0 and out_engines == null) return API_INVALID_ARGUMENT;
     count_slot.* = instance_registry.listHandles(out_engines, cap);
     return API_OK;
@@ -448,7 +464,10 @@ pub export fn jsbay_engine_get_memory_usage(engine_raw: u64, out_usage: ?*Memory
     const out = out_usage orelse return API_INVALID_ARGUMENT;
     const caller_size = out.struct_size;
     if (caller_size < 4) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     const snap = runtime_control.getMemoryUsage(id) orelse return API_INSTANCE_NOT_FOUND;
@@ -474,12 +493,16 @@ pub export fn jsbay_engine_get_memory_usage(engine_raw: u64, out_usage: ?*Memory
     return API_OK;
 }
 
-/// Owner-thread forced GC.
+/// Owner-thread forced GC. Uses an eval admission lease so concurrent off-thread destroy waits while re-entrant finalizer teardown defers cleanly.
 pub export fn jsbay_engine_run_gc(engine_raw: u64) c_int {
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    var op = switch (beginReleaseApiOp(id)) {
+        .status => |status| return status,
+        .ok => |ok| ok,
+    };
+    defer op.deinit();
+    if (op.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     return if (runtime_control.runGc(id)) API_OK else API_INSTANCE_NOT_FOUND;
 }
 
@@ -501,10 +524,12 @@ pub export fn jsbay_engine_set_event_handler(
     handler: ?types.EngineEventHandler,
     user_data: ?*anyopaque,
 ) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
+    defer lease.end();
+    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (instance_registry.getInstance(id) == null) return API_INSTANCE_NOT_FOUND;
     return if (engine_events.setHandler(id, handler, user_data)) API_OK else API_INSTANCE_NOT_FOUND;
 }
 
@@ -526,6 +551,7 @@ pub export fn jsbay_engine_set_error_observer(
     }
     defer engine.finishEvalEntry(id, lease);
     if (@import("runtime/instance_map.zig").getInstance(id)) |inst| {
+        if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
         if (inst.loop.lastError() != null) return API_LOOP_FAILED;
     } else return API_INSTANCE_NOT_FOUND;
     return switch (@import("runtime/promise.zig").setErrorObserver(id, observer, user_data)) {

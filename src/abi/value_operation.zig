@@ -77,9 +77,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             inst: *instance_map.EngineInstance,
             thread_state: *engine_thread.InstanceThreadState,
             ctx: ActiveEngine.Context,
-            is_packed: bool,
-            packed_tag: backend.BackendType,
-            packed_ctx_addr: usize,
             allocator: std.mem.Allocator,
         };
 
@@ -100,6 +97,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         ) void {
             const inst = op.inst;
             const thread_state = engine_thread.leaseStatePtr(op.lease);
+            // Nested with_access reuses the enclosing AccessFrame (op.owns_lease == false, so op.lease has no thread_state); run the callback directly under that outer frame.
             if (inst == null or thread_state == null) {
                 callback(user_data);
                 return;
@@ -111,9 +109,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 .inst = inst.?,
                 .thread_state = thread_state.?,
                 .ctx = op.ctx,
-                .is_packed = false,
-                .packed_tag = backend.active_backend,
-                .packed_ctx_addr = 0,
                 .allocator = op.allocator,
             };
             active_access_frame = &frame;
@@ -182,9 +177,8 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         ) ?c_int {
             if (findFastFrame(id)) |frame| {
                 if (expected_generation) |gen| {
-                    if (frame.inst.generation != gen) return API_INSTANCE_NOT_FOUND;
+                    if (frame.generation != gen or frame.inst.generation != gen) return API_INSTANCE_NOT_FOUND;
                 }
-                if (frame.is_packed) return API_UNSUPPORTED;
                 if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
                 if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
                 if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
@@ -210,13 +204,12 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                         @import("local_scope.zig").runWithScopeFrame(inst, state, ctx, inst.allocator, self.callback, self.user_data);
                 }
             };
-            return runUnderFastTurnLease(id, turn_directory.NO_ROUTE, true, as_turn, Action{ .callback = callback, .user_data = user_data });
+            return runUnderFastTurnLease(id, turn_directory.NO_ROUTE, expected_generation, true, as_turn, Action{ .callback = callback, .user_data = user_data });
         }
 
         pub fn tryRunFastValueRetainRef(id: i32, turn_route_id: u16, ref: api_value.HandleRef, out_value: *u64) ?c_int {
             out_value.* = 0;
             if (findFastFrame(id)) |frame| {
-                if (frame.is_packed) return null;
                 if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
                 if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
                 if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
@@ -235,16 +228,14 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                     return API_OK;
                 }
             };
-            return runUnderFastTurnLease(id, turn_route_id, false, false, Action{ .id = id, .ref = ref, .out_value = out_value });
+            return runUnderFastTurnLease(id, turn_route_id, null, false, false, Action{ .id = id, .ref = ref, .out_value = out_value });
         }
 
         pub fn tryRunFastValueReleaseRef(id: i32, turn_route_id: u16, ref: api_value.HandleRef) ?c_int {
             if (ref.tag) return API_STALE_VALUE;
             if (findFastFrame(id)) |frame| {
-                if (frame.is_packed) return null;
                 if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
                 if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-                if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
                 if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
                 const shard = api_value.shardFromOpaque(frame.inst.value_shard) orelse api_value.shardForInstance(id) orelse return null;
                 return if (api_value.releaseRefInShard(shard, frame.ctx, ref.ref)) API_OK else API_STALE_VALUE;
@@ -320,10 +311,16 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             return turn_directory.acquireFastTurn(id, tid);
         }
 
-        inline fn runUnderFastTurnLease(id: i32, turn_route_id: u16, comptime push_access_frame: bool, comptime enter_vm_exec: bool, action: anytype) ?c_int {
+        inline fn runUnderFastTurnLease(id: i32, turn_route_id: u16, expected_generation: ?u64, comptime push_access_frame: bool, comptime enter_vm_exec: bool, action: anytype) ?c_int {
             if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
             const tid = engine_thread.currentThreadIdFast();
             const lease = acquireFastTurnPreferred(id, turn_route_id, tid) orelse return null;
+            if (expected_generation) |expected| {
+                if (lease.generation != expected) {
+                    lease.release();
+                    return API_INSTANCE_NOT_FOUND;
+                }
+            }
 
             if (comptime @import("build_options").inspector) {
                 if (@import("../inspector/root.zig").state.hasPendingAsyncDepthReconciliation()) {
@@ -356,9 +353,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                     .inst = lease.inst,
                     .thread_state = lease.state,
                     .ctx = lease.ctx,
-                    .is_packed = false,
-                    .packed_tag = backend.active_backend,
-                    .packed_ctx_addr = 0,
                     .allocator = lease.inst.allocator,
                 };
                 active_access_frame = &frame;
@@ -399,7 +393,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         ) c_int {
             const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
             if (findFastFrame(op.id)) |existing| {
-                if (existing.is_packed) return API_UNSUPPORTED;
                 return if (as_turn)
                     @import("local_scope.zig").runWithTurnFrame(inst, existing.thread_state, op.ctx, op.allocator, callback, user_data) catch |err| mapScopeError(err)
                 else
@@ -415,9 +408,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 .inst = inst,
                 .thread_state = thread_state,
                 .ctx = op.ctx,
-                .is_packed = false,
-                .packed_tag = backend.active_backend,
-                .packed_ctx_addr = 0,
                 .allocator = op.allocator,
             };
             active_access_frame = &frame;
@@ -440,7 +430,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         fn beginApiOpModeWithLoopCheck(id: i32, require_execution: bool, check_loop_error: bool, expected_generation: ?u64) ApiOpResult {
             if (findFastFrame(id)) |frame| {
-                if (frame.is_packed) return .{ .status = API_INSTANCE_NOT_FOUND };
                 if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return .{ .status = API_INVALID_ARGUMENT };
                 if (frame.inst.isTeardownPendingAtomic()) return .{ .status = API_INSTANCE_NOT_FOUND };
                 if (expected_generation) |expected| {
@@ -565,6 +554,11 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         pub fn beginCleanupApiOp(id: i32) ApiOpResult {
             return beginApiOpMode(id, false);
+        }
+
+        /// Non-executing release/maintenance admission that remains available after loop failure.
+        pub fn beginReleaseApiOp(id: i32) ApiOpResult {
+            return beginApiOpModeWithLoopCheck(id, false, false, null);
         }
 
         pub fn apiContext(instance_id: i32) union(enum) { ok: ActiveEngine.Context, status: c_int } {

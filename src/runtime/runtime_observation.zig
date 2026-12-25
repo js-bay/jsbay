@@ -65,7 +65,8 @@ pub fn setMemoryLimit(instance_id: i32, bytes: u64) bool {
         .mono => |m| switch (backend.active_backend) {
             .quickjs, .quickjs_ng => {
                 const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                qjs_mod.qjsSetMemoryLimit(m.runtime, @intCast(bytes));
+                const capped: usize = std.math.cast(usize, bytes) orelse std.math.maxInt(usize);
+                qjs_mod.qjsSetMemoryLimit(m.runtime, capped);
                 return true;
             },
             .jsc, .escargot, .hermes, .jsvm, .v8 => return false,

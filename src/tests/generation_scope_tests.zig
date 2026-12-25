@@ -128,3 +128,76 @@ test "c_api: stale mono handle is rejected before backend entry" {
     try std.testing.expect(!backend_probe.called);
     try std.testing.expect(!probe.called);
 }
+
+test "c_api: with_turn and with_local_scope reject mismatched generation on warm fast path and nested AccessFrame" {
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
+
+    const ScopeProbe = struct {
+        called: bool = false,
+        fn run(_: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.called = true;
+            return api_ok;
+        }
+    };
+
+    // Warm the fast-turn directory entry for this live instance.
+    var warm_probe = ScopeProbe{};
+    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(eng, ScopeProbe.run, &warm_probe));
+    try std.testing.expect(warm_probe.called);
+
+    // Construct a handle with the same lower-32-bit internal id and a different non-zero generation.
+    const decoded = engine_handle.decode(eng).?;
+    const wrong_gen: u64 = if (decoded.generation == 1) 2 else decoded.generation - 1;
+    const stale_handle = engine_handle.encode(decoded.id, wrong_gen);
+    try std.testing.expect(stale_handle != 0 and stale_handle != eng);
+
+    var turn_probe = ScopeProbe{};
+    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_with_turn(stale_handle, ScopeProbe.run, &turn_probe));
+    try std.testing.expect(!turn_probe.called);
+
+    var scope_probe = ScopeProbe{};
+    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_with_local_scope(stale_handle, ScopeProbe.run, &scope_probe));
+    try std.testing.expect(!scope_probe.called);
+
+    // Also verify rejection when called inside an active AccessFrame for the live instance.
+    const NestedProbe = struct {
+        stale: u64,
+        turn_status: c_int = -1,
+        scope_status: c_int = -1,
+        turn_called: bool = false,
+        scope_called: bool = false,
+
+        fn run(ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            var tp = ScopeProbe{};
+            self.turn_status = c_api.jsbay_engine_with_turn(self.stale, ScopeProbe.run, &tp);
+            self.turn_called = tp.called;
+            var sp = ScopeProbe{};
+            self.scope_status = c_api.jsbay_engine_with_local_scope(self.stale, ScopeProbe.run, &sp);
+            self.scope_called = sp.called;
+        }
+    };
+    var nested = NestedProbe{ .stale = stale_handle };
+    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_with_access(eng, NestedProbe.run, &nested));
+    try std.testing.expectEqual(api_instance_not_found, nested.turn_status);
+    try std.testing.expectEqual(api_instance_not_found, nested.scope_status);
+    try std.testing.expect(!nested.turn_called);
+    try std.testing.expect(!nested.scope_called);
+}
+
+test "c_api: control-plane queries clear output parameters on failure" {
+    var shut = c_api.ShutdownStatusC{ .phase = 99, .remaining_ms = 12345 };
+    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_shutdown_status(0, &shut));
+    try std.testing.expectEqual(@as(c_int, 0), shut.phase);
+    try std.testing.expectEqual(@as(u64, 0), shut.remaining_ms);
+
+    var cls: c_api.AdmissionClassC = .background;
+    try std.testing.expectEqual(api_instance_not_found, c_api.jsbay_engine_get_admission_class(0, &cls));
+    try std.testing.expectEqual(c_api.AdmissionClassC.foreground, cls);
+
+    var count: usize = 77;
+    try std.testing.expectEqual(@as(c_int, 2), c_api.jsbay_engine_list(null, 4, &count));
+    try std.testing.expectEqual(@as(usize, 0), count);
+}
