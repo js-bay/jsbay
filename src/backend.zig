@@ -1,6 +1,8 @@
 //! Backend selection — comptime type alias for the active JS engine.
 
+const std = @import("std");
 const build_options = @import("build_options");
+const types = @import("types.zig");
 
 pub const BackendType = @TypeOf(build_options.backend);
 
@@ -264,7 +266,277 @@ pub const required_backend_decls = [_][]const u8{
     "valueToStringVal",
 };
 
+fn assertTypeDecl(comptime BackendStruct: type, comptime decl_name: []const u8) void {
+    if (!@hasDecl(BackendStruct, decl_name)) {
+        @compileError("ActiveEngine backend is missing required type declaration: " ++ decl_name);
+    }
+    if (@TypeOf(@field(BackendStruct, decl_name)) != type) {
+        @compileError("ActiveEngine backend declaration must be a type: " ++ decl_name);
+    }
+}
+
+fn assertFnExact(comptime BackendStruct: type, comptime decl_name: []const u8, comptime ExpectedFn: type) void {
+    if (!@hasDecl(BackendStruct, decl_name)) {
+        @compileError("ActiveEngine backend is missing required function: " ++ decl_name);
+    }
+    const Actual = @TypeOf(@field(BackendStruct, decl_name));
+    const actual_info = @typeInfo(Actual);
+    if (actual_info != .@"fn") {
+        @compileError("ActiveEngine backend declaration must be a function: " ++ decl_name);
+    }
+    const a = actual_info.@"fn";
+    const e = @typeInfo(ExpectedFn).@"fn";
+    if (a.attrs.@"callconv" != .auto and a.attrs.@"callconv" != .@"inline") {
+        @compileError("ActiveEngine backend function calling convention mismatch for " ++ decl_name ++ ": got " ++ @typeName(Actual));
+    }
+    if (a.param_types.len != e.param_types.len or a.return_type != e.return_type) {
+        @compileError("ActiveEngine backend function signature mismatch for " ++ decl_name ++
+            ": expected " ++ @typeName(ExpectedFn) ++ ", got " ++ @typeName(Actual));
+    }
+    inline for (e.param_types, 0..) |ep, i| {
+        if (a.param_types[i] != ep) {
+            @compileError("ActiveEngine backend function parameter mismatch for " ++ decl_name ++
+                ": expected " ++ @typeName(ExpectedFn) ++ ", got " ++ @typeName(Actual));
+        }
+    }
+}
+
+fn assertFnCoercibleReturn(comptime BackendStruct: type, comptime decl_name: []const u8, comptime ExpectedParams: []const type, comptime TargetRet: type) void {
+    if (!@hasDecl(BackendStruct, decl_name)) {
+        @compileError("ActiveEngine backend is missing required function: " ++ decl_name);
+    }
+    const info = @typeInfo(@TypeOf(@field(BackendStruct, decl_name)));
+    if (info != .@"fn") {
+        @compileError("ActiveEngine backend declaration must be a function: " ++ decl_name);
+    }
+    const f = info.@"fn";
+    if (f.param_types.len != ExpectedParams.len) {
+        @compileError("ActiveEngine backend parameter count mismatch for " ++ decl_name);
+    }
+    inline for (ExpectedParams, 0..) |P, i| {
+        if (f.param_types[i] != P) {
+            @compileError("ActiveEngine backend parameter type mismatch for " ++ decl_name);
+        }
+    }
+    const Ret = f.return_type orelse @compileError("ActiveEngine backend return type missing for " ++ decl_name);
+    if (Ret != TargetRet) {
+        // Allow mutable-pointer object handle (e.g., JSC JSObjectRef) when it coerces directly to Value (JSValueRef).
+        _ = @as(TargetRet, @as(Ret, undefined));
+    }
+}
+
+fn isOptionalByteSlice(comptime T: type) bool {
+    return T == ?[]const u8 or T == ?[]u8;
+}
+
+fn assertOptionalByteSliceReturn(comptime BackendStruct: type, comptime decl_name: []const u8, comptime ExpectedParams: []const type) void {
+    if (!@hasDecl(BackendStruct, decl_name)) {
+        @compileError("ActiveEngine backend is missing required function: " ++ decl_name);
+    }
+    const info = @typeInfo(@TypeOf(@field(BackendStruct, decl_name)));
+    if (info != .@"fn") {
+        @compileError("ActiveEngine backend declaration must be a function: " ++ decl_name);
+    }
+    const f = info.@"fn";
+    if (f.param_types.len != ExpectedParams.len) {
+        @compileError("ActiveEngine backend parameter count mismatch for " ++ decl_name);
+    }
+    inline for (ExpectedParams, 0..) |P, i| {
+        if (f.param_types[i] != P) {
+            @compileError("ActiveEngine backend parameter type mismatch for " ++ decl_name);
+        }
+    }
+    const Ret = f.return_type orelse @compileError("ActiveEngine backend return type missing for " ++ decl_name);
+    if (!isOptionalByteSlice(Ret)) {
+        @compileError("ActiveEngine backend return type mismatch for " ++ decl_name ++
+            ": expected ?[]const u8 or ?[]u8, got " ++ @typeName(Ret));
+    }
+}
+
+fn assertOptionalOrSameReturn(comptime BackendStruct: type, comptime decl_name: []const u8, comptime ExpectedParams: []const type, comptime Inner: type) void {
+    if (!@hasDecl(BackendStruct, decl_name)) {
+        @compileError("ActiveEngine backend is missing required function: " ++ decl_name);
+    }
+    const info = @typeInfo(@TypeOf(@field(BackendStruct, decl_name)));
+    if (info != .@"fn") {
+        @compileError("ActiveEngine backend declaration must be a function: " ++ decl_name);
+    }
+    const f = info.@"fn";
+    if (f.param_types.len != ExpectedParams.len) {
+        @compileError("ActiveEngine backend parameter count mismatch for " ++ decl_name);
+    }
+    inline for (ExpectedParams, 0..) |P, i| {
+        if (f.param_types[i] != P) {
+            @compileError("ActiveEngine backend parameter type mismatch for " ++ decl_name);
+        }
+    }
+    const Ret = f.return_type orelse @compileError("ActiveEngine backend return type missing for " ++ decl_name);
+    const ok = Ret == ?Inner or (Ret == Inner and @typeInfo(Inner) == .optional);
+    if (!ok) {
+        @compileError("ActiveEngine backend return type mismatch for " ++ decl_name ++ ": got " ++ @typeName(Ret));
+    }
+}
+
+fn assertOptionalStructField(comptime T: type, comptime field_name: []const u8, comptime FieldType: type, comptime decl_name: []const u8) void {
+    const opt = @typeInfo(T);
+    if (opt != .optional) {
+        @compileError("ActiveEngine backend return type must be optional for " ++ decl_name);
+    }
+    const child = opt.optional.child;
+    if (@typeInfo(child) != .@"struct" or !@hasField(child, field_name)) {
+        @compileError("ActiveEngine backend return struct for " ++ decl_name ++ " missing field: " ++ field_name);
+    }
+    if (@FieldType(child, field_name) != FieldType) {
+        @compileError("ActiveEngine backend return struct field type mismatch for " ++ decl_name ++ "." ++ field_name);
+    }
+}
+
 pub fn assertBackendContract(comptime BackendStruct: type) void {
+    // 1. Verify required type declarations and C callback typedefs.
+    assertTypeDecl(BackendStruct, "Runtime");
+    assertTypeDecl(BackendStruct, "Context");
+    assertTypeDecl(BackendStruct, "Value");
+    assertTypeDecl(BackendStruct, "MapForEachFn");
+    assertTypeDecl(BackendStruct, "SetForEachFn");
+
+    const R = BackendStruct.Runtime;
+    const C = BackendStruct.Context;
+    const V = BackendStruct.Value;
+    const MapFn = BackendStruct.MapForEachFn;
+    const SetFn = BackendStruct.SetForEachFn;
+
+    if (MapFn != fn (C, ?*anyopaque, V, V) callconv(.c) bool) {
+        @compileError("ActiveEngine backend MapForEachFn signature mismatch: got " ++ @typeName(MapFn));
+    }
+    if (SetFn != fn (C, ?*anyopaque, V) callconv(.c) bool) {
+        @compileError("ActiveEngine backend SetForEachFn signature mismatch: got " ++ @typeName(SetFn));
+    }
+
+    // 2. Verify every required function declaration's exact signature.
+    assertOptionalOrSameReturn(BackendStruct, "newRuntime", &.{}, R);
+    assertOptionalOrSameReturn(BackendStruct, "newContext", &.{R}, C);
+    assertFnExact(BackendStruct, "freeContext", fn (C) void);
+    assertFnExact(BackendStruct, "freeRuntime", fn (R) void);
+    assertFnExact(BackendStruct, "runGc", fn (R) void);
+    assertFnExact(BackendStruct, "setMaxStackSize", fn (R, usize) void);
+    assertFnExact(BackendStruct, "setContextOpaque", fn (C, ?*anyopaque) void);
+    assertFnExact(BackendStruct, "getContextOpaque", fn (C) ?*anyopaque);
+    assertFnExact(BackendStruct, "instanceIdFromCtx", fn (C) i32);
+    assertFnExact(BackendStruct, "registerConsole", fn (C) void);
+    assertFnExact(BackendStruct, "registerTimers", fn (C) void);
+    assertFnExact(BackendStruct, "hasPendingCheckpointWork", fn (C) bool);
+    assertFnExact(BackendStruct, "processPendingJobs", fn (C) void);
+
+    assertFnExact(BackendStruct, "eval", fn (C, []const u8, []const u8) types.EvalResult);
+    assertFnExact(BackendStruct, "evalDiscardingResult", fn (C, []const u8, []const u8) types.EvalResult);
+    assertFnExact(BackendStruct, "callFunction", fn (C, V, V, []const V) ?V);
+    assertFnExact(BackendStruct, "callFunctionNoArgs", fn (C, V) ?[]const u8);
+
+    assertFnExact(BackendStruct, "undefinedValue", fn () V);
+    assertFnExact(BackendStruct, "nullValue", fn () V);
+    assertFnExact(BackendStruct, "newUndefinedVal", fn (C) V);
+    assertFnExact(BackendStruct, "newNullVal", fn (C) V);
+    assertFnExact(BackendStruct, "newBoolVal", fn (C, bool) V);
+    assertFnExact(BackendStruct, "newInt32Val", fn (C, i32) V);
+    assertFnExact(BackendStruct, "newFloat64Val", fn (C, f64) V);
+    assertFnExact(BackendStruct, "newStringVal", fn (C, []const u8) V);
+    assertFnCoercibleReturn(BackendStruct, "newObject", &.{C}, V);
+    assertFnExact(BackendStruct, "newArray", fn (C, u32) ?V);
+    assertFnCoercibleReturn(BackendStruct, "getGlobalObject", &.{C}, V);
+    assertFnExact(BackendStruct, "dupValue", fn (C, V) V);
+    assertFnExact(BackendStruct, "freeValue", fn (C, V) void);
+    assertFnExact(BackendStruct, "sameValue", fn (C, V, V) bool);
+
+    assertFnExact(BackendStruct, "isUndefined", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isNull", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isBool", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isNumber", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isString", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isSymbol", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isObjectVal", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isArray", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isFunction", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isDate", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isBigInt", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isMap", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isSet", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isDataView", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isArrayBufferVal", fn (C, V) bool);
+    assertFnExact(BackendStruct, "isTypedArrayVal", fn (C, V) bool);
+
+    assertFnExact(BackendStruct, "toBool", fn (C, V) ?bool);
+    assertFnExact(BackendStruct, "toInt32", fn (C, V) ?i32);
+    assertFnExact(BackendStruct, "toFloat64", fn (C, V) ?f64);
+    assertFnExact(BackendStruct, "toDateMs", fn (C, V) ?i64);
+    assertFnExact(BackendStruct, "toBigIntI64", fn (C, V) ?i64);
+    assertFnExact(BackendStruct, "toBigIntU64", fn (C, V) ?u64);
+    assertFnExact(BackendStruct, "newDate", fn (C, i64) V);
+    assertFnExact(BackendStruct, "newBigIntI64", fn (C, i64) V);
+    assertFnExact(BackendStruct, "newBigIntU64", fn (C, u64) V);
+
+    assertFnExact(BackendStruct, "getPropertyVal", fn (C, V, [*:0]const u8) ?V);
+    assertFnExact(BackendStruct, "setPropertyStr", fn (C, V, [*:0]const u8, V) void);
+    assertFnExact(BackendStruct, "hasProperty", fn (C, V, [*:0]const u8) bool);
+    assertFnExact(BackendStruct, "getIndex", fn (C, V, u32) ?V);
+    assertFnExact(BackendStruct, "getLength", fn (C, V) ?u32);
+
+    assertOptionalByteSliceReturn(BackendStruct, "valueToString", &.{ C, V });
+    assertFnExact(BackendStruct, "valueToStringAlloc", fn (std.mem.Allocator, C, V) ?[]u8);
+    assertOptionalByteSliceReturn(BackendStruct, "valueToStringVal", &.{ C, V });
+    assertOptionalByteSliceReturn(BackendStruct, "jsonStringify", &.{ C, V });
+    assertOptionalByteSliceReturn(BackendStruct, "jsonStringifyVal", &.{ C, V });
+    assertFnExact(BackendStruct, "jsonParseVal", fn (C, []const u8) ?V);
+
+    assertFnExact(BackendStruct, "mapSetToJson", fn (C, V) ?[]const u8);
+    assertFnExact(BackendStruct, "newMapFromJson", fn (C, []const u8) V);
+    assertFnExact(BackendStruct, "newSetFromJson", fn (C, []const u8) V);
+    assertFnExact(BackendStruct, "mapSize", fn (C, V) ?usize);
+    assertFnExact(BackendStruct, "setSize", fn (C, V) ?usize);
+    assertFnExact(BackendStruct, "newMap", fn (C) V);
+    assertFnExact(BackendStruct, "newSet", fn (C) V);
+    assertFnExact(BackendStruct, "mapSet", fn (C, V, V, V) bool);
+    assertFnExact(BackendStruct, "setAdd", fn (C, V, V) bool);
+    assertFnExact(BackendStruct, "mapForEach", fn (C, V, ?*anyopaque, *const MapFn) bool);
+    assertFnExact(BackendStruct, "setForEach", fn (C, V, ?*anyopaque, *const SetFn) bool);
+
+    assertFnExact(BackendStruct, "getArrayBufferSliceVal", fn (C, V) ?[]u8);
+    assertFnExact(BackendStruct, "newArrayBufferCopyVal", fn (C, []const u8) V);
+    assertFnExact(BackendStruct, "newDataViewFromBuffer", fn (C, V, usize, usize) V);
+
+    // Structural checks for backend-family variants (dataViewInfo, getTypedArrayBytesVal, newArrayBufferNoCopyVal, newTypedArrayFromBufferVal).
+    {
+        const dv_info = @typeInfo(@TypeOf(@field(BackendStruct, "dataViewInfo"))).@"fn";
+        if (dv_info.param_types.len != 2 or dv_info.param_types[0] != C or dv_info.param_types[1] != V) {
+            @compileError("ActiveEngine backend dataViewInfo parameter mismatch");
+        }
+        const DvRet = dv_info.return_type.?;
+        assertOptionalStructField(DvRet, "bytes", []u8, "dataViewInfo");
+        assertOptionalStructField(DvRet, "byte_offset", usize, "dataViewInfo");
+        assertOptionalStructField(DvRet, "byte_length", usize, "dataViewInfo");
+    }
+    {
+        const ta_info = @typeInfo(@TypeOf(@field(BackendStruct, "getTypedArrayBytesVal"))).@"fn";
+        if (ta_info.param_types.len != 2 or ta_info.param_types[0] != C or ta_info.param_types[1] != V) {
+            @compileError("ActiveEngine backend getTypedArrayBytesVal parameter mismatch");
+        }
+        const TaRet = ta_info.return_type.?;
+        assertOptionalStructField(TaRet, "bytes", []u8, "getTypedArrayBytesVal");
+        assertOptionalStructField(TaRet, "kind", c_int, "getTypedArrayBytesVal");
+    }
+    {
+        const nc_info = @typeInfo(@TypeOf(@field(BackendStruct, "newArrayBufferNoCopyVal"))).@"fn";
+        if (nc_info.param_types.len != 4 or nc_info.param_types[0] != C or nc_info.param_types[1] != []u8 or nc_info.param_types[3] != ?*anyopaque or nc_info.return_type != V) {
+            @compileError("ActiveEngine backend newArrayBufferNoCopyVal signature mismatch");
+        }
+    }
+    {
+        const nt_type = @TypeOf(@field(BackendStruct, "newTypedArrayFromBufferVal"));
+        if (nt_type != fn (C, c_int, V) V and nt_type != fn (C, V, c_int, usize, usize) V) {
+            @compileError("ActiveEngine backend newTypedArrayFromBufferVal signature mismatch: got " ++ @typeName(nt_type));
+        }
+    }
+
+    // Keep required_backend_decls in lockstep with the contract checks above.
     inline for (required_backend_decls) |decl_name| {
         if (!@hasDecl(BackendStruct, decl_name)) {
             @compileError("ActiveEngine backend is missing required declaration: " ++ decl_name);

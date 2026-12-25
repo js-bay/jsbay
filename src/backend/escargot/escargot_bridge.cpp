@@ -510,13 +510,27 @@ static void notifyErrorObserver(EscargotContextOpaque *c, int32_t kind, ValueRef
 }
 
 static void dispatchRejection(EscargotContextOpaque *c, bool handled, ValueRef *reason) {
-    if (!c || !c->rejection_fn) return;
+    if (!c) return;
+    EscargotContextOpaque::RejectionTrackerFn fn = nullptr;
+    int32_t id = 0;
+    void *ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(c->rejection_mu);
+        fn = c->rejection_fn;
+        id = c->rejection_instance_id;
+        ud = c->rejection_userdata;
+    }
+    if (!fn) return;
     std::string text;
     if (reason) {
         StringRef *s = reason->toStringWithoutException(c->ctx.get());
         if (s) text = s->toStdUTF8String();
     }
-    c->rejection_fn(c->rejection_instance_id, handled, text.data(), text.size(), c->rejection_userdata);
+    {
+        std::lock_guard<std::mutex> lock(c->rejection_mu);
+        if (c->rejection_fn != fn || c->rejection_userdata != ud) return;
+    }
+    fn(id, handled, text.data(), text.size(), ud);
 }
 
 static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *promise, ValueRef *value,
@@ -557,20 +571,33 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
         EscargotContextOpaque::RejectionTrackerFn fn = c->rejection_fn;
         int32_t id = c->rejection_instance_id;
         void *ud = c->rejection_userdata;
-        ValueRef *r = value ? value : ValueRef::createUndefined();
-        std::string reason_text;
+        ValueRef *r = nullptr;
         if (fn) {
+            r = value ? value : ValueRef::createUndefined();
+            retain(c, r);
+        }
+        // Release rejection_mu before toStringWithoutException: coercing an object reason can run JS toString() and reenter onPromiseRejectCallback.
+        lock.unlock();
+        std::string reason_text;
+        if (fn && r) {
             StringRef *s = r->toStringWithoutException(c->ctx.get());
             if (s) reason_text = s->toStdUTF8String();
+            release(c, r);
         }
-        lock.unlock();
         if (has_observer_item) {
             notifyErrorObserver(c, 2, observer_item.promise, observer_item.reason);
             release(c, observer_item.promise);
             release(c, observer_item.reason);
         }
         if (fn) {
-            fn(id, true, reason_text.data(), reason_text.size(), ud);
+            bool still_registered = false;
+            {
+                std::lock_guard<std::mutex> check_lock(c->rejection_mu);
+                still_registered = (c->rejection_fn == fn && c->rejection_userdata == ud);
+            }
+            if (still_registered) {
+                fn(id, true, reason_text.data(), reason_text.size(), ud);
+            }
         }
         return;
     }

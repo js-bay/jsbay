@@ -202,13 +202,21 @@ elif [[ "$IS_WINDOWS" -eq 1 ]]; then
       cp -f "$PREFIX/lib/lib${base}.dll" "$PREFIX/lib/${base}.dll"
     fi
   done
-  for icu_dll in icuuc73.dll icuin73.dll icudt73.dll; do
-    if [[ -f "$ICU/bin/$icu_dll" ]]; then
-      cp -f "$ICU/bin/$icu_dll" "$PREFIX/lib/$icu_dll"
-    elif [[ -f "$ICU/lib/$icu_dll" ]]; then
-      cp -f "$ICU/lib/$icu_dll" "$PREFIX/lib/$icu_dll"
-    fi
-  done
+  (
+    shopt -s nullglob
+    for icu_base in icuuc icuin icudt; do
+      copied=0
+      for icu_dll in "$ICU/bin/${icu_base}"*.dll "$ICU/lib/${icu_base}"*.dll; do
+        [[ -f "$icu_dll" ]] || continue
+        cp -f "$icu_dll" "$PREFIX/lib/"
+        copied=1
+      done
+      if [[ "$copied" -eq 0 ]]; then
+        echo "ERROR: missing Windows ICU DLL matching ${icu_base}*.dll in $ICU" >&2
+        exit 1
+      fi
+    done
+  )
 else
   "$CXX" -DHERMES_ENABLE_DEBUGGER -shared -fPIC -std=c++17 -O0 -g \
     -I "$ROOT/src/backend/hermes" -I "$PREFIX/include" \

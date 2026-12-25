@@ -3372,13 +3372,18 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     out.len = bytes.size();
     return out;
 #else
-    // Private mode-0700 directory avoids shared-/tmp TOCTOU on hermesc -out= (no pre-unlinked public name).
-    char dir_tmpl[] = "/tmp/jsbay-hbc-XXXXXX";
-    if (!mkdtemp(dir_tmpl)) {
+    // Private mode-0700 directory avoids shared-temp TOCTOU on hermesc -out= (no pre-unlinked public name).
+    const char *env_tmp = std::getenv("TMPDIR");
+    std::string tmp_base = (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string("/tmp");
+    while (tmp_base.size() > 1 && tmp_base.back() == '/') tmp_base.pop_back();
+    std::string tmpl_str = tmp_base + "/jsbay-hbc-XXXXXX";
+    std::vector<char> dir_tmpl(tmpl_str.begin(), tmpl_str.end());
+    dir_tmpl.push_back('\0');
+    if (!mkdtemp(dir_tmpl.data())) {
         out.err = dupCString("mkdtemp failed");
         return out;
     }
-    std::string dir = dir_tmpl;
+    std::string dir(dir_tmpl.data());
     std::string js_path = dir + "/" + base;
     std::string hbc_path = dir + "/out.hbc";
     std::string err_path = dir + "/hermesc.err";

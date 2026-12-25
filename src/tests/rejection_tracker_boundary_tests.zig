@@ -319,3 +319,38 @@ test "rejection: a timer callback that catches its own rejection reports nothing
         }
     }.run);
 }
+
+test "rejection: late-handled rejection whose reason toString reenters promise tracking does not deadlock" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            var log = RejectionLog{};
+            if (!install(id, &log)) return;
+            defer _ = promise.setRejectionTracker(id, null, null);
+
+            try helpers.evalOk(id,
+                \\globalThis.__reentrant_handled = 0;
+                \\globalThis.__sibling_rej = Promise.reject(new Error('sibling-rejected'));
+                \\globalThis.__late_rej = Promise.reject({
+                \\  toString: function () {
+                \\    globalThis.__reentrant_handled += 1;
+                \\    if (globalThis.__reentrant_handled === 2) {
+                \\      globalThis.__sibling_rej.catch(function () {});
+                \\      Promise.reject(new Error('nested-during-late-handle')).catch(function () {});
+                \\    }
+                \\    return 'reentrant-reason';
+                \\  }
+                \\});
+            );
+            engine.runEventLoopOnce(id);
+            try testing.expect(log.count >= 1);
+
+            // Attaching .catch() after flush invokes PromiseHandlerAddedAfterReject; coercing the reason runs toString() which reenters promise rejection tracking.
+            try helpers.evalOk(id,
+                \\globalThis.__late_rej.catch(function () { globalThis.__late_caught = true; });
+            );
+            engine.runEventLoopOnce(id);
+            try helpers.expectEvalEquals(id, "globalThis.__late_caught", "true");
+            try helpers.expectEvalEquals(id, "1+1", "2");
+        }
+    }.run);
+}
