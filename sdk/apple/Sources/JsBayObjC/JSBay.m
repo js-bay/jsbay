@@ -13,6 +13,7 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 @property(nonatomic) pthread_t owner;
 @property(atomic) BOOL open;
 @property(nonatomic) BOOL allowMainRunLoopAttach;
+@property(nonatomic) BOOL synchronous;
 @property(nonatomic) void *loopUserData;
 @property(nonatomic) jsbay_status_t loopRestoreFailure;
 @property(nonatomic, strong) NSMutableArray<JSBayCallbackScope *> *scopes;
@@ -1901,6 +1902,7 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
     _identifier = JSBAY_ENGINE_INVALID;
     _owner = pthread_self();
     _allowMainRunLoopAttach = allowMainRunLoopAttach;
+    _synchronous = synchronous;
     _scopes = [NSMutableArray array];
     if (!synchronous && CFEqual(CFRunLoopGetCurrent(), CFRunLoopGetMain()) &&
         !allowMainRunLoopAttach) {
@@ -2444,14 +2446,17 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     }
     jsbay_status_t status = jsbay_engine_run_loop(_identifier);
     if (status != JSBAY_OK) {
-        jsbay_status_t restored = [self restoreAutomaticLoop];
-        if (restored != JSBAY_OK && self.open)
-            _loopRestoreFailure = restored;
+        /* A synchronous engine has no platform loop driver, so it stays detached after runLoop returns or fails. */
+        if (!_synchronous) {
+            jsbay_status_t restored = [self restoreAutomaticLoop];
+            if (restored != JSBAY_OK && self.open)
+                _loopRestoreFailure = restored;
+        }
         if (error)
             *error = JSBayStatusError(status);
         return NO;
     }
-    if (!self.open)
+    if (!self.open || _synchronous)
         return YES;
     status = [self restoreAutomaticLoop];
     if (status != JSBAY_OK) {
