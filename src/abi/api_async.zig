@@ -117,21 +117,18 @@ pub fn settle(request_id: u64, outcome: Outcome, value_handle: u64) c_int {
     if (!api_value.isOwner(instance_id.toInt())) return 3;
     const meta = api_value.resolveMetadata(value_handle) orelse return 5;
     if (meta.instance_id != instance_id.toInt()) return 2;
-    const entry = api_value.get(value_handle) orelse return 5;
+    const shard = api_value.shardForInstance(instance_id.toInt()) orelse return 5;
+    const ctx = instance_map.getPtrs(instance_id.toInt()) orelse return 4;
+    const pin = api_value.pinInShard(shard, ctx.ctx, value_handle) orelse return 5;
+    defer pin.unpin(ctx.ctx);
     const request = switch (claim(request_id)) {
         .ok => |request| request,
         .status => |status| return status,
     };
     markAdmitted(request);
-    const ctx = instance_map.getPtrs(request.instance_id.toInt()) orelse {
-        unclaim(request);
-        return 4;
-    };
-    const value = ActiveEngine.dupValue(ctx.ctx, entry.value);
-    defer ActiveEngine.freeValue(ctx.ctx, value);
     const settled = switch (outcome) {
-        .ok => request.deferred.resolve(value),
-        .exception => request.deferred.reject(value),
+        .ok => request.deferred.resolve(pin.value),
+        .exception => request.deferred.reject(pin.value),
     };
     if (take(request) != .missing) {
         dropForOwner(request);

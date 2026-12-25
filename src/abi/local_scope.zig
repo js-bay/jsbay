@@ -597,8 +597,17 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
                         frame.allocator.free(cached);
                         return error.InvalidArgument;
                     }
+                    const stored = if (cached_len == cached.len) cached else blk: {
+                        const exact = frame.allocator.dupe(u8, cached[0..cached_len]) catch {
+                            frame.allocator.free(cached);
+                            return error.OutOfMemory;
+                        };
+                        frame.allocator.free(cached);
+                        break :blk exact;
+                    };
+                    frame.clearPendingUtf8();
                     frame.pending_utf8_local = local_val;
-                    frame.pending_utf8_bytes = cached[0..cached_len];
+                    frame.pending_utf8_bytes = stored;
                     frame.has_cleanup = true;
                 }
                 return error.InvalidArgument;
@@ -642,8 +651,17 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
                 frame.allocator.free(cached);
                 return error.InvalidArgument;
             }
+            const stored = if (cached_len == cached.len) cached else blk: {
+                const exact = frame.allocator.dupe(u8, cached[0..cached_len]) catch {
+                    frame.allocator.free(cached);
+                    return error.OutOfMemory;
+                };
+                frame.allocator.free(cached);
+                break :blk exact;
+            };
+            frame.clearPendingUtf8();
             frame.pending_utf8_local = local_val;
-            frame.pending_utf8_bytes = cached[0..cached_len];
+            frame.pending_utf8_bytes = stored;
             frame.has_cleanup = true;
         }
         return error.InvalidArgument;
@@ -783,8 +801,17 @@ fn bridgeToUtf8Into(
             frame.allocator.free(cached);
             return if (rc2 == 6) error.OutOfMemory else error.InvalidArgument;
         }
+        const stored = if (cached_len == cached.len) cached else blk: {
+            const exact = frame.allocator.dupe(u8, cached[0..cached_len]) catch {
+                frame.allocator.free(cached);
+                return error.OutOfMemory;
+            };
+            frame.allocator.free(cached);
+            break :blk exact;
+        };
+        frame.clearPendingUtf8();
         frame.pending_utf8_local = local_val;
-        frame.pending_utf8_bytes = cached[0..cached_len];
+        frame.pending_utf8_bytes = stored;
         frame.has_cleanup = true;
         return error.InvalidArgument;
     }

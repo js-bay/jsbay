@@ -7,7 +7,7 @@ const engine_handle = @import("abi/engine_handle.zig");
 const property_keys = c_api.property_keys;
 const fused_calls = c_api.fused_calls;
 const API_STALE_VALUE = c_api.API_STALE_VALUE;
-const beginCleanupApiOp = c_api.beginCleanupApiOp;
+const beginCleanupApiOpForGeneration = c_api.beginCleanupApiOpForGeneration;
 const beginReleaseApiOp = c_api.beginReleaseApiOp;
 const BytesDeallocatorFn = c_api.BytesDeallocatorFn;
 const API_INSTANCE_NOT_FOUND = c_api.API_INSTANCE_NOT_FOUND;
@@ -122,7 +122,7 @@ pub export fn jsbay_key_create(engine_raw: u64, name_arg: Utf8, out_key: *u64) c
     if (!std.unicode.utf8ValidateSlice(name)) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginCleanupApiOp(id)) {
+    var op = switch (beginCleanupApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };

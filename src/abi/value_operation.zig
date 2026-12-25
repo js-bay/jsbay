@@ -271,9 +271,16 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                     }
                     api_value.publishReclaimingRef(shard, ref.ref);
                     if (comptime !backend.active_traits.supports_quickjs_vm_entry) {
+                        var eval_node: engine_thread.FastEvalNode = undefined;
+                        const outermost_eval = engine_thread.pushFastEval(&eval_node, id);
                         ActiveEngine.freeValue(lease.ctx, item.value.backend);
                         api_value.finishReclaimRef(shard, ref.ref);
+                        engine_thread.popFastEval(&eval_node);
+                        const destroy_gen: ?u64 = if (outermost_eval and lease.state.deferred_eval_destroy.load(.acquire) and lease.state.deferred_eval_destroy.swap(false, .seq_cst)) lease.generation else null;
                         lease.release();
+                        if (destroy_gen) |gen| {
+                            engine.finishDeferredEvalDestroyForGeneration(id, gen);
+                        }
                         return API_OK;
                     }
                     var eval_node: engine_thread.FastEvalNode = undefined;
@@ -328,8 +335,9 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 }
             }
 
+            const track_fast_eval = enter_vm_exec or push_access_frame;
             var eval_node: engine_thread.FastEvalNode = undefined;
-            const outermost_eval = if (enter_vm_exec) engine_thread.pushFastEval(&eval_node, id) else false;
+            const outermost_eval = if (track_fast_eval) engine_thread.pushFastEval(&eval_node, id) else false;
 
             if (enter_vm_exec and comptime backend.active_traits.supports_quickjs_vm_entry) {
                 const qjs_state = lease.qjs_exec_state orelse {
@@ -366,10 +374,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             if (enter_vm_exec and comptime backend.active_traits.supports_quickjs_vm_entry) {
                 backend.ActiveEngineModule.lifecycle.leaveJsWithStateOpaque(lease.qjs_exec_state.?);
             }
-            if (enter_vm_exec) {
+            if (track_fast_eval) {
                 engine_thread.popFastEval(&eval_node);
             }
-            const destroy_gen: ?u64 = if (enter_vm_exec and outermost_eval and lease.state.deferred_eval_destroy.load(.acquire) and lease.state.deferred_eval_destroy.swap(false, .seq_cst)) lease.generation else null;
+            const destroy_gen: ?u64 = if (track_fast_eval and outermost_eval and lease.state.deferred_eval_destroy.load(.acquire) and lease.state.deferred_eval_destroy.swap(false, .seq_cst)) lease.generation else null;
             lease.release();
             if (destroy_gen) |gen| {
                 engine.finishDeferredEvalDestroyForGeneration(id, gen);
@@ -552,8 +560,16 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             return beginApiOpMode(id, true);
         }
 
+        pub fn beginApiOpForGeneration(id: i32, expected_generation: u64) ApiOpResult {
+            return beginApiOpModeWithLoopCheck(id, true, true, expected_generation);
+        }
+
         pub fn beginCleanupApiOp(id: i32) ApiOpResult {
             return beginApiOpMode(id, false);
+        }
+
+        pub fn beginCleanupApiOpForGeneration(id: i32, expected_generation: u64) ApiOpResult {
+            return beginApiOpModeWithLoopCheck(id, false, true, expected_generation);
         }
 
         /// Non-executing release/maintenance admission that remains available after loop failure.

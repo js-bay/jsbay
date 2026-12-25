@@ -135,10 +135,11 @@ fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
     }
     if (comptime backend.active_backend == .escargot) {
         // Escargot atoms are not exposed through the bridge, so a key keeps an owned copy of its UTF-8 bytes and length.
+        const len_u32 = std.math.cast(u32, name.len) orelse return null;
         const stored = std.heap.smp_allocator.alloc(u8, name.len + 1) catch return null;
         if (name.len > 0) @memcpy(stored[0..name.len], name);
         stored[name.len] = 0;
-        return .{ .atom = @intCast(name.len), .ptr = stored.ptr };
+        return .{ .atom = len_u32, .ptr = stored.ptr };
     }
     if (comptime backend.isJsvmBackend(backend.active_backend)) {
         const ptr_arg: [*]const u8 = if (name.len > 0) name.ptr else @as([*]const u8, @ptrCast(""));

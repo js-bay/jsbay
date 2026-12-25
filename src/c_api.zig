@@ -778,8 +778,10 @@ const ApiOpResult = value_operation.ApiOpResult;
 const beginApiOpMode = value_operation.beginApiOpMode;
 
 pub const beginApiOp = value_operation.beginApiOp;
+pub const beginApiOpForGeneration = value_operation.beginApiOpForGeneration;
 
 pub const beginCleanupApiOp = value_operation.beginCleanupApiOp;
+pub const beginCleanupApiOpForGeneration = value_operation.beginCleanupApiOpForGeneration;
 pub const beginReleaseApiOp = value_operation.beginReleaseApiOp;
 const beginGenerationScopeOp = value_operation.beginGenerationScopeOp;
 
@@ -934,13 +936,17 @@ test "c_api: bind_local OOM clears the pending QuickJS exception" {
 }
 
 pub fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
+    return engineBindInternalForGeneration(instance_id_raw, null, name_arg, callback, user_data, finalize, out_function, out_exception);
+}
+
+pub fn engineBindInternalForGeneration(instance_id_raw: c_int, expected_generation: ?u64, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
     out_function.* = 0;
     out_exception.* = 0;
     const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const id: i32 = @intCast(instance_id_raw);
-    var op = switch (beginApiOp(id)) {
+    var op = switch (if (expected_generation) |gen| beginApiOpForGeneration(id, gen) else beginApiOp(id)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
@@ -1037,7 +1043,7 @@ pub const SyncBinding = struct {
 pub fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
     const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return));
     if (binding.finalize) |finalize| finalize(binding.user_data);
-    std.heap.c_allocator.destroy(binding);
+    @import("runtime/process_allocator.zig").allocator.destroy(binding);
 }
 
 fn syncError(instance_id: i32, message: []const u8, out_exception: *u64) c_int {
