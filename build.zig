@@ -97,7 +97,7 @@ pub fn build(b: *std.Build) void {
     const v8_compress_opt = b.option(bool, "v8-compress-pointers", "Override -DV8_COMPRESS_POINTERS when v8-gn.h is absent (default: 64-bit targets)");
     const v8_cppgc_opt = b.option(bool, "v8-cppgc-microtask-queue", "Override -DV8_CPPGC_MICROTASK_QUEUE when v8-gn.h is absent (default: true)");
     const v8_icu_opt = b.option([]const u8, "v8-icu-data", "Override path to V8 icudtl.dat (else JSBAY_V8_ICU_DATA_PATH or <v8-install>/libexec/icudtl.dat)");
-    const libstdcxx_opt = b.option([]const u8, "libstdcxx", "Absolute path to libstdc++.a (else JSBAY_LIBSTDCXX); required for -Dbackend=escargot|hermes");
+    const libstdcxx_opt = b.option([]const u8, "libstdcxx", "Absolute path to libstdc++.a (else JSBAY_LIBSTDCXX); required for -Dbackend=escargot|hermes on Linux");
     const icu_lib_dir_opt = b.option([]const u8, "icu-lib-dir", "Directory with libicuuc/icui18n/icudata (else JSBAY_ICU_LIB_DIR); required for -Dbackend=hermes");
     const hermes_max_heap = b.option(u64, "hermes-max-heap", "Hermes create-time MaxHeapSize bytes (0=Hermes default 3GiB); EngineConfig.max_heap_size overrides") orelse 0;
 
@@ -118,7 +118,8 @@ pub fn build(b: *std.Build) void {
     const spike_hermes_install: []const u8 = hermes_install_opt orelse "vendor/hermes-install";
     const v8_install: []const u8 = v8_install_opt orelse b.graph.environ_map.get("JSBAY_V8_INSTALL") orelse "/opt/homebrew/opt/v8";
     const v8_cfg = resolveV8Config(b, v8_install, v8_compress_opt, v8_cppgc_opt, v8_icu_opt, target);
-    if ((backend == .escargot or backend == .hermes) and spike_libstdcxx == null) {
+    const apple_host = os == .macos or os == .ios;
+    if ((backend == .escargot or backend == .hermes) and spike_libstdcxx == null and !apple_host) {
         std.process.fatal("-Dbackend={s} needs -Dlibstdcxx=/path/to/libstdc++.a or JSBAY_LIBSTDCXX (g++ local-exec TLS; Zig must not use libc++)", .{@tagName(backend)});
     }
     if (backend == .hermes and spike_icu_lib_dir == null) {
@@ -680,7 +681,7 @@ pub fn build(b: *std.Build) void {
         }
     }
     if (backend == .escargot) {
-        addEscargotSources(b, bench_module, spike_escargot_install, spike_libstdcxx.?, false);
+        addEscargotSources(b, bench_module, spike_escargot_install, spike_libstdcxx, false, os);
     }
     for (lib.root_module.include_dirs.items) |include| switch (include) {
         .framework_path => |p| bench_module.addFrameworkPath(p),
@@ -812,7 +813,7 @@ pub fn build(b: *std.Build) void {
         embed_module.linkLibrary(lib);
         if (backend == .escargot) {
             // The C-only consumer resolves the static bridge and its native dependencies.
-            addEscargotSources(b, embed_module, spike_escargot_install, spike_libstdcxx.?, false);
+            addEscargotSources(b, embed_module, spike_escargot_install, spike_libstdcxx, false, os);
         } else if (backend == .v8) {
             linkV8Libraries(b, embed_module, v8_cfg);
         }
@@ -1048,8 +1049,8 @@ fn addOneBackendSources(
                 m.linkSystemLibrary("JavaScriptCore", .{});
             }
         },
-        .escargot => addEscargotSources(b, m, escargot_install, libstdcxx.?, escargot_eval_fault_tests),
-        .hermes => addHermesSources(b, m, hermes_install, libstdcxx.?, icu_lib_dir.?),
+        .escargot => addEscargotSources(b, m, escargot_install, libstdcxx, escargot_eval_fault_tests, os),
+        .hermes => addHermesSources(b, m, hermes_install, libstdcxx, icu_lib_dir.?, os),
         .jsvm => addJsvmSources(b, m),
         .v8 => addV8Sources(b, m, v8_cfg, inspector_enabled),
     }
@@ -1069,8 +1070,8 @@ fn addJsvmSources(b: *std.Build, m: *std.Build.Module) void {
     m.linkSystemLibrary("jsvm", .{});
 }
 
-fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: []const u8, eval_fault_tests: bool) void {
-    // EscargotPublic C bridge + libescargot (g++/local-exec TLS). Zig's linkSystemLibrary("stdc++") is special-cased to libc++ — link libstdc++.a by path.
+fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: ?[]const u8, eval_fault_tests: bool, os: std.Target.Os.Tag) void {
+    // EscargotPublic C bridge + libescargot. Linux: g++/local-exec TLS — Zig's linkSystemLibrary("stdc++") is special-cased to libc++, so link libstdc++.a by path. Darwin: clang++/libc++ with plain TLS (no gcc_s/dl/rt).
     const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(install_prefix)) .{ .cwd_relative = install_prefix } else b.path(install_prefix);
     m.addIncludePath(install.path(b, "include"));
     m.addIncludePath(b.path("src/backend/escargot"));
@@ -1086,13 +1087,17 @@ fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []con
     for (libs) |rel| {
         m.addObjectFile(install.path(b, rel));
     }
-    m.link_libcpp = false;
-    m.addObjectFile(.{ .cwd_relative = libstdcxx });
     m.linkSystemLibrary("pthread", .{});
-    m.linkSystemLibrary("dl", .{});
     m.linkSystemLibrary("m", .{});
-    m.linkSystemLibrary("rt", .{});
-    m.linkSystemLibrary("gcc_s", .{});
+    if (os == .macos or os == .ios) {
+        m.link_libcpp = true;
+    } else {
+        m.link_libcpp = false;
+        m.addObjectFile(.{ .cwd_relative = libstdcxx.? });
+        m.linkSystemLibrary("dl", .{});
+        m.linkSystemLibrary("rt", .{});
+        m.linkSystemLibrary("gcc_s", .{});
+    }
 }
 
 fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config) void {
@@ -1138,8 +1143,8 @@ fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector
     linkV8Libraries(b, m, v8_cfg);
 }
 
-fn addHermesSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: []const u8, icu_lib_dir: []const u8) void {
-    // Hermes/JSI C bridge as a shared lib (libhermes_bridge.so), not a .o into the Zig binary. HostFunction throw paths must unwind with GCC libstdc++/libgcc_s that hermesvm.so uses.
+fn addHermesSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: ?[]const u8, icu_lib_dir: []const u8, os: std.Target.Os.Tag) void {
+    // Hermes/JSI C bridge as a shared library, not a .o into the Zig binary. Linux: HostFunction throw paths must unwind with GCC libstdc++/libgcc_s that hermesvm.so uses. Darwin: match hermesvm.dylib with libc++.
     _ = libstdcxx;
     const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(install_prefix)) .{ .cwd_relative = install_prefix } else b.path(install_prefix);
     m.addIncludePath(b.path("src/backend/hermes"));
@@ -1154,11 +1159,16 @@ fn addHermesSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const
     m.linkSystemLibrary("icuuc", .{});
     m.linkSystemLibrary("icui18n", .{});
     m.linkSystemLibrary("icudata", .{});
-    m.link_libcpp = false;
     m.linkSystemLibrary("pthread", .{});
-    m.linkSystemLibrary("dl", .{});
     m.linkSystemLibrary("m", .{});
-    m.linkSystemLibrary("gcc_s", .{});
+    if (os == .macos or os == .ios) {
+        m.link_libcpp = true;
+        m.linkFramework("CoreFoundation", .{});
+    } else {
+        m.link_libcpp = false;
+        m.linkSystemLibrary("dl", .{});
+        m.linkSystemLibrary("gcc_s", .{});
+    }
 }
 
 fn addQuickJsNgSources(b: *std.Build, m: *std.Build.Module, gc_stress: bool, qjs_root: std.Build.LazyPath, asan: bool) void {

@@ -1,0 +1,18 @@
+diff --git a/include/hermes/Support/Conversions.h b/include/hermes/Support/Conversions.h
+index 3f94178..dd23a4d 100644
+--- a/include/hermes/Support/Conversions.h
++++ b/include/hermes/Support/Conversions.h
+@@ -147,6 +147,13 @@ inline OptValue<uint32_t> toArrayIndex(llvh::StringRef str) {
+ OptValue<uint32_t> doubleToArrayIndex(double d)
+     LLVM_NO_SANITIZE("float-cast-overflow");
+ inline OptValue<uint32_t> doubleToArrayIndex(double d) {
++  // Converting a negative double to uint32_t is undefined behavior. AArch64
++  // fcvtzu saturates it to 0, and newer Clang/LLVM may fold the
++  // (double)index == d round-trip check into trunc(d) == d, which holds for
++  // negative integers. The negative index is then accepted as index 0, so
++  // TypedArray[-1] reads element 0. Reject negative values (and NaN) first.
++  if (!(d >= 0.0))
++    return llvh::None;
+   uint32_t index = (uint32_t)d;
+   if (index == d && index != 0xFFFFFFFFu)
+     return index;

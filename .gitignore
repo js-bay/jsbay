@@ -32,6 +32,7 @@ zig-pkg/
 # Spike engine install / build trees (built locally; not committed)
 # Match both real dirs and local symlinks (no trailing slash).
 vendor/escargot-install
+vendor/escargot-build
 vendor/hermes-install
 vendor/hermes-build
 vendor/icu-prefix

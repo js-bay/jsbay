@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Rebuild vendor/hermes-install + libhermes_bridge.so from the pinned submodule.
-# Requires ICU prefix (see scripts/rebuild-icu-prefix.sh) and g++ (libstdc++ EH shared with hermesvm).
+# Rebuild vendor/hermes-install + libhermes_bridge shared library from the pinned submodule.
+# Requires ICU prefix (see scripts/rebuild-icu-prefix.sh). Linux uses g++/libstdc++; Darwin uses clang++/libc++.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${HERMES_SRC:-$ROOT/vendor/hermes}"
 BUILD="${HERMES_BUILD:-$ROOT/vendor/hermes-build}"
 PREFIX="${HERMES_PREFIX:-$ROOT/vendor/hermes-install}"
 ICU="${JSBAY_ICU_PREFIX:-$ROOT/vendor/icu-prefix}"
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 BUILD_OS="$(uname -s)"
 
 if [[ ! -f "$SRC/CMakeLists.txt" ]]; then
@@ -28,10 +28,13 @@ apply_hermes_patch() {
     echo "$name patch already applied"
   elif git -C "$SRC" apply --check "$patch_file" >/dev/null 2>&1; then
     git -C "$SRC" apply "$patch_file"
-  elif patch -d "$SRC" -p1 --reverse --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1 && ! patch -d "$SRC" -p1 --forward --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1; then
+  elif patch -d "$SRC" -p1 --forward --batch --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1; then
+    patch -d "$SRC" -p1 --forward --batch -f -i "$patch_file" < /dev/null
+  elif patch -d "$SRC" -p1 --reverse --batch --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1; then
     echo "$name patch already applied"
   else
-    patch -d "$SRC" -p1 --forward --batch -f -i "$patch_file" < /dev/null
+    echo "ERROR: $name patch does not apply" >&2
+    exit 1
   fi
 }
 
@@ -40,6 +43,7 @@ apply_hermes_patch "$ROOT/vendor/hermes-promise-tracker-checkpoint.patch" "Herme
 apply_hermes_patch "$ROOT/vendor/hermes-cdp-frame-url.patch" "Hermes frame URL"
 apply_hermes_patch "$ROOT/vendor/hermes-cdp-cancel-pending.patch" "Hermes pending-command cancellation"
 apply_hermes_patch "$ROOT/vendor/hermes-debugger-step-out.patch" "Hermes return breakpoint restoration"
+apply_hermes_patch "$ROOT/vendor/hermes-array-index-negative.patch" "Hermes negative array index"
 source "$ROOT/scripts/hermes-cmake-linker-flags.sh"
 CMAKE_EXE_LINKER_FLAGS="$(hermes_cmake_exe_linker_flags_for_build "$BUILD_OS" "$ICU/lib" "$BUILD/CMakeCache.txt" "${LDFLAGS:-}")"
 CMAKE_ARGS=(cmake -S "$SRC" -B "$BUILD" -G Ninja
@@ -59,28 +63,64 @@ ninja -C "$BUILD" install
 # Hermes installs the VM API but not JSI, while the bridge is compiled against both. Keep the prefix self-contained for the bridge and downstream linker.
 mkdir -p "$PREFIX/include/jsi" "$PREFIX/lib"
 cp -f "$SRC/API/jsi/jsi/"*.h "$PREFIX/include/jsi/"
-JSI_LIB="$(find "$BUILD" -name 'libjsi.so' -print -quit)"
+if [[ "$BUILD_OS" == Darwin ]]; then
+  JSI_LIB="$(find "$BUILD" \( -name 'libjsi.dylib' -o -name 'libjsi.so' \) -print -quit)"
+  BRIDGE_NAME="libhermes_bridge.dylib"
+  : "${CXX:=clang++}"
+  # Darwin CMake installs hermesvm as a framework; stage a flat dylib so Zig linkSystemLibrary("hermesvm") resolves.
+  HERMESVM_FW="$(find "$PREFIX" "$BUILD" -path '*/hermesvm.framework/*/hermesvm' -type f -print -quit)"
+  if [[ -z "$HERMESVM_FW" ]]; then
+    echo "ERROR: Hermes build did not produce hermesvm.framework" >&2
+    exit 1
+  fi
+  cp -f "$HERMESVM_FW" "$PREFIX/lib/libhermesvm.dylib"
+  install_name_tool -id '@rpath/libhermesvm.dylib' "$PREFIX/lib/libhermesvm.dylib"
+else
+  JSI_LIB="$(find "$BUILD" -name 'libjsi.so' -print -quit)"
+  BRIDGE_NAME="libhermes_bridge.so"
+  : "${CXX:=g++}"
+fi
 if [[ -z "$JSI_LIB" ]]; then
-  echo "ERROR: Hermes build did not produce libjsi.so" >&2
+  echo "ERROR: Hermes build did not produce libjsi shared library" >&2
   exit 1
 fi
 cp -f "$JSI_LIB" "$PREFIX/lib/"
+if [[ "$BUILD_OS" == Darwin ]]; then
+  install_name_tool -id '@rpath/libjsi.dylib' "$PREFIX/lib/libjsi.dylib"
+fi
 
-: "${CXX:=g++}"
 export JSBAY_ICU_LIB_DIR="${JSBAY_ICU_LIB_DIR:-$ICU/lib}"
-"$CXX" -DHERMES_ENABLE_DEBUGGER -shared -fPIC -std=c++17 -O0 -g \
-  -I "$ROOT/src/backend/hermes" -I "$PREFIX/include" \
-  -L "$PREFIX/lib" -L "$JSBAY_ICU_LIB_DIR" \
-  -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$JSBAY_ICU_LIB_DIR" \
-  -o "$PREFIX/lib/libhermes_bridge.so" \
-  "$ROOT/src/backend/hermes/hermes_bridge.cpp" "$ROOT/src/backend/hermes/hermes_esm.cpp" \
-  "$ROOT/src/backend/hermes/hermes_inspector.cpp" \
-  -lhermesvm -ljsi -lgcc_s
+BRIDGE_OUT="$PREFIX/lib/$BRIDGE_NAME"
+if [[ "$BUILD_OS" == Darwin ]]; then
+  "$CXX" -DHERMES_ENABLE_DEBUGGER -shared -fPIC -std=c++17 -O0 -g \
+    -I "$ROOT/src/backend/hermes" -I "$PREFIX/include" \
+    -L "$PREFIX/lib" -L "$JSBAY_ICU_LIB_DIR" \
+    -Wl,-rpath,@loader_path -Wl,-rpath,"$JSBAY_ICU_LIB_DIR" \
+    -o "$BRIDGE_OUT" \
+    "$ROOT/src/backend/hermes/hermes_bridge.cpp" "$ROOT/src/backend/hermes/hermes_esm.cpp" \
+    "$ROOT/src/backend/hermes/hermes_inspector.cpp" \
+    -lhermesvm -ljsi -lc++ -framework CoreFoundation
+  install_name_tool -id '@rpath/libhermes_bridge.dylib' "$BRIDGE_OUT"
+else
+  "$CXX" -DHERMES_ENABLE_DEBUGGER -shared -fPIC -std=c++17 -O0 -g \
+    -I "$ROOT/src/backend/hermes" -I "$PREFIX/include" \
+    -L "$PREFIX/lib" -L "$JSBAY_ICU_LIB_DIR" \
+    -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$JSBAY_ICU_LIB_DIR" \
+    -o "$BRIDGE_OUT" \
+    "$ROOT/src/backend/hermes/hermes_bridge.cpp" "$ROOT/src/backend/hermes/hermes_esm.cpp" \
+    "$ROOT/src/backend/hermes/hermes_inspector.cpp" \
+    -lhermesvm -ljsi -lgcc_s
+fi
 
 bash "$ROOT/scripts/native-prefix-stamp.sh" hermes write "$PREFIX"
 
-echo "Hermes install ready: $PREFIX (bridge: libhermes_bridge.so)"
-echo "Zig: export JSBAY_LIBSTDCXX=/path/to/libstdc++.a"
-echo "     export JSBAY_ICU_LIB_DIR=$JSBAY_ICU_LIB_DIR"
-echo "     zig build test-engine -Dbackend=hermes -Dlibstdcxx=\"\$JSBAY_LIBSTDCXX\" -Dicu-lib-dir=\"\$JSBAY_ICU_LIB_DIR\" -Dhermes-install=$PREFIX"
+echo "Hermes install ready: $PREFIX (bridge: $BRIDGE_NAME)"
+if [[ "$BUILD_OS" == Darwin ]]; then
+  echo "Zig: export JSBAY_ICU_LIB_DIR=$JSBAY_ICU_LIB_DIR"
+  echo "     zig build test-engine -Dbackend=hermes -Dicu-lib-dir=\"\$JSBAY_ICU_LIB_DIR\" -Dhermes-install=$PREFIX"
+else
+  echo "Zig: export JSBAY_LIBSTDCXX=/path/to/libstdc++.a"
+  echo "     export JSBAY_ICU_LIB_DIR=$JSBAY_ICU_LIB_DIR"
+  echo "     zig build test-engine -Dbackend=hermes -Dlibstdcxx=\"\$JSBAY_LIBSTDCXX\" -Dicu-lib-dir=\"\$JSBAY_ICU_LIB_DIR\" -Dhermes-install=$PREFIX"
+fi
 echo "Optional: -Dhermes-max-heap=N  or EngineConfig.max_heap_size / js_bay_engine_create2"

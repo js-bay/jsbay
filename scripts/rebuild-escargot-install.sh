@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# Rebuild vendor/escargot-install from the pinned submodule (THREADING + GNU2 TLS).
+# Rebuild vendor/escargot-install from the pinned submodule (THREADING + platform TLS).
 # Fresh clone: git submodule update --init --recursive vendor/escargot
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${ESCARGOT_SRC:-$ROOT/vendor/escargot}"
 BUILD="${ESCARGOT_BUILD:-$ROOT/vendor/escargot-build}"
 PREFIX="${ESCARGOT_PREFIX:-$ROOT/vendor/escargot-install}"
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+BUILD_OS="$(uname -s)"
 
 if [[ ! -f "$SRC/CMakeLists.txt" ]]; then
   echo "ERROR: Escargot sources missing at $SRC (init submodule vendor/escargot --recursive)" >&2
   exit 1
 fi
 
-for patch_file in "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-shared-gc.patch"; do
+for patch_file in "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-shared-gc.patch" "$ROOT/vendor/escargot-rapidjson-size_t.patch"; do
   if [[ -f "$patch_file" ]]; then
     if git -C "$SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
       echo "Escargot patch $(basename "$patch_file") already applied"
@@ -27,14 +28,30 @@ for patch_file in "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-
   fi
 done
 
+# Linux keeps pthread-key TLS + GNU2 local-exec for Zig/g++ linking. Darwin rejects both TLS hacks (Escargot CMake notes) and has no -mtls-dialect=gnu2; use plain TLS with clang++/libc++.
+CMAKE_TLS_ARGS=()
+if [[ "$BUILD_OS" == Darwin ]]; then
+  CMAKE_TLS_ARGS=(
+    -DESCARGOT_TLS_ACCESS_BY_PTHREAD_KEY=OFF
+    -DESCARGOT_TLS_ACCESS_BY_ADDRESS=OFF
+    -DESCARGOT_FORCE_TLS_DIALECT_GNU2=OFF
+  )
+  : "${CXX:=clang++}"
+else
+  CMAKE_TLS_ARGS=(
+    -DESCARGOT_TLS_ACCESS_BY_PTHREAD_KEY=ON
+    -DESCARGOT_TLS_ACCESS_BY_ADDRESS=OFF
+    -DESCARGOT_FORCE_TLS_DIALECT_GNU2=ON
+  )
+  : "${CXX:=g++}"
+fi
+
 mkdir -p "$BUILD" "$PREFIX/lib" "$PREFIX/include"
 cmake -S "$SRC" -B "$BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DESCARGOT_THREADING=ON \
-  -DESCARGOT_TLS_ACCESS_BY_PTHREAD_KEY=ON \
-  -DESCARGOT_TLS_ACCESS_BY_ADDRESS=OFF \
-  -DESCARGOT_FORCE_TLS_DIALECT_GNU2=ON \
+  "${CMAKE_TLS_ARGS[@]}" \
   -DESCARGOT_LIBICU_SUPPORT=OFF \
   -DESCARGOT_DEBUGGER=ON \
   -DESCARGOT_CODE_CACHE=OFF \
@@ -71,8 +88,7 @@ if [[ -d "$SRC/third_party/GCutil/include/gc" ]]; then
   cp -f "$SRC/third_party/GCutil/include/"*.h "$PREFIX/include/" 2>/dev/null || true
 fi
 
-# Bridge .o (static into Zig link). Needs g++ with local-exec TLS (GNU2).
-: "${CXX:=g++}"
+# Bridge .o (static into Zig link). Linux: g++ with local-exec TLS (GNU2). Darwin: clang++/libc++.
 "$CXX" -c -std=c++17 -O0 -g -fPIC -DESCARGOT_DEBUGGER \
   -I "$ROOT/src/backend/escargot" -I "$PREFIX/include" \
   -o "$PREFIX/lib/escargot_bridge.o" \
@@ -86,5 +102,9 @@ fi
 bash "$ROOT/scripts/native-prefix-stamp.sh" escargot write "$PREFIX"
 
 echo "Escargot install ready: $PREFIX"
-echo "Zig: export JSBAY_LIBSTDCXX=/path/to/libstdc++.a"
-echo "     zig build test-engine -Dbackend=escargot -Dlibstdcxx=\"\$JSBAY_LIBSTDCXX\" -Descargot-install=$PREFIX"
+if [[ "$BUILD_OS" == Darwin ]]; then
+  echo "Zig: zig build test-engine -Dbackend=escargot -Descargot-install=$PREFIX"
+else
+  echo "Zig: export JSBAY_LIBSTDCXX=/path/to/libstdc++.a"
+  echo "     zig build test-engine -Dbackend=escargot -Dlibstdcxx=\"\$JSBAY_LIBSTDCXX\" -Descargot-install=$PREFIX"
+fi
