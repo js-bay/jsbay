@@ -170,7 +170,7 @@ static void sleep_ms(unsigned ms) {
 }
 
 static int test_suspend_resume(void) {
-    const jsbay_engine_t id = 9201;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     SoftHost host;
     int fired = 0;
     jsbay_value_t fn = 0, val = 0, exc = 0;
@@ -237,7 +237,7 @@ static int test_suspend_resume(void) {
 }
 
 static int test_admission_obs(void) {
-    const jsbay_engine_t id = 9202;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     jsbay_admission_class_t cls = JSBAY_ADMISSION_BACKGROUND;
     jsbay_resource_global_usage_t global;
     jsbay_instance_snapshot_t snap;
@@ -254,7 +254,7 @@ static int test_admission_obs(void) {
     CHECK(jsbay_engine_set_admission_class(id, JSBAY_ADMISSION_BACKGROUND) == JSBAY_OK);
     CHECK(jsbay_engine_get_admission_class(id, &cls) == JSBAY_OK);
     CHECK(cls == JSBAY_ADMISSION_BACKGROUND);
-    CHECK(jsbay_resource_global_usage(&global));
+    CHECK(jsbay_resource_global_usage(&global) == JSBAY_OK);
     CHECK(global.fg_headroom_timers > 0 || global.max_timers < 4);
     CHECK(global.bg_effective_max_timers <= global.max_timers);
     CHECK(jsbay_engine_set_admission_class(id, JSBAY_ADMISSION_FOREGROUND) == JSBAY_OK);
@@ -301,7 +301,7 @@ static void sync_start(jsbay_engine_t instance_id, void *user_data, uint64_t req
 }
 
 static int test_bind_sync(void) {
-    const jsbay_engine_t id = 9203;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     struct SyncState st;
     jsbay_value_t fn = 0, val = 0, exc = 0;
     void *join_rc = NULL;
