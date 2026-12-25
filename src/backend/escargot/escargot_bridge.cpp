@@ -79,6 +79,10 @@ static void ensureGlobals() {
         g_bootstrap_thread_id = pthread_self();
         g_bootstrap_thread_recorded = true;
         if (!Globals::isInitialized()) {
+            // Globals::initialize allocates with GC operator new; BDWGC freelists are null until GC_init.
+            if (!GC_is_init_called()) {
+                GC_init();
+            }
             Globals::initialize(&g_platform);
         }
         GC_allow_register_threads();
@@ -287,16 +291,39 @@ public:
         auto found = context_->debug_codes.find(operations.weakCodeRef());
         const uint64_t tag = found == context_->debug_codes.end() ? 0 : found->second.tag;
         const std::string filename = found == context_->debug_codes.end() ? std::string() : found->second.filename;
-        DebuggerOperationsRef::DebuggerStackTraceDataVector stack;
-        operations.getStackTrace(stack);
         int line = 0;
         int column = 0;
         int depth = 0;
+#if defined(_WIN32)
+        // MinGW + BDWGC: DebuggerOperationsRef::getStackTrace followed by std::vector teardown trips STATUS_HEAP_CORRUPTION (c0000374) during RtlFreeHeap.
+        // Derive line from the registered first-breakpoint table (line, offset) when possible; keep depth at one active frame so owner-thread location callbacks still run.
+        if (found != context_->debug_codes.end()) {
+            const auto &locations = found->second.first_breakpoints;
+            for (const auto &location : locations) {
+                if (location.second == operations.offset()) {
+                    line = static_cast<int>(location.first);
+                    break;
+                }
+            }
+            if (line == 0) {
+                for (auto it = locations.rbegin(); it != locations.rend(); ++it) {
+                    if (it->second <= operations.offset()) {
+                        line = static_cast<int>(it->first);
+                        break;
+                    }
+                }
+            }
+        }
+        depth = 1;
+#else
+        DebuggerOperationsRef::DebuggerStackTraceDataVector stack;
+        operations.getStackTrace(stack);
         if (!stack.empty()) {
             line = static_cast<int>(stack.front().line);
             // Escargot records `depth` from the current frame outward; shared stepping counts active frames from the root, so use the stack cardinality for the current location instead.
             depth = static_cast<int>(stack.size());
         }
+#endif
         struct DebugOperationsScope {
             EscargotContextOpaque *context;
             DebuggerOperationsRef::BreakpointOperations *operations;

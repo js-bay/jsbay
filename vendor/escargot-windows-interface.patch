@@ -1,0 +1,18 @@
+diff --git a/src/Escargot.h b/src/Escargot.h
+--- a/src/Escargot.h
++++ b/src/Escargot.h
+@@ -813,4 +813,14 @@
+ #include "util/Variant.h"
+ #include "runtime/ThreadLocal.h"
+ 
++/* Windows headers define COM/GDI macros that collide with Escargot identifiers. */
++#if defined(OS_WINDOWS)
++#ifdef interface
++#undef interface
++#endif
++#ifdef GetObject
++#undef GetObject
++#endif
++#endif
++
+ #endif

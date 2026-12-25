@@ -1071,7 +1071,7 @@ fn addJsvmSources(b: *std.Build, m: *std.Build.Module) void {
 }
 
 fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: ?[]const u8, eval_fault_tests: bool, os: std.Target.Os.Tag) void {
-    // EscargotPublic C bridge + libescargot. Linux: g++/local-exec TLS — Zig's linkSystemLibrary("stdc++") is special-cased to libc++, so link libstdc++.a by path. Darwin: clang++/libc++ with plain TLS (no gcc_s/dl/rt).
+    // EscargotPublic C bridge + libescargot. Linux: g++/local-exec TLS — Zig's linkSystemLibrary("stdc++") is special-cased to libc++, so link libstdc++.a by path. Darwin: clang++/libc++ with plain TLS (no gcc_s/dl/rt). Windows MinGW links libstdc++.a, libgcc_s.a for emulated TLS, and ws2_32.
     const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(install_prefix)) .{ .cwd_relative = install_prefix } else b.path(install_prefix);
     m.addIncludePath(install.path(b, "include"));
     m.addIncludePath(b.path("src/backend/escargot"));
@@ -1094,10 +1094,29 @@ fn addEscargotSources(b: *std.Build, m: *std.Build.Module, install_prefix: []con
     } else {
         m.link_libcpp = false;
         m.addObjectFile(.{ .cwd_relative = libstdcxx.? });
-        m.linkSystemLibrary("dl", .{});
-        m.linkSystemLibrary("rt", .{});
         m.linkSystemLibrary("gcc_s", .{});
+        // Linux needs dl/rt; Windows MinGW/winpthreads does not provide those system libs.
+        if (os == .linux) {
+            m.linkSystemLibrary("dl", .{});
+            m.linkSystemLibrary("rt", .{});
+        } else if (os == .windows) {
+            // MinGW thread_local uses emulated TLS from libgcc_s; Zig's default -lgcc_s search path does not provide __emutls_get_address.
+            if (mingwLibgccSBesideLibstdcxx(b, libstdcxx.?)) |libgcc_s| {
+                m.addObjectFile(.{ .cwd_relative = libgcc_s });
+            } else {
+                std.process.fatal("-Dbackend=escargot on Windows needs libgcc_s.a beside -Dlibstdcxx (MinGW emulated TLS)", .{});
+            }
+            // Escargot debugger TCP uses Winsock (WSAPoll / send / recv).
+            m.linkSystemLibrary("ws2_32", .{});
+        }
     }
+}
+
+fn mingwLibgccSBesideLibstdcxx(b: *std.Build, libstdcxx: []const u8) ?[]const u8 {
+    const lib_dir = std.fs.path.dirname(libstdcxx) orelse return null;
+    const candidate = std.fs.path.join(b.allocator, &.{ lib_dir, "libgcc_s.a" }) catch return null;
+    std.Io.Dir.cwd().access(b.graph.io, candidate, .{}) catch return null;
+    return candidate;
 }
 
 fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config) void {
@@ -1144,15 +1163,16 @@ fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector
 }
 
 fn addHermesSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: ?[]const u8, icu_lib_dir: []const u8, os: std.Target.Os.Tag) void {
-    // Hermes/JSI C bridge as a shared library, not a .o into the Zig binary. Linux: HostFunction throw paths must unwind with GCC libstdc++/libgcc_s that hermesvm.so uses. Darwin: match hermesvm.dylib with libc++.
-    _ = libstdcxx;
+    // Hermes/JSI C bridge as a shared library, not a .o into the Zig binary. Linux: HostFunction throw paths must unwind with GCC libstdc++/libgcc_s that hermesvm.so uses. Darwin: match hermesvm.dylib with libc++. Windows MinGW uses the DLL and libgcc_s.a for emulated TLS.
     const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(install_prefix)) .{ .cwd_relative = install_prefix } else b.path(install_prefix);
     m.addIncludePath(b.path("src/backend/hermes"));
     m.addIncludePath(install.path(b, "include"));
     m.addLibraryPath(install.path(b, "lib"));
     m.addLibraryPath(.{ .cwd_relative = icu_lib_dir });
-    m.addRPath(install.path(b, "lib"));
-    m.addRPath(.{ .cwd_relative = icu_lib_dir });
+    if (os != .windows) {
+        m.addRPath(install.path(b, "lib"));
+        m.addRPath(.{ .cwd_relative = icu_lib_dir });
+    }
     m.linkSystemLibrary("hermes_bridge", .{});
     m.linkSystemLibrary("hermesvm", .{});
     m.linkSystemLibrary("jsi", .{});
@@ -1166,8 +1186,17 @@ fn addHermesSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const
         m.linkFramework("CoreFoundation", .{});
     } else {
         m.link_libcpp = false;
-        m.linkSystemLibrary("dl", .{});
         m.linkSystemLibrary("gcc_s", .{});
+        if (os == .linux) {
+            m.linkSystemLibrary("dl", .{});
+        } else if (os == .windows) {
+            // MinGW emulated TLS lives in libgcc_s.a beside -Dlibstdcxx; Zig's default -lgcc_s search path does not provide __emutls_get_address.
+            if (mingwLibgccSBesideLibstdcxx(b, libstdcxx.?)) |libgcc_s| {
+                m.addObjectFile(.{ .cwd_relative = libgcc_s });
+            } else {
+                std.process.fatal("-Dbackend=hermes on Windows needs libgcc_s.a beside -Dlibstdcxx (MinGW emulated TLS)", .{});
+            }
+        }
     }
 }
 

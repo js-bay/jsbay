@@ -21,11 +21,19 @@
 #include <functional>
 #include <fstream>
 #include <sstream>
+#include <errno.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#else
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <errno.h>
+#endif
 
 namespace jsi = facebook::jsi;
 using FbHermesRuntime = facebook::hermes::HermesRuntime;
@@ -3171,6 +3179,20 @@ static std::string findHermesc() {
         if (env[0]) return std::string(env);
     }
     // Relative to repo root (cwd for `zig build test`). Override with JSBAY_HERMESC.
+#ifdef _WIN32
+    const char *candidates[] = {
+        "vendor/hermes-install/bin/hermesc.exe",
+        "vendor/hermes-install/bin/hermesc",
+        nullptr,
+    };
+    for (int i = 0; candidates[i]; ++i) {
+        DWORD attrs = GetFileAttributesA(candidates[i]);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return candidates[i];
+        }
+    }
+    return "hermesc.exe";
+#else
     const char *candidates[] = {
         "vendor/hermes-install/bin/hermesc",
         nullptr,
@@ -3179,16 +3201,10 @@ static std::string findHermesc() {
         if (access(candidates[i], X_OK) == 0) return candidates[i];
     }
     return "hermesc";
+#endif
 }
 
-extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t src_len,
-                                                       const char *filename, size_t filename_len) {
-    HermesCompileResult out{nullptr, 0, nullptr};
-    if (!src) {
-        out.err = dupCString("null source");
-        return out;
-    }
-    // Prefer a temp path whose basename matches the caller's filename so -g1 debug info / stack traces carry "my-module.js" etc.
+static std::string hermesSanitizeBytecodeBasename(const char *filename, size_t filename_len) {
     std::string base = "script.js";
     if (filename && filename_len) {
         std::string f(filename, filename_len);
@@ -3207,6 +3223,150 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         }
         base = clean.empty() ? "script.js" : clean;
     }
+    return base;
+}
+
+#ifdef _WIN32
+static bool hermesMakeTempDir(std::string *out_dir) {
+    char temp_root[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, temp_root);
+    if (n == 0 || n >= MAX_PATH) return false;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        char dir[MAX_PATH];
+        UINT unique = GetTempFileNameA(temp_root, "hbc", 0, dir);
+        if (unique == 0) return false;
+        // GetTempFileName creates a file; replace it with a directory.
+        DeleteFileA(dir);
+        if (CreateDirectoryA(dir, nullptr)) {
+            *out_dir = dir;
+            return true;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    }
+    return false;
+}
+
+static int hermesRunHermescWindows(const std::string &hermesc, const std::string &out_arg,
+                                   const std::string &js_path, const std::string &err_path) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE err_file = CreateFileA(err_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (err_file == INVALID_HANDLE_VALUE) return -1;
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = err_file;
+    PROCESS_INFORMATION pi{};
+
+    // Quote paths so spaces in WinLibs / user temp dirs do not break CreateProcess parsing.
+    auto quote = [](const std::string &s) {
+        std::string q = "\"";
+        for (char ch : s) {
+            if (ch == '"') q += "\\\"";
+            else q.push_back(ch);
+        }
+        q.push_back('"');
+        return q;
+    };
+    std::string cmd = quote(hermesc) + " -O0 -g1 -emit-binary " + quote(out_arg) + " " + quote(js_path);
+    std::vector<char> cmdline(cmd.begin(), cmd.end());
+    cmdline.push_back('\0');
+
+    BOOL ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    CloseHandle(err_file);
+    if (!ok) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+#endif
+
+extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t src_len,
+                                                       const char *filename, size_t filename_len) {
+    HermesCompileResult out{nullptr, 0, nullptr};
+    if (!src) {
+        out.err = dupCString("null source");
+        return out;
+    }
+    // Prefer a temp path whose basename matches the caller's filename so -g1 debug info / stack traces carry "my-module.js" etc.
+    std::string base = hermesSanitizeBytecodeBasename(filename, filename_len);
+#ifdef _WIN32
+    std::string dir;
+    if (!hermesMakeTempDir(&dir)) {
+        out.err = dupCString("temp directory failed");
+        return out;
+    }
+    std::string js_path = dir + "\\" + base;
+    std::string hbc_path = dir + "\\out.hbc";
+    std::string err_path = dir + "\\hermesc.err";
+    auto cleanupDir = [&]() {
+        DeleteFileA(js_path.c_str());
+        DeleteFileA(hbc_path.c_str());
+        DeleteFileA(err_path.c_str());
+        RemoveDirectoryA(dir.c_str());
+    };
+
+    {
+        std::ofstream js(js_path, std::ios::binary | std::ios::trunc);
+        if (!js) {
+            cleanupDir();
+            out.err = dupCString("open js temp failed");
+            return out;
+        }
+        js.write(src, static_cast<std::streamsize>(src_len));
+        if (!js) {
+            cleanupDir();
+            out.err = dupCString("write source failed");
+            return out;
+        }
+    }
+
+    std::string hermesc = findHermesc();
+    // -g1 embeds location info (incl. source path basename) for stack traces. CreateProcess avoids shell metacharacter issues.
+    std::string out_arg = std::string("-out=") + hbc_path;
+    int rc = hermesRunHermescWindows(hermesc, out_arg, js_path, err_path);
+    if (rc != 0) {
+        std::string err = "hermesc failed";
+        std::ifstream ef(err_path);
+        if (ef) {
+            std::ostringstream ss;
+            ss << ef.rdbuf();
+            std::string body = ss.str();
+            if (!body.empty()) err = body;
+        }
+        cleanupDir();
+        out.err = dupCString(err);
+        return out;
+    }
+    std::ifstream hbc(hbc_path, std::ios::binary);
+    if (!hbc) {
+        cleanupDir();
+        out.err = dupCString("failed to read hermesc output");
+        return out;
+    }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(hbc)), std::istreambuf_iterator<char>());
+    cleanupDir();
+    if (bytes.empty()) {
+        out.err = dupCString("empty hermesc output");
+        return out;
+    }
+    out.bytes = static_cast<uint8_t *>(std::malloc(bytes.size()));
+    if (!out.bytes) {
+        out.err = dupCString("oom");
+        return out;
+    }
+    std::memcpy(out.bytes, bytes.data(), bytes.size());
+    out.len = bytes.size();
+    return out;
+#else
     // Private mode-0700 directory avoids shared-/tmp TOCTOU on hermesc -out= (no pre-unlinked public name).
     char dir_tmpl[] = "/tmp/jsbay-hbc-XXXXXX";
     if (!mkdtemp(dir_tmpl)) {
@@ -3323,6 +3483,7 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     std::memcpy(out.bytes, bytes.data(), bytes.size());
     out.len = bytes.size();
     return out;
+#endif
 }
 
 extern "C" void hermes_compile_result_free(HermesCompileResult r) {

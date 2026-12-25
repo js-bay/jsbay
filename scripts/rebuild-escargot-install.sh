@@ -8,13 +8,27 @@ BUILD="${ESCARGOT_BUILD:-$ROOT/vendor/escargot-build}"
 PREFIX="${ESCARGOT_PREFIX:-$ROOT/vendor/escargot-install}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 BUILD_OS="$(uname -s)"
+IS_WINDOWS=0
+case "$BUILD_OS" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
 
 if [[ ! -f "$SRC/CMakeLists.txt" ]]; then
   echo "ERROR: Escargot sources missing at $SRC (init submodule vendor/escargot --recursive)" >&2
   exit 1
 fi
 
-for patch_file in "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-shared-gc.patch" "$ROOT/vendor/escargot-rapidjson-size_t.patch"; do
+for patch_file in \
+  "$ROOT/vendor/escargot-debugger.patch" \
+  "$ROOT/vendor/escargot-shared-gc.patch" \
+  "$ROOT/vendor/escargot-rapidjson-size_t.patch" \
+  "$ROOT/vendor/escargot-windows-interface.patch" \
+  "$ROOT/vendor/escargot-windows-debugger-tcp.patch" \
+  "$ROOT/vendor/escargot-windows-dateobject-ll.patch" \
+  "$ROOT/vendor/escargot-windows-tzname.patch" \
+  "$ROOT/vendor/escargot-windows-winnt-stack.patch" \
+  "$ROOT/vendor/escargot-windows-gcutil-winalloc.patch"
+do
   if [[ -f "$patch_file" ]]; then
     if git -C "$SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
       echo "Escargot patch $(basename "$patch_file") already applied"
@@ -29,7 +43,10 @@ for patch_file in "$ROOT/vendor/escargot-debugger.patch" "$ROOT/vendor/escargot-
 done
 
 # Linux keeps pthread-key TLS + GNU2 local-exec for Zig/g++ linking. Darwin rejects both TLS hacks (Escargot CMake notes) and has no -mtls-dialect=gnu2; use plain TLS with clang++/libc++.
+# Windows MinGW also rejects GNU2 and glibc pthread-key TLS offsets.
 CMAKE_TLS_ARGS=()
+CMAKE_PLATFORM_ARGS=()
+ESCARGOT_SHELL=ON
 if [[ "$BUILD_OS" == Darwin ]]; then
   CMAKE_TLS_ARGS=(
     -DESCARGOT_TLS_ACCESS_BY_PTHREAD_KEY=OFF
@@ -37,6 +54,20 @@ if [[ "$BUILD_OS" == Darwin ]]; then
     -DESCARGOT_FORCE_TLS_DIALECT_GNU2=OFF
   )
   : "${CXX:=clang++}"
+elif [[ "$IS_WINDOWS" -eq 1 ]]; then
+  CMAKE_TLS_ARGS=(
+    -DESCARGOT_TLS_ACCESS_BY_PTHREAD_KEY=OFF
+    -DESCARGOT_TLS_ACCESS_BY_ADDRESS=OFF
+    -DESCARGOT_FORCE_TLS_DIALECT_GNU2=OFF
+  )
+  : "${CC:=gcc}"
+  : "${CXX:=g++}"
+  CMAKE_PLATFORM_ARGS=(
+    -DCMAKE_C_COMPILER="$CC"
+    -DCMAKE_CXX_COMPILER="$CXX"
+    -DCMAKE_CXX_FLAGS="-fext-numeric-literals -fpermissive -D_WIN32_WINNT=0x0602"
+  )
+  ESCARGOT_SHELL=OFF
 else
   CMAKE_TLS_ARGS=(
     -DESCARGOT_TLS_ACCESS_BY_PTHREAD_KEY=ON
@@ -55,7 +86,8 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja \
   -DESCARGOT_LIBICU_SUPPORT=OFF \
   -DESCARGOT_DEBUGGER=ON \
   -DESCARGOT_CODE_CACHE=OFF \
-  -DESCARGOT_ENABLE_SHELL=ON
+  -DESCARGOT_ENABLE_SHELL="$ESCARGOT_SHELL" \
+  "${CMAKE_PLATFORM_ARGS[@]}"
 ninja -C "$BUILD" -j"$JOBS"
 
 # Install headers + static libs into prefix (layout expected by build.zig addEscargotSources).
@@ -88,13 +120,17 @@ if [[ -d "$SRC/third_party/GCutil/include/gc" ]]; then
   cp -f "$SRC/third_party/GCutil/include/"*.h "$PREFIX/include/" 2>/dev/null || true
 fi
 
-# Bridge .o (static into Zig link). Linux: g++ with local-exec TLS (GNU2). Darwin: clang++/libc++.
-"$CXX" -c -std=c++17 -O0 -g -fPIC -DESCARGOT_DEBUGGER \
+# Bridge .o (static into Zig link). Linux: g++ with local-exec TLS (GNU2). Darwin: clang++/libc++. Windows: MinGW g++.
+BRIDGE_CXX_FLAGS=(-c -std=c++17 -O0 -g)
+if [[ "$IS_WINDOWS" -eq 0 ]]; then
+  BRIDGE_CXX_FLAGS+=(-fPIC)
+fi
+"$CXX" "${BRIDGE_CXX_FLAGS[@]}" -DESCARGOT_DEBUGGER \
   -I "$ROOT/src/backend/escargot" -I "$PREFIX/include" \
   -o "$PREFIX/lib/escargot_bridge.o" \
   "$ROOT/src/backend/escargot/escargot_bridge.cpp"
 
-"$CXX" -c -std=c++17 -O0 -g -fPIC -DESCARGOT_DEBUGGER -DJSBAY_TESTING \
+"$CXX" "${BRIDGE_CXX_FLAGS[@]}" -DESCARGOT_DEBUGGER -DJSBAY_TESTING \
   -I "$ROOT/src/backend/escargot" -I "$PREFIX/include" \
   -o "$PREFIX/lib/escargot_bridge_testing.o" \
   "$ROOT/src/backend/escargot/escargot_bridge.cpp"
