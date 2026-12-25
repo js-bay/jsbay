@@ -44,6 +44,20 @@ const RawSocket = struct {
         (socket.Socket{ .handle = s.handle }).shutdownBoth();
     }
 
+    // Drain any already-buffered unread bytes on a non-blocking socket before
+    // closing so Windows TCP sends a clean FIN rather than an abortive RST
+    // that can discard a close frame still queued on the peer.
+    fn drainReadable(s: RawSocket) void {
+        var scratch: [1024]u8 = undefined;
+        var budget: usize = 64 * 1024;
+        while (budget > 0) {
+            const chunk = @min(scratch.len, budget);
+            const n = s.read(scratch[0..chunk]) catch break;
+            if (n == 0) break;
+            budget -= n;
+        }
+    }
+
     fn writeAll(s: RawSocket, bytes: []const u8, shutdown: ?*const std.atomic.Value(bool)) !void {
         const deadline = FrameDeadline.init(http_timeout_ms, http_timeout_ms);
         try s.writeUntil(bytes, deadline, null, shutdown);
@@ -1129,6 +1143,7 @@ fn readLoop(sess: *Session) !bool {
         }
         switch (wire_parse.parseClientFrameHeader(hdr_buf[0..hdr_len], t.max_message_bytes)) {
             .close => |code| {
+                sess.stream.drainReadable();
                 sess.enqueueClose(@backingInt(code));
                 return true;
             },
@@ -1139,6 +1154,7 @@ fn readLoop(sess: *Session) !bool {
         const frame = switch (wire_parse.parseClientFrameHeader(hdr_buf[0 .. hdr_len + 4], t.max_message_bytes)) {
             .ok => |f| f,
             .close => |code| {
+                sess.stream.drainReadable();
                 sess.enqueueClose(@backingInt(code));
                 return true;
             },

@@ -29,7 +29,7 @@ for patch_file in \
   "$ROOT/vendor/escargot-windows-winnt-stack.patch" \
   "$ROOT/vendor/escargot-windows-gcutil-winalloc.patch" \
   "$ROOT/vendor/escargot-number-tag-shift-check.patch" \
-  "$ROOT/vendor/escargot-promise-catch-reload.patch"
+  "$ROOT/vendor/escargot-windows-stack-pointer-seh.patch"
 do
   if [[ -f "$patch_file" ]]; then
     if git -C "$SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
