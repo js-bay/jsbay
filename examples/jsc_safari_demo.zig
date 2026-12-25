@@ -28,7 +28,7 @@ extern fn jsbay_apple_run_loop_stop(loop: *AppleRunLoop) void;
 
 var apple_run_loop: ?*AppleRunLoop = null;
 
-fn logHandler(_: i32, level: types.LogLevel, msg: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+fn logHandler(_: u64, level: types.LogLevel, msg: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     const tag = switch (level) {
         .debug => "log",
         .info => "info",

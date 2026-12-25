@@ -4,7 +4,7 @@
 
 Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dbackend=jsvm` (OpenHarmony targets), or `-Dbackend=v8` (local V8 prefix). All backends support engine lifecycle, ordinary evaluation, values, host objects, timers, references, finalizers, explicit GC, and the common C ABI.
 
-`jsbay_library_capabilities` describes the library's primary backend. When a multi-backend artifact creates an instance with `jsbay_engine_create`, call `jsbay_engine_capabilities` for that instance; primary-only APIs such as bytecode operations and inspectors are not reported for secondary instances. Multi-engine `-Dbackends=` builds combine `quickjs_ng`, `quickjs`, and `jsc`; `jsvm`, `v8`, `escargot`, and `hermes` are single-backend builds (`-Dbackend=`).
+`jsbay_library_capabilities` describes the linked backend (`-Dbackend=`). Call `jsbay_engine_capabilities` for a live instance when per-instance options such as `JSBAY_EXECUTION_COOPERATIVE` can narrow reported flags (for example, clearing `JSBAY_CAP_INTERRUPT_DEADLINE`).
 
 | Capability | JSC | QuickJS | QuickJS-NG | JSVM | V8 |
 | --- | --- | --- | --- | --- | --- |
@@ -13,7 +13,7 @@ Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dback
 | Interrupt and execution deadline | Platform-dependent integration | Yes | Yes | No mid-script interrupt | Yes |
 | ES modules with `ModuleLoader` | Private bridge on supported Apple platforms | Resolve and load callbacks | Resolve and load callbacks | No | Resolve and load callbacks |
 | CommonJS bytecode and persistent bytecode cache | Source fallback only | Yes | Yes | Source fallback only | Yes (`CachedData`) |
-| CDP source debugging | No | No | Partial support | No | Native V8 Inspector |
+| CDP source debugging | No | Native location hooks (when inspector enabled) | Native location hooks (when inspector enabled) | No | Native V8 Inspector |
 | CDP Runtime and Performance | Partial | Partial | Partial | Runtime + Performance | Native Runtime + Profiler; shared Performance |
 | Safari Web Inspector | JSC only | No | No | No | No |
 
@@ -87,7 +87,7 @@ The C and SDK contract, including ownership and status semantics, is in [api-con
 
 These backends are **not** production-default. Hard rules:
 
-- **Escargot engine_thread × host**: Context is **thread-affine**. `hostInstall` is refused while the engine thread is running; `threadStart` is refused if hosts are already installed. The refuse path is the supported constraint, not a temporary Skip.
-- **`jsbay_engine_request_interrupt`**: returns **false** on Escargot/Hermes (no mid-script user interrupt). Hermes stop/destroy still cancels via lifecycle interrupt.
+- **Escargot host context affinity**: Escargot `Context` is **thread-affine** and must be used on its owner thread.
+- **`jsbay_engine_request_interrupt`**: neither Escargot nor Hermes aborts a running script mid-way via user `request_interrupt` (`JSBAY_CAP_INTERRUPT_DEADLINE` is unset). However, when a typed error observer is registered (and on Hermes when the instance is not cooperative), `jsbay_engine_request_interrupt` accepts and latches the request (returning `JSBAY_OK` / `true` in Zig) to stop pending job drains and asynchronous error delivery; without an error observer it returns `JSBAY_UNSUPPORTED` (`false` in Zig). Hermes stop/destroy still cancels a running script via its lifecycle interrupt.
 - **`jsbay_engine_set_memory_limit`**: always **false** on spike. Hermes create-time heap: `jsbay_engine_create` / Zig `EngineConfig.max_heap_size` / `-Dhermes-max-heap`.
 - Rebuild prefixes: `scripts/rebuild-icu-prefix.sh`, `scripts/rebuild-hermes-install.sh`, `scripts/rebuild-escargot-install.sh`. See [capability.md](capability.md).
