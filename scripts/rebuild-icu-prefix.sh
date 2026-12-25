@@ -23,36 +23,21 @@ fi
 mkdir -p "$BUILD"
 cd "$BUILD"
 "$SRC_DIR/source/configure" --prefix="$PREFIX" --disable-samples --disable-tests
-make -j"$(nproc 2>/dev/null || echo 4)"
+make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 make install
 
-# ICU on Darwin records bare install names such as libicuuc.73.dylib.
-# dyld then does not search LC_RPATH, so a Hermes test binary linked with
-# -rpath vendor/icu-prefix/lib aborts unless DYLD_LIBRARY_PATH is set.
-# Rewrite those names to @rpath/... after install. Linux is unchanged.
+# Darwin ICU installs dylibs with bare install names (libicuuc.73.dylib). Zig/Hermes add an LC_RPATH to this prefix, so rewrite ids and cross-deps to @rpath/… so dyld resolves them without DYLD_LIBRARY_PATH.
 if [[ "$(uname -s)" == Darwin ]]; then
-  resolve_path() {
-    if command -v realpath >/dev/null 2>&1; then
-      realpath "$1"
-    else
-      python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
-    fi
-  }
   shopt -s nullglob
-  icu_libs=()
-  for lib in "$PREFIX/lib"/libicu*.dylib; do
+  for lib in "$PREFIX/lib"/libicu*.*.dylib; do
     [[ -L "$lib" ]] && continue
-    [[ -f "$lib" ]] || continue
-    icu_libs+=("$lib")
-  done
-  for lib in "${icu_libs[@]}"; do
     base="$(basename "$lib")"
     preferred=""
-    lib_real="$(resolve_path "$lib")"
     for link in "$PREFIX/lib"/libicu*.dylib; do
       [[ -L "$link" ]] || continue
-      [[ "$(resolve_path "$link")" == "$lib_real" ]] || continue
+      [[ "$(realpath "$link")" == "$(realpath "$lib")" ]] || continue
       link_base="$(basename "$link")"
+      # Prefer the major-version soname (libicuuc.73.dylib) that the linker records.
       dots="${link_base//[^.]}"
       if [[ ${#dots} -eq 2 ]]; then
         preferred="$link_base"
@@ -62,13 +47,15 @@ if [[ "$(uname -s)" == Darwin ]]; then
     [[ -n "$preferred" ]] || preferred="$base"
     install_name_tool -id "@rpath/$preferred" "$lib"
   done
-  for lib in "${icu_libs[@]}"; do
+  for lib in "$PREFIX/lib"/libicu*.*.dylib; do
+    [[ -L "$lib" ]] && continue
     while IFS= read -r dep; do
       case "$dep" in
-        @rpath/*|/*) continue ;;
-        libicu*) install_name_tool -change "$dep" "@rpath/$dep" "$lib" ;;
+        libicu*.dylib)
+          install_name_tool -change "$dep" "@rpath/$dep" "$lib"
+          ;;
       esac
-    done < <(otool -L "$lib" | awk 'NR>1 { print $1 }')
+    done < <(otool -L "$lib" | awk 'NR>1 {print $1}')
   done
 fi
 
