@@ -31,16 +31,21 @@ for patch_file in \
   "$ROOT/vendor/escargot-number-tag-shift-check.patch" \
   "$ROOT/vendor/escargot-windows-stack-pointer-seh.patch"
 do
-  if [[ -f "$patch_file" ]]; then
-    if git -C "$SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
-      echo "Escargot patch $(basename "$patch_file") already applied"
-    elif git -C "$SRC" apply --check "$patch_file" >/dev/null 2>&1; then
-      git -C "$SRC" apply "$patch_file"
-    elif patch -d "$SRC" -p1 --reverse --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1; then
-      echo "Escargot patch $(basename "$patch_file") already applied"
-    else
-      patch -d "$SRC" -p1 --forward --batch -f -i "$patch_file" < /dev/null
-    fi
+  if [[ ! -f "$patch_file" ]]; then
+    echo "ERROR: missing Escargot patch $patch_file" >&2
+    exit 1
+  fi
+  if git -C "$SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
+    echo "Escargot patch $(basename "$patch_file") already applied"
+  elif git -C "$SRC" apply --check "$patch_file" >/dev/null 2>&1; then
+    git -C "$SRC" apply "$patch_file"
+  elif patch -d "$SRC" -p1 --forward --batch --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1; then
+    patch -d "$SRC" -p1 --forward --batch -f -i "$patch_file" < /dev/null
+  elif patch -d "$SRC" -p1 --reverse --batch --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1; then
+    echo "Escargot patch $(basename "$patch_file") already applied"
+  else
+    echo "ERROR: Escargot patch $(basename "$patch_file") does not apply" >&2
+    exit 1
   fi
 done
 

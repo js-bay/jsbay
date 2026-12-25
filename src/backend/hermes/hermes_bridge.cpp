@@ -3335,24 +3335,29 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     int rc = hermesRunHermescWindows(hermesc, out_arg, js_path, err_path);
     if (rc != 0) {
         std::string err = "hermesc failed";
-        std::ifstream ef(err_path);
-        if (ef) {
-            std::ostringstream ss;
-            ss << ef.rdbuf();
-            std::string body = ss.str();
-            if (!body.empty()) err = body;
+        {
+            std::ifstream ef(err_path);
+            if (ef) {
+                std::ostringstream ss;
+                ss << ef.rdbuf();
+                std::string body = ss.str();
+                if (!body.empty()) err = body;
+            }
         }
         cleanupDir();
         out.err = dupCString(err);
         return out;
     }
-    std::ifstream hbc(hbc_path, std::ios::binary);
-    if (!hbc) {
-        cleanupDir();
-        out.err = dupCString("failed to read hermesc output");
-        return out;
+    std::vector<uint8_t> bytes;
+    {
+        std::ifstream hbc(hbc_path, std::ios::binary);
+        if (!hbc) {
+            cleanupDir();
+            out.err = dupCString("failed to read hermesc output");
+            return out;
+        }
+        bytes.assign((std::istreambuf_iterator<char>(hbc)), std::istreambuf_iterator<char>());
     }
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(hbc)), std::istreambuf_iterator<char>());
     cleanupDir();
     if (bytes.empty()) {
         out.err = dupCString("empty hermesc output");

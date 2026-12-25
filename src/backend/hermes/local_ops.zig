@@ -46,6 +46,7 @@ fn release(ctx: ?*Context, m: Materialized) void {
 fn encodeOwned(ctx: ?*Context, v: Value, status: u8) LocalValueC {
     var out = LocalValueC{ .status = status };
     if (value_mod.isUndefined(ctx, v)) {
+        value_mod.freeValue(ctx, v);
         out.kind = 1;
         return out;
     }
@@ -138,6 +139,7 @@ pub fn setIndexLocal(ctx: ?*Context, obj: LocalValueC, index: u32, val: LocalVal
 }
 
 pub fn callLocal(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*]const LocalValueC, argc: usize) LocalValueC {
+    if (argc > 0 and args == null) return failed();
     const t = materialize(ctx, this_val);
     defer release(ctx, t);
     var stack: [8]Materialized = undefined;
@@ -163,6 +165,7 @@ pub fn callLocal(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*
 }
 
 pub fn constructLocal(ctx: ?*Context, ctor: Value, args: ?[*]const LocalValueC, argc: usize) LocalValueC {
+    if (argc > 0 and args == null) return failed();
     var stack: [8]Materialized = undefined;
     var heap: ?[]Materialized = null;
     defer if (heap) |h| std.heap.smp_allocator.free(h);
