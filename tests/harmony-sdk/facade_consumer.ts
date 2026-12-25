@@ -584,6 +584,19 @@ async function checkAutomaticLoop(): Promise<void> {
   } finally {
     recovering.close();
   }
+  const syncEngine = Engine.createSynchronous();
+  try {
+    const snap = syncEngine.snapshot();
+    expect(snap !== null && snap.loopMode === 0, 'synchronous facade engine does not attach event loop');
+    const answer = syncEngine.evaluate('40 + 2', 'facade-sync.js');
+    try {
+      expect(answer.toNumber() === 42, 'synchronous facade engine evaluates synchronously');
+    } finally {
+      answer.close();
+    }
+  } finally {
+    syncEngine.close();
+  }
   console.log('harmony facade automatic loop: PASS');
 }
 

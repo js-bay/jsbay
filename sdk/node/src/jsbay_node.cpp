@@ -915,20 +915,23 @@ static void resolveCloseWaiters(Engine *engine) {
         engine->close_waiters.clear();
         return;
     }
+    if (engine->close_waiters.empty())
+        return;
     napi_handle_scope scope = nullptr;
-    napi_callback_scope callback_scope = nullptr;
-    napi_value resource = nullptr;
-    if (!engine->async_context || !engine->async_resource ||
-        napi_open_handle_scope(engine->env, &scope) != napi_ok) {
+    if (napi_open_handle_scope(engine->env, &scope) != napi_ok) {
         engine->close_waiters.clear();
         return;
     }
-    if (napi_get_reference_value(engine->env, engine->async_resource, &resource) != napi_ok ||
-        napi_open_callback_scope(engine->env, resource, engine->async_context, &callback_scope) !=
-            napi_ok) {
-        napi_close_handle_scope(engine->env, scope);
-        engine->close_waiters.clear();
-        return;
+    napi_callback_scope callback_scope = nullptr;
+    if (engine->async_context && engine->async_resource) {
+        napi_value resource = nullptr;
+        if (napi_get_reference_value(engine->env, engine->async_resource, &resource) != napi_ok ||
+            napi_open_callback_scope(engine->env, resource, engine->async_context,
+                                     &callback_scope) != napi_ok) {
+            napi_close_handle_scope(engine->env, scope);
+            engine->close_waiters.clear();
+            return;
+        }
     }
     if (engine->close_loop_referenced && engine->loop && engine->loop->async_ready &&
         !uv_is_closing(reinterpret_cast<uv_handle_t *>(&engine->loop->async)))
@@ -937,7 +940,8 @@ static void resolveCloseWaiters(Engine *engine) {
     for (auto deferred : engine->close_waiters)
         napi_resolve_deferred(engine->env, deferred, undefined(engine->env));
     engine->close_waiters.clear();
-    napi_close_callback_scope(engine->env, callback_scope);
+    if (callback_scope)
+        napi_close_callback_scope(engine->env, callback_scope);
     napi_close_handle_scope(engine->env, scope);
 }
 static void completeCloseWaiters(Engine *engine) {
@@ -3400,6 +3404,9 @@ static napi_value engineMethodBoundary(napi_env env, napi_callback_info info) no
         }
         return throwStatus(env, status);
     }
+    if (engine->destroy_pending && !engine->destroyed && engine->active_operations == 0 &&
+        !engine->loop)
+        finishClose(engine);
     return invocation.result;
 }
 
@@ -3548,6 +3555,8 @@ static napi_value createEngine(napi_env env, jsbay_log_handler_t log_handler, vo
                 if (engine->loop &&
                     !uv_is_closing(reinterpret_cast<uv_handle_t *>(&engine->loop->async)))
                     (void)uv_async_send(&engine->loop->async);
+                else if (!engine->destroyed)
+                    finishClose(engine);
                 else
                     maybeDeleteEngine(engine);
             },

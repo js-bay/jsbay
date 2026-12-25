@@ -606,6 +606,16 @@ try {
   native.close(turnEngine)
   expectStatus(() => escapedScope.global(), Status.INSTANCE_NOT_FOUND, 'escaped TurnScope after close reports InstanceNotFound')
 
+  const syncEngine = native.createSynchronous()
+  try {
+    const syncId = native.engineId(syncEngine)
+    const snap = native.snapshotEngine(syncId)
+    expect(snap !== null && snap.loopMode === 0, 'synchronous engine starts with idle loopMode')
+    evaluated(syncEngine, '40 + 2', 'sync.js', value => expect(native.toNumber(value) === 42, 'synchronous evaluate'))
+  } finally {
+    native.close(syncEngine)
+  }
+
   const stale = native.newNumber(engine, 9)
   native.close(engine)
   expectStatus(() => native.toNumber(stale), Status.STALE_VALUE, 'destroy invalidates existing Value')

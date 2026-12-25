@@ -105,7 +105,7 @@ Integrators should treat a Zig SKIP/`WARN` on arm64e-only SDKs as documented beh
 
 ## Isolation and observability
 
-Prefer `Engine.createOnBackground` (or your own dedicated thread + run loop) so JavaScript never owns the main/UI thread. `getMemoryUsage()`, `runGc()`, and `setEventHandler` are owner-thread reporting hooks. Same-process native faults still terminate the process; see `docs/host-isolation.md`.
+Prefer `DedicatedEngineThread()` / `DedicatedEngineThread.start()` (or your own dedicated thread + run loop) so JavaScript never owns the main/UI thread. `getMemoryUsage()`, `runGc()`, and `setEventHandler` are owner-thread reporting hooks. Same-process native faults still terminate the process; see `docs/host-isolation.md`.
 
 ## UTF-8 script sources
 

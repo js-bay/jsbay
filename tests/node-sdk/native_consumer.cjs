@@ -161,7 +161,22 @@ async function main() {
     assert.throws(() => syncEngine.evaluate('throw new TypeError("sync boom")'), /sync boom/)
     assert.equal(await syncEngine.evaluateAsync('Promise.resolve(99)'), 99)
   } finally {
-    syncEngine.close()
+    await syncEngine.closeAsync()
+  }
+  assert.ok(!addon.Engine.listEngines().includes(syncEngine.id), 'synchronous closeAsync destroys native engine')
+  if (typeof global.gc === 'function') {
+    const createUnclosedSync = () => {
+      const unclosed = addon.Engine.create({ mode: 'synchronous' })
+      assert.equal(unclosed.evaluate('1 + 1'), 2)
+      assert.ok(addon.Engine.listEngines().includes(unclosed.id), 'synchronous engine is live before GC')
+      return unclosed.id
+    }
+    const leakedId = createUnclosedSync()
+    for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leakedId); attempt++) {
+      global.gc()
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.ok(!addon.Engine.listEngines().includes(leakedId), 'unclosed synchronous engine is destroyed on GC')
   }
   console.log('node SDK consumer passed')
 }

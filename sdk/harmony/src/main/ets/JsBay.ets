@@ -506,20 +506,24 @@ export type QueueCallback = (outcome: QueueOutcome) => void;
 export class Engine {
   private raw: NativeEngine;
   readonly id: bigint;
+  private readonly synchronous: boolean;
   private closed: boolean = false;
   private loopTimer: number | undefined = undefined;
-  private constructor(raw: NativeEngine) {
+  private constructor(raw: NativeEngine, synchronous: boolean = false) {
     this.raw = raw;
     this.id = native.engineId(raw);
-    try {
-      this.attachLoop();
-    } catch (cause) {
-      native.close(raw);
-      this.closed = true;
-      if (cause instanceof Error) {
-        throw cause;
+    this.synchronous = synchronous;
+    if (!synchronous) {
+      try {
+        this.attachLoop();
+      } catch (cause) {
+        native.close(raw);
+        this.closed = true;
+        if (cause instanceof Error) {
+          throw cause;
+        }
+        throw new Error(String(cause));
       }
-      throw new Error(String(cause));
     }
   }
   private attachLoop(): void {
@@ -564,7 +568,7 @@ export class Engine {
   }
   /** Constructs a lightweight synchronous Engine without scheduling dispatcher overhead. */
   static createSynchronous(): Engine {
-    return invoke(() => new Engine(native.createSynchronous()));
+    return invoke(() => new Engine(native.createSynchronous(), true));
   }
   static globalResourceUsage(): ResourceGlobalUsage {
     return invoke(() => native.globalResourceUsage() as ResourceGlobalUsage);
@@ -710,7 +714,7 @@ export class Engine {
       native.runLoop(this.live());
     });
     this.clearLoopTimer();
-    if (!this.closed) {
+    if (!this.closed && !this.synchronous) {
       this.attachLoop();
     }
   }

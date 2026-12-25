@@ -42,6 +42,7 @@ export declare class Value {
   toUtf8(): ArrayBuffer;
   string(): string;
   toJson(): ArrayBuffer;
+  jsonString(): string;
   copyBuffer(): ArrayBuffer;
   cacheHit(): boolean;
   get(key: string): Value;
@@ -87,6 +88,10 @@ export declare interface TurnScope {
   call1(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot): TurnSlot;
   call2(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot, arg1: TurnSlot): TurnSlot;
   call(fn: TurnSlot, thisSlot?: TurnSlot, ...args: TurnSlot[]): TurnSlot;
+  callWithDefaultThis(fn: TurnSlot, ...args: TurnSlot[]): TurnSlot;
+  recordCallNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: PropertyKey[], values: Float64Array | number[], sloppyThis?: boolean): number;
+  recordCallManyNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: PropertyKey[], values: Float64Array | number[], runCount: number, f64Stride: number, sloppyThis?: boolean): number;
+  callManyNumber(fn: TurnSlot, thisSlot: TurnSlot, args: Float64Array | number[], argcPerCall: number, sloppyThis?: boolean): number;
   callKey(object: TurnSlot, key: PropertyKey, ...args: TurnSlot[]): TurnSlot;
   evaluate(source: string, filename?: string): TurnSlot;
   toNumber(slot: TurnSlot): number;
@@ -208,15 +213,6 @@ export declare interface EngineCapabilities {
 }
 export declare interface QueueOutcome { status: number; error: string; }
 export type QueueCallback = (outcome: QueueOutcome) => void;
-
-export declare enum EngineEventKind {
-  Log = 0,
-  ExecutionInterrupted = 1,
-  MemoryLimit = 2,
-  LoopFailed = 3,
-}
-
-export type EventHandler = (kind: EngineEventKind, engine: bigint, status: number, detail: bigint, message: string | null) => void;
 
 export declare class Engine {
   private constructor();
