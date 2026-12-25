@@ -308,17 +308,18 @@ test "spike_host_abi: stale killSlot generation cannot retire reused slot" {
             return 0;
         }
     };
-    const b1 = try std.heap.c_allocator.create(Binding);
-    b1.* = .{ .instance_id = 9001, .name = try std.heap.c_allocator.dupeZ(u8, "f1"), .func = Dummy.call, .user_data = null, .alive = true };
+    const alloc = std.heap.c_allocator;
+    const b1 = try alloc.create(Binding);
+    b1.* = .{ .instance_id = 9001, .name = try alloc.dupeZ(u8, "f1"), .func = Dummy.call, .user_data = null, .alive = true };
     mutex.lock();
     const slot_idx = slots.items.len;
-    try slots.append(std.heap.c_allocator, .{ .binding = b1, .generation = 1, .next_free = null });
+    try slots.append(alloc, .{ .binding = b1, .generation = 1, .next_free = null });
     mutex.unlock();
 
     releaseInstance(9001);
 
-    const b2 = try std.heap.c_allocator.create(Binding);
-    b2.* = .{ .instance_id = 9002, .name = try std.heap.c_allocator.dupeZ(u8, "f2"), .func = Dummy.call, .user_data = null, .alive = true };
+    const b2 = try alloc.create(Binding);
+    b2.* = .{ .instance_id = 9002, .name = try alloc.dupeZ(u8, "f2"), .func = Dummy.call, .user_data = null, .alive = true };
     mutex.lock();
     const reused_slot = free_head.?;
     free_head = slots.items[reused_slot].next_free;
