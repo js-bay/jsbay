@@ -72,6 +72,10 @@ pub fn setStringProp(
     value: []const u8,
 ) void {
     const js_str = c.JS_NewStringLen(ctx, value.ptr, value.len);
+    if (c_api.jsIsException(js_str)) {
+        c.JS_FreeValue(ctx, c.JS_GetException(ctx));
+        return;
+    }
     _ = c.JS_SetPropertyStr(ctx, obj, name, js_str);
 }
 
@@ -82,7 +86,12 @@ pub fn setIntProp(
     name: [*:0]const u8,
     value: i64,
 ) void {
-    _ = c.JS_SetPropertyStr(ctx, obj, name, c.JS_NewInt64(ctx, value));
+    const js_num = c.JS_NewInt64(ctx, value);
+    if (c_api.jsIsException(js_num)) {
+        c.JS_FreeValue(ctx, c.JS_GetException(ctx));
+        return;
+    }
+    _ = c.JS_SetPropertyStr(ctx, obj, name, js_num);
 }
 
 /// Retrieve the `HandleData` from a NativeHandle JS value.

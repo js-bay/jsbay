@@ -133,15 +133,16 @@ static napi_value throwTurnGuestException(Engine *engine, jsbay_scope_t scope, j
     return nullptr;
 }
 
+static constexpr uint32_t TURN_KEY_TOKEN_LIMIT = (1U << 25);
+
 static inline uint32_t allocTurnKeyToken() {
     static std::atomic<uint32_t> next_token{1};
-    uint32_t token = next_token.fetch_add(1, std::memory_order_relaxed) & 0x01FFFFFFU;
-    if (token == 0) {
-        token = next_token.fetch_add(1, std::memory_order_relaxed) & 0x01FFFFFFU;
-        if (token == 0)
-            token = 1;
+    uint32_t cur = next_token.load(std::memory_order_relaxed);
+    while (cur < TURN_KEY_TOKEN_LIMIT) {
+        if (next_token.compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed))
+            return cur;
     }
-    return token;
+    return 0;
 }
 
 static inline jsbay_status_t packTurnSlot(Engine *engine, jsbay_local_t local, int64_t *out_slot) {
@@ -1424,8 +1425,14 @@ static napi_value createKey(napi_env env, napi_callback_info info) {
         (void)jsbay_key_release(key);
         return throwStatus(env, JSBAY_OUT_OF_MEMORY);
     }
-    if (engine->turn_key_token == 0)
-        engine->turn_key_token = allocTurnKeyToken();
+    if (engine->turn_key_token == 0) {
+        const uint32_t token = allocTurnKeyToken();
+        if (token == 0) {
+            (void)jsbay_key_release(key);
+            return throwStatus(env, JSBAY_OUT_OF_MEMORY);
+        }
+        engine->turn_key_token = token;
+    }
     engine->turn_keys.push_back(key);
     const uint64_t packed =
         (static_cast<uint64_t>(engine->turn_key_token) << 28) | static_cast<uint64_t>(idx);

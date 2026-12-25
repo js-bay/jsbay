@@ -4,6 +4,7 @@ const value_mod = @import("../value/root.zig");
 const sso_module = @This();
 
 pub fn copyValidatedSso(val: value_mod.HyperValue, buffer: *[6]u8) ?[]const u8 {
+    if (!val.isSso()) return null;
     if (val.ssoLength() > 6) return null;
     const copied = val.copySso(buffer);
     const slice = buffer[0..copied];
@@ -28,7 +29,7 @@ pub fn Operations(comptime codes: StatusCodes) type {
             len_ptr.* = 0;
             const buf = out_buf orelse return API_INVALID_ARGUMENT;
             const val = value_mod.HyperValue{ .raw = value };
-            if (!val.isSso()) return API_INVALID_ARGUMENT;
+            if (!val.hasSsoTag()) return API_INVALID_ARGUMENT;
             var sso_buf: [6]u8 = undefined;
             const slice = sso_module.copyValidatedSso(val, &sso_buf) orelse return API_STALE_VALUE;
             @memcpy(buf[0..slice.len], slice);

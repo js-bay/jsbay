@@ -49,6 +49,7 @@ pub fn Operations(comptime Utf16: type, comptime Utf16Buffer: type, comptime ops
             return switch (utf16_backend.newStringUtf16(op.ctx, units)) {
                 .ok => |val| ops.apiStore(id, val, out_value),
                 .exception => |exception| blk: {
+                    // `utf16_backend.newStringUtf16` currently only returns `.ok`/`.out_of_memory`, and `newString` has no `out_exception` slot.
                     ActiveEngine.freeValue(op.ctx, exception);
                     break :blk API_OUT_OF_MEMORY;
                 },

@@ -206,7 +206,7 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
         .engine_generation = eng_gen,
         .owner_thread_id = owner_tid,
     }) orelse return false;
-    if (maybe_inst) |inst| inst.value_shard = shard;
+    if (maybe_inst) |inst| @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);
     return true;
 }
 
@@ -219,7 +219,7 @@ fn destroySlotPayload(ctx_opt: ?ActiveEngine.Context, sv: SlotValue, tag: bool) 
 /// Drop all public API state for an instance before its backend context dies. Never allocates heap memory during teardown.
 pub fn dropInstance(instance_id: i32) void {
     const detached = Dir.detachShard(instance_id, null);
-    if (instance_map.getInstance(instance_id)) |inst| inst.value_shard = null;
+    if (instance_map.getInstance(instance_id)) |inst| @atomicStore(?*anyopaque, &inst.value_shard, null, .release);
     const ptrs = instance_map.getPtrs(instance_id);
     Dir.retireDetachedShard(detached, if (detached) |s| s.route_id else null, if (ptrs) |p| p.ctx else null, destroySlotPayload);
 }
@@ -249,12 +249,37 @@ pub inline fn shardForInstance(instance_id: i32) ?*ValueShard {
     return Dir.shardForKey(instance_id);
 }
 
-fn materializeSlotValue(ctx: ActiveEngine.Context, val: SlotValue) ActiveEngine.Value {
+pub inline fn shardForInst(inst: *const instance_map.EngineInstance) ?*ValueShard {
+    return shardFromOpaque(@atomicLoad(?*anyopaque, &inst.value_shard, .acquire));
+}
+
+pub fn validateCreatedValue(ctx: ActiveEngine.Context, val: ActiveEngine.Value) ?ActiveEngine.Value {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (ActiveEngine.jsIsException(val)) {
+            const exc = backend.ActiveEngineModule.qjs.JS_GetException(ctx);
+            ActiveEngine.freeValue(ctx, exc);
+            return null;
+        }
+        return val;
+    }
+    if (val == null) return null;
+    return val;
+}
+
+pub fn validateDuplicatedValue(ctx: ActiveEngine.Context, original: ActiveEngine.Value, duped: ActiveEngine.Value) ?ActiveEngine.Value {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        return validateCreatedValue(ctx, duped);
+    }
+    if (duped == null and original != null) return null;
+    return duped;
+}
+
+fn materializeSlotValue(ctx: ActiveEngine.Context, val: SlotValue) ?ActiveEngine.Value {
     return switch (val) {
         .undefined => ActiveEngine.undefinedValue(),
         .null_value => ActiveEngine.nullValue(),
-        .boolean => |b| ActiveEngine.newBoolVal(ctx, b),
-        .number => |n| ActiveEngine.newFloat64Val(ctx, n),
+        .boolean => |b| validateCreatedValue(ctx, ActiveEngine.newBoolVal(ctx, b)),
+        .number => |n| validateCreatedValue(ctx, ActiveEngine.newFloat64Val(ctx, n)),
         .backend => |v| v,
     };
 }
@@ -264,7 +289,7 @@ pub fn getLiveValue(shard: *ValueShard, ctx: ActiveEngine.Context, handle: u64) 
     const d = Codec.decode(handle) orelse return null;
     const found = shard.lookupLive(d.ref) orelse return null;
     return switch (found.value) {
-        .backend => |v| ActiveEngine.dupValue(ctx, v),
+        .backend => |v| validateDuplicatedValue(ctx, v, ActiveEngine.dupValue(ctx, v)),
         else => |sv| materializeSlotValue(ctx, sv),
     };
 }
@@ -351,7 +376,7 @@ pub inline fn pinInShard(shard: *ValueShard, ctx: ActiveEngine.Context, handle: 
             .inner = null,
             .page_id = d.page_id,
             .offset = found.offset,
-            .value = materializeSlotValue(ctx, sv),
+            .value = materializeSlotValue(ctx, sv) orelse return null,
             .has_slot = false,
             .owns_materialized = true,
         },
@@ -449,9 +474,10 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
             const sv = page.payloads[ref.offset];
             if (sv != .backend) break :blk null;
             const ctx = known_ctx orelse (instance_map.getPtrs(shard.key) orelse break :blk null).ctx;
+            const dup = validateDuplicatedValue(ctx, sv.backend, ActiveEngine.dupValue(ctx, sv.backend)) orelse break :blk null;
             break :blk .{
                 .instance_id = shard.key,
-                .value = ActiveEngine.dupValue(ctx, sv.backend),
+                .value = dup,
                 .borrowed = false,
                 .reserved = false,
             };
@@ -468,9 +494,9 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
                     };
                 },
                 else => |sv| {
+                    defer shard.finishReclaim(ref.page_id, ref.offset);
                     const ctx = known_ctx orelse (instance_map.getPtrs(shard.key) orelse break :blk null).ctx;
-                    const materialized = materializeSlotValue(ctx, sv);
-                    shard.finishReclaim(ref.page_id, ref.offset);
+                    const materialized = materializeSlotValue(ctx, sv) orelse break :blk null;
                     break :blk .{
                         .instance_id = shard.key,
                         .value = materialized,
@@ -497,13 +523,23 @@ fn synthesizePrimitive(instance_id: i32, val: HyperValue) ?Entry {
     if (val.isUndefined()) return .{ .instance_id = instance_id, .value = ActiveEngine.undefinedValue() };
     if (val.isNull()) return .{ .instance_id = instance_id, .value = ActiveEngine.nullValue() };
     const ptrs = instance_map.getPtrs(instance_id) orelse return null;
-    if (val.isBool()) return .{ .instance_id = instance_id, .value = ActiveEngine.newBoolVal(ptrs.ctx, val.asBool()) };
-    if (val.isInt32()) return .{ .instance_id = instance_id, .value = ActiveEngine.newInt32Val(ptrs.ctx, val.asInt32()) };
-    if (val.isDouble()) return .{ .instance_id = instance_id, .value = ActiveEngine.newFloat64Val(ptrs.ctx, val.asFloat()) };
+    if (val.isBool()) {
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newBoolVal(ptrs.ctx, val.asBool())) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
+    }
+    if (val.isInt32()) {
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newInt32Val(ptrs.ctx, val.asInt32())) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
+    }
+    if (val.isDouble()) {
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newFloat64Val(ptrs.ctx, val.asFloat())) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
+    }
     if (val.isSso()) {
         var sso_buf: [6]u8 = undefined;
         const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return null;
-        return .{ .instance_id = instance_id, .value = ActiveEngine.newStringVal(ptrs.ctx, slice) };
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newStringVal(ptrs.ctx, slice)) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
     }
     return null;
 }
@@ -539,18 +575,25 @@ pub fn freeTaken(entry: Entry) void {
     if (instance_map.getPtrs(entry.instance_id)) |ptrs| ActiveEngine.freeValue(ptrs.ctx, entry.value);
 }
 
+pub const RetainRefResult = union(enum) {
+    ok: u64,
+    stale,
+    out_of_memory,
+};
+
 /// Duplicate a backend value from a pre-decoded SlotRef within an already-admitted shard.
-pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) ?u64 {
-    const found = shard.lookupLive(ref) orelse return null;
+pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) RetainRefResult {
+    const found = shard.lookupLive(ref) orelse return .stale;
     return switch (found.value) {
         .backend => |v| blk: {
-            const duplicate = ActiveEngine.dupValue(ctx, v);
-            break :blk putOwnedOnShard(shard, duplicate) orelse {
+            const duplicate = validateDuplicatedValue(ctx, v, ActiveEngine.dupValue(ctx, v)) orelse return .out_of_memory;
+            const handle = putOwnedOnShard(shard, duplicate) orelse {
                 ActiveEngine.freeValue(ctx, duplicate);
-                return null;
+                return .out_of_memory;
             };
+            break :blk .{ .ok = handle };
         },
-        else => |sv| putScalarOnShard(shard, sv),
+        else => |sv| if (putScalarOnShard(shard, sv)) |h| .{ .ok = h } else .out_of_memory,
     };
 }
 
@@ -559,7 +602,10 @@ pub fn retainInShard(shard: *ValueShard, ctx: ActiveEngine.Context, value: u64) 
     const val = HyperValue{ .raw = value };
     if (val.isPrimitive()) return value;
     const d = Codec.decode(value) orelse return null;
-    return retainRefInShard(shard, ctx, d.ref);
+    return switch (retainRefInShard(shard, ctx, d.ref)) {
+        .ok => |h| h,
+        .stale, .out_of_memory => null,
+    };
 }
 
 /// Duplicate a backend value and store the duplicate as a new handle.
@@ -573,7 +619,7 @@ pub fn retain(value: u64) ?u64 {
     const sv = found.page.payloads[found.offset];
     if (sv != .backend) return putScalarOnShard(found.shard, sv);
     const ctx = (instance_map.getPtrs(found.meta.instance_id) orelse return null).ctx;
-    const duplicate = ActiveEngine.dupValue(ctx, sv.backend);
+    const duplicate = validateDuplicatedValue(ctx, sv.backend, ActiveEngine.dupValue(ctx, sv.backend)) orelse return null;
     return putOwnedOnShard(found.shard, duplicate) orelse {
         ActiveEngine.freeValue(ctx, duplicate);
         return null;

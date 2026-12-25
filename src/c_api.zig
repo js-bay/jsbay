@@ -196,7 +196,9 @@ pub export fn jsbay_engine_create_ex(
         if (!backend.isPacked(requested)) return API_UNSUPPORTED;
         if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "log_handler") + @sizeOf(?types.LogHandler)) log_handler = options.log_handler;
         if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "log_user_data") + @sizeOf(?*anyopaque)) log_user_data = options.log_user_data;
-        if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "max_heap_size") + @sizeOf(u64)) max_heap_size = @intCast(options.max_heap_size);
+        if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "max_heap_size") + @sizeOf(u64)) {
+            max_heap_size = std.math.cast(usize, options.max_heap_size) orelse return API_INVALID_ARGUMENT;
+        }
         if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "execution_policy") + @sizeOf(c_int)) {
             exec_policy = switch (options.execution_policy) {
                 0 => .interruptible,
@@ -243,7 +245,6 @@ pub export fn jsbay_engine_create_with_options(
     options_arg: ?*const EngineCreateOptionsC,
 ) bool {
     const options = options_arg orelse return false;
-    if (options.struct_size < @sizeOf(u32)) return false;
     if (options.struct_size < 8) return false;
 
     const raw_backend: c_int = @backingInt(options.backend);
@@ -263,7 +264,7 @@ pub export fn jsbay_engine_create_with_options(
     const id: i32 = @intCast(instance_id);
     var config = cApiEngineConfig(log_handler, log_user_data, resource_limits.Limits{});
     if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "max_heap_size") + @sizeOf(u64)) {
-        config.max_heap_size = @intCast(options.max_heap_size);
+        config.max_heap_size = std.math.cast(usize, options.max_heap_size) orelse return false;
     }
     if (options.struct_size >= @offsetOf(EngineCreateOptionsC, "execution_policy") + @sizeOf(c_int)) {
         config.execution_policy = switch (options.execution_policy) {
@@ -1544,10 +1545,6 @@ const beginValueOp = value_operation.beginValueOp;
 
 const PinnedValue = value_operation.PinnedValue;
 
-const pinValue = value_operation.pinValue;
-
-const duplicateForConsume = value_operation.duplicateForConsume;
-
 const apiStore = value_operation.apiStore;
 
 const apiStoreOp = value_operation.apiStoreOp;
@@ -1594,8 +1591,14 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
     };
     defer op.deinit();
     if (op.shard) |shard| {
-        out_value.* = api_value.retainRefInShard(shard, op.ctx, h.ref) orelse return API_OUT_OF_MEMORY;
-        return API_OK;
+        return switch (api_value.retainRefInShard(shard, op.ctx, h.ref)) {
+            .ok => |retained| blk: {
+                out_value.* = retained;
+                break :blk API_OK;
+            },
+            .stale => API_STALE_VALUE,
+            .out_of_memory => API_OUT_OF_MEMORY,
+        };
     }
     out_value.* = api_value.retain(value) orelse return API_OUT_OF_MEMORY;
     return API_OK;
@@ -1607,10 +1610,6 @@ pub export fn jsbay_value_release(value: u64) c_int {
     if (val.isPrimitive()) return API_OK;
     _ = api_value.ensureInitialized(std.heap.c_allocator);
     if (!val.isHandle()) {
-        if (host_string_values.take(value)) |entry| {
-            std.heap.c_allocator.free(entry.bytes);
-            return API_OK;
-        }
         if (packed_api_value.isPackedHandle(value)) {
             const instance_id = packed_api_value.instanceFor(value) orelse return API_STALE_VALUE;
             if (!api_value.isOwner(instance_id)) return API_WRONG_THREAD;
@@ -1646,73 +1645,6 @@ pub const BytesDeallocatorFn = ?*const fn (user_data: ?*anyopaque, bytes: ?*anyo
 fn noEmbeddedNul(bytes: []const u8) bool {
     return std.mem.indexOfScalar(u8, bytes, 0) == null;
 }
-
-/// Host-owned UTF-8 result storage; packed-alt evaluation publishes typed packed_api_value handles.
-const host_string_values = struct {
-    var mutex: @import("zev").Mutex = .{};
-    var map = std.AutoHashMap(u64, Entry).init(std.heap.c_allocator);
-    var next: u64 = 1;
-    var active_count = std.atomic.Value(usize).init(0);
-
-    const Entry = struct {
-        instance_id: i32,
-        bytes: []u8,
-    };
-
-    fn put(instance_id: i32, text_bytes: []const u8) ?u64 {
-        const owned = std.heap.c_allocator.dupe(u8, text_bytes) catch return null;
-        mutex.lock();
-        defer mutex.unlock();
-        if (next == 0 or next > std.math.maxInt(i64)) {
-            std.heap.c_allocator.free(owned);
-            return null;
-        }
-        const handle = next;
-        next += 1;
-        map.put(handle, .{ .instance_id = instance_id, .bytes = owned }) catch {
-            std.heap.c_allocator.free(owned);
-            return null;
-        };
-        _ = active_count.fetchAdd(1, .release);
-        return handle;
-    }
-
-    fn take(handle: u64) ?Entry {
-        if (active_count.load(.acquire) == 0) return null;
-        mutex.lock();
-        defer mutex.unlock();
-        const kv = map.fetchRemove(handle) orelse return null;
-        _ = active_count.fetchSub(1, .release);
-        return kv.value;
-    }
-
-    fn get(handle: u64) ?Entry {
-        if (active_count.load(.acquire) == 0) return null;
-        mutex.lock();
-        defer mutex.unlock();
-        return map.get(handle);
-    }
-
-    fn dropInstance(instance_id: i32) void {
-        if (active_count.load(.acquire) == 0) return;
-        mutex.lock();
-        defer mutex.unlock();
-        var to_free = std.ArrayList(u64).empty;
-        defer to_free.deinit(std.heap.c_allocator);
-        var it = map.iterator();
-        while (it.next()) |item| {
-            if (item.value_ptr.instance_id == instance_id) {
-                to_free.append(std.heap.c_allocator, item.key_ptr.*) catch {};
-            }
-        }
-        for (to_free.items) |h| {
-            if (map.fetchRemove(h)) |kv| {
-                _ = active_count.fetchSub(1, .release);
-                std.heap.c_allocator.free(kv.value.bytes);
-            }
-        }
-    }
-};
 
 const packedHandlesOf = value_operation.packedHandlesOf;
 
@@ -1765,14 +1697,7 @@ const packedPublishBool = value_operation.packedPublishBool;
 
 const packedPublishBytes = value_operation.packedPublishBytes;
 
-const packedDupBytes = value_operation.packedDupBytes;
-
 const packedInstanceReady = value_operation.packedInstanceReady;
-
-fn isPackedOperand(handle: u64) bool {
-    const val = value_mod.HyperValue{ .raw = handle };
-    return packed_api_value.isPackedHandle(handle) or val.isSso();
-}
 
 threadlocal var evaluate_lookup_test_hook: ?*const fn (i32) void = null;
 
@@ -1846,6 +1771,7 @@ pub export fn jsbay_engine_evaluate(instance_id_raw: c_int, source_arg: Utf8, fi
         if (opts.out_cache_hit) |hit| hit.* = false;
         cache_dir = checkedUtf8(opts.cache_dir) orelse return API_INVALID_ARGUMENT;
         cache_version = checkedUtf8(opts.cache_version) orelse return API_INVALID_ARGUMENT;
+        if (!std.unicode.utf8ValidateSlice(cache_dir) or !std.unicode.utf8ValidateSlice(cache_version)) return API_INVALID_ARGUMENT;
         if (!noEmbeddedNul(cache_dir) or !noEmbeddedNul(cache_version)) return API_INVALID_ARGUMENT;
         if ((cache_dir.len == 0) != (cache_version.len == 0)) return API_INVALID_ARGUMENT;
     }
@@ -2480,7 +2406,7 @@ pub export fn jsbay_key_release(key: u64) c_int {
     };
     defer op.deinit();
     const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
-    const table = property_keys.tableFromOpaque(inst.property_keys) orelse return API_STALE_VALUE;
+    const table = property_keys.tableForInst(inst) orelse return API_STALE_VALUE;
     return if (property_keys.releaseInTable(table, op.ctx, key)) API_OK else API_STALE_VALUE;
 }
 
@@ -2745,7 +2671,11 @@ fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) 
             }
         }.f;
         const val = buffers.qjsNewArrayBufferFromBytes(op.ctx, payload.ptr, payload.len, freer, null);
-        if (ActiveEngine.jsIsException(val)) return API_OUT_OF_MEMORY;
+        if (ActiveEngine.jsIsException(val)) {
+            const exc = backend.ActiveEngineModule.qjs.JS_GetException(op.ctx);
+            ActiveEngine.freeValue(op.ctx, exc);
+            return API_OUT_OF_MEMORY;
+        }
         return apiStore(instance_id, val, out_value);
     }
 
@@ -3010,9 +2940,18 @@ pub export fn jsbay_engine_compile_bytecode(
         discardTypedBytecodeResult(op.ctx, result);
         return API_INSTANCE_NOT_FOUND;
     }
-    if (result.out_of_memory) return API_OUT_OF_MEMORY;
-    if (result.unsupported) return API_UNSUPPORTED;
-    if (result.invalid_argument) return API_INVALID_ARGUMENT;
+    if (result.out_of_memory) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_OUT_OF_MEMORY;
+    }
+    if (result.unsupported) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_UNSUPPORTED;
+    }
+    if (result.invalid_argument) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_INVALID_ARGUMENT;
+    }
     if (result.exception) |exception| {
         const stored = apiStore(id, exception, out_exception);
         return if (stored == API_OK) API_EXCEPTION else stored;
@@ -3043,9 +2982,18 @@ pub export fn jsbay_engine_run_bytecode(
         discardTypedBytecodeResult(op.ctx, result);
         return API_INSTANCE_NOT_FOUND;
     }
-    if (result.out_of_memory) return API_OUT_OF_MEMORY;
-    if (result.unsupported) return API_UNSUPPORTED;
-    if (result.invalid_argument) return API_INVALID_ARGUMENT;
+    if (result.out_of_memory) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_OUT_OF_MEMORY;
+    }
+    if (result.unsupported) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_UNSUPPORTED;
+    }
+    if (result.invalid_argument) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_INVALID_ARGUMENT;
+    }
     if (result.exception) |exception| {
         const stored = apiStore(id, exception, out_exception);
         return if (stored == API_OK) API_EXCEPTION else stored;

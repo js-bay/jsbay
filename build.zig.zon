@@ -11,8 +11,8 @@
         .bytecode_cache = .{ .path = "libs/bytecode_cache" },
         .commonjs = .{ .path = "libs/commonjs" },
         .hyper_value = .{
-            .url = "git+https://github.com/js-bay/hyper_value.git#v0.2.0",
-            .hash = "hyper_value-0.2.0-WlF4N_h6AwBh8klTLq8y4ChhqhWcDr0Y5jXmV_yi5fVd",
+            .url = "git+https://github.com/js-bay/hyper_value.git#v0.3.0",
+            .hash = "hyper_value-0.3.0-WlF4N16GAwBSt6zyGUR1kBQAxnRaoUvqgg-Q48aq0xiO",
         },
         .simd_utf = .{ .path = "libs/simd_utf" },
         .debug_gate = .{ .path = "libs/debug_gate" },

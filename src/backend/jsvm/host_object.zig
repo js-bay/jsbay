@@ -168,7 +168,8 @@ fn nativeKeys(ctx: ?*c_api.Context, _: value_mod.Value, _: ?[*]const value_mod.V
     var list: []const []const u8 = &.{};
     if (box.names_fn) |f| f(box.instance_id, box.user_data, &list);
 
-    const arr = value_mod.newArray(c, @intCast(list.len)) orelse return null;
+    const arr_len = std.math.cast(u32, list.len) orelse return null;
+    const arr = value_mod.newArray(c, arr_len) orelse return null;
     for (list, 0..) |name, i| {
         const s = value_mod.newStringVal(c, name) orelse {
             value_mod.freeValue(c, arr);

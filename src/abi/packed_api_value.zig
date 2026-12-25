@@ -8,7 +8,6 @@ const std = @import("std");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const dispatch = @import("../backend_dispatch.zig");
-const instance_map = @import("../runtime/instance_map.zig");
 const hyper_value = @import("js_value.zig");
 
 pub const handle_tag: u64 = hyper_value.TAG_HEAP_OBJ;
@@ -56,9 +55,8 @@ pub fn putOwned(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, val
     if (value_bytes.len == 0 or value_bytes.len > dispatch.value_storage_size) return null;
     mutex.lock();
     defer mutex.unlock();
-    if (next_handle == 0 or next_handle > std.math.maxInt(i64)) return null;
+    if (next_handle == 0 or next_handle > hyper_value.PAYLOAD_MASK) return null;
     const handle = encode(next_handle);
-    next_handle += 1;
     var entry: Entry = .{
         .instance_id = instance_id,
         .tag = tag,
@@ -67,6 +65,7 @@ pub fn putOwned(instance_id: i32, tag: backend.BackendType, ctx_addr: usize, val
     };
     @memcpy(entry.storage[0..value_bytes.len], value_bytes);
     values.put(handle, entry) catch return null;
+    next_handle += 1;
     return handle;
 }
 

@@ -245,7 +245,7 @@ fn ensureRouteLocked(id: i32, generation: u64) ?u16 {
         const g = slot.gate.load(.acquire);
         const idle_stale = (g & (REFS_MASK | BIT_FAST_READY | BIT_THREAD_ACTIVE | BIT_EXCLUSIVE)) == 0 and slot.exclusive_depth == 0;
         if (slot.generation == 0 or idle_stale) {
-            const next_epoch = (g + EPOCH_UNIT) & EPOCH_MASK;
+            const next_epoch = (g +% EPOCH_UNIT) & EPOCH_MASK;
             slot.instance_id = id;
             slot.inst = null;
             slot.state = null;
@@ -262,7 +262,7 @@ fn ensureRouteLocked(id: i32, generation: u64) ?u16 {
     const route_id = acquireRouteIdLocked() orelse return null;
     const slot = &slots[route_id];
     const cur = slot.gate.load(.acquire);
-    const next_epoch = (cur + EPOCH_UNIT) & EPOCH_MASK;
+    const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
     slot.instance_id = id;
     slot.inst = null;
     slot.state = null;
@@ -382,7 +382,7 @@ pub fn noteFastReady(
     slot.owner_tid = owner_tid;
     slot.restore_fast_on_leave = false;
 
-    const next_epoch = (cur + EPOCH_UNIT) & EPOCH_MASK;
+    const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
     slot.gate.store(next_epoch | BIT_FAST_READY, .release);
 }
 
@@ -491,7 +491,7 @@ pub fn waitAndClearOnDestroy(id: i32, generation: u64) void {
     slot.exclusive_depth = 0;
     slot.restore_fast_on_leave = false;
     const cur = slot.gate.load(.acquire);
-    const next_epoch = (cur + EPOCH_UNIT) & EPOCH_MASK;
+    const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
     slot.gate.store(next_epoch, .release);
     releaseRouteIdLocked(id, route_id);
 }
@@ -507,7 +507,7 @@ pub fn enterThreadActiveWait(id: i32, generation: u64) void {
     if (slot.generation != generation) {
         if ((slot.gate.load(.acquire) & REFS_MASK) != 0) return;
         const cur = slot.gate.load(.acquire);
-        const next_epoch = (cur + EPOCH_UNIT) & EPOCH_MASK;
+        const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
         slot.instance_id = id;
         slot.inst = null;
         slot.state = null;
@@ -562,7 +562,7 @@ pub fn enterExclusiveWait(id: i32, generation: u64, same_thread_allowed_tid: ?u6
     if (slot.generation != generation) {
         if (slot.generation != 0 or (slot.gate.load(.acquire) & REFS_MASK) != 0) return false;
         const cur = slot.gate.load(.acquire);
-        const next_epoch = (cur + EPOCH_UNIT) & EPOCH_MASK;
+        const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
         slot.instance_id = id;
         slot.inst = null;
         slot.state = null;
@@ -622,7 +622,7 @@ pub fn leaveExclusive(id: i32, generation: u64) void {
         if (!can_restore and slot.inst == null and (next & (REFS_MASK | BIT_THREAD_ACTIVE)) == 0) {
             slot.instance_id = 0;
             slot.generation = 0;
-            const next_epoch = (next + EPOCH_UNIT) & EPOCH_MASK;
+            const next_epoch = (next +% EPOCH_UNIT) & EPOCH_MASK;
             slot.gate.store(next_epoch, .release);
             releaseRouteIdLocked(id, route_id);
         }

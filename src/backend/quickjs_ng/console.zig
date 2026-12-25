@@ -142,6 +142,10 @@ pub fn jsConsoleLog(ctx: ?*qjs.JSContext, _this: qjs.JSValue, argc: c_int, argv:
             const text_z = std.heap.c_allocator.dupeSentinel(u8, text, 0) catch return c.JS_UNDEFINED;
             defer std.heap.c_allocator.free(text_z);
             const js_text = c.jsbay_qjs_JS_NewString(ctx, text_z.ptr);
+            if (c.jsIsException(js_text)) {
+                c.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
+                return c.JS_UNDEFINED;
+            }
             defer c.jsbay_qjs_JS_FreeValue(ctx, js_text);
             var one = [_]qjs.JSValue{js_text};
             publish(ctx, 1, &one, kind.level, kind.cdp_type, text_z.ptr);
@@ -156,6 +160,10 @@ pub fn jsConsoleLog(ctx: ?*qjs.JSContext, _this: qjs.JSValue, argc: c_int, argv:
             if (argc <= 1) {
                 const text = "console.assert";
                 const js_text = c.jsbay_qjs_JS_NewString(ctx, text);
+                if (c.jsIsException(js_text)) {
+                    c.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
+                    return c.JS_UNDEFINED;
+                }
                 defer c.jsbay_qjs_JS_FreeValue(ctx, js_text);
                 var one = [_]qjs.JSValue{js_text};
                 publish(ctx, 1, &one, kind.level, kind.cdp_type, "console.assert");

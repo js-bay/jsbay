@@ -189,11 +189,11 @@ pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
             if (next_id == std.math.maxInt(u64)) return false;
             if (!inst.resources.reserve(.tsfn_handle, 0)) return false;
             const id = next_id;
-            next_id += 1;
             handles.put(id, self.entry) catch {
                 inst.resources.release(.tsfn_handle, 0);
                 return false;
             };
+            next_id += 1;
             self.entry.resources = inst.resources;
             self.entry.id = id;
             return true;
@@ -236,7 +236,6 @@ pub fn call(handle: TsfnHandle, payload: []const u8) bool {
         return false;
     };
     const sequence = next_call_sequence;
-    next_call_sequence += 1;
     entry.queue.append(std.heap.c_allocator, .{ .payload = copy, .sequence = sequence }) catch {
         std.heap.c_allocator.free(copy);
         entry.resources.release(.tsfn_call, payload.len);
@@ -244,6 +243,7 @@ pub fn call(handle: TsfnHandle, payload: []const u8) bool {
         table_mutex.unlock();
         return false;
     };
+    next_call_sequence += 1;
     entry.queue_mutex.unlock();
     table_mutex.unlock();
     signalInstance(inst_id);

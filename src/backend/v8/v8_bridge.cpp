@@ -3319,8 +3319,11 @@ extern "C" V8Value v8_new_array_buffer_copy(JsbayV8Context *c, const uint8_t *by
     if (!c || !c->rt) return nullptr;
     ScopeGuard guard(c);
     v8::Local<v8::ArrayBuffer> ab = v8::ArrayBuffer::New(c->rt->isolate, len);
+    if (ab.IsEmpty()) return nullptr;
     if (len > 0 && bytes) {
-        std::memcpy(ab->GetBackingStore()->Data(), bytes, len);
+        auto store = ab->GetBackingStore();
+        if (!store || !store->Data()) return nullptr;
+        std::memcpy(store->Data(), bytes, len);
     }
     return retainLocal(c, ab);
 }

@@ -505,7 +505,8 @@ pub fn isArray(ctx: Context, val: Value) bool {
 }
 
 pub fn sameValue(ctx: Context, a: Value, b: Value) bool {
-    return jsc.JSValueIsStrictEqual(@ptrCast(ctx), a, b);
+    const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
+    return jsc.JSValueIsStrictEqual(ctx_ref, common.liftValue(ctx_ref, a), common.liftValue(ctx_ref, b));
 }
 
 // ---- Type extraction ----
@@ -568,6 +569,7 @@ pub fn newStringVal(ctx: Context, str: []const u8) Value {
     const js_str = common.jsStringFromSlice(str) orelse return null;
     defer jsc.JSStringRelease(js_str);
     const result = jsc.JSValueMakeString(ctx_ref, js_str);
+    if (result == null) return null;
     // Protect so freeValue (JSValueUnprotect) is safe
     jsc.JSValueProtect(ctx_ref, result);
     return result;
@@ -592,7 +594,7 @@ pub fn getPropertyVal(ctx: Context, obj: Value, key: [*:0]const u8) ?Value {
     // `null.foo` would TypeError in JS; surface as "no value" without dereferencing the sentinel.
     if (common.isSentinel(obj)) return null;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
-    const js_key = jsc.JSStringCreateWithUTF8CString(key);
+    const js_key = jsc.JSStringCreateWithUTF8CString(key) orelse return null;
     defer jsc.JSStringRelease(js_key);
     var exc: jsc.JSValueRef = null;
     const val = jsc.JSObjectGetProperty(ctx_ref, @constCast(obj), js_key, &exc);
@@ -608,7 +610,7 @@ pub fn hasProperty(ctx: Context, obj: Value, key: [*:0]const u8) bool {
     // `"foo" in null` is a TypeError; treat sentinel as "no property".
     if (common.isSentinel(obj)) return false;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
-    const js_key = jsc.JSStringCreateWithUTF8CString(key);
+    const js_key = jsc.JSStringCreateWithUTF8CString(key) orelse return false;
     defer jsc.JSStringRelease(js_key);
     return jsc.JSObjectHasProperty(ctx_ref, @constCast(obj), js_key);
 }
@@ -909,7 +911,7 @@ pub fn defineDataProperty(ctx: Context, obj: Value, key: [*:0]const u8, val: Val
     if (obj == null or common.isSentinel(obj)) return false;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     if (!jsc.JSValueIsObject(ctx_ref, obj)) return false;
-    const js_key = jsc.JSStringCreateWithUTF8CString(key);
+    const js_key = jsc.JSStringCreateWithUTF8CString(key) orelse return false;
     defer jsc.JSStringRelease(js_key);
     const attrs: jsc.JSPropertyAttributes = if (writable)
         0
