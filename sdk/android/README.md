@@ -5,8 +5,8 @@
 For batched operations or zero-boxing host callbacks, use `engine.withTurn { scope -> ... }`, `engine.createKey(name)`, and `engine.bindLocal(name, LocalCallback { scope, thisValue, args -> ... })`. Inside `TurnScope`, `Long` local handles encode inline primitives (`TurnScope.UNDEFINED`, `NULL`, `FALSE`, `TRUE`, `boolean(...)`, `int32(...)`, `number(...)`, `asNumber(...)`) or frame-scoped values valid until `rewind(mark)` or scope exit. Use `mark()` and `rewind(mark)` to reclaim temporary handles inside loops, `importValue(value)` to bring a persistent `Value` into the scope, `retain(local)` to promote a local handle to an owned `Value`, and pre-interned `PropertyKey` handles (`AutoCloseable`) for repeated `getKey`, `setKey`, `hasKey`, and `deleteKey` property accesses. `TurnScope` also supports `global()`, `evaluate`, `newObject`, `newArray`, `string`, `json`, `error`, `arrayBuffer`, `type`, `booleanValue`, `numberValue`, `stringValue`, `jsonString`, `copyBuffer`, `get`/`set`/`has`/`delete` (by `String` or `PropertyKey`), `getIndex`/`setIndex`, `keys`, `instanceOf`, `call`, and `construct`.
 
 Do **not** create an `Engine` on the UI/main `Looper` in production: synchronous
-`evaluate` will ANR. Prefer `Engine.createOnBackground(id) { engine -> ... }`,
-which starts a `HandlerThread` named `jsbay-<id>` and runs `ready` on that owner
+`evaluate` will ANR. Prefer `Engine.createOnBackground { engine -> ... }`,
+which starts a `HandlerThread` named `jsbay-background` and runs `ready` on that owner
 thread. Quit the returned thread after `engine.close()` on the owner thread.
 
 Same-process native crashes still kill the host process; time/memory limits and

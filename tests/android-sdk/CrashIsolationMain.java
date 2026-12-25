@@ -200,7 +200,6 @@ public final class CrashIsolationMain {
     final AtomicReference<HandlerThread> threadRef = new AtomicReference<>();
     HandlerThread ht =
         Engine.createOnBackground(
-            9105,
             null,
             null,
             engine -> {

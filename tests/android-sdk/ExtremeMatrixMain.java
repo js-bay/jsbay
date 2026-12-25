@@ -66,7 +66,6 @@ public final class ExtremeMatrixMain {
       final int id = 9200 + i;
       HandlerThread ht =
           Engine.createOnBackground(
-              id,
               null,
               null,
               engine -> {
@@ -117,7 +116,6 @@ public final class ExtremeMatrixMain {
 
     HandlerThread ht =
         Engine.createOnBackground(
-            9301,
             null,
             null,
             engine -> {
@@ -173,7 +171,6 @@ public final class ExtremeMatrixMain {
     final AtomicReference<Throwable> reuseErr = new AtomicReference<>();
     HandlerThread ht2 =
         Engine.createOnBackground(
-            9301,
             null,
             null,
             engine -> {

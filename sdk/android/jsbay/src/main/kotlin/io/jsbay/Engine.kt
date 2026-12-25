@@ -642,7 +642,7 @@ class Engine
             private val currentNativeEngine = ThreadLocal<Engine>()
 
             /**
-             * Creates the engine on a dedicated [android.os.HandlerThread] named `jsbay-<id>`.
+             * Creates the engine on a dedicated [android.os.HandlerThread] named `jsbay-background`.
              * [ready] runs on that owner thread; every Engine/Value call must stay there.
              * `requestInterrupt` / `stopLoop` remain cross-thread. The returned thread is owned by
              * the caller — quit it after [Engine.close] on the owner thread.
@@ -650,12 +650,11 @@ class Engine
             @JvmStatic
             @JvmOverloads
             fun createOnBackground(
-                id: Int,
                 logHandler: LogHandler? = null,
                 eventHandler: EventHandler? = null,
                 ready: (Engine) -> Unit,
             ): android.os.HandlerThread {
-                val thread = android.os.HandlerThread("jsbay-$id")
+                val thread = android.os.HandlerThread("jsbay-background")
                 thread.start()
                 android.os.Handler(thread.looper).post {
                     val engine = Engine(logHandler, eventHandler)
