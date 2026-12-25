@@ -65,10 +65,13 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
   if [[ ! -f ./config.status ]]; then
     "$SRC_DIR/source/runConfigureICU" MinGW --prefix="$PREFIX" --disable-samples --disable-tests
   fi
-  find . -type f \( -name Makefile -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
+  find . -type f \( -name Makefile -o -name '*Makefile*' -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
     | xargs -0 -r sed -i \
       -e 's|C:/Program Files/Git/usr/bin/sh.exe|/c/tools/git-usr/bin/sh.exe|g' \
       -e 's|C:\\Program Files\\Git\\usr\\bin\\sh.exe|/c/tools/git-usr/bin/sh.exe|g'
+  # mingw32-make cannot open MSYS /c/ paths. Rewrite them to C:/, including pkgdataMakefile.
+  find . -type f \( -name Makefile -o -name '*Makefile*' -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
+    | xargs -0 -r sed -i -e 's|/c/|C:/|g'
   # g++ 16 libstdc++ __float128 Q suffixes need GNU dialect (icu defaults to -std=c++11 -pedantic).
   if [[ -f ./icudefs.mk ]]; then
     sed -i 's/-std=c++11/-std=gnu++11/g' ./icudefs.mk
@@ -87,6 +90,29 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
       cp -f "$PREFIX/lib/lib${base}.dll" "$PREFIX/lib/${base}.dll"
     fi
   done
+  # MinGW ICU installs i18n and data as icuin and icudt. Zig links icui18n and icudata.
+  alias_icu_name() {
+    local short="$1"
+    local long="$2"
+    local dir
+    for dir in "$PREFIX/lib" "$PREFIX/bin"; do
+      [[ -d "$dir" ]] || continue
+      if [[ -f "$dir/lib${short}.dll.a" && ! -f "$PREFIX/lib/lib${long}.a" ]]; then
+        cp -f "$dir/lib${short}.dll.a" "$PREFIX/lib/lib${long}.a"
+      fi
+      if [[ -f "$dir/lib${short}.a" && ! -f "$PREFIX/lib/lib${long}.a" ]]; then
+        cp -f "$dir/lib${short}.a" "$PREFIX/lib/lib${long}.a"
+      fi
+    done
+    local dll
+    for dll in "$PREFIX/bin/${short}"*.dll "$PREFIX/lib/${short}"*.dll "$PREFIX/bin/lib${short}"*.dll "$PREFIX/lib/lib${short}"*.dll; do
+      [[ -e "$dll" ]] || continue
+      cp -f "$dll" "$PREFIX/lib/${long}.dll"
+      break
+    done
+  }
+  alias_icu_name icuin icui18n
+  alias_icu_name icudt icudata
 else
 mkdir -p "$BUILD"
 cd "$BUILD"
