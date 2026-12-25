@@ -637,13 +637,13 @@ fn jscModuleRequireCb(
     const state = stateFromCtx(ctx) orelse {
         return jsc_mod.JscBackend.throwError(ctx_ref, exception, "require: not installed");
     };
-    const spec_owned = jsc_mod.JscBackend.valueToString(ctx_ref, argv[0]) orelse {
+    const spec_owned = jsc_mod.JscBackend.valueToString(ctx, argv[0]) orelse {
         return jsc_mod.JscBackend.throwError(ctx_ref, exception, "require: specifier must be a string");
     };
     defer std.heap.c_allocator.free(@constCast(spec_owned));
 
     const referrer_owned = if (argc >= 2 and jsc_mod.jsc.JSValueIsString(ctx_ref, argv[1]))
-        jsc_mod.JscBackend.valueToString(ctx_ref, argv[1])
+        jsc_mod.JscBackend.valueToString(ctx, argv[1])
     else
         null;
     defer if (referrer_owned) |text| std.heap.c_allocator.free(@constCast(text));
