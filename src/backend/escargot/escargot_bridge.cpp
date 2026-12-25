@@ -587,7 +587,7 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
             retain(c, r);
         }
         auto obs_fn = c->error_observer_fn;
-        void *obs_ud = c->error_observer_userdata;
+        void *obs_ud = c->error_observer_ud;
         int32_t obs_id = c->error_observer_instance_id;
         // Release rejection_mu before toStringWithoutException: coercing an object reason can run JS toString() and reenter onPromiseRejectCallback.
         lock.unlock();
@@ -602,7 +602,7 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
             {
                 std::lock_guard<std::mutex> check_lock(c->rejection_mu);
                 obs_still_registered = (obs_fn != nullptr && c->error_observer_fn == obs_fn &&
-                                        c->error_observer_userdata == obs_ud &&
+                                        c->error_observer_ud == obs_ud &&
                                         c->error_observer_instance_id == obs_id);
             }
             if (obs_still_registered) {

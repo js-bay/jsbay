@@ -537,8 +537,14 @@ fn spikeHermesF64Trampoline(ctx: backend.ActiveEngine.Context, this_val: backend
     var coerced = false;
     for (0..argc) |i| {
         const raw = args.?[i];
+        if (backend.ActiveEngine.isUndefined(ctx, raw)) {
+            coerced = true;
+            args_slice[i] = std.math.nan(f64);
+            continue;
+        }
         if (!backend.ActiveEngine.isNumber(ctx, raw)) coerced = true;
-        args_slice[i] = backend.ActiveEngine.toFloat64(ctx, raw) orelse std.math.nan(f64);
+        // A failed conversion leaves the thrown value pending; the native trampoline rethrows it.
+        args_slice[i] = backend.ActiveEngine.toFloat64(ctx, raw) orelse return null;
     }
     if (coerced) if (bindingAbortCheck(binding)) |msg| return spikeThrow(ctx, msg);
     var out_val: f64 = 0;
