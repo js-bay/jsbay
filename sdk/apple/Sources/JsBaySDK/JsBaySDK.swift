@@ -1195,13 +1195,17 @@ public final class Engine {
     try requireOK(jsbay_engine_detach_loop(id))
     let runStatus = jsbay_engine_run_loop(id)
     guard runStatus.rawValue == JSBAY_OK.rawValue else {
-      let restoreStatus = restoreAutomaticLoop()
-      if restoreStatus.rawValue != JSBAY_OK.rawValue, isOpen {
-        loopRestoreFailure = Int32(restoreStatus.rawValue)
+      // A synchronous engine has no platform loop driver, so it stays detached after runLoop returns or fails.
+      if !synchronous {
+        let restoreStatus = restoreAutomaticLoop()
+        if restoreStatus.rawValue != JSBAY_OK.rawValue, isOpen {
+          loopRestoreFailure = Int32(restoreStatus.rawValue)
+        }
       }
       throw JsBayError.status(Int32(runStatus.rawValue))
     }
     guard isOpen else { return }
+    guard !synchronous else { return }
     let restoreStatus = restoreAutomaticLoop()
     guard restoreStatus.rawValue == JSBAY_OK.rawValue else {
       loopRestoreFailure = Int32(restoreStatus.rawValue)
