@@ -337,8 +337,10 @@ fn entryFromSlotValue(instance_id: i32, sv: SlotValue) ?ActiveEngine.Value {
 
 pub fn get(value: u64) ?Entry {
     const d = Codec.decode(value) orelse return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRef(d.ref) orelse return null;
     if (found.meta.owner_thread_id != cur_tid) return null;
     return .{
         .instance_id = found.meta.instance_id,
@@ -459,8 +461,10 @@ pub fn revokeBorrowedOnShard(shard: *ValueShard, value: u64) void {
 pub fn revokeBorrowed(value: u64) void {
     const d = Codec.decode(value) orelse return;
     if (!d.tag) return;
-    const found = Dir.shardForRef(d.ref) orelse return;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return;
+    const found = Dir.shardForRef(d.ref) orelse return;
     if (found.meta.owner_thread_id != cur_tid) return;
     revokeBorrowedOnShard(found.shard, value);
 }
@@ -513,8 +517,10 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
 pub fn takeOwned(value: u64) ?Entry {
     const h = Codec.decode(value) orelse return null;
     if (h.tag) return null;
-    const found = Dir.shardForRef(h.ref) orelse return null;
+    const meta = Dir.metaForLiveRef(h.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRef(h.ref) orelse return null;
     if (found.meta.owner_thread_id != cur_tid) return null;
     return takeOwnedFromLocation(found.shard, h.ref, null);
 }
@@ -550,10 +556,13 @@ pub fn takeOwnedForCallback(expected_instance_id: i32, expected_ctx: ActiveEngin
     if (val.isEmpty()) return .invalid;
     if (val.isHandle()) {
         const h = Codec.decode(value) orelse return .invalid;
-        const found = Dir.shardForRef(h.ref) orelse return .invalid;
-        if (found.key != expected_instance_id) return .foreign;
+        const meta = Dir.metaForLiveRef(h.ref) orelse return .invalid;
+        if (meta.instance_id != expected_instance_id) return .foreign;
         if (h.tag) return .invalid;
         const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+        if (meta.owner_thread_id != cur_tid) return .invalid;
+        const found = Dir.shardForRef(h.ref) orelse return .invalid;
+        if (found.key != expected_instance_id) return .foreign;
         if (found.meta.owner_thread_id != cur_tid) return .invalid;
         return if (takeOwnedFromLocation(found.shard, h.ref, expected_ctx)) |entry|
             .{ .ok = entry }
@@ -613,8 +622,10 @@ pub fn retain(value: u64) ?u64 {
     const val = HyperValue{ .raw = value };
     if (val.isPrimitive()) return value;
     const d = Codec.decode(value) orelse return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRef(d.ref) orelse return null;
     if (found.meta.owner_thread_id != cur_tid) return null;
     const sv = found.page.payloads[found.offset];
     if (sv != .backend) return putScalarOnShard(found.shard, sv);
@@ -683,8 +694,10 @@ pub fn release(value: u64) bool {
     if (val.isPrimitive()) return true;
     const d = Codec.decode(value) orelse return false;
     if (d.tag) return false;
-    const found = Dir.shardForRef(d.ref) orelse return false;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return false;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return false;
+    const found = Dir.shardForRef(d.ref) orelse return false;
     if (found.meta.owner_thread_id != cur_tid) return false;
     if (found.page.payloads[d.offset] != .backend) {
         return switch (found.shard.beginRevoke(d.ref)) {
@@ -722,6 +735,8 @@ pub fn setSlotGenerationForTesting(handle: u64, generation: u25) ?u64 {
     if (!builtin.is_test) return null;
     const d = Codec.decode(handle) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
+    if (meta.owner_thread_id != cur_tid) return null;
     const found = Dir.shardForRef(d.ref) orelse return null;
     if (found.meta.owner_thread_id != cur_tid) return null;
     const updated = Dir.setSlotGenerationForTesting(d.ref, generation) orelse return null;
@@ -874,4 +889,53 @@ test "api_value: same-id recreate invalidates prior handles and max generation r
     const dec_prev = decodeHandle(h_max).?;
     const dec_next = decodeHandle(h_next).?;
     try std.testing.expect(!(dec_prev.page_id == dec_next.page_id and dec_prev.offset == dec_next.offset));
+}
+
+test "api_value: foreign thread rejects live handles via static metadata without mutating slot" {
+    init(std.testing.allocator);
+    defer deinit();
+
+    const id: i32 = 23;
+    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    _ = Dir.createShard(std.testing.allocator, id, .{ .instance_id = id, .engine_generation = 1, .owner_thread_id = tid }).?;
+    defer dropInstance(id);
+
+    const h_owned = putOwned(id, ActiveEngine.nullValue()) orelse return error.OutOfMemory;
+    const h_borrowed = putBorrowed(id, ActiveEngine.nullValue()) orelse return error.OutOfMemory;
+    const d_owned = decodeHandleRef(h_owned).?;
+    const d_borrowed = decodeHandleRef(h_borrowed).?;
+
+    const Ctx = struct {
+        owned: u64,
+        borrowed: u64,
+        expected_id: i32,
+        failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+    var ctx = Ctx{ .owned = h_owned, .borrowed = h_borrowed, .expected_id = id };
+
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Ctx) void {
+            if (get(c.owned) != null) c.failed.store(true, .release);
+            if (get(c.borrowed) != null) c.failed.store(true, .release);
+            if (retain(c.owned) != null) c.failed.store(true, .release);
+            if (release(c.owned)) c.failed.store(true, .release);
+            if (takeOwned(c.owned) != null) c.failed.store(true, .release);
+            revokeBorrowed(c.borrowed);
+            switch (takeOwnedForCallback(c.expected_id, undefined, c.owned)) {
+                .invalid => {},
+                else => c.failed.store(true, .release),
+            }
+            switch (takeOwnedForCallback(c.expected_id + 1, undefined, c.owned)) {
+                .foreign => {},
+                else => c.failed.store(true, .release),
+            }
+        }
+    }.run, .{&ctx});
+    worker.join();
+
+    try std.testing.expect(!ctx.failed.load(.acquire));
+    try std.testing.expect(Dir.resolveMetadata(d_owned.ref) != null);
+    try std.testing.expect(Dir.resolveMetadata(d_borrowed.ref) != null);
+    try std.testing.expect(get(h_owned) != null);
+    try std.testing.expect(get(h_borrowed) != null);
 }

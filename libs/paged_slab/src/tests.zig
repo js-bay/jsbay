@@ -243,3 +243,174 @@ test "paged_slab: LIFO free list reuses most recently freed slot and retirement 
     const detached = TestDir.detachShard(10, shard);
     TestDir.retireDetachedShard(detached, null, &dc, DestroyCounter.destroy);
 }
+
+test "paged_slab: double detachShard preserves even epoch parity for recycled route" {
+    TestDir.init(std.testing.allocator);
+    defer TestDir.deinit();
+
+    const shard_a = TestDir.createShard(std.testing.allocator, 1, .{ .gen = 1, .tid = 1 }).?;
+    const route_a = shard_a.route_id;
+    const detached1 = TestDir.detachShard(1, shard_a);
+    const detached2 = TestDir.detachShard(1, shard_a);
+    try std.testing.expectEqual(detached1, detached2);
+
+    var dc = DestroyCounter{};
+    TestDir.retireDetachedShard(detached1, null, &dc, DestroyCounter.destroy);
+
+    const shard_b = TestDir.createShard(std.testing.allocator, 2, .{ .gen = 2, .tid = 2 }).?;
+    defer {
+        const d = TestDir.detachShard(2, shard_b);
+        TestDir.retireDetachedShard(d, null, &dc, DestroyCounter.destroy);
+    }
+    try std.testing.expectEqual(route_a, shard_b.route_id);
+    const ref_b = try shard_b.allocLive(42, false);
+    const meta_b = TestDir.resolveMetadata(ref_b) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i32, 2), meta_b.key);
+    try std.testing.expectEqual(@as(u64, 2), meta_b.meta.gen);
+}
+
+test "paged_slab: double detachShard on overflow route does not remove replacement shard" {
+    const OverflowDir = paged_slab.Directory(u64, TestMeta, .{
+        .Key = i32,
+        .max_pages = 16,
+        .max_routes = 8,
+        .direct_route_cap = 0,
+        .gen_bits = 4,
+    });
+    OverflowDir.init(std.testing.allocator);
+    defer OverflowDir.deinit();
+
+    const shard_a = OverflowDir.createShard(std.testing.allocator, 99, .{ .gen = 1, .tid = 1 }).?;
+    var stale_copy = shard_a.*;
+    const route_a = shard_a.route_id;
+    const detached_a = OverflowDir.detachShard(99, shard_a);
+    const shard_b = OverflowDir.createShard(std.testing.allocator, 99, .{ .gen = 2, .tid = 2 }).?;
+    // Second detach on already-detached shard_a must not remove shard_b's overflow entry.
+    _ = OverflowDir.detachShard(99, shard_a);
+    try std.testing.expectEqual(shard_b, OverflowDir.shardForKey(99).?);
+
+    // Retire shard_b then shard_a so LIFO free_route_ids hands route_a straight to shard_c with the same key;
+    // detaching a stale pointer carrying route_a must check shard_ptr before touching overflow_routes.
+    var dc = DestroyCounter{};
+    const detached_b = OverflowDir.detachShard(99, shard_b);
+    OverflowDir.retireDetachedShard(detached_b, null, &dc, DestroyCounter.destroy);
+    OverflowDir.retireDetachedShard(detached_a, null, &dc, DestroyCounter.destroy);
+
+    const shard_c = OverflowDir.createShard(std.testing.allocator, 99, .{ .gen = 3, .tid = 3 }).?;
+    try std.testing.expectEqual(route_a, shard_c.route_id);
+    _ = OverflowDir.detachShard(99, &stale_copy);
+    try std.testing.expectEqual(shard_c, OverflowDir.shardForKey(99).?);
+
+    const detached_c = OverflowDir.detachShard(99, shard_c);
+    OverflowDir.retireDetachedShard(detached_c, null, &dc, DestroyCounter.destroy);
+}
+
+test "paged_slab: keyForLiveRef and metaForLiveRef never misroute stale ref to new owner" {
+    TestDir.init(std.testing.allocator);
+    defer TestDir.deinit();
+
+    const Shared = struct {
+        ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        live_hit_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        stale_raw: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        has_stale: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        probes: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        key_hits: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        meta_hits: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        misrouted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+    var shared = Shared{};
+
+    var reader_opt: ?std.Thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Shared) void {
+            s.ready.store(true, .release);
+            var local_probes: usize = 0;
+            var local_key_hits: usize = 0;
+            var local_meta_hits: usize = 0;
+            while (!s.stop.load(.acquire)) {
+                if (!s.has_stale.load(.acquire)) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                const raw = s.stale_raw.load(.acquire);
+                const ref: TestDir.SlotRef = .{
+                    .page_id = @intCast((raw >> 6) & 0x3FFF),
+                    .offset = @intCast(raw & 0x3F),
+                    .generation = @intCast((raw >> 20) & TestDir.MAX_GEN),
+                    .tag = false,
+                };
+                if (TestDir.keyForLiveRef(ref)) |k| {
+                    local_key_hits += 1;
+                    if (k == 200) s.misrouted.store(true, .release);
+                }
+                if (TestDir.metaForLiveRef(ref)) |m| {
+                    local_meta_hits += 1;
+                    if (m.gen == 2) s.misrouted.store(true, .release);
+                }
+                local_probes += 1;
+                if (local_key_hits > 0 and local_meta_hits > 0) {
+                    s.live_hit_seen.store(true, .release);
+                }
+            }
+            s.probes.store(local_probes, .release);
+            s.key_hits.store(local_key_hits, .release);
+            s.meta_hits.store(local_meta_hits, .release);
+        }
+    }.run, .{&shared});
+    defer {
+        shared.stop.store(true, .release);
+        if (reader_opt) |t| t.join();
+    }
+
+    {
+        var attempts: usize = 0;
+        while (!shared.ready.load(.acquire)) : (attempts += 1) {
+            if (attempts >= 2_000_000) return error.TimedOut;
+            std.Thread.yield() catch std.atomic.spinLoopHint();
+        }
+    }
+
+    var dc = DestroyCounter{};
+    // Wait until the reader thread observes both live key and meta hits before retiring the warmup shard.
+    {
+        const shard_live = TestDir.createShard(std.testing.allocator, 100, .{ .gen = 1, .tid = 1 }).?;
+        const ref_live = try shard_live.allocLive(111, false);
+        const packed_live: u64 = (@as(u64, ref_live.generation) << 20) | (@as(u64, ref_live.page_id) << 6) | @as(u64, ref_live.offset);
+        shared.stale_raw.store(packed_live, .release);
+        shared.has_stale.store(true, .release);
+        var attempts: usize = 0;
+        while (!shared.live_hit_seen.load(.acquire)) : (attempts += 1) {
+            if (attempts >= 2_000_000) return error.TimedOut;
+            std.Thread.yield() catch std.atomic.spinLoopHint();
+        }
+        const detached_live = TestDir.detachShard(100, shard_live);
+        TestDir.retireDetachedShard(detached_live, null, &dc, DestroyCounter.destroy);
+    }
+
+    for (0..4000) |_| {
+        const shard_a = TestDir.createShard(std.testing.allocator, 100, .{ .gen = 1, .tid = 1 }).?;
+        const ref_a = try shard_a.allocLive(111, false);
+        const packed_a: u64 = (@as(u64, ref_a.generation) << 20) | (@as(u64, ref_a.page_id) << 6) | @as(u64, ref_a.offset);
+        shared.stale_raw.store(packed_a, .release);
+        shared.has_stale.store(true, .release);
+
+        const detached_a = TestDir.detachShard(100, shard_a);
+        TestDir.retireDetachedShard(detached_a, null, &dc, DestroyCounter.destroy);
+
+        const shard_b = TestDir.createShard(std.testing.allocator, 200, .{ .gen = 2, .tid = 2 }).?;
+        _ = try shard_b.allocLive(222, false);
+        const detached_b = TestDir.detachShard(200, shard_b);
+        TestDir.retireDetachedShard(detached_b, null, &dc, DestroyCounter.destroy);
+    }
+
+    shared.stop.store(true, .release);
+    if (reader_opt) |t| {
+        t.join();
+        reader_opt = null;
+    }
+    try std.testing.expect(shared.probes.load(.acquire) > 0);
+    try std.testing.expect(shared.key_hits.load(.acquire) > 0);
+    try std.testing.expect(shared.meta_hits.load(.acquire) > 0);
+    try std.testing.expect(!shared.misrouted.load(.acquire));
+}

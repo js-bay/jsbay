@@ -169,6 +169,10 @@ pub fn tableFromOpaque(ptr: ?*anyopaque) ?*KeyTable {
     return Dir.fromOpaque(ptr);
 }
 
+pub fn ensureInitialized(allocator: std.mem.Allocator) bool {
+    return Dir.ensureInitialized(allocator);
+}
+
 pub inline fn tableForInst(inst: *const instance_map.EngineInstance) ?*KeyTable {
     return tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire));
 }
@@ -179,7 +183,7 @@ pub fn ensureTableForInstance(inst: *instance_map.EngineInstance) ?*KeyTable {
     init_mu.lock();
     defer init_mu.unlock();
     if (tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire))) |t| return t;
-    _ = Dir.ensureInitialized(inst.allocator);
+    if (!Dir.isInitialized()) return null;
     const tid: u64 = @intCast(std.Thread.getCurrentId());
     const table = Dir.createShard(inst.allocator, inst.instance_id, .{
         .instance_id = inst.instance_id,
