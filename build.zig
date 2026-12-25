@@ -257,6 +257,12 @@ pub fn build(b: *std.Build) void {
     const commonjs = commonjs_dep.module("commonjs");
     const hyper_value_dep = b.dependency("hyper_value", .{ .target = target, .optimize = optimize });
     const hyper_value = hyper_value_dep.module("hyper_value");
+    _ = b.addModule("js_value", .{
+        .root_source_file = b.path("src/abi/js_value.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "hyper_value", .module = hyper_value }},
+    });
     const simd_utf_dep = b.dependency("simd_utf", .{ .target = target, .optimize = optimize });
     const simd_utf = simd_utf_dep.module("simd_utf");
     const debug_gate_dep = b.dependency("debug_gate", .{ .target = target, .optimize = optimize });
@@ -542,7 +548,6 @@ pub fn build(b: *std.Build) void {
         const run_commonjs_package = b.addRunArtifact(commonjs_tests);
         test_step.dependOn(&run_commonjs_package.step);
         package_test_step.dependOn(&run_commonjs_package.step);
-        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, hyper_value_dep, "hyper_value", hyper_value, target, optimize, true, test_filter);
         const simd_utf_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, simd_utf_dep, "simd_utf", simd_utf, target, optimize, false, test_filter);
         _ = build_support.addSimplePackageTest(b, test_step, package_test_step, debug_gate_dep, "debug_gate", debug_gate, target, optimize, false, test_filter);
         const paged_slab_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -836,7 +841,6 @@ pub fn build(b: *std.Build) void {
     test_bench_step.dependOn(&run_bench_unit_tests.step);
     test_step.dependOn(&run_bench_unit_tests.step);
 
-    const ms_hyper_value = b.dependency("hyper_value", .{ .target = target, .optimize = .ReleaseFast }).module("hyper_value");
     const ms_simd_utf = b.dependency("simd_utf", .{ .target = target, .optimize = .ReleaseFast }).module("simd_utf");
     const ms_debug_gate = b.dependency("debug_gate", .{ .target = target, .optimize = .ReleaseFast }).module("debug_gate");
     const bit_matrix_mod = b.createModule(.{
@@ -851,7 +855,6 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .link_libc = true,
     });
-    ms_bench_module.addImport("hyper_value", ms_hyper_value);
     ms_bench_module.addImport("simd_utf", ms_simd_utf);
     ms_bench_module.addImport("bit_matrix", bit_matrix_mod);
     const ms_bench_exe = b.addExecutable(.{

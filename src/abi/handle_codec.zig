@@ -1,6 +1,6 @@
 //! Bit-packing codec mapping paged_slab SlotRef coordinates to hyper_value TAG_HANDLE integers.
 
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 
 pub fn HandleCodec(comptime Dir: type, comptime kind_bits: u2, comptime has_tag_bit: bool) type {
     const KIND_BITS_SHIFTED: u64 = @as(u64, kind_bits) << 20;

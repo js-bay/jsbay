@@ -110,9 +110,7 @@ pub const defineDataProperty = dispatch.defineDataProperty;
 pub const Local = @import("reference.zig").Local;
 pub const OwnedValue = @import("reference.zig").OwnedValue;
 
-// ---- NaN-Box Value Engine ----
+// ---- NaN-Box Value Adapter ----
 
-pub const hyper_value = @import("hyper_value");
+pub const hyper_value = @import("../abi/js_value.zig");
 pub const HyperValue = hyper_value.Value;
-pub const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
-pub const SplitBox32 = hyper_value.SplitBox32;

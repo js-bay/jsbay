@@ -9,7 +9,7 @@ const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const sso_api = @import("sso_api.zig");
 const OwnedValue = @import("../value/root.zig").OwnedValue;
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 const paged_slab = @import("paged_slab");
 const HandleCodec = @import("handle_codec.zig").HandleCodec;
 

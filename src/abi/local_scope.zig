@@ -16,7 +16,7 @@ const typed_eval = @import("../script/typed_eval.zig");
 const utf16_backend = @import("../utf16_backend.zig");
 const debugger = @import("../inspector/debugger.zig");
 const host_wake = @import("js_event_loop").host_wake;
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 const sso_api = @import("sso_api.zig");
 
 const ActiveEngine = backend.ActiveEngine;
