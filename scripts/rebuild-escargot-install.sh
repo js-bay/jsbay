@@ -112,7 +112,7 @@ for lib in libescargot.a libgc-lib.a liblibbf.a liblibsimdutf.a libruntime-icu-b
   else
     # search
     found="$(find "$BUILD" -name "$lib" -print -quit || true)"
-    if [[ -n "$found" ]]; then cp -f "$found" "$PREFIX/lib/$lib"; else echo "WARN: missing $lib"; fi
+    if [[ -n "$found" ]]; then cp -f "$found" "$PREFIX/lib/$lib"; else echo "ERROR: missing required Escargot archive $lib in $BUILD" >&2; exit 1; fi
   fi
 done
 # Headers must be refreshed after applying a debugger API patch.

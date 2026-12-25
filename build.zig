@@ -693,7 +693,7 @@ pub fn build(b: *std.Build) void {
         bench_module.linkFramework("Foundation", .{});
     }
     if (backend == .v8) {
-        linkV8Libraries(b, bench_module, v8_cfg);
+        linkV8Libraries(b, bench_module, v8_cfg, os);
     }
 
     const bench_exe = b.addExecutable(.{
@@ -815,7 +815,7 @@ pub fn build(b: *std.Build) void {
             // The C-only consumer resolves the static bridge and its native dependencies.
             addEscargotSources(b, embed_module, spike_escargot_install, spike_libstdcxx, false, os);
         } else if (backend == .v8) {
-            linkV8Libraries(b, embed_module, v8_cfg);
+            linkV8Libraries(b, embed_module, v8_cfg, os);
         }
         for (lib.root_module.include_dirs.items) |include| switch (include) {
             .framework_path => |p| embed_module.addFrameworkPath(p),
@@ -1052,7 +1052,7 @@ fn addOneBackendSources(
         .escargot => addEscargotSources(b, m, escargot_install, libstdcxx, escargot_eval_fault_tests, os),
         .hermes => addHermesSources(b, m, hermes_install, libstdcxx, icu_lib_dir.?, os),
         .jsvm => addJsvmSources(b, m),
-        .v8 => addV8Sources(b, m, v8_cfg, inspector_enabled),
+        .v8 => addV8Sources(b, m, v8_cfg, inspector_enabled, os),
     }
 }
 
@@ -1119,12 +1119,14 @@ fn mingwLibgccSBesideLibstdcxx(b: *std.Build, libstdcxx: []const u8) ?[]const u8
     return candidate;
 }
 
-fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config) void {
+fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, os: std.Target.Os.Tag) void {
     const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(v8_cfg.install_prefix)) .{ .cwd_relative = v8_cfg.install_prefix } else b.path(v8_cfg.install_prefix);
     m.addLibraryPath(install.path(b, "lib"));
     m.addLibraryPath(install.path(b, "libexec"));
-    m.addRPath(install.path(b, "lib"));
-    m.addRPath(install.path(b, "libexec"));
+    if (os != .windows) {
+        m.addRPath(install.path(b, "lib"));
+        m.addRPath(install.path(b, "libexec"));
+    }
     if (v8_cfg.has_monolith) {
         m.linkSystemLibrary("v8_monolith", .{});
     } else {
@@ -1135,7 +1137,7 @@ fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config) void {
     m.link_libcpp = true;
 }
 
-fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector_enabled: bool) void {
+fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector_enabled: bool, os: std.Target.Os.Tag) void {
     const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(v8_cfg.install_prefix)) .{ .cwd_relative = v8_cfg.install_prefix } else b.path(v8_cfg.install_prefix);
     m.addIncludePath(b.path("src/backend/v8"));
     m.addIncludePath(install.path(b, "include"));
@@ -1159,7 +1161,7 @@ fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector
     if (inspector_enabled) {
         m.addCSourceFile(.{ .file = b.path("src/backend/v8/v8_inspector.cpp"), .flags = cxx_flags_list.items });
     }
-    linkV8Libraries(b, m, v8_cfg);
+    linkV8Libraries(b, m, v8_cfg, os);
 }
 
 fn addHermesSources(b: *std.Build, m: *std.Build.Module, install_prefix: []const u8, libstdcxx: ?[]const u8, icu_lib_dir: []const u8, os: std.Target.Os.Tag) void {
