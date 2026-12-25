@@ -115,6 +115,7 @@ static void measure_mode(const char *backend, const char *mode, bench_ctx_t *ctx
 
 typedef struct {
     const char *backend;
+    jsbay_engine_t engine;
 } run_args_t;
 
 static jsbay_status_t run_in_turn(jsbay_scope_t scope, void *ud) {
@@ -133,9 +134,9 @@ static jsbay_status_t run_in_turn(jsbay_scope_t scope, void *ud) {
     if (jsbay_local_get(scope, global, TEXT("r2"), &r2, &le) != JSBAY_OK)
         abort();
     jsbay_key_t kx = 0, ky = 0;
-    if (jsbay_key_create(1, TEXT("x"), &kx) != JSBAY_OK)
+    if (jsbay_key_create(args->engine, TEXT("x"), &kx) != JSBAY_OK)
         abort();
-    if (jsbay_key_create(1, TEXT("y"), &ky) != JSBAY_OK)
+    if (jsbay_key_create(args->engine, TEXT("y"), &ky) != JSBAY_OK)
         abort();
 
     static const size_t sizes[] = {1, 16, 64, 65, 256, 1024};
@@ -175,12 +176,12 @@ static jsbay_status_t run_in_turn(jsbay_scope_t scope, void *ud) {
 
 int main(int argc, char **argv) {
     const char *backend = argc > 1 ? argv[1] : "quickjs_ng";
-    jsbay_engine_create_result_t res = {.struct_size = sizeof(res)};
-    if (jsbay_engine_create_ex(1, NULL, NULL, &res) != JSBAY_OK)
+    jsbay_engine_t engine = JSBAY_ENGINE_INVALID;
+    if (jsbay_engine_create(NULL, &engine) != JSBAY_OK)
         return 2;
-    run_args_t args = {.backend = backend};
-    if (jsbay_engine_with_turn(1, run_in_turn, &args) != JSBAY_OK)
+    run_args_t args = {.backend = backend, .engine = engine};
+    if (jsbay_engine_with_turn(engine, run_in_turn, &args) != JSBAY_OK)
         return 3;
-    jsbay_engine_destroy(1);
+    jsbay_engine_destroy(engine);
     return 0;
 }

@@ -48,7 +48,7 @@ static void *owner(void *arg) {
 int main(void) {
     ctx_t ctx;
     memset(&ctx, 0, sizeof ctx);
-    ctx.id = 9043;
+    ctx.id = JSBAY_ENGINE_INVALID;
     ctx.loop_status = JSBAY_LOOP_FAILED;
     pthread_mutex_init(&ctx.mu, NULL);
     pthread_cond_init(&ctx.cv, NULL);

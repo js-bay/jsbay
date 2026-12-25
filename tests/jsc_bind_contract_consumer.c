@@ -106,7 +106,7 @@ static int throws_number(jsbay_engine_t id, jsbay_value_t exception, double expe
 }
 
 int main(void) {
-    jsbay_engine_t id = 941;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     jsbay_value_t function = 0, exception = 0;
     CHECK(jsbay_engine_create(NULL, &id) == JSBAY_OK);
 
