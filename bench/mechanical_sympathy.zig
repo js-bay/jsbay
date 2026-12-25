@@ -4,7 +4,7 @@
 //! 1. C ABI Invocations: Direct AAPCS64 Register-Pass vs Heap Argument Marshalling
 //! 2. Simulated Turn Allocation: Bump Arena vs System Malloc
 //! 3. MPSC Task Queue: Cache-Line Isolated Mutex vs Unpadded Mutex under Multi-Producer Contention
-//! 4. Static String Dispatch: Compile-Time Minimal Perfect Hash vs Linear Strcmp Chain
+//! 4. Static String Dispatch: Compile-Time StaticStringMap vs Linear Strcmp Chain
 //! 5. String Transcoding: 16-Byte SIMD NEON Vectorized vs Scalar Byte Loop
 //! 6. Value Resolution: Register-Level Unboxed Fast-Path vs Mutex Handle Table
 //! 7. String Bridging: Small String Optimization (SSO) & Slices vs Heap Duplication
@@ -13,12 +13,8 @@
 //! 10. Handle Registry Layout: 32-Byte Packed Generational Node vs Dual-Table Lookup
 
 const std = @import("std");
-const hyper_value = @import("hyper_value");
-const cmph = @import("cmph");
 const simd_utf = @import("simd_utf");
 const bit_matrix = @import("bit_matrix");
-const HyperValue = hyper_value.Value;
-const GenerationalSlotMap = hyper_value.GenerationalSlotMap;
 
 const MockMutex = struct {
     inner: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -159,7 +155,7 @@ const CacheLineIsolatedTaskQueue = struct {
 };
 
 // ---------------------------------------------------------------------------
-// 4. Compile-Time Minimal Perfect Hash vs Linear Strcmp Chain
+// 4. Compile-Time StaticStringMap vs Linear Strcmp Chain
 // ---------------------------------------------------------------------------
 const STATIC_KEYS = [_][]const u8{
     "publish",     "invoke",           "onMessage",           "subscribe",
@@ -167,10 +163,16 @@ const STATIC_KEYS = [_][]const u8{
     "postMessage", "ready",            "error",               "close",
     "open",        "data",             "status",              "init",
 };
-const StaticKeyMatcher = cmph.ComptimeMinimalPerfectHash(&STATIC_KEYS);
+const StaticKeyMap = blk: {
+    var entries: [STATIC_KEYS.len]struct { []const u8, usize } = undefined;
+    for (STATIC_KEYS, 0..) |key, idx| {
+        entries[idx] = .{ key, idx };
+    }
+    break :blk std.StaticStringMap(usize).initComptime(entries);
+};
 
-fn cmphMatch(str: []const u8) ?usize {
-    return StaticKeyMatcher.match(str);
+fn staticMapMatch(str: []const u8) ?usize {
+    return StaticKeyMap.get(str);
 }
 
 // ---------------------------------------------------------------------------
@@ -390,14 +392,14 @@ pub fn main() !void {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Static String Dispatch: Compile-Time Minimal Perfect Hash vs Linear Strcmp Chain
+    // 4. Static String Dispatch: Compile-Time StaticStringMap vs Linear Strcmp Chain
     // -------------------------------------------------------------------------
-    printHeader("4. Static String Dispatch: CMPH vs Strcmp Chain");
+    printHeader("4. Static String Dispatch: StaticStringMap vs Strcmp Chain");
 
     for (STATIC_KEYS, 0..) |atom, expected_idx| {
-        const resolved = cmphMatch(atom);
+        const resolved = staticMapMatch(atom);
         if (resolved != expected_idx) {
-            std.debug.panic("CMPH verification failed for key '{s}': expected {d}, got {?d}\n", .{ atom, expected_idx, resolved });
+            std.debug.panic("StaticStringMap verification failed for key '{s}': expected {d}, got {?d}\n", .{ atom, expected_idx, resolved });
         }
     }
 
@@ -428,11 +430,11 @@ pub fn main() !void {
         var i: u64 = 0;
         while (i < ATOM_ITERS) : (i += 1) {
             const q = test_queries[i % test_queries.len];
-            if (cmphMatch(q)) |idx| dummy +%= idx;
+            if (staticMapMatch(q)) |idx| dummy +%= idx;
         }
         const elapsed = getNs() - start;
         std.mem.doNotOptimizeAway(dummy);
-        printRow("Comptime Minimal Perfect Hash (CMPH)", ATOM_ITERS, elapsed);
+        printRow("Compile-Time StaticStringMap", ATOM_ITERS, elapsed);
     }
 
     // -------------------------------------------------------------------------

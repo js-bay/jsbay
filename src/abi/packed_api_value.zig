@@ -9,7 +9,7 @@ const sync = @import("zev");
 const backend = @import("../backend.zig");
 const dispatch = @import("../backend_dispatch.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 
 pub const handle_tag: u64 = hyper_value.TAG_HEAP_OBJ;
 

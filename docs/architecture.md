@@ -4,7 +4,7 @@ JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaS
 
 ## Package boundaries
 
-The root package uses eleven repository-local packages: `libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/hyper_value`, `libs/cmph`, `libs/simd_utf`, `libs/debug_gate`, and `libs/paged_slab`. The public Zig module exposes the `cmph` and `simd_utf` utilities. The `test-packages` build target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency. `inspector_transport` depends on `inspector`, and `bytecode_cache` and `commonjs` have no JavaScript-engine dependency. Package READMEs describe generic APIs and standalone usage where available.
+The root package uses nine repository-local packages: `libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/simd_utf`, `libs/debug_gate`, and `libs/paged_slab`, plus the external `hyper_value` package. The public Zig module exposes the `simd_utf` utility. The `test-packages` build target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency. `inspector_transport` depends on `inspector`, and `bytecode_cache` and `commonjs` have no JavaScript-engine dependency. Package READMEs describe generic APIs and standalone usage where available.
 
 `libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `libs/inspector_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
 
@@ -48,8 +48,9 @@ Do not add root-level forwarding files or move engine implementation into a stan
 
 Within `src/abi/` and `src/runtime/`, the Turn and LocalScope C ABI path separates handle encoding, stack-scoped locals, pre-interned property keys, and generation-fenced fast-path admission:
 
-- `src/abi/handle_codec.zig` defines `HandleCodec`, packing `paged_slab.SlotRef` page, offset, generation, and tag bits into 64-bit `hyper_value.TAG_HANDLE` words.
-- `src/abi/local_scope.zig` implements `jsbay_engine_with_local_scope`, `jsbay_engine_with_turn`, stack-scoped `LocalFrame` storage (128 inline slots plus 128-slot overflow chunks), inline `hyper_value` primitives and up to 6-byte UTF-8 SSO strings, mark/rewind/escape operations, `jsbay_local_*` calls, and zero-boxing `jsbay_engine_bind_local` callbacks.
+- `src/abi/js_value.zig` binds the external `hyper_value` NaN-boxing core to the JS Bay 8-tag ABI (`0xFFF8..0xFFFF`), `undefined`/`null` sentinels, and up to 6-byte UTF-8 SSO strings.
+- `src/abi/handle_codec.zig` defines `HandleCodec`, packing `paged_slab.SlotRef` page, offset, generation, and tag bits into 64-bit `TAG_HANDLE` words.
+- `src/abi/local_scope.zig` implements `jsbay_engine_with_local_scope`, `jsbay_engine_with_turn`, stack-scoped `LocalFrame` storage (128 inline slots plus 128-slot overflow chunks), inline `js_value` primitives and up to 6-byte UTF-8 SSO strings, mark/rewind/escape operations, `jsbay_local_*` calls, and zero-boxing `jsbay_engine_bind_local` callbacks.
 - `src/abi/property_keys.zig` interns instance-bound property keys (`JSAtom` on QuickJS backends and protected `JSStringRef`/`JSValueRef` on JavaScriptCore) inside a per-instance `paged_slab` directory.
 - `src/runtime/turn_directory.zig` maintains a static `.bss` generation-fenced gate so owner-thread `jsbay_engine_with_turn`, `jsbay_value_retain`, and `jsbay_value_release` fast paths pin and enter an admitted instance without touching global registry locks.
 
