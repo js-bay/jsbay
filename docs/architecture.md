@@ -4,7 +4,7 @@ JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaS
 
 ## Package boundaries
 
-The root package uses eleven repository-local packages: `libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/hyper_value`, `libs/cmph`, `libs/simd_utf`, `libs/debug_gate`, and `libs/paged_slab`. The public Zig module exposes the `cmph` and `simd_utf` utilities. The `test-packages` build target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency. `inspector_transport` depends on `inspector`, and `bytecode_cache` and `commonjs` have no JavaScript-engine dependency. Package READMEs describe generic APIs and standalone usage where available.
+The root package uses ten repository-local packages: `libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/hyper_value`, `libs/simd_utf`, `libs/debug_gate`, and `libs/paged_slab`. The public Zig module exposes the `simd_utf` utility. The `test-packages` build target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency. `inspector_transport` depends on `inspector`, and `bytecode_cache` and `commonjs` have no JavaScript-engine dependency. Package READMEs describe generic APIs and standalone usage where available.
 
 `libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `libs/inspector_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
 
