@@ -295,9 +295,19 @@ public:
         int column = 0;
         int depth = 0;
 #if defined(_WIN32)
-        // MinGW + BDWGC: DebuggerOperationsRef::getStackTrace followed by std::vector teardown trips STATUS_HEAP_CORRUPTION (c0000374) during RtlFreeHeap.
-        // Derive line from the registered first-breakpoint table (line, offset) when possible; keep depth at one active frame so owner-thread location callbacks still run.
-        if (found != context_->debug_codes.end()) {
+        // MinGW + BDWGC: tearing down a temporary DebuggerStackTraceDataVector after getStackTrace can trip STATUS_HEAP_CORRUPTION (c0000374) during RtlFreeHeap.
+        // Reuse a thread-local vector so shared stepping still sees real frame cardinality (stepOut needs depth < paused_depth) without destroying the backing store in this callback.
+        {
+            thread_local DebuggerOperationsRef::DebuggerStackTraceDataVector stack;
+            stack.clear();
+            operations.getStackTrace(stack);
+            if (!stack.empty()) {
+                line = static_cast<int>(stack.front().line);
+                depth = static_cast<int>(stack.size());
+            }
+            stack.clear();
+        }
+        if (line == 0 && found != context_->debug_codes.end()) {
             const auto &locations = found->second.first_breakpoints;
             for (const auto &location : locations) {
                 if (location.second == operations.offset()) {
@@ -314,7 +324,7 @@ public:
                 }
             }
         }
-        depth = 1;
+        if (depth == 0) depth = 1;
 #else
         DebuggerOperationsRef::DebuggerStackTraceDataVector stack;
         operations.getStackTrace(stack);

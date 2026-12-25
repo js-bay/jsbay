@@ -1,5 +1,6 @@
 .zig-cache/
 .zig-global-cache/
+.zig-global-cache-fresh/
 .zig-cache-ios/
 zig-out/
 build-apple/
