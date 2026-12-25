@@ -104,15 +104,21 @@ pub fn supportsMidScriptUserInterrupt() bool {
 }
 
 /// Request mid-script interrupt when the backend supports it. Returns true when the instance exists and either mid-script user interrupt is supported (QuickJS/QuickJS-NG, V8 via `Isolate::TerminateExecution`, JSC with polling enabled) or an Escargot / non-cooperative Hermes instance has a typed error observer registered (latching the request to stop pending job drains and async error delivery without mid-script abort). Hermes mid-script abort during stop/destroy uses `requestStopInterrupt` → `asyncTriggerTimeout` (sticky; softRearm/drain required).
+pub const ControlRequestResult = enum { ok, unsupported, not_found };
+
 pub fn requestInterrupt(instance_id: i32) bool {
+    return requestInterruptStatus(instance_id) == .ok;
+}
+
+pub fn requestInterruptStatus(instance_id: i32) ControlRequestResult {
     registry_mutex.lock();
     const state = registry.get(instance_id) orelse {
         registry_mutex.unlock();
-        return false;
+        return .not_found;
     };
     if (!isHandlerReady(state)) {
         registry_mutex.unlock();
-        return false;
+        return .not_found;
     }
     const polling_enabled = if (state.backend_tag == .jsc) blk: {
         if (comptime backend.active_traits.supports_jsc_interrupt) break :blk @import("../backend/jsc/polling_config.zig").supportsInterrupt();
@@ -124,7 +130,7 @@ pub fn requestInterrupt(instance_id: i32) bool {
     const hermes_latch = state.backend_tag == .hermes and !state.cooperative and @import("promise.zig").hermesHasErrorObserver(instance_id);
     if (!escargot_latch and !hermes_latch and !supportsMidScriptUserInterruptForState(state, polling_enabled)) {
         registry_mutex.unlock();
-        return false;
+        return .unsupported;
     }
     const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
     const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
@@ -136,7 +142,7 @@ pub fn requestInterrupt(instance_id: i32) bool {
     control_registry.syncFastBitsLocked(state);
     registry_mutex.unlock();
     syncV8Control(instance_id, false);
-    return true;
+    return .ok;
 }
 
 test "instance interrupt support follows the selected packed backend" {
@@ -725,18 +731,22 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
 ///
 /// Enforcement precision varies by backend: QuickJS checks interrupts at bytecode safe points (every ~10,000 opcode ticks, sub-millisecond in compute loops); JavaScriptCore (JSC) relies on a watchdog timer checking thread CPU time at min(remaining, 50ms) intervals (clamped to >= 5ms).
 pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
+    return setExecutionTimeLimitStatus(instance_id, millis) == .ok;
+}
+
+pub fn setExecutionTimeLimitStatus(instance_id: i32, millis: u64) ControlRequestResult {
     registry_mutex.lock();
     const state = registry.get(instance_id) orelse {
         registry_mutex.unlock();
-        return false;
+        return .not_found;
     };
     if (!isHandlerReady(state)) {
         registry_mutex.unlock();
-        return false;
+        return .not_found;
     }
     if (millis != 0 and (state.cooperative or jscPollingControlsUnavailable(state))) {
         registry_mutex.unlock();
-        return false;
+        return .unsupported;
     }
     const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
     if (millis == 0) {
@@ -744,7 +754,7 @@ pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
         control_registry.syncFastBitsLocked(state);
         registry_mutex.unlock();
         syncV8Control(instance_id, true);
-        return true;
+        return .ok;
     }
     const now: u64 = @intCast(io.monotonicMilliseconds());
     // Saturate instead of wrapping: an absurdly large `millis` must mean "effectively no deadline", never wrap to an already-expired one.
@@ -756,23 +766,27 @@ pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
     control_registry.syncFastBitsLocked(state);
     registry_mutex.unlock();
     syncV8Control(instance_id, true);
-    return true;
+    return .ok;
 }
 
 /// Configure a deadline applied to each outer VM entry. Zero disables it; idle time never consumes this budget.
 pub fn setExecutionBudget(instance_id: i32, millis: u64) bool {
+    return setExecutionBudgetStatus(instance_id, millis) == .ok;
+}
+
+pub fn setExecutionBudgetStatus(instance_id: i32, millis: u64) ControlRequestResult {
     registry_mutex.lock();
     const state = registry.get(instance_id) orelse {
         registry_mutex.unlock();
-        return false;
+        return .not_found;
     };
     if (!isHandlerReady(state)) {
         registry_mutex.unlock();
-        return false;
+        return .not_found;
     }
     if (millis != 0 and (state.cooperative or jscPollingControlsUnavailable(state))) {
         registry_mutex.unlock();
-        return false;
+        return .unsupported;
     }
     @atomicStore(u64, &state.budget_millis, millis, .release);
     if (millis != 0) {
@@ -782,7 +796,7 @@ pub fn setExecutionBudget(instance_id: i32, millis: u64) bool {
     control_registry.syncFastBitsLocked(state);
     registry_mutex.unlock();
     syncV8Control(instance_id, true);
-    return true;
+    return .ok;
 }
 
 /// Nested VM entries retain the first deadline so a callback cannot extend its caller's budget.

@@ -467,7 +467,16 @@ pub export fn jsbay_engine_destroy(engine_raw: u64) c_int {
     if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
     if (destroySignalsActive(id)) return API_INVALID_ARGUMENT;
     // Choose the instance lifetime and close its public admission before touching any ID-indexed host state.
-    if (!instance_registry.closeAdmissionForGeneration(id, generation)) return API_INSTANCE_NOT_FOUND;
+    switch (instance_registry.closeAdmissionForGeneration(id, generation)) {
+        .not_found => return API_INSTANCE_NOT_FOUND,
+        .already_closing => {
+            if (!api_value.isOwner(id) and !engine_thread.isTeardownOwnerThread(id, generation)) {
+                engine_thread.waitGenerationGone(id, generation);
+            }
+            return API_INSTANCE_NOT_FOUND;
+        },
+        .closed_now => {},
+    }
     notifyDestroyAdmissionHookForTesting(id);
     notifyDestroyStageHookForTesting(id, .before_detach);
     notifyDestroyStageHookForTesting(id, .before_wake_drop);

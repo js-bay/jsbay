@@ -14,9 +14,10 @@ pub export fn jsbay_engine_request_interrupt(engine_raw: u64) c_int {
     const lease = instance_map.beginControlPlane(decoded.id) orelse return INSTANCE_NOT_FOUND;
     defer lease.end();
     if (lease.inst.generation != decoded.generation) return INSTANCE_NOT_FOUND;
-    const accepted = runtime_control.requestInterrupt(decoded.id);
-    if (!accepted) {
-        return if (lease.inst.execution_policy == .cooperative) UNSUPPORTED else INSTANCE_NOT_FOUND;
+    switch (runtime_control.requestInterruptStatus(decoded.id)) {
+        .ok => {},
+        .unsupported => return UNSUPPORTED,
+        .not_found => return INSTANCE_NOT_FOUND,
     }
     native_sync.cancelForInstance(decoded.id);
     engine_events.fireInterrupted(decoded.id, 0, "interrupt requested");

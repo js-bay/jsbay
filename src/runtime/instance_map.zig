@@ -97,6 +97,7 @@ pub const EngineInstance = struct {
     native_task_queue: @import("dispatch.zig").NativeTaskQueue = .{},
     /// Blocks new work before destruction can detach engine-thread state.
     teardown_pending: bool = false,
+    destroy_called: bool = false,
     control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
     value_shard: ?*anyopaque = null,
     property_keys: ?*anyopaque = null,
@@ -342,13 +343,17 @@ pub fn closeAdmissionAndGetGeneration(instance_id: i32) ?u64 {
     return inst.generation;
 }
 
-pub fn closeAdmissionForGeneration(instance_id: i32, expected_generation: u64) bool {
+pub const CloseAdmissionResult = enum { closed_now, already_closing, not_found };
+
+pub fn closeAdmissionForGeneration(instance_id: i32, expected_generation: u64) CloseAdmissionResult {
     mutex.lock();
     defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return false;
-    if (inst.generation != expected_generation) return false;
+    const inst = instances.get(instance_id) orelse return .not_found;
+    if (inst.generation != expected_generation) return .not_found;
+    if (inst.destroy_called) return .already_closing;
+    inst.destroy_called = true;
     closeInstanceAdmission(inst);
-    return true;
+    return .closed_now;
 }
 
 /// Claim the final runtime teardown for one published instance generation.

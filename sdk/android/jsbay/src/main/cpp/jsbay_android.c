@@ -280,7 +280,8 @@ static void jni_event_handler(const jsbay_engine_event_t *event, void *user_data
 static jboolean install_event_handler(JNIEnv *e, host_hooks *h, jsbay_engine_t id,
                                       jobject eventHandler) {
     if (!eventHandler) {
-        jboolean ok = jsbay_engine_set_event_handler(id, NULL, NULL) == JSBAY_OK;
+        if (jsbay_engine_set_event_handler(id, NULL, NULL) != JSBAY_OK)
+            return JNI_FALSE;
         jobject old_event = NULL;
         pthread_mutex_lock(&g_hooks_lock);
         old_event = h->event;
@@ -289,7 +290,7 @@ static jboolean install_event_handler(JNIEnv *e, host_hooks *h, jsbay_engine_t i
         pthread_mutex_unlock(&g_hooks_lock);
         if (old_event)
             (*e)->DeleteGlobalRef(e, old_event);
-        return ok;
+        return JNI_TRUE;
     }
     jclass cls = (*e)->GetObjectClass(e, eventHandler);
     jmethodID next_mid =
@@ -486,10 +487,11 @@ static jlong create_with_handlers(JNIEnv *e, jclass c, jobject logHandler, jobje
     }
     pthread_mutex_lock(&g_hooks_lock);
     g_hook_ids[slot] = eng;
+    host_hooks *h_slot = &g_hooks[slot];
+    pthread_mutex_unlock(&g_hooks_lock);
     jboolean ok = JNI_TRUE;
     if (eventHandler)
-        ok = install_event_handler(e, &g_hooks[slot], eng, eventHandler);
-    pthread_mutex_unlock(&g_hooks_lock);
+        ok = install_event_handler(e, h_slot, eng, eventHandler);
     if (!ok) {
         (void)jsbay_engine_destroy(eng);
         hooks_clear(e, eng);
@@ -517,9 +519,8 @@ static jboolean set_event_handler(JNIEnv *e, jclass c, jlong id, jobject eventHa
         }
         h->vm = vm;
     }
-    jboolean ok = install_event_handler(e, h, (jsbay_engine_t)id, eventHandler);
     pthread_mutex_unlock(&g_hooks_lock);
-    return ok;
+    return install_event_handler(e, h, (jsbay_engine_t)id, eventHandler);
 }
 static jlongArray get_memory_usage(JNIEnv *e, jclass c, jlong id) {
     (void)c;

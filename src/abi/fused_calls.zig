@@ -315,6 +315,7 @@ inline fn buildAndCallRecordRow(
                 return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), null, out_exception);
             }
         } else if (comptime backend.active_backend == .escargot) {
+            if (val == null) return error.OutOfMemory;
             defer ActiveEngine.freeValue(frame.ctx, val);
             const c = @import("../backend/escargot/c_api.zig");
             const key_ptr: ?[*]const u8 = if (pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
@@ -324,10 +325,12 @@ inline fn buildAndCallRecordRow(
             if (r.value == null and r.exception == null) return error.OutOfMemory;
             ActiveEngine.freeValue(frame.ctx, r.value);
         } else if (comptime backend.isHermesBackend(backend.active_backend)) {
+            if (val == null) return error.OutOfMemory;
             defer ActiveEngine.freeValue(frame.ctx, val);
             const hc = @import("../backend/hermes/c_api.zig");
             const r = hc.hermes_set_atom_result(frame.ctx, obj, pin.backend_key.ptr, val);
             if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
+            if (r.value == null) return error.OutOfMemory;
             ActiveEngine.freeValue(frame.ctx, r.value);
         } else {
             const m = @import("../backend/jsc.zig");
@@ -469,6 +472,12 @@ pub fn localRecordCallManyF64(
         const row_vals = if (field_count == 0) &[_]f64{} else values_ptr.?[run_i * f64_stride ..][0..field_count];
         const dst = if (run_i + 1 == run_count) out_last else null;
         buildAndCallRecordRow(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, active_pins, row_vals, run_i, out_completed, dst, out_exception) catch |err| {
+            if (err == error.InvalidArgument and dst != null) {
+                if (!op_exec.finishOkOrTeardown()) {
+                    if (out_completed) |c| c.* = run_i + 1;
+                    return error.InstanceNotFound;
+                }
+            }
             if (out_completed) |c| c.* = run_i;
             return err;
         };

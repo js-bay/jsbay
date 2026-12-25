@@ -105,13 +105,13 @@ jobs:
                 ;;
               tests/android-sdk/*|tests/apple-sdk/*|tests/ci/*|tests/objc_benchmark_failure_contract.sh)
                 ;;
-              src/*|libs/*|bench/*|sdk/harmony/*|sdk/node/*|sdk/dotnet/*|tests/*|vendor/quickjs*|tools/*|scripts/bench-diff*)
+              src/*|libs/*|bench/*|sdk/common/*|sdk/harmony/*|sdk/node/*|sdk/dotnet/*|tests/*|vendor/quickjs*|tools/*|scripts/bench-diff*)
                 run_core=true
                 ;;
             esac
 
             case "$path" in
-              src/root.zig|src/engine.zig|src/backend.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/c_consumer.c|tests/zig-consumer/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
+              src/root.zig|src/engine.zig|src/backend.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/common/*|sdk/node/*|sdk/dotnet/*|tests/c_consumer.c|tests/zig-consumer/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
                 run_node_windows=true
                 ;;
             esac

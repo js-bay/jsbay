@@ -127,9 +127,8 @@ pub fn setKeyLocal(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque, val: Loca
 }
 
 pub fn hasKeyLocal(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque) c.BoolOpResult {
-    const o = materialize(ctx, obj) orelse return .{ .value = false, .exception = null, .status = 2 };
-    defer release(ctx, o);
-    return c.hermes_has_atom_result(ctx, o.val, key);
+    // Non-object primitives always throw TypeError for `in`; passing null triggers hermesIsNullish without allocating.
+    return c.hermes_has_atom_result(ctx, if (obj.kind == 0) handleOf(obj) else null, key);
 }
 
 pub fn getIndexLocal(ctx: ?*Context, obj: LocalValueC, index: u32) LocalValueC {

@@ -68,7 +68,7 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
   find . -type f \( -name Makefile -o -name '*Makefile*' -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
     | xargs -0 -r sed -i \
       -e "s|C:/Program Files/Git/usr/bin/sh.exe|$CONFIG_SHELL|g" \
-      -e "s|C:\\Program Files\\Git\\usr\\bin\\sh.exe|$CONFIG_SHELL|g"
+      -e 's|C:\\Program Files\\Git\\usr\\bin\\sh.exe|'"$CONFIG_SHELL"'|g'
   # mingw32-make cannot open MSYS /<drive>/ paths. Rewrite them to <DRIVE>:/, including pkgdataMakefile.
   find . -type f \( -name Makefile -o -name '*Makefile*' -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
     | xargs -0 -r sed -i -E 's|(^|[[:space:]"\x27=:])/([a-zA-Z])/|\1\U\2:/|g'

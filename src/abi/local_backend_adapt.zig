@@ -135,10 +135,7 @@ pub fn boxBridgeValue(frame: *LocalFrame, raw_val: ActiveEngine.Value, comptime 
     }
     const type_flags: u8 = if (ActiveEngine.isString(frame.ctx, raw_val)) FLAG_IS_STR else if (ActiveEngine.isObjectVal(frame.ctx, raw_val)) FLAG_IS_OBJ else 0;
     const flags: u8 = type_flags | (if (owned) FLAG_OWNED else 0);
-    return frame.pushBackendWithFlags(raw_val, flags) orelse {
-        if (owned) ActiveEngine.freeValue(frame.ctx, raw_val);
-        return null;
-    };
+    return frame.pushBackendWithFlags(raw_val, flags);
 }
 
 /// Convert an owned backend return value (JSObjectCallAsFunction / JSObjectGetProperty / QJS JSValue) into a Local without unnecessary boxing or JSC Protect.

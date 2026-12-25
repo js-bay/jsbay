@@ -194,9 +194,10 @@ pub export fn jsbay_engine_set_execution_time_limit(engine_raw: u64, millis: u64
     if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const accepted = runtime_control.setExecutionTimeLimit(id, millis);
-    if (!accepted) {
-        return if (lease.inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
+    switch (runtime_control.setExecutionTimeLimitStatus(id, millis)) {
+        .ok => {},
+        .unsupported => return API_UNSUPPORTED,
+        .not_found => return API_INSTANCE_NOT_FOUND,
     }
     if (runtime_control.executionDeadlineMillis(id)) |deadline| {
         native_sync.tightenDeadlinesForInstance(id, deadline);
@@ -211,8 +212,10 @@ pub export fn jsbay_engine_set_execution_budget(engine_raw: u64, millis: u64) c_
     if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (!runtime_control.setExecutionBudget(id, millis)) {
-        return if (lease.inst.execution_policy == .cooperative) API_UNSUPPORTED else API_INSTANCE_NOT_FOUND;
+    switch (runtime_control.setExecutionBudgetStatus(id, millis)) {
+        .ok => {},
+        .unsupported => return API_UNSUPPORTED,
+        .not_found => return API_INSTANCE_NOT_FOUND,
     }
     return API_OK;
 }

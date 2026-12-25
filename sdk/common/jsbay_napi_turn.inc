@@ -514,7 +514,9 @@ static napi_value turnScopeRecordCallNumber(napi_env env, napi_callback_info inf
     if (!engine)
         return nullptr;
     jsbay_local_t fn = 0, this_val = 0, lex = 0;
-    if (argc < 4 || !resolveTurnSlot(engine, env, argv[0], &fn) ||
+    if (argc < 4)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn) ||
         !resolveTurnSlot(engine, env, argv[1], &this_val))
         return nullptr;
     uint32_t klen = 0, vlen = 0;
@@ -1307,7 +1309,9 @@ static napi_value turnScopeImportValue(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_value_t handle = 0;
-    if (argc < 1 || !napiTurnUnwrapRetained(env, engine, argv[0], &handle))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!napiTurnUnwrapRetained(env, engine, argv[0], &handle))
         return nullptr;
     jsbay_local_t local = 0;
     const jsbay_status_t st = jsbay_local_import(engine->active_turn_scope, handle, &local);
