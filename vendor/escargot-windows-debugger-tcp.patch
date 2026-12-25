@@ -94,7 +94,7 @@ diff --git a/src/debugger/DebuggerTcp.cpp b/src/debugger/DebuggerTcp.cpp
 +#if defined(WIN32) || defined(_WIN32)
 +        ssize_t sentBytes = ::send(socket, reinterpret_cast<const char*>(message), static_cast<int>(messageLength), 0);
 +#else
-+        ssize_t sentBytes = ::send(socket, message, messageLength, 0);
++        ssize_t sentBytes = Escargot::send(socket, message, messageLength, 0);
 +#endif
  
          if (sentBytes < 0) {

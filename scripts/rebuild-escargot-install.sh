@@ -65,7 +65,7 @@ elif [[ "$IS_WINDOWS" -eq 1 ]]; then
   CMAKE_PLATFORM_ARGS=(
     -DCMAKE_C_COMPILER="$CC"
     -DCMAKE_CXX_COMPILER="$CXX"
-    -DCMAKE_CXX_FLAGS="-fext-numeric-literals -fpermissive -D_WIN32_WINNT=0x0602"
+    -DCMAKE_CXX_FLAGS="-fext-numeric-literals -fpermissive -D_WIN32_WINNT=0x0602 -DGC_NOT_DLL"
   )
   ESCARGOT_SHELL=OFF
 else
@@ -124,6 +124,10 @@ fi
 BRIDGE_CXX_FLAGS=(-c -std=c++17 -O0 -g)
 if [[ "$IS_WINDOWS" -eq 0 ]]; then
   BRIDGE_CXX_FLAGS+=(-fPIC)
+else
+  # MinGW makes gc_cpp.h inline global operator new/delete as GC_MALLOC/GC_FREE.
+  # libstdc++ allocates std::string with malloc, so that replacement frees non-GC pointers.
+  BRIDGE_CXX_FLAGS+=(-DGC_NOT_DLL)
 fi
 "$CXX" "${BRIDGE_CXX_FLAGS[@]}" -DESCARGOT_DEBUGGER \
   -I "$ROOT/src/backend/escargot" -I "$PREFIX/include" \
