@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "metric": {"name": "verified_tasks", "direction": "higher"},
+  "tasks": [
+    {"id": "loader-resolution", "max_tokens": 5000, "max_seconds": 180},
+    {"id": "error-reporting", "max_tokens": 5000, "max_seconds": 180}
+  ]
+}
