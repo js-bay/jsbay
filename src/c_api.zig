@@ -783,6 +783,7 @@ pub const beginApiOpForGeneration = value_operation.beginApiOpForGeneration;
 pub const beginCleanupApiOp = value_operation.beginCleanupApiOp;
 pub const beginCleanupApiOpForGeneration = value_operation.beginCleanupApiOpForGeneration;
 pub const beginReleaseApiOp = value_operation.beginReleaseApiOp;
+pub const beginReleaseApiOpForGeneration = value_operation.beginReleaseApiOpForGeneration;
 const beginGenerationScopeOp = value_operation.beginGenerationScopeOp;
 
 const apiContext = value_operation.apiContext;

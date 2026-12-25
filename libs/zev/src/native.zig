@@ -331,21 +331,19 @@ fn tickCountWindows() u64 {
 
 fn windowsQpcFrequency() ?u64 {
     const Cache = struct {
-        var cached: u64 = 0;
-        var ready: bool = false;
-        var failed: bool = false;
+        // 0 = uninitialized, -1 = failed, >0 = frequency
+        var state: std.atomic.Value(i64) = std.atomic.Value(i64).init(0);
     };
-    if (Cache.failed) return null;
-    if (!Cache.ready) {
-        var frequency: i64 = 0;
-        if (@backingInt(QueryPerformanceFrequency(&frequency)) == 0 or frequency <= 0) {
-            Cache.failed = true;
-            return null;
-        }
-        Cache.cached = @intCast(frequency);
-        Cache.ready = true;
+    const existing = Cache.state.load(.acquire);
+    if (existing > 0) return @intCast(existing);
+    if (existing < 0) return null;
+    var frequency: i64 = 0;
+    if (@backingInt(QueryPerformanceFrequency(&frequency)) == 0 or frequency <= 0) {
+        Cache.state.store(-1, .release);
+        return null;
     }
-    return Cache.cached;
+    Cache.state.store(frequency, .release);
+    return @intCast(frequency);
 }
 fn getSystemTimeAsFileTime(result: *FileTime) void {
     GetSystemTimeAsFileTime(result);

@@ -1476,8 +1476,9 @@ static napi_value retainValue(napi_env env, napi_callback_info info) {
     napi_value a[1];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *v = nullptr;
-    if (n != 1 ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 1)
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &v))
         return nullptr;
     jsbay_value_t h = 0;
@@ -1507,8 +1508,9 @@ static napi_value getValue(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *v = nullptr;
     std::string key;
-    if (n != 2 || !readUtf8(env, a[1], &key) ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 2 || !readUtf8(env, a[1], &key))
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &v))
         return nullptr;
     jsbay_value_t h = 0, x = 0;
@@ -1528,8 +1530,9 @@ static napi_value setValue(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *o = nullptr, *v = nullptr;
     std::string key;
-    if (n != 3 || !readUtf8(env, a[1], &key) ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 3 || !readUtf8(env, a[1], &key))
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &o) ||
         !checkedValue(env, a[2], o->engine, &v))
         return nullptr;
@@ -1557,8 +1560,9 @@ static napi_value callValue(napi_env env, napi_callback_info info) {
     napi_value a[3];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *fn = nullptr, *self = nullptr;
-    if (n != 3 ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 3)
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &fn) ||
         !checkedValue(env, a[1], fn->engine, &self))
         return nullptr;
@@ -1601,8 +1605,9 @@ static napi_value constructValue(napi_env env, napi_callback_info info) {
     napi_value a[2];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *fn = nullptr;
-    if (n != 2 ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 2)
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &fn))
         return nullptr;
     bool is_array = false;
@@ -1643,8 +1648,9 @@ static napi_value hasValue(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *v = nullptr;
     std::string key;
-    if (n != 2 || !readUtf8(env, a[1], &key) ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 2 || !readUtf8(env, a[1], &key))
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &v))
         return nullptr;
     bool found = false;
@@ -1669,8 +1675,9 @@ static napi_value deleteValue(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *v = nullptr;
     std::string key;
-    if (n != 2 || !readUtf8(env, a[1], &key) ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 2 || !readUtf8(env, a[1], &key))
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &v))
         return nullptr;
     bool deleted = false;
@@ -1694,8 +1701,9 @@ static napi_value keysValue(napi_env env, napi_callback_info info) {
     napi_value a[1];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *v = nullptr;
-    if (n != 1 ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 1)
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &v))
         return nullptr;
     jsbay_value_t h = 0, x = 0;
@@ -1714,8 +1722,9 @@ static napi_value instanceOfValue(napi_env env, napi_callback_info info) {
     napi_value a[2];
     napi_get_cb_info(env, info, &n, a, nullptr, nullptr);
     Value *v = nullptr, *ctor = nullptr;
-    if (n != 2 ||
-        !checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
+    if (n != 2)
+        return statusError(env, JSBAY_INVALID_ARGUMENT);
+    if (!checkedValue(env, a[0], unwrapValue(env, a[0]) ? unwrapValue(env, a[0])->engine : nullptr,
                       &v) ||
         !checkedValue(env, a[1], v->engine, &ctor))
         return nullptr;

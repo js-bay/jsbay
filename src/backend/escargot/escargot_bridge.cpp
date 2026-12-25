@@ -586,6 +586,9 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
             r = value ? value : ValueRef::createUndefined();
             retain(c, r);
         }
+        auto obs_fn = c->error_observer_fn;
+        void *obs_ud = c->error_observer_userdata;
+        int32_t obs_id = c->error_observer_instance_id;
         // Release rejection_mu before toStringWithoutException: coercing an object reason can run JS toString() and reenter onPromiseRejectCallback.
         lock.unlock();
         std::string reason_text;
@@ -595,7 +598,16 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
             release(c, r);
         }
         if (has_observer_item) {
-            notifyErrorObserver(c, 2, observer_item.promise, observer_item.reason);
+            bool obs_still_registered = false;
+            {
+                std::lock_guard<std::mutex> check_lock(c->rejection_mu);
+                obs_still_registered = (obs_fn != nullptr && c->error_observer_fn == obs_fn &&
+                                        c->error_observer_userdata == obs_ud &&
+                                        c->error_observer_instance_id == obs_id);
+            }
+            if (obs_still_registered) {
+                notifyErrorObserver(c, 2, observer_item.promise, observer_item.reason);
+            }
             release(c, observer_item.promise);
             release(c, observer_item.reason);
         }
@@ -618,7 +630,11 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
     if (!c->rejection_fn && !c->error_observer_fn) return;
     // An interrupted checkpoint does not report: candidates stay queued for a later checkpoint.
     if (shouldStopPendingJobDrain(c)) return;
-    c->flushing_rejections = true;
+    struct FlushGuard {
+        bool &flag;
+        explicit FlushGuard(bool &f) : flag(f) { flag = true; }
+        ~FlushGuard() { flag = false; }
+    } flush_guard(c->flushing_rejections);
     for (;;) {
         EscargotContextOpaque::PendingRejection item;
         {
@@ -643,7 +659,6 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
         release(c, item.reason);
         if (stopped || shouldStopPendingJobDrain(c)) break;
     }
-    c->flushing_rejections = false;
 }
 
 extern "C" bool escargot_set_error_observer(EscargotContext *c, int32_t instance_id,
@@ -2546,11 +2561,11 @@ extern "C" EscargotOpResult escargot_value_to_string_result(EscargotContext *c, 
 extern "C" EscargotOpResult escargot_call_result(EscargotContext *c, EscargotValue fn, EscargotValue this_val,
                                                  const EscargotValue *args, size_t argc) {
     EscargotOpResult out{nullptr, nullptr};
-    if (!c || !fn) return out;
+    if (!c) return out;
     try {
         std::vector<ValueRef *> argv(argc);
         for (size_t i = 0; i < argc; i++) argv[i] = args[i] ? asVal(args[i]) : ValueRef::createUndefined();
-        CallPack pack{asVal(fn), this_val ? asVal(this_val) : nullptr, argv.data(), argc};
+        CallPack pack{fn ? asVal(fn) : ValueRef::createUndefined(), this_val ? asVal(this_val) : nullptr, argv.data(), argc};
         auto er = Evaluator::execute(c->ctx.get(),
             [](ExecutionStateRef *state, CallPack *p) -> ValueRef * {
                 ValueRef *recv = p->this_val ? p->this_val : ValueRef::createUndefined();
@@ -2567,7 +2582,7 @@ extern "C" EscargotOpResult escargot_call_result(EscargotContext *c, EscargotVal
 
 extern "C" EscargotOpResult escargot_get_property_result(EscargotContext *c, EscargotValue obj, const char *key) {
     EscargotOpResult out{nullptr, nullptr};
-    if (!c || !obj || !key) return out;
+    if (!c || !key) return out;
     try {
         auto er = Evaluator::execute(c->ctx.get(),
             [](ExecutionStateRef *state, ValueRef *o, const char *k) -> ValueRef * {
@@ -2575,7 +2590,7 @@ extern "C" EscargotOpResult escargot_get_property_result(EscargotContext *c, Esc
                 ObjectRef *target = o->toObject(state);
                 return target->get(state, StringRef::createFromUTF8(k, std::strlen(k)));
             },
-            asVal(obj), key);
+            obj ? asVal(obj) : ValueRef::createUndefined(), key);
         if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
         return opOk(c, er.result);
     } catch (...) {
@@ -2598,20 +2613,20 @@ extern "C" EscargotOpResult escargot_json_parse_result(EscargotContext *c, const
 
 extern "C" EscargotOpResult escargot_json_stringify_result(EscargotContext *c, EscargotValue v) {
     EscargotOpResult out{nullptr, nullptr};
-    if (!c || !v || !c->pristine_json_stringify.get()) return out;
+    if (!c || !c->pristine_json_stringify.get()) return out;
     auto er = Evaluator::execute(c->ctx.get(),
         [](ExecutionStateRef *state, ValueRef *val, ValueRef *stringify) -> ValueRef * {
             ValueRef *args[] = {val};
             return stringify->call(state, ValueRef::createUndefined(), 1, args);
         },
-        asVal(v), c->pristine_json_stringify.get());
+        v ? asVal(v) : ValueRef::createUndefined(), c->pristine_json_stringify.get());
     if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
     return opOk(c, er.result);
 }
 
 extern "C" EscargotOpResult escargot_set_property_result(EscargotContext *c, EscargotValue obj, const char *key, EscargotValue val) {
     EscargotOpResult out{nullptr, nullptr};
-    if (!c || !obj || !key) return out;
+    if (!c || !key) return out;
     auto er = Evaluator::execute(c->ctx.get(),
         [](ExecutionStateRef *state, ValueRef *o, const char *k, ValueRef *v) -> ValueRef * {
             if (!o->isObject()) {
@@ -2623,7 +2638,7 @@ extern "C" EscargotOpResult escargot_set_property_result(EscargotContext *c, Esc
                 v ? v : ValueRef::createUndefined());
             return ValueRef::createUndefined();
         },
-        asVal(obj), key, asVal(val));
+        obj ? asVal(obj) : ValueRef::createUndefined(), key, val ? asVal(val) : ValueRef::createUndefined());
     if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
     return opOk(c, ValueRef::createUndefined());
 }

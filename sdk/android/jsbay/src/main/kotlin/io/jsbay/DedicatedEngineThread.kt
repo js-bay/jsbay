@@ -70,12 +70,18 @@ class DedicatedEngineThread private constructor(
                     try {
                         action.run()
                     } finally {
-                        synchronized(lock) {
-                            isExecutingJob = false
-                            if (shutdownInterruptedJob) {
-                                shutdownInterruptedJob = false
-                                engineRef.get()?.clearInterrupt()
+                        val shouldClear =
+                            synchronized(lock) {
+                                isExecutingJob = false
+                                if (shutdownInterruptedJob) {
+                                    shutdownInterruptedJob = false
+                                    true
+                                } else {
+                                    false
+                                }
                             }
+                        if (shouldClear) {
+                            runCatching { engineRef.get()?.clearInterrupt() }
                         }
                     }
                 }

@@ -43,8 +43,10 @@ internal static class Native
     internal delegate void HostFinalize(IntPtr userData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void LoopTask(IntPtr taskData);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     [return: MarshalAs(UnmanagedType.I1)]
     internal delegate bool LoopSchedule(IntPtr userData, ulong delayMilliseconds, LoopTask task, IntPtr taskData);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void LoopCancel(IntPtr userData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void SyncStart(ulong engine, IntPtr userData, ulong requestId,

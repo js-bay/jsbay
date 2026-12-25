@@ -174,16 +174,6 @@ pub fn generationOf(instance_id: i32) ?u64 {
     return inst.generation;
 }
 
-/// Read the packed backend tag (or null for mono primary) under the registry lock.
-pub fn backendTagOf(instance_id: i32) ?backend.BackendType {
-    mutex.lock();
-    defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return null;
-    return switch (inst.engine_handles) {
-        .mono => null,
-    };
-}
-
 /// Read the generation while synchronous evaluation is admitted.
 pub fn captureEvalGeneration(instance_id: i32) ?u64 {
     mutex.lock();

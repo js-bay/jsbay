@@ -895,7 +895,7 @@ public sealed class Engine : IDisposable
     /// <summary>Any-thread snapshot of this engine; null if closed/tearing down.</summary>
     public InstanceSnapshot? TrySnapshot()
     {
-        if (!open)
+        if (!IsOpen)
         {
             return null;
         }
@@ -949,9 +949,16 @@ public sealed class Engine : IDisposable
     public bool SetEventHandler(EngineEventCallback? handler, IntPtr userData = default)
     {
         RequireOpen();
-        eventHandlerKeepAlive = handler;
-        eventHandlerNative = handler == null ? null : new Native.EngineEventHandler(handler);
-        return Native.SetEventHandler(Id, eventHandlerNative, userData) == Status.Ok;
+        var previousNative = eventHandlerNative;
+        var nextNative = handler == null ? null : new Native.EngineEventHandler(handler);
+        var ok = Native.SetEventHandler(Id, nextNative, userData) == Status.Ok;
+        if (ok)
+        {
+            eventHandlerKeepAlive = handler;
+            eventHandlerNative = nextNative;
+        }
+        GC.KeepAlive(previousNative);
+        return ok;
     }
 
     /// <summary>
@@ -988,7 +995,6 @@ public sealed class Engine : IDisposable
 
     public delegate Value NativeCallback(Value thisValue, IReadOnlyList<Value> args);
     public delegate void SyncStarter(SyncCall call);
-    private delegate Status SimpleNative(int id, out ulong value);
 
     public sealed class CacheOptions
     {
@@ -1524,7 +1530,7 @@ public sealed class Engine : IDisposable
                     }
                     binding.starter(new SyncCall(thisValue, values, completion));
                 }
-                catch (Exception error) { completion.Reject(SafeMessage(error)); }
+                catch (Exception error) { _ = completion.TryReject(SafeMessage(error)); }
                 finally
                 {
                     if (pushed)

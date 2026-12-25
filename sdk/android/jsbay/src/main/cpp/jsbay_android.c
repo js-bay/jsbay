@@ -241,43 +241,85 @@ static void jni_log_handler(jsbay_engine_t engine, jsbay_log_level_t level, cons
 
 static void jni_event_handler(const jsbay_engine_event_t *event, void *user_data) {
     host_hooks *h = user_data;
-    if (!h || !h->event || !h->event_mid || !event)
+    if (!h || !event)
         return;
+    JavaVM *vm = NULL;
+    jobject event_ref = NULL;
+    jmethodID event_mid = NULL;
     bool attached = false;
-    JNIEnv *e = hooks_env(h, &attached);
-    if (!e)
+    JNIEnv *e = NULL;
+    pthread_mutex_lock(&g_hooks_lock);
+    vm = h->vm;
+    if (vm && h->event && h->event_mid) {
+        e = hooks_env(h, &attached);
+        if (e) {
+            event_ref = (*e)->NewLocalRef(e, h->event);
+            event_mid = h->event_mid;
+        }
+    }
+    pthread_mutex_unlock(&g_hooks_lock);
+    if (!e || !event_ref || !event_mid) {
+        if (e && event_ref)
+            (*e)->DeleteLocalRef(e, event_ref);
+        if (attached && vm)
+            (*vm)->DetachCurrentThread(vm);
         return;
+    }
     jstring msg = event->message ? (*e)->NewStringUTF(e, event->message) : NULL;
-    (*e)->CallVoidMethod(e, h->event, h->event_mid, (jint)event->kind, (jlong)event->engine,
+    (*e)->CallVoidMethod(e, event_ref, event_mid, (jint)event->kind, (jlong)event->engine,
                          (jint)event->status, (jlong)event->detail, msg);
     if ((*e)->ExceptionCheck(e))
         (*e)->ExceptionClear(e);
     if (msg)
         (*e)->DeleteLocalRef(e, msg);
-    if (attached)
-        (*h->vm)->DetachCurrentThread(h->vm);
+    (*e)->DeleteLocalRef(e, event_ref);
+    if (attached && vm)
+        (*vm)->DetachCurrentThread(vm);
 }
 
 static jboolean install_event_handler(JNIEnv *e, host_hooks *h, jsbay_engine_t id,
                                       jobject eventHandler) {
-    if (h->event) {
-        (*e)->DeleteGlobalRef(e, h->event);
+    if (!eventHandler) {
+        jboolean ok = jsbay_engine_set_event_handler(id, NULL, NULL) == JSBAY_OK;
+        jobject old_event = NULL;
+        pthread_mutex_lock(&g_hooks_lock);
+        old_event = h->event;
         h->event = NULL;
         h->event_mid = NULL;
-    }
-    if (!eventHandler) {
-        return jsbay_engine_set_event_handler(id, NULL, NULL) == JSBAY_OK;
+        pthread_mutex_unlock(&g_hooks_lock);
+        if (old_event)
+            (*e)->DeleteGlobalRef(e, old_event);
+        return ok;
     }
     jclass cls = (*e)->GetObjectClass(e, eventHandler);
-    h->event_mid = cls ? (*e)->GetMethodID(e, cls, "onEvent", "(IJIJLjava/lang/String;)V") : NULL;
+    jmethodID next_mid =
+        cls ? (*e)->GetMethodID(e, cls, "onEvent", "(IJIJLjava/lang/String;)V") : NULL;
     if (cls)
         (*e)->DeleteLocalRef(e, cls);
-    if (!h->event_mid)
+    if (!next_mid)
         return JNI_FALSE;
-    h->event = (*e)->NewGlobalRef(e, eventHandler);
-    if (!h->event)
+    jobject next_event = (*e)->NewGlobalRef(e, eventHandler);
+    if (!next_event)
         return JNI_FALSE;
-    return jsbay_engine_set_event_handler(id, jni_event_handler, h) == JSBAY_OK;
+    jobject old_event = NULL;
+    jmethodID old_mid = NULL;
+    pthread_mutex_lock(&g_hooks_lock);
+    old_event = h->event;
+    old_mid = h->event_mid;
+    h->event = next_event;
+    h->event_mid = next_mid;
+    pthread_mutex_unlock(&g_hooks_lock);
+    if (jsbay_engine_set_event_handler(id, jni_event_handler, h) != JSBAY_OK) {
+        pthread_mutex_lock(&g_hooks_lock);
+        h->event = old_event;
+        h->event_mid = old_mid;
+        pthread_mutex_unlock(&g_hooks_lock);
+        (*e)->DeleteGlobalRef(e, next_event);
+        return JNI_FALSE;
+    }
+    if (old_event)
+        (*e)->DeleteGlobalRef(e, old_event);
+    return JNI_TRUE;
 }
 
 static jlong create(JNIEnv *e, jclass c) {

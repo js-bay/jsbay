@@ -67,11 +67,11 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
   fi
   find . -type f \( -name Makefile -o -name '*Makefile*' -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
     | xargs -0 -r sed -i \
-      -e 's|C:/Program Files/Git/usr/bin/sh.exe|/c/tools/git-usr/bin/sh.exe|g' \
-      -e 's|C:\\Program Files\\Git\\usr\\bin\\sh.exe|/c/tools/git-usr/bin/sh.exe|g'
-  # mingw32-make cannot open MSYS /c/ paths. Rewrite them to C:/, including pkgdataMakefile.
+      -e "s|C:/Program Files/Git/usr/bin/sh.exe|$CONFIG_SHELL|g" \
+      -e "s|C:\\Program Files\\Git\\usr\\bin\\sh.exe|$CONFIG_SHELL|g"
+  # mingw32-make cannot open MSYS /<drive>/ paths. Rewrite them to <DRIVE>:/, including pkgdataMakefile.
   find . -type f \( -name Makefile -o -name '*Makefile*' -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
-    | xargs -0 -r sed -i -e 's|/c/|C:/|g'
+    | xargs -0 -r sed -i -E 's|(^|[[:space:]"\x27=:])/([a-zA-Z])/|\1\U\2:/|g'
   # g++ 16 libstdc++ __float128 Q suffixes need GNU dialect (icu defaults to -std=c++11 -pedantic).
   if [[ -f ./icudefs.mk ]]; then
     sed -i 's/-std=c++11/-std=gnu++11/g' ./icudefs.mk

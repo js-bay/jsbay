@@ -883,6 +883,8 @@ static napi_value nodeValueBoundary(napi_env env, napi_callback_info info) noexc
         NodeValueInvocation invocation{env, info, Callback};
         const auto status = jsbay_engine_with_access(
             engine->id, invokeNodeValueCallback, &invocation);
+        if (engine->destroy_pending && !engine->destroyed && engine->active_operations == 0 && !engine->loop)
+            finishClose(engine);
         if (status == JSBAY_OK)
             return invocation.result;
         if (status == JSBAY_INSTANCE_NOT_FOUND) {

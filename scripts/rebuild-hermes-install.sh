@@ -186,9 +186,9 @@ elif [[ "$IS_WINDOWS" -eq 1 ]]; then
     "$ROOT/src/backend/hermes/hermes_bridge.cpp" "$ROOT/src/backend/hermes/hermes_esm.cpp" \
     "$ROOT/src/backend/hermes/hermes_inspector.cpp" \
     -lhermesvm -ljsi -lgcc_s
-  BRIDGE_IMPLIB="$(find "$PREFIX/lib" -name 'libhermes_bridge.dll.a' -o -name 'hermes_bridge.dll.a' -print -quit || true)"
+  BRIDGE_IMPLIB="$(find "$PREFIX/lib" \( -name 'libhermes_bridge.dll.a' -o -name 'hermes_bridge.dll.a' \) -print -quit || true)"
   if [[ -z "$BRIDGE_IMPLIB" && -f "$BRIDGE_OUT" ]]; then
-    if [[ -f "${BRIDGE_OUT}.a" ]]; then
+    if [[ -f "${BRIDGE_OUT}.a" && "${BRIDGE_OUT}.a" != "$PREFIX/lib/libhermes_bridge.dll.a" ]]; then
       mv -f "${BRIDGE_OUT}.a" "$PREFIX/lib/libhermes_bridge.dll.a"
     elif command -v gendef >/dev/null 2>&1 && command -v dlltool >/dev/null 2>&1; then
       (cd "$PREFIX/lib" && gendef "$(basename "$BRIDGE_OUT")" && dlltool -d libhermes_bridge.def -l libhermes_bridge.dll.a -D "$(basename "$BRIDGE_OUT")")

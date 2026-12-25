@@ -171,7 +171,7 @@ async function main() {
 async function caseCloseCompleteness() {
   const name = 'close-completeness'
   try {
-    const engine = native.create(9201)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     const v = native.evaluate(engine, '2+2', 'alive.js')
     try {
@@ -202,7 +202,7 @@ async function caseCloseCompleteness() {
 async function caseCloseWhileTimerPending() {
   const name = 'close-while-timer-pending'
   try {
-    const engine = native.create(9202)
+    const engine = native.create()
     let lastGen = 0n
     let timer
     native.attachLoop(engine, (delay, generation) => {
@@ -322,7 +322,7 @@ async function caseNoCloseTerminateEnvCleanup() {
 async function caseWrongThreadClose() {
   const name = 'wrong-thread-close'
   try {
-    const engine = native.create(9205)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     const { status, message } = await new Promise((resolve, reject) => {
       const worker = new Worker(
@@ -455,7 +455,7 @@ async function caseWrongThreadCloseAbi() {
    * while evaluate from other Worker isolate fails differently.
    */
   try {
-    const engine = native.create(9206)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     const interrupted = await new Promise((resolve) => {
       const worker = new Worker(
@@ -504,7 +504,7 @@ async function caseWrongThreadCloseAbi() {
 async function caseLateLoopAfterClose() {
   const name = 'late-tsfn-runLoopTask-after-close'
   try {
-    const engine = native.create(9207)
+    const engine = native.create()
     let capturedGen = 0n
     let timer
     native.attachLoop(engine, (delay, generation) => {
@@ -546,7 +546,7 @@ async function caseLateLoopAfterClose() {
 async function caseSoftException() {
   const name = 'soft-exception'
   try {
-    const engine = native.create(9208)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     let saw = false
     try {
@@ -585,7 +585,7 @@ async function caseTimeLimitInterrupt() {
   const name = 'time-limit-interrupt'
   try {
     const caps = native.capabilities()
-    const engine = native.create(9209)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     if (!caps.executionLimit) {
       try {
@@ -661,7 +661,7 @@ async function caseTimeLimitInterrupt() {
 async function caseMemoryLimit() {
   const name = 'memory-limit'
   try {
-    const engine = native.create(9210)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     const before = native.getMemoryUsage(engine)
     const cap =
@@ -714,7 +714,7 @@ async function caseMemoryLimit() {
 async function caseObservabilityAroundClose() {
   const name = 'observability-around-close'
   try {
-    const engine = native.create(9211)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     const before = native.getMemoryUsage(engine)
     native.runGc(engine)
@@ -744,7 +744,7 @@ async function caseObservabilityAroundClose() {
 async function caseDoubleCloseIdReuse() {
   const name = 'happy-close-then-create-again'
   try {
-    const engine = native.create(9212)
+    const engine = native.create()
     const clear = attachIdleLoop(engine)
     const stop = native.bind(engine, 'stopReuseLoop', () => {
       native.stopLoop(engine)
@@ -760,7 +760,7 @@ async function caseDoubleCloseIdReuse() {
     native.runLoop(engine)
     native.close(engine)
     clear()
-    const engine2 = native.create(9212)
+    const engine2 = native.create()
     const clear2 = attachIdleLoop(engine2)
     const v = native.evaluate(engine2, '7*6', 'reuse2.js')
     try {

@@ -937,9 +937,17 @@ static void resolveCloseWaiters(Engine *engine) {
         !uv_is_closing(reinterpret_cast<uv_handle_t *>(&engine->loop->async)))
         uv_unref(reinterpret_cast<uv_handle_t *>(&engine->loop->async));
     engine->close_loop_referenced = false;
+    bool had_exception = false;
+    napi_value pending_exception = nullptr;
+    if (napi_is_exception_pending(engine->env, &had_exception) == napi_ok && had_exception) {
+        if (napi_get_and_clear_last_exception(engine->env, &pending_exception) != napi_ok)
+            had_exception = false;
+    }
     for (auto deferred : engine->close_waiters)
         napi_resolve_deferred(engine->env, deferred, undefined(engine->env));
     engine->close_waiters.clear();
+    if (had_exception && pending_exception)
+        napi_throw(engine->env, pending_exception);
     if (callback_scope)
         napi_close_callback_scope(engine->env, callback_scope);
     napi_close_handle_scope(engine->env, scope);

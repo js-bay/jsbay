@@ -195,7 +195,9 @@ pub inline fn localImportWithFrame(frame: *LocalFrame, value_handle: u64, out_lo
                 return;
             }
             if (comptime isHandleLocalBackend()) {
-                out_local.* = boxBridgeValue(frame, bv, false) orelse return error.OutOfMemory;
+                const duped = ActiveEngine.dupValue(frame.ctx, bv);
+                if (duped == null and !ActiveEngine.isUndefined(frame.ctx, bv)) return error.OutOfMemory;
+                out_local.* = boxBridgeValue(frame, duped, true) orelse return error.OutOfMemory;
                 return;
             }
             return error.Unsupported;

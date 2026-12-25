@@ -111,7 +111,7 @@ jobs:
             esac
 
             case "$path" in
-              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/c_consumer.c|tests/zig-consumer/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
+              src/root.zig|src/engine.zig|src/backend.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/c_consumer.c|tests/zig-consumer/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
                 run_node_windows=true
                 ;;
             esac

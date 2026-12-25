@@ -204,7 +204,7 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                         @import("local_scope.zig").runWithScopeFrame(inst, state, ctx, inst.allocator, self.callback, self.user_data);
                 }
             };
-            return runUnderFastTurnLease(id, turn_directory.NO_ROUTE, expected_generation, true, as_turn, Action{ .callback = callback, .user_data = user_data });
+            return runUnderFastTurnLease(id, turn_directory.NO_ROUTE, expected_generation, true, true, Action{ .callback = callback, .user_data = user_data });
         }
 
         pub fn tryRunFastValueRetainRef(id: i32, turn_route_id: u16, ref: api_value.HandleRef, out_value: *u64) ?c_int {
@@ -215,8 +215,14 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 if (frame.inst.loop.hasFailedFast()) return API_LOOP_FAILED;
                 if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
                 const shard = api_value.shardFromOpaque(frame.inst.value_shard) orelse api_value.shardForInstance(id) orelse return null;
-                out_value.* = api_value.retainRefInShard(shard, frame.ctx, ref.ref) orelse return API_OUT_OF_MEMORY;
-                return API_OK;
+                return switch (api_value.retainRefInShardResult(shard, frame.ctx, ref.ref)) {
+                    .ok => |h| blk: {
+                        out_value.* = h;
+                        break :blk API_OK;
+                    },
+                    .stale => API_STALE_VALUE,
+                    .out_of_memory => API_OUT_OF_MEMORY,
+                };
             }
             const Action = struct {
                 id: i32,
@@ -224,25 +230,35 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 out_value: *u64,
                 pub inline fn call(self: @This(), inst: *instance_map.EngineInstance, _: *engine_thread.InstanceThreadState, ctx: ActiveEngine.Context) c_int {
                     const shard = api_value.shardFromOpaque(inst.value_shard) orelse api_value.shardForInstance(self.id) orelse return API_STALE_VALUE;
-                    self.out_value.* = api_value.retainRefInShard(shard, ctx, self.ref.ref) orelse return API_OUT_OF_MEMORY;
-                    return API_OK;
+                    return switch (api_value.retainRefInShardResult(shard, ctx, self.ref.ref)) {
+                        .ok => |h| blk: {
+                            self.out_value.* = h;
+                            break :blk API_OK;
+                        },
+                        .stale => API_STALE_VALUE,
+                        .out_of_memory => API_OUT_OF_MEMORY,
+                    };
                 }
             };
             return runUnderFastTurnLease(id, turn_route_id, null, false, false, Action{ .id = id, .ref = ref, .out_value = out_value });
         }
 
         pub fn tryRunFastValueReleaseRef(id: i32, turn_route_id: u16, ref: api_value.HandleRef) ?c_int {
-            if (ref.tag) return API_STALE_VALUE;
             if (findFastFrame(id)) |frame| {
                 if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
                 if (frame.inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
                 if (!engine_thread.canUseFastFrame(frame.thread_state)) return null;
+                if (ref.tag) return API_STALE_VALUE;
                 const shard = api_value.shardFromOpaque(frame.inst.value_shard) orelse api_value.shardForInstance(id) orelse return null;
                 return if (api_value.releaseRefInShard(shard, frame.ctx, ref.ref)) API_OK else API_STALE_VALUE;
             }
             if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
             const tid = engine_thread.currentThreadIdFast();
             const lease = acquireFastTurnPreferred(id, turn_route_id, tid) orelse return null;
+            if (ref.tag) {
+                lease.release();
+                return API_STALE_VALUE;
+            }
             const shard = api_value.shardFromOpaque(lease.inst.value_shard) orelse api_value.shardForInstance(id) orelse {
                 lease.release();
                 return null;
@@ -481,10 +497,21 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return .{ .status = API_INVALID_ARGUMENT };
             if (@import("../runtime/instance_map.zig").isTeardownPending(id)) return .{ .status = API_INSTANCE_NOT_FOUND };
             admission.runBeforeOwnerCheckHookForTesting();
-            if (!api_value.isOwner(id)) return .{ .status = admission.ownerAdmissionFailureStatus(id, API_WRONG_THREAD, API_INSTANCE_NOT_FOUND) };
-            const lease = engine_thread.beginEval(id);
+            if (!api_value.isOwner(id)) {
+                if (expected_generation) |expected| {
+                    if (instance_map.generationOf(id) != expected) return .{ .status = API_INSTANCE_NOT_FOUND };
+                }
+                return .{ .status = admission.ownerAdmissionFailureStatus(id, API_WRONG_THREAD, API_INSTANCE_NOT_FOUND) };
+            }
+            const lease = if (expected_generation) |expected|
+                engine_thread.beginEvalForGeneration(id, expected)
+            else
+                engine_thread.beginEval(id);
             if (!lease.allowed) {
                 if (lease.failure == .out_of_memory) return .{ .status = API_OUT_OF_MEMORY };
+                if (expected_generation) |expected| {
+                    if (instance_map.generationOf(id) != expected) return .{ .status = API_INSTANCE_NOT_FOUND };
+                }
                 return .{ .status = admission.ownerAdmissionFailureStatus(id, API_WRONG_THREAD, API_INSTANCE_NOT_FOUND) };
             }
             const inst = instance_map.getInstance(id) orelse {
@@ -575,6 +602,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
         /// Non-executing release/maintenance admission that remains available after loop failure.
         pub fn beginReleaseApiOp(id: i32) ApiOpResult {
             return beginApiOpModeWithLoopCheck(id, false, false, null);
+        }
+
+        pub fn beginReleaseApiOpForGeneration(id: i32, expected_generation: u64) ApiOpResult {
+            return beginApiOpModeWithLoopCheck(id, false, false, expected_generation);
         }
 
         pub fn apiContext(instance_id: i32) union(enum) { ok: ActiveEngine.Context, status: c_int } {

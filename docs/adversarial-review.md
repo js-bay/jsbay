@@ -19,10 +19,10 @@ This page lists known risks in the experimental Escargot and Hermes backends (`-
 
 | Severity | Finding | Mitigation / note |
 |----------|---------|-------------------|
-| Major | `setMemoryLimit` always false. Hermes heap cap is create-time `GCConfig.MaxHeapSize` via Zig `EngineConfig` / `-Dhermes-max-heap` / `jsbay_engine_options_t.max_heap_size` passed to `jsbay_engine_create`. | Document; C hosts set the heap cap in the create options. |
+| Major | `setMemoryLimit` always returns `JSBAY_UNSUPPORTED`. Hermes heap cap is create-time `GCConfig.MaxHeapSize` via Zig `EngineConfig` / `-Dhermes-max-heap` / `jsbay_engine_options_t.max_heap_size` passed to `jsbay_engine_create`. | Document; C hosts set the heap cap in the create options. |
 | Major | Soft `getMemoryUsage` reuses fields (`malloc_size` ← heap/allocated); not QuickJS layout. | Observation-only; warn SDK consumers. |
 | Major | Hermes ESM is a host shim (not native module codegen); CJS is text-only (no QJS bytecode CJS cache). | Keep capability rows partial / text-only. |
-| Major | Importing the full `engine_thread` suite ≠ all green: Hermes mostly green; Escargot has many EtHost / Interrupt / DestroyDefer Skips. | Publish Skip class tables, not only pass counts. |
+| Major | Running the full owner-thread/C ABI suite ≠ all green across spike backends: Hermes is mostly green; Escargot has EtHost / Interrupt / DestroyDefer skips. | Publish Skip class tables, not only pass counts. |
 
 ## Build / CI / portability
 

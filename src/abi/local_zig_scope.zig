@@ -46,36 +46,42 @@ pub const Scope = struct {
     }
 
     pub inline fn global(self: *Scope) FrameError!Local {
+        try checkScopeOperational(self.frame);
         var out: u64 = 0;
         try localGlobalWithFrame(self.frame, &out);
         return out;
     }
 
     pub inline fn newObject(self: *Scope) FrameError!Local {
+        try checkScopeOperational(self.frame);
         var out: u64 = 0;
         try localNewObjectWithFrame(self.frame, &out);
         return out;
     }
 
     pub inline fn newArray(self: *Scope) FrameError!Local {
+        try checkScopeOperational(self.frame);
         var out: u64 = 0;
         try localNewArrayWithFrame(self.frame, &out);
         return out;
     }
 
     pub inline fn newString(self: *Scope, input: []const u8) FrameError!Local {
+        try checkScopeOperational(self.frame);
         var out: u64 = 0;
         try localNewStringWithFrame(self.frame, input, &out);
         return out;
     }
 
     pub inline fn retain(self: *Scope, val: Local) FrameError!Persistent {
+        try checkScopeOperational(self.frame);
         var out: u64 = 0;
         try localRetainWithFrame(self.frame, val, &out);
         return out;
     }
 
     pub inline fn importValue(self: *Scope, val: Persistent) FrameError!Local {
+        try checkScopeOperational(self.frame);
         var out: u64 = 0;
         try localImportWithFrame(self.frame, val, &out);
         return out;
@@ -164,12 +170,14 @@ pub const Scope = struct {
     }
 
     pub inline fn toNumber(self: *Scope, val: Local) FrameError!f64 {
+        try checkScopeOperational(self.frame);
         var out: f64 = 0;
         try localToNumberWithFrame(self.frame, val, &out);
         return out;
     }
 
     pub inline fn toBool(self: *Scope, val: Local) FrameError!bool {
+        try checkScopeOperational(self.frame);
         var out: bool = false;
         try localToBoolWithFrame(self.frame, val, &out);
         return out;
@@ -177,6 +185,7 @@ pub const Scope = struct {
 
     pub inline fn toUtf8Into(self: *Scope, val: Local, dst: []u8) FrameError!usize {
         self.last_exception = 0;
+        try checkScopeOperational(self.frame);
         var len: usize = 0;
         var exc: u64 = 0;
         localToUtf8IntoWithFrame(self.frame, val, dst.ptr, dst.len, &len, &exc) catch |err| {

@@ -23,14 +23,13 @@ const REFS_MASK: u64 = 0x00FF_FFFF;
 const MAX_REFS: u64 = 0x00FF_FFFE;
 pub const BIT_FAST_READY: u64 = 1 << 24;
 pub const BIT_CLOSING: u64 = 1 << 25;
-pub const BIT_THREAD_ACTIVE: u64 = 1 << 26;
 pub const BIT_EXCLUSIVE: u64 = 1 << 27;
 const BIT_WAITER: u64 = 1 << 28;
 const EPOCH_SHIFT: u6 = 29;
 const EPOCH_UNIT: u64 = 1 << EPOCH_SHIFT;
 const EPOCH_MASK: u64 = ~((@as(u64, 1) << EPOCH_SHIFT) - 1);
 
-const FAST_ELIGIBLE_MASK: u64 = BIT_FAST_READY | BIT_CLOSING | BIT_THREAD_ACTIVE | BIT_EXCLUSIVE;
+const FAST_ELIGIBLE_MASK: u64 = BIT_FAST_READY | BIT_CLOSING | BIT_EXCLUSIVE;
 
 const Slot = struct {
     gate: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -243,7 +242,7 @@ fn ensureRouteLocked(id: i32, generation: u64) ?u16 {
         const slot = &slots[existing];
         if (slot.generation == generation) return existing;
         const g = slot.gate.load(.acquire);
-        const idle_stale = (g & (REFS_MASK | BIT_FAST_READY | BIT_THREAD_ACTIVE | BIT_EXCLUSIVE)) == 0 and slot.exclusive_depth == 0;
+        const idle_stale = (g & (REFS_MASK | BIT_FAST_READY | BIT_EXCLUSIVE)) == 0 and slot.exclusive_depth == 0;
         if (slot.generation == 0 or idle_stale) {
             const next_epoch = (g + EPOCH_UNIT) & EPOCH_MASK;
             slot.instance_id = id;
@@ -355,7 +354,7 @@ pub fn noteFastReady(
     const slot = &slots[route_id];
     const cur = slot.gate.load(.acquire);
     if (slot.generation == generation and (cur & BIT_FAST_READY) != 0) return;
-    if (slot.generation == generation and (cur & (BIT_CLOSING | BIT_THREAD_ACTIVE)) != 0) return;
+    if (slot.generation == generation and (cur & BIT_CLOSING) != 0) return;
     if ((cur & REFS_MASK) != 0) return;
     if (slot.generation == generation and (cur & BIT_EXCLUSIVE) != 0) {
         slot.instance_id = id;
@@ -489,62 +488,6 @@ pub fn waitAndClearOnDestroy(id: i32, generation: u64) void {
     releaseRouteIdLocked(id, route_id);
 }
 
-/// Prevent new fast Turn leases (even before initial slow publish) and wait until any existing fast Turn leases finish before starting an engine thread.
-pub fn enterThreadActiveWait(id: i32, generation: u64) void {
-    pub_mu.lock();
-    defer pub_mu.unlock();
-    const route_id = ensureRouteLocked(id, generation) orelse return;
-    const slot = &slots[route_id];
-    slot.restore_fast_on_leave = false;
-
-    if (slot.generation != generation) {
-        if ((slot.gate.load(.acquire) & REFS_MASK) != 0) return;
-        const cur = slot.gate.load(.acquire);
-        const next_epoch = (cur + EPOCH_UNIT) & EPOCH_MASK;
-        slot.instance_id = id;
-        slot.inst = null;
-        slot.state = null;
-        slot.ctx = undefined;
-        slot.qjs_exec_state = null;
-        slot.owner_tid = 0;
-        slot.exclusive_depth = 0;
-        slot.generation = generation;
-        slot.gate.store(next_epoch | BIT_THREAD_ACTIVE, .release);
-        return;
-    }
-
-    var g = slot.gate.load(.acquire);
-    while (true) {
-        const next = (g & ~BIT_FAST_READY) | BIT_THREAD_ACTIVE;
-        if (slot.gate.cmpxchgWeak(g, next, .acq_rel, .monotonic)) |cur| {
-            g = cur;
-            continue;
-        }
-        break;
-    }
-    waitRefsZeroLocked(slot, generation);
-}
-
-/// Re-allow lazy fast-turn publication after an engine thread fails to start or stops cleanly.
-pub fn leaveThreadActive(id: i32, generation: u64) void {
-    pub_mu.lock();
-    defer pub_mu.unlock();
-    const route_id = lookupRouteLocked(id) orelse return;
-    const slot = &slots[route_id];
-    if (slot.generation != generation) return;
-    slot.restore_fast_on_leave = false;
-
-    var g = slot.gate.load(.acquire);
-    while (true) {
-        const next = g & ~(BIT_THREAD_ACTIVE | BIT_FAST_READY);
-        if (slot.gate.cmpxchgWeak(g, next, .acq_rel, .monotonic)) |cur| {
-            g = cur;
-            continue;
-        }
-        return;
-    }
-}
-
 /// Wait for non-same-thread fast Turn leases before exclusive teardown or foreign pre-start evaluation touches the context.
 pub fn enterExclusiveWait(id: i32, generation: u64, same_thread_allowed_tid: ?u64) bool {
     pub_mu.lock();
@@ -603,7 +546,7 @@ pub fn leaveExclusive(id: i32, generation: u64) void {
     slot.restore_fast_on_leave = false;
     var g = slot.gate.load(.acquire);
     const can_restore = want_restore and
-        (g & (BIT_CLOSING | BIT_THREAD_ACTIVE)) == 0 and
+        (g & BIT_CLOSING) == 0 and
         slot.owner_tid != 0 and
         canRestoreFast(slot, generation);
     while (true) {
@@ -612,7 +555,7 @@ pub fn leaveExclusive(id: i32, generation: u64) void {
             g = cur;
             continue;
         }
-        if (!can_restore and slot.inst == null and (next & (REFS_MASK | BIT_THREAD_ACTIVE)) == 0) {
+        if (!can_restore and slot.inst == null and (next & REFS_MASK) == 0) {
             slot.instance_id = 0;
             slot.generation = 0;
             const next_epoch = (next + EPOCH_UNIT) & EPOCH_MASK;

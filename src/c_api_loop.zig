@@ -35,14 +35,15 @@ const API_UNSUPPORTED = c_api.API_UNSUPPORTED;
 const API_LOOP_FAILED = c_api.API_LOOP_FAILED;
 const noEmbeddedNul = c_api.noEmbeddedNul;
 const beginReleaseApiOp = c_api.beginReleaseApiOp;
+const beginReleaseApiOpForGeneration = c_api.beginReleaseApiOpForGeneration;
 
 pub export fn jsbay_engine_attach_loop(engine_raw: u64, schedule: ?LoopSchedule, cancel: ?LoopCancel, user_data: ?*anyopaque) c_int {
     if (schedule == null or cancel == null) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (instance_registry.isTeardownPending(id) or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    if (instance_registry.generationOf(id) != decoded.generation or instance_registry.isTeardownPending(id) or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
+    if (!api_value.isOwner(id)) return if (instance_registry.generationOf(id) != decoded.generation) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
     const lease = engine_thread.beginEvalForGeneration(id, decoded.generation);
     if (!lease.allowed) {
         if (lease.failure == .out_of_memory) return API_OUT_OF_MEMORY;
@@ -63,8 +64,9 @@ pub export fn jsbay_engine_attach_loop(engine_raw: u64, schedule: ?LoopSchedule,
 pub export fn jsbay_engine_detach_loop(engine_raw: u64) c_int {
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (!api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+    if (instance_registry.generationOf(id) != decoded.generation or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
+    if (!api_value.isOwner(id)) return if (instance_registry.generationOf(id) != decoded.generation) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
     const lease = engine_thread.beginEvalForGeneration(id, decoded.generation);
     if (!lease.allowed) {
         if (lease.failure == .out_of_memory) return API_OUT_OF_MEMORY;
@@ -88,6 +90,7 @@ pub export fn jsbay_engine_loop_status(engine_raw: u64) c_int {
 pub export fn jsbay_engine_run_loop(engine_raw: u64) c_int {
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
+    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
     {
         const lease = instance_registry.beginControlPlane(id) orelse return API_INSTANCE_NOT_FOUND;
         defer lease.end();
@@ -412,11 +415,11 @@ pub export fn jsbay_engine_snapshot(engine_raw: u64, out: ?*InstanceSnapshotC) c
     const flags = ctrl.flags;
 
     inst.task_mutex.lock();
-    const script_queued = inst.task_queue.items.items.len;
+    const script_queued = inst.task_queue.pendingLen();
     inst.task_mutex.unlock();
 
     inst.native_task_queue.mutex.lock();
-    const native_queued = inst.native_task_queue.items.items.len;
+    const native_queued = inst.native_task_queue.pendingLen();
     inst.native_task_queue.mutex.unlock();
 
     // Timer HashMap put/remove/cancelAll mutate under the instance-map registry mutex (withInstance). Sample under that lock.
@@ -513,7 +516,7 @@ pub export fn jsbay_engine_get_memory_usage(engine_raw: u64, out_usage: ?*Memory
 pub export fn jsbay_engine_run_gc(engine_raw: u64) c_int {
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginReleaseApiOp(id)) {
+    var op = switch (beginReleaseApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
@@ -558,12 +561,12 @@ pub export fn jsbay_engine_set_error_observer(
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (instance_registry.isTeardownPending(id) or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const lease = engine_thread.beginEval(id);
+    if (instance_registry.generationOf(id) != decoded.generation or instance_registry.isTeardownPending(id) or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
+    if (!api_value.isOwner(id)) return if (instance_registry.generationOf(id) != decoded.generation) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
+    const lease = engine_thread.beginEvalForGeneration(id, decoded.generation);
     if (!lease.allowed) {
         if (lease.failure == .out_of_memory) return API_OUT_OF_MEMORY;
-        return if (@import("runtime/instance_map.zig").isTeardownPending(id) or !api_value.hasOwner(id)) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
+        return if (instance_registry.generationOf(id) != decoded.generation or instance_registry.isTeardownPending(id) or !api_value.hasOwner(id)) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
     }
     defer engine.finishEvalEntry(id, lease);
     if (@import("runtime/instance_map.zig").getInstance(id)) |inst| {

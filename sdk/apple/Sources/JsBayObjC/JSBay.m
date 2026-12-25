@@ -2541,21 +2541,30 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     size_t need = 0;
     if (jsbay_engine_list(NULL, 0, &need) != JSBAY_OK || need == 0)
         return @[];
-    jsbay_engine_t *buf = (jsbay_engine_t *)malloc(need * sizeof(jsbay_engine_t));
-    if (!buf)
-        return @[];
-    size_t n = 0;
-    if (jsbay_engine_list(buf, need, &n) != JSBAY_OK) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        size_t cap = need;
+        jsbay_engine_t *buf = (jsbay_engine_t *)malloc(cap * sizeof(jsbay_engine_t));
+        if (!buf)
+            return @[];
+        size_t n = 0;
+        if (jsbay_engine_list(buf, cap, &n) != JSBAY_OK) {
+            free(buf);
+            return @[];
+        }
+        if (n > cap && attempt == 0) {
+            free(buf);
+            need = n;
+            continue;
+        }
+        if (n > cap)
+            n = cap;
+        NSMutableArray<NSNumber *> *out = [NSMutableArray arrayWithCapacity:n];
+        for (size_t i = 0; i < n; i++)
+            [out addObject:@(buf[i])];
         free(buf);
-        return @[];
+        return out;
     }
-    if (n > need)
-        n = need;
-    NSMutableArray<NSNumber *> *out = [NSMutableArray arrayWithCapacity:n];
-    for (size_t i = 0; i < n; i++)
-        [out addObject:@(buf[i])];
-    free(buf);
-    return out;
+    return @[];
 }
 + (JSBayInstanceSnapshot *)snapshotForIdentifier:(uint64_t)identifier {
     jsbay_instance_snapshot_t snap = {.struct_size = sizeof(snap)};
@@ -2694,13 +2703,27 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     return jsbay_engine_post_gc(_identifier) == JSBAY_OK;
 }
 - (BOOL)beginShutdownWithGraceMilliseconds:(uint64_t)milliseconds error:(NSError **)error {
-    if (!milliseconds)
+    if (!milliseconds) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_INVALID_ARGUMENT);
         return NO;
+    }
     NSLock *lock = JSBayEngineStateLock();
     [lock lock];
-    BOOL result = self.open && jsbay_engine_begin_shutdown(_identifier, milliseconds) == JSBAY_OK;
+    if (!self.open) {
+        [lock unlock];
+        if (error)
+            *error = JSBayStatusError(JSBAY_INSTANCE_NOT_FOUND);
+        return NO;
+    }
+    jsbay_status_t st = jsbay_engine_begin_shutdown(_identifier, milliseconds);
     [lock unlock];
-    return result;
+    if (st != JSBAY_OK) {
+        if (error)
+            *error = JSBayStatusError(st);
+        return NO;
+    }
+    return YES;
 }
 - (JSBayShutdownStatus *)shutdownStatus {
     NSLock *lock = JSBayEngineStateLock();
@@ -2803,9 +2826,10 @@ static void JSBayBlockDeallocatorTrampoline(void *userData, void *bytes, size_t 
     jsbay_memory_usage_t u;
     memset(&u, 0, sizeof(u));
     u.struct_size = (uint32_t)sizeof(u);
-    if (jsbay_engine_get_memory_usage(_identifier, &u) != JSBAY_OK) {
+    jsbay_status_t st = jsbay_engine_get_memory_usage(_identifier, &u);
+    if (st != JSBAY_OK) {
         if (e)
-            *e = [NSError errorWithDomain:@"JSBay" code:JSBAY_INSTANCE_NOT_FOUND userInfo:nil];
+            *e = JSBayStatusError(st);
         return nil;
     }
     return @{

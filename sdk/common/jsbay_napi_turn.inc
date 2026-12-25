@@ -481,7 +481,9 @@ static napi_value turnScopeCallWithDefaultThis(napi_env env, napi_callback_info 
     if (!engine)
         return nullptr;
     jsbay_local_t fn = 0, out = 0, lex = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &fn))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn))
         return nullptr;
     const size_t call_argc = argc - 1;
     jsbay_local_t stack_args[8];
@@ -575,9 +577,12 @@ static napi_value turnScopeCallManyNumber(napi_env env, napi_callback_info info)
         return nullptr;
     jsbay_local_t fn = 0, this_val = 0, lex = 0;
     int32_t argc_per_call = 0;
-    if (argc < 4 || !resolveTurnSlot(engine, env, argv[0], &fn) ||
-        !resolveTurnSlot(engine, env, argv[1], &this_val) ||
-        napi_get_value_int32(env, argv[3], &argc_per_call) != napi_ok || argc_per_call <= 0)
+    if (argc < 4)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn) ||
+        !resolveTurnSlot(engine, env, argv[1], &this_val))
+        return nullptr;
+    if (napi_get_value_int32(env, argv[3], &argc_per_call) != napi_ok || argc_per_call <= 0)
         return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
     bool sloppy = false;
     if (argc >= 5)
@@ -616,9 +621,12 @@ static napi_value turnScopeRecordCallManyNumber(napi_env env, napi_callback_info
         return nullptr;
     jsbay_local_t fn = 0, this_val = 0, lex = 0;
     int32_t run_count_i = 0, stride_i = 0;
-    if (argc < 6 || !resolveTurnSlot(engine, env, argv[0], &fn) ||
-        !resolveTurnSlot(engine, env, argv[1], &this_val) ||
-        napi_get_value_int32(env, argv[4], &run_count_i) != napi_ok || run_count_i < 0 ||
+    if (argc < 6)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn) ||
+        !resolveTurnSlot(engine, env, argv[1], &this_val))
+        return nullptr;
+    if (napi_get_value_int32(env, argv[4], &run_count_i) != napi_ok || run_count_i < 0 ||
         napi_get_value_int32(env, argv[5], &stride_i) != napi_ok || stride_i < 0)
         return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
     uint32_t klen = 0;
@@ -684,8 +692,12 @@ static napi_value turnScopeGet(napi_env env, napi_callback_info info) {
         return nullptr;
     jsbay_local_t obj = 0, out = 0, lex = 0;
     Utf8Stack<256> name;
-    if (argc < 2 || !resolveTurnSlot(engine, env, argv[0], &obj) || !name.read(env, argv[1]))
+    if (argc < 2)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj))
         return nullptr;
+    if (!name.read(env, argv[1]))
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
     const jsbay_status_t st =
         jsbay_local_get(engine->active_turn_scope, obj, name.utf8(), &out, &lex);
     if (st == JSBAY_OK)
@@ -703,8 +715,13 @@ static napi_value turnScopeSet(napi_env env, napi_callback_info info) {
         return nullptr;
     jsbay_local_t obj = 0, val = 0, lex = 0;
     Utf8Stack<256> name;
-    if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &obj) || !name.read(env, argv[1]) ||
-        !resolveTurnSlot(engine, env, argv[2], &val))
+    if (argc < 3)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj))
+        return nullptr;
+    if (!name.read(env, argv[1]))
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[2], &val))
         return nullptr;
     const jsbay_status_t st =
         jsbay_local_set(engine->active_turn_scope, obj, name.utf8(), val, &lex);
@@ -723,7 +740,9 @@ static napi_value turnScopeGetKey(napi_env env, napi_callback_info info) {
         return nullptr;
     jsbay_local_t obj = 0, out = 0, lex = 0;
     jsbay_key_t key = 0;
-    if (argc < 2 || !resolveTurnSlot(engine, env, argv[0], &obj) ||
+    if (argc < 2)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj) ||
         !resolveTurnKey(engine, env, argv[1], &key))
         return nullptr;
     const jsbay_status_t st = jsbay_local_get_key(engine->active_turn_scope, obj, key, &out, &lex);
@@ -742,7 +761,9 @@ static napi_value turnScopeSetKey(napi_env env, napi_callback_info info) {
         return nullptr;
     jsbay_local_t obj = 0, val = 0, lex = 0;
     jsbay_key_t key = 0;
-    if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &obj) ||
+    if (argc < 3)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj) ||
         !resolveTurnKey(engine, env, argv[1], &key) || !resolveTurnSlot(engine, env, argv[2], &val))
         return nullptr;
     const jsbay_status_t st = jsbay_local_set_key(engine->active_turn_scope, obj, key, val, &lex);
@@ -762,7 +783,9 @@ static napi_value turnScopeSetKeyNumber(napi_env env, napi_callback_info info) {
     jsbay_local_t obj = 0, lex = 0;
     jsbay_key_t key = 0;
     double number = 0;
-    if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &obj) ||
+    if (argc < 3)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj) ||
         !resolveTurnKey(engine, env, argv[1], &key))
         return nullptr;
     if (napi_get_value_double(env, argv[2], &number) != napi_ok)
@@ -785,7 +808,9 @@ static napi_value turnScopeSetKeyBool(napi_env env, napi_callback_info info) {
     jsbay_local_t obj = 0, lex = 0;
     jsbay_key_t key = 0;
     bool flag = false;
-    if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &obj) ||
+    if (argc < 3)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj) ||
         !resolveTurnKey(engine, env, argv[1], &key))
         return nullptr;
     if (napi_get_value_bool(env, argv[2], &flag) != napi_ok)
@@ -808,7 +833,9 @@ static napi_value turnScopeSetKeyString(napi_env env, napi_callback_info info) {
     jsbay_local_t obj = 0, str_local = 0, lex = 0;
     jsbay_key_t key = 0;
     Utf8Stack<512> str;
-    if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &obj) ||
+    if (argc < 3)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj) ||
         !resolveTurnKey(engine, env, argv[1], &key))
         return nullptr;
     if (!str.read(env, argv[2]))
@@ -832,7 +859,9 @@ static napi_value turnScopeGetIndex(napi_env env, napi_callback_info info) {
         return nullptr;
     jsbay_local_t obj = 0, out = 0, lex = 0;
     uint32_t index = 0;
-    if (argc < 2 || !resolveTurnSlot(engine, env, argv[0], &obj))
+    if (argc < 2)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj))
         return nullptr;
     if (napi_get_value_uint32(env, argv[1], &index) != napi_ok)
         return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
@@ -853,7 +882,9 @@ static napi_value turnScopeSetIndex(napi_env env, napi_callback_info info) {
         return nullptr;
     jsbay_local_t obj = 0, val = 0, lex = 0;
     uint32_t index = 0;
-    if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &obj) ||
+    if (argc < 3)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj) ||
         !resolveTurnSlot(engine, env, argv[2], &val))
         return nullptr;
     if (napi_get_value_uint32(env, argv[1], &index) != napi_ok)
@@ -874,7 +905,9 @@ static napi_value turnScopeCall0(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t fn = 0, this_val = JSBAY_LOCAL_UNDEFINED, out = 0, lex = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &fn))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn))
         return nullptr;
     if (argc >= 2 && !resolveTurnSlot(engine, env, argv[1], &this_val))
         return nullptr;
@@ -894,7 +927,9 @@ static napi_value turnScopeCall1(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t fn = 0, this_val = 0, a0 = 0, out = 0, lex = 0;
-    if (argc < 3 || !resolveTurnSlot(engine, env, argv[0], &fn) ||
+    if (argc < 3)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn) ||
         !resolveTurnSlot(engine, env, argv[1], &this_val) ||
         !resolveTurnSlot(engine, env, argv[2], &a0))
         return nullptr;
@@ -914,7 +949,9 @@ static napi_value turnScopeCall2(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t fn = 0, this_val = 0, a0 = 0, a1 = 0, out = 0, lex = 0;
-    if (argc < 4 || !resolveTurnSlot(engine, env, argv[0], &fn) ||
+    if (argc < 4)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn) ||
         !resolveTurnSlot(engine, env, argv[1], &this_val) ||
         !resolveTurnSlot(engine, env, argv[2], &a0) || !resolveTurnSlot(engine, env, argv[3], &a1))
         return nullptr;
@@ -942,7 +979,9 @@ static napi_value turnScopeCall(napi_env env, napi_callback_info info) {
             return nullptr;
     }
     jsbay_local_t fn = 0, this_val = JSBAY_LOCAL_UNDEFINED, out = 0, lex = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &fn))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &fn))
         return nullptr;
     if (argc >= 2 && !resolveTurnSlot(engine, env, argv[1], &this_val))
         return nullptr;
@@ -984,7 +1023,9 @@ static napi_value turnScopeCallKey(napi_env env, napi_callback_info info) {
     }
     jsbay_local_t obj = 0, fn = 0, out = 0, lex = 0;
     jsbay_key_t key = 0;
-    if (argc < 2 || !resolveTurnSlot(engine, env, argv[0], &obj) ||
+    if (argc < 2)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &obj) ||
         !resolveTurnKey(engine, env, argv[1], &key))
         return nullptr;
     const jsbay_status_t get_st =
@@ -1051,7 +1092,9 @@ static napi_value turnScopeToNumber(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t val = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &val))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &val))
         return nullptr;
     double number = 0;
     const jsbay_status_t st = jsbay_local_to_number(engine->active_turn_scope, val, &number);
@@ -1069,7 +1112,9 @@ static napi_value turnScopeToBool(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t val = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &val))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &val))
         return nullptr;
     bool flag = false;
     const jsbay_status_t st = jsbay_local_to_bool(engine->active_turn_scope, val, &flag);
@@ -1114,7 +1159,9 @@ static napi_value turnScopeToString(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t val = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &val))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &val))
         return nullptr;
     return turnScopeStringOut(env, engine, val, jsbay_local_to_utf8_into);
 }
@@ -1126,7 +1173,9 @@ static napi_value turnScopeToJson(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t val = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &val))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &val))
         return nullptr;
     return turnScopeStringOut(env, engine, val, jsbay_local_to_json_into);
 }
@@ -1138,7 +1187,9 @@ static napi_value turnScopeCopyBuffer(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t val = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &val))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &val))
         return nullptr;
     uint8_t stack[4096];
     size_t needed = 0;
@@ -1238,7 +1289,9 @@ static napi_value turnScopeRetainValue(napi_env env, napi_callback_info info) {
     if (!engine)
         return nullptr;
     jsbay_local_t val = 0;
-    if (argc < 1 || !resolveTurnSlot(engine, env, argv[0], &val))
+    if (argc < 1)
+        return napiTurnThrowStatus(env, JSBAY_INVALID_ARGUMENT);
+    if (!resolveTurnSlot(engine, env, argv[0], &val))
         return nullptr;
     jsbay_value_t retained = 0;
     const jsbay_status_t st = jsbay_local_retain(engine->active_turn_scope, val, &retained);

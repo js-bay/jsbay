@@ -170,6 +170,55 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `jsbay_engine_event_t` | `include/jsbay.h` | `uint32_t struct_size; jsbay_engine_event_kind_t kind; jsbay_engine_t engine; int32_t status; uint64_t detail; const char *message;` |
 | `jsbay_error_event_t` | `include/jsbay.h` | `uint32_t struct_size; jsbay_error_kind_t kind; jsbay_engine_t engine; jsbay_value_t promise; jsbay_value_t value;` |
 
+## Callback types (15)
+
+| Type | Header | Signature |
+| --- | --- | --- |
+| `jsbay_log_handler_t` | `include/jsbay.h` | `typedef void (*jsbay_log_handler_t)(jsbay_engine_t engine, jsbay_log_level_t level, const char *message, void *user_data)` |
+| `jsbay_value_scope_callback_t` | `include/jsbay.h` | `typedef void (*jsbay_value_scope_callback_t)(void *user_data)` |
+| `jsbay_submission_callback_t` | `include/jsbay.h` | `typedef void (*jsbay_submission_callback_t)(jsbay_engine_t engine, jsbay_submission_status_t status, const uint8_t *error_data, size_t error_len, void *user_data)` |
+| `jsbay_engine_event_handler_t` | `include/jsbay.h` | `typedef void (*jsbay_engine_event_handler_t)(const jsbay_engine_event_t *event, void *user_data)` |
+| `jsbay_error_observer_t` | `include/jsbay.h` | `typedef void (*jsbay_error_observer_t)(const jsbay_error_event_t *event, void *user_data)` |
+| `jsbay_bytes_deallocator_t` | `include/jsbay.h` | `typedef void (*jsbay_bytes_deallocator_t)(void *user_data, void *bytes, size_t len)` |
+| `jsbay_host_finalize_t` | `include/jsbay.h` | `typedef void (*jsbay_host_finalize_t)(void *user_data)` |
+| `jsbay_local_scope_callback_t` | `include/jsbay.h` | `typedef jsbay_status_t (*jsbay_local_scope_callback_t)(jsbay_scope_t scope, void *user_data)` |
+| `jsbay_local_callback_t` | `include/jsbay.h` | `typedef jsbay_status_t (*jsbay_local_callback_t)(jsbay_scope_t scope, void *user_data, jsbay_local_t this_value, size_t argc, const jsbay_local_t *args, jsbay_local_t *out_value, jsbay_local_t *out_exception)` |
+| `jsbay_local_buffer_borrow_t` | `include/jsbay.h` | `typedef jsbay_status_t (*jsbay_local_buffer_borrow_t)(const uint8_t *bytes, size_t len, void *user_data)` |
+| `jsbay_local_f64_callback_t` | `include/jsbay.h` | `typedef jsbay_status_t (*jsbay_local_f64_callback_t)(void *user_data, size_t argc, const double *args, double *out_value)` |
+| `jsbay_loop_task_t` | `include/jsbay.h` | `typedef void (*jsbay_loop_task_t)(void *task_data)` |
+| `jsbay_loop_schedule_t` | `include/jsbay.h` | `typedef bool (*jsbay_loop_schedule_t)(void *user_data, uint64_t delay_ms, jsbay_loop_task_t task, void *task_data)` |
+| `jsbay_loop_cancel_t` | `include/jsbay.h` | `typedef void (*jsbay_loop_cancel_t)(void *user_data)` |
+| `jsbay_native_sync_start_t` | `include/jsbay_sync.h` | `typedef void (*jsbay_native_sync_start_t)(jsbay_engine_t engine, void *user_data, uint64_t request_id, jsbay_value_t this_value, size_t argc, const jsbay_value_t *args)` |
+
+## Constants and sentinel macros (6)
+
+| Macro | Header | Value |
+| --- | --- | --- |
+| `JSBAY_ENGINE_INVALID` | `include/jsbay.h` | `((jsbay_engine_t)0)` |
+| `JSBAY_LOCAL_EMPTY` | `include/jsbay.h` | `((jsbay_local_t)0ULL)` |
+| `JSBAY_LOCAL_UNDEFINED` | `include/jsbay.h` | `((jsbay_local_t)0xFFFA000000000000ULL)` |
+| `JSBAY_LOCAL_NULL` | `include/jsbay.h` | `((jsbay_local_t)0xFFFA000000000001ULL)` |
+| `JSBAY_LOCAL_FALSE` | `include/jsbay.h` | `((jsbay_local_t)0xFFF9000000000000ULL)` |
+| `JSBAY_LOCAL_TRUE` | `include/jsbay.h` | `((jsbay_local_t)0xFFF9000000000001ULL)` |
+
+## Inline local-value helpers (13)
+
+| Helper | Header | Signature |
+| --- | --- | --- |
+| `JSBAY_LOCAL_BOOL` | `include/jsbay.h` | `static inline jsbay_local_t JSBAY_LOCAL_BOOL(bool b)` |
+| `JSBAY_LOCAL_I32` | `include/jsbay.h` | `static inline jsbay_local_t JSBAY_LOCAL_I32(int32_t v)` |
+| `JSBAY_LOCAL_F64` | `include/jsbay.h` | `static inline jsbay_local_t JSBAY_LOCAL_F64(double v)` |
+| `JSBAY_LOCAL_IS_UNDEFINED` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_UNDEFINED(jsbay_local_t v)` |
+| `JSBAY_LOCAL_IS_NULL` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_NULL(jsbay_local_t v)` |
+| `JSBAY_LOCAL_IS_BOOL` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_BOOL(jsbay_local_t v)` |
+| `JSBAY_LOCAL_AS_BOOL` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_AS_BOOL(jsbay_local_t v)` |
+| `JSBAY_LOCAL_IS_I32` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_I32(jsbay_local_t v)` |
+| `JSBAY_LOCAL_AS_I32` | `include/jsbay.h` | `static inline int32_t JSBAY_LOCAL_AS_I32(jsbay_local_t v)` |
+| `JSBAY_LOCAL_IS_DOUBLE` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_DOUBLE(jsbay_local_t v)` |
+| `JSBAY_LOCAL_IS_NUMBER` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_NUMBER(jsbay_local_t v)` |
+| `JSBAY_LOCAL_AS_F64` | `include/jsbay.h` | `static inline double JSBAY_LOCAL_AS_F64(jsbay_local_t v)` |
+| `JSBAY_LOCAL_IS_SSO` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_SSO(jsbay_local_t v)` |
+
 ## Exported functions (105 total)
 
 ### `include/jsbay.h` (97)
@@ -182,7 +231,7 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `jsbay_engine_version` | `jsbay_status_t jsbay_engine_version(jsbay_engine_version_info_t *out)` |
 | `jsbay_engine_create` | `jsbay_status_t jsbay_engine_create(const jsbay_engine_options_t *options, jsbay_engine_t *out_engine)` |
 | `jsbay_engine_destroy` | `jsbay_status_t jsbay_engine_destroy(jsbay_engine_t engine)` |
-| `jsbay_engine_with_access` | `jsbay_status_t jsbay_engine_with_access(jsbay_engine_t engine, jsbay_engine_access_callback_t callback, void *user_data)` |
+| `jsbay_engine_with_access` | `jsbay_status_t jsbay_engine_with_access(jsbay_engine_t engine, jsbay_value_scope_callback_t callback, void *user_data)` |
 | `jsbay_engine_request_interrupt` | `jsbay_status_t jsbay_engine_request_interrupt(jsbay_engine_t engine)` |
 | `jsbay_engine_clear_interrupt` | `jsbay_status_t jsbay_engine_clear_interrupt(jsbay_engine_t engine)` |
 | `jsbay_engine_cancel` | `jsbay_status_t jsbay_engine_cancel(jsbay_engine_t engine)` |

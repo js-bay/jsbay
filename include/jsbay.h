@@ -223,10 +223,10 @@ typedef struct {
 jsbay_status_t jsbay_engine_create(const jsbay_engine_options_t *options, jsbay_engine_t *out_engine);
 /* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone (including waking a blocking run_loop). Returns JSBAY_INSTANCE_NOT_FOUND for stale/unknown handles. */
 jsbay_status_t jsbay_engine_destroy(jsbay_engine_t engine);
-typedef void (*jsbay_engine_access_callback_t)(void *user_data);
+typedef void (*jsbay_value_scope_callback_t)(void *user_data);
 /* Run a synchronous callback on the owner thread while the handle's engine is admitted and pinned. Does not enter JavaScript execution, remains available after loop failure (JSBAY_LOOP_FAILED) so hosts can release values during teardown, and installs a fast access frame so nested C ABI calls inside the callback skip repeated admission. */
 jsbay_status_t jsbay_engine_with_access(jsbay_engine_t engine,
-                                        jsbay_engine_access_callback_t callback,
+                                        jsbay_value_scope_callback_t callback,
                                         void *user_data);
 /* Thread-safe. Refuses stale handles and pins the instance until the interrupt request is recorded. */
 jsbay_status_t jsbay_engine_request_interrupt(jsbay_engine_t engine);

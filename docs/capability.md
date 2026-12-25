@@ -30,8 +30,8 @@ Scope: eval, value/object, Promise (+ host rejection tracker), buffers, timers, 
 | bytecode / .hbc blob | **no** | no Public bytecode blob API |
 | disk bytecode cache | **no** | |
 | native_handle | **partial** | ExtraData opaque + call + finalize (teardown-forced; no GC finalizer — UAF with pending_finals); MethodBox this-binding; no QJS class_id / CallbackStore suite |
-| engine_thread / thick C ABI | **partial** | full suite; hostInstall **same-thread only**; `skipEscargotEtHost` kept (Context thread-affine); DestroyDefer×2 permanent (bdwgc ABRT); mid-script interrupt **permanent** (no EscargotPublic hook) |
-| heap limit / interrupt | **partial** | `runGc` → `Memory::gc`; soft `getMemoryUsage` via `Memory::heapSize`/`totalSize`; no mid-script interrupt; `requestInterrupt` returns `true` only while a typed error observer is registered (latching to stop pending job drains and async error delivery) and `false` otherwise; `setMemoryLimit`→false; no create-time heap cap |
+| owner-thread / C ABI | **partial** | full suite; hostInstall **same-thread only**; `skipEscargotEtHost` kept (Context thread-affine); DestroyDefer×2 permanent (bdwgc ABRT); mid-script interrupt **permanent** (no EscargotPublic hook) |
+| heap limit / interrupt | **partial** | `runGc` → `Memory::gc`; soft `getMemoryUsage` via `Memory::heapSize`/`totalSize`; no mid-script interrupt; `requestInterrupt` returns `true` only while a typed error observer is registered (latching to stop pending job drains and async error delivery) and `false` otherwise; `setMemoryLimit`→`JSBAY_UNSUPPORTED`; no create-time heap cap |
 | inspector / CDP / debugger | **yes** | Shared transport and native execution hooks; line breakpoints, stepping, source retrieval, and top-frame evaluation |
 | rejection tracker | **yes** | `registerPromiseRejectCallback`; report after microtask drain |
 | buffer copy / transferable | **partial** | native transfer green; C `copyBuffer` imported; DataView OOB-after-resize → INVALID (aligned with QJS) |
@@ -182,7 +182,7 @@ Supported threading configuration: `ENABLE_THREADING`, `ENABLE_TLS_ACCESS_BY_PTH
 ## Remaining skips (engine / API limits)
 
 - **Escargot mid-script interrupt — permanent**: no hook in `EscargotPublic.h` (this pin)
-- **`setMemoryLimit` — permanent false** both backends; Hermes **create-time** max heap via Zig `EngineConfig.max_heap_size` or `-Dhermes-max-heap=N` (bytes; 0=default 3GiB). **`jsbay_engine_create`** exposes create-time `max_heap_size` (Hermes) through `jsbay_engine_options_t`; `NULL` options leave 0. `set_memory_limit` still false on spike.
+- **`setMemoryLimit` — permanent `JSBAY_UNSUPPORTED`** on both backends; Hermes **create-time** max heap via Zig `EngineConfig.max_heap_size` or `-Dhermes-max-heap=N` (bytes; 0=default 3GiB). **`jsbay_engine_create`** exposes create-time `max_heap_size` (Hermes) through `jsbay_engine_options_t`; `NULL` options leave 0. `jsbay_engine_set_memory_limit` still returns `JSBAY_UNSUPPORTED` on spike.
 - **User `requestInterrupt`**: `supportsMidScriptUserInterrupt()==false` (no mid-script abort; `JSBAY_CAP_INTERRUPT_DEADLINE` is unset), so Hermes mid-script interruption remains stop/destroy only. `requestInterrupt` returns `true` only while a typed error observer is registered (and on Hermes when non-cooperative) to stop pending job drains and async error delivery, and `false` otherwise.
 - **`getMemoryUsage` soft stats** (Escargot `Memory::heapSize`/`totalSize`; Hermes `instrumentation().getHeapInfo`)
 - Hermes stop/destroy: soft `watchTimeLimit` + `softRearmHermesStopAfterHost` + idle drain
@@ -195,7 +195,7 @@ Supported threading configuration: `ENABLE_THREADING`, `ENABLE_TLS_ACCESS_BY_PTH
 
 **Near QuickJS experience (usable spike main paths)**
 - eval / value / object_ops / Promise / text CJS / host throw / native_handle (method + finalize)
-- Hermes: engine_thread contracts including destroy-defer, soft interrupt, bind_sync, exotic TypedArray copy
+- Hermes: owner-thread C ABI contracts including destroy-defer, soft interrupt, bind_sync, exotic TypedArray copy
 - Escargot: THREADING smoke, same-thread host, ESM ModuleLoader, basic buffers
 - Both: `runGc` + soft `getMemoryUsage` (observation-only; not QuickJS malloc layout)
 - Hermes: create-time heap cap via `EngineConfig.max_heap_size` / `-Dhermes-max-heap` / `jsbay_engine_create` using `jsbay_engine_options_t.max_heap_size` (not runtime `setMemoryLimit`)

@@ -92,7 +92,7 @@ The JavaScript event loop owns its monotonic clock, timers, waiting, and wakeups
 
 `jsbay_engine_suspend` / `jsbay_engine_resume` / `jsbay_engine_is_suspended` are thread-safe keep-alive controls. Suspend is orthogonal to attach: it keeps the VM and Host binding, cancels only a pending platform schedule, and blocks new turns until resume. It is not `stop_loop` (exit a blocking run), not `detach_loop` (drop the Host), and not `destroy`. Resume must not drop registered timers or queued tasks; overdue work catches up on real monotonic time after Show.
 
-`jsbay_engine_list` and `jsbay_engine_snapshot` are thread-safe observability pulls. Snapshot `struct_size` must be `sizeof(jsbay_instance_snapshot_t)`. Missing or teardown-pending instances return false from snapshot; list omits teardown-pending ids. Snapshot `flags` bit2 is reserved/unused (teardown is not reported as a flag).
+`jsbay_engine_list` and `jsbay_engine_snapshot` are thread-safe observability pulls. Snapshot `struct_size` must be `sizeof(jsbay_instance_snapshot_t)`. Missing or teardown-pending instances return `JSBAY_INSTANCE_NOT_FOUND` from snapshot; list omits teardown-pending handles. Snapshot `flags` bit2 is reserved/unused (teardown is not reported as a flag).
 
 Persistent bytecode cache is optional and only active when both cache directory and version are supplied. Cache read, write, and compile failures fall back to one source execution; a cache failure must not run source twice. A cache hit means executable cached bytes were used, even if that code throws.
 
@@ -102,7 +102,7 @@ Owner-thread observability: `jsbay_engine_get_memory_usage`, `jsbay_engine_run_g
 
 ## Native Promise extension
 
-`include/jsbay_async.h` exposes native Promise creation and settlement. Call `jsbay_promise_create` on the owner thread to obtain an owned Promise value and an opaque request ID. All three output pointers are required. Releasing the public Promise handle does not cancel the request; the engine retains the resolving functions until settlement or destruction. A request reserves one pending-call slot. Primary backend instances use their native Promise implementation; non-primary instances in a packed library return `JSBAY_UNSUPPORTED`.
+`include/jsbay_async.h` exposes native Promise creation and settlement. Call `jsbay_promise_create` on the owner thread to obtain an owned Promise value and an opaque request ID. All three output pointers are required. Releasing the public Promise handle does not cancel the request; the engine retains the resolving functions until settlement or destruction. A request reserves one pending-call slot. Supported backend instances use their native Promise implementation.
 
 | Function | Calling thread | Result ownership |
 | --- | --- | --- |

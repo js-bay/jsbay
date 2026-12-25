@@ -614,6 +614,9 @@ extern "C" void hermes_context_free(JsbayHermesContext *ctx) {
     if (!ctx) return;
     ctx->rejection_fn = nullptr;
     ctx->rejection_ud = nullptr;
+    ctx->error_observer_fn = nullptr;
+    ctx->error_observer_ud = nullptr;
+    ctx->observer_reported.clear();
     ++ctx->rejection_registration_generation;
     ctx->pending_rejections.clear();
     ctx->tracker_pending_unhandled.clear();
@@ -2249,9 +2252,9 @@ extern "C" HermesOpResult hermes_json_parse_result(JsbayHermesContext *c, const 
 
 extern "C" HermesOpResult hermes_json_stringify_result(JsbayHermesContext *c, HermesValue v) {
     HermesOpResult out{nullptr, nullptr};
-    if (!c || !c->rt || !v || !c->pristine_json_stringify) return out;
+    if (!c || !c->rt || !c->pristine_json_stringify) return out;
     try {
-        return hopOk(c, c->pristine_json_stringify->call(*c->rt, *asVal(v)));
+        return hopOk(c, c->pristine_json_stringify->call(*c->rt, v ? jsi::Value(*c->rt, *asVal(v)) : jsi::Value::undefined()));
     } catch (const jsi::JSError &e) {
         return hopFail(c, jsi::Value(*c->rt, e.value()));
     } catch (...) {
@@ -4053,6 +4056,14 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
         ctx->error_observer_fn = nullptr;
         ctx->error_observer_ud = nullptr;
         ctx->observer_reported.clear();
+        ++ctx->rejection_registration_generation;
+        if (!ctx->rejection_fn) {
+            ctx->tracker_pending_unhandled.clear();
+            ctx->tracker_pending_unhandled_ids.clear();
+            ctx->tracker_pending_handled.clear();
+            ctx->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
+            ctx->tracker_formatting_handled = false;
+        }
         return true;
     }
     if (!ctx->rejection_hook_installed && !hermes_install_rejection_hook(ctx)) return false;
@@ -4160,9 +4171,12 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                         // Handled before flush; unhandled record dropped on drain in O(1).
                     } else {
                         auto reported = ctx->observer_reported.find(id);
-                        if (reported != ctx->observer_reported.end() && ctx->error_observer_fn) {
-                            hermes_notify_error_observer(ctx, 2, reported->second.first, reported->second.second);
+                        if (reported != ctx->observer_reported.end()) {
+                            auto item = std::move(reported->second);
                             ctx->observer_reported.erase(reported);
+                            if (ctx->error_observer_fn) {
+                                hermes_notify_error_observer(ctx, 2, item.first, item.second);
+                            }
                         }
                         std::string reason_str;
                         if (count >= 2 && args[1].isString()) {

@@ -1265,16 +1265,20 @@ public final class Engine {
     var total: Int = 0
     let countStatus = jsbay_engine_list(nil, 0, &total)
     guard countStatus == JSBAY_OK, total > 0 else { return [] }
-    var engines = [jsbay_engine_t](repeating: 0, count: total)
-    var written: Int = 0
-    let status = engines.withUnsafeMutableBufferPointer { buf in
-      jsbay_engine_list(buf.baseAddress, buf.count, &written)
+    for attempt in 0..<2 {
+      var engines = [jsbay_engine_t](repeating: 0, count: total)
+      var written: Int = 0
+      let status = engines.withUnsafeMutableBufferPointer { buf in
+        jsbay_engine_list(buf.baseAddress, buf.count, &written)
+      }
+      guard status == JSBAY_OK else { return [] }
+      if written > total && attempt == 0 {
+        total = written
+        continue
+      }
+      return written < total ? Array(engines.prefix(written)) : engines
     }
-    guard status == JSBAY_OK else { return [] }
-    if written < total {
-      return Array(engines.prefix(written))
-    }
-    return engines
+    return []
   }
 
   public static func snapshot(identifier: jsbay_engine_t) -> InstanceSnapshot? {

@@ -14,7 +14,7 @@ typedef void (*jsbay_native_sync_start_t)(jsbay_engine_t engine, void *user_data
     const jsbay_value_t *args);
 
 typedef enum {
-    JSBAY_SYNC_PAYLOAD_UTF8_STRING = 0, /* jsbay_value_new_string / new_error */
+    JSBAY_SYNC_PAYLOAD_UTF8_STRING = 0, /* UTF-8 string / Error(message) */
     JSBAY_SYNC_PAYLOAD_BYTES = 1,       /* ArrayBuffer (opaque octets) / new_error */
     JSBAY_SYNC_PAYLOAD_JSON = 2,        /* explicit opt-in: parse on owner thread */
 } jsbay_sync_payload_kind_t;

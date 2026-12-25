@@ -27,14 +27,23 @@ const Materialized = struct {
 };
 
 /// Convert a bridge operand into a Hermes Value. Inline primitives are materialized into owned temporaries that the caller releases with `release`.
-fn materialize(ctx: ?*Context, bv: LocalValueC) Materialized {
+fn materialize(ctx: ?*Context, bv: LocalValueC) ?Materialized {
     return switch (bv.kind) {
         0 => .{ .val = handleOf(bv), .owned = false },
         1 => .{ .val = null, .owned = false },
         2 => .{ .val = c.hermes_null(), .owned = false },
-        3 => .{ .val = c.hermes_new_bool(ctx, bv.payload != 0), .owned = true },
-        4 => .{ .val = c.hermes_new_float64(ctx, @bitCast(bv.payload)), .owned = true },
-        5 => .{ .val = c.hermes_new_int32(ctx, @bitCast(@as(u32, @truncate(bv.payload)))), .owned = true },
+        3 => blk: {
+            const v = c.hermes_new_bool(ctx, bv.payload != 0) orelse return null;
+            break :blk .{ .val = v, .owned = true };
+        },
+        4 => blk: {
+            const v = c.hermes_new_float64(ctx, @bitCast(bv.payload)) orelse return null;
+            break :blk .{ .val = v, .owned = true };
+        },
+        5 => blk: {
+            const v = c.hermes_new_int32(ctx, @bitCast(@as(u32, @truncate(bv.payload)))) orelse return null;
+            break :blk .{ .val = v, .owned = true };
+        },
         else => .{ .val = null, .owned = false },
     };
 }
@@ -82,6 +91,7 @@ fn encodeOwned(ctx: ?*Context, v: Value, status: u8) LocalValueC {
 
 fn fromOp(ctx: ?*Context, r: c.OpResult) LocalValueC {
     if (r.exception != null) return encodeOwned(ctx, r.exception, 1);
+    if (r.value == null) return failed();
     return encodeOwned(ctx, r.value, 0);
 }
 
@@ -99,48 +109,50 @@ pub fn stringCopyUtf8Into(ctx: ?*Context, v: Value, dst: ?[*]u8, capacity: usize
 }
 
 pub fn getKeyLocal(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque) LocalValueC {
-    const o = materialize(ctx, obj);
+    const o = materialize(ctx, obj) orelse return failed();
     defer release(ctx, o);
     return fromOp(ctx, c.hermes_get_atom_result(ctx, o.val, key));
 }
 
 pub fn setKeyLocal(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque, val: LocalValueC) LocalValueC {
-    const o = materialize(ctx, obj);
+    const o = materialize(ctx, obj) orelse return failed();
     defer release(ctx, o);
-    const v = materialize(ctx, val);
+    const v = materialize(ctx, val) orelse return failed();
     defer release(ctx, v);
     const r = c.hermes_set_atom_result(ctx, o.val, key, v.val);
     if (r.exception != null) return encodeOwned(ctx, r.exception, 1);
+    if (r.value == null) return failed();
     value_mod.freeValue(ctx, r.value);
     return .{ .status = 0, .kind = 1 };
 }
 
 pub fn hasKeyLocal(ctx: ?*Context, obj: LocalValueC, key: ?*anyopaque) c.BoolOpResult {
-    const o = materialize(ctx, obj);
+    const o = materialize(ctx, obj) orelse return .{ .value = false, .exception = null, .status = 2 };
     defer release(ctx, o);
     return c.hermes_has_atom_result(ctx, o.val, key);
 }
 
 pub fn getIndexLocal(ctx: ?*Context, obj: LocalValueC, index: u32) LocalValueC {
-    const o = materialize(ctx, obj);
+    const o = materialize(ctx, obj) orelse return failed();
     defer release(ctx, o);
     return fromOp(ctx, c.hermes_get_index_result(ctx, o.val, index));
 }
 
 pub fn setIndexLocal(ctx: ?*Context, obj: LocalValueC, index: u32, val: LocalValueC) LocalValueC {
-    const o = materialize(ctx, obj);
+    const o = materialize(ctx, obj) orelse return failed();
     defer release(ctx, o);
-    const v = materialize(ctx, val);
+    const v = materialize(ctx, val) orelse return failed();
     defer release(ctx, v);
     const r = c.hermes_set_index_result(ctx, o.val, index, v.val);
     if (r.exception != null) return encodeOwned(ctx, r.exception, 1);
+    if (r.value == null) return failed();
     value_mod.freeValue(ctx, r.value);
     return .{ .status = 0, .kind = 1 };
 }
 
 pub fn callLocal(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*]const LocalValueC, argc: usize) LocalValueC {
     if (argc > 0 and args == null) return failed();
-    const t = materialize(ctx, this_val);
+    const t = materialize(ctx, this_val) orelse return failed();
     defer release(ctx, t);
     var stack: [8]Materialized = undefined;
     var heap: ?[]Materialized = null;
@@ -156,11 +168,13 @@ pub fn callLocal(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*
         vals_heap = std.heap.smp_allocator.alloc(Value, argc) catch return failed();
         break :blk vals_heap.?;
     };
+    var materialized_count: usize = 0;
+    defer for (mats[0..materialized_count]) |m| release(ctx, m);
     for (0..argc) |i| {
-        mats[i] = materialize(ctx, args.?[i]);
+        mats[i] = materialize(ctx, args.?[i]) orelse return failed();
         vals[i] = mats[i].val;
+        materialized_count = i + 1;
     }
-    defer for (mats) |m| release(ctx, m);
     return fromOp(ctx, c.hermes_call_result(ctx, fn_val, t.val, if (argc == 0) null else vals.ptr, argc));
 }
 
@@ -180,10 +194,12 @@ pub fn constructLocal(ctx: ?*Context, ctor: Value, args: ?[*]const LocalValueC, 
         vals_heap = std.heap.smp_allocator.alloc(Value, argc) catch return failed();
         break :blk vals_heap.?;
     };
+    var materialized_count: usize = 0;
+    defer for (mats[0..materialized_count]) |m| release(ctx, m);
     for (0..argc) |i| {
-        mats[i] = materialize(ctx, args.?[i]);
+        mats[i] = materialize(ctx, args.?[i]) orelse return failed();
         vals[i] = mats[i].val;
+        materialized_count = i + 1;
     }
-    defer for (mats) |m| release(ctx, m);
     return fromOp(ctx, c.hermes_construct(ctx, ctor, if (argc == 0) null else vals.ptr, argc));
 }

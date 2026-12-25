@@ -464,6 +464,7 @@ pub inline fn executeLocalCallFlags(
     defer op_exec.abortEarly();
 
     if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (call_args.len > std.math.maxInt(c_int)) return error.InvalidArgument;
         const m = backend.ActiveEngineModule;
         const argv_ptr: [*c]m.qjs.JSValue = if (call_args.len == 0) null else @ptrCast(@constCast(call_args.ptr));
         const raw = m.qjs.JS_Call(frame.ctx, fn_op.val, this_op.val, @intCast(call_args.len), argv_ptr);
@@ -845,6 +846,7 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
     const ctor_args = resolved.slice();
 
     if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (ctor_args.len > std.math.maxInt(c_int)) return error.InvalidArgument;
         const m = backend.ActiveEngineModule;
         const argv_ptr: [*c]m.qjs.JSValue = @ptrCast(@constCast(if (ctor_args.len == 0) null else ctor_args.ptr));
         const raw = m.qjs.JS_CallConstructor(frame.ctx, fn_op.val, @intCast(ctor_args.len), argv_ptr);

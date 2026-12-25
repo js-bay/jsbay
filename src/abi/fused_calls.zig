@@ -251,9 +251,8 @@ inline fn callAndExtractOptionalF64(
         if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
         // A null result handle is the undefined sentinel.
         defer ActiveEngine.freeValue(frame.ctx, r.value);
-        if (r.value == null) return;
         if (out_value) |dst| {
-            if (ActiveEngine.isUndefined(frame.ctx, r.value)) return;
+            if (r.value == null or ActiveEngine.isUndefined(frame.ctx, r.value)) return error.InvalidArgument;
             return backendValueToF64(frame.ctx, r.value, dst);
         }
         return;
@@ -262,10 +261,10 @@ inline fn callAndExtractOptionalF64(
         const hc = @import("../backend/hermes/c_api.zig");
         const r = hc.hermes_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
         if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
-        if (r.value == null) return;
+        if (r.value == null) return error.OutOfMemory;
         defer ActiveEngine.freeValue(frame.ctx, r.value);
         if (out_value) |dst| {
-            if (ActiveEngine.isUndefined(frame.ctx, r.value)) return;
+            if (ActiveEngine.isUndefined(frame.ctx, r.value)) return error.InvalidArgument;
             return backendValueToF64(frame.ctx, r.value, dst);
         }
         return;
@@ -551,16 +550,35 @@ pub fn localCallManyF64(
         return;
     }
 
+    const owns_arg_handles = comptime (backend.active_backend == .escargot or backend.isHermesBackend(backend.active_backend));
     var call_i: usize = 0;
     while (call_i < call_count) : (call_i += 1) {
         if (call_i > 0) if (checkStepAbort(frame, call_i, out_completed, out_exception)) |abort_err| return abort_err;
         const base = call_i * argc_per_call;
         var arg_vals: [MAX_CALL_MANY_ARGC]ActiveEngine.Value = undefined;
+        var created_args: usize = 0;
+        defer if (comptime owns_arg_handles) {
+            for (0..created_args) |ai| ActiveEngine.freeValue(frame.ctx, arg_vals[ai]);
+        };
         for (0..argc_per_call) |ai| {
-            arg_vals[ai] = backendValueFromF64(frame.ctx, args_ptr.?[base + ai]);
+            const v = backendValueFromF64(frame.ctx, args_ptr.?[base + ai]);
+            if (comptime owns_arg_handles) {
+                if (v == null) {
+                    if (out_completed) |c| c.* = call_i;
+                    return error.OutOfMemory;
+                }
+            }
+            arg_vals[ai] = v;
+            created_args = ai + 1;
         }
         const dst = if (call_i + 1 == call_count) out_last else null;
         callAndExtractOptionalF64(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, arg_vals[0..argc_per_call], dst, out_exception) catch |err| {
+            if (err == error.InvalidArgument and dst != null) {
+                if (!op_exec.finishOkOrTeardown()) {
+                    if (out_completed) |c| c.* = call_i + 1;
+                    return error.InstanceNotFound;
+                }
+            }
             if (out_completed) |c| c.* = call_i;
             return err;
         };

@@ -62,11 +62,23 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
     };
     defer op.deinit();
     if (op.shard) |shard| {
-        out_value.* = api_value.retainRefInShard(shard, op.ctx, h.ref) orelse return API_OUT_OF_MEMORY;
-        return API_OK;
+        return switch (api_value.retainRefInShardResult(shard, op.ctx, h.ref)) {
+            .ok => |retained| blk: {
+                out_value.* = retained;
+                break :blk API_OK;
+            },
+            .stale => API_STALE_VALUE,
+            .out_of_memory => API_OUT_OF_MEMORY,
+        };
     }
-    out_value.* = api_value.retain(value) orelse return API_OUT_OF_MEMORY;
-    return API_OK;
+    return switch (api_value.retainResult(value)) {
+        .ok => |retained| blk: {
+            out_value.* = retained;
+            break :blk API_OK;
+        },
+        .stale => API_STALE_VALUE,
+        .out_of_memory => API_OUT_OF_MEMORY,
+    };
 }
 
 pub export fn jsbay_value_release(value: u64) c_int {

@@ -285,7 +285,8 @@ pub const OpExecution = struct {
 };
 
 pub fn currentTurnForInstance(inst: *instance_map.EngineInstance) ?*TurnState {
-    if (active_turn) |ts| {
+    var cur = active_turn;
+    while (cur) |ts| : (cur = ts.prev) {
         if (ts.instance_id == inst.instance_id and ts.generation == inst.generation) return ts;
     }
     return null;

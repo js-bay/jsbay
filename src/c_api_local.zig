@@ -8,7 +8,7 @@ const property_keys = c_api.property_keys;
 const fused_calls = c_api.fused_calls;
 const API_STALE_VALUE = c_api.API_STALE_VALUE;
 const beginCleanupApiOpForGeneration = c_api.beginCleanupApiOpForGeneration;
-const beginReleaseApiOp = c_api.beginReleaseApiOp;
+const beginReleaseApiOpForGeneration = c_api.beginReleaseApiOpForGeneration;
 const BytesDeallocatorFn = c_api.BytesDeallocatorFn;
 const API_INSTANCE_NOT_FOUND = c_api.API_INSTANCE_NOT_FOUND;
 const API_OUT_OF_MEMORY = c_api.API_OUT_OF_MEMORY;
@@ -138,7 +138,7 @@ pub export fn jsbay_key_create(engine_raw: u64, name_arg: Utf8, out_key: *u64) c
 
 pub export fn jsbay_key_release(key: u64) c_int {
     const meta = property_keys.resolveMetadata(key) orelse return API_STALE_VALUE;
-    var op = switch (beginReleaseApiOp(meta.instance_id)) {
+    var op = switch (beginReleaseApiOpForGeneration(meta.instance_id, meta.engine_generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };

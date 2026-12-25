@@ -19,14 +19,14 @@ private fun elapsed(
 }
 
 private fun lifecycle(): Long {
-    repeat(WARMUP) { index ->
-        Engine(2_100_000 + index).use { engine ->
+    repeat(WARMUP) {
+        Engine().use { engine ->
             engine.withTurn { scope -> check(scope.numberValue(scope.evaluate("42", "interop.js")) == 42.0) }
         }
     }
     val started = System.nanoTime()
-    repeat(100) { index ->
-        Engine(2_100_100 + index).use { engine ->
+    repeat(100) {
+        Engine().use { engine ->
             engine.withTurn { scope -> check(scope.numberValue(scope.evaluate("42", "interop.js")) == 42.0) }
         }
     }
@@ -34,7 +34,7 @@ private fun lifecycle(): Long {
 }
 
 fun main() {
-    Engine(2_000_001).use { engine ->
+    Engine().use { engine ->
         engine.bindLocal("benchCallback") { _, _, _ -> TurnScope.int32(42) }.use { callback ->
             val eval =
                 engine.withTurn { scope ->

@@ -223,6 +223,12 @@ pub const c_api = struct {
     pub const jsbay_local_call_many_f64 = c_api_impl.jsbay_local_call_many_f64;
     pub const jsbay_local_with_buffer_bytes = c_api_impl.jsbay_local_with_buffer_bytes;
     pub const jsbay_engine_bind_local = c_api_impl.jsbay_engine_bind_local;
+    pub const jsbay_engine_bind_local_f64 = c_api_impl.jsbay_engine_bind_local_f64;
+    pub const jsbay_engine_cancel = c_api_impl.jsbay_engine_cancel;
+    pub const jsbay_promise_create = c_api_impl.jsbay_promise_create;
+    pub const jsbay_promise_settle = c_api_impl.jsbay_promise_settle;
+    pub const jsbay_async_complete = c_api_impl.jsbay_async_complete;
+    pub const jsbay_async_cancel = c_api_impl.jsbay_async_cancel;
 };
 
 // Force export C API symbols in static/shared library builds

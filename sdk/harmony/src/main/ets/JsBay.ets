@@ -84,7 +84,6 @@ export class Value {
   private raw: NativeValue;
   private readonly borrowed: boolean;
   private closed: boolean = false;
-  private loopTimer: number | undefined = undefined;
   private constructor(raw: NativeValue, borrowed: boolean = false) {
     this.raw = raw;
     this.borrowed = borrowed;

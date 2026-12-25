@@ -4,32 +4,16 @@
 //! Handle 0 is always invalid.
 
 const std = @import("std");
+const codec = @import("engine_handle_codec.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 
-pub const Handle = u64;
-pub const INVALID: Handle = 0;
-
-pub const Decoded = struct {
-    id: i32,
-    generation: u64,
-};
+pub const Handle = codec.Handle;
+pub const INVALID = codec.INVALID;
+pub const Decoded = codec.Decoded;
+pub const encode = codec.encode;
+pub const decode = codec.decode;
 
 var next_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
-
-pub fn encode(id: i32, generation: u64) Handle {
-    const gen32: u32 = @truncate(generation);
-    if (gen32 == 0) return INVALID;
-    return (@as(u64, gen32) << 32) | @as(u64, @as(u32, @bitCast(id)));
-}
-
-pub fn decode(handle: Handle) ?Decoded {
-    const gen: u64 = handle >> 32;
-    if (handle == INVALID or gen == 0) return null;
-    return .{
-        .id = @bitCast(@as(u32, @truncate(handle))),
-        .generation = gen,
-    };
-}
 
 /// Allocate a fresh positive i32 slot id not currently present in `instance_map`.
 pub fn allocateInstanceId() ?i32 {

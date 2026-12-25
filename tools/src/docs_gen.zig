@@ -56,6 +56,24 @@ const FuncDecl = struct {
     signature: []const u8,
 };
 
+const CallbackDecl = struct {
+    header_path: []const u8,
+    name: []const u8,
+    signature: []const u8,
+};
+
+const MacroDecl = struct {
+    header_path: []const u8,
+    name: []const u8,
+    value: []const u8,
+};
+
+const InlineHelperDecl = struct {
+    header_path: []const u8,
+    name: []const u8,
+    signature: []const u8,
+};
+
 const HeaderCatalog = struct {
     path: []const u8,
     functions: []const FuncDecl,
@@ -67,6 +85,9 @@ const ParsedHeaders = struct {
     call_flags: []const EnumEntry,
     handles: []const HandleDecl,
     structs: []const StructDecl,
+    callbacks: []const CallbackDecl,
+    macros: []const MacroDecl,
+    inline_helpers: []const InlineHelperDecl,
     catalogs: []const HeaderCatalog,
     identifiers: std.StringHashMap(void),
 };
@@ -226,16 +247,22 @@ fn parseAllHeaders(allocator: std.mem.Allocator, io: std.Io) !ParsedHeaders {
     var enums: std.ArrayList(NamedEnum) = .empty;
     var handles: std.ArrayList(HandleDecl) = .empty;
     var structs: std.ArrayList(StructDecl) = .empty;
+    var callbacks: std.ArrayList(CallbackDecl) = .empty;
+    var macros: std.ArrayList(MacroDecl) = .empty;
+    var inline_helpers: std.ArrayList(InlineHelperDecl) = .empty;
     var catalogs: std.ArrayList(HeaderCatalog) = .empty;
     var main_header: []const u8 = "";
 
     for (header_paths) |path| {
         const content = try Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
         if (std.mem.eql(u8, path, "include/jsbay.h")) main_header = content;
-        try collectHeaderIdentifiers(content, &identifiers);
+        try collectHeaderIdentifiers(allocator, content, &identifiers);
         try parseAllTypedefEnums(allocator, path, content, &enums);
         try parseHandleTypedefs(allocator, path, content, &handles);
         try parseTypedefStructs(allocator, path, content, &structs);
+        try parseCallbackTypedefs(allocator, path, content, &callbacks);
+        try parseConstantMacros(allocator, path, content, &macros);
+        try parseInlineHelpers(allocator, path, content, &inline_helpers);
         const funcs = try parseHeaderFunctions(allocator, content);
         try catalogs.append(allocator, .{ .path = path, .functions = funcs });
     }
@@ -249,22 +276,117 @@ fn parseAllHeaders(allocator: std.mem.Allocator, io: std.Io) !ParsedHeaders {
         .call_flags = call_flags,
         .handles = try handles.toOwnedSlice(allocator),
         .structs = try structs.toOwnedSlice(allocator),
+        .callbacks = try callbacks.toOwnedSlice(allocator),
+        .macros = try macros.toOwnedSlice(allocator),
+        .inline_helpers = try inline_helpers.toOwnedSlice(allocator),
         .catalogs = try catalogs.toOwnedSlice(allocator),
         .identifiers = identifiers,
     };
 }
 
-fn collectHeaderIdentifiers(content: []const u8, out: *std.StringHashMap(void)) !void {
+fn isIgnoredHeaderIdentifier(token: []const u8) bool {
+    if (std.mem.startsWith(u8, token, "jsbay_static_assert_")) return true;
+    return std.mem.eql(u8, token, "JSBAY_H") or
+        std.mem.eql(u8, token, "JSBAY_SYNC_H") or
+        std.mem.eql(u8, token, "JSBAY_ASYNC_H") or
+        std.mem.eql(u8, token, "JSBAY_BYTECODE_H");
+}
+
+fn collectHeaderIdentifiers(allocator: std.mem.Allocator, content: []const u8, out: *std.StringHashMap(void)) !void {
+    const stripped = try stripComments(allocator, content);
     var i: usize = 0;
-    while (i < content.len) : (i += 1) {
-        if (!isIdentStart(content[i])) continue;
-        if (i > 0 and isIdentChar(content[i - 1])) continue;
+    while (i < stripped.len) : (i += 1) {
+        if (!isIdentStart(stripped[i])) continue;
+        if (i > 0 and isIdentChar(stripped[i - 1])) continue;
         const start = i;
-        while (i < content.len and isIdentChar(content[i])) : (i += 1) {}
-        const token = content[start..i];
-        if (std.mem.startsWith(u8, token, "jsbay_") or std.mem.startsWith(u8, token, "JSBAY_")) {
+        while (i < stripped.len and isIdentChar(stripped[i])) : (i += 1) {}
+        const token = stripped[start..i];
+        if ((std.mem.startsWith(u8, token, "jsbay_") or std.mem.startsWith(u8, token, "JSBAY_")) and
+            !isIgnoredHeaderIdentifier(token))
+        {
             try out.put(token, {});
         }
+    }
+}
+
+fn parseCallbackTypedefs(
+    allocator: std.mem.Allocator,
+    header_path: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(CallbackDecl),
+) !void {
+    const stripped = try stripComments(allocator, content);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, stripped, pos, "typedef ")) |start| {
+        const semi = std.mem.indexOfScalarPos(u8, stripped, start, ';') orelse break;
+        const stmt = std.mem.trim(u8, stripped[start..semi], " \t\r\n");
+        pos = semi + 1;
+        if (std.mem.indexOf(u8, stmt, "(*jsbay_")) |ptr_idx| {
+            const name_start = ptr_idx + 2;
+            var name_end = name_start;
+            while (name_end < stmt.len and isIdentChar(stmt[name_end])) : (name_end += 1) {}
+            const name = stmt[name_start..name_end];
+            const sig = try normalizeWhitespace(allocator, stmt);
+            try out.append(allocator, .{
+                .header_path = header_path,
+                .name = name,
+                .signature = sig,
+            });
+        }
+    }
+}
+
+fn parseConstantMacros(
+    allocator: std.mem.Allocator,
+    header_path: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(MacroDecl),
+) !void {
+    const stripped = try stripComments(allocator, content);
+    var lines = std.mem.splitScalar(u8, stripped, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "#define ")) continue;
+        const rest = std.mem.trimStart(u8, line["#define ".len..], " \t");
+        if (!std.mem.startsWith(u8, rest, "JSBAY_")) continue;
+        var name_end: usize = 0;
+        while (name_end < rest.len and isIdentChar(rest[name_end])) : (name_end += 1) {}
+        const name = rest[0..name_end];
+        if (isIgnoredHeaderIdentifier(name)) continue;
+        const val = std.mem.trim(u8, rest[name_end..], " \t");
+        if (val.len == 0) continue;
+        try out.append(allocator, .{
+            .header_path = header_path,
+            .name = name,
+            .value = val,
+        });
+    }
+}
+
+fn parseInlineHelpers(
+    allocator: std.mem.Allocator,
+    header_path: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(InlineHelperDecl),
+) !void {
+    const stripped = try stripComments(allocator, content);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, stripped, pos, "static inline ")) |start| {
+        const brace = std.mem.indexOfScalarPos(u8, stripped, start, '{') orelse break;
+        const sig_raw = std.mem.trim(u8, stripped[start..brace], " \t\r\n");
+        pos = brace + 1;
+        const paren = std.mem.indexOfScalar(u8, sig_raw, '(') orelse continue;
+        const before_paren = std.mem.trimEnd(u8, sig_raw[0..paren], " \t");
+        var name_start = before_paren.len;
+        while (name_start > 0 and isIdentChar(before_paren[name_start - 1])) : (name_start -= 1) {}
+        const name = before_paren[name_start..];
+        if (!std.mem.startsWith(u8, name, "JSBAY_") and !std.mem.startsWith(u8, name, "jsbay_")) continue;
+        const sig = try normalizeWhitespace(allocator, sig_raw);
+        try out.append(allocator, .{
+            .header_path = header_path,
+            .name = name,
+            .signature = sig,
+        });
     }
 }
 
@@ -521,6 +643,24 @@ fn renderReferenceMarkdown(allocator: std.mem.Allocator, parsed: *const ParsedHe
         try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` | `{s}` |\n", .{ st.name, st.header_path, st.fields }));
     }
 
+    try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n## Callback types ({d})\n\n", .{parsed.callbacks.len}));
+    try out.appendSlice(allocator, "| Type | Header | Signature |\n| --- | --- | --- |\n");
+    for (parsed.callbacks) |cb| {
+        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` | `{s}` |\n", .{ cb.name, cb.header_path, cb.signature }));
+    }
+
+    try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n## Constants and sentinel macros ({d})\n\n", .{parsed.macros.len}));
+    try out.appendSlice(allocator, "| Macro | Header | Value |\n| --- | --- | --- |\n");
+    for (parsed.macros) |mc| {
+        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` | `{s}` |\n", .{ mc.name, mc.header_path, mc.value }));
+    }
+
+    try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n## Inline local-value helpers ({d})\n\n", .{parsed.inline_helpers.len}));
+    try out.appendSlice(allocator, "| Helper | Header | Signature |\n| --- | --- | --- |\n");
+    for (parsed.inline_helpers) |ih| {
+        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` | `{s}` |\n", .{ ih.name, ih.header_path, ih.signature }));
+    }
+
     var total_funcs: usize = 0;
     for (parsed.catalogs) |cat| total_funcs += cat.functions.len;
     try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n## Exported functions ({d} total)\n", .{total_funcs}));
@@ -621,4 +761,12 @@ test "docs_gen: flags stale identifiers and removed -Dbackends= flag" {
     try std.testing.expect(!(try checkMarkdownContent(allocator, std.testing.io, "ok.md", "Call `jsbay_engine_create` and check `JSBAY_OK`, see `jsbay_async.h` and `JSBAY_V8_INSTALL`.", &idents)));
     try std.testing.expect(try checkMarkdownContent(allocator, std.testing.io, "stale_fn.md", "Call `jsbay_engine_create_with_options`.", &idents));
     try std.testing.expect(try checkMarkdownContent(allocator, std.testing.io, "stale_flag.md", "Build with `-Dbackends=quickjs_ng,jsc`.", &idents));
+
+    // Verify comments, include guards, and static asserts do not whitelist stale identifiers.
+    var header_idents = std.StringHashMap(void).init(allocator);
+    try collectHeaderIdentifiers(allocator, "#define JSBAY_H\n/* jsbay_value_new_string */\ntypedef char jsbay_static_assert_f64_size_[1];\njsbay_status_t jsbay_engine_create(void);\n", &header_idents);
+    try std.testing.expect(!header_idents.contains("jsbay_value_new_string"));
+    try std.testing.expect(!header_idents.contains("JSBAY_H"));
+    try std.testing.expect(!header_idents.contains("jsbay_static_assert_f64_size_"));
+    try std.testing.expect(header_idents.contains("jsbay_engine_create"));
 }

@@ -212,7 +212,6 @@ pub fn cStringToOwned(ptr: ?[*:0]u8) ?[]u8 {
     const p = ptr orelse return null;
     const slice = std.mem.span(p);
     const out = std.heap.c_allocator.dupe(u8, slice) catch {
-        std.heap.c_allocator.free(slice);
         // pointer from malloc in bridge — free via c free
         _ = std.c.free(p);
         return null;

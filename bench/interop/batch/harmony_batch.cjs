@@ -20,7 +20,7 @@ function measureNs(iters, fn) {
   return [best, sum]
 }
 
-const engine = native.create(1)
+const engine = native.create()
 const kx = native.createKey(engine, 'x')
 const ky = native.createKey(engine, 'y')
 const keys = [kx, ky]

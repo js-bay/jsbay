@@ -539,18 +539,32 @@ pub fn freeTaken(entry: Entry) void {
     if (instance_map.getPtrs(entry.instance_id)) |ptrs| ActiveEngine.freeValue(ptrs.ctx, entry.value);
 }
 
+pub const RetainResult = union(enum) {
+    ok: u64,
+    stale,
+    out_of_memory,
+};
+
 /// Duplicate a backend value from a pre-decoded SlotRef within an already-admitted shard.
-pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) ?u64 {
-    const found = shard.lookupLive(ref) orelse return null;
+pub inline fn retainRefInShardResult(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) RetainResult {
+    const found = shard.lookupLive(ref) orelse return .stale;
     return switch (found.value) {
         .backend => |v| blk: {
             const duplicate = ActiveEngine.dupValue(ctx, v);
-            break :blk putOwnedOnShard(shard, duplicate) orelse {
+            const h = putOwnedOnShard(shard, duplicate) orelse {
                 ActiveEngine.freeValue(ctx, duplicate);
-                return null;
+                break :blk .out_of_memory;
             };
+            break :blk .{ .ok = h };
         },
-        else => |sv| putScalarOnShard(shard, sv),
+        else => |sv| if (putScalarOnShard(shard, sv)) |h| .{ .ok = h } else .out_of_memory,
+    };
+}
+
+pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) ?u64 {
+    return switch (retainRefInShardResult(shard, ctx, ref)) {
+        .ok => |h| h,
+        .stale, .out_of_memory => null,
     };
 }
 
@@ -563,20 +577,28 @@ pub fn retainInShard(shard: *ValueShard, ctx: ActiveEngine.Context, value: u64) 
 }
 
 /// Duplicate a backend value and store the duplicate as a new handle.
-pub fn retain(value: u64) ?u64 {
+pub fn retainResult(value: u64) RetainResult {
     const val = HyperValue{ .raw = value };
-    if (val.isPrimitive()) return value;
-    const d = Codec.decode(value) orelse return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
+    if (val.isPrimitive()) return .{ .ok = value };
+    const d = Codec.decode(value) orelse return .stale;
+    const found = Dir.shardForRef(d.ref) orelse return .stale;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    if (found.meta.owner_thread_id != cur_tid) return null;
+    if (found.meta.owner_thread_id != cur_tid) return .stale;
     const sv = found.page.payloads[found.offset];
-    if (sv != .backend) return putScalarOnShard(found.shard, sv);
-    const ctx = (instance_map.getPtrs(found.meta.instance_id) orelse return null).ctx;
+    if (sv != .backend) return if (putScalarOnShard(found.shard, sv)) |h| .{ .ok = h } else .out_of_memory;
+    const ctx = (instance_map.getPtrs(found.meta.instance_id) orelse return .stale).ctx;
     const duplicate = ActiveEngine.dupValue(ctx, sv.backend);
-    return putOwnedOnShard(found.shard, duplicate) orelse {
+    const h = putOwnedOnShard(found.shard, duplicate) orelse {
         ActiveEngine.freeValue(ctx, duplicate);
-        return null;
+        return .out_of_memory;
+    };
+    return .{ .ok = h };
+}
+
+pub fn retain(value: u64) ?u64 {
+    return switch (retainResult(value)) {
+        .ok => |h| h,
+        .stale, .out_of_memory => null,
     };
 }
 

@@ -89,5 +89,5 @@ These backends are **not** production-default. Hard rules:
 
 - **Escargot host context affinity**: Escargot `Context` is **thread-affine** and must be used on its owner thread.
 - **`jsbay_engine_request_interrupt`**: neither Escargot nor Hermes aborts a running script mid-way via user `request_interrupt` (`JSBAY_CAP_INTERRUPT_DEADLINE` is unset). However, when a typed error observer is registered (and on Hermes when the instance is not cooperative), `jsbay_engine_request_interrupt` accepts and latches the request (returning `JSBAY_OK` / `true` in Zig) to stop pending job drains and asynchronous error delivery; without an error observer it returns `JSBAY_UNSUPPORTED` (`false` in Zig). Hermes stop/destroy still cancels a running script via its lifecycle interrupt.
-- **`jsbay_engine_set_memory_limit`**: always **false** on spike. Hermes create-time heap: `jsbay_engine_create` / Zig `EngineConfig.max_heap_size` / `-Dhermes-max-heap`.
+- **`jsbay_engine_set_memory_limit`**: always returns `JSBAY_UNSUPPORTED` on spike. Hermes create-time heap: `jsbay_engine_create` / Zig `EngineConfig.max_heap_size` / `-Dhermes-max-heap`.
 - Rebuild prefixes: `scripts/rebuild-icu-prefix.sh`, `scripts/rebuild-hermes-install.sh`, `scripts/rebuild-escargot-install.sh`. See [capability.md](capability.md).

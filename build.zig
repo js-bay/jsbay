@@ -354,14 +354,16 @@ pub fn build(b: *std.Build) void {
         .zig_lib_dir = if (os == .ios) prepareIosStdlib(b, tool) else null,
     });
 
-    const run_unit_tests = b.addRunArtifact(unit_tests);
-    if (backend == .hermes and os == .windows) {
-        // Windows has no RPATH; the Hermes/JSI/ICU DLLs live under the install lib dir and must be on PATH for test.exe.
-        prependWindowsDllSearchPath(run_unit_tests, b.pathJoin(&.{
+    const hermes_windows_dll_dir: ?[]const u8 = if (backend == .hermes and os == .windows)
+        b.pathJoin(&.{
             if (std.fs.path.isAbsolute(spike_hermes_install)) spike_hermes_install else b.root.joinString(b.allocator, spike_hermes_install) catch @panic("OOM"),
             "lib",
-        }));
-    }
+        })
+    else
+        null;
+
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    if (hermes_windows_dll_dir) |dll_dir| prependWindowsDllSearchPath(run_unit_tests, dll_dir);
     const test_step = b.step("test", "Run js-bay unit tests");
     test_step.dependOn(&run_unit_tests.step);
     b.step("test-engine", "Run engine tests without independent package suites").dependOn(&run_unit_tests.step);
@@ -379,6 +381,7 @@ pub fn build(b: *std.Build) void {
             .filters = if (test_filter) |filter| &.{filter} else &.{"state_tcas engine"},
         });
         const run_state_tcas_engine = b.addRunArtifact(state_tcas_engine_tests);
+        if (hermes_windows_dll_dir) |dll_dir| prependWindowsDllSearchPath(run_state_tcas_engine, dll_dir);
         run_state_tcas_engine.setCwd(b.path("."));
         test_state_tcas_engine_step.dependOn(&run_state_tcas_engine.step);
     } else {
@@ -514,6 +517,11 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "zev", .module = zev },
                         .{ .name = "hyper_value", .module = hyper_value },
                         .{ .name = "paged_slab", .module = paged_slab },
+                        .{ .name = "engine_handle_codec", .module = b.createModule(.{
+                            .root_source_file = b.path("src/abi/engine_handle_codec.zig"),
+                            .target = target,
+                            .optimize = optimize,
+                        }) },
                     },
                 }),
                 .filters = if (test_filter) |filter| &.{filter} else &.{},
@@ -715,6 +723,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const run_bench = b.addRunArtifact(bench_exe);
+    if (hermes_windows_dll_dir) |dll_dir| prependWindowsDllSearchPath(run_bench, dll_dir);
     forwardRunArgs(b, run_bench);
     const bench_step = b.step("bench", "Run js-bay benchmarks");
     bench_step.dependOn(&run_bench.step);
@@ -757,6 +766,7 @@ pub fn build(b: *std.Build) void {
         .root_module = ms_bench_module,
     });
     const run_ms_bench = b.addRunArtifact(ms_bench_exe);
+    if (hermes_windows_dll_dir) |dll_dir| prependWindowsDllSearchPath(run_ms_bench, dll_dir);
     forwardRunArgs(b, run_ms_bench);
     const ms_bench_step = b.step("bench-roi", "Run mechanical sympathy architecture benchmarks");
     ms_bench_step.dependOn(&run_ms_bench.step);
@@ -787,6 +797,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(demo_exe);
 
     const run_demo = b.addRunArtifact(demo_exe);
+    if (hermes_windows_dll_dir) |dll_dir| prependWindowsDllSearchPath(run_demo, dll_dir);
     forwardRunArgs(b, run_demo);
     const demo_step = b.step("inspector-demo", "Run CDP inspector demo harness");
     demo_step.dependOn(&run_demo.step);
@@ -846,11 +857,13 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(embed_exe);
 
         const run_embed = b.addRunArtifact(embed_exe);
+        if (hermes_windows_dll_dir) |dll_dir| prependWindowsDllSearchPath(run_embed, dll_dir);
         forwardRunArgs(b, run_embed);
         const embed_step = b.step("debug-owner-embed", "Run pauseable owner-thread C inspector embed sample");
         embed_step.dependOn(&run_embed.step);
 
         const embed_self_test = b.addRunArtifact(embed_exe);
+        if (hermes_windows_dll_dir) |dll_dir| prependWindowsDllSearchPath(embed_self_test, dll_dir);
         embed_self_test.addArg("--port");
         embed_self_test.addArg("0");
         embed_self_test.addArg("--self-test");

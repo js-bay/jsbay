@@ -567,7 +567,7 @@ pub fn runEventLoopChecked(instance_id: i32) event_loop.Driver.Error!void {
 /// Generation-pinned variant of runEventLoopChecked for the opaque-handle C ABI.
 pub fn runEventLoopCheckedForGeneration(instance_id: i32, generation: u64) event_loop.Driver.Error!void {
     try runBlockingLoopForGeneration(instance_id, generation, null);
-    settleAfterLoop(instance_id);
+    settleAfterLoopForGeneration(instance_id, generation);
 }
 
 pub fn blockOnLoop(instance_id: i32) void {
@@ -635,6 +635,17 @@ pub fn settleAfterLoop(instance_id: i32) void {
     const lease = engine_thread.beginEval(instance_id);
     defer finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return;
+    const ptrs = instance_map.getPtrs(instance_id) orelse return;
+    @import("runtime/js_scheduler.zig").checkpoint(instance_id, ptrs.ctx);
+    _ = dispatch.tickInstance(instance_id);
+}
+
+pub fn settleAfterLoopForGeneration(instance_id: i32, generation: u64) void {
+    const engine_thread = @import("runtime/owner_admission.zig");
+    const lease = engine_thread.beginEvalForGeneration(instance_id, generation);
+    defer finishEvalEntry(instance_id, lease);
+    if (!lease.allowed) return;
+    if (instance_map.generationOf(instance_id) != generation) return;
     const ptrs = instance_map.getPtrs(instance_id) orelse return;
     @import("runtime/js_scheduler.zig").checkpoint(instance_id, ptrs.ctx);
     _ = dispatch.tickInstance(instance_id);
@@ -851,6 +862,7 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     @import("runtime/tsfn.zig").releaseAllForInstance(instance_id);
     @import("script/cjs.zig").uninstall(instance_id);
     @import("runtime/promise.zig").dropHermesErrorObserver(instance_id);
+    @import("runtime/promise.zig").dropEscargotErrorObserver(instance_id);
     _ = @import("runtime/runtime_control.zig").deinitForInstance(instance_id, instance);
     @import("runtime/ref_admission.zig").forceResetBookkeeping(&instance.ref_bookkeeping);
     @import("backend/console_timers.zig").deinitInstance(instance_id);
