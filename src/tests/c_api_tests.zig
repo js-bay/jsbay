@@ -969,9 +969,9 @@ test "c_api: inspector start and stop preserve the build-mode contract" {
 
     var port: u16 = 99;
     if (comptime !build_options.inspector or !build_options.inspector_transport) {
-        const original_port = port;
+        // Failure clears out_port so callers never observe a stale bound port.
         try testing.expect(c_api.jsbay_engine_inspector_start(id, 0, &port) != 0);
-        try testing.expectEqual(original_port, port);
+        try testing.expectEqual(@as(u16, 0), port);
         _ = c_api.jsbay_engine_inspector_stop(id);
         _ = c_api.jsbay_engine_inspector_stop(id);
         return;

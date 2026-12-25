@@ -331,6 +331,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, cmph, simd_utf, debug_gate, paged_slab, qjs_mod);
+    // Engine inspector suites drive loopback sockets through the portable layer used by inspector_transport.
+    test_module.addImport("portable_socket", inspector_transport_dep.module("portable_socket"));
     if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
 
     if (ohos) {
@@ -353,6 +355,13 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    if (backend == .hermes and os == .windows) {
+        // Windows has no RPATH; the Hermes/JSI/ICU DLLs live under the install lib dir and must be on PATH for test.exe.
+        prependWindowsDllSearchPath(run_unit_tests, b.pathJoin(&.{
+            if (std.fs.path.isAbsolute(spike_hermes_install)) spike_hermes_install else b.root.joinString(b.allocator, spike_hermes_install) catch @panic("OOM"),
+            "lib",
+        }));
+    }
     const test_step = b.step("test", "Run js-bay unit tests");
     test_step.dependOn(&run_unit_tests.step);
     b.step("test-engine", "Run engine tests without independent package suites").dependOn(&run_unit_tests.step);
@@ -1117,6 +1126,13 @@ fn mingwLibgccSBesideLibstdcxx(b: *std.Build, libstdcxx: []const u8) ?[]const u8
     const candidate = std.fs.path.join(b.allocator, &.{ lib_dir, "libgcc_s.a" }) catch return null;
     std.Io.Dir.cwd().access(b.graph.io, candidate, .{}) catch return null;
     return candidate;
+}
+
+fn prependWindowsDllSearchPath(run: *std.Build.Step.Run, directory: []const u8) void {
+    const environ_map = run.getEnvMap();
+    const previous = environ_map.get("PATH") orelse "";
+    const combined = run.step.owner.fmt("{s};{s}", .{ directory, previous });
+    environ_map.put("PATH", combined) catch @panic("OOM");
 }
 
 fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, os: std.Target.Os.Tag) void {

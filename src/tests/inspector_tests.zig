@@ -54,11 +54,9 @@ test "inspector frame reader preserves split frames across socket timeouts" {
     const alloc = testing.allocator;
     const listener = try BoundTestPort.open();
     defer listener.close();
-    const client = try connect(listener.port);
+    const client = try connect(listener.port());
     defer client.close();
-    const raw_server = std.posix.system.accept(listener.fd, null, null);
-    if (raw_server < 0) return error.AcceptFailed;
-    const server = TestStream{ .handle = @intCast(raw_server) };
+    const server = try listener.acceptStream();
     var server_open = true;
     defer if (server_open) server.close();
     var reader = FrameReader.init(client);
@@ -318,33 +316,7 @@ test "dispatch queue allocation failure releases admission locks once" {
     try testing.expectEqual(@as(u32, 1), runs.load(.seq_cst));
 }
 
-const BoundTestPort = struct {
-    fd: std.posix.fd_t,
-    port: u16,
-
-    fn open() !BoundTestPort {
-        const raw_fd = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-        if (raw_fd < 0) return error.SocketFailed;
-        const fd: std.posix.fd_t = @intCast(raw_fd);
-        errdefer _ = std.posix.system.close(fd);
-        const reuse: c_int = 1;
-        try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&reuse));
-        var addr: std.posix.sockaddr.in = .{
-            .port = 0,
-            .addr = std.mem.nativeToBig(u32, 0x7F000001),
-        };
-        if (std.posix.system.bind(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) < 0) return error.BindFailed;
-        if (std.posix.system.listen(fd, 128) < 0) return error.ListenFailed;
-        var actual: std.posix.sockaddr.in = undefined;
-        var actual_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-        if (std.posix.system.getsockname(fd, @ptrCast(&actual), &actual_len) < 0) return error.GetSockNameFailed;
-        return .{ .fd = fd, .port = std.mem.bigToNative(u16, actual.port) };
-    }
-
-    fn close(self: BoundTestPort) void {
-        _ = std.posix.system.close(self.fd);
-    }
-};
+const BoundTestPort = test_wire.BoundTestPort;
 
 fn spinUntil(flag: *const std.atomic.Value(bool)) bool {
     const deadline = io.monotonicMilliseconds() + 5_000;

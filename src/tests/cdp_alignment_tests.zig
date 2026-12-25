@@ -539,7 +539,8 @@ test "cdp alignment: last Debugger session disconnect cools native hooks when re
     const state = inspector_state.stateByInstance(session.id) orelse return error.InspectorStateMissing;
     test_faults.arm(session.id, .debugger_reconcile_post);
     session.stream.close();
-    session.stream.handle = -1;
+    session.stream.invalidate();
+    session.stream_open = false;
 
     var attempts: usize = 0;
     while (attempts < 10_000 and inspector_state.sessionCount(state) != 0) : (attempts += 1) {
