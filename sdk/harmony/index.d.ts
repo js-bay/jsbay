@@ -197,6 +197,15 @@ export declare interface MemoryUsage {
 
 export declare interface ValueUsage { live: bigint; peak: bigint; abandoned: bigint; }
 export declare interface ShutdownStatus { phase: number; remainingMs: bigint; }
+export declare interface EngineCapabilities {
+  backend: string;
+  flags: number;
+  sourceDebugger: boolean;
+  memoryLimit: boolean;
+  bytecode: boolean;
+  bytecodeCache: boolean;
+  executionLimit: boolean;
+}
 export declare interface QueueOutcome { status: number; error: string; }
 export type QueueCallback = (outcome: QueueOutcome) => void;
 
@@ -215,6 +224,7 @@ export declare class Engine {
   static create(limits?: ResourceLimits): Engine;
   static createSynchronous(): Engine;
   static globalResourceUsage(): ResourceGlobalUsage;
+  static capabilities(): EngineCapabilities;
   evaluate(source: string | BinarySource, filename: string, cacheDir?: string, cacheVersion?: string): Value;
   postScript(source: string | BinarySource, filename: string, callback?: QueueCallback): boolean;
   postFence(callback?: QueueCallback, sealShutdown?: boolean): boolean;

@@ -65,6 +65,7 @@ export interface NativeBridge {
   cancelEngine(engine: bigint): boolean;
   beginShutdown(engine: bigint, graceMs: bigint): boolean;
   shutdownStatus(engine: bigint): { phase: number; remainingMs: bigint } | null;
+  capabilities(): { backend: string; flags: number; sourceDebugger: boolean; memoryLimit: boolean; bytecode: boolean; bytecodeCache: boolean; executionLimit: boolean };
   clearInterrupt(engine: Raw): boolean;
   setExecutionTimeLimit(engine: Raw, milliseconds: bigint): boolean;
   setExecutionBudget(engine: Raw, milliseconds: bigint): boolean;

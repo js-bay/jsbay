@@ -2419,6 +2419,35 @@ static napi_value shutdownStatus(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, out, "remainingMs", remaining);
     return out;
 }
+static napi_value capabilities(napi_env env, napi_callback_info) {
+    jsbay_engine_capabilities_t value{};
+    value.struct_size = sizeof(value);
+    jsbay_engine_version_info_t version{};
+    version.struct_size = sizeof(version);
+    if (jsbay_library_capabilities(&value) != JSBAY_OK ||
+        jsbay_engine_version(&version) != JSBAY_OK)
+        return makeError(env, "could not read engine capabilities");
+    napi_value out, backend, flags;
+    napi_create_object(env, &out);
+    napi_create_string_utf8(env, version.backend, NAPI_AUTO_LENGTH, &backend);
+    napi_create_uint32(env, value.flags, &flags);
+    napi_set_named_property(env, out, "backend", backend);
+    napi_set_named_property(env, out, "flags", flags);
+    napi_value debugger, memory, bytecode, cache, deadline;
+    napi_get_boolean(
+        env, (value.flags & (JSBAY_CAP_CDP_SOURCE_DEBUGGER | JSBAY_CAP_SAFARI_WEB_INSPECTOR)) != 0,
+        &debugger);
+    napi_get_boolean(env, (value.flags & JSBAY_CAP_HEAP_STACK_LIMIT) != 0, &memory);
+    napi_get_boolean(env, (value.flags & JSBAY_CAP_EXPLICIT_BYTECODE) != 0, &bytecode);
+    napi_get_boolean(env, (value.flags & JSBAY_CAP_PERSISTENT_BYTECODE_CACHE) != 0, &cache);
+    napi_get_boolean(env, (value.flags & JSBAY_CAP_INTERRUPT_DEADLINE) != 0, &deadline);
+    napi_set_named_property(env, out, "sourceDebugger", debugger);
+    napi_set_named_property(env, out, "memoryLimit", memory);
+    napi_set_named_property(env, out, "bytecode", bytecode);
+    napi_set_named_property(env, out, "bytecodeCache", cache);
+    napi_set_named_property(env, out, "executionLimit", deadline);
+    return out;
+}
 #include "jsbay_harmony_turn.inc"
 
 static napi_value Init(napi_env env, napi_value exports) {
@@ -2485,6 +2514,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"cancelEngine", 0, cancelEngine, 0, 0, 0, napi_default, 0},
         {"beginShutdown", 0, beginShutdown, 0, 0, 0, napi_default, 0},
         {"shutdownStatus", 0, shutdownStatus, 0, 0, 0, napi_default, 0},
+        {"capabilities", 0, capabilities, 0, 0, 0, napi_default, 0},
         {"clearInterrupt", 0, clearInterrupt, 0, 0, 0, napi_default, 0},
         {"setExecutionTimeLimit", 0, setTimeLimit, 0, 0, 0, napi_default, 0},
         {"setExecutionBudget", 0, setExecutionBudget, 0, 0, 0, napi_default, 0},

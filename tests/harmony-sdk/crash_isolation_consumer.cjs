@@ -584,8 +584,36 @@ async function caseSoftException() {
 async function caseTimeLimitInterrupt() {
   const name = 'time-limit-interrupt'
   try {
+    const caps = native.capabilities()
     const engine = native.create(9209)
     const clear = attachIdleLoop(engine)
+    if (!caps.executionLimit) {
+      try {
+        if (native.requestInterrupt(engine)) {
+          fail(name, 'requestInterrupt succeeded despite executionLimit=false')
+          return
+        }
+        if (!native.setExecutionTimeLimit(engine, 50n) || !native.setExecutionTimeLimit(engine, 0n)) {
+          fail(name, 'setExecutionTimeLimit host-deadline arm/clear rejected')
+          return
+        }
+        const v = native.evaluate(engine, "'ok'", 'after-unsupported-interrupt.js')
+        try {
+          const text = new TextDecoder().decode(native.toUtf8(v))
+          if (text !== 'ok') {
+            fail(name, 'engine unusable after unsupported interrupt check')
+            return
+          }
+        } finally {
+          release(v)
+        }
+        skip(name, `backend ${caps.backend} does not support mid-script interrupt/time limit`)
+      } finally {
+        native.close(engine)
+        clear()
+      }
+      return
+    }
     if (!native.setExecutionTimeLimit(engine, 50n)) {
       fail(name, 'setExecutionTimeLimit rejected')
       clear()

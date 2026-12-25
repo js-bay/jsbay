@@ -491,6 +491,15 @@ export interface ValueUsage {
 }
 
 export interface ShutdownStatus { phase: number; remainingMs: bigint; }
+export interface EngineCapabilities {
+  backend: string;
+  flags: number;
+  sourceDebugger: boolean;
+  memoryLimit: boolean;
+  bytecode: boolean;
+  bytecodeCache: boolean;
+  executionLimit: boolean;
+}
 export interface QueueOutcome { status: number; error: string; }
 export type QueueCallback = (outcome: QueueOutcome) => void;
 
@@ -559,6 +568,9 @@ export class Engine {
   }
   static globalResourceUsage(): ResourceGlobalUsage {
     return invoke(() => native.globalResourceUsage() as ResourceGlobalUsage);
+  }
+  static capabilities(): EngineCapabilities {
+    return invoke(() => native.capabilities() as EngineCapabilities);
   }
   evaluate(source: string | BinarySource, filename: string, cacheDir?: string, cacheVersion?: string): Value {
     const checkedSource = typeof source === 'string' ? requireWellFormedText(source) : source;

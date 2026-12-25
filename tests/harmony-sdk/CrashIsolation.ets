@@ -268,7 +268,33 @@ function caseSoftException(): void {
 function caseTimeLimitInterrupt(): void {
   const name = 'time-limit-interrupt';
   try {
+    const caps = Engine.capabilities();
     const engine = Engine.create();
+    if (!caps.executionLimit) {
+      try {
+        if (engine.requestInterrupt()) {
+          fail(name, 'requestInterrupt succeeded despite executionLimit=false');
+          return;
+        }
+        if (!engine.setExecutionTimeLimit(50n) || !engine.setExecutionTimeLimit(0n)) {
+          fail(name, 'setExecutionTimeLimit host-deadline arm/clear rejected');
+          return;
+        }
+        const v = engine.evaluate("'ok'", 'after-unsupported-interrupt.js');
+        try {
+          if (v.string() !== 'ok') {
+            fail(name, 'engine unusable after unsupported interrupt check');
+            return;
+          }
+        } finally {
+          v.close();
+        }
+        skip(name, `backend ${caps.backend} does not support mid-script interrupt/time limit`);
+      } finally {
+        engine.close();
+      }
+      return;
+    }
     if (!engine.setExecutionTimeLimit(50n)) {
       fail(name, 'setExecutionTimeLimit rejected');
       return;
