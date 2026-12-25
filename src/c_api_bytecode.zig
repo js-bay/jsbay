@@ -12,7 +12,7 @@ const API_INVALID_ARGUMENT = c_api.API_INVALID_ARGUMENT;
 const API_INSTANCE_NOT_FOUND = c_api.API_INSTANCE_NOT_FOUND;
 const API_OUT_OF_MEMORY = c_api.API_OUT_OF_MEMORY;
 const API_UNSUPPORTED = c_api.API_UNSUPPORTED;
-const beginApiOp = c_api.beginApiOp;
+const beginApiOpForGeneration = c_api.beginApiOpForGeneration;
 const apiStore = c_api.apiStore;
 const drainApiJobs = c_api.drainApiJobs;
 const discardTypedBytecodeResult = c_api.discardTypedBytecodeResult;
@@ -32,7 +32,7 @@ pub export fn jsbay_engine_compile_bytecode(
     if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
+    var op = switch (beginApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
@@ -66,7 +66,7 @@ pub export fn jsbay_engine_run_bytecode(
     const input: []const u8 = if (bytes) |ptr| ptr[0..bytes_len] else if (bytes_len == 0) "" else return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
+    var op = switch (beginApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };

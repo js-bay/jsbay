@@ -564,6 +564,12 @@ pub fn runEventLoopChecked(instance_id: i32) event_loop.Driver.Error!void {
     settleAfterLoop(instance_id);
 }
 
+/// Generation-pinned variant of runEventLoopChecked for the opaque-handle C ABI.
+pub fn runEventLoopCheckedForGeneration(instance_id: i32, generation: u64) event_loop.Driver.Error!void {
+    try runBlockingLoopForGeneration(instance_id, generation, null);
+    settleAfterLoop(instance_id);
+}
+
 pub fn blockOnLoop(instance_id: i32) void {
     blockOnLoopChecked(instance_id) catch {};
 }
@@ -577,8 +583,19 @@ fn blockOnLoopChecked(instance_id: i32) event_loop.Driver.Error!void {
 }
 
 fn runBlockingLoop(instance_id: i32, timeout_ms: ?u64) event_loop.Driver.Error!void {
+    return runBlockingLoopImpl(instance_id, null, timeout_ms);
+}
+
+fn runBlockingLoopForGeneration(instance_id: i32, generation: u64, timeout_ms: ?u64) event_loop.Driver.Error!void {
+    return runBlockingLoopImpl(instance_id, generation, timeout_ms);
+}
+
+fn runBlockingLoopImpl(instance_id: i32, expected_generation: ?u64, timeout_ms: ?u64) event_loop.Driver.Error!void {
     const engine_thread = @import("runtime/owner_admission.zig");
-    const lease = engine_thread.beginEval(instance_id);
+    const lease = if (expected_generation) |gen|
+        engine_thread.beginEvalForGeneration(instance_id, gen)
+    else
+        engine_thread.beginEval(instance_id);
     defer finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return error.AlreadyRunning;
     const ptrs = instance_map.getPtrs(instance_id) orelse return error.AlreadyRunning;

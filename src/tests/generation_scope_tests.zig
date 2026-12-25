@@ -201,3 +201,92 @@ test "c_api: control-plane queries clear output parameters on failure" {
     try std.testing.expectEqual(@as(c_int, 2), c_api.jsbay_engine_list(null, 4, &count));
     try std.testing.expectEqual(@as(usize, 0), count);
 }
+
+test "c_api: destroy inside warm fast-path with_local_scope defers cleanly without deadlocking" {
+    const eng = try helpers.createHandle();
+
+    const Warm = struct {
+        fn run(_: u64, _: ?*anyopaque) callconv(.c) c_int {
+            return api_ok;
+        }
+    };
+    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(eng, Warm.run, null));
+
+    const DestroyInScope = struct {
+        engine: u64,
+        destroy_status: c_int = -1,
+        fn run(_: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.destroy_status = c_api.jsbay_engine_destroy(self.engine);
+            return api_ok;
+        }
+    };
+    var probe = DestroyInScope{ .engine = eng };
+    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_with_local_scope(eng, DestroyInScope.run, &probe));
+    try std.testing.expectEqual(api_ok, probe.destroy_status);
+
+    var destroyed = false;
+    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_is_destroyed(eng, &destroyed));
+    try std.testing.expect(destroyed);
+}
+
+test "c_api: promise_settle accepts retained scalar values without leaking" {
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
+
+    var req_id: u64 = 0;
+    var promise_val: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(api_ok, c_api.jsbay_promise_create(eng, &req_id, &promise_val, &exc));
+    defer _ = c_api.jsbay_value_release(promise_val);
+    try std.testing.expectEqual(@as(u64, 0), exc);
+
+    const RetainScalar = struct {
+        out_val: u64 = 0,
+        fn run(scope: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            const i32_42: u64 = 0xFFF8_0000_0000_0000 | @as(u64, 42);
+            return c_api.jsbay_local_retain(scope, i32_42, &self.out_val);
+        }
+    };
+    var rs = RetainScalar{};
+    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(eng, RetainScalar.run, &rs));
+    defer _ = c_api.jsbay_value_release(rs.out_val);
+    try std.testing.expect(rs.out_val != 0);
+
+    try std.testing.expectEqual(api_ok, c_api.jsbay_promise_settle(req_id, api_ok, rs.out_val));
+}
+
+test "c_api: local_to_utf8_into overwrites cached pending buffer cleanly across distinct non-strings" {
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
+
+    const Probe = struct {
+        fn run(scope: u64, _: ?*anyopaque) callconv(.c) c_int {
+            var a: u64 = 0;
+            var b: u64 = 0;
+            var exc: u64 = 0;
+            const s1 = "({ toString() { return 'first_value_long'; } })";
+            const s2 = "({ toString() { return 'second_value_longer'; } })";
+            const st1 = c_api.jsbay_local_evaluate(scope, .{ .data = s1.ptr, .len = s1.len }, .{ .data = "t1", .len = 2 }, null, &a, &exc);
+            if (st1 != api_ok) return st1;
+            const st2 = c_api.jsbay_local_evaluate(scope, .{ .data = s2.ptr, .len = s2.len }, .{ .data = "t2", .len = 2 }, null, &b, &exc);
+            if (st2 != api_ok) return st2;
+
+            var small: [2]u8 = undefined;
+            var len1: usize = 0;
+            var len2: usize = 0;
+            // First non-string with too-small buffer caches pending_utf8_bytes.
+            if (c_api.jsbay_local_to_utf8_into(scope, a, &small, small.len, &len1, &exc) != 2) return 1;
+            // Second non-string with too-small buffer must free the first cached buffer before caching the second.
+            if (c_api.jsbay_local_to_utf8_into(scope, b, &small, small.len, &len2, &exc) != 2) return 1;
+            var full: [64]u8 = undefined;
+            var out_len: usize = 0;
+            const st3 = c_api.jsbay_local_to_utf8_into(scope, b, &full, full.len, &out_len, &exc);
+            if (st3 != api_ok) return st3;
+            if (!std.mem.eql(u8, full[0..out_len], "second_value_longer")) return 1;
+            return api_ok;
+        }
+    };
+    try std.testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(eng, Probe.run, null));
+}

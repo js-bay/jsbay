@@ -40,13 +40,21 @@ pub export fn jsbay_engine_attach_loop(engine_raw: u64, schedule: ?LoopSchedule,
     if (schedule == null or cancel == null) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (engine.getContext(id) == null or instance_registry.isTeardownPending(id)) return API_INSTANCE_NOT_FOUND;
+    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+    if (instance_registry.isTeardownPending(id) or !api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    const lease = engine_thread.beginEvalForGeneration(id, decoded.generation);
+    if (!lease.allowed) {
+        if (lease.failure == .out_of_memory) return API_OUT_OF_MEMORY;
+        return if (instance_registry.generationOf(id) != decoded.generation or instance_registry.isTeardownPending(id)) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
+    }
+    defer engine.finishEvalEntry(id, lease);
     engine.attachLoop(id, .{ .context = user_data, .schedule = schedule.?, .cancel = cancel.? }) catch |err| {
         if (err == error.ScheduleFailed) {
             @import("runtime/engine_events.zig").fireLoopFailed(id);
             return API_LOOP_FAILED;
         }
+        if (err == error.InstanceNotFound) return API_INSTANCE_NOT_FOUND;
         return API_INVALID_ARGUMENT;
     };
     return API_OK;
@@ -55,8 +63,14 @@ pub export fn jsbay_engine_attach_loop(engine_raw: u64, schedule: ?LoopSchedule,
 pub export fn jsbay_engine_detach_loop(engine_raw: u64) c_int {
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (engine.getContext(id) == null) return API_INSTANCE_NOT_FOUND;
+    if (!api_value.hasOwner(id)) return API_INSTANCE_NOT_FOUND;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    const lease = engine_thread.beginEvalForGeneration(id, decoded.generation);
+    if (!lease.allowed) {
+        if (lease.failure == .out_of_memory) return API_OUT_OF_MEMORY;
+        return if (instance_registry.generationOf(id) != decoded.generation or instance_registry.isTeardownPending(id)) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
+    }
+    defer engine.finishEvalEntry(id, lease);
     engine.detachLoop(id);
     return API_OK;
 }
@@ -72,20 +86,22 @@ pub export fn jsbay_engine_loop_status(engine_raw: u64) c_int {
 }
 
 pub export fn jsbay_engine_run_loop(engine_raw: u64) c_int {
-    const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (engine.getContext(id) == null or instance_registry.isTeardownPending(id)) return API_INSTANCE_NOT_FOUND;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    const inst = instance_registry.getInstance(id) orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    if (inst.loop.lastError() != null) return API_LOOP_FAILED;
-    if (inst.loop.isAttached()) return API_INVALID_ARGUMENT;
-    engine.runEventLoopChecked(id) catch |err| {
+    {
+        const lease = instance_registry.beginControlPlane(id) orelse return API_INSTANCE_NOT_FOUND;
+        defer lease.end();
+        if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
+        if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+        if (lease.ptrs.loop.lastError() != null) return API_LOOP_FAILED;
+        if (lease.ptrs.loop.isAttached()) return API_INVALID_ARGUMENT;
+    }
+    engine.runEventLoopCheckedForGeneration(id, decoded.generation) catch |err| {
         if (err == error.ScheduleFailed) {
             @import("runtime/engine_events.zig").fireLoopFailed(id);
             return API_LOOP_FAILED;
         }
-        return API_INVALID_ARGUMENT;
+        return if (instance_registry.generationOf(id) != decoded.generation or instance_registry.isTeardownPending(id)) API_INSTANCE_NOT_FOUND else API_INVALID_ARGUMENT;
     };
     return API_OK;
 }

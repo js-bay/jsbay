@@ -21,10 +21,11 @@ const API_UNSUPPORTED = c_api.API_UNSUPPORTED;
 const API_LOOP_FAILED = c_api.API_LOOP_FAILED;
 const value_operation = c_api.value_operation;
 const beginApiOp = c_api.beginApiOp;
-const beginCleanupApiOp = c_api.beginCleanupApiOp;
+const beginApiOpForGeneration = c_api.beginApiOpForGeneration;
+const beginCleanupApiOpForGeneration = c_api.beginCleanupApiOpForGeneration;
 const apiStore = c_api.apiStore;
 const noEmbeddedNul = c_api.noEmbeddedNul;
-const engineBindInternal = c_api.engineBindInternal;
+const engineBindInternalForGeneration = c_api.engineBindInternalForGeneration;
 const NativeSyncStart = c_api.NativeSyncStart;
 const SyncBinding = c_api.SyncBinding;
 const syncBindingFinalize = c_api.syncBindingFinalize;
@@ -38,7 +39,7 @@ pub export fn jsbay_engine_bind_local(engine_raw: u64, name_arg: Utf8, callback:
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
+    var op = switch (beginApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
@@ -66,7 +67,7 @@ pub export fn jsbay_engine_bind_local_f64(engine_raw: u64, name_arg: Utf8, callb
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
+    var op = switch (beginApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
@@ -90,14 +91,12 @@ pub fn runScopeOrTurn(engine_raw: u64, as_turn: bool, callback: ?local_scope.Loc
     const cb = callback orelse return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginCleanupApiOp(id)) {
+    var op = switch (beginCleanupApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |ok| ok,
     };
     defer op.deinit();
-    if (op.inst) |inst| {
-        if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    }
+    if (op.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     return if (as_turn)
         value_operation.runWithTurn(&op, cb, user_data)
     else
@@ -158,7 +157,7 @@ pub export fn jsbay_engine_bind_sync(engine_raw: u64, name_arg: Utf8, start: ?Na
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const binding = process_allocator.allocator.create(SyncBinding) catch return API_OUT_OF_MEMORY;
     binding.* = .{ .start = start_fn, .user_data = user_data, .finalize = finalize, .timeout_ms = timeout_ms };
-    const status = engineBindInternal(@intCast(decoded.id), name_arg, &syncTrampoline, binding, &syncBindingFinalize, out_function, out_exception);
+    const status = engineBindInternalForGeneration(@intCast(decoded.id), decoded.generation, name_arg, &syncTrampoline, binding, &syncBindingFinalize, out_function, out_exception);
     if (status != API_OK) process_allocator.allocator.destroy(binding);
     return status;
 }
@@ -212,7 +211,7 @@ pub export fn jsbay_promise_create(engine_raw: u64, out_request_id: ?*u64, out_p
     if (out_exception == null) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    var op = switch (beginApiOp(id)) {
+    var op = switch (beginApiOpForGeneration(id, decoded.generation)) {
         .status => |status| return status,
         .ok => |value| value,
     };
