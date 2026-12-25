@@ -1,6 +1,6 @@
 # JS Bay Node.js SDK
 
-The Node.js SDK loads JsBay through Node-API. `Engine` is thread-affine: create, evaluate, bind, and close it on the same JavaScript thread. Each engine attaches to the Node.js event loop. Explicitly close engines when their work is complete; garbage collection and environment cleanup provide fallback disposal.
+The Node.js SDK loads JsBay through Node-API. `Engine` is thread-affine: create, evaluate, bind, and close it on the same JavaScript thread. By default each engine attaches to the Node.js event loop; pass `{ mode: 'synchronous' }` to skip event-loop attachment. Explicitly close engines when their work is complete; garbage collection and environment cleanup provide fallback disposal.
 
 `bind` exposes a synchronous host callback. `bindAsync` returns a guest Promise and accepts a host value, Promise, or thenable. Native Promise creation and settlement use the [public asynchronous C ABI](../../docs/native-async.md). `evaluate` copies a synchronous result and rejects Promise results; `evaluateAsync` returns a Node.js Promise and waits for guest thenables. The SDK does not inject JavaScript source or a request table into the guest.
 
@@ -46,8 +46,7 @@ main().catch(console.error)
 
 | Call | Behavior |
 | --- | --- |
-| `Engine.create({ mode?, limits?, onLog?, onEvent? })` | Creates an engine with a library-allocated `bigint` handle; `mode: 'synchronous'` skips attaching the libuv event loop (timers and async host callbacks are not driven) |
-| `Engine.create({ limits, onLog, onEvent })` | Sets all five resource caps and optionally forwards logs and telemetry events to the owner thread |
+| `Engine.create({ mode?, limits?, onLog?, onEvent? })` | Creates an engine with a library-allocated `bigint` handle, optional resource caps, and optional owner-thread log/event callbacks; `mode: 'synchronous'` skips attaching the libuv event loop (timers and async host callbacks are not driven) |
 | `engine.evaluate(source, filename?)` | Returns a copied synchronous result; throws for a Promise result |
 | `engine.evaluateAsync(source, filename?)` | Returns a Node.js Promise for a copied result or guest thenable settlement |
 | `engine.evaluateValue(source, filename?, options?)` | Returns an owned `NodeValue` handle for a raw guest result, including functions and objects |
@@ -56,10 +55,10 @@ main().catch(console.error)
 | `engine.bindAsync(name, callback)` | Installs a global native function returning a guest Promise |
 | `engine.close()` | Closes once, rejects pending evaluations, and ignores later host completions |
 | `engine.closeAsync()` | Starts the same close and resolves after native teardown completes |
-| `engine.postScript(source, filename?)` / `engine.postFence(options?)` | Submits work to the generation-scoped core FIFO and resolves at its VM checkpoint; a fence does not drain ordinary evaluation, Worker messages, or timers |
-| `engine.requestInterrupt()` / `engine.cancel()` | Applies generation-scoped interruption or terminal cancellation from the engine's owner thread |
+| `engine.postScript(source, filename?)` / `engine.postFence(options?)` | Submits work to the handle-scoped core FIFO and resolves at its VM checkpoint; a fence does not drain ordinary evaluation, Worker messages, or timers |
+| `engine.requestInterrupt()` / `engine.cancel()` | Applies handle-scoped interruption or terminal cancellation from the engine's owner thread |
 | `Engine.requestInterrupt(token)` / `Engine.cancel(token)` | Applies the same controls across Workers using the structured-cloneable `engine.controlToken` |
-| `engine.beginShutdown(graceMs)` / `Engine.beginShutdown(token, graceMs)` | Starts the one-time generation-scoped graceful shutdown period |
+| `engine.beginShutdown(graceMs)` / `Engine.beginShutdown(token, graceMs)` | Starts the one-time handle-scoped graceful shutdown period |
 | `engine.shutdownStatus()` / `Engine.shutdownStatus(token)` | Reads shutdown phase and remaining milliseconds; remaining time is a `bigint` |
 | `engine.suspend()` / `engine.resume()` / `engine.runGc()` | Pauses or resumes loop work and runs a synchronous owner-thread GC pass |
 | `engine.setExecutionTimeLimit(milliseconds)` | Sets the shared deadline for engine entries; zero disables it |
