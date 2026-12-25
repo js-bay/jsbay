@@ -97,7 +97,7 @@ pub fn build(b: *std.Build) void {
     const v8_compress_opt = b.option(bool, "v8-compress-pointers", "Override -DV8_COMPRESS_POINTERS when v8-gn.h is absent (default: 64-bit targets)");
     const v8_cppgc_opt = b.option(bool, "v8-cppgc-microtask-queue", "Override -DV8_CPPGC_MICROTASK_QUEUE when v8-gn.h is absent (default: true)");
     const v8_icu_opt = b.option([]const u8, "v8-icu-data", "Override path to V8 icudtl.dat (else JSBAY_V8_ICU_DATA_PATH or <v8-install>/libexec/icudtl.dat)");
-    const libstdcxx_opt = b.option([]const u8, "libstdcxx", "Absolute path to libstdc++.a (else JSBAY_LIBSTDCXX); required for -Dbackend=escargot|hermes on Linux");
+    const libstdcxx_opt = b.option([]const u8, "libstdcxx", "Absolute path to libstdc++.a (else JSBAY_LIBSTDCXX); required for -Dbackend=escargot|hermes on Linux and Windows");
     const icu_lib_dir_opt = b.option([]const u8, "icu-lib-dir", "Directory with libicuuc/icui18n/icudata (else JSBAY_ICU_LIB_DIR); required for -Dbackend=hermes");
     const hermes_max_heap = b.option(u64, "hermes-max-heap", "Hermes create-time MaxHeapSize bytes (0=Hermes default 3GiB); EngineConfig.max_heap_size overrides") orelse 0;
 
@@ -120,7 +120,7 @@ pub fn build(b: *std.Build) void {
     const v8_cfg = resolveV8Config(b, v8_install, v8_compress_opt, v8_cppgc_opt, v8_icu_opt, target);
     const apple_host = os == .macos or os == .ios;
     if ((backend == .escargot or backend == .hermes) and spike_libstdcxx == null and !apple_host) {
-        std.process.fatal("-Dbackend={s} needs -Dlibstdcxx=/path/to/libstdc++.a or JSBAY_LIBSTDCXX (g++ local-exec TLS; Zig must not use libc++)", .{@tagName(backend)});
+        std.process.fatal("-Dbackend={s} needs -Dlibstdcxx=/path/to/libstdc++.a or JSBAY_LIBSTDCXX on Linux/Windows (Zig must not use libc++)", .{@tagName(backend)});
     }
     if (backend == .hermes and spike_icu_lib_dir == null) {
         std.process.fatal("-Dbackend=hermes needs -Dicu-lib-dir=/path/to/icu/lib or JSBAY_ICU_LIB_DIR", .{});

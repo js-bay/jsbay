@@ -544,13 +544,13 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
                 return; // caught before flush — stay quiet
             }
         }
+        bool has_observer_item = false;
+        EscargotContextOpaque::PendingRejection observer_item{nullptr, nullptr};
         for (size_t i = 0; i < c->observer_reported.size(); ++i) {
             if (c->observer_reported[i].promise == p) {
-                EscargotContextOpaque::PendingRejection item = c->observer_reported[i];
+                observer_item = c->observer_reported[i];
                 c->observer_reported.erase(c->observer_reported.begin() + static_cast<std::ptrdiff_t>(i));
-                notifyErrorObserver(c, 2, item.promise, item.reason);
-                release(c, item.promise);
-                release(c, item.reason);
+                has_observer_item = true;
                 break;
             }
         }
@@ -562,7 +562,14 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
         if (fn) {
             StringRef *s = r->toStringWithoutException(c->ctx.get());
             if (s) reason_text = s->toStdUTF8String();
-            lock.unlock();
+        }
+        lock.unlock();
+        if (has_observer_item) {
+            notifyErrorObserver(c, 2, observer_item.promise, observer_item.reason);
+            release(c, observer_item.promise);
+            release(c, observer_item.reason);
+        }
+        if (fn) {
             fn(id, true, reason_text.data(), reason_text.size(), ud);
         }
         return;

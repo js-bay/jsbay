@@ -27,7 +27,10 @@ mkdir -p "$BUILD" "$PREFIX"
 apply_hermes_patch() {
   local patch_file="$1"
   local name="$2"
-  if [[ ! -f "$patch_file" ]]; then return 0; fi
+  if [[ ! -f "$patch_file" ]]; then
+    echo "ERROR: missing $name patch at $patch_file" >&2
+    exit 1
+  fi
   if git -C "$SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
     echo "$name patch already applied"
   elif git -C "$SRC" apply --check "$patch_file" >/dev/null 2>&1; then
@@ -178,6 +181,7 @@ elif [[ "$IS_WINDOWS" -eq 1 ]]; then
   "$CXX" -DHERMES_ENABLE_DEBUGGER -shared -std=c++17 -O0 -g \
     -I "$ROOT/src/backend/hermes" -I "$PREFIX/include" \
     -L "$PREFIX/lib" -L "$JSBAY_ICU_LIB_DIR" \
+    -Wl,--out-implib,"$PREFIX/lib/libhermes_bridge.dll.a" \
     -o "$BRIDGE_OUT" \
     "$ROOT/src/backend/hermes/hermes_bridge.cpp" "$ROOT/src/backend/hermes/hermes_esm.cpp" \
     "$ROOT/src/backend/hermes/hermes_inspector.cpp" \
@@ -227,4 +231,4 @@ else
   echo "     export JSBAY_ICU_LIB_DIR=$JSBAY_ICU_LIB_DIR"
   echo "     zig build test-engine -Dbackend=hermes -Dlibstdcxx=\"\$JSBAY_LIBSTDCXX\" -Dicu-lib-dir=\"\$JSBAY_ICU_LIB_DIR\" -Dhermes-install=$PREFIX"
 fi
-echo "Optional: -Dhermes-max-heap=N  or EngineConfig.max_heap_size / js_bay_engine_create2"
+echo "Optional: -Dhermes-max-heap=N  or EngineConfig.max_heap_size / jsbay_engine_create"
