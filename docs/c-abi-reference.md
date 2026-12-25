@@ -2,7 +2,29 @@
 
 This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, `include/jsbay_async.h`, and `include/jsbay_bytecode.h` by `zig build tool -- generate-docs` and verified by `zig build tool -- check-docs`. Do not edit it by hand.
 
-## Status codes (`jsbay_status_t`)
+## Opaque handle types (6)
+
+| Type | Underlying | Header |
+| --- | --- | --- |
+| `jsbay_engine_t` | `uint64_t` | `include/jsbay.h` |
+| `jsbay_value_t` | `uint64_t` | `include/jsbay.h` |
+| `jsbay_local_t` | `uint64_t` | `include/jsbay.h` |
+| `jsbay_key_t` | `uint64_t` | `include/jsbay.h` |
+| `jsbay_scope_t` | `uint64_t` | `include/jsbay.h` |
+| `jsbay_scope_mark_t` | `uint64_t` | `include/jsbay.h` |
+
+## Public enumerations (12)
+
+### `jsbay_log_level_t` (`include/jsbay.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_LOG_DEBUG` | `0` |
+| `JSBAY_LOG_INFO` | `1` |
+| `JSBAY_LOG_WARN` | `2` |
+| `JSBAY_LOG_ERROR` | `3` |
+
+### `jsbay_status_t` (`include/jsbay.h`)
 
 | Symbol | Value |
 | --- | ---: |
@@ -16,7 +38,7 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `JSBAY_UNSUPPORTED` | `7` |
 | `JSBAY_LOOP_FAILED` | `8` |
 
-## Value kinds (`jsbay_value_kind_t`)
+### `jsbay_value_kind_t` (`include/jsbay.h`)
 
 | Symbol | Value |
 | --- | ---: |
@@ -31,7 +53,7 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `JSBAY_VALUE_SYMBOL` | `8` |
 | `JSBAY_VALUE_BIGINT` | `9` |
 
-## Backends (`jsbay_backend_t`)
+### `jsbay_backend_t` (`include/jsbay.h`)
 
 | Symbol | Value |
 | --- | ---: |
@@ -42,6 +64,72 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `JSBAY_BACKEND_HERMES` | `5` |
 | `JSBAY_BACKEND_JSVM` | `6` |
 | `JSBAY_BACKEND_V8` | `7` |
+
+### `jsbay_execution_policy_t` (`include/jsbay.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_EXECUTION_INTERRUPTIBLE` | `0` |
+| `JSBAY_EXECUTION_COOPERATIVE` | `1` |
+
+### `jsbay_admission_class_t` (`include/jsbay.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_ADMISSION_FOREGROUND` | `0` |
+| `JSBAY_ADMISSION_BACKGROUND` | `1` |
+
+### `jsbay_submission_status_t` (`include/jsbay.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_SUBMISSION_COMPLETED` | `0` |
+| `JSBAY_SUBMISSION_EXCEPTION` | `1` |
+| `JSBAY_SUBMISSION_CANCELLED` | `2` |
+
+### `jsbay_shutdown_phase_t` (`include/jsbay.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_SHUTDOWN_OPEN` | `0` |
+| `JSBAY_SHUTDOWN_CLOSING` | `1` |
+| `JSBAY_SHUTDOWN_SEALED` | `2` |
+| `JSBAY_SHUTDOWN_DRAINED` | `3` |
+| `JSBAY_SHUTDOWN_CANCELLED` | `4` |
+
+### `jsbay_engine_event_kind_t` (`include/jsbay.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_EVENT_LOG` | `0` |
+| `JSBAY_EVENT_EXECUTION_INTERRUPTED` | `1` |
+| `JSBAY_EVENT_MEMORY_LIMIT` | `2` |
+| `JSBAY_EVENT_LOOP_FAILED` | `3` |
+
+### `jsbay_error_kind_t` (`include/jsbay.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_ERROR_ASYNC_UNCAUGHT` | `0` |
+| `JSBAY_ERROR_UNHANDLED_REJECTION` | `1` |
+| `JSBAY_ERROR_REJECTION_HANDLED` | `2` |
+
+### `jsbay_sync_payload_kind_t` (`include/jsbay_sync.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_SYNC_PAYLOAD_UTF8_STRING` | `0` |
+| `JSBAY_SYNC_PAYLOAD_BYTES` | `1` |
+| `JSBAY_SYNC_PAYLOAD_JSON` | `2` |
+
+### `jsbay_async_payload_kind_t` (`include/jsbay_async.h`)
+
+| Symbol | Value |
+| --- | ---: |
+| `JSBAY_ASYNC_PAYLOAD_UTF8_STRING` | `0` |
+| `JSBAY_ASYNC_PAYLOAD_BYTES` | `1` |
+| `JSBAY_ASYNC_PAYLOAD_JSON` | `2` |
+| `JSBAY_ASYNC_PAYLOAD_UNDEFINED` | `3` |
 
 ## Capability flags
 
@@ -54,6 +142,33 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `JSBAY_CAP_PERSISTENT_BYTECODE_CACHE` | `1u << 4` | evaluate/CJS cache path (not source-only fallback) |
 | `JSBAY_CAP_CDP_SOURCE_DEBUGGER` | `1u << 5` | Non-JSC CDP execution debugging when enabled |
 | `JSBAY_CAP_SAFARI_WEB_INSPECTOR` | `1u << 6` | JSC remote inspector |
+
+## Call flags
+
+| Flag | Bit expression |
+| --- | --- |
+| `JSBAY_CALL_FLAG_SLOPPY_THIS` | `1u << 0` |
+
+## Public structs (16)
+
+| Type | Header | Fields |
+| --- | --- | --- |
+| `jsbay_utf8_t` | `include/jsbay.h` | `const uint8_t *data; size_t len;` |
+| `jsbay_bytes_t` | `include/jsbay.h` | `uint8_t *data; size_t len;` |
+| `jsbay_utf16_t` | `include/jsbay.h` | `const uint16_t *data; size_t len;` |
+| `jsbay_utf16_buffer_t` | `include/jsbay.h` | `uint16_t *data; size_t len;` |
+| `jsbay_engine_evaluate_options_t` | `include/jsbay.h` | `uint32_t struct_size; jsbay_utf8_t cache_dir; jsbay_utf8_t cache_version; bool *out_cache_hit;` |
+| `jsbay_engine_capabilities_t` | `include/jsbay.h` | `uint32_t struct_size; uint32_t flags;` |
+| `jsbay_engine_version_info_t` | `include/jsbay.h` | `uint32_t struct_size; const char *version; const char *commit; const char *backend;` |
+| `jsbay_resource_limits_t` | `include/jsbay.h` | `uint32_t struct_size; size_t max_timers; size_t max_tsfn_handles; size_t max_pending_calls; size_t max_pending_bytes; size_t max_pending_tasks;` |
+| `jsbay_resource_usage_t` | `include/jsbay.h` | `uint32_t struct_size; size_t timers; size_t tsfn_handles; size_t pending_calls; size_t native_tasks; size_t script_tasks; size_t pending_bytes; size_t max_timers; size_t max_tsfn_handles; size_t max_pending_calls; size_t max_pending_bytes; size_t max_pending_tasks;` |
+| `jsbay_resource_global_usage_t` | `include/jsbay.h` | `uint32_t struct_size; size_t timers; size_t tsfn_handles; size_t pending_calls; size_t native_tasks; size_t script_tasks; size_t pending_bytes; size_t max_timers; size_t max_tsfn_handles; size_t max_pending_calls; size_t max_native_tasks; size_t max_script_tasks; size_t max_pending_bytes; size_t fg_headroom_timers; size_t fg_headroom_tsfn_handles; size_t fg_headroom_pending_calls; size_t fg_headroom_native_tasks; size_t fg_headroom_script_tasks; size_t fg_headroom_pending_bytes; size_t bg_effective_max_timers; size_t bg_effective_max_tsfn_handles; size_t bg_effective_max_pending_calls; size_t bg_effective_max_native_tasks; size_t bg_effective_max_script_tasks; size_t bg_effective_max_pending_bytes;` |
+| `jsbay_instance_snapshot_t` | `include/jsbay.h` | `uint32_t struct_size; jsbay_engine_t engine; uint64_t owner_thread_id; uint8_t loop_mode; uint8_t flags; jsbay_admission_class_t admission_class; size_t timers_reserved; size_t timers_registered; size_t script_tasks_queued; size_t native_tasks_queued; size_t pending_bytes; size_t max_timers; size_t max_pending_tasks; size_t max_pending_bytes;` |
+| `jsbay_engine_options_t` | `include/jsbay.h` | `uint32_t struct_size; jsbay_log_handler_t log_handler; void *log_user_data; const jsbay_resource_limits_t *limits; uint64_t max_heap_size; jsbay_execution_policy_t execution_policy;` |
+| `jsbay_shutdown_status_t` | `include/jsbay.h` | `jsbay_shutdown_phase_t phase; uint64_t remaining_ms;` |
+| `jsbay_memory_usage_t` | `include/jsbay.h` | `uint32_t struct_size; uint64_t malloc_count; uint64_t malloc_size; uint64_t malloc_limit; uint64_t memory_used_count; uint64_t memory_used_size; uint64_t atom_count; uint64_t atom_size; uint64_t obj_count; uint64_t obj_size; uint64_t shape_count;` |
+| `jsbay_engine_event_t` | `include/jsbay.h` | `uint32_t struct_size; jsbay_engine_event_kind_t kind; jsbay_engine_t engine; int32_t status; uint64_t detail; const char *message;` |
+| `jsbay_error_event_t` | `include/jsbay.h` | `uint32_t struct_size; jsbay_error_kind_t kind; jsbay_engine_t engine; jsbay_value_t promise; jsbay_value_t value;` |
 
 ## Exported functions (105 total)
 

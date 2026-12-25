@@ -13,11 +13,42 @@ pub const header_paths = [_][]const u8{
     "include/jsbay_bytecode.h",
 };
 
+const checked_markdown_paths = [_][]const u8{
+    "README.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "sdk/QUALITY.md",
+    "sdk/android/README.md",
+    "sdk/apple/README.md",
+    "sdk/dotnet/README.md",
+    "sdk/harmony/README.md",
+    "sdk/node/README.md",
+    "tests/README.md",
+};
+
 const EnumEntry = struct {
     name: []const u8,
     value: i64,
     expr: ?[]const u8 = null,
     comment: []const u8 = "",
+};
+
+const NamedEnum = struct {
+    header_path: []const u8,
+    name: []const u8,
+    entries: []const EnumEntry,
+};
+
+const HandleDecl = struct {
+    header_path: []const u8,
+    name: []const u8,
+    underlying: []const u8,
+};
+
+const StructDecl = struct {
+    header_path: []const u8,
+    name: []const u8,
+    fields: []const u8,
 };
 
 const FuncDecl = struct {
@@ -31,17 +62,22 @@ const HeaderCatalog = struct {
 };
 
 const ParsedHeaders = struct {
-    statuses: []const EnumEntry,
-    value_kinds: []const EnumEntry,
-    backends: []const EnumEntry,
+    enums: []const NamedEnum,
     capabilities: []const EnumEntry,
+    call_flags: []const EnumEntry,
+    handles: []const HandleDecl,
+    structs: []const StructDecl,
     catalogs: []const HeaderCatalog,
     identifiers: std.StringHashMap(void),
 };
 
 const allowed_non_abi_idents = [_][]const u8{
-    // Build and runtime environment variables documented in guides.
+    // Build and runtime environment variables documented in guides and SDK READMEs.
+    "JSBAY_APPLE_BACKEND",
     "JSBAY_APPLE_SMOKE",
+    "JSBAY_DOTNET_ARTIFACTS",
+    "JSBAY_FORCE_IOS_ZIG_CONSUMER",
+    "JSBAY_HARMONY_NODE",
     "JSBAY_HERMESC",
     "JSBAY_ICU_LIB_DIR",
     "JSBAY_IOS_BUNDLE_ID",
@@ -50,11 +86,19 @@ const allowed_non_abi_idents = [_][]const u8{
     "JSBAY_IOS_PROVISIONING_PROFILE",
     "JSBAY_IOS_SIGNING_IDENTITY",
     "JSBAY_IOS_SIM_UDID",
+    "JSBAY_JNI_LIBS",
     "JSBAY_LIBRARY",
     "JSBAY_LIBSTDCXX",
+    "JSBAY_NODE_ADDON",
+    "JSBAY_NODE_EMBEDDED",
+    "JSBAY_NODE_RELEASE_ADDON",
     "JSBAY_NODE_TESTING",
+    "JSBAY_QUALITY_CACHE",
+    "JSBAY_SKIP_IOS_ZIG_CONSUMER",
+    "JSBAY_SOURCE_ROOT",
     "JSBAY_V8_ICU_DATA_PATH",
     "JSBAY_V8_INSTALL",
+    "JSBAY_WITH_JSVM",
     // Test-only native fault hook exported by src/c_api.zig for host-isolation tests.
     "jsbay_test_trigger_native_fault",
     // Build/emulator labels in release and Android status docs.
@@ -105,7 +149,9 @@ pub fn checkDrift(allocator: std.mem.Allocator, io: std.Io) !void {
     }
 
     var failed = false;
-    if (try checkMarkdownFile(allocator, io, "README.md", &parsed.identifiers)) failed = true;
+    for (checked_markdown_paths) |path| {
+        if (try checkMarkdownFile(allocator, io, path, &parsed.identifiers)) failed = true;
+    }
 
     var dir = try Dir.cwd().openDir(io, "docs", .{ .iterate = true });
     defer dir.close(io);
@@ -177,6 +223,9 @@ fn parseAllHeaders(allocator: std.mem.Allocator, io: std.Io) !ParsedHeaders {
     var identifiers = std.StringHashMap(void).init(allocator);
     errdefer identifiers.deinit();
 
+    var enums: std.ArrayList(NamedEnum) = .empty;
+    var handles: std.ArrayList(HandleDecl) = .empty;
+    var structs: std.ArrayList(StructDecl) = .empty;
     var catalogs: std.ArrayList(HeaderCatalog) = .empty;
     var main_header: []const u8 = "";
 
@@ -184,20 +233,22 @@ fn parseAllHeaders(allocator: std.mem.Allocator, io: std.Io) !ParsedHeaders {
         const content = try Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
         if (std.mem.eql(u8, path, "include/jsbay.h")) main_header = content;
         try collectHeaderIdentifiers(content, &identifiers);
+        try parseAllTypedefEnums(allocator, path, content, &enums);
+        try parseHandleTypedefs(allocator, path, content, &handles);
+        try parseTypedefStructs(allocator, path, content, &structs);
         const funcs = try parseHeaderFunctions(allocator, content);
         try catalogs.append(allocator, .{ .path = path, .functions = funcs });
     }
 
-    const statuses = try parseTypedefEnum(allocator, main_header, "jsbay_status_t");
-    const value_kinds = try parseTypedefEnum(allocator, main_header, "jsbay_value_kind_t");
-    const backends = try parseTypedefEnum(allocator, main_header, "jsbay_backend_t");
-    const capabilities = try parseCapabilityEnum(allocator, main_header);
+    const capabilities = try parseFlagEnum(allocator, main_header, "JSBAY_CAP_");
+    const call_flags = try parseFlagEnum(allocator, main_header, "JSBAY_CALL_FLAG_");
 
     return .{
-        .statuses = statuses,
-        .value_kinds = value_kinds,
-        .backends = backends,
+        .enums = try enums.toOwnedSlice(allocator),
         .capabilities = capabilities,
+        .call_flags = call_flags,
+        .handles = try handles.toOwnedSlice(allocator),
+        .structs = try structs.toOwnedSlice(allocator),
         .catalogs = try catalogs.toOwnedSlice(allocator),
         .identifiers = identifiers,
     };
@@ -217,14 +268,28 @@ fn collectHeaderIdentifiers(content: []const u8, out: *std.StringHashMap(void)) 
     }
 }
 
-fn parseTypedefEnum(allocator: std.mem.Allocator, content: []const u8, enum_name: []const u8) ![]const EnumEntry {
-    const suffix = try std.fmt.allocPrint(allocator, "}} {s};", .{enum_name});
-    const end_pos = std.mem.indexOf(u8, content, suffix) orelse return error.HeaderParseFailed;
-    const prefix = content[0..end_pos];
-    const start_pos = std.mem.lastIndexOf(u8, prefix, "typedef enum {") orelse return error.HeaderParseFailed;
-    const body = prefix[start_pos + "typedef enum {".len ..];
-    const stripped = try stripComments(allocator, body);
-    return parseEnumBody(allocator, stripped);
+fn parseAllTypedefEnums(
+    allocator: std.mem.Allocator,
+    header_path: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(NamedEnum),
+) !void {
+    const stripped = try stripComments(allocator, content);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, stripped, pos, "typedef enum {")) |start| {
+        const body_start = start + "typedef enum {".len;
+        const close_brace = std.mem.indexOfScalarPos(u8, stripped, body_start, '}') orelse return error.HeaderParseFailed;
+        const semi = std.mem.indexOfScalarPos(u8, stripped, close_brace, ';') orelse return error.HeaderParseFailed;
+        const name = std.mem.trim(u8, stripped[close_brace + 1 .. semi], " \t\r\n");
+        const body = stripped[body_start..close_brace];
+        const entries = try parseEnumBody(allocator, body);
+        try out.append(allocator, .{
+            .header_path = header_path,
+            .name = name,
+            .entries = entries,
+        });
+        pos = semi + 1;
+    }
 }
 
 fn parseEnumBody(allocator: std.mem.Allocator, body: []const u8) ![]const EnumEntry {
@@ -248,8 +313,8 @@ fn parseEnumBody(allocator: std.mem.Allocator, body: []const u8) ![]const EnumEn
     return try entries.toOwnedSlice(allocator);
 }
 
-fn parseCapabilityEnum(allocator: std.mem.Allocator, content: []const u8) ![]const EnumEntry {
-    const anchor = std.mem.indexOf(u8, content, "JSBAY_CAP_HEAP_STACK_LIMIT") orelse return error.HeaderParseFailed;
+fn parseFlagEnum(allocator: std.mem.Allocator, content: []const u8, prefix: []const u8) ![]const EnumEntry {
+    const anchor = std.mem.indexOf(u8, content, prefix) orelse return error.HeaderParseFailed;
     const start_pos = std.mem.lastIndexOf(u8, content[0..anchor], "enum {") orelse return error.HeaderParseFailed;
     const end_pos = std.mem.indexOfPos(u8, content, anchor, "};") orelse return error.HeaderParseFailed;
     const body = content[start_pos + "enum {".len .. end_pos];
@@ -258,7 +323,7 @@ fn parseCapabilityEnum(allocator: std.mem.Allocator, content: []const u8) ![]con
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (!std.mem.startsWith(u8, line, "JSBAY_CAP_")) continue;
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const comma = std.mem.indexOfScalarPos(u8, line, eq, ',') orelse continue;
         const name = std.mem.trim(u8, line[0..eq], " \t");
@@ -272,6 +337,50 @@ fn parseCapabilityEnum(allocator: std.mem.Allocator, content: []const u8) ![]con
         try entries.append(allocator, .{ .name = name, .value = 0, .expr = expr, .comment = comment });
     }
     return try entries.toOwnedSlice(allocator);
+}
+
+fn parseHandleTypedefs(
+    allocator: std.mem.Allocator,
+    header_path: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(HandleDecl),
+) !void {
+    const stripped = try stripComments(allocator, content);
+    var lines = std.mem.splitScalar(u8, stripped, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "typedef uint64_t jsbay_")) continue;
+        const semi = std.mem.indexOfScalar(u8, line, ';') orelse continue;
+        const name = std.mem.trim(u8, line["typedef uint64_t ".len..semi], " \t");
+        try out.append(allocator, .{
+            .header_path = header_path,
+            .name = name,
+            .underlying = "uint64_t",
+        });
+    }
+}
+
+fn parseTypedefStructs(
+    allocator: std.mem.Allocator,
+    header_path: []const u8,
+    content: []const u8,
+    out: *std.ArrayList(StructDecl),
+) !void {
+    const stripped = try stripComments(allocator, content);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, stripped, pos, "typedef struct {")) |start| {
+        const body_start = start + "typedef struct {".len;
+        const close_brace = std.mem.indexOfScalarPos(u8, stripped, body_start, '}') orelse return error.HeaderParseFailed;
+        const semi = std.mem.indexOfScalarPos(u8, stripped, close_brace, ';') orelse return error.HeaderParseFailed;
+        const name = std.mem.trim(u8, stripped[close_brace + 1 .. semi], " \t\r\n");
+        const fields = try normalizeWhitespace(allocator, stripped[body_start..close_brace]);
+        try out.append(allocator, .{
+            .header_path = header_path,
+            .name = name,
+            .fields = fields,
+        });
+        pos = semi + 1;
+    }
 }
 
 fn parseHeaderFunctions(allocator: std.mem.Allocator, content: []const u8) ![]const FuncDecl {
@@ -349,7 +458,7 @@ fn normalizeWhitespace(allocator: std.mem.Allocator, input: []const u8) ![]const
             in_space = false;
         }
     }
-    return try out.toOwnedSlice(allocator);
+    return std.mem.trimEnd(u8, try out.toOwnedSlice(allocator), " ");
 }
 
 fn stripComments(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
@@ -377,30 +486,39 @@ fn renderReferenceMarkdown(allocator: std.mem.Allocator, parsed: *const ParsedHe
     var out: std.ArrayList(u8) = .empty;
 
     try out.appendSlice(allocator, "# Public C ABI reference\n\n");
-    try out.appendSlice(allocator, "This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, `include/jsbay_async.h`, and `include/jsbay_bytecode.h` by `zig build tool -- generate-docs` and verified by `zig build tool -- check-docs`. Do not edit it by hand.\n\n");
+    try out.appendSlice(allocator, "This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, `include/jsbay_async.h`, and `include/jsbay_bytecode.h` by `zig build tool -- generate-docs` and verified by `zig build tool -- check-docs`. Do not edit it by hand.\n");
 
-    try out.appendSlice(allocator, "## Status codes (`jsbay_status_t`)\n\n");
-    try out.appendSlice(allocator, "| Symbol | Value |\n| --- | ---: |\n");
-    for (parsed.statuses) |entry| {
-        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{d}` |\n", .{ entry.name, entry.value }));
+    try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n## Opaque handle types ({d})\n\n", .{parsed.handles.len}));
+    try out.appendSlice(allocator, "| Type | Underlying | Header |\n| --- | --- | --- |\n");
+    for (parsed.handles) |h| {
+        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` | `{s}` |\n", .{ h.name, h.underlying, h.header_path }));
     }
 
-    try out.appendSlice(allocator, "\n## Value kinds (`jsbay_value_kind_t`)\n\n");
-    try out.appendSlice(allocator, "| Symbol | Value |\n| --- | ---: |\n");
-    for (parsed.value_kinds) |entry| {
-        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{d}` |\n", .{ entry.name, entry.value }));
-    }
-
-    try out.appendSlice(allocator, "\n## Backends (`jsbay_backend_t`)\n\n");
-    try out.appendSlice(allocator, "| Symbol | Value |\n| --- | ---: |\n");
-    for (parsed.backends) |entry| {
-        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{d}` |\n", .{ entry.name, entry.value }));
+    try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n## Public enumerations ({d})\n", .{parsed.enums.len}));
+    for (parsed.enums) |named| {
+        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n### `{s}` (`{s}`)\n\n", .{ named.name, named.header_path }));
+        try out.appendSlice(allocator, "| Symbol | Value |\n| --- | ---: |\n");
+        for (named.entries) |entry| {
+            try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{d}` |\n", .{ entry.name, entry.value }));
+        }
     }
 
     try out.appendSlice(allocator, "\n## Capability flags\n\n");
     try out.appendSlice(allocator, "| Flag | Bit expression | Header description |\n| --- | --- | --- |\n");
     for (parsed.capabilities) |entry| {
         try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` | {s} |\n", .{ entry.name, entry.expr orelse "", entry.comment }));
+    }
+
+    try out.appendSlice(allocator, "\n## Call flags\n\n");
+    try out.appendSlice(allocator, "| Flag | Bit expression |\n| --- | --- |\n");
+    for (parsed.call_flags) |entry| {
+        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` |\n", .{ entry.name, entry.expr orelse "" }));
+    }
+
+    try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "\n## Public structs ({d})\n\n", .{parsed.structs.len}));
+    try out.appendSlice(allocator, "| Type | Header | Fields |\n| --- | --- | --- |\n");
+    for (parsed.structs) |st| {
+        try out.appendSlice(allocator, try std.fmt.allocPrint(allocator, "| `{s}` | `{s}` | `{s}` |\n", .{ st.name, st.header_path, st.fields }));
     }
 
     var total_funcs: usize = 0;
@@ -426,18 +544,26 @@ fn isIdentChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
-test "docs_gen: parses enums, capabilities, and multi-line function declarations" {
+test "docs_gen: parses enums, flags, handles, structs, and multi-line function declarations" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
 
     const sample =
+        \\typedef uint64_t jsbay_engine_t;
         \\typedef enum {
         \\    JSBAY_OK = 0, JSBAY_EXCEPTION,
         \\} jsbay_status_t;
         \\enum {
         \\    JSBAY_CAP_HEAP_STACK_LIMIT = 1u << 0, /* heap limit */
         \\};
+        \\enum {
+        \\    JSBAY_CALL_FLAG_SLOPPY_THIS = 1u << 0,
+        \\};
+        \\typedef struct {
+        \\    uint32_t struct_size;
+        \\    uint64_t max_heap_size;
+        \\} jsbay_engine_options_t;
         \\typedef void (*jsbay_log_handler_t)(int x);
         \\static inline int jsbay_helper(int x) { return x; }
         \\jsbay_status_t jsbay_engine_create(
@@ -446,18 +572,36 @@ test "docs_gen: parses enums, capabilities, and multi-line function declarations
         \\);
     ;
 
-    const statuses = try parseTypedefEnum(allocator, sample, "jsbay_status_t");
-    try std.testing.expectEqual(@as(usize, 2), statuses.len);
-    try std.testing.expectEqualStrings("JSBAY_OK", statuses[0].name);
-    try std.testing.expectEqual(@as(i64, 0), statuses[0].value);
-    try std.testing.expectEqualStrings("JSBAY_EXCEPTION", statuses[1].name);
-    try std.testing.expectEqual(@as(i64, 1), statuses[1].value);
+    var enums: std.ArrayList(NamedEnum) = .empty;
+    try parseAllTypedefEnums(allocator, "include/jsbay.h", sample, &enums);
+    try std.testing.expectEqual(@as(usize, 1), enums.items.len);
+    try std.testing.expectEqualStrings("jsbay_status_t", enums.items[0].name);
+    try std.testing.expectEqual(@as(usize, 2), enums.items[0].entries.len);
+    try std.testing.expectEqualStrings("JSBAY_OK", enums.items[0].entries[0].name);
+    try std.testing.expectEqual(@as(i64, 0), enums.items[0].entries[0].value);
+    try std.testing.expectEqualStrings("JSBAY_EXCEPTION", enums.items[0].entries[1].name);
+    try std.testing.expectEqual(@as(i64, 1), enums.items[0].entries[1].value);
 
-    const caps = try parseCapabilityEnum(allocator, sample);
+    const caps = try parseFlagEnum(allocator, sample, "JSBAY_CAP_");
     try std.testing.expectEqual(@as(usize, 1), caps.len);
     try std.testing.expectEqualStrings("JSBAY_CAP_HEAP_STACK_LIMIT", caps[0].name);
     try std.testing.expectEqualStrings("1u << 0", caps[0].expr.?);
     try std.testing.expectEqualStrings("heap limit", caps[0].comment);
+
+    const call_flags = try parseFlagEnum(allocator, sample, "JSBAY_CALL_FLAG_");
+    try std.testing.expectEqual(@as(usize, 1), call_flags.len);
+    try std.testing.expectEqualStrings("JSBAY_CALL_FLAG_SLOPPY_THIS", call_flags[0].name);
+
+    var handles: std.ArrayList(HandleDecl) = .empty;
+    try parseHandleTypedefs(allocator, "include/jsbay.h", sample, &handles);
+    try std.testing.expectEqual(@as(usize, 1), handles.items.len);
+    try std.testing.expectEqualStrings("jsbay_engine_t", handles.items[0].name);
+
+    var structs: std.ArrayList(StructDecl) = .empty;
+    try parseTypedefStructs(allocator, "include/jsbay.h", sample, &structs);
+    try std.testing.expectEqual(@as(usize, 1), structs.items.len);
+    try std.testing.expectEqualStrings("jsbay_engine_options_t", structs.items[0].name);
+    try std.testing.expectEqualStrings("uint32_t struct_size; uint64_t max_heap_size;", structs.items[0].fields);
 
     const funcs = try parseHeaderFunctions(allocator, sample);
     try std.testing.expectEqual(@as(usize, 1), funcs.len);
