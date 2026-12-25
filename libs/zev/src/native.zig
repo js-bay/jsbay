@@ -298,6 +298,8 @@ extern "kernel32" fn WakeAllConditionVariable(condition: *windows.CONDITION_VARI
 extern "kernel32" fn SleepConditionVariableSRW(condition: *windows.CONDITION_VARIABLE, lock: *windows.SRWLOCK, milliseconds: u32, flags: u32) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+extern "kernel32" fn QueryPerformanceCounter(counter: *i64) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn QueryPerformanceFrequency(frequency: *i64) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn GetSystemTimeAsFileTime(result: *FileTime) callconv(.winapi) void;
 extern "kernel32" fn Sleep(milliseconds: u32) callconv(.winapi) void;
 fn acquireWindows(lock: *windows.SRWLOCK) void {
@@ -319,7 +321,31 @@ fn windowsLastError() u32 {
     return GetLastError();
 }
 fn tickCountWindows() u64 {
-    return GetTickCount64();
+    // Prefer QueryPerformanceCounter: GetTickCount64 commonly advances only every ~15.6ms, which is too coarse for profiler sampling that advertises 1ms resolution.
+    const frequency = windowsQpcFrequency() orelse return GetTickCount64();
+    var counter: i64 = 0;
+    if (@backingInt(QueryPerformanceCounter(&counter)) == 0 or counter < 0) return GetTickCount64();
+    const count: u64 = @intCast(counter);
+    return (count / frequency) * 1_000 + (count % frequency) * 1_000 / frequency;
+}
+
+fn windowsQpcFrequency() ?u64 {
+    const Cache = struct {
+        var cached: u64 = 0;
+        var ready: bool = false;
+        var failed: bool = false;
+    };
+    if (Cache.failed) return null;
+    if (!Cache.ready) {
+        var frequency: i64 = 0;
+        if (@backingInt(QueryPerformanceFrequency(&frequency)) == 0 or frequency <= 0) {
+            Cache.failed = true;
+            return null;
+        }
+        Cache.cached = @intCast(frequency);
+        Cache.ready = true;
+    }
+    return Cache.cached;
 }
 fn getSystemTimeAsFileTime(result: *FileTime) void {
     GetSystemTimeAsFileTime(result);

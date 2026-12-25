@@ -35,6 +35,18 @@ fn configureFastProfilerSampling(session: *Session) !void {
     try pumpResponse(session, 0);
 }
 
+/// Run named busy-work until the active profile has more than 64 samples so a maxSamples=64 ring is full and has overwritten entries.
+fn fillProfileRing(session: *Session, comptime function_name: []const u8) !void {
+    const src = "function " ++ function_name ++ "(){var i=0;while(i<4000000)i++;}" ++ function_name ++ "();";
+    const started = @import("zev").monotonicMilliseconds();
+    while (inspector.profiler.TestCases.recordedSampleCount(session.id) <= 64) {
+        const ran = engine.evalScript(session.id, src, function_name ++ ".js");
+        if (ran.result) |v| std.heap.c_allocator.free(v);
+        if (ran.err) |v| std.heap.c_allocator.free(v);
+        if (@import("zev").monotonicMilliseconds() - started > 15_000) return error.ProfilerSampleTimeout;
+    }
+}
+
 fn expectUnsupportedResponse(payload: []const u8, id: i64) !void {
     var lines = std.mem.splitScalar(u8, payload, '\n');
     while (lines.next()) |line| {
@@ -330,9 +342,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "", 2);
         try pumpResponse(&session, 2);
-        const ran = engine.evalScript(session.id, "function profileSpin(){var n=0;while(n<12000000)n++;} profileSpin();", "diagnostics-profile.js");
-        if (ran.result) |v| std.heap.c_allocator.free(v);
-        if (ran.err) |v| std.heap.c_allocator.free(v);
+        try fillProfileRing(&session, "profileSpin");
         try send(&session, "Profiler.stop", "", 3);
         try pumpResponse(&session, 3);
         try testing.expect(std.mem.indexOf(u8, session.got.items, "\"jsbaySampling\":{") != null);
@@ -356,9 +366,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 1);
         try pumpResponse(&session, 1);
-        const first = engine.evalScript(session.id, "function oomOldProfile(){var i=0;while(i<12000000)i++;}oomOldProfile();", "oom-old-profile.js");
-        if (first.result) |v| std.heap.c_allocator.free(v);
-        if (first.err) |v| std.heap.c_allocator.free(v);
+        try fillProfileRing(&session, "oomOldProfile");
         inspector.testFailAllocationOnce(session.id, .profiler_samples);
         try send(&session, "Profiler.start", "{\"maxSamples\":4096}", 2);
         try pumpResponse(&session, 2);
@@ -376,9 +384,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try send(&session, "Profiler.start", "{\"maxSamples\":4096}", 4);
         try pumpResponse(&session, 4);
         try testing.expect(std.mem.indexOf(u8, session.got.items, "\"id\":4,\"result\":{}") != null);
-        const retried = engine.evalScript(session.id, "function oomRetryClean(){var i=0;while(i<12000000)i++;}oomRetryClean();", "oom-retry-clean.js");
-        if (retried.result) |v| std.heap.c_allocator.free(v);
-        if (retried.err) |v| std.heap.c_allocator.free(v);
+        try fillProfileRing(&session, "oomRetryClean");
         try send(&session, "Profiler.stop", "", 5);
         try pumpResponse(&session, 5);
         const retried_profile = try responseLine(session.got.items, 5);
@@ -395,9 +401,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 1);
         try pumpResponse(&session, 1);
-        const first = engine.evalScript(session.id, "function oomStringsOld(){var i=0;while(i<12000000)i++;}oomStringsOld();", "oom-strings-old.js");
-        if (first.result) |v| std.heap.c_allocator.free(v);
-        if (first.err) |v| std.heap.c_allocator.free(v);
+        try fillProfileRing(&session, "oomStringsOld");
         inspector.testFailAllocationOnce(session.id, .profiler_strings);
         try send(&session, "Profiler.start", "{\"maxSamples\":4096}", 2);
         try pumpResponse(&session, 2);
@@ -413,9 +417,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try send(&session, "Profiler.start", "{\"maxSamples\":4096}", 4);
         try pumpResponse(&session, 4);
         try testing.expect(std.mem.indexOf(u8, session.got.items, "\"id\":4,\"result\":{}") != null);
-        const retried = engine.evalScript(session.id, "function oomStringsRetry(){var i=0;while(i<12000000)i++;}oomStringsRetry();", "oom-strings-retry.js");
-        if (retried.result) |v| std.heap.c_allocator.free(v);
-        if (retried.err) |v| std.heap.c_allocator.free(v);
+        try fillProfileRing(&session, "oomStringsRetry");
         try send(&session, "Profiler.stop", "", 5);
         try pumpResponse(&session, 5);
         const retried_profile = try responseLine(session.got.items, 5);
@@ -464,9 +466,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 2);
         try pumpResponse(&session, 2);
-        const ran = engine.evalScript(session.id, "function windowSpin(){var i=0;while(i<12000000)i++;}windowSpin();", "profile-window.js");
-        if (ran.result) |v| std.heap.c_allocator.free(v);
-        if (ran.err) |v| std.heap.c_allocator.free(v);
+        try fillProfileRing(&session, "windowSpin");
         try send(&session, "Profiler.stop", "", 3);
         try pumpResponse(&session, 3);
         const retained = try unsignedField(session.got.items, "\"retainedSamples\":");
@@ -505,9 +505,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 1);
         try pumpResponse(&session, 1);
-        const first = engine.evalScript(session.id, "function firstWindow(){var i=0;while(i<12000000)i++;}firstWindow();", "first-window.js");
-        if (first.result) |v| std.heap.c_allocator.free(v);
-        if (first.err) |v| std.heap.c_allocator.free(v);
+        try fillProfileRing(&session, "firstWindow");
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 2);
         try pumpResponse(&session, 2);
         const second = engine.evalScript(session.id, "function secondWindow(){var i=0;while(i<400000)i++;}secondWindow();", "second-window.js");
