@@ -202,9 +202,7 @@ fn escargotToJsonInto(
         .buffer_too_small => {
             if (cache_allocator) |alloc| {
                 if (len > 0) {
-                    if (alloc.dupe(u8, ptr[0..len])) |buf| {
-                        out_cached.* = buf;
-                    } else |_| {}
+                    out_cached.* = alloc.dupe(u8, ptr[0..len]) catch return .out_of_memory;
                 }
             }
             return .buffer_too_small;
@@ -236,15 +234,15 @@ fn hermesToJsonInto(
     if (rc == 2) {
         if (cache_allocator) |alloc| {
             if (out_len.* > 0) {
-                if (alloc.alloc(u8, out_len.*)) |buf| {
-                    var retry_len: usize = 0;
-                    const retry_rc = copy(ctx, json_val, buf.ptr, buf.len, &retry_len);
-                    if (retry_rc == 0 and retry_len == buf.len) {
-                        out_cached.* = buf;
-                    } else {
-                        alloc.free(buf);
-                    }
-                } else |_| {}
+                const buf = alloc.alloc(u8, out_len.*) catch return .out_of_memory;
+                var retry_len: usize = 0;
+                const retry_rc = copy(ctx, json_val, buf.ptr, buf.len, &retry_len);
+                if (retry_rc == 0 and retry_len == buf.len) {
+                    out_cached.* = buf;
+                } else {
+                    alloc.free(buf);
+                    return if (retry_rc == 6) .out_of_memory else .invalid_argument;
+                }
             }
         }
         return .buffer_too_small;
@@ -358,7 +356,7 @@ pub fn deleteKey(ctx: ActiveEngine.Context, object: ActiveEngine.Value, backend_
         .jsvm => jsvmBoolOp(@import("../backend/jsvm/c_api.zig").jsvm_delete_key_result(ctx, object, backend_key.ptr)),
         .v8 => v8BoolOp(@import("../backend/v8/c_api.zig").v8_delete_key_result(ctx, object, backend_key.ptr)),
         .escargot => escargotDeleteKey(ctx, object, backend_key),
-        .hermes => .out_of_memory,
+        .hermes => hermesBoolOp(@import("../backend/hermes/c_api.zig").hermes_delete_atom_result(ctx, object, backend_key.ptr)),
     };
 }
 
@@ -1763,6 +1761,7 @@ fn hermesOp(result: @import("../backend/hermes/c_api.zig").OpResult) Result {
 }
 fn hermesBoolOp(result: @import("../backend/hermes/c_api.zig").BoolOpResult) BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
+    if (result.oom) return .out_of_memory;
     return .{ .ok = result.value };
 }
 fn hermesConstruct(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {

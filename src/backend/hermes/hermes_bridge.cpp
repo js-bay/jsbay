@@ -2098,7 +2098,11 @@ extern "C" void hermes_throw(JsbayHermesContext *c, const char *message) {
 }
 
 extern "C" HermesAtom hermes_atom_new(JsbayHermesContext *, const char *utf8, size_t len) {
-    return new std::string(utf8 ? utf8 : "", len);
+    try {
+        return new std::string(utf8 ? utf8 : "", len);
+    } catch (...) {
+        return nullptr;
+    }
 }
 extern "C" void hermes_atom_free(HermesAtom atom) {
     delete static_cast<std::string *>(atom);

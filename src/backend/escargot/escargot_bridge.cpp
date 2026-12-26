@@ -167,6 +167,7 @@ struct EscargotContextOpaque {
     ErrorObserverFn error_observer_fn = nullptr;
     void *error_observer_ud = nullptr;
     int32_t error_observer_instance_id = 0;
+    uint64_t error_observer_registration_generation = 0;
     // Rejections already reported to the observer as unhandled, bounded FIFO so a later handler reports late handling without unbounded root retention.
     std::deque<PendingRejection> observer_reported;
     // Pristine JSON.parse / JSON.stringify (C ABI must ignore script-replaced globalThis.JSON).
@@ -599,6 +600,7 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
         auto obs_fn = c->error_observer_fn;
         void *obs_ud = c->error_observer_ud;
         int32_t obs_id = c->error_observer_instance_id;
+        const uint64_t obs_gen = c->error_observer_registration_generation;
         // Release rejection_mu before toStringWithoutException: coercing an object reason can run JS toString() and reenter onPromiseRejectCallback.
         lock.unlock();
         std::string reason_text;
@@ -611,7 +613,9 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
             bool obs_still_registered = false;
             {
                 std::lock_guard<std::mutex> check_lock(c->rejection_mu);
-                obs_still_registered = (obs_fn != nullptr && c->error_observer_fn == obs_fn &&
+                obs_still_registered = (obs_fn != nullptr &&
+                                        c->error_observer_registration_generation == obs_gen &&
+                                        c->error_observer_fn == obs_fn &&
                                         c->error_observer_ud == obs_ud &&
                                         c->error_observer_instance_id == obs_id);
             }
@@ -705,6 +709,7 @@ extern "C" bool escargot_set_error_observer(EscargotContext *c, int32_t instance
         c->error_observer_fn = nullptr;
         c->error_observer_ud = nullptr;
         c->error_observer_instance_id = 0;
+        ++c->error_observer_registration_generation;
         clearObserverReportedLocked(c);
         if (!c->rejection_fn) clearPendingRejectionsLocked(c);
         return true;
@@ -713,6 +718,7 @@ extern "C" bool escargot_set_error_observer(EscargotContext *c, int32_t instance
     c->error_observer_fn = fn;
     c->error_observer_ud = userdata;
     c->error_observer_instance_id = instance_id;
+    ++c->error_observer_registration_generation;
     if (!c->rejection_hook_on_vm && c->rt && c->rt->vm.get()) {
         c->rt->vm.get()->registerPromiseRejectCallback(&onPromiseRejectCallback);
         c->rejection_hook_on_vm = true;
@@ -863,6 +869,7 @@ extern "C" void escargot_context_free(EscargotContext *ctx) {
         ctx->rejection_userdata = nullptr;
         clearPendingRejectionsLocked(ctx);
         ctx->error_observer_fn = nullptr;
+        ++ctx->error_observer_registration_generation;
         clearObserverReportedLocked(ctx);
         if (ctx->rejection_hook_on_vm && ctx->rt && ctx->rt->vm.get()) {
             ctx->rt->vm.get()->unregisterPromiseRejectCallback();

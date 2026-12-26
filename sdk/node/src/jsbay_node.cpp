@@ -752,7 +752,7 @@ static void wakeLoop(uv_async_t *async) {
         return;
     }
     std::lock_guard<std::mutex> lock(loop->mutex);
-    if (!loop->closing) {
+    if (!loop->closing && loop->timer_ready) {
         uv_timer_stop(&loop->timer);
         if (loop->task)
             uv_timer_start(&loop->timer, fireTimer, loop->delay, 0);
@@ -3496,51 +3496,46 @@ static napi_value createEngine(napi_env env, jsbay_log_handler_t log_handler, vo
     engine->synchronous = synchronous;
     engine->owner = std::this_thread::get_id();
     engine->turn_slots.reserve(64);
-    if (!synchronous) {
-        engine->loop = new (std::nothrow) Loop{};
-        if (!engine->loop) {
-            engine->wrapper_finalized = true;
-            engine->destroyed = true;
-            (void)jsbay_engine_destroy(id);
-            if (bridge) {
-                releaseBridge(bridge);
-                eraseCallbackBridge(bridge->token);
-            }
-            delete engine;
-            return throwStatus(env, JSBAY_OUT_OF_MEMORY);
+    // Always attach an unref'd owner-thread async handle so unclosed synchronous engines still defer finalizer teardown out of GC.
+    engine->loop = new (std::nothrow) Loop{};
+    if (!engine->loop) {
+        engine->wrapper_finalized = true;
+        engine->destroyed = true;
+        (void)jsbay_engine_destroy(id);
+        if (bridge) {
+            releaseBridge(bridge);
+            eraseCallbackBridge(bridge->token);
         }
-        engine->loop->owner = engine;
-        uv_loop_t *loop = nullptr;
-        bool initialized = napi_get_uv_event_loop(env, &loop) == napi_ok;
+        delete engine;
+        return throwStatus(env, JSBAY_OUT_OF_MEMORY);
+    }
+    engine->loop->owner = engine;
+    uv_loop_t *loop = nullptr;
+    bool initialized = napi_get_uv_event_loop(env, &loop) == napi_ok;
+    if (initialized) {
+        initialized = uv_async_init(loop, &engine->loop->async, wakeLoop) == 0;
         if (initialized) {
-            initialized = uv_async_init(loop, &engine->loop->async, wakeLoop) == 0;
-            if (initialized) {
-                engine->loop->async_ready = true;
-                ++engine->loop->open_handles;
-                engine->loop->async.data = engine->loop;
-                uv_unref(reinterpret_cast<uv_handle_t *>(&engine->loop->async));
-            }
+            engine->loop->async_ready = true;
+            ++engine->loop->open_handles;
+            engine->loop->async.data = engine->loop;
+            uv_unref(reinterpret_cast<uv_handle_t *>(&engine->loop->async));
         }
+    }
+    if (initialized && !synchronous) {
+        initialized = uv_timer_init(loop, &engine->loop->timer) == 0;
         if (initialized) {
-            initialized = uv_timer_init(loop, &engine->loop->timer) == 0;
-            if (initialized) {
-                engine->loop->timer_ready = true;
-                ++engine->loop->open_handles;
-                engine->loop->timer.data = engine->loop;
-            }
+            engine->loop->timer_ready = true;
+            ++engine->loop->open_handles;
+            engine->loop->timer.data = engine->loop;
         }
-        napi_value resource, resource_name;
-        initialized =
-            initialized && napi_create_object(env, &resource) == napi_ok &&
-            napi_create_reference(env, resource, 1, &engine->async_resource) == napi_ok &&
-            napi_create_string_utf8(env, "JsBay", NAPI_AUTO_LENGTH, &resource_name) == napi_ok &&
-            napi_async_init(env, resource, resource_name, &engine->async_context) == napi_ok;
-        if (!initialized || !initializeEngine(engine, nullptr)) {
-            engine->wrapper_finalized = true;
-            requestClose(engine);
-            return throwText(env, "could not initialize JsBay engine");
-        }
-    } else if (!initializeEngine(engine, nullptr)) {
+    }
+    napi_value resource, resource_name;
+    initialized =
+        initialized && napi_create_object(env, &resource) == napi_ok &&
+        napi_create_reference(env, resource, 1, &engine->async_resource) == napi_ok &&
+        napi_create_string_utf8(env, "JsBay", NAPI_AUTO_LENGTH, &resource_name) == napi_ok &&
+        napi_async_init(env, resource, resource_name, &engine->async_context) == napi_ok;
+    if (!initialized || !initializeEngine(engine, nullptr)) {
         engine->wrapper_finalized = true;
         requestClose(engine);
         return throwText(env, "could not initialize JsBay engine");

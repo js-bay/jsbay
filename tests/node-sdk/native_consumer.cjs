@@ -168,15 +168,18 @@ async function main() {
   const createUnclosedSync = () => {
     const unclosed = addon.Engine.create({ mode: 'synchronous' })
     assert.equal(unclosed.evaluate('1 + 1'), 2)
+    const pending = unclosed.evaluateAsync('new Promise(() => {})')
     assert.ok(addon.Engine.listEngines().includes(unclosed.id), 'synchronous engine is live before GC')
-    return unclosed.id
+    return { id: unclosed.id, pending }
   }
-  const leakedId = createUnclosedSync()
-  for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leakedId); attempt++) {
+  const leaked = createUnclosedSync()
+  const leakedRejection = assert.rejects(leaked.pending, /JsBay engine closed/)
+  for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leaked.id); attempt++) {
     global.gc()
     await new Promise(resolve => setImmediate(resolve))
   }
-  assert.ok(!addon.Engine.listEngines().includes(leakedId), 'unclosed synchronous engine is destroyed on GC')
+  assert.ok(!addon.Engine.listEngines().includes(leaked.id), 'unclosed synchronous engine is destroyed on GC')
+  await leakedRejection
   console.log('node SDK consumer passed')
 }
 

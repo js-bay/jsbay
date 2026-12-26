@@ -205,13 +205,17 @@ elif [[ "$IS_WINDOWS" -eq 1 ]]; then
     shopt -s nullglob
     for icu_base in icuuc icuin icudt; do
       copied=0
-      for icu_dll in "$ICU/bin/${icu_base}"*.dll "$ICU/lib/${icu_base}"*.dll; do
+      for icu_dll in \
+        "$ICU/bin/${icu_base}"*.dll \
+        "$ICU/lib/${icu_base}"*.dll \
+        "$ICU/bin/lib${icu_base}"*.dll \
+        "$ICU/lib/lib${icu_base}"*.dll; do
         [[ -f "$icu_dll" ]] || continue
         cp -f "$icu_dll" "$PREFIX/lib/"
         copied=1
       done
       if [[ "$copied" -eq 0 ]]; then
-        echo "ERROR: missing Windows ICU DLL matching ${icu_base}*.dll in $ICU" >&2
+        echo "ERROR: missing Windows ICU DLL matching ${icu_base}*.dll or lib${icu_base}*.dll in $ICU" >&2
         exit 1
       fi
     done
