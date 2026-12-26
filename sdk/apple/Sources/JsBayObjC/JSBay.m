@@ -2003,8 +2003,19 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
     return YES;
 }
 - (BOOL)close:(NSError **)error {
-    if (!self.open)
+    if (!self.open) {
+        void *pending = _loopUserData;
+        if (pending) {
+            bool destroyed = false;
+            (void)jsbay_engine_is_destroyed(_identifier, &destroyed);
+            if (destroyed) {
+                _loopUserData = NULL;
+                [(__bridge JSBayLoopBinding *)pending shutdown];
+                CFBridgingRelease(pending);
+            }
+        }
         return YES;
+    }
     if (!pthread_equal(_owner, pthread_self())) {
         if (error)
             *error = JSBayStatusError(JSBAY_WRONG_THREAD);
@@ -2023,10 +2034,14 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
 
     jsbay_status_t status = loopUser ? jsbay_engine_detach_loop(_identifier) : JSBAY_OK;
     jsbay_engine_destroy(_identifier);
-    // A rejected detach can leave the native loop holding the binding until teardown cancels it.
-    if (loopUser && status == JSBAY_OK) {
+    bool destroyed = false;
+    (void)jsbay_engine_is_destroyed(_identifier, &destroyed);
+    // Release once detach succeeded or teardown has removed the engine. Otherwise keep the retain for a later close.
+    if (loopUser && (status == JSBAY_OK || destroyed)) {
         [(__bridge JSBayLoopBinding *)loopUser shutdown];
         CFBridgingRelease(loopUser);
+    } else if (loopUser) {
+        _loopUserData = loopUser;
     }
     if (status != JSBAY_OK) {
         if (error)

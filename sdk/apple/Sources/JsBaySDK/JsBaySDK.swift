@@ -842,8 +842,23 @@ public final class Engine {
   public func close() throws {
     try requireOwner()
     Engine.liveLock.lock()
-    guard isOpen else {
+    if !isOpen {
+      let pending = self.loopBinding
       Engine.liveLock.unlock()
+      if let pending {
+        var destroyed = false
+        _ = jsbay_engine_is_destroyed(id, &destroyed)
+        if destroyed {
+          Engine.liveLock.lock()
+          let still = self.loopBinding
+          self.loopBinding = nil
+          Engine.liveLock.unlock()
+          if let still {
+            Unmanaged<LoopBinding>.fromOpaque(still).takeUnretainedValue().shutdown()
+            Unmanaged<LoopBinding>.fromOpaque(still).release()
+          }
+        }
+      }
       return
     }
     isOpen = false
@@ -858,10 +873,16 @@ public final class Engine {
     }
     let detached = detachStatus.rawValue == JSBAY_OK.rawValue
     _ = jsbay_engine_destroy(id)
-    // A rejected detach can leave the native loop holding the binding until teardown cancels it.
-    if let binding, detached {
+    var destroyed = false
+    _ = jsbay_engine_is_destroyed(id, &destroyed)
+    // Release once detach succeeded or teardown has removed the engine. Otherwise keep the retain for a later close.
+    if let binding, detached || destroyed {
       Unmanaged<LoopBinding>.fromOpaque(binding).takeUnretainedValue().shutdown()
       Unmanaged<LoopBinding>.fromOpaque(binding).release()
+    } else if let binding {
+      Engine.liveLock.lock()
+      self.loopBinding = binding
+      Engine.liveLock.unlock()
     }
     if !detached {
       try requireOK(detachStatus)

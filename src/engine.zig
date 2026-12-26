@@ -134,6 +134,9 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
             if (comptime backend.active_backend == .jsc) {
                 if (@import("backend/jsc/polling_config.zig").configurationRejected()) return error.RuntimeInitFailed;
             }
+            if (comptime backend.isV8Backend(backend.active_backend)) {
+                if (@import("backend/v8/lifecycle.zig").runtimeInitConfigFailed()) return error.RuntimeInitFailed;
+            }
             return error.OutOfMemory;
         }
         const runtime = runtime_opt.?;

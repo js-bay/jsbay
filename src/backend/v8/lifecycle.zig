@@ -79,3 +79,7 @@ pub fn evalDiscardingResult(ctx: Context, script: []const u8, filename: []const 
     const raw = c_api.v8_eval_discarding_result(ctx, script.ptr, script.len, filename.ptr, filename.len);
     return toEvalResult(raw, true);
 }
+
+pub fn runtimeInitConfigFailed() bool {
+    return c_api.v8_runtime_init_config_failed() != 0;
+}

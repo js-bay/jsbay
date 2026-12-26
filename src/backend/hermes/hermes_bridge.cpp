@@ -14,6 +14,7 @@
 #include <deque>
 #include <list>
 #include <memory>
+#include <optional>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -2209,7 +2210,7 @@ extern "C" HermesValue hermes_new_error(JsbayHermesContext *c, int kind, const c
 // ---- construct / has / delete / keys / instanceof / promise / external / weak ----
 
 static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg);
-static bool hermesToObjectTarget(JsbayHermesContextOpaque *c, HermesValue obj, jsi::Object *out);
+static std::optional<jsi::Object> hermesToObjectTarget(JsbayHermesContextOpaque *c, HermesValue obj);
 
 
 static HermesOpResult hopFail(JsbayHermesContextOpaque *c, jsi::Value &&exc) {
@@ -2429,10 +2430,11 @@ extern "C" HermesOpResult hermes_set_property_result(JsbayHermesContext *c, Herm
     try {
         jsi::Value v = val ? jsi::Value(*c->rt, *asVal(val)) : jsi::Value::undefined();
         if (!asVal(obj)->isObject()) {
-            jsi::Object target(*c->rt);
-            if (!hermesToObjectTarget(c, obj, &target) || !c->pristine_reflect_set) {
+            auto target_opt = hermesToObjectTarget(c, obj);
+            if (!target_opt || !c->pristine_reflect_set) {
                 return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
             }
+            jsi::Object &target = *target_opt;
             jsi::Value ok = c->pristine_reflect_set->call(*c->rt, target, jsi::String::createFromUtf8(*c->rt, reinterpret_cast<const uint8_t *>(key), std::strlen(key)), v, *asVal(obj));
             if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());
             return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
@@ -4543,15 +4545,11 @@ static jsi::PropNameID hermesAtomName(jsi::Runtime &rt, HermesAtom atom) {
     return jsi::PropNameID::forUtf8(rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
 }
 
-static bool hermesToObjectTarget(JsbayHermesContextOpaque *c, HermesValue obj, jsi::Object *out) {
+static std::optional<jsi::Object> hermesToObjectTarget(JsbayHermesContextOpaque *c, HermesValue obj) {
     auto &rt = *c->rt;
-    if (asVal(obj)->isObject()) {
-        *out = asVal(obj)->getObject(rt);
-        return true;
-    }
-    if (!c->pristine_object) return false;
-    *out = c->pristine_object->call(rt, *asVal(obj)).asObject(rt);
-    return true;
+    if (asVal(obj)->isObject()) return asVal(obj)->getObject(rt);
+    if (!c->pristine_object) return std::nullopt;
+    return c->pristine_object->call(rt, *asVal(obj)).asObject(rt);
 }
 
 static bool hermesIsNullish(HermesValue v) {
@@ -4563,8 +4561,9 @@ extern "C" HermesOpResult hermes_get_atom_result(JsbayHermesContext *c, HermesVa
     if (!c || !c->rt || !atom) return out;
     try {
         if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
-        jsi::Object target(*c->rt);
-        if (!hermesToObjectTarget(c, obj, &target)) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
+        auto target_opt = hermesToObjectTarget(c, obj);
+        if (!target_opt) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
+        jsi::Object &target = *target_opt;
         // GetV uses the original primitive as the getter receiver; getProperty on the box would pass the box instead.
         if (!asVal(obj)->isObject() && c->pristine_reflect_get) {
             auto &s = *static_cast<std::string *>(atom);
@@ -4586,10 +4585,11 @@ extern "C" HermesOpResult hermes_set_atom_result(JsbayHermesContext *c, HermesVa
         if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
         jsi::Value v = val ? jsi::Value(*c->rt, *asVal(val)) : jsi::Value::undefined();
         if (!asVal(obj)->isObject()) {
-            jsi::Object target(*c->rt);
-            if (!hermesToObjectTarget(c, obj, &target) || !c->pristine_reflect_set) {
+            auto target_opt = hermesToObjectTarget(c, obj);
+            if (!target_opt || !c->pristine_reflect_set) {
                 return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
             }
+            jsi::Object &target = *target_opt;
             auto &s = *static_cast<std::string *>(atom);
             jsi::String key = jsi::String::createFromUtf8(*c->rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
             jsi::Value ok = c->pristine_reflect_set->call(*c->rt, target, key, v, *asVal(obj));
@@ -4623,8 +4623,9 @@ extern "C" HermesBoolOpResult hermes_delete_atom_result(JsbayHermesContext *c, H
     try {
         if (hermesIsNullish(obj)) return hboolFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
         auto &rt = *c->rt;
-        jsi::Object target(rt);
-        if (!hermesToObjectTarget(c, obj, &target)) return hboolFail(c, makeContextTypeError(c, "Object unavailable"));
+        auto target_opt = hermesToObjectTarget(c, obj);
+        if (!target_opt) return hboolFail(c, makeContextTypeError(c, "Object unavailable"));
+        jsi::Object &target = *target_opt;
         if (!c->pristine_reflect_delete_property) return hboolFail(c, makeContextTypeError(c, "Reflect.deleteProperty unavailable"));
         auto &s = *static_cast<std::string *>(atom);
         jsi::String key = jsi::String::createFromUtf8(rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
@@ -4643,8 +4644,9 @@ extern "C" HermesOpResult hermes_get_index_result(JsbayHermesContext *c, HermesV
     try {
         if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
         auto &rt = *c->rt;
-        jsi::Object target(rt);
-        if (!hermesToObjectTarget(c, obj, &target)) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
+        auto target_opt = hermesToObjectTarget(c, obj);
+        if (!target_opt) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
+        jsi::Object &target = *target_opt;
         if (!asVal(obj)->isObject() && c->pristine_reflect_get) {
             jsi::String key = jsi::String::createFromAscii(rt, std::to_string(index));
             return hopOk(c, c->pristine_reflect_get->call(rt, target, key, *asVal(obj)));
@@ -4669,10 +4671,11 @@ extern "C" HermesOpResult hermes_set_index_result(JsbayHermesContext *c, HermesV
         auto &rt = *c->rt;
         jsi::Value v = val ? jsi::Value(rt, *asVal(val)) : jsi::Value::undefined();
         if (!asVal(obj)->isObject()) {
-            jsi::Object target(rt);
-            if (!hermesToObjectTarget(c, obj, &target) || !c->pristine_reflect_set) {
+            auto target_opt = hermesToObjectTarget(c, obj);
+            if (!target_opt || !c->pristine_reflect_set) {
                 return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
             }
+            jsi::Object &target = *target_opt;
             jsi::String key = jsi::String::createFromAscii(rt, std::to_string(index));
             jsi::Value ok = c->pristine_reflect_set->call(rt, target, key, v, *asVal(obj));
             if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());

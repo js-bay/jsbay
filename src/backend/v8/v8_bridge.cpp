@@ -28,6 +28,7 @@ namespace {
 std::once_flag g_v8_init_once;
 v8::Platform *g_v8_platform = nullptr;
 bool g_v8_init_ok = false;
+bool g_v8_init_config_failed = false;
 
 bool ensureV8Initialized() {
     std::call_once(g_v8_init_once, []() {
@@ -38,6 +39,7 @@ bool ensureV8Initialized() {
 #endif
         if (!v8compat::initializeICU(compiled_path)) {
             g_v8_init_ok = false;
+            g_v8_init_config_failed = true;
             return;
         }
         g_v8_platform = v8::platform::NewDefaultPlatform().release();
@@ -1900,6 +1902,10 @@ V8EvalResult finishModuleEval(JsbayV8Context *c, v8::Local<v8::Module> mod, cons
 }
 
 }  // namespace
+
+extern "C" int v8_runtime_init_config_failed(void) {
+    return g_v8_init_config_failed ? 1 : 0;
+}
 
 extern "C" JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes) {
     JsbayV8Runtime *rt = nullptr;

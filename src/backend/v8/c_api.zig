@@ -90,6 +90,7 @@ pub const RejectionTrackerFn = *const fn (instance_id: i32, handled: bool, reaso
 pub const SampleCb = *const fn (instance_id: i32) callconv(.c) void;
 
 pub extern fn v8_runtime_new(max_heap_bytes: u64) ?*Runtime;
+pub extern fn v8_runtime_init_config_failed() c_int;
 pub extern fn v8_runtime_free(rt: ?*Runtime) void;
 pub extern fn v8_runtime_gc(rt: ?*Runtime) void;
 pub extern fn v8_runtime_terminate(rt: ?*Runtime) void;

@@ -38,6 +38,7 @@ typedef struct V8BoolOpResult {
 
 /* ---- Runtime / Context lifecycle ---- */
 JsbayV8Runtime *v8_runtime_new(uint64_t max_heap_bytes);
+int v8_runtime_init_config_failed(void);
 void v8_runtime_free(JsbayV8Runtime *rt);
 void v8_runtime_gc(JsbayV8Runtime *rt);
 void v8_runtime_terminate(JsbayV8Runtime *rt);

@@ -2899,7 +2899,7 @@ extern "C" EscargotOpResult escargot_set_property_result(EscargotContext *c, Esc
             bool ok = o->asObject()->set(state, name, v ? v : ValueRef::createUndefined());
             if (!ok) {
                 state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                    StringRef::createFromUTF8("cannot assign to read only property", 33)));
+                    StringRef::createFromUTF8("cannot assign to read only property", sizeof("cannot assign to read only property") - 1)));
             }
             return ValueRef::createUndefined();
         },
@@ -2920,7 +2920,7 @@ extern "C" EscargotOpResult escargot_construct(EscargotContext *c, EscargotValue
             [](ExecutionStateRef *state, Pack *p) -> ValueRef * {
                 if (!p->fn->isConstructible()) {
                     state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                        StringRef::createFromUTF8("value is not a constructor", 25)));
+                        StringRef::createFromUTF8("value is not a constructor", sizeof("value is not a constructor") - 1)));
                     return ValueRef::createUndefined();
                 }
                 return p->fn->construct(state, p->argc, p->argv);
@@ -2939,7 +2939,7 @@ extern "C" EscargotBoolOpResult escargot_has_in(EscargotContext *c, EscargotValu
         [](ExecutionStateRef *state, ValueRef *o, const char *k) -> ValueRef * {
             if (!o->isObject()) {
                 state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                    StringRef::createFromUTF8("cannot use 'in' operator to search for a key in a non-object", 58)));
+                    StringRef::createFromUTF8("cannot use 'in' operator to search for a key in a non-object", sizeof("cannot use 'in' operator to search for a key in a non-object") - 1)));
                 return ValueRef::createUndefined();
             }
             bool found = o->asObject()->has(state, StringRef::createFromUTF8(k, std::strlen(k)));
@@ -3002,7 +3002,7 @@ extern "C" EscargotOpResult escargot_set_property_n_result(EscargotContext *c, E
                 bool ok = p->obj->asObject()->set(state, name, p->val ? p->val : ValueRef::createUndefined());
                 if (!ok) {
                     state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                        StringRef::createFromUTF8("cannot assign to read only property", 33)));
+                        StringRef::createFromUTF8("cannot assign to read only property", sizeof("cannot assign to read only property") - 1)));
                 }
                 return ValueRef::createUndefined();
             },
@@ -3023,7 +3023,7 @@ extern "C" EscargotBoolOpResult escargot_has_n_result(EscargotContext *c, Escarg
             [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
                 if (!p->obj->isObject()) {
                     state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                        StringRef::createFromUTF8("cannot use 'in' operator to search for a key in a non-object", 58)));
+                        StringRef::createFromUTF8("cannot use 'in' operator to search for a key in a non-object", sizeof("cannot use 'in' operator to search for a key in a non-object") - 1)));
                     return ValueRef::createUndefined();
                 }
                 bool found = p->obj->asObject()->has(state, StringRef::createFromUTF8(p->key ? p->key : "", p->len));
@@ -3092,7 +3092,7 @@ extern "C" EscargotOpResult escargot_set_index_result(EscargotContext *c, Escarg
                 bool ok = o->asObject()->setIndexedProperty(state, idx, v ? v : ValueRef::createUndefined());
                 if (!ok) {
                     state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                        StringRef::createFromUTF8("cannot assign to read only property", 33)));
+                        StringRef::createFromUTF8("cannot assign to read only property", sizeof("cannot assign to read only property") - 1)));
                 }
                 return ValueRef::createUndefined();
             },
