@@ -279,6 +279,10 @@ pub fn Module(comptime Host: type) type {
                     if (self.groups.fetchRemove(id)) |g_kv| {
                         self.allocator.free(@constCast(g_kv.value.name));
                     }
+                    if (owner == .console) {
+                        _ = self.console_objects.remove(id);
+                        _ = self.console_cache.remove(id);
+                    }
                     released += 1;
                 }
                 return released;
@@ -332,6 +336,8 @@ pub fn Module(comptime Host: type) type {
                 table.allocator = failing.allocator();
                 try testing.expectEqual(@as(usize, 1), table.releaseConsoleGroup(ctx, "same-name"));
                 try testing.expect(table.get(console_id) == null);
+                try testing.expect(!table.isConsole(console_id));
+                try testing.expect(!table.console_cache.contains(console_id));
                 table.allocator = testing.allocator;
                 const retained_public_id = table.retain(ctx, value, "same-name").?;
                 _ = table.retainConsole(ctx, value, "same-name").?;

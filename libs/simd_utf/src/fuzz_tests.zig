@@ -66,14 +66,21 @@ fn fuzzTranscodeUtf16ToUtf8(_: void, smith: *std.testing.Smith) !void {
     };
 }
 
+fn seed(comptime body: []const u8) []const u8 {
+    const Storage = struct {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, body.len))) ++ body[0..body.len].*;
+    };
+    return &Storage.bytes;
+}
+
 test "fuzz simd_utf: isAscii and validateUtf8 match scalar oracle" {
     try std.testing.fuzz({}, fuzzValidateAndAscii, .{
         .corpus = &.{
-            "",
-            "0123456789abcdef",
-            "0123456789abcdef\x80",
-            "hello \xf0\x9f\x9a\x80 world",
-            "\xff\xfe\x80",
+            seed(""),
+            seed("0123456789abcdef"),
+            seed("0123456789abcdef\x80"),
+            seed("hello \xf0\x9f\x9a\x80 world"),
+            seed("\xff\xfe\x80"),
         },
     });
 }
@@ -81,11 +88,11 @@ test "fuzz simd_utf: isAscii and validateUtf8 match scalar oracle" {
 test "fuzz simd_utf: transcodeUtf8ToUtf16 and roundtrip match std.unicode" {
     try std.testing.fuzz({}, fuzzTranscodeUtf8ToUtf16, .{
         .corpus = &.{
-            "",
-            "0123456789abcdef0123456789abcdef",
-            "0123456789abcde\xc3\xa9xyz\xf0\x9f\x8c\x9f",
-            "\xed\xa0\x80",
-            "\xe4\xbd",
+            seed(""),
+            seed("0123456789abcdef0123456789abcdef"),
+            seed("0123456789abcde\xc3\xa9xyz\xf0\x9f\x8c\x9f"),
+            seed("\xed\xa0\x80"),
+            seed("\xe4\xbd"),
         },
     });
 }
@@ -93,10 +100,10 @@ test "fuzz simd_utf: transcodeUtf8ToUtf16 and roundtrip match std.unicode" {
 test "fuzz simd_utf: transcodeUtf16ToUtf8 handles arbitrary code units" {
     try std.testing.fuzz({}, fuzzTranscodeUtf16ToUtf8, .{
         .corpus = &.{
-            "",
-            "a\x00b\x00c\x00d\x00e\x00f\x00g\x00h\x00",
-            "\x00\xd8\x00\xdc",
-            "\x00\xd8a\x00\xff\xdf",
+            seed(""),
+            seed("a\x00b\x00c\x00d\x00e\x00f\x00g\x00h\x00"),
+            seed("\x00\xd8\x00\xdc"),
+            seed("\x00\xd8a\x00\xff\xdf"),
         },
     });
 }

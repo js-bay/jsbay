@@ -362,12 +362,19 @@ fn fuzzDriverDst(_: void, smith: *std.testing.Smith) !void {
     host.fail_next_schedule = false;
 }
 
+fn seed(comptime body: []const u8) []const u8 {
+    const Storage = struct {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, body.len))) ++ body[0..body.len].*;
+    };
+    return &Storage.bytes;
+}
+
 test "fuzz js_event_loop: deterministic Driver+Host simulation enforces checkpoints and suspend invariants" {
     try std.testing.fuzz({}, fuzzDriverDst, .{
         .corpus = &.{
-            "\x00\x00\x00\x05\x05\x00\x06\x00\x00\x05\x0a\x00\x07\x00\x00\x05\x01\x00",
-            "\x02\x00\x02\x08\x01\x00\x05\x03\x00\x09\x00\x00\x03\x08\x00",
-            "\x04\x00\x00\x01\x01\x03\x08\x02\x00\x05\x05\x00\x09\x00\x00\x0a\x00\x00",
+            seed("\x00\x00\x00\x05\x05\x00\x06\x00\x00\x05\x0a\x00\x07\x00\x00\x05\x01\x00"),
+            seed("\x02\x00\x02\x08\x01\x00\x05\x03\x00\x09\x00\x00\x03\x08\x00"),
+            seed("\x04\x00\x00\x01\x01\x03\x08\x02\x00\x05\x05\x00\x09\x00\x00\x0a\x00\x00"),
         },
     });
 }

@@ -56,12 +56,19 @@ const Probe = struct {
     request_id: std.atomic.Value(u64) = .init(0),
     completion_status: std.atomic.Value(c_int) = .init(-1),
     duplicate_status: std.atomic.Value(c_int) = .init(-1),
+    after_close: bool = false,
+    destroy_done: std.atomic.Value(bool) = .init(false),
+    thread_ready: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     thread2: ?std.Thread = null,
 };
 
 fn completeLater(probe: *Probe) void {
-    io.sleepMs(2);
+    if (probe.after_close) {
+        _ = waitForFlag(&probe.destroy_done, 5_000);
+    } else {
+        io.sleepMs(2);
+    }
     const id = probe.request_id.load(.seq_cst);
     const status = c_api.jsbay_sync_complete(id, 0, kind_string, .{ .data = "41".ptr, .len = 2 });
     probe.completion_status.store(status, .seq_cst);
@@ -92,7 +99,9 @@ fn start(instance_id: i32, data: ?*anyopaque, request_id: u64, _: u64, _: usize,
         },
         .close_late => {
             probe.thread = std.Thread.spawn(.{}, completeLater, .{probe}) catch unreachable;
+            probe.thread_ready.store(true, .release);
             c_api.jsbay_engine_destroy(instance_id);
+            probe.destroy_done.store(true, .release);
         },
         .race => {
             probe.thread = std.Thread.spawn(.{}, completeLater, .{probe}) catch unreachable;
@@ -144,7 +153,7 @@ test "native sync: shutdown cancellation before or after registration skips host
 test "native sync: close inside start rejects late completion and old IDs cannot affect recreated engine" {
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    var probe = Probe{ .id = id, .mode = .close_late };
+    var probe = Probe{ .id = id, .mode = .close_late, .after_close = true };
     var function: u64 = 0;
     var exception: u64 = 0;
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_sync(id, .{ .data = "syncClose".ptr, .len = 9 }, &start, &probe, null, 500, &function, &exception));
@@ -152,6 +161,7 @@ test "native sync: close inside start rejects late completion and old IDs cannot
     var value: u64 = 0;
     try testing.expectEqual(@as(c_int, 4), c_api.jsbay_engine_evaluate(id, .{ .data = "syncClose()".ptr, .len = 11 }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception));
     const old_request = probe.request_id.load(.seq_cst);
+    try testing.expect(probe.thread_ready.load(.acquire));
     if (probe.thread) |thread| thread.join();
     try testing.expectEqual(@as(c_int, 5), probe.completion_status.load(.seq_cst));
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_sync_complete(old_request, 0, kind_string, .{ .data = "41".ptr, .len = 2 }));
