@@ -192,11 +192,13 @@ pub export fn jsbay_engine_create(
         return if (oom) API_OUT_OF_MEMORY else API_INVALID_ARGUMENT;
     }
     ensureValueRegistry();
-    if (!api_value.noteCreatedForGeneration(id, created_gen)) {
-        const oom = api_value.last_note_created_oom;
+    api_value.noteCreatedForGenerationTyped(id, created_gen) catch |err| {
         engine.destroyGeneration(id, created_gen);
-        return if (oom) API_OUT_OF_MEMORY else API_INVALID_ARGUMENT;
-    }
+        return switch (err) {
+            error.OutOfMemory => API_OUT_OF_MEMORY,
+            error.Failed => API_INVALID_ARGUMENT,
+        };
+    };
     const handle = engine_handle.encode(id, created_gen);
     out_engine.* = handle;
     if (log_handler) |lh| lh(handle, .info, "jsbay create ok", log_user_data);

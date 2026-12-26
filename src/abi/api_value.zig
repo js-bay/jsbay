@@ -165,31 +165,36 @@ pub fn isInitialized() bool {
     return Dir.isInitialized();
 }
 
-/// True when the most recent noteCreated failure on this thread was a shard allocation failure or exhaustion of the value-shard route table.
-pub threadlocal var last_note_created_oom: bool = false;
+pub const NoteCreatedError = error{ OutOfMemory, Failed };
 
 /// Allocate and publish a thread-confined ValueShard for a newly created instance.
 pub fn noteCreated(instance_id: i32) bool {
-    return noteCreatedImpl(instance_id, null);
+    noteCreatedImpl(instance_id, null) catch return false;
+    return true;
 }
 
 /// Allocate and publish a thread-confined ValueShard bound strictly to the caller's instance creation generation.
 pub fn noteCreatedForGeneration(instance_id: i32, expected_generation: u64) bool {
+    noteCreatedForGenerationTyped(instance_id, expected_generation) catch return false;
+    return true;
+}
+
+/// Same as noteCreatedForGeneration, but returns the shard creation failure instead of a thread-local flag.
+pub fn noteCreatedForGenerationTyped(instance_id: i32, expected_generation: u64) NoteCreatedError!void {
     return noteCreatedImpl(instance_id, expected_generation);
 }
 
-fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
-    last_note_created_oom = false;
+fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) NoteCreatedError!void {
     const lease = instance_map.beginControlPlane(instance_id);
     defer if (lease) |l| l.end();
     const maybe_inst: ?*instance_map.EngineInstance = if (lease) |l| blk: {
         if (expected_generation) |gen| {
-            if (l.inst.generation != gen) return false;
+            if (l.inst.generation != gen) return error.Failed;
         }
         break :blk l.inst;
     } else blk: {
-        if (expected_generation != null or !builtin.is_test) return false;
-        if (instance_map.registeredGeneration(instance_id) != null) return false;
+        if (expected_generation != null or !builtin.is_test) return error.Failed;
+        if (instance_map.registeredGeneration(instance_id) != null) return error.Failed;
         break :blk null;
     };
     const eng_gen: u64 = if (maybe_inst) |inst| inst.generation else 0;
@@ -198,7 +203,7 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
     create_mu.lock();
     defer create_mu.unlock();
 
-    const alloc = if (maybe_inst) |inst| inst.allocator else return false;
+    const alloc = if (maybe_inst) |inst| inst.allocator else return error.Failed;
     const turn_directory = @import("../runtime/turn_directory.zig");
     const turn_route_id = if (maybe_inst) |inst|
         turn_directory.ensureRouteForInstance(instance_id, inst.generation) orelse turn_directory.NO_ROUTE
@@ -210,14 +215,12 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
         .engine_generation = eng_gen,
         .owner_thread_id = owner_tid,
     }) catch |err| {
-        last_note_created_oom = switch (err) {
-            error.OutOfMemory, error.HandleExhausted => true,
-            error.NotInitialized, error.DuplicateKey => false,
+        return switch (err) {
+            error.OutOfMemory, error.HandleExhausted => error.OutOfMemory,
+            error.NotInitialized, error.DuplicateKey => error.Failed,
         };
-        return false;
     };
     if (maybe_inst) |inst| @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);
-    return true;
 }
 
 fn destroySlotPayload(ctx_opt: ?ActiveEngine.Context, sv: SlotValue, tag: bool) void {
