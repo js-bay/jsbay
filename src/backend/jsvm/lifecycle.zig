@@ -31,6 +31,10 @@ pub fn newContext(rt: Runtime) Context {
     return c_api.jsvm_context_new(rt);
 }
 
+pub fn contextNewFailedOom() bool {
+    return c_api.jsvm_context_new_failed_oom() != 0;
+}
+
 pub fn freeContext(ctx: Context) void {
     c_api.jsvm_context_free(ctx);
 }

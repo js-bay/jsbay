@@ -183,7 +183,7 @@ pub export fn jsbay_engine_create(
         return switch (err) {
             error.OutOfMemory, error.ResourceInitFailed, error.ExecutionCpuInitFailed => API_OUT_OF_MEMORY,
             error.InstanceAlreadyExists, error.RuntimeInitFailed, error.InstanceInsertFailed, error.TeardownWorkerStartFailed => API_INVALID_ARGUMENT,
-            error.ContextInitFailed => API_OUT_OF_MEMORY,
+            error.ContextInitFailed => API_INVALID_ARGUMENT,
         };
     };
     if (!runtime_control.init(id)) {

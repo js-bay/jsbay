@@ -52,6 +52,7 @@ void jsvm_runtime_gc(JsvmRuntime *rt);
 void jsvm_runtime_heap_stats(JsvmRuntime *rt, uint64_t *out_used, uint64_t *out_total);
 
 JsvmContext *jsvm_context_new(JsvmRuntime *rt);
+int jsvm_context_new_failed_oom(void);
 void jsvm_context_free(JsvmContext *ctx);
 void jsvm_context_set_opaque(JsvmContext *ctx, void *opaque_ptr);
 void *jsvm_context_get_opaque(JsvmContext *ctx);

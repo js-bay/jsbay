@@ -170,7 +170,8 @@ test "engine_thread: direct eval deferred destroy preserves a same-id replacemen
     joinOrExit(replace_thread, &probe.replacement_done, 3_000, "same-id replacement did not finish");
     try testing.expect(probe.replacement_created.load(.seq_cst));
     const replacement_generation = instance_map.captureGeneration(id) orelse return error.ReplacementMissing;
-    try testing.expect(replacement_generation != old_snapshot.engine);
+    const old_handle = @import("../abi/engine_handle.zig").decode(old_snapshot.engine) orelse return error.OldHandleInvalid;
+    try testing.expect(replacement_generation != old_handle.generation);
 
     probe.resume_hook.store(true, .seq_cst);
     joinOrExit(eval_thread, &direct.done, 3_000, "direct eval did not finish after deferred destroy resumed");

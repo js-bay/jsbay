@@ -720,10 +720,20 @@ static void delete_ref_if_set(JSVM_Env env, JSVM_Ref *r) {
     }
 }
 
+static int jsvm_context_new_oom = 0;
+
+int jsvm_context_new_failed_oom(void) {
+    return jsvm_context_new_oom;
+}
+
 JsvmContext *jsvm_context_new(JsvmRuntime *rt) {
+    jsvm_context_new_oom = 0;
     if (!rt || !rt->vm) return NULL;
     JsvmContext *ctx = (JsvmContext *)calloc(1, sizeof(JsvmContext));
-    if (!ctx) return NULL;
+    if (!ctx) {
+        jsvm_context_new_oom = 1;
+        return NULL;
+    }
     ctx->rt = rt;
     ctx->vm = rt->vm;
     ctx->next_identity = 1;

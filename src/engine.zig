@@ -141,7 +141,14 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
 
         ActiveEngine.setMaxStackSize(runtime, config.max_stack_size);
 
-        const ctx = ActiveEngine.newContext(runtime) orelse return error.OutOfMemory;
+        const ctx = ActiveEngine.newContext(runtime) orelse {
+            // QuickJS returns null from context creation when allocation fails. Other backends also return null for non-allocation setup failures.
+            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) return error.OutOfMemory;
+            if (comptime backend.active_backend == .jsvm) {
+                if (@import("backend/jsvm/lifecycle.zig").contextNewFailedOom()) return error.OutOfMemory;
+            }
+            return error.ContextInitFailed;
+        };
         errdefer ActiveEngine.freeContext(ctx);
 
         ActiveEngine.setContextOpaque(ctx, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(instance_id))))));

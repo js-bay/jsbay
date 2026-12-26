@@ -67,6 +67,7 @@ pub extern fn jsvm_runtime_gc(rt: ?*Runtime) void;
 pub extern fn jsvm_runtime_heap_stats(rt: ?*Runtime, out_used: *u64, out_total: *u64) void;
 
 pub extern fn jsvm_context_new(rt: ?*Runtime) ?*Context;
+pub extern fn jsvm_context_new_failed_oom() c_int;
 pub extern fn jsvm_context_free(ctx: ?*Context) void;
 pub extern fn jsvm_context_set_opaque(ctx: ?*Context, opaque_ptr: ?*anyopaque) void;
 pub extern fn jsvm_context_get_opaque(ctx: ?*Context) ?*anyopaque;

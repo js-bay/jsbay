@@ -150,6 +150,8 @@ struct JsbayHermesContextOpaque {
         jsi::Value promise;
         jsi::Value reason;
         std::list<uint64_t>::iterator order_it;
+        // Legacy tracker registration that received the unhandled event. 0 means it did not.
+        uint64_t legacy_generation = 0;
     };
     std::list<uint64_t> observer_reported_order;
     std::unordered_map<uint64_t, ObserverReportedEntry> observer_reported;
@@ -158,6 +160,7 @@ struct JsbayHermesContextOpaque {
         std::unique_ptr<jsi::WeakObject> promise;
         std::unique_ptr<jsi::WeakObject> reason_weak;
         std::unique_ptr<jsi::Value> reason_strong;
+        uint64_t legacy_generation = 0;
     };
     std::unordered_map<uint64_t, ObserverWeakEntry> observer_reported_weak;
     std::vector<uint64_t> observer_reported_weak_sweep;
@@ -4063,6 +4066,19 @@ static void hermes_notify_error_observer(JsbayHermesContextOpaque *ctx, int32_t 
     if (v) release(ctx, asVal(v));
 }
 
+static void hermes_forget_weak_sweep_id(JsbayHermesContextOpaque *ctx, uint64_t id) {
+    auto &sweep = ctx->observer_reported_weak_sweep;
+    for (size_t i = 0; i < sweep.size();) {
+        if (sweep[i] == id) {
+            sweep[i] = sweep.back();
+            sweep.pop_back();
+        } else {
+            ++i;
+        }
+    }
+    if (ctx->observer_reported_weak_sweep_at > sweep.size()) ctx->observer_reported_weak_sweep_at = 0;
+}
+
 static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
     if (!c || (!c->rejection_fn && !c->error_observer_fn)) return;
     auto pending = std::move(c->pending_rejections);
@@ -4123,6 +4139,10 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                             if (evicted != c->observer_reported.end() && evicted->second.promise.isObject()) {
                                 try {
                                     // Bounded sweep: a full walk on every eviction is quadratic when evicted promises stay live.
+                                    if (c->observer_reported_weak.empty()) {
+                                        c->observer_reported_weak_sweep.clear();
+                                        c->observer_reported_weak_sweep_at = 0;
+                                    }
                                     for (size_t swept = 0; swept < 8 && !c->observer_reported_weak.empty(); ++swept) {
                                         if (c->observer_reported_weak_sweep_at >= c->observer_reported_weak_sweep.size()) c->observer_reported_weak_sweep_at = 0;
                                         if (c->observer_reported_weak_sweep.empty()) break;
@@ -4138,6 +4158,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                                         }
                                     }
                                     JsbayHermesContextOpaque::ObserverWeakEntry weak_entry;
+                                    weak_entry.legacy_generation = evicted->second.legacy_generation;
                                     weak_entry.promise = std::make_unique<jsi::WeakObject>(*c->rt, evicted->second.promise.getObject(*c->rt));
                                     if (evicted->second.reason.isObject()) {
                                         weak_entry.reason_weak = std::make_unique<jsi::WeakObject>(*c->rt, evicted->second.reason.getObject(*c->rt));
@@ -4150,7 +4171,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                             }
                             c->observer_reported.erase(evict_id);
                         }
-                        c->observer_reported_weak.erase(item.id);
+                        if (c->observer_reported_weak.erase(item.id) > 0) hermes_forget_weak_sweep_id(c, item.id);
                         auto order_it = c->observer_reported_order.insert(c->observer_reported_order.end(), item.id);
                         try {
                             c->observer_reported.emplace(
@@ -4221,6 +4242,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                         if (weak != c->observer_reported_weak.end()) {
                             jsi::Value promise_val = weak->second.promise ? weak->second.promise->lock(*c->rt) : jsi::Value::undefined();
                             c->observer_reported_weak.erase(weak);
+                            hermes_forget_weak_sweep_id(c, item.id);
                             if (!promise_val.isUndefined() && c->error_observer_fn && observer_generation == c->error_observer_registration_generation) {
                                 hermes_notify_error_observer(c, 2, promise_val, item.reason);
                             }
@@ -4243,6 +4265,11 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 try {
                     callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
                 } catch (...) {
+                }
+                if (auto reported = c->observer_reported.find(item.id); reported != c->observer_reported.end()) {
+                    reported->second.legacy_generation = c->rejection_registration_generation;
+                } else if (auto weak = c->observer_reported_weak.find(item.id); weak != c->observer_reported_weak.end()) {
+                    weak->second.legacy_generation = c->rejection_registration_generation;
                 }
             }
             if (observer_interrupted) break;
@@ -4452,8 +4479,12 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                     } else if (ctx->tracker_pending_unhandled_ids.erase(id) > 0) {
                         // Handled before flush; unhandled record dropped on drain in O(1).
                     } else {
+                        bool observer_recorded = false;
+                        uint64_t legacy_generation = 0;
                         auto reported = ctx->observer_reported.find(id);
                         if (reported != ctx->observer_reported.end()) {
+                            observer_recorded = true;
+                            legacy_generation = reported->second.legacy_generation;
                             auto promise_val = std::move(reported->second.promise);
                             auto reason_val = std::move(reported->second.reason);
                             ctx->observer_reported_order.erase(reported->second.order_it);
@@ -4464,11 +4495,14 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                         } else {
                             auto weak = ctx->observer_reported_weak.find(id);
                             if (weak != ctx->observer_reported_weak.end()) {
+                                observer_recorded = true;
+                                legacy_generation = weak->second.legacy_generation;
                                 jsi::Value promise_val = weak->second.promise ? weak->second.promise->lock(rt0) : jsi::Value::undefined();
                                 jsi::Value reason_val = jsi::Value::undefined();
                                 if (weak->second.reason_weak) reason_val = weak->second.reason_weak->lock(rt0);
                                 else if (weak->second.reason_strong) reason_val = jsi::Value(rt0, *weak->second.reason_strong);
                                 ctx->observer_reported_weak.erase(weak);
+                                hermes_forget_weak_sweep_id(ctx, id);
                                 if (!promise_val.isUndefined() && ctx->error_observer_fn) {
                                     hermes_notify_error_observer(ctx, 2, promise_val, reason_val);
                                 }
@@ -4481,7 +4515,9 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                             constexpr char fallback_reason[] = "Promise rejected";
                             reason_str.assign(fallback_reason, sizeof(fallback_reason) - 1);
                         }
-                        if (ctx->rejection_fn) ctx->tracker_pending_handled.push_back({id, std::move(reason_str)});
+                        if (ctx->rejection_fn && (!observer_recorded || legacy_generation == ctx->rejection_registration_generation)) {
+                            ctx->tracker_pending_handled.push_back({id, std::move(reason_str)});
+                        }
                     }
                 } catch (...) {
                 }
