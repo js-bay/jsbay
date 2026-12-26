@@ -3248,10 +3248,41 @@ struct HbcBuffer : public jsi::Buffer {
     const uint8_t *data() const override { return data_.data(); }
 };
 
+#ifdef _WIN32
+static std::wstring hermesUtf8ToWide(const std::string &s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n) <= 0) return std::wstring();
+    return out;
+}
+
+static std::string hermesWideToUtf8(const std::wstring &s) {
+    if (s.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr) <= 0) return std::string();
+    return out;
+}
+#endif
+
 static std::string findHermesc() {
+#ifdef _WIN32
+    {
+        wchar_t env[32768];
+        DWORD n = GetEnvironmentVariableW(L"JSBAY_HERMESC", env, 32768);
+        if (n > 0 && n < 32768) {
+            std::string value = hermesWideToUtf8(env);
+            if (!value.empty()) return value;
+        }
+    }
+#else
     if (const char *env = std::getenv("JSBAY_HERMESC")) {
         if (env[0]) return std::string(env);
     }
+#endif
     // Relative to repo root (cwd for `zig build test`). Override with JSBAY_HERMESC.
 #ifdef _WIN32
     const char *candidates[] = {
@@ -3260,7 +3291,7 @@ static std::string findHermesc() {
         nullptr,
     };
     for (int i = 0; candidates[i]; ++i) {
-        DWORD attrs = GetFileAttributesA(candidates[i]);
+        DWORD attrs = GetFileAttributesW(hermesUtf8ToWide(candidates[i]).c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             return candidates[i];
         }
@@ -3320,18 +3351,18 @@ static std::string hermesSanitizeBytecodeBasename(const char *filename, size_t f
 
 #ifdef _WIN32
 static bool hermesMakeTempDir(std::string *out_dir) {
-    char temp_root[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, temp_root);
+    wchar_t temp_root[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, temp_root);
     if (n == 0 || n >= MAX_PATH) return false;
     for (int attempt = 0; attempt < 64; ++attempt) {
-        char dir[MAX_PATH];
-        UINT unique = GetTempFileNameA(temp_root, "hbc", 0, dir);
+        wchar_t dir[MAX_PATH];
+        UINT unique = GetTempFileNameW(temp_root, L"hbc", 0, dir);
         if (unique == 0) return false;
         // GetTempFileName creates a file; replace it with a directory.
-        DeleteFileA(dir);
-        if (CreateDirectoryA(dir, nullptr)) {
-            *out_dir = dir;
-            return true;
+        DeleteFileW(dir);
+        if (CreateDirectoryW(dir, nullptr)) {
+            *out_dir = hermesWideToUtf8(dir);
+            return !out_dir->empty();
         }
         if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
     }
@@ -3343,7 +3374,7 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
-    HANDLE err_file = CreateFileA(err_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+    HANDLE err_file = CreateFileW(hermesUtf8ToWide(err_path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
     if (err_file == INVALID_HANDLE_VALUE) return -1;
     struct ErrFileGuard {
@@ -3369,7 +3400,7 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
     HANDLE child_out = addInheritable(out_h);
     HANDLE child_err = addInheritable(err_file);
 
-    STARTUPINFOEXA siex{};
+    STARTUPINFOEXW siex{};
     siex.StartupInfo.cb = sizeof(siex);
     siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     siex.StartupInfo.hStdInput = child_in;
@@ -3396,20 +3427,20 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
     siex.lpAttributeList = attr_list;
 
     // Quote paths so spaces in WinLibs / user temp dirs do not break CreateProcess parsing.
-    auto quote = [](const std::string &s) {
-        std::string q = "\"";
-        for (char ch : s) {
-            if (ch == '"') q += "\\\"";
+    auto quote = [](const std::wstring &s) {
+        std::wstring q = L"\"";
+        for (wchar_t ch : s) {
+            if (ch == L'"') q += L"\\\"";
             else q.push_back(ch);
         }
-        q.push_back('"');
+        q.push_back(L'"');
         return q;
     };
-    std::string cmd = quote(hermesc) + " -O0 -g1 -emit-binary " + quote(out_arg) + " " + quote(js_path);
-    std::vector<char> cmdline(cmd.begin(), cmd.end());
-    cmdline.push_back('\0');
+    std::wstring cmd = quote(hermesUtf8ToWide(hermesc)) + L" -O0 -g1 -emit-binary " + quote(hermesUtf8ToWide(out_arg)) + L" " + quote(hermesUtf8ToWide(js_path));
+    std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
+    cmdline.push_back(L'\0');
 
-    BOOL ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+    BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
                              EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &siex.StartupInfo, &pi);
     if (!ok) return -1;
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -3445,12 +3476,12 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         bool active = true;
         ~WinEarlyDirGuard() {
             if (!active) return;
-            if (src_created) RemoveDirectoryA(src_dir.c_str());
-            RemoveDirectoryA(dir.c_str());
+            if (src_created) RemoveDirectoryW(hermesUtf8ToWide(src_dir).c_str());
+            RemoveDirectoryW(hermesUtf8ToWide(dir).c_str());
         }
     } win_early_guard{dir, src_dir};
     src_dir = dir + "\\src";
-    if (!CreateDirectoryA(src_dir.c_str(), nullptr)) {
+    if (!CreateDirectoryW(hermesUtf8ToWide(src_dir).c_str(), nullptr)) {
         out.err = dupCString("temp src directory failed");
         return out;
     }
@@ -3459,11 +3490,11 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     std::string hbc_path = dir + "\\out.hbc";
     std::string err_path = dir + "\\hermesc.err";
     auto cleanupDir = [&]() {
-        DeleteFileA(js_path.c_str());
-        RemoveDirectoryA(src_dir.c_str());
-        DeleteFileA(hbc_path.c_str());
-        DeleteFileA(err_path.c_str());
-        RemoveDirectoryA(dir.c_str());
+        DeleteFileW(hermesUtf8ToWide(js_path).c_str());
+        RemoveDirectoryW(hermesUtf8ToWide(src_dir).c_str());
+        DeleteFileW(hermesUtf8ToWide(hbc_path).c_str());
+        DeleteFileW(hermesUtf8ToWide(err_path).c_str());
+        RemoveDirectoryW(hermesUtf8ToWide(dir).c_str());
     };
     struct WinDirGuard {
         decltype(cleanupDir) &fn;
@@ -3473,7 +3504,7 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     win_early_guard.active = false;
 
     {
-        std::ofstream js(js_path, std::ios::binary | std::ios::trunc);
+        std::ofstream js(hermesUtf8ToWide(js_path).c_str(), std::ios::binary | std::ios::trunc);
         if (!js) {
             cleanupDir();
             out.err = dupCString("open js temp failed");
@@ -3494,7 +3525,7 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     if (rc != 0) {
         std::string err = "hermesc failed";
         {
-            std::ifstream ef(err_path);
+            std::ifstream ef(hermesUtf8ToWide(err_path).c_str());
             if (ef) {
                 std::ostringstream ss;
                 ss << ef.rdbuf();
@@ -3508,7 +3539,7 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     }
     std::vector<uint8_t> bytes;
     {
-        std::ifstream hbc(hbc_path, std::ios::binary);
+        std::ifstream hbc(hermesUtf8ToWide(hbc_path).c_str(), std::ios::binary);
         if (!hbc) {
             cleanupDir();
             out.err = dupCString("failed to read hermesc output");

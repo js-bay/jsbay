@@ -145,9 +145,11 @@ if [[ -z "$JSI_LIB" ]]; then
   echo "ERROR: Hermes build did not produce libjsi shared library" >&2
   exit 1
 fi
-cp -f "$JSI_LIB" "$PREFIX/lib/"
 if [[ "$BUILD_OS" == Darwin ]]; then
+  cp -f "$JSI_LIB" "$PREFIX/lib/libjsi.dylib"
   install_name_tool -id '@rpath/libjsi.dylib' "$PREFIX/lib/libjsi.dylib"
+else
+  cp -f "$JSI_LIB" "$PREFIX/lib/"
 fi
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
   JSI_DIR="$(dirname "$JSI_LIB")"
