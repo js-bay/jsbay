@@ -9,7 +9,7 @@ const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const sso_api = @import("sso_api.zig");
 const OwnedValue = @import("../value/root.zig").OwnedValue;
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 const paged_slab = @import("paged_slab");
 const HandleCodec = @import("handle_codec.zig").HandleCodec;
 
@@ -206,7 +206,7 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
         .engine_generation = eng_gen,
         .owner_thread_id = owner_tid,
     }) orelse return false;
-    if (maybe_inst) |inst| inst.value_shard = shard;
+    if (maybe_inst) |inst| @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);
     return true;
 }
 
@@ -219,7 +219,7 @@ fn destroySlotPayload(ctx_opt: ?ActiveEngine.Context, sv: SlotValue, tag: bool) 
 /// Drop all public API state for an instance before its backend context dies. Never allocates heap memory during teardown.
 pub fn dropInstance(instance_id: i32) void {
     const detached = Dir.detachShard(instance_id, null);
-    if (instance_map.getInstance(instance_id)) |inst| inst.value_shard = null;
+    if (instance_map.getInstance(instance_id)) |inst| @atomicStore(?*anyopaque, &inst.value_shard, null, .release);
     const ptrs = instance_map.getPtrs(instance_id);
     Dir.retireDetachedShard(detached, if (detached) |s| s.route_id else null, if (ptrs) |p| p.ctx else null, destroySlotPayload);
 }
@@ -249,12 +249,37 @@ pub inline fn shardForInstance(instance_id: i32) ?*ValueShard {
     return Dir.shardForKey(instance_id);
 }
 
-fn materializeSlotValue(ctx: ActiveEngine.Context, val: SlotValue) ActiveEngine.Value {
+pub inline fn shardForInst(inst: *const instance_map.EngineInstance) ?*ValueShard {
+    return shardFromOpaque(@atomicLoad(?*anyopaque, &inst.value_shard, .acquire));
+}
+
+pub fn validateCreatedValue(ctx: ActiveEngine.Context, val: ActiveEngine.Value) ?ActiveEngine.Value {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (ActiveEngine.jsIsException(val)) {
+            const exc = backend.ActiveEngineModule.qjs.JS_GetException(ctx);
+            ActiveEngine.freeValue(ctx, exc);
+            return null;
+        }
+        return val;
+    }
+    if (val == null) return null;
+    return val;
+}
+
+pub fn validateDuplicatedValue(ctx: ActiveEngine.Context, original: ActiveEngine.Value, duped: ActiveEngine.Value) ?ActiveEngine.Value {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        return validateCreatedValue(ctx, duped);
+    }
+    if (duped == null and original != null) return null;
+    return duped;
+}
+
+fn materializeSlotValue(ctx: ActiveEngine.Context, val: SlotValue) ?ActiveEngine.Value {
     return switch (val) {
         .undefined => ActiveEngine.undefinedValue(),
         .null_value => ActiveEngine.nullValue(),
-        .boolean => |b| ActiveEngine.newBoolVal(ctx, b),
-        .number => |n| ActiveEngine.newFloat64Val(ctx, n),
+        .boolean => |b| validateCreatedValue(ctx, ActiveEngine.newBoolVal(ctx, b)),
+        .number => |n| validateCreatedValue(ctx, ActiveEngine.newFloat64Val(ctx, n)),
         .backend => |v| v,
     };
 }
@@ -264,7 +289,7 @@ pub fn getLiveValue(shard: *ValueShard, ctx: ActiveEngine.Context, handle: u64) 
     const d = Codec.decode(handle) orelse return null;
     const found = shard.lookupLive(d.ref) orelse return null;
     return switch (found.value) {
-        .backend => |v| ActiveEngine.dupValue(ctx, v),
+        .backend => |v| validateDuplicatedValue(ctx, v, ActiveEngine.dupValue(ctx, v)),
         else => |sv| materializeSlotValue(ctx, sv),
     };
 }
@@ -312,8 +337,10 @@ fn entryFromSlotValue(instance_id: i32, sv: SlotValue) ?ActiveEngine.Value {
 
 pub fn get(value: u64) ?Entry {
     const d = Codec.decode(value) orelse return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRef(d.ref) orelse return null;
     if (found.meta.owner_thread_id != cur_tid) return null;
     return .{
         .instance_id = found.meta.instance_id,
@@ -351,7 +378,7 @@ pub inline fn pinInShard(shard: *ValueShard, ctx: ActiveEngine.Context, handle: 
             .inner = null,
             .page_id = d.page_id,
             .offset = found.offset,
-            .value = materializeSlotValue(ctx, sv),
+            .value = materializeSlotValue(ctx, sv) orelse return null,
             .has_slot = false,
             .owns_materialized = true,
         },
@@ -434,8 +461,10 @@ pub fn revokeBorrowedOnShard(shard: *ValueShard, value: u64) void {
 pub fn revokeBorrowed(value: u64) void {
     const d = Codec.decode(value) orelse return;
     if (!d.tag) return;
-    const found = Dir.shardForRef(d.ref) orelse return;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return;
+    const found = Dir.shardForRef(d.ref) orelse return;
     if (found.meta.owner_thread_id != cur_tid) return;
     revokeBorrowedOnShard(found.shard, value);
 }
@@ -449,9 +478,10 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
             const sv = page.payloads[ref.offset];
             if (sv != .backend) break :blk null;
             const ctx = known_ctx orelse (instance_map.getPtrs(shard.key) orelse break :blk null).ctx;
+            const dup = validateDuplicatedValue(ctx, sv.backend, ActiveEngine.dupValue(ctx, sv.backend)) orelse break :blk null;
             break :blk .{
                 .instance_id = shard.key,
-                .value = ActiveEngine.dupValue(ctx, sv.backend),
+                .value = dup,
                 .borrowed = false,
                 .reserved = false,
             };
@@ -468,9 +498,9 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
                     };
                 },
                 else => |sv| {
+                    defer shard.finishReclaim(ref.page_id, ref.offset);
                     const ctx = known_ctx orelse (instance_map.getPtrs(shard.key) orelse break :blk null).ctx;
-                    const materialized = materializeSlotValue(ctx, sv);
-                    shard.finishReclaim(ref.page_id, ref.offset);
+                    const materialized = materializeSlotValue(ctx, sv) orelse break :blk null;
                     break :blk .{
                         .instance_id = shard.key,
                         .value = materialized,
@@ -487,8 +517,10 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
 pub fn takeOwned(value: u64) ?Entry {
     const h = Codec.decode(value) orelse return null;
     if (h.tag) return null;
-    const found = Dir.shardForRef(h.ref) orelse return null;
+    const meta = Dir.metaForLiveRef(h.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRef(h.ref) orelse return null;
     if (found.meta.owner_thread_id != cur_tid) return null;
     return takeOwnedFromLocation(found.shard, h.ref, null);
 }
@@ -497,13 +529,23 @@ fn synthesizePrimitive(instance_id: i32, val: HyperValue) ?Entry {
     if (val.isUndefined()) return .{ .instance_id = instance_id, .value = ActiveEngine.undefinedValue() };
     if (val.isNull()) return .{ .instance_id = instance_id, .value = ActiveEngine.nullValue() };
     const ptrs = instance_map.getPtrs(instance_id) orelse return null;
-    if (val.isBool()) return .{ .instance_id = instance_id, .value = ActiveEngine.newBoolVal(ptrs.ctx, val.asBool()) };
-    if (val.isInt32()) return .{ .instance_id = instance_id, .value = ActiveEngine.newInt32Val(ptrs.ctx, val.asInt32()) };
-    if (val.isDouble()) return .{ .instance_id = instance_id, .value = ActiveEngine.newFloat64Val(ptrs.ctx, val.asFloat()) };
+    if (val.isBool()) {
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newBoolVal(ptrs.ctx, val.asBool())) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
+    }
+    if (val.isInt32()) {
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newInt32Val(ptrs.ctx, val.asInt32())) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
+    }
+    if (val.isDouble()) {
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newFloat64Val(ptrs.ctx, val.asFloat())) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
+    }
     if (val.isSso()) {
         var sso_buf: [6]u8 = undefined;
         const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return null;
-        return .{ .instance_id = instance_id, .value = ActiveEngine.newStringVal(ptrs.ctx, slice) };
+        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newStringVal(ptrs.ctx, slice)) orelse return null;
+        return .{ .instance_id = instance_id, .value = v };
     }
     return null;
 }
@@ -514,10 +556,13 @@ pub fn takeOwnedForCallback(expected_instance_id: i32, expected_ctx: ActiveEngin
     if (val.isEmpty()) return .invalid;
     if (val.isHandle()) {
         const h = Codec.decode(value) orelse return .invalid;
-        const found = Dir.shardForRef(h.ref) orelse return .invalid;
-        if (found.key != expected_instance_id) return .foreign;
+        const meta = Dir.metaForLiveRef(h.ref) orelse return .invalid;
+        if (meta.instance_id != expected_instance_id) return .foreign;
         if (h.tag) return .invalid;
         const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+        if (meta.owner_thread_id != cur_tid) return .invalid;
+        const found = Dir.shardForRef(h.ref) orelse return .invalid;
+        if (found.key != expected_instance_id) return .foreign;
         if (found.meta.owner_thread_id != cur_tid) return .invalid;
         return if (takeOwnedFromLocation(found.shard, h.ref, expected_ctx)) |entry|
             .{ .ok = entry }
@@ -550,7 +595,7 @@ pub inline fn retainRefInShardResult(shard: *ValueShard, ctx: ActiveEngine.Conte
     const found = shard.lookupLive(ref) orelse return .stale;
     return switch (found.value) {
         .backend => |v| blk: {
-            const duplicate = ActiveEngine.dupValue(ctx, v);
+            const duplicate = validateDuplicatedValue(ctx, v, ActiveEngine.dupValue(ctx, v)) orelse break :blk .out_of_memory;
             const h = putOwnedOnShard(shard, duplicate) orelse {
                 ActiveEngine.freeValue(ctx, duplicate);
                 break :blk .out_of_memory;
@@ -561,11 +606,8 @@ pub inline fn retainRefInShardResult(shard: *ValueShard, ctx: ActiveEngine.Conte
     };
 }
 
-pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) ?u64 {
-    return switch (retainRefInShardResult(shard, ctx, ref)) {
-        .ok => |h| h,
-        .stale, .out_of_memory => null,
-    };
+pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) RetainResult {
+    return retainRefInShardResult(shard, ctx, ref);
 }
 
 /// Duplicate a backend value within an already-admitted shard and store the duplicate as a new handle.
@@ -573,7 +615,10 @@ pub fn retainInShard(shard: *ValueShard, ctx: ActiveEngine.Context, value: u64) 
     const val = HyperValue{ .raw = value };
     if (val.isPrimitive()) return value;
     const d = Codec.decode(value) orelse return null;
-    return retainRefInShard(shard, ctx, d.ref);
+    return switch (retainRefInShard(shard, ctx, d.ref)) {
+        .ok => |h| h,
+        .stale, .out_of_memory => null,
+    };
 }
 
 /// Duplicate a backend value and store the duplicate as a new handle.
@@ -581,13 +626,15 @@ pub fn retainResult(value: u64) RetainResult {
     const val = HyperValue{ .raw = value };
     if (val.isPrimitive()) return .{ .ok = value };
     const d = Codec.decode(value) orelse return .stale;
-    const found = Dir.shardForRef(d.ref) orelse return .stale;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return .stale;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return .stale;
+    const found = Dir.shardForRef(d.ref) orelse return .stale;
     if (found.meta.owner_thread_id != cur_tid) return .stale;
     const sv = found.page.payloads[found.offset];
     if (sv != .backend) return if (putScalarOnShard(found.shard, sv)) |h| .{ .ok = h } else .out_of_memory;
     const ctx = (instance_map.getPtrs(found.meta.instance_id) orelse return .stale).ctx;
-    const duplicate = ActiveEngine.dupValue(ctx, sv.backend);
+    const duplicate = validateDuplicatedValue(ctx, sv.backend, ActiveEngine.dupValue(ctx, sv.backend)) orelse return .out_of_memory;
     const h = putOwnedOnShard(found.shard, duplicate) orelse {
         ActiveEngine.freeValue(ctx, duplicate);
         return .out_of_memory;
@@ -659,8 +706,10 @@ pub fn release(value: u64) bool {
     if (val.isPrimitive()) return true;
     const d = Codec.decode(value) orelse return false;
     if (d.tag) return false;
-    const found = Dir.shardForRef(d.ref) orelse return false;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return false;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    if (meta.owner_thread_id != cur_tid) return false;
+    const found = Dir.shardForRef(d.ref) orelse return false;
     if (found.meta.owner_thread_id != cur_tid) return false;
     if (found.page.payloads[d.offset] != .backend) {
         return switch (found.shard.beginRevoke(d.ref)) {
@@ -698,6 +747,8 @@ pub fn setSlotGenerationForTesting(handle: u64, generation: u25) ?u64 {
     if (!builtin.is_test) return null;
     const d = Codec.decode(handle) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
+    if (meta.owner_thread_id != cur_tid) return null;
     const found = Dir.shardForRef(d.ref) orelse return null;
     if (found.meta.owner_thread_id != cur_tid) return null;
     const updated = Dir.setSlotGenerationForTesting(d.ref, generation) orelse return null;
@@ -850,4 +901,53 @@ test "api_value: same-id recreate invalidates prior handles and max generation r
     const dec_prev = decodeHandle(h_max).?;
     const dec_next = decodeHandle(h_next).?;
     try std.testing.expect(!(dec_prev.page_id == dec_next.page_id and dec_prev.offset == dec_next.offset));
+}
+
+test "api_value: foreign thread rejects live handles via static metadata without mutating slot" {
+    init(std.testing.allocator);
+    defer deinit();
+
+    const id: i32 = 23;
+    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    _ = Dir.createShard(std.testing.allocator, id, .{ .instance_id = id, .engine_generation = 1, .owner_thread_id = tid }).?;
+    defer dropInstance(id);
+
+    const h_owned = putOwned(id, ActiveEngine.nullValue()) orelse return error.OutOfMemory;
+    const h_borrowed = putBorrowed(id, ActiveEngine.nullValue()) orelse return error.OutOfMemory;
+    const d_owned = decodeHandleRef(h_owned).?;
+    const d_borrowed = decodeHandleRef(h_borrowed).?;
+
+    const Ctx = struct {
+        owned: u64,
+        borrowed: u64,
+        expected_id: i32,
+        failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+    var ctx = Ctx{ .owned = h_owned, .borrowed = h_borrowed, .expected_id = id };
+
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Ctx) void {
+            if (get(c.owned) != null) c.failed.store(true, .release);
+            if (get(c.borrowed) != null) c.failed.store(true, .release);
+            if (retain(c.owned) != null) c.failed.store(true, .release);
+            if (release(c.owned)) c.failed.store(true, .release);
+            if (takeOwned(c.owned) != null) c.failed.store(true, .release);
+            revokeBorrowed(c.borrowed);
+            switch (takeOwnedForCallback(c.expected_id, undefined, c.owned)) {
+                .invalid => {},
+                else => c.failed.store(true, .release),
+            }
+            switch (takeOwnedForCallback(c.expected_id + 1, undefined, c.owned)) {
+                .foreign => {},
+                else => c.failed.store(true, .release),
+            }
+        }
+    }.run, .{&ctx});
+    worker.join();
+
+    try std.testing.expect(!ctx.failed.load(.acquire));
+    try std.testing.expect(Dir.resolveMetadata(d_owned.ref) != null);
+    try std.testing.expect(Dir.resolveMetadata(d_borrowed.ref) != null);
+    try std.testing.expect(get(h_owned) != null);
+    try std.testing.expect(get(h_borrowed) != null);
 }

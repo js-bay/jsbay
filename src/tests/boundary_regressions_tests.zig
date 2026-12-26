@@ -77,6 +77,135 @@ fn expectEvalStr(id: i32, script: []const u8, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, s);
 }
 
+test "regression: forged invalid UTF-8 SSO tag is rejected as stale across C ABI" {
+    const forged_sso: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+    const Sso = sso_api.Operations(.{ .ok = 0, .invalid_argument = 2, .stale_value = 5 });
+    var buf: [6]u8 = undefined;
+    var out_len: usize = 99;
+    try testing.expectEqual(@as(c_int, 5), Sso.toUtf8(forged_sso, &buf, &out_len));
+    try testing.expectEqual(@as(usize, 0), out_len);
+
+    var engine_handle: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &engine_handle));
+    defer _ = c_api.jsbay_engine_destroy(engine_handle);
+    const id = helpers.internalId(engine_handle);
+    try testing.expect(api_value.takeOwnedOrSynthesize(id, forged_sso) == null);
+
+    const Probe = struct {
+        engine_handle: u64,
+        ok: bool = false,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return 2));
+            const malformed = [_]u64{
+                0xFFFD_0000_0000_0001, // unassigned reserved slot
+                0xFFF8_DEAD_0000_0005, // dirty upper 16 bits in int32
+                0xFFF9_0000_0000_0002, // invalid bool payload
+                0xFFFA_0000_0000_0002, // invalid special payload
+                0xFFFF_FFFF_FFFF_FFFF, // invalid UTF-8 6-byte SSO
+                0xFFFE_01DE_ADBE_EF61, // dirty SSO 0..5 padding (LE) / invalid (BE)
+                0x7FF8_0000_0000_0001, // non-canonical NaN
+                0xFFFE_0700_0000_0000, // out-of-range SSO length
+            };
+            var u8_buf: [16]u8 = undefined;
+            var u8_len: usize = 0;
+            var lex: u64 = 0;
+            var retained: u64 = 0;
+            var imported: u64 = 0;
+            var escaped: u64 = 0;
+            var kind: c_int = 0;
+            var flag: bool = false;
+            var num: f64 = 0;
+
+            const Inner = struct {
+                engine_handle: u64 = 0,
+                ok: bool = false,
+                fn run(child_scope: u64, inner_raw: ?*anyopaque) callconv(.c) c_int {
+                    const inner: *@This() = @ptrCast(@alignCast(inner_raw orelse return 2));
+                    const inner_bad = [_]u64{
+                        0xFFFD_0000_0000_0001,
+                        0xFFF8_DEAD_0000_0005,
+                        0xFFF9_0000_0000_0002,
+                        0xFFFA_0000_0000_0002,
+                        0xFFFF_FFFF_FFFF_FFFF,
+                        0xFFFE_01DE_ADBE_EF61,
+                        0x7FF8_0000_0000_0001,
+                        0xFFFE_0700_0000_0000,
+                    };
+                    var esc: u64 = 0;
+                    for (inner_bad) |bad| {
+                        if (c_api.jsbay_scope_escape(child_scope, bad, &esc) != 5) return 15;
+                    }
+                    inner.ok = true;
+                    return 0;
+                }
+            };
+
+            for (malformed) |bad| {
+                if (c_api.jsbay_value_retain(bad, &retained) != 5) return 11;
+                if (c_api.jsbay_value_release(bad) != 5) return 12;
+                if (c_api.jsbay_local_type(scope, bad, &kind) != 5) return 13;
+                if (c_api.jsbay_local_import(scope, bad, &imported) != 5) return 14;
+                // Outermost turn scope has no parent, so escape returns API_INVALID_ARGUMENT (2).
+                if (c_api.jsbay_scope_escape(scope, bad, &escaped) != 2) return 15;
+                if (c_api.jsbay_local_to_bool(scope, bad, &flag) != 5) return 16;
+                if (c_api.jsbay_local_to_number(scope, bad, &num) != 5) return 17;
+            }
+            var inner = Inner{ .engine_handle = self.engine_handle };
+            if (c_api.jsbay_engine_with_turn(self.engine_handle, Inner.run, &inner) != 0 or !inner.ok) return 18;
+
+            if (c_api.jsbay_local_to_utf8_into(scope, forged_sso, &u8_buf, u8_buf.len, &u8_len, &lex) != 5) return 2;
+
+            var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
+            if (c_api.jsbay_local_to_utf16(scope, forged_sso, &u16_buf, &lex) != 5 or u16_buf.data != null) return 2;
+
+            var obj: u64 = 0;
+            if (c_api.jsbay_local_new_object(scope, &obj) != 0) return 2;
+            if (c_api.jsbay_local_set(scope, obj, .{ .data = "k", .len = 1 }, forged_sso, &lex) != 5) return 2;
+
+            self.ok = true;
+            return 0;
+        }
+    };
+    var probe = Probe{ .engine_handle = engine_handle };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(engine_handle, Probe.run, &probe));
+    try testing.expect(probe.ok);
+
+    // Explicitly instantiate and exercise value_operation.pinValue & duplicateForConsume.
+    const vo = @import("../abi/value_operation.zig");
+    const Ops = vo.Operations(c_api.Bytes, .{
+        .API_OK = 0,
+        .API_EXCEPTION = 1,
+        .API_INVALID_ARGUMENT = 2,
+        .API_WRONG_THREAD = 3,
+        .API_INSTANCE_NOT_FOUND = 4,
+        .API_STALE_VALUE = 5,
+        .API_OUT_OF_MEMORY = 6,
+        .API_UNSUPPORTED = 7,
+        .API_LOOP_FAILED = 8,
+    });
+    var op = switch (Ops.beginApiOp(id)) {
+        .ok => |ok| ok,
+        .status => return error.BeginApiOpFailed,
+    };
+    defer op.deinit();
+    const neg_zero: u64 = 0x8000_0000_0000_0000;
+    const pinned_nz = Ops.pinValue(op, neg_zero);
+    switch (pinned_nz) {
+        .ok => |p| p.deinit(op.ctx),
+        .status => return error.PinDoubleFailed,
+    }
+    const dup_nz = Ops.duplicateForConsume(op, neg_zero);
+    switch (dup_nz) {
+        .ok => |v| ActiveEngine.freeValue(op.ctx, v),
+        .status => return error.DupDoubleFailed,
+    }
+    try testing.expectEqual(@as(c_int, 5), Ops.pinValue(op, forged_sso).status);
+    try testing.expectEqual(@as(c_int, 5), Ops.duplicateForConsume(op, forged_sso).status);
+    try testing.expectEqual(@as(c_int, 5), Ops.pinValue(op, 0xFFF8_DEAD_0000_0005).status);
+    try testing.expectEqual(@as(c_int, 5), Ops.duplicateForConsume(op, 0xFFF8_DEAD_0000_0005).status);
+}
+
 test "regression: buffers.dropInstance clears pin_counts on engine teardown" {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
@@ -100,43 +229,4 @@ test "regression: buffers.dropInstance clears pin_counts on engine teardown" {
     const ab2 = ActiveEngine.getPropertyVal(ctx2, global2, "ab2") orelse return error.MissingProp;
     defer ActiveEngine.freeValue(ctx2, ab2);
     try testing.expect(!buffers.isPinned(id, ab2));
-}
-
-test "regression: forged invalid UTF-8 SSO tag is rejected as stale across C ABI" {
-    const forged_sso: u64 = 0xFFFF_FFFF_FFFF_FFFF;
-
-    const Sso = sso_api.Operations(.{ .ok = 0, .invalid_argument = 2, .stale_value = 5 });
-    var buf: [6]u8 = undefined;
-    var out_len: usize = 99;
-    try testing.expectEqual(@as(c_int, 5), Sso.toUtf8(forged_sso, &buf, &out_len));
-    try testing.expectEqual(@as(usize, 0), out_len);
-
-    var eng: u64 = 0;
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
-    defer _ = c_api.jsbay_engine_destroy(eng);
-    try testing.expect(api_value.takeOwnedOrSynthesize(helpers.internalId(eng), forged_sso) == null);
-
-    const Probe = struct {
-        ok: bool = false,
-        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(raw orelse return 2));
-            var u8_buf: [16]u8 = undefined;
-            var u8_len: usize = 0;
-            var lex: u64 = 0;
-            if (c_api.jsbay_local_to_utf8_into(scope, forged_sso, &u8_buf, u8_buf.len, &u8_len, &lex) != 5) return 2;
-
-            var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
-            if (c_api.jsbay_local_to_utf16(scope, forged_sso, &u16_buf, &lex) != 5 or u16_buf.data != null) return 2;
-
-            var obj: u64 = 0;
-            if (c_api.jsbay_local_new_object(scope, &obj) != 0) return 2;
-            if (c_api.jsbay_local_set(scope, obj, .{ .data = "k", .len = 1 }, forged_sso, &lex) != 5) return 2;
-
-            self.ok = true;
-            return 0;
-        }
-    };
-    var probe = Probe{};
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(eng, Probe.run, &probe));
-    try testing.expect(probe.ok);
 }

@@ -73,7 +73,7 @@ const Fixture = struct {
             out: u64 = poison,
             fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
                 const s: *@This() = @ptrCast(@alignCast(raw.?));
-                const hyper_value = @import("hyper_value");
+                const hyper_value = @import("../abi/js_value.zig");
                 return c_api.jsbay_local_retain(scope, hyper_value.Value.fromFloat(s.input).raw, &s.out);
             }
         };

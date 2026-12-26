@@ -159,6 +159,7 @@ pub export fn jsbay_engine_evaluate(engine_raw: u64, source_arg: Utf8, filename_
         if (opts.out_cache_hit) |hit| hit.* = false;
         cache_dir = checkedUtf8(opts.cache_dir) orelse return API_INVALID_ARGUMENT;
         cache_version = checkedUtf8(opts.cache_version) orelse return API_INVALID_ARGUMENT;
+        if (!std.unicode.utf8ValidateSlice(cache_dir) or !std.unicode.utf8ValidateSlice(cache_version)) return API_INVALID_ARGUMENT;
         if (!noEmbeddedNul(cache_dir) or !noEmbeddedNul(cache_version)) return API_INVALID_ARGUMENT;
         if ((cache_dir.len == 0) != (cache_version.len == 0)) return API_INVALID_ARGUMENT;
     }

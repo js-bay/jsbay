@@ -42,9 +42,18 @@ pub export fn jsbay_engine_compile_bytecode(
         discardTypedBytecodeResult(op.ctx, result);
         return API_INSTANCE_NOT_FOUND;
     }
-    if (result.out_of_memory) return API_OUT_OF_MEMORY;
-    if (result.unsupported) return API_UNSUPPORTED;
-    if (result.invalid_argument) return API_INVALID_ARGUMENT;
+    if (result.out_of_memory) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_OUT_OF_MEMORY;
+    }
+    if (result.unsupported) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_UNSUPPORTED;
+    }
+    if (result.invalid_argument) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_INVALID_ARGUMENT;
+    }
     if (result.exception) |exception| {
         const stored = apiStore(id, exception, out_exception);
         return if (stored == API_OK) API_EXCEPTION else stored;
@@ -76,9 +85,18 @@ pub export fn jsbay_engine_run_bytecode(
         discardTypedBytecodeResult(op.ctx, result);
         return API_INSTANCE_NOT_FOUND;
     }
-    if (result.out_of_memory) return API_OUT_OF_MEMORY;
-    if (result.unsupported) return API_UNSUPPORTED;
-    if (result.invalid_argument) return API_INVALID_ARGUMENT;
+    if (result.out_of_memory) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_OUT_OF_MEMORY;
+    }
+    if (result.unsupported) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_UNSUPPORTED;
+    }
+    if (result.invalid_argument) {
+        discardTypedBytecodeResult(op.ctx, result);
+        return API_INVALID_ARGUMENT;
+    }
     if (result.exception) |exception| {
         const stored = apiStore(id, exception, out_exception);
         return if (stored == API_OK) API_EXCEPTION else stored;

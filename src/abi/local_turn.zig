@@ -310,7 +310,7 @@ pub fn runTurnScopeFrame(
         .ctx = ctx,
         .inst = inst,
         .thread_state = thread_state,
-        .shard = api_value.shardFromOpaque(inst.value_shard),
+        .shard = api_value.shardForInst(inst),
         .in_turn = turn_state != null,
         .turn_state = turn_state,
     };

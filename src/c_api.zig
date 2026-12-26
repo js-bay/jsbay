@@ -144,6 +144,7 @@ pub const EngineOptionsC = extern struct {
 
 pub fn ensureValueRegistry() void {
     _ = api_value.ensureInitialized(std.heap.c_allocator);
+    _ = property_keys.ensureInitialized(std.heap.c_allocator);
     api_bind.ensureInitialized(std.heap.c_allocator);
 }
 
@@ -1103,7 +1104,11 @@ fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) 
             }
         }.f;
         const val = buffers.qjsNewArrayBufferFromBytes(op.ctx, payload.ptr, payload.len, freer, null);
-        if (ActiveEngine.jsIsException(val)) return API_OUT_OF_MEMORY;
+        if (ActiveEngine.jsIsException(val)) {
+            const exc = backend.ActiveEngineModule.qjs.JS_GetException(op.ctx);
+            ActiveEngine.freeValue(op.ctx, exc);
+            return API_OUT_OF_MEMORY;
+        }
         return apiStore(instance_id, val, out_value);
     }
 

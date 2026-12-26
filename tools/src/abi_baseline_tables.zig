@@ -140,7 +140,6 @@ pub const baseline_root_exports = [_][]const u8{
     "jsc_remote_inspector",
     "async_bridge",
     "bit_matrix",
-    "cmph",
     "simd_utf",
     "c_api",
     "scope",

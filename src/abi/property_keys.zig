@@ -152,7 +152,7 @@ fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
         return .{ .ptr = ptr };
     }
     _ = .{ ctx, name };
-    return null;
+    unreachable;
 }
 
 fn freeBackendKey(ctx: ActiveEngine.Context, bk: BackendKey) void {
@@ -192,20 +192,28 @@ pub fn tableFromOpaque(ptr: ?*anyopaque) ?*KeyTable {
     return Dir.fromOpaque(ptr);
 }
 
+pub fn ensureInitialized(allocator: std.mem.Allocator) bool {
+    return Dir.ensureInitialized(allocator);
+}
+
+pub inline fn tableForInst(inst: *const instance_map.EngineInstance) ?*KeyTable {
+    return tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire));
+}
+
 /// Return the instance's KeyTable, lazily allocating it on inst.allocator under its owner admission.
 pub fn ensureTableForInstance(inst: *instance_map.EngineInstance) ?*KeyTable {
-    if (tableFromOpaque(inst.property_keys)) |t| return t;
+    if (tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire))) |t| return t;
     init_mu.lock();
     defer init_mu.unlock();
-    if (tableFromOpaque(inst.property_keys)) |t| return t;
-    _ = Dir.ensureInitialized(inst.allocator);
+    if (tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire))) |t| return t;
+    if (!Dir.isInitialized()) return null;
     const tid: u64 = @intCast(std.Thread.getCurrentId());
     const table = Dir.createShard(inst.allocator, inst.instance_id, .{
         .instance_id = inst.instance_id,
         .engine_generation = inst.generation,
         .owner_thread_id = tid,
     }) orelse return null;
-    inst.property_keys = table;
+    @atomicStore(?*anyopaque, &inst.property_keys, table, .release);
     return table;
 }
 
@@ -268,8 +276,8 @@ fn destroyKeyPayload(ctx_opt: ?ActiveEngine.Context, bk: BackendKey, _: bool) vo
 /// Release all interned property keys for an instance before freeContext / freeRuntime runs. Never allocates heap memory.
 pub fn dropInstance(instance_id: i32) void {
     const inst = instance_map.getInstance(instance_id) orelse return;
-    const table = tableFromOpaque(inst.property_keys) orelse return;
-    inst.property_keys = null;
+    const table = tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire)) orelse return;
+    @atomicStore(?*anyopaque, &inst.property_keys, null, .release);
     const ptrs = instance_map.getPtrs(instance_id);
     const detached = Dir.detachShard(instance_id, table);
     Dir.retireDetachedShard(detached, table.route_id, if (ptrs) |p| p.ctx else null, destroyKeyPayload);

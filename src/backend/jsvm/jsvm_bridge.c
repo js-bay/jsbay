@@ -1122,7 +1122,11 @@ JsvmValue jsvm_new_object(JsvmContext *ctx) {
     if (!jsvm_open_scope(ctx, &hs)) return NULL;
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
-    if (OH_JSVM_CreateObject(ctx->env, &jv) == JSVM_OK) res = wrap(ctx, jv);
+    if (OH_JSVM_CreateObject(ctx->env, &jv) == JSVM_OK && jv) {
+        res = wrap(ctx, jv);
+    } else {
+        clear_pending_js_exception(ctx);
+    }
     jsvm_close_scope(ctx, hs);
     return res;
 }
@@ -1134,7 +1138,11 @@ JsvmValue jsvm_new_array(JsvmContext *ctx, uint32_t len) {
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (len <= 0x7fffffffu) {
-        if (OH_JSVM_CreateArrayWithLength(ctx->env, len, &jv) == JSVM_OK && jv) res = wrap(ctx, jv);
+        if (OH_JSVM_CreateArrayWithLength(ctx->env, len, &jv) == JSVM_OK && jv) {
+            res = wrap(ctx, jv);
+        } else {
+            clear_pending_js_exception(ctx);
+        }
     } else if (OH_JSVM_CreateArrayWithLength(ctx->env, 0, &jv) == JSVM_OK && jv) {
         // V8's Array::New(int) clamps lengths above INT32_MAX; expand via Uint32 .length assignment.
         JSVM_Value jlen = NULL;
@@ -1144,6 +1152,8 @@ JsvmValue jsvm_new_array(JsvmContext *ctx, uint32_t len) {
         } else {
             clear_pending_js_exception(ctx);
         }
+    } else {
+        clear_pending_js_exception(ctx);
     }
     jsvm_close_scope(ctx, hs);
     return res;

@@ -128,6 +128,7 @@ pub export fn jsbay_key_create(engine_raw: u64, name_arg: Utf8, out_key: *u64) c
     };
     defer op.deinit();
     const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
+    _ = property_keys.ensureInitialized(process_allocator.allocator);
     const table = property_keys.ensureTableForInstance(inst) orelse return API_OUT_OF_MEMORY;
     out_key.* = property_keys.createKey(table, op.ctx, name) catch |err| switch (err) {
         error.Unsupported => return API_UNSUPPORTED,
@@ -145,7 +146,7 @@ pub export fn jsbay_key_release(key: u64) c_int {
     defer op.deinit();
     const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
     if (inst.generation != meta.engine_generation) return API_STALE_VALUE;
-    const table = property_keys.tableFromOpaque(inst.property_keys) orelse return API_STALE_VALUE;
+    const table = property_keys.tableForInst(inst) orelse return API_STALE_VALUE;
     return if (property_keys.releaseInTable(table, op.ctx, key)) API_OK else API_STALE_VALUE;
 }
 

@@ -952,7 +952,8 @@ fn qjsGet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const 
 
 fn qjsCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
     const m = backend.ActiveEngineModule;
-    const value = m.qjs.JS_Call(ctx, function, this_value, @intCast(args.len), @constCast(args.ptr));
+    const argc = std.math.cast(c_int, args.len) orelse return .out_of_memory;
+    const value = m.qjs.JS_Call(ctx, function, this_value, argc, @constCast(args.ptr));
     if (m.c_api.jsIsException(value)) return .{ .exception = m.qjs.JS_GetException(ctx) };
     return .{ .ok = value };
 }
@@ -984,7 +985,8 @@ fn qjsKeyAtom(ctx: ActiveEngine.Context, key: [:0]const u8) ?u32 {
 
 fn qjsConstruct(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
     const m = backend.ActiveEngineModule;
-    const value = m.qjs.JS_CallConstructor(ctx, function, @intCast(args.len), @constCast(args.ptr));
+    const argc = std.math.cast(c_int, args.len) orelse return .out_of_memory;
+    const value = m.qjs.JS_CallConstructor(ctx, function, argc, @constCast(args.ptr));
     if (m.c_api.jsIsException(value)) return .{ .exception = qjsPendingException(ctx) };
     return .{ .ok = value };
 }
@@ -1451,9 +1453,10 @@ fn jscNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const text = common.jsStringFromSlice(message) orelse return .out_of_memory;
     defer m.jsc.JSStringRelease(text);
-    const argument = m.jsc.JSValueMakeString(ctx_ref, text);
+    const argument = m.jsc.JSValueMakeString(ctx_ref, text) orelse return .out_of_memory;
+    var args = [_]m.jsc.JSValueRef{argument};
     var exception: m.jsc.JSValueRef = null;
-    const value = m.jsc.JSObjectMakeError(ctx_ref, 1, &argument, &exception);
+    const value = m.jsc.JSObjectMakeError(ctx_ref, 1, &args, &exception);
     if (exception != null) {
         m.jsc.JSValueProtect(ctx_ref, exception);
         return .{ .exception = exception };
@@ -1556,7 +1559,7 @@ fn jscToJsonInto(
     defer m.jsc.JSStringRelease(text);
     if (dst) |out_ptr| {
         const unit_len = m.jsc.JSStringGetLength(text);
-        if (unit_len > 0 and capacity >= unit_len * 3 + 1) {
+        if (unit_len > 0 and capacity > 0 and unit_len <= (capacity - 1) / 3) {
             const written = m.jsc.JSStringGetUTF8CString(text, out_ptr, capacity);
             if (written > 0) {
                 out_len.* = written - 1;
@@ -1706,8 +1709,13 @@ fn spikeToJsonInto(
         .jsvm => @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
         .v8 => @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
     };
-    if (rc == 0) return .ok;
-    if (rc == 2) {
+    // Match `jsbay_status_t` codes returned by `jsvm_string_copy_utf8_into` / `v8_string_copy_utf8_into`.
+    // `JSBAY_INVALID_ARGUMENT` (2) is overloaded by both bridges to report an undersized buffer.
+    const status_ok: c_int = 0;
+    const status_buffer_too_small: c_int = 2; // jsbay_status_t.JSBAY_INVALID_ARGUMENT
+    const status_out_of_memory: c_int = 6; // jsbay_status_t.JSBAY_OUT_OF_MEMORY
+    if (rc == status_ok) return .ok;
+    if (rc == status_buffer_too_small) {
         if (cache_allocator) |alloc| {
             if (out_len.* > 0) {
                 if (alloc.alloc(u8, out_len.*)) |buf| {
@@ -1716,7 +1724,7 @@ fn spikeToJsonInto(
                         .jsvm => @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
                         .v8 => @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
                     };
-                    if (retry_rc == 0 and retry_len == buf.len) {
+                    if (retry_rc == status_ok and retry_len == buf.len) {
                         out_cached.* = buf;
                     } else {
                         alloc.free(buf);
@@ -1726,7 +1734,7 @@ fn spikeToJsonInto(
         }
         return .buffer_too_small;
     }
-    return if (rc == 6) .out_of_memory else .invalid_argument;
+    return if (rc == status_out_of_memory) .out_of_memory else .invalid_argument;
 }
 
 fn spikeToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value, comptime which: enum { escargot, hermes, jsvm, v8 }) BytesResult {

@@ -1290,8 +1290,10 @@ extern "C" EscargotValue escargot_new_int32(int32_t v) { return ValueRef::create
 extern "C" EscargotValue escargot_new_float64(double v) { return ValueRef::create(v); }
 
 extern "C" EscargotValue escargot_new_string(EscargotContext *c, const char *utf8, size_t len) {
-    if (!c) return nullptr;
-    return retain(c, StringRef::createFromUTF8(utf8 ? utf8 : "", len));
+    if (!c || (len != 0 && !utf8)) return nullptr;
+    try {
+        return retain(c, StringRef::createFromUTF8(utf8 ? utf8 : "", len));
+    } catch (...) { return nullptr; }
 }
 extern "C" EscargotValue escargot_new_string_utf16(EscargotContext *c, const uint16_t *utf16, size_t len) {
     if (!c || (len != 0 && !utf16)) return nullptr;

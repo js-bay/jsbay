@@ -73,6 +73,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         pub const Meta = RouteMeta;
         pub const Gen = GenType;
         pub const MAX_GEN: Gen = MAX_GENERATION;
+        pub const max_pages: usize = Config.max_pages;
 
         pub const SlotRef = struct {
             page_id: u16,
@@ -184,7 +185,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         var dir_mutex: sync.Mutex = .{};
         var dir_allocator: ?std.mem.Allocator = null;
 
-        var page_ptrs: [Config.max_pages]?*Page = @splat(null);
+        var page_ptrs: [Config.max_pages]std.atomic.Value(?*Page) =
+            @splat(std.atomic.Value(?*Page).init(null));
         var page_metas: [Config.max_pages]PageMeta = @splat(.{});
         var route_metas: [Config.max_routes]RouteSlot = @splat(.{});
 
@@ -235,7 +237,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         fn loadAtomicWords(comptime ValueType: type, comptime WORDS: usize, slots: *const [WORDS]std.atomic.Value(u64)) ValueType {
             if (comptime WORDS == 0) return std.mem.zeroes(ValueType);
             var raw_words: [WORDS]u64 = undefined;
-            for (&raw_words, slots.*) |*dst, slot| {
+            for (&raw_words, slots) |*dst, *slot| {
                 dst.* = slot.load(.acquire);
             }
             var out: ValueType = undefined;
@@ -295,7 +297,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 if (head_packed == SENTINEL_FREE) return null;
                 const page_id = unpackPageId(head_packed);
                 const offset = unpackOffset(head_packed);
-                const page = page_ptrs[page_id] orelse return null;
+                const page = page_ptrs[page_id].load(.monotonic) orelse return null;
                 self.free_head = page.next_free[offset];
                 page.next_free[offset] = SENTINEL_FREE;
                 return .{
@@ -306,7 +308,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             }
 
             pub fn pushFreeSlotHead(self: *Shard, page_id: u16, offset: u6) void {
-                const page = page_ptrs[page_id] orelse return;
+                const page = page_ptrs[page_id].load(.monotonic) orelse return;
                 const packed_idx = packSlotIdx(page_id, offset);
                 page.next_free[offset] = self.free_head;
                 self.free_head = packed_idx;
@@ -335,7 +337,6 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     .retired_count = 0,
                     .next_in_shard = self.pages_head,
                 };
-                page_ptrs[page_id] = page;
                 self.pages_head = page;
 
                 const meta = &page_metas[page_id];
@@ -354,6 +355,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     page.generations[i] = init_gen;
                     meta.stamps[i].store(packStamp(.free, false, init_gen), .monotonic);
                 }
+                page_ptrs[page_id].store(page, .release);
                 meta.route_plus_one.store(@as(u32, self.route_id) + 1, .release);
                 dir_mutex.unlock();
 
@@ -374,7 +376,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
             pub fn allocLive(self: *Shard, value: T, tag: bool) ReserveError!SlotRef {
                 const slot = try self.acquireSlot();
-                const page = page_ptrs[slot.page_id].?;
+                const page = page_ptrs[slot.page_id].load(.monotonic).?;
                 page.payloads[slot.offset] = value;
                 page.pins[slot.offset] = 0;
                 page.states[slot.offset] = .live;
@@ -394,7 +396,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
             fn reserveSlot(self: *Shard) ReserveError!SlotRef {
                 const slot = try self.acquireSlot();
-                const page = page_ptrs[slot.page_id].?;
+                const page = page_ptrs[slot.page_id].load(.monotonic).?;
                 page.payloads[slot.offset] = undefined;
                 page.pins[slot.offset] = 0;
                 page.states[slot.offset] = .reserved;
@@ -416,7 +418,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             pub fn lookupLive(self: *const Shard, ref: SlotRef) ?LookupResult {
                 if (ref.page_id >= Config.max_pages) return null;
                 if (page_metas[ref.page_id].route_plus_one.load(.acquire) != @as(u32, self.route_id) + 1) return null;
-                const page = page_ptrs[ref.page_id] orelse return null;
+                const page = page_ptrs[ref.page_id].load(.monotonic) orelse return null;
                 if (page.states[ref.offset] != .live) return null;
                 if (page.hasTag(ref.offset) != ref.tag) return null;
                 if (page.generations[ref.offset] != ref.generation) return null;
@@ -444,7 +446,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
             pub fn finishReclaim(self: *Shard, page_id: u16, offset: u6) void {
                 if (page_id >= Config.max_pages) return;
-                const page = page_ptrs[page_id] orelse return;
+                const page = page_ptrs[page_id].load(.monotonic) orelse return;
                 if (page.states[offset] != .reclaiming) return;
 
                 page.payloads[offset] = undefined;
@@ -478,7 +480,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
             pub fn publishReclaimingStamp(_: *Shard, page_id: u16, offset: u6) void {
                 if (page_id >= Config.max_pages) return;
-                const page = page_ptrs[page_id] orelse return;
+                const page = page_ptrs[page_id].load(.monotonic) orelse return;
                 page_metas[page_id].stamps[offset].store(
                     packStamp(.reclaiming, false, page.generations[offset]),
                     .release,
@@ -513,7 +515,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
             pub fn abortReclaim(self: *Shard, ref: SlotRef, item: ReclaimedItem) void {
                 if (ref.page_id >= Config.max_pages) return;
-                const page = page_ptrs[ref.page_id] orelse return;
+                const page = page_ptrs[ref.page_id].load(.monotonic) orelse return;
                 if (page.states[ref.offset] != .reclaiming or page.generations[ref.offset] != ref.generation) return;
                 page.payloads[ref.offset] = item.value;
                 page.pins[ref.offset] = 0;
@@ -602,20 +604,25 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     var page = shard.pages_head;
                     while (page) |cur| {
                         const next = cur.next_in_shard;
-                        page_ptrs[cur.page_id] = null;
+                        page_ptrs[cur.page_id].store(null, .release);
                         shard.allocator.destroy(cur);
                         page = next;
                     }
                     shard.allocator.destroy(shard);
                 }
-                rm.* = .{};
+                rm.state.store(@backingInt(RouteState.free), .monotonic);
+                rm.epoch.store(0, .monotonic);
+                rm.shard_ptr.store(0, .monotonic);
+                for (&rm.key_words) |*w| w.store(0, .monotonic);
+                for (&rm.meta_words) |*w| w.store(0, .monotonic);
             }
 
             var p: usize = 0;
             const page_bound = @min(Config.max_pages, @as(usize, max_touched_page_id) + 1);
             while (p < page_bound) : (p += 1) {
-                page_metas[p] = .{};
-                page_ptrs[p] = null;
+                page_metas[p].route_plus_one.store(0, .monotonic);
+                for (&page_metas[p].stamps) |*s| s.store(0, .monotonic);
+                page_ptrs[p].store(null, .release);
             }
 
             if (Config.direct_route_cap > 0) {
@@ -719,17 +726,22 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (!initialized.load(.monotonic)) return null;
             var detached_route: ?u16 = null;
             if (explicit_shard) |s| {
-                detached_route = s.route_id;
+                const route_id = s.route_id;
+                if (route_id >= Config.max_routes) return explicit_shard;
+                const rm = &route_metas[route_id];
+                if (rm.state.load(.monotonic) != @backingInt(RouteState.open)) return explicit_shard;
+                if (rm.shard_ptr.load(.monotonic) != @intFromPtr(s)) return explicit_shard;
                 if (comptime Config.direct_route_cap > 0) {
                     if (keyIsDirect(key)) |idx| {
                         const raw = direct_routes_plus_one[idx].load(.monotonic);
-                        if (raw == s.route_id + 1) direct_routes_plus_one[idx].store(0, .seq_cst);
-                    } else {
+                        if (raw == route_id + 1) direct_routes_plus_one[idx].store(0, .seq_cst);
+                    } else if (overflow_routes.get(key) == route_id) {
                         _ = overflow_routes.remove(key);
                     }
-                } else {
+                } else if (overflow_routes.get(key) == route_id) {
                     _ = overflow_routes.remove(key);
                 }
+                detached_route = route_id;
             } else {
                 if (comptime Config.direct_route_cap > 0) {
                     if (keyIsDirect(key)) |idx| {
@@ -748,10 +760,12 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
             const route_id = detached_route orelse return explicit_shard;
             const rm = &route_metas[route_id];
+            const prev_state = rm.state.load(.monotonic);
+            if (prev_state != @backingInt(RouteState.open)) return explicit_shard;
+            const addr = rm.shard_ptr.load(.monotonic);
             const epoch = rm.epoch.load(.monotonic);
             rm.epoch.store(epoch + 1, .seq_cst);
             rm.state.store(@backingInt(RouteState.closing), .seq_cst);
-            const addr = rm.shard_ptr.load(.monotonic);
             rm.shard_ptr.store(0, .seq_cst);
             if (addr != 0) return @ptrFromInt(addr);
             return explicit_shard;
@@ -767,9 +781,12 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 if (route_only_id) |route_id| {
                     dir_mutex.lock();
                     const rm = &route_metas[route_id];
-                    rm.state.store(@backingInt(RouteState.free), .seq_cst);
-                    rm.epoch.store(rm.epoch.load(.monotonic) + 1, .seq_cst);
-                    releaseRouteIdLocked(route_id);
+                    if (rm.state.load(.monotonic) != @backingInt(RouteState.free)) {
+                        rm.state.store(@backingInt(RouteState.free), .seq_cst);
+                        const epoch = rm.epoch.load(.monotonic);
+                        rm.epoch.store(if ((epoch & 1) != 0) epoch + 1 else epoch + 2, .seq_cst);
+                        releaseRouteIdLocked(route_id);
+                    }
                     dir_mutex.unlock();
                 }
                 return;
@@ -798,12 +815,15 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                         .retired => packStamp(.retired, false, MAX_GEN),
                     };
                     const live_or_revoked = (prev_state == .live or prev_state == .revoked);
-                    const tag = page.hasTag(@intCast(i));
-                    const payload = page.payloads[i];
-                    page.states[i] = .reclaiming;
-                    meta.stamps[i].store(next_stamp, .release);
                     if (live_or_revoked) {
+                        const tag = page.hasTag(@intCast(i));
+                        const payload = page.payloads[i];
+                        page.states[i] = .reclaiming;
+                        meta.stamps[i].store(next_stamp, .release);
                         destroyFn(destroy_ctx, payload, tag);
+                    } else {
+                        page.states[i] = .reclaiming;
+                        meta.stamps[i].store(next_stamp, .release);
                     }
                 }
                 cur_page = page.next_in_shard;
@@ -814,13 +834,14 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             while (cur_page) |page| {
                 const has_usable = page.retired_count < SLOTS_PER_PAGE;
                 page_metas[page.page_id].route_plus_one.store(0, .seq_cst);
-                page_ptrs[page.page_id] = null;
+                page_ptrs[page.page_id].store(null, .release);
                 if (has_usable) releasePageIdLocked(page.page_id);
                 cur_page = page.next_in_shard;
             }
             const rm = &route_metas[route_id];
             rm.state.store(@backingInt(RouteState.free), .seq_cst);
-            rm.epoch.store(rm.epoch.load(.monotonic) + 1, .seq_cst);
+            const epoch = rm.epoch.load(.monotonic);
+            rm.epoch.store(if ((epoch & 1) != 0) epoch + 1 else epoch + 2, .seq_cst);
             releaseRouteIdLocked(route_id);
             dir_mutex.unlock();
 
@@ -833,7 +854,15 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             s.allocator.destroy(s);
         }
 
-        pub fn resolveMetadata(ref: SlotRef) ?ResolvedMeta {
+        inline fn resolveLiveSnapshot(
+            ref: SlotRef,
+            comptime want_key: bool,
+            comptime want_meta: bool,
+        ) ?struct {
+            key: if (want_key) Key else void,
+            meta: if (want_meta) RouteMeta else void,
+            route_id: u16,
+        } {
             if (!initialized.load(.acquire)) return null;
             if (ref.page_id >= Config.max_pages) return null;
 
@@ -849,8 +878,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             const epoch_before = rm.epoch.load(.acquire);
             if ((epoch_before & 1) != 0) return null;
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            const key = loadRouteKey(rm);
-            const meta = loadMeta(rm);
+            const key = if (want_key) loadRouteKey(rm) else {};
+            const meta = if (want_meta) loadMeta(rm) else {};
 
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
             if (rm.epoch.load(.acquire) != epoch_before) return null;
@@ -861,6 +890,15 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 .key = key,
                 .meta = meta,
                 .route_id = route_id,
+            };
+        }
+
+        pub fn resolveMetadata(ref: SlotRef) ?ResolvedMeta {
+            const snap = resolveLiveSnapshot(ref, true, true) orelse return null;
+            return .{
+                .key = snap.key,
+                .meta = snap.meta,
+                .route_id = snap.route_id,
                 .page_id = ref.page_id,
                 .offset = ref.offset,
                 .generation = ref.generation,
@@ -870,48 +908,14 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
         /// Resolve only the owning route key for a live SlotRef without copying RouteMeta words.
         pub inline fn keyForLiveRef(ref: SlotRef) ?Key {
-            if (!initialized.load(.acquire)) return null;
-            if (ref.page_id >= Config.max_pages) return null;
-
-            const pm = &page_metas[ref.page_id];
-            const wanted = packStamp(.live, ref.tag, ref.generation);
-            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
-
-            const route_raw = pm.route_plus_one.load(.acquire);
-            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return null;
-            const rm = &route_metas[route_raw - 1];
-            const epoch_before = rm.epoch.load(.acquire);
-            if ((epoch_before & 1) != 0) return null;
-            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            const key = loadRouteKey(rm);
-
-            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            if (rm.epoch.load(.acquire) != epoch_before) return null;
-            if (pm.route_plus_one.load(.acquire) != route_raw) return null;
-            return key;
+            const snap = resolveLiveSnapshot(ref, true, false) orelse return null;
+            return snap.key;
         }
 
         /// Resolve only the owning RouteMeta for a live SlotRef without copying metadata outside the route slot.
         pub inline fn metaForLiveRef(ref: SlotRef) ?RouteMeta {
-            if (!initialized.load(.acquire)) return null;
-            if (ref.page_id >= Config.max_pages) return null;
-
-            const pm = &page_metas[ref.page_id];
-            const wanted = packStamp(.live, ref.tag, ref.generation);
-            if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
-
-            const route_raw = pm.route_plus_one.load(.acquire);
-            if (route_raw == 0 or route_raw - 1 >= Config.max_routes) return null;
-            const rm = &route_metas[route_raw - 1];
-            const epoch_before = rm.epoch.load(.acquire);
-            if ((epoch_before & 1) != 0) return null;
-            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            const meta = loadMeta(rm);
-
-            if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            if (rm.epoch.load(.acquire) != epoch_before) return null;
-            if (pm.route_plus_one.load(.acquire) != route_raw) return null;
-            return meta;
+            const snap = resolveLiveSnapshot(ref, false, true) orelse return null;
+            return snap.meta;
         }
 
         pub fn routeMeta(key: Key) ?RouteMeta {
@@ -947,8 +951,13 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     const raw = direct_routes_plus_one[idx].load(.acquire);
                     if (raw == 0 or raw - 1 >= Config.max_routes) return null;
                     const rm = &route_metas[raw - 1];
-                    if (rm.state.load(.acquire) != @backingInt(RouteState.open) or !std.meta.eql(loadRouteKey(rm), key)) return null;
+                    const epoch_before = rm.epoch.load(.acquire);
+                    if ((epoch_before & 1) != 0) return null;
+                    if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+                    if (!std.meta.eql(loadRouteKey(rm), key)) return null;
                     const addr = rm.shard_ptr.load(.acquire);
+                    if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
+                    if (rm.epoch.load(.acquire) != epoch_before) return null;
                     return if (addr == 0) null else @ptrFromInt(addr);
                 }
             }
@@ -962,7 +971,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             return if (addr == 0) null else @ptrFromInt(addr);
         }
 
-        /// Resolve a slot ref and its owning shard, page, and route metadata in one lock-free pass.
+        /// Resolve a slot ref and its owning shard, page, and route metadata.
+        /// Caller must ensure external lifetime protection (e.g. verify owner thread via `metaForLiveRef` first) so the underlying Page/Shard cannot be freed concurrently.
         pub fn shardForRef(ref: SlotRef) ?FoundSlot {
             if (!initialized.load(.acquire)) return null;
             if (ref.page_id >= Config.max_pages) return null;
@@ -987,7 +997,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (pm.route_plus_one.load(.acquire) != route_raw) return null;
             if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
 
-            const page = page_ptrs[ref.page_id] orelse return null;
+            const page = page_ptrs[ref.page_id].load(.acquire) orelse return null;
             if (page.states[ref.offset] != .live or page.hasTag(ref.offset) != ref.tag or page.generations[ref.offset] != ref.generation) {
                 return null;
             }
@@ -1009,7 +1019,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         pub fn commitReservedSlot(ref: SlotRef, value: T) CommitError!void {
             if (!initialized.load(.acquire)) return error.RegistryUnavailable;
             if (ref.tag) return error.InvalidReservation;
-            const page = if (ref.page_id < Config.max_pages) (page_ptrs[ref.page_id] orelse return error.InvalidReservation) else return error.InvalidReservation;
+            const page = if (ref.page_id < Config.max_pages) (page_ptrs[ref.page_id].load(.acquire) orelse return error.InvalidReservation) else return error.InvalidReservation;
             if (page.states[ref.offset] != .reserved or page.generations[ref.offset] != ref.generation) {
                 return error.InvalidReservation;
             }
@@ -1037,7 +1047,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (!initialized.load(.acquire)) return;
             if (ref.tag) return;
             if (ref.page_id >= Config.max_pages) return;
-            const page = page_ptrs[ref.page_id] orelse return;
+            const page = page_ptrs[ref.page_id].load(.acquire) orelse return;
             if (page.states[ref.offset] != .reserved or page.generations[ref.offset] != ref.generation) return;
 
             const route_raw = page_metas[ref.page_id].route_plus_one.load(.acquire);
@@ -1065,7 +1075,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
         pub inline fn pagePtr(page_id: u16) ?*Page {
             if (page_id >= Config.max_pages) return null;
-            return page_ptrs[page_id];
+            return page_ptrs[page_id].load(.acquire);
         }
 
         pub fn markRevokedAndStamp(page: *Page, offset: u6, gen: Gen, tag: bool) void {

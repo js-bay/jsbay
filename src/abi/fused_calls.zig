@@ -7,7 +7,7 @@ const runtime_control = @import("../runtime/runtime_control.zig");
 const api_backend = @import("api_backend.zig");
 const property_keys = @import("property_keys.zig");
 const local_scope = @import("local_scope.zig");
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 const ph = local_scope.plan_host;
@@ -386,7 +386,7 @@ pub fn localRecordCallManyF64(
 
     const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
     const op_flags = try ph.checkScopeOperationalWithFlags(frame);
-    const kt = if (field_count == 0) null else (property_keys.tableFromOpaque(frame.inst.property_keys) orelse return error.StaleValue);
+    const kt = if (field_count == 0) null else (property_keys.tableForInst(frame.inst) orelse return error.StaleValue);
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
         .stale => return error.StaleValue,

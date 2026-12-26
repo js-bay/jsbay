@@ -149,6 +149,7 @@ fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot
                         .jsvm => c_api.jsvm_json_parse(ctx, ptr, s.len),
                         .v8 => c_api.v8_json_parse(ctx, ptr, s.len),
                     };
+                    // Bridge `*_json_parse` returns nullable `Value` for both invalid JSON and OOM; invalid JSON must stay `null`.
                     return parsed orelse nullVal();
                 },
                 .err => |s| {
@@ -182,10 +183,12 @@ fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot
                 .big_int_u64 => |v| return ActiveEngine.newBigIntU64(ctx, v),
                 .map_json => |s| {
                     defer std.heap.c_allocator.free(@constCast(s));
+                    // Bridge returns nullable `Value` conflating invalid JSON/missing ctor with OOM.
                     return ActiveEngine.newMapFromJson(ctx, s) orelse nullVal();
                 },
                 .set_json => |s| {
                     defer std.heap.c_allocator.free(@constCast(s));
+                    // Bridge returns nullable `Value` conflating invalid JSON/missing ctor with OOM.
                     return ActiveEngine.newSetFromJson(ctx, s) orelse nullVal();
                 },
                 .data_view => |p| {
@@ -204,6 +207,16 @@ fn SpikeWrapper(comptime handler: NativeHandler, comptime which: enum { escargot
             if (parent_name) |pn| {
                 const parent = ActiveEngine.getPropertyVal(ctx, global, pn) orelse blk: {
                     const obj = ActiveEngine.newObject(ctx);
+                    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                        if (ActiveEngine.jsIsException(obj)) {
+                            ActiveEngine.freeValue(ctx, backend.ActiveEngineModule.qjs.JS_GetException(ctx));
+                            ActiveEngine.freeValue(ctx, func);
+                            return;
+                        }
+                    } else if (obj == null) {
+                        ActiveEngine.freeValue(ctx, func);
+                        return;
+                    }
                     ActiveEngine.setPropertyStr(ctx, global, pn, ActiveEngine.dupValue(ctx, obj));
                     break :blk obj;
                 };
@@ -241,6 +254,11 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
             return nativeResultToQjs(ctx, result);
         }
 
+        fn hasPendingException(ctx: ?*qjs.JSContext) bool {
+            const pending = qjs.JS_HasException(ctx);
+            return if (@TypeOf(pending) == bool) pending else pending != 0;
+        }
+
         fn nativeResultToQjs(ctx: ?*qjs.JSContext, result: NativeResult) qjs.JSValue {
             switch (result) {
                 .null_val => return qjs_mod.JS_NULL,
@@ -255,7 +273,7 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
                     // NUL-terminate before handing to JS_ParseJSON: QuickJS' JSON lexer looks one byte past buf_len, and a bare c_allocator.dupe slice is not NUL-terminated. On Linux glibc that occasionally tails into a non-whitespace byte and produces a phantom "unexpected data at the end" error.
                     const buf = std.heap.c_allocator.dupeSentinel(u8, s, 0) catch {
                         std.heap.c_allocator.free(@constCast(s));
-                        return qjs_mod.JS_NULL;
+                        return qjs.JS_ThrowOutOfMemory(ctx);
                     };
                     defer std.heap.c_allocator.free(buf);
                     std.heap.c_allocator.free(@constCast(s));
@@ -292,8 +310,10 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
                     defer std.heap.c_allocator.free(@constCast(s));
                     const v = dispatch.newMapFromJsonVal(ctx, s);
                     if (ActiveEngine.jsIsException(v)) {
-                        const pending = qjs.JS_GetException(ctx);
-                        if (!ActiveEngine.jsIsNull(pending)) qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
+                        if (hasPendingException(ctx)) {
+                            const pending = qjs.JS_GetException(ctx);
+                            if (!ActiveEngine.jsIsNull(pending)) qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
+                        }
                         return qjs_mod.JS_NULL;
                     }
                     return v;
@@ -301,7 +321,13 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
                 .set_json => |s| {
                     defer std.heap.c_allocator.free(@constCast(s));
                     const v = dispatch.newSetFromJsonVal(ctx, s);
-                    if (ActiveEngine.jsIsException(v)) return qjs_mod.JS_NULL;
+                    if (ActiveEngine.jsIsException(v)) {
+                        if (hasPendingException(ctx)) {
+                            const pending = qjs.JS_GetException(ctx);
+                            if (!ActiveEngine.jsIsNull(pending)) qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
+                        }
+                        return qjs_mod.JS_NULL;
+                    }
                     return v;
                 },
                 .data_view => |p| {

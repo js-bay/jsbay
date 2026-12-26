@@ -1,6 +1,6 @@
 //! HyperValue local-slot encoding, token/scope-id allocation, and scope error mapping.
 const std = @import("std");
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 const ls = @import("local_scope.zig");
 const HyperValue = ls.HyperValue;
 const LOCAL_KIND_BITS = ls.LOCAL_KIND_BITS;

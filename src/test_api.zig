@@ -23,7 +23,7 @@ pub const property_keys = @import("abi/property_keys.zig");
 pub const inspector = @import("inspector/root.zig");
 pub const value = @import("value/root.zig");
 
-pub const hyper_value = @import("hyper_value");
+pub const hyper_value = @import("abi/js_value.zig");
 pub const js_event_loop = @import("js_event_loop");
 pub const paged_slab = @import("paged_slab");
 pub const zev = @import("zev");

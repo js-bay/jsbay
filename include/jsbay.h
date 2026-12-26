@@ -45,16 +45,25 @@ static inline jsbay_local_t JSBAY_LOCAL_F64(double v) {
 }
 static inline bool JSBAY_LOCAL_IS_UNDEFINED(jsbay_local_t v) { return v == JSBAY_LOCAL_UNDEFINED; }
 static inline bool JSBAY_LOCAL_IS_NULL(jsbay_local_t v) { return v == JSBAY_LOCAL_NULL; }
-static inline bool JSBAY_LOCAL_IS_BOOL(jsbay_local_t v) { return (v & 0xFFFF000000000000ULL) == 0xFFF9000000000000ULL; }
+static inline bool JSBAY_LOCAL_IS_BOOL(jsbay_local_t v) { return (v & ~1ULL) == JSBAY_LOCAL_FALSE; }
 static inline bool JSBAY_LOCAL_AS_BOOL(jsbay_local_t v) { return (v & 1ULL) != 0ULL; }
-static inline bool JSBAY_LOCAL_IS_I32(jsbay_local_t v) { return (v & 0xFFFF000000000000ULL) == 0xFFF8000000000000ULL; }
+static inline bool JSBAY_LOCAL_IS_I32(jsbay_local_t v) { return (v & 0xFFFFFFFF00000000ULL) == 0xFFF8000000000000ULL; }
 static inline int32_t JSBAY_LOCAL_AS_I32(jsbay_local_t v) { return (int32_t)(uint32_t)v; }
-static inline bool JSBAY_LOCAL_IS_DOUBLE(jsbay_local_t v) { return (v - 1ULL) < (0xFFF8000000000000ULL - 1ULL); }
+static inline bool JSBAY_LOCAL_IS_DOUBLE(jsbay_local_t v) {
+    if ((v - 1ULL) >= (0xFFF8000000000000ULL - 1ULL)) return false;
+    return !((v & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
+             (v & 0x000FFFFFFFFFFFFFULL) != 0ULL &&
+             v != 0x7FF8000000000000ULL);
+}
 static inline bool JSBAY_LOCAL_IS_NUMBER(jsbay_local_t v) { return JSBAY_LOCAL_IS_I32(v) || JSBAY_LOCAL_IS_DOUBLE(v); }
 static inline double JSBAY_LOCAL_AS_F64(jsbay_local_t v) {
     if (JSBAY_LOCAL_IS_I32(v)) return (double)(int32_t)(uint32_t)v;
+    uint64_t bits = v;
+    if ((bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL && (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL) {
+        bits = 0x7FF8000000000000ULL;
+    }
     double d = 0.0;
-    memcpy(&d, &v, sizeof(d));
+    memcpy(&d, &bits, sizeof(d));
     return d;
 }
 static inline bool JSBAY_LOCAL_IS_SSO(jsbay_local_t v) {

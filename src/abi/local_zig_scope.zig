@@ -1,6 +1,6 @@
 //! Zero-C-ABI typed Zig local scope surface backed directly by LocalFrame.
 const std = @import("std");
-const hyper_value = @import("hyper_value");
+const hyper_value = @import("js_value.zig");
 const ls = @import("local_scope.zig");
 const HyperValue = ls.HyperValue;
 const checkScopeOperationalWithFlags = ls.checkScopeOperationalWithFlags;

@@ -49,11 +49,11 @@ pub fn jscNewTypedError(
 
     const msg_js = common.jsStringFromSlice(message) orelse return null;
     defer jsc.JSStringRelease(msg_js);
-    const msg_val = jsc.JSValueMakeString(ctx, msg_js);
+    const msg_val = jsc.JSValueMakeString(ctx, msg_js) orelse return null;
 
     if (jscErrorCtorName(kind)) |ctor_name| {
         const global = jsc.JSContextGetGlobalObject(ctx);
-        const ctor_key = jsc.JSStringCreateWithUTF8CString(ctor_name);
+        const ctor_key = jsc.JSStringCreateWithUTF8CString(ctor_name) orelse return jscMakePlainError(ctx, msg_val);
         defer jsc.JSStringRelease(ctor_key);
         var exc: jsc.JSValueRef = null;
         const ctor_val = jsc.JSObjectGetProperty(ctx, global, ctor_key, &exc);
@@ -64,7 +64,7 @@ pub fn jscNewTypedError(
 
         if (kind == .aggregate_error) {
             // AggregateError(errors, message) — first arg must be iterable.
-            const empty_arr = jsc.JSObjectMakeArray(ctx, 0, null, null);
+            const empty_arr = jsc.JSObjectMakeArray(ctx, 0, null, null) orelse return jscMakePlainError(ctx, msg_val);
             var args = [_]jsc.JSValueRef{ empty_arr, msg_val };
             var call_exc: jsc.JSValueRef = null;
             const result = jsc.JSObjectCallAsConstructor(ctx, ctor, 2, &args, &call_exc);
@@ -102,7 +102,7 @@ pub fn jscIsError(ctx: jsc.JSContextRef, val: jsc.JSValueRef) bool {
     if (val == null) return false;
     if (!jsc.JSValueIsObject(ctx, val)) return false;
     const global = jsc.JSContextGetGlobalObject(ctx);
-    const err_name = jsc.JSStringCreateWithUTF8CString("Error");
+    const err_name = jsc.JSStringCreateWithUTF8CString("Error") orelse return false;
     defer jsc.JSStringRelease(err_name);
     var exc: jsc.JSValueRef = null;
     const ctor_val = jsc.JSObjectGetProperty(ctx, global, err_name, &exc);

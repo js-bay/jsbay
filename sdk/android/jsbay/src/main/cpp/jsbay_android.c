@@ -2680,7 +2680,7 @@ static jlong local_call_with_default_this(JNIEnv *e, jclass c, jobject engine, j
         (*e)->GetLongArrayRegion(e, args, 0, n, p);
     jsbay_local_t out = 0, le = 0;
     jsbay_status_t s = jsbay_local_call_with_flags(
-        (jsbay_scope_t)scope, (jsbay_local_t)fn, 0xFFFA000000000000ULL,
+        (jsbay_scope_t)scope, (jsbay_local_t)fn, JSBAY_LOCAL_UNDEFINED,
         n ? (const uint64_t *)p : NULL, (size_t)n, JSBAY_CALL_FLAG_SLOPPY_THIS, &out, &le);
     if (n > 8)
         free(p);
