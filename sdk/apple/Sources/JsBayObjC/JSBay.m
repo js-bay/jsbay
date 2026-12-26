@@ -2022,11 +2022,12 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
     [lock unlock];
 
     jsbay_status_t status = loopUser ? jsbay_engine_detach_loop(_identifier) : JSBAY_OK;
-    if (loopUser) {
+    jsbay_engine_destroy(_identifier);
+    // A rejected detach can leave the native loop holding the binding until teardown cancels it.
+    if (loopUser && status == JSBAY_OK) {
         [(__bridge JSBayLoopBinding *)loopUser shutdown];
         CFBridgingRelease(loopUser);
     }
-    jsbay_engine_destroy(_identifier);
     if (status != JSBAY_OK) {
         if (error)
             *error = JSBayStatusError(status);

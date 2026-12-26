@@ -852,16 +852,20 @@ public final class Engine {
     self.loopBinding = nil
     Engine.liveLock.unlock()
 
-    defer {
-      if let binding {
-        Unmanaged<LoopBinding>.fromOpaque(binding).takeUnretainedValue().shutdown()
-        Unmanaged<LoopBinding>.fromOpaque(binding).release()
-      }
-    }
+    var detachStatus = JSBAY_OK
     if binding != nil {
-      try requireOK(jsbay_engine_detach_loop(id))
+      detachStatus = jsbay_engine_detach_loop(id)
     }
+    let detached = detachStatus.rawValue == JSBAY_OK.rawValue
     _ = jsbay_engine_destroy(id)
+    // A rejected detach can leave the native loop holding the binding until teardown cancels it.
+    if let binding, detached {
+      Unmanaged<LoopBinding>.fromOpaque(binding).takeUnretainedValue().shutdown()
+      Unmanaged<LoopBinding>.fromOpaque(binding).release()
+    }
+    if !detached {
+      try requireOK(detachStatus)
+    }
   }
 
   public func evaluate(_ source: String, filename: String = "<eval>", cache: CacheOptions? = nil)

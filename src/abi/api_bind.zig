@@ -515,7 +515,11 @@ fn spikeEscargotF64Trampoline(ctx: backend.ActiveEngine.Context, this_val: backe
     if (coerced) if (bindingAbortCheck(binding)) |msg| return spikeThrow(ctx, msg);
     var out_val: f64 = 0;
     const rc = f64_cb(binding.user_data, argc, if (argc == 0) null else args_slice.ptr, &out_val);
-    if (rc == 0) return backend.ActiveEngine.newFloat64Val(ctx, out_val);
+    if (rc == 0) {
+        const boxed = backend.ActiveEngine.newFloat64Val(ctx, out_val);
+        if (boxed == null) return spikeThrow(ctx, "out of memory");
+        return boxed;
+    }
     return spikeThrow(ctx, "native f64 callback failed");
 }
 
@@ -549,7 +553,11 @@ fn spikeHermesF64Trampoline(ctx: backend.ActiveEngine.Context, this_val: backend
     if (coerced) if (bindingAbortCheck(binding)) |msg| return spikeThrow(ctx, msg);
     var out_val: f64 = 0;
     const rc = f64_cb(binding.user_data, argc, if (argc == 0) null else args_slice.ptr, &out_val);
-    if (rc == 0) return backend.ActiveEngine.newFloat64Val(ctx, out_val);
+    if (rc == 0) {
+        const boxed = backend.ActiveEngine.newFloat64Val(ctx, out_val);
+        if (boxed == null) return spikeThrow(ctx, "out of memory");
+        return boxed;
+    }
     return spikeThrow(ctx, "native f64 callback failed");
 }
 
