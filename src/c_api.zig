@@ -530,8 +530,10 @@ pub export fn jsbay_engine_inspector_start(engine_raw: u64, port: u16, out_port:
     if (lease.inst.monoCtx() == null) return API_INSTANCE_NOT_FOUND;
     const handle = inspector_mod.start(id, .{ .port = port }) catch |err| return switch (err) {
         error.UnsupportedFeature => API_UNSUPPORTED,
+        error.UnsupportedPlatform => API_UNSUPPORTED,
         error.OutOfMemory => API_OUT_OF_MEMORY,
-        else => API_INVALID_ARGUMENT,
+        error.InstanceNotFound => API_INSTANCE_NOT_FOUND,
+        error.AlreadyStarted, error.EngineThreadViolation, error.TransportStartFailed => API_INVALID_ARGUMENT,
     };
     if (out_port) |slot| slot.* = inspector_mod.boundPort(handle);
     return API_OK;

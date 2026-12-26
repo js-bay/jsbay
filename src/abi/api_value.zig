@@ -165,7 +165,7 @@ pub fn isInitialized() bool {
     return Dir.isInitialized();
 }
 
-/// True when the most recent noteCreated failure on this thread was a shard allocation failure.
+/// True when the most recent noteCreated failure on this thread was a shard allocation failure or exhaustion of the value-shard route table.
 pub threadlocal var last_note_created_oom: bool = false;
 
 /// Allocate and publish a thread-confined ValueShard for a newly created instance.
@@ -210,7 +210,10 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
         .engine_generation = eng_gen,
         .owner_thread_id = owner_tid,
     }) orelse {
-        last_note_created_oom = if (Dir.last_create_shard_error) |err| err == error.OutOfMemory else false;
+        last_note_created_oom = if (Dir.last_create_shard_error) |err| switch (err) {
+            error.OutOfMemory, error.HandleExhausted => true,
+            else => false,
+        } else false;
         return false;
     };
     if (maybe_inst) |inst| @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);

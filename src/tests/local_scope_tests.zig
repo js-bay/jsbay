@@ -2582,3 +2582,52 @@ test "c_api: bind_local_f64 aborts before callback when coercion triggers cancel
     try std.testing.expectEqual(API_EXCEPTION, status);
     try std.testing.expectEqual(@as(usize, 0), probe.f64_calls);
 }
+
+const PrimitiveSetterProbe = struct {
+    key_mark: u64,
+    failed: bool = false,
+
+    fn check(self: *PrimitiveSetterProbe, ok: bool) bool {
+        if (!ok) self.failed = true;
+        return ok;
+    }
+
+    fn evalLocalInScope(scope: u64, src: []const u8, out: *u64) c_int {
+        var exc: u64 = 0;
+        return c_api.jsbay_local_evaluate(scope, textArg(src), textArg("primitive_setter.js"), null, out, &exc);
+    }
+
+    fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        var exc: u64 = 0;
+        var setup: u64 = 0;
+        if (!self.check(evalLocalInScope(scope, "globalThis.seen = []; Object.defineProperty(Number.prototype, 'mark', { set(v) { 'use strict'; seen.push([typeof this, this instanceof Number, v]); }, configurable: true }); Object.defineProperty(Number.prototype, '0', { set(v) { 'use strict'; seen.push([typeof this, this instanceof Number, v]); }, configurable: true }); Object.defineProperty(String.prototype, 'mark', { set(v) { 'use strict'; seen.push([typeof this, this instanceof String, v]); }, configurable: true }); 0", &setup) == API_OK)) return API_INVALID_ARGUMENT;
+        const num = hyper_value.Value.fromInt32(5).raw;
+        const seven = hyper_value.Value.fromInt32(7).raw;
+        if (!self.check(c_api.jsbay_local_set_key(scope, num, self.key_mark, seven, &exc) == API_OK and exc == 0)) return API_INVALID_ARGUMENT;
+        if (!self.check(c_api.jsbay_local_set(scope, num, textArg("mark"), seven, &exc) == API_OK and exc == 0)) return API_INVALID_ARGUMENT;
+        if (!self.check(c_api.jsbay_local_set_index(scope, num, 0, seven, &exc) == API_OK and exc == 0)) return API_INVALID_ARGUMENT;
+        var str: u64 = 0;
+        if (!self.check(evalLocalInScope(scope, "'ab'", &str) == API_OK)) return API_INVALID_ARGUMENT;
+        if (!self.check(c_api.jsbay_local_set_key(scope, str, self.key_mark, seven, &exc) == API_OK and exc == 0)) return API_INVALID_ARGUMENT;
+        var verdict: u64 = 0;
+        if (!self.check(evalLocalInScope(scope, "seen.length === 4 && seen.every(e => e[0] === 'number' || e[0] === 'string') && seen[0][0] === 'number' && !seen[0][1] && seen[3][0] === 'string' && !seen[3][1] && seen.every(e => e[2] === 7) ? 1 : 0", &verdict) == API_OK)) return API_INVALID_ARGUMENT;
+        var n: f64 = 0;
+        if (!self.check(c_api.jsbay_local_to_number(scope, verdict, &n) == API_OK and n == 1)) return API_INVALID_ARGUMENT;
+        if (!self.check(c_api.jsbay_local_set_key(scope, hyper_value.VAL_NULL.raw, self.key_mark, seven, &exc) == API_EXCEPTION and exc != 0)) return API_INVALID_ARGUMENT;
+        return API_OK;
+    }
+};
+
+test "c_api: property writes on primitive receivers invoke inherited setters with the primitive receiver" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    var key_mark: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("mark"), &key_mark));
+    defer _ = c_api.jsbay_key_release(key_mark);
+
+    var probe = PrimitiveSetterProbe{ .key_mark = key_mark };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, PrimitiveSetterProbe.run, &probe));
+    try std.testing.expect(!probe.failed);
+}

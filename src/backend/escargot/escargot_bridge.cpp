@@ -175,6 +175,8 @@ struct EscargotContextOpaque {
     PersistentRefHolder<ValueRef> pristine_json_stringify;
     // Pristine Reflect.get so primitive property reads keep the primitive as the getter receiver.
     PersistentRefHolder<ValueRef> pristine_reflect_get;
+    // Pristine Reflect.set so primitive property writes invoke inherited setters with the primitive receiver.
+    PersistentRefHolder<ValueRef> pristine_reflect_set;
 #ifdef ESCARGOT_DEBUGGER
     EscargotDebugSourceFn debug_source_cb = nullptr;
     EscargotDebugBreakLocationsFn debug_break_locations_cb = nullptr;
@@ -835,6 +837,10 @@ extern "C" EscargotContext *escargot_context_new(EscargotRuntime *rt) {
                 auto *get = Reflect->asObject()->get(state, StringRef::createFromASCII("get"));
                 if (get && get->isObject() && get->asObject()->isCallable()) {
                     opaque->pristine_reflect_get = PersistentRefHolder<ValueRef>(get);
+                }
+                auto *set = Reflect->asObject()->get(state, StringRef::createFromASCII("set"));
+                if (set && set->isObject() && set->asObject()->isCallable()) {
+                    opaque->pristine_reflect_set = PersistentRefHolder<ValueRef>(set);
                 }
             }
             return ValueRef::createUndefined();
@@ -2696,21 +2702,31 @@ extern "C" EscargotOpResult escargot_json_stringify_result(EscargotContext *c, E
     return opOk(c, er.result);
 }
 
+// PutValue on a primitive receiver: null and undefined throw via ToObject; other primitives are boxed for lookup while an inherited setter still receives the original primitive. A write that no setter handles creates no property and throws a TypeError, matching the other backends.
+static ValueRef *escargotSetOnPrimitive(ExecutionStateRef *state, EscargotContextOpaque *c, ValueRef *obj, ValueRef *key, ValueRef *val) {
+    ObjectRef *target = obj->toObject(state);
+    ValueRef *reflect_set = c ? c->pristine_reflect_set.get() : nullptr;
+    if (reflect_set && reflect_set->isObject() && reflect_set->asObject()->isCallable()) {
+        ValueRef *args[] = {target, key, val ? val : ValueRef::createUndefined(), obj};
+        ValueRef *ok = reflect_set->asObject()->call(state, ValueRef::createUndefined(), 4, args);
+        if (ok && ok->isBoolean() && ok->asBoolean()) return ValueRef::createUndefined();
+    }
+    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+        StringRef::createFromUTF8("cannot set property of non-object", 33)));
+    return ValueRef::createUndefined();
+}
+
 extern "C" EscargotOpResult escargot_set_property_result(EscargotContext *c, EscargotValue obj, const char *key, EscargotValue val) {
     EscargotOpResult out{nullptr, nullptr};
     if (!c || !key) return out;
     auto er = Evaluator::execute(c->ctx.get(),
-        [](ExecutionStateRef *state, ValueRef *o, const char *k, ValueRef *v) -> ValueRef * {
-            if (!o->isObject()) {
-                state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                    StringRef::createFromUTF8("cannot set property of non-object", 33)));
-                return ValueRef::createUndefined();
-            }
-            o->asObject()->set(state, StringRef::createFromUTF8(k, std::strlen(k)),
-                v ? v : ValueRef::createUndefined());
+        [](ExecutionStateRef *state, ValueRef *o, const char *k, ValueRef *v, EscargotContextOpaque *ctx) -> ValueRef * {
+            StringRef *name = StringRef::createFromUTF8(k, std::strlen(k));
+            if (!o->isObject()) return escargotSetOnPrimitive(state, ctx, o, name, v);
+            o->asObject()->set(state, name, v ? v : ValueRef::createUndefined());
             return ValueRef::createUndefined();
         },
-        obj ? asVal(obj) : ValueRef::createUndefined(), key, val ? asVal(val) : ValueRef::createUndefined());
+        obj ? asVal(obj) : ValueRef::createUndefined(), key, val ? asVal(val) : ValueRef::createUndefined(), c);
     if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
     return opOk(c, ValueRef::createUndefined());
 }
@@ -2803,17 +2819,13 @@ extern "C" EscargotOpResult escargot_set_property_n_result(EscargotContext *c, E
     try {
         EscargotKeyPack pack{asValOrUndefined(obj), key, len, asVal(val)};
         auto er = Evaluator::execute(c->ctx.get(),
-            [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
-                if (!p->obj->isObject()) {
-                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                        StringRef::createFromUTF8("cannot set property of non-object", 33)));
-                    return ValueRef::createUndefined();
-                }
-                p->obj->asObject()->set(state, StringRef::createFromUTF8(p->key ? p->key : "", p->len),
-                    p->val ? p->val : ValueRef::createUndefined());
+            [](ExecutionStateRef *state, EscargotKeyPack *p, EscargotContextOpaque *ctx) -> ValueRef * {
+                StringRef *name = StringRef::createFromUTF8(p->key ? p->key : "", p->len);
+                if (!p->obj->isObject()) return escargotSetOnPrimitive(state, ctx, p->obj, name, p->val);
+                p->obj->asObject()->set(state, name, p->val ? p->val : ValueRef::createUndefined());
                 return ValueRef::createUndefined();
             },
-            &pack);
+            &pack, c);
         if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
         return opOk(c, ValueRef::createUndefined());
     } catch (...) {
@@ -2893,16 +2905,13 @@ extern "C" EscargotOpResult escargot_set_index_result(EscargotContext *c, Escarg
     if (!c) return out;
     try {
         auto er = Evaluator::execute(c->ctx.get(),
-            [](ExecutionStateRef *state, ValueRef *o, uint32_t i, ValueRef *v) -> ValueRef * {
-                if (!o->isObject()) {
-                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                        StringRef::createFromUTF8("cannot set property of non-object", 33)));
-                    return ValueRef::createUndefined();
-                }
-                o->asObject()->setIndexedProperty(state, ValueRef::create(i), v ? v : ValueRef::createUndefined());
+            [](ExecutionStateRef *state, ValueRef *o, uint32_t i, ValueRef *v, EscargotContextOpaque *ctx) -> ValueRef * {
+                ValueRef *idx = ValueRef::create(i);
+                if (!o->isObject()) return escargotSetOnPrimitive(state, ctx, o, idx, v);
+                o->asObject()->setIndexedProperty(state, idx, v ? v : ValueRef::createUndefined());
                 return ValueRef::createUndefined();
             },
-            asValOrUndefined(obj), index, asVal(val));
+            asValOrUndefined(obj), index, asVal(val), c);
         if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
         return opOk(c, ValueRef::createUndefined());
     } catch (...) {

@@ -100,6 +100,7 @@ pub fn Module(comptime Host: type) type {
             UnsupportedPlatform,
             AlreadyStarted,
             EngineThreadViolation,
+            InstanceNotFound,
             OutOfMemory,
             TransportStartFailed,
         };
@@ -115,7 +116,12 @@ pub fn Module(comptime Host: type) type {
             var transport_started = false;
             errdefer if (!transport_started) transport.deinit();
             const entry_lease = engine_thread.beginEval(instance_id);
-            if (!entry_lease.allowed) return StartError.EngineThreadViolation;
+            if (!entry_lease.allowed) {
+                if (entry_lease.failure == .out_of_memory) return StartError.OutOfMemory;
+                // Admission closes when teardown starts or the instance is gone, which is distinct from a call on the wrong thread.
+                if (Host.instance_map.isTeardownPending(instance_id) or Host.instance_map.generationOf(instance_id) == null) return StartError.InstanceNotFound;
+                return StartError.EngineThreadViolation;
+            }
             defer engine.finishEvalEntry(instance_id, entry_lease);
             if (!state_mod.reserveStartForGeneration(instance_id, entry_lease.generation)) return StartError.AlreadyStarted;
             var reservation_active = true;

@@ -2193,7 +2193,9 @@ extern "C" HermesValue hermes_new_error(JsbayHermesContext *c, int kind, const c
 
 // ---- construct / has / delete / keys / instanceof / promise / external / weak ----
 
-static jsi::Value makeTypeError(jsi::Runtime &rt, const char *msg);
+static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg);
+static bool hermesToObjectTarget(JsbayHermesContextOpaque *c, HermesValue obj, jsi::Object *out);
+
 
 static HermesOpResult hopFail(JsbayHermesContextOpaque *c, jsi::Value &&exc) {
     HermesOpResult out{nullptr, nullptr};
@@ -2250,10 +2252,10 @@ extern "C" HermesOpResult hermes_get_property_result(JsbayHermesContext *c, Herm
     try {
         // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (GetV / ToObject).
         if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-            return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+            return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
         }
         if (!asVal(obj)->isObject() && !c->pristine_object) {
-            return hopFail(c, makeTypeError(*c->rt, "Object unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object unavailable"));
         }
         jsi::Object target = asVal(obj)->isObject()
             ? asVal(obj)->getObject(*c->rt)
@@ -2337,8 +2339,11 @@ extern "C" void hermes_promise_forget(JsbayHermesContext *c, HermesValue promise
     if (result) release(c, result);
 }
 
-static jsi::Value makeTypeError(jsi::Runtime &rt, const char *msg);
-// Build a TypeError from the constructor captured at context creation, so a script that replaces globalThis.TypeError or Error cannot run guest code or change the error object.
+// Thrown when the intrinsic TypeError cannot be constructed; bridge boundaries report it as an allocation failure.
+struct HermesTypeErrorUnavailable {};
+
+static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg);
+// Build a TypeError from the constructor captured at context creation, so a script that replaces globalThis.TypeError or Error cannot run guest code or change the error object. When that constructor is unavailable, throw instead of consulting replaceable globals.
 static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg) {
     if (c->pristine_type_error) {
         try {
@@ -2347,32 +2352,7 @@ static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *
         } catch (...) {
         }
     }
-    return makeTypeError(*c->rt, msg);
-}
-
-static jsi::Value makeTypeError(jsi::Runtime &rt, const char *msg) {
-    // Prefer a real TypeError even if the page replaced globalThis.TypeError.
-    try {
-        auto Error = rt.global().getPropertyAsFunction(rt, "Error");
-        auto err = Error.callAsConstructor(rt, msg ? msg : "TypeError");
-        if (err.isObject()) {
-            err.getObject(rt).setProperty(rt, "name", "TypeError");
-        }
-        // If page TypeError is still a proper function with [[Construct]] and prototype, prefer it only when its name stays TypeError after construct — otherwise keep the Error+name path.
-        try {
-            auto TE = rt.global().getPropertyAsFunction(rt, "TypeError");
-            auto te = TE.callAsConstructor(rt, msg ? msg : "TypeError");
-            if (te.isObject()) {
-                auto name = te.getObject(rt).getProperty(rt, "name");
-                if (name.isString() && name.getString(rt).utf8(rt) == "TypeError") {
-                    return te;
-                }
-            }
-        } catch (...) {}
-        return err;
-    } catch (...) {
-        return jsi::String::createFromUtf8(rt, msg ? msg : "TypeError");
-    }
+    throw HermesTypeErrorUnavailable{};
 }
 
 extern "C" HermesOpResult hermes_call_result(JsbayHermesContext *c, HermesValue fn, HermesValue this_val,
@@ -2382,10 +2362,10 @@ extern "C" HermesOpResult hermes_call_result(JsbayHermesContext *c, HermesValue 
     try {
         // hermes_undefined() is nullptr; TypeError (not OOM) for the undefined/null non-callable sentinel.
         if (!fn || asVal(fn)->isUndefined() || asVal(fn)->isNull()) {
-            return hopFail(c, makeTypeError(*c->rt, "not a function"));
+            return hopFail(c, makeContextTypeError(c, "not a function"));
         }
         if (!asVal(fn)->isObject() || !asVal(fn)->getObject(*c->rt).isFunction(*c->rt)) {
-            return hopFail(c, makeTypeError(*c->rt, "not a function"));
+            return hopFail(c, makeContextTypeError(c, "not a function"));
         }
         auto f = asVal(fn)->getObject(*c->rt).asFunction(*c->rt);
         std::vector<jsi::Value> argv;
@@ -2407,13 +2387,13 @@ extern "C" HermesOpResult hermes_call_result(JsbayHermesContext *c, HermesValue 
         }
     } catch (const std::exception &e) {
         try {
-            return hopFail(c, makeTypeError(*c->rt, e.what()));
+            return hopFail(c, makeContextTypeError(c, e.what()));
         } catch (...) {
             return out;
         }
     } catch (...) {
         try {
-            return hopFail(c, makeTypeError(*c->rt, "call failed"));
+            return hopFail(c, makeContextTypeError(c, "call failed"));
         } catch (...) {
             return out;
         }
@@ -2425,13 +2405,23 @@ extern "C" HermesOpResult hermes_set_property_result(JsbayHermesContext *c, Herm
     if (!c || !c->rt || !key) return out;
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (SetV / ToObject), not empty OpResult/OOM.
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+        try {
+            return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        } catch (...) {
+            return out;
+        }
     }
     try {
-        if (!asVal(obj)->isObject()) {
-            return hopFail(c, makeTypeError(*c->rt, "cannot set property of non-object"));
-        }
         jsi::Value v = val ? jsi::Value(*c->rt, *asVal(val)) : jsi::Value::undefined();
+        if (!asVal(obj)->isObject()) {
+            jsi::Object target(*c->rt);
+            if (!hermesToObjectTarget(c, obj, &target) || !c->pristine_reflect_set) {
+                return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+            }
+            jsi::Value ok = c->pristine_reflect_set->call(*c->rt, target, jsi::String::createFromUtf8(*c->rt, reinterpret_cast<const uint8_t *>(key), std::strlen(key)), v, *asVal(obj));
+            if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());
+            return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+        }
         asVal(obj)->getObject(*c->rt).setProperty(*c->rt, key, v);
         return hopOk(c, jsi::Value::undefined());
     } catch (const jsi::JSError &e) {
@@ -2447,11 +2437,15 @@ extern "C" HermesOpResult hermes_construct(JsbayHermesContext *c, HermesValue ct
     if (!c || !c->rt) return out;
     // hermes_undefined() is nullptr; TypeError (not OOM) for the undefined/null non-constructor sentinel.
     if (!ctor || asVal(ctor)->isUndefined() || asVal(ctor)->isNull()) {
-        return hopFail(c, makeTypeError(*c->rt, "value is not a constructor"));
+        try {
+            return hopFail(c, makeContextTypeError(c, "value is not a constructor"));
+        } catch (...) {
+            return out;
+        }
     }
     try {
         if (!hermesIsConstructor(*c->rt, *asVal(ctor))) {
-            return hopFail(c, makeTypeError(*c->rt, "value is not a constructor"));
+            return hopFail(c, makeContextTypeError(c, "value is not a constructor"));
         }
         auto f = asVal(ctor)->getObject(*c->rt).asFunction(*c->rt);
         std::vector<jsi::Value> argv;
@@ -2472,18 +2466,22 @@ extern "C" HermesBoolOpResult hermes_has_in(JsbayHermesContext *c, HermesValue o
     if (!c || !c->rt || !key) return hboolOk(false);
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError ('in' requires Object), not silent false.
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
+        try {
+            return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
+        } catch (...) {
+            return hboolOom();
+        }
     }
     try {
         if (!asVal(obj)->isObject()) {
-            return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
+            return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
         }
         bool found = asVal(obj)->getObject(*c->rt).hasProperty(*c->rt, key);
         return hboolOk(found);
     } catch (const jsi::JSError &e) {
         return hboolFail(c, jsi::Value(*c->rt, e.value()));
     } catch (...) {
-        return hboolOk(false);
+        return hboolOom();
     }
 }
 
@@ -2491,25 +2489,29 @@ extern "C" HermesBoolOpResult hermes_delete_property(JsbayHermesContext *c, Herm
     if (!c || !c->rt || !key) return hboolOk(false);
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (ToObject), not silent false.
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hboolFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+        try {
+            return hboolFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        } catch (...) {
+            return hboolOom();
+        }
     }
     try {
         if (!asVal(obj)->isObject() && !c->pristine_object) {
-            return hboolFail(c, makeTypeError(*c->rt, "Object unavailable"));
+            return hboolFail(c, makeContextTypeError(c, "Object unavailable"));
         }
         jsi::Object target = asVal(obj)->isObject()
             ? asVal(obj)->getObject(*c->rt)
             : c->pristine_object->call(*c->rt, *asVal(obj)).asObject(*c->rt);
         // Pristine Reflect.deleteProperty — non-strict boolean result; ignore page-replaced Reflect.
         if (!c->pristine_reflect_delete_property) {
-            return hboolFail(c, makeTypeError(*c->rt, "Reflect.deleteProperty unavailable"));
+            return hboolFail(c, makeContextTypeError(c, "Reflect.deleteProperty unavailable"));
         }
         jsi::Value ok = c->pristine_reflect_delete_property->call(*c->rt, target, key);
         return hboolOk(ok.isBool() && ok.getBool());
     } catch (const jsi::JSError &e) {
         return hboolFail(c, jsi::Value(*c->rt, e.value()));
     } catch (...) {
-        return hboolOk(false);
+        return hboolOom();
     }
 }
 
@@ -2518,19 +2520,23 @@ extern "C" HermesOpResult hermes_own_keys(JsbayHermesContext *c, HermesValue obj
     if (!c || !c->rt) return out;
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (ToObject).
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+        try {
+            return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        } catch (...) {
+            return out;
+        }
     }
     try {
         auto &rt = *c->rt;
         if (!asVal(obj)->isObject() && !c->pristine_object) {
-            return hopFail(c, makeTypeError(rt, "Object unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object unavailable"));
         }
         jsi::Object target = asVal(obj)->isObject()
             ? asVal(obj)->getObject(rt)
             : c->pristine_object->call(rt, *asVal(obj)).asObject(rt);
 
         if (!c->pristine_object_keys || !c->pristine_object_define_property) {
-            return hopFail(c, makeTypeError(rt, "Object.keys/defineProperty unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object.keys/defineProperty unavailable"));
         }
 
         // Enumerate without mutating Array.prototype — Proxy ownKeys traps must observe unmodified global state, and trap mutations must not be overwritten by restore. Rebuild via captured pristine defineProperty so page-replaced Object.defineProperty cannot punch holes in the result.
@@ -2541,7 +2547,7 @@ extern "C" HermesOpResult hermes_own_keys(JsbayHermesContext *c, HermesValue obj
 
         // Rebuild via CreateDataProperty so the returned array never runs Array.prototype setters. Null-prototype descriptors keep Object.prototype accessors from intercepting value/writable/enumerable/configurable.
         if (!c->pristine_object_create) {
-            return hopFail(c, makeTypeError(rt, "Object.create unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object.create unavailable"));
         }
         jsi::Array result = jsi::Array(rt, 0);
         for (size_t i = 0; i < n; i++) {
