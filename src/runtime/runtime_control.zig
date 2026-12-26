@@ -31,6 +31,7 @@ pub const ShutdownStatus = control_registry.ShutdownStatus;
 pub const InterruptState = control_registry.InterruptState;
 pub const init = control_registry.init;
 pub const initForInstance = control_registry.initForInstance;
+pub const lastInitOom = control_registry.lastInitOom;
 pub const deinit = control_registry.deinit;
 pub const deinitForInstance = control_registry.deinitForInstance;
 const hermesTriggerTimeout = control_registry.hermesTriggerTimeout;

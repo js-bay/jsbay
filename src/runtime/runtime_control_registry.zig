@@ -132,10 +132,18 @@ pub fn takeState(instance_id: i32) ?*InterruptState {
 
 // ---- Public API --------------------------------------------------------------
 
+/// True when the most recent init/initForInstance call on this thread failed due to allocation failure.
+pub threadlocal var last_init_oom: bool = false;
+
+pub fn lastInitOom() bool {
+    return last_init_oom;
+}
+
 /// Arm interrupt + time-limit support for the given instance. Must be called after `engine.create` and before any other runtime_control operation on this instance. Idempotent for the same instance generation and backend.
 ///
 /// Returns false if the instance does not exist.
 pub fn init(instance_id: i32) bool {
+    last_init_oom = false;
     const lease = instance_map.beginControlPlane(instance_id) orelse return false;
     defer lease.end();
     return initForInstance(instance_id, lease.inst);
@@ -161,6 +169,7 @@ pub fn initForInstanceWithHooks(
     installer: HandlerInstaller,
     failure_hook: ?RegistrationFailureHook,
 ) bool {
+    last_init_oom = false;
     const generation = inst.generation;
     const backend_tag = backend.backendToC(inst.backendTag());
 
@@ -194,7 +203,10 @@ pub fn initForInstanceWithHooks(
     }
     registry_mutex.unlock();
 
-    const state = allocator.create(InterruptState) catch return false;
+    const state = allocator.create(InterruptState) catch {
+        last_init_oom = true;
+        return false;
+    };
     state.* = .{
         .interrupt_requested = 0,
         .deadline_ms = 0,
@@ -247,6 +259,7 @@ pub fn initForInstanceWithHooks(
         }
     }
     registry.put(instance_id, state) catch {
+        last_init_oom = true;
         registry_mutex.unlock();
         allocator.destroy(state);
         return false;

@@ -90,22 +90,39 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
     fi
   done
   # MinGW ICU installs i18n and data as icuin and icudt. Zig links icui18n and icudata.
+  icu_major="$(sed -n 's/^#define U_ICU_VERSION_MAJOR_NUM[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' "$PREFIX/include/unicode/uvernum.h" 2>/dev/null | head -n 1)"
+  icu_major="${icu_major:-${VER%%.*}}"
   alias_icu_name() {
     local short="$1"
     local long="$2"
     local dir
+    local copied_lib=0
     for dir in "$PREFIX/lib" "$PREFIX/bin"; do
-      [[ -d "$dir" ]] || continue
-      if [[ -f "$dir/lib${short}.dll.a" && ! -f "$PREFIX/lib/lib${long}.a" ]]; then
+      if [[ -f "$dir/lib${short}.dll.a" ]]; then
         cp -f "$dir/lib${short}.dll.a" "$PREFIX/lib/lib${long}.a"
-      fi
-      if [[ -f "$dir/lib${short}.a" && ! -f "$PREFIX/lib/lib${long}.a" ]]; then
-        cp -f "$dir/lib${short}.a" "$PREFIX/lib/lib${long}.a"
+        copied_lib=1
+        break
       fi
     done
+    if [[ "$copied_lib" -eq 0 ]]; then
+      for dir in "$PREFIX/lib" "$PREFIX/bin"; do
+        if [[ -f "$dir/lib${short}.a" ]]; then
+          cp -f "$dir/lib${short}.a" "$PREFIX/lib/lib${long}.a"
+          break
+        fi
+      done
+    fi
     local dll
-    for dll in "$PREFIX/bin/${short}"*.dll "$PREFIX/lib/${short}"*.dll "$PREFIX/bin/lib${short}"*.dll "$PREFIX/lib/lib${short}"*.dll; do
-      [[ -e "$dll" ]] || continue
+    for dll in \
+      "$PREFIX/bin/${short}${icu_major}.dll" \
+      "$PREFIX/lib/${short}${icu_major}.dll" \
+      "$PREFIX/bin/lib${short}${icu_major}.dll" \
+      "$PREFIX/lib/lib${short}${icu_major}.dll" \
+      "$PREFIX/bin/${short}.dll" \
+      "$PREFIX/lib/${short}.dll" \
+      "$PREFIX/bin/lib${short}.dll" \
+      "$PREFIX/lib/lib${short}.dll"; do
+      [[ -f "$dll" ]] || continue
       cp -f "$dll" "$PREFIX/lib/${long}.dll"
       break
     done

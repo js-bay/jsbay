@@ -202,16 +202,22 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
         if (create_before_debugger_attach_hook_for_testing) |hook| hook(instance_id, create_hook_context_for_testing);
 
         var assigned_generation: u64 = 0;
+        var init_oom = false;
         if (!instance_map.insertWith(instance, struct {
             gen_out: *u64,
+            init_oom_out: *bool,
             pub fn call(self: @This(), registered: *instance_map.EngineInstance) bool {
-                if (!@import("runtime/runtime_control.zig").initForInstance(registered.instance_id, registered)) return false;
+                const rc = @import("runtime/runtime_control.zig");
+                if (!rc.initForInstance(registered.instance_id, registered)) {
+                    self.init_oom_out.* = rc.lastInitOom();
+                    return false;
+                }
                 if (create_after_insert_hook_for_testing) |hook| hook(registered.instance_id, create_after_insert_context_for_testing);
                 self.gen_out.* = registered.generation;
                 return true;
             }
-        }{ .gen_out = &assigned_generation })) {
-            if (instance_map.last_insert_failure == .out_of_memory) return error.OutOfMemory;
+        }{ .gen_out = &assigned_generation, .init_oom_out = &init_oom })) {
+            if (instance_map.last_insert_failure == .out_of_memory or init_oom) return error.OutOfMemory;
             return error.InstanceInsertFailed;
         }
         return assigned_generation;

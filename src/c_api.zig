@@ -186,8 +186,9 @@ pub export fn jsbay_engine_create(
         };
     };
     if (!runtime_control.init(id)) {
+        const oom = runtime_control.lastInitOom();
         engine.destroyGeneration(id, created_gen);
-        return API_INVALID_ARGUMENT;
+        return if (oom) API_OUT_OF_MEMORY else API_INVALID_ARGUMENT;
     }
     ensureValueRegistry();
     if (!api_value.noteCreatedForGeneration(id, created_gen)) {

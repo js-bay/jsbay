@@ -2712,21 +2712,25 @@ extern "C" EscargotOpResult escargot_construct(EscargotContext *c, EscargotValue
                                                const EscargotValue *args, size_t argc) {
     EscargotOpResult out{nullptr, nullptr};
     if (!c) return out;
-    std::vector<ValueRef *> argv(argc);
-    for (size_t i = 0; i < argc; i++) argv[i] = args[i] ? asVal(args[i]) : ValueRef::createUndefined();
-    struct Pack { ValueRef *fn; ValueRef **argv; size_t argc; } pack{asValOrUndefined(ctor), argv.data(), argc};
-    auto er = Evaluator::execute(c->ctx.get(),
-        [](ExecutionStateRef *state, Pack *p) -> ValueRef * {
-            if (!p->fn->isConstructible()) {
-                state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
-                    StringRef::createFromUTF8("value is not a constructor", 25)));
-                return ValueRef::createUndefined();
-            }
-            return p->fn->construct(state, p->argc, p->argv);
-        },
-        &pack);
-    if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
-    return opOk(c, er.result);
+    try {
+        std::vector<ValueRef *> argv(argc);
+        for (size_t i = 0; i < argc; i++) argv[i] = args[i] ? asVal(args[i]) : ValueRef::createUndefined();
+        struct Pack { ValueRef *fn; ValueRef **argv; size_t argc; } pack{asValOrUndefined(ctor), argv.data(), argc};
+        auto er = Evaluator::execute(c->ctx.get(),
+            [](ExecutionStateRef *state, Pack *p) -> ValueRef * {
+                if (!p->fn->isConstructible()) {
+                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+                        StringRef::createFromUTF8("value is not a constructor", 25)));
+                    return ValueRef::createUndefined();
+                }
+                return p->fn->construct(state, p->argc, p->argv);
+            },
+            &pack);
+        if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
+        return opOk(c, er.result);
+    } catch (...) {
+        return out;
+    }
 }
 
 extern "C" EscargotBoolOpResult escargot_has_in(EscargotContext *c, EscargotValue obj, const char *key) {

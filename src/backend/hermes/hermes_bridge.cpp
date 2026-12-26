@@ -134,6 +134,7 @@ struct JsbayHermesContextOpaque {
     uint64_t tracker_formatting_id = kTrackerFormattingIdle;
     bool tracker_formatting_handled = false;
     uint64_t rejection_registration_generation = 0;
+    uint64_t error_observer_registration_generation = 0;
     bool rejection_flush_in_progress = false;
     bool rejection_hook_installed = false;
     // Typed asynchronous-error observer. Receives borrowed promise/value handles built by the Zig trampoline.
@@ -634,6 +635,7 @@ extern "C" void hermes_context_free(JsbayHermesContext *ctx) {
     ctx->observer_reported.clear();
     ctx->observer_reported_order.clear();
     ++ctx->rejection_registration_generation;
+    ++ctx->error_observer_registration_generation;
     ctx->pending_rejections.clear();
     ctx->tracker_pending_unhandled.clear();
     ctx->tracker_pending_unhandled_ids.clear();
@@ -3996,10 +3998,13 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
     } guard(c->rejection_flush_in_progress);
 
     try {
-        const uint64_t generation = c->rejection_registration_generation;
+        const uint64_t tracker_generation = c->rejection_registration_generation;
+        const uint64_t observer_generation = c->error_observer_registration_generation;
         bool observer_interrupted = false;
         while (!c->tracker_pending_unhandled.empty()) {
-            if (generation != c->rejection_registration_generation || (!c->rejection_fn && !c->error_observer_fn)) break;
+            const bool observer_active = (observer_generation == c->error_observer_registration_generation && c->error_observer_fn != nullptr);
+            const bool tracker_active = (tracker_generation == c->rejection_registration_generation && c->rejection_fn != nullptr);
+            if (!observer_active && !tracker_active) break;
             if (shouldStopPendingJobDrain(c)) break;
 
             HermesPendingTrackerRejection item = std::move(c->tracker_pending_unhandled.front());
@@ -4010,7 +4015,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 continue;
             }
 
-            if (c->error_observer_fn && !shouldStopPendingJobDrain(c)) {
+            if (observer_active && !shouldStopPendingJobDrain(c)) {
                 try {
                     auto existing = c->observer_reported.find(item.id);
                     if (existing != c->observer_reported.end()) {
@@ -4046,8 +4051,9 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 if (shouldStopPendingJobDrain(c)) observer_interrupted = true;
             }
 
-            if (generation != c->rejection_registration_generation) {
-                break;
+            if (tracker_generation != c->rejection_registration_generation) {
+                if (observer_interrupted) break;
+                continue;
             }
 
             HermesRejectionTrackerFn callback = c->rejection_fn;
@@ -4071,9 +4077,10 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 c->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
                 c->tracker_formatting_handled = false;
 
-                if (generation != c->rejection_registration_generation ||
+                if (tracker_generation != c->rejection_registration_generation ||
                     c->rejection_fn != callback || c->rejection_ud != userdata) {
-                    break;
+                    if (observer_interrupted) break;
+                    continue;
                 }
 
                 constexpr char fallback_reason[] = "Promise rejected";
@@ -4086,7 +4093,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                         auto reason_val = std::move(reported->second.reason);
                         c->observer_reported_order.erase(reported->second.order_it);
                         c->observer_reported.erase(reported);
-                        if (c->error_observer_fn) {
+                        if (c->error_observer_fn && observer_generation == c->error_observer_registration_generation) {
                             hermes_notify_error_observer(c, 2, promise_val, reason_val);
                         }
                     }
@@ -4108,7 +4115,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
         }
 
         while (!c->tracker_pending_handled.empty()) {
-            if (generation != c->rejection_registration_generation || !c->rejection_fn) break;
+            if (tracker_generation != c->rejection_registration_generation || !c->rejection_fn) break;
             if (shouldStopPendingJobDrain(c)) break;
 
             auto item = std::move(c->tracker_pending_handled.back());
@@ -4185,7 +4192,7 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
         ctx->error_observer_ud = nullptr;
         ctx->observer_reported.clear();
         ctx->observer_reported_order.clear();
-        ++ctx->rejection_registration_generation;
+        ++ctx->error_observer_registration_generation;
         if (!ctx->rejection_fn) {
             ctx->tracker_pending_unhandled.clear();
             ctx->tracker_pending_unhandled_ids.clear();
@@ -4201,6 +4208,7 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
     ctx->error_observer_fn = fn;
     ctx->error_observer_ud = ud;
     ctx->error_observer_instance_id = instance_id;
+    ++ctx->error_observer_registration_generation;
     return true;
 }
 
@@ -4474,7 +4482,7 @@ extern "C" HermesOpResult hermes_set_index_result(JsbayHermesContext *c, HermesV
     }
 }
 
-// Copy the UTF-8 form of a string Value into dst. Returns 0 on success, 2 when dst is missing or too small (out_len still reports the length), -1 when v is not a string.
+// Copy the UTF-8 form of a string Value into dst. Returns 0 on success, 2 when dst is missing or too small (out_len still reports the length), 6 on allocation failure, -1 when v is not a string.
 extern "C" int hermes_string_copy_utf8_into(JsbayHermesContext *c, HermesValue v, uint8_t *dst, size_t capacity, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!c || !c->rt || !v) return -1;
@@ -4486,6 +4494,6 @@ extern "C" int hermes_string_copy_utf8_into(JsbayHermesContext *c, HermesValue v
         if (!s.empty()) std::memcpy(dst, s.data(), s.size());
         return 0;
     } catch (...) {
-        return -1;
+        return 6;
     }
 }
