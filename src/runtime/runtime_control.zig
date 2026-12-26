@@ -126,9 +126,9 @@ pub fn requestInterruptStatus(instance_id: i32) ControlRequestResult {
         break :blk false;
     } else true;
     // Escargot cannot abort a running script mid-way, but an armed request still stops pending job drains and asynchronous error delivery, so accept and latch the request while a typed observer is registered.
-    const escargot_latch = state.backend_tag == .escargot and @import("promise.zig").escargotHasErrorObserver(instance_id);
+    const escargot_latch = state.backend_tag == .escargot and state.error_observer_registered;
     // Hermes cannot abort a running script mid-way, but an armed request still stops pending job drains and asynchronous error delivery, so accept and latch the request there.
-    const hermes_latch = state.backend_tag == .hermes and !state.cooperative and @import("promise.zig").hermesHasErrorObserver(instance_id);
+    const hermes_latch = state.backend_tag == .hermes and !state.cooperative and state.error_observer_registered;
     if (!escargot_latch and !hermes_latch and !supportsMidScriptUserInterruptForState(state, polling_enabled)) {
         registry_mutex.unlock();
         return .unsupported;

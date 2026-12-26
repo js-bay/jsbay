@@ -70,6 +70,8 @@ pub const InterruptState = extern struct {
     /// Packed atomic summary of abort flags, deadlines, budget arming, phase, and handler status; kept strictly outside the backend trampoline prefix.
     fast_abort_bits: u32 = 0,
     op_flags_ptr: ?*std.atomic.Value(u32) = null,
+    /// True while a typed error observer is registered on this instance. Read under registry_mutex.
+    error_observer_registered: bool = false,
 };
 
 fn assertTrampolinePrefix(comptime Shadow: type) void {
@@ -482,4 +484,11 @@ pub fn supportsMidScriptUserInterruptForState(state: *const InterruptState, jsc_
 
 pub fn isHandlerReady(state: *const InterruptState) bool {
     return state.handler_status == .ready;
+}
+
+pub fn setErrorObserverRegistered(instance_id: i32, registered: bool) void {
+    registry_mutex.lock();
+    defer registry_mutex.unlock();
+    const state = registry.get(instance_id) orelse return;
+    state.error_observer_registered = registered;
 }

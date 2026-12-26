@@ -517,7 +517,8 @@ static JsvmValue take_exception_wrapped(JsvmContext *ctx) {
 
 /* ---- Runtime lifecycle ---- */
 
-JsvmRuntime *jsvm_runtime_new(uint64_t max_heap_bytes) {
+JsvmRuntime *jsvm_runtime_new(uint64_t max_heap_bytes, int *out_init_failed) {
+    if (out_init_failed) *out_init_failed = 0;
     ensure_jsvm_init();
     JsvmRuntime *rt = (JsvmRuntime *)calloc(1, sizeof(JsvmRuntime));
     if (!rt) return NULL;
@@ -529,6 +530,7 @@ JsvmRuntime *jsvm_runtime_new(uint64_t max_heap_bytes) {
         opts.maxOldGenerationSize = (size_t)max_heap_bytes;
     }
     if (OH_JSVM_CreateVM(&opts, &rt->vm) != JSVM_OK || !rt->vm) {
+        if (out_init_failed) *out_init_failed = 1;
         free(rt);
         return NULL;
     }

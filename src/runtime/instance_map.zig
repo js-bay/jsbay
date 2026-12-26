@@ -516,13 +516,13 @@ pub fn instanceIdFromCtx(ctx: ActiveEngine.Context) i32 {
     return ActiveEngine.instanceIdFromCtx(ctx);
 }
 
-
 pub fn setErrorObserverSlot(instance_id: i32, observer: ?*const anyopaque, userdata: ?*anyopaque) bool {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return false;
     inst.error_observer = observer;
     inst.error_observer_userdata = userdata;
+    @import("runtime_control_registry.zig").setErrorObserverRegistered(instance_id, observer != null);
     return true;
 }
 

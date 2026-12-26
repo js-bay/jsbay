@@ -137,6 +137,9 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
             if (comptime backend.isV8Backend(backend.active_backend)) {
                 if (@import("backend/v8/lifecycle.zig").runtimeInitConfigFailed()) return error.RuntimeInitFailed;
             }
+            if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                if (@import("backend/jsvm/lifecycle.zig").runtimeInitFailed()) return error.RuntimeInitFailed;
+            }
             return error.OutOfMemory;
         }
         const runtime = runtime_opt.?;
