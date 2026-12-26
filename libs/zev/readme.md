@@ -61,11 +61,11 @@ pub fn main() !void {
     defer loop.destroy();
 
     var timer: zev.Timer = .{};
-    timer.init(loop, loop, onTimer);
+    timer.open(loop, loop, onTimer);
     defer timer.close();
 
     try timer.startAfter(25);
-    loop.run(.{});
+    try loop.run(.{});
 }
 
 fn onTimer(ctx: ?*anyopaque, _: *zev.Timer) void {

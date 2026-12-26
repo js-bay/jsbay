@@ -43,6 +43,12 @@ do
     patch -d "$SRC" -p1 --forward --batch -f -i "$patch_file" < /dev/null
   elif patch -d "$SRC" -p1 --reverse --batch --dry-run -i "$patch_file" < /dev/null >/dev/null 2>&1; then
     echo "Escargot patch $(basename "$patch_file") already applied"
+  elif [[ "$(basename "$patch_file")" == escargot-debugger.patch || "$(basename "$patch_file")" == escargot-shared-gc.patch ]] && [[ -f "$ROOT/vendor/escargot-from-main.patch" ]] && patch -d "$SRC" -p1 --forward --batch --dry-run -i "$ROOT/vendor/escargot-from-main.patch" < /dev/null >/dev/null 2>&1; then
+    patch -d "$SRC" -p1 --forward --batch -i "$ROOT/vendor/escargot-from-main.patch" < /dev/null
+    echo "Escargot patch migrated from the previous patched checkout"
+  elif [[ "$(basename "$patch_file")" == escargot-shared-gc.patch ]] && [[ -f "$ROOT/vendor/escargot-from-previous.patch" ]] && patch -d "$SRC" -p1 --forward --batch --dry-run -i "$ROOT/vendor/escargot-from-previous.patch" < /dev/null >/dev/null 2>&1; then
+    patch -d "$SRC" -p1 --forward --batch -i "$ROOT/vendor/escargot-from-previous.patch" < /dev/null
+    echo "Escargot patch migrated from the previous patched checkout"
   else
     echo "ERROR: Escargot patch $(basename "$patch_file") does not apply" >&2
     exit 1

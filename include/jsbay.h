@@ -253,6 +253,7 @@ typedef enum {
     JSBAY_SUBMISSION_CANCELLED = 2,
 } jsbay_submission_status_t;
 typedef void (*jsbay_submission_callback_t)(jsbay_engine_t engine, jsbay_submission_status_t status, const uint8_t *error_data, size_t error_len, void *user_data);
+/* An accepted submission invokes a non-NULL callback exactly once. Executed scripts complete on the engine owner thread after their microtask checkpoint. Queued work cancelled during teardown reports CANCELLED and completes on the teardown thread, which may be a non-owner destroy caller, so callback code must be safe there. Keep user_data valid until completion. error_data is borrowed and valid only until the callback returns. */
 /* Thread-safe script submission. source and filename are copied before this returns. An accepted submission invokes a non-NULL callback exactly once. */
 jsbay_status_t jsbay_engine_post_script(jsbay_engine_t engine, jsbay_utf8_t source, jsbay_utf8_t filename, jsbay_submission_callback_t callback, void *user_data);
 /* A fence has no JS body and completes after preceding work reaches the queue position. seal_shutdown seals only after the fence was admitted. */

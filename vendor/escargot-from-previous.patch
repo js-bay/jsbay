@@ -1,0 +1,58 @@
+--- a/src/runtime/ThreadLocal.cpp	2026-12-27 02:37:40.642468050 +0800
++++ b/src/runtime/ThreadLocal.cpp	2026-12-27 02:37:44.574456214 +0800
+@@ -301,7 +301,7 @@
+ 
+ bool GCEventListenerSet::addEventListener(EventSlot slot, OnEventListener listener, void* data)
+ {
+-    std::lock_guard<std::mutex> lock(m_eventMutex);
++    std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
+     const size_t current = m_activeEventBuffer[slot];
+     const size_t next = 1 - current;
+     const auto& src = m_eventBuffers[slot][current];
+@@ -324,7 +324,7 @@
+ 
+ bool GCEventListenerSet::removeEventListener(EventSlot slot, OnEventListener listener, void* data)
+ {
+-    std::lock_guard<std::mutex> lock(m_eventMutex);
++    std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
+     const size_t current = m_activeEventBuffer[slot];
+     const size_t next = 1 - current;
+     const auto& src = m_eventBuffers[slot][current];
+@@ -511,7 +511,7 @@
+     }
+     case GC_EVENT_RECLAIM_START: {
+         // World is running (GC lock held): serialize against cross-thread ~VMInstance().
+-        std::lock_guard<std::mutex> lock(list.eventMutex());
++        std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
+         const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
+         for (const auto& entry : listeners) {
+             entry.first(entry.second);
+@@ -521,7 +521,7 @@
+     case GC_EVENT_RECLAIM_END: {
+         // World is running (GC lock held): serialize against cross-thread ~VMInstance().
+         {
+-            std::lock_guard<std::mutex> lock(list.eventMutex());
++            std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
+             const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
+             for (const auto& entry : listeners) {
+                 entry.first(entry.second);
+--- a/src/runtime/ThreadLocal.h	2026-12-27 02:37:40.642468050 +0800
++++ b/src/runtime/ThreadLocal.h	2026-12-27 02:37:44.574456214 +0800
+@@ -94,7 +94,7 @@
+     {
+         return m_publishedEvents[slot].load(std::memory_order_acquire);
+     }
+-    std::mutex& eventMutex()
++    std::recursive_mutex& eventMutex()
+     {
+         return m_eventMutex;
+     }
+@@ -160,7 +160,7 @@
+     Optional<MarkStackEmptyListenerVector*> m_markStackEmptyListeners;
+     bool m_isFullGC;
+ #if defined(GC_THREADS)
+-    std::mutex m_eventMutex;
++    std::recursive_mutex m_eventMutex;
+     EventListenerVector m_eventBuffers[4][2];
+     size_t m_activeEventBuffer[4];
+     std::atomic<const EventListenerVector*> m_publishedEvents[4];
