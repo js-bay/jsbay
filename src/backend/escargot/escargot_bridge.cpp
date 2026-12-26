@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <deque>
 #include <vector>
 
 using namespace Escargot;
@@ -152,7 +153,9 @@ struct EscargotContextOpaque {
         ValueRef *reason = nullptr;
     };
     std::mutex rejection_mu;
-    std::vector<PendingRejection> pending_rejections;
+    static constexpr size_t kMaxPendingRejections = 1024;
+    static constexpr size_t kMaxObserverReportedRejections = 1024;
+    std::deque<PendingRejection> pending_rejections;
     using RejectionTrackerFn = void (*)(int32_t, bool, const char *, size_t, void *);
     RejectionTrackerFn rejection_fn = nullptr;
     void *rejection_userdata = nullptr;
@@ -164,8 +167,8 @@ struct EscargotContextOpaque {
     ErrorObserverFn error_observer_fn = nullptr;
     void *error_observer_ud = nullptr;
     int32_t error_observer_instance_id = 0;
-    // Rejections already reported to the observer as unhandled, kept so a later handler reports late handling.
-    std::vector<PendingRejection> observer_reported;
+    // Rejections already reported to the observer as unhandled, bounded FIFO so a later handler reports late handling without unbounded root retention.
+    std::deque<PendingRejection> observer_reported;
     // Pristine JSON.parse / JSON.stringify (C ABI must ignore script-replaced globalThis.JSON).
     PersistentRefHolder<ValueRef> pristine_json_parse;
     PersistentRefHolder<ValueRef> pristine_json_stringify;
@@ -553,6 +556,12 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
     if (event == VMInstanceRef::PromiseRejectWithNoHandler) {
         ValueRef *p = static_cast<ValueRef *>(promise);
         ValueRef *r = value ? value : ValueRef::createUndefined();
+        while (c->pending_rejections.size() >= EscargotContextOpaque::kMaxPendingRejections) {
+            auto evicted = c->pending_rejections.front();
+            c->pending_rejections.pop_front();
+            release(c, evicted.promise);
+            release(c, evicted.reason);
+        }
         retain(c, p);
         retain(c, r);
         c->pending_rejections.push_back({p, r});
@@ -641,12 +650,18 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
             std::lock_guard<std::mutex> lock(c->rejection_mu);
             if (c->pending_rejections.empty()) break;
             item = c->pending_rejections.front();
-            c->pending_rejections.erase(c->pending_rejections.begin());
+            c->pending_rejections.pop_front();
         }
         bool stopped = false;
         if (c->error_observer_fn) {
             {
                 std::lock_guard<std::mutex> lock(c->rejection_mu);
+                while (c->observer_reported.size() >= EscargotContextOpaque::kMaxObserverReportedRejections) {
+                    auto evicted = c->observer_reported.front();
+                    c->observer_reported.pop_front();
+                    release(c, evicted.promise);
+                    release(c, evicted.reason);
+                }
                 c->observer_reported.push_back({static_cast<ValueRef *>(retain(c, item.promise)),
                                                static_cast<ValueRef *>(retain(c, item.reason))});
             }

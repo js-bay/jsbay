@@ -63,7 +63,7 @@ pub const KeyPin = struct {
 
     pub inline fn unpin(self: KeyPin, ctx: ActiveEngine.Context) void {
         if (Dir.Shard.unpinShouldReclaim(self.inner)) |item| {
-            freeBackendKey(ctx, item.value);
+            freeBackendKey(self.inner.shard.allocator, ctx, item.value);
             self.inner.shard.finishReclaim(self.inner.page_id, self.inner.offset);
         }
     }
@@ -87,7 +87,7 @@ fn isAsciiSlice(bytes: []const u8) bool {
     return true;
 }
 
-fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
+fn allocBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         const c = m.c_api;
@@ -136,7 +136,7 @@ fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
     if (comptime backend.active_backend == .escargot) {
         // Escargot atoms are not exposed through the bridge, so a key keeps an owned copy of its UTF-8 bytes and length.
         const len_u32 = std.math.cast(u32, name.len) orelse return null;
-        const stored = std.heap.smp_allocator.alloc(u8, name.len + 1) catch return null;
+        const stored = allocator.alloc(u8, name.len + 1) catch return null;
         if (name.len > 0) @memcpy(stored[0..name.len], name);
         stored[name.len] = 0;
         return .{ .atom = len_u32, .ptr = stored.ptr };
@@ -155,7 +155,7 @@ fn allocBackendKey(ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
     unreachable;
 }
 
-fn freeBackendKey(ctx: ActiveEngine.Context, bk: BackendKey) void {
+fn freeBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, bk: BackendKey) void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         if (bk.atom != 0) backend.ActiveEngineModule.qjs.JS_FreeAtom(ctx, @intCast(bk.atom));
         return;
@@ -178,8 +178,9 @@ fn freeBackendKey(ctx: ActiveEngine.Context, bk: BackendKey) void {
     if (comptime backend.active_backend == .escargot) {
         if (bk.ptr) |p| {
             const stored: [*]u8 = @ptrCast(p);
-            std.heap.smp_allocator.free(stored[0 .. bk.atom + 1]);
+            allocator.free(stored[0 .. bk.atom + 1]);
         }
+        return;
     }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
         @import("../backend/hermes/c_api.zig").hermes_atom_free(bk.ptr);
@@ -222,9 +223,9 @@ pub fn createKey(table: *KeyTable, ctx: ActiveEngine.Context, name: []const u8) 
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend) and !backend.isJscApiBackend(backend.active_backend) and !backend.isV8Backend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend) and backend.active_backend != .escargot and !backend.isHermesBackend(backend.active_backend)) {
         return error.Unsupported;
     }
-    const bk = allocBackendKey(ctx, name) orelse return error.OutOfMemory;
+    const bk = allocBackendKey(table.allocator, ctx, name) orelse return error.OutOfMemory;
     const ref = table.allocLive(bk, false) catch {
-        freeBackendKey(ctx, bk);
+        freeBackendKey(table.allocator, ctx, bk);
         return error.OutOfMemory;
     };
     return Codec.encode(ref);
@@ -262,15 +263,27 @@ pub fn releaseInTable(table: *KeyTable, ctx: ActiveEngine.Context, key: u64) boo
         .not_found => false,
         .deferred => true,
         .reclaim => |item| blk: {
-            freeBackendKey(ctx, item.value);
+            freeBackendKey(table.allocator, ctx, item.value);
             table.finishReclaim(d.page_id, d.offset);
             break :blk true;
         },
     };
 }
 
-fn destroyKeyPayload(ctx_opt: ?ActiveEngine.Context, bk: BackendKey, _: bool) void {
-    if (ctx_opt) |ctx| freeBackendKey(ctx, bk);
+const DestroyKeyContext = struct {
+    allocator: std.mem.Allocator,
+    ctx: ?ActiveEngine.Context,
+};
+
+fn destroyKeyPayload(dctx: DestroyKeyContext, bk: BackendKey, _: bool) void {
+    if (comptime backend.active_backend == .escargot) {
+        if (bk.ptr) |p| {
+            const stored: [*]u8 = @ptrCast(p);
+            dctx.allocator.free(stored[0 .. bk.atom + 1]);
+        }
+        return;
+    }
+    if (dctx.ctx) |ctx| freeBackendKey(dctx.allocator, ctx, bk);
 }
 
 /// Release all interned property keys for an instance before freeContext / freeRuntime runs. Never allocates heap memory.
@@ -279,6 +292,10 @@ pub fn dropInstance(instance_id: i32) void {
     const table = tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire)) orelse return;
     @atomicStore(?*anyopaque, &inst.property_keys, null, .release);
     const ptrs = instance_map.getPtrs(instance_id);
+    const dctx: DestroyKeyContext = .{
+        .allocator = table.allocator,
+        .ctx = if (ptrs) |p| p.ctx else null,
+    };
     const detached = Dir.detachShard(instance_id, table);
-    Dir.retireDetachedShard(detached, table.route_id, if (ptrs) |p| p.ctx else null, destroyKeyPayload);
+    Dir.retireDetachedShard(detached, table.route_id, dctx, destroyKeyPayload);
 }

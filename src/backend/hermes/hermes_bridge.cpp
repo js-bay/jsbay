@@ -136,7 +136,10 @@ struct JsbayHermesContextOpaque {
     HermesErrorObserverFn error_observer_fn = nullptr;
     void *error_observer_ud = nullptr;
     int32_t error_observer_instance_id = 0;
+    static constexpr size_t kMaxPendingRejections = 1024;
+    static constexpr size_t kMaxObserverReportedRejections = 1024;
     std::unordered_map<uint64_t, std::pair<jsi::Value, jsi::Value>> observer_reported;
+    std::deque<uint64_t> observer_reported_order;
     int32_t rejection_timer_next = 1;
     std::unordered_map<int32_t, std::shared_ptr<bool>> rejection_timer_cancelled;
     // Host macrotask pump for sync TLA waits (registered from Zig).
@@ -617,6 +620,7 @@ extern "C" void hermes_context_free(JsbayHermesContext *ctx) {
     ctx->error_observer_fn = nullptr;
     ctx->error_observer_ud = nullptr;
     ctx->observer_reported.clear();
+    ctx->observer_reported_order.clear();
     ++ctx->rejection_registration_generation;
     ctx->pending_rejections.clear();
     ctx->tracker_pending_unhandled.clear();
@@ -3952,7 +3956,22 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
             std::string reason_str = reason_formatted ? std::move(reason) : std::string(fallback_reason, sizeof(fallback_reason) - 1);
 
             if (c->error_observer_fn && !reentrant_handled && !shouldStopPendingJobDrain(c)) {
-                try { c->observer_reported[item.id] = {jsi::Value(*c->rt, item.promise), jsi::Value(*c->rt, item.reason)}; } catch (...) {}
+                try {
+                    const bool is_new = c->observer_reported.find(item.id) == c->observer_reported.end();
+                    if (is_new) {
+                        while (c->observer_reported.size() >= JsbayHermesContextOpaque::kMaxObserverReportedRejections &&
+                               !c->observer_reported_order.empty()) {
+                            const uint64_t evict_id = c->observer_reported_order.front();
+                            c->observer_reported_order.pop_front();
+                            c->observer_reported.erase(evict_id);
+                        }
+                        if (c->observer_reported.size() >= JsbayHermesContextOpaque::kMaxObserverReportedRejections) {
+                            c->observer_reported.erase(c->observer_reported.begin());
+                        }
+                    }
+                    c->observer_reported[item.id] = {jsi::Value(*c->rt, item.promise), jsi::Value(*c->rt, item.reason)};
+                    if (is_new) c->observer_reported_order.push_back(item.id);
+                } catch (...) {}
                 hermes_notify_error_observer(c, 1, item.promise, item.reason);
                 // An interrupt requested by the observer stops the batch; later candidates stay queued for the next checkpoint.
                 if (shouldStopPendingJobDrain(c)) observer_interrupted = true;
@@ -4056,6 +4075,7 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
         ctx->error_observer_fn = nullptr;
         ctx->error_observer_ud = nullptr;
         ctx->observer_reported.clear();
+        ctx->observer_reported_order.clear();
         ++ctx->rejection_registration_generation;
         if (!ctx->rejection_fn) {
             ctx->tracker_pending_unhandled.clear();
@@ -4067,6 +4087,8 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
         return true;
     }
     if (!ctx->rejection_hook_installed && !hermes_install_rejection_hook(ctx)) return false;
+    ctx->observer_reported.clear();
+    ctx->observer_reported_order.clear();
     ctx->error_observer_fn = fn;
     ctx->error_observer_ud = ud;
     ctx->error_observer_instance_id = instance_id;
@@ -4142,6 +4164,11 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                     uint64_t id = 0;
                     if (!hermes_rejection_id(args, count, &id) || (!ctx->rejection_fn && !ctx->error_observer_fn)) return jsi::Value(false);
                     if (ctx->tracker_pending_unhandled_ids.find(id) == ctx->tracker_pending_unhandled_ids.end()) {
+                        while (ctx->tracker_pending_unhandled.size() >= JsbayHermesContextOpaque::kMaxPendingRejections) {
+                            const uint64_t evict_id = ctx->tracker_pending_unhandled.front().id;
+                            ctx->tracker_pending_unhandled.pop_front();
+                            ctx->tracker_pending_unhandled_ids.erase(evict_id);
+                        }
                         ctx->tracker_pending_unhandled_ids.insert(id);
                         inserted = true;
                         inserted_id = id;
