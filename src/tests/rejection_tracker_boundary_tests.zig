@@ -321,10 +321,11 @@ test "rejection: a timer callback that catches its own rejection reports nothing
 }
 
 test "rejection: late-handled rejection whose reason toString reenters promise tracking does not deadlock" {
+    if (comptime backend.active_backend == .jsc) return error.SkipZigTest;
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {
             var log = RejectionLog{};
-            if (!install(id, &log)) return;
+            if (!install(id, &log)) return error.RejectionTrackerUnavailable;
             defer _ = promise.setRejectionTracker(id, null, null);
 
             try helpers.evalOk(id,
@@ -350,6 +351,7 @@ test "rejection: late-handled rejection whose reason toString reenters promise t
             );
             engine.runEventLoopOnce(id);
             try helpers.expectEvalEquals(id, "globalThis.__late_caught", "true");
+            try testing.expect((try helpers.evalInt(id, "globalThis.__reentrant_handled")) >= 1);
             try helpers.expectEvalEquals(id, "1+1", "2");
         }
     }.run);

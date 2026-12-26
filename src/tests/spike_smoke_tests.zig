@@ -55,7 +55,9 @@ test "spike smoke: repeated engine lifetimes on one worker" {
             for (0..30) |_| {
                 var handle: u64 = 0;
                 if (c_api.jsbay_engine_create(null, &handle) != 0) return;
-                _ = c_api.jsbay_engine_destroy(handle);
+                if (c_api.jsbay_engine_destroy(handle) != 0) return;
+                var destroyed = false;
+                if (c_api.jsbay_engine_is_destroyed(handle, &destroyed) != 0 or !destroyed) return;
                 completed.* += 1;
             }
         }
