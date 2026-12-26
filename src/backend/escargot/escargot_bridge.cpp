@@ -664,7 +664,13 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
         while (c->pending_rejections.size() >= EscargotContextOpaque::kMaxPendingRejections) {
             auto evicted = c->pending_rejections.front();
             sweepEscargotDeadWeakLocked(c);
-            if (evicted.promise_weak) c->pending_evicted_unreported.push_back(evicted.promise_weak);
+            if (evicted.promise_weak) {
+                try {
+                    c->pending_evicted_unreported.push_back(evicted.promise_weak);
+                } catch (...) {
+                    return;
+                }
+            }
             c->pending_rejections.pop_front();
             release(c, evicted.promise);
             release(c, evicted.reason);
@@ -1848,6 +1854,10 @@ static void drainPendingJobsChecked(EscargotContextOpaque *c) {
 extern "C" void escargot_process_pending_jobs(EscargotContext *c) {
     if (!c) return;
     drainPendingJobsChecked(c);
+    {
+        std::lock_guard<std::mutex> lock(c->rejection_mu);
+        sweepEscargotDeadWeakLocked(c);
+    }
     flushPendingRejections(c);
 }
 

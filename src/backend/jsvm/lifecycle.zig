@@ -27,12 +27,17 @@ pub fn newRuntimeWithMaxHeap(max_heap_bytes: usize) Runtime {
 
 pub fn setMaxStackSize(_: Runtime, _: usize) void {}
 
+threadlocal var context_new_failed_oom: bool = false;
+
 pub fn newContext(rt: Runtime) Context {
-    return c_api.jsvm_context_new(rt);
+    var oom: c_int = 0;
+    const ctx = c_api.jsvm_context_new(rt, &oom);
+    context_new_failed_oom = oom != 0;
+    return ctx;
 }
 
 pub fn contextNewFailedOom() bool {
-    return c_api.jsvm_context_new_failed_oom() != 0;
+    return context_new_failed_oom;
 }
 
 pub fn freeContext(ctx: Context) void {

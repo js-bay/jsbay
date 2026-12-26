@@ -272,21 +272,14 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             const c = @import("../backend/escargot/c_api.zig");
             if (observer) |func| {
-                {
-                    escargot_observer_mu.lock();
-                    defer escargot_observer_mu.unlock();
-                    escargotRemoveObserverLocked(instance_id);
-                    if (escargot_observer_count == max_escargot_observers) return .out_of_memory;
-                    escargot_observers[escargot_observer_count] = .{ .instance_id = instance_id, .observer = func, .userdata = userdata };
-                    escargot_observer_count += 1;
-                }
+                if (!instance_map.setErrorObserverSlot(instance_id, @ptrCast(func), userdata)) return .unsupported;
                 if (!c.escargot_set_error_observer(ctx, instance_id, &escargotObserverTrampoline, null)) {
-                    escargotRemoveObserver(instance_id);
+                    _ = instance_map.setErrorObserverSlot(instance_id, null, null);
                     return .out_of_memory;
                 }
             } else {
                 _ = c.escargot_set_error_observer(ctx, instance_id, null, null);
-                escargotRemoveObserver(instance_id);
+                _ = instance_map.setErrorObserverSlot(instance_id, null, null);
             }
             return .applied;
         },
@@ -294,21 +287,14 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             const c = @import("../backend/hermes/c_api.zig");
             if (observer) |func| {
-                {
-                    hermes_observer_mu.lock();
-                    defer hermes_observer_mu.unlock();
-                    hermesRemoveObserverLocked(instance_id);
-                    if (hermes_observer_count == max_hermes_observers) return .out_of_memory;
-                    hermes_observers[hermes_observer_count] = .{ .instance_id = instance_id, .observer = func, .userdata = userdata };
-                    hermes_observer_count += 1;
-                }
+                if (!instance_map.setErrorObserverSlot(instance_id, @ptrCast(func), userdata)) return .unsupported;
                 if (!c.hermes_set_error_observer(ctx, instance_id, &hermesObserverTrampoline, null)) {
-                    hermesRemoveObserver(instance_id);
+                    _ = instance_map.setErrorObserverSlot(instance_id, null, null);
                     return .out_of_memory;
                 }
             } else {
                 _ = c.hermes_set_error_observer(ctx, instance_id, null, null);
-                hermesRemoveObserver(instance_id);
+                _ = instance_map.setErrorObserverSlot(instance_id, null, null);
             }
             return .applied;
         },
@@ -316,23 +302,17 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
     }
 }
 
-// Escargot typed observers are kept per instance; the bridge calls back with borrowed Escargot values and the instance id.
-const EscargotObserverEntry = struct { instance_id: i32, observer: ErrorObserver, userdata: ?*anyopaque };
-const max_escargot_observers = 256;
-var escargot_observer_mu: sync.Mutex = .{};
-var escargot_observers: [max_escargot_observers]EscargotObserverEntry = undefined;
-var escargot_observer_count: usize = 0;
+// Escargot typed observers are kept on the engine instance; the bridge calls back with borrowed Escargot values and the instance id.
+const ObserverSlot = struct { observer: ErrorObserver, userdata: ?*anyopaque };
+
+fn observerSlot(instance_id: i32) ?ObserverSlot {
+    const slot = instance_map.getErrorObserverSlot(instance_id) orelse return null;
+    const observer: ErrorObserver = @ptrCast(@alignCast(slot.observer orelse return null));
+    return .{ .observer = observer, .userdata = slot.userdata };
+}
 
 fn escargotObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.ActiveEngine.Value, value_val: backend.ActiveEngine.Value, _: ?*anyopaque) callconv(.c) void {
-    const entry: EscargotObserverEntry = blk: {
-        escargot_observer_mu.lock();
-        defer escargot_observer_mu.unlock();
-        var found: ?EscargotObserverEntry = null;
-        for (escargot_observers[0..escargot_observer_count]) |item| {
-            if (item.instance_id == instance_id) found = item;
-        }
-        break :blk found orelse return;
-    };
+    const entry = observerSlot(instance_id) orelse return;
     const api_value = @import("../abi/api_value.zig");
     const types = @import("../types.zig");
     const promise_handle: u64 = if (kind == 0 or promise_val == null) 0 else api_value.putBorrowed(instance_id, promise_val) orelse return;
@@ -352,32 +332,11 @@ fn escargotObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.
 
 pub fn dropEscargotErrorObserver(instance_id: i32) void {
     if (comptime backend.active_backend != .escargot) return;
-    escargotRemoveObserver(instance_id);
-}
-
-fn escargotRemoveObserverLocked(instance_id: i32) void {
-    var i: usize = 0;
-    while (i < escargot_observer_count) {
-        if (escargot_observers[i].instance_id == instance_id) {
-            escargot_observer_count -= 1;
-            escargot_observers[i] = escargot_observers[escargot_observer_count];
-        } else i += 1;
-    }
-}
-
-fn escargotRemoveObserver(instance_id: i32) void {
-    escargot_observer_mu.lock();
-    defer escargot_observer_mu.unlock();
-    escargotRemoveObserverLocked(instance_id);
+    _ = instance_map.setErrorObserverSlot(instance_id, null, null);
 }
 
 pub fn escargotHasErrorObserver(instance_id: i32) bool {
-    escargot_observer_mu.lock();
-    defer escargot_observer_mu.unlock();
-    for (escargot_observers[0..escargot_observer_count]) |entry| {
-        if (entry.instance_id == instance_id) return true;
-    }
-    return false;
+    return observerSlot(instance_id) != null;
 }
 
 // ----------------------------------------------------------------------
@@ -759,23 +718,9 @@ fn v8PromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     return c.v8_promise_result(ctx, value);
 }
 
-// Hermes typed observers are kept per instance; the bridge calls back with borrowed Hermes values and the instance id.
-const HermesObserverEntry = struct { instance_id: i32, observer: ErrorObserver, userdata: ?*anyopaque };
-const max_hermes_observers = 256;
-var hermes_observer_mu: sync.Mutex = .{};
-var hermes_observers: [max_hermes_observers]HermesObserverEntry = undefined;
-var hermes_observer_count: usize = 0;
-
+// Hermes typed observers are kept on the engine instance; the bridge calls back with borrowed Hermes values and the instance id.
 fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.ActiveEngine.Value, value_val: backend.ActiveEngine.Value, _: ?*anyopaque) callconv(.c) void {
-    const entry: HermesObserverEntry = blk: {
-        hermes_observer_mu.lock();
-        defer hermes_observer_mu.unlock();
-        var found: ?HermesObserverEntry = null;
-        for (hermes_observers[0..hermes_observer_count]) |item| {
-            if (item.instance_id == instance_id) found = item;
-        }
-        break :blk found orelse return;
-    };
+    const entry = observerSlot(instance_id) orelse return;
     const api_value = @import("../abi/api_value.zig");
     const types = @import("../types.zig");
     const promise_handle: u64 = if (kind == 0 or promise_val == null) 0 else api_value.putBorrowed(instance_id, promise_val) orelse return;
@@ -792,33 +737,12 @@ fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.Ac
     entry.observer(&event, entry.userdata);
 }
 
-/// Drop a destroyed Hermes instance's typed observer entry so the fixed table does not fill with entries of dead instances.
+/// Drop a destroyed Hermes instance's typed observer entry.
 pub fn dropHermesErrorObserver(instance_id: i32) void {
     if (comptime !backend.isHermesBackend(backend.active_backend)) return;
-    hermesRemoveObserver(instance_id);
-}
-
-fn hermesRemoveObserverLocked(instance_id: i32) void {
-    var i: usize = 0;
-    while (i < hermes_observer_count) {
-        if (hermes_observers[i].instance_id == instance_id) {
-            hermes_observer_count -= 1;
-            hermes_observers[i] = hermes_observers[hermes_observer_count];
-        } else i += 1;
-    }
-}
-
-fn hermesRemoveObserver(instance_id: i32) void {
-    hermes_observer_mu.lock();
-    defer hermes_observer_mu.unlock();
-    hermesRemoveObserverLocked(instance_id);
+    _ = instance_map.setErrorObserverSlot(instance_id, null, null);
 }
 
 pub fn hermesHasErrorObserver(instance_id: i32) bool {
-    hermes_observer_mu.lock();
-    defer hermes_observer_mu.unlock();
-    for (hermes_observers[0..hermes_observer_count]) |entry| {
-        if (entry.instance_id == instance_id) return true;
-    }
-    return false;
+    return observerSlot(instance_id) != null;
 }

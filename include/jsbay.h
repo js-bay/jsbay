@@ -470,6 +470,7 @@ jsbay_status_t jsbay_engine_suspend(jsbay_engine_t engine);
 /* Thread-safe resume after suspend. Does not recreate the engine; re-schedules attached work so overdue timers catch up on real monotonic time. */
 jsbay_status_t jsbay_engine_resume(jsbay_engine_t engine);
 jsbay_status_t jsbay_engine_is_suspended(jsbay_engine_t engine, bool *out_suspended);
+/* out_port may be NULL when the caller does not need the bound port. */
 jsbay_status_t jsbay_engine_inspector_start(jsbay_engine_t engine, uint16_t port, uint16_t *out_port);
 jsbay_status_t jsbay_engine_inspector_stop(jsbay_engine_t engine);
 

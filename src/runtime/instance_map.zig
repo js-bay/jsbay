@@ -113,6 +113,8 @@ pub const EngineInstance = struct {
     gc_state: std.atomic.Value(GcSubmissionState) = std.atomic.Value(GcSubmissionState).init(.idle),
     // Extension points for host apps
     log_handler: ?types.LogHandler = null,
+    error_observer: ?*const anyopaque = null,
+    error_observer_userdata: ?*anyopaque = null,
     log_user_data: ?*anyopaque = null,
     event_handler: ?types.EngineEventHandler = null,
     event_user_data: ?*anyopaque = null,
@@ -512,4 +514,21 @@ pub fn findByContextAddr(ctx_addr: usize) ?i32 {
 /// Recover instance_id from a raw context via the backend's opaque data slot.
 pub fn instanceIdFromCtx(ctx: ActiveEngine.Context) i32 {
     return ActiveEngine.instanceIdFromCtx(ctx);
+}
+
+
+pub fn setErrorObserverSlot(instance_id: i32, observer: ?*const anyopaque, userdata: ?*anyopaque) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    inst.error_observer = observer;
+    inst.error_observer_userdata = userdata;
+    return true;
+}
+
+pub fn getErrorObserverSlot(instance_id: i32) ?struct { observer: ?*const anyopaque, userdata: ?*anyopaque } {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return .{ .observer = inst.error_observer, .userdata = inst.error_observer_userdata };
 }

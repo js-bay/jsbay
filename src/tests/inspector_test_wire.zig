@@ -79,8 +79,7 @@ pub fn connectLoopback(port: u16) !TestStream {
     return .{ .handle = client.handle };
 }
 
-/// Apply a short receive timeout so reads return WouldBlock instead of blocking forever.
-/// POSIX uses SO_RCVTIMEO; Windows uses non-blocking mode with the same WouldBlock surface.
+/// Apply a short receive timeout so reads return WouldBlock instead of blocking forever. POSIX uses SO_RCVTIMEO; Windows uses non-blocking mode with the same WouldBlock surface.
 pub fn setShortReceiveTimeout(stream: TestStream) !void {
     if (builtin.os.tag == .windows) {
         try (socket.Socket{ .handle = stream.handle }).setNonBlocking(true);

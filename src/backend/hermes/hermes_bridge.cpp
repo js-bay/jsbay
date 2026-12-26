@@ -3295,8 +3295,11 @@ static std::string hermesSanitizeBytecodeBasename(const char *filename, size_t f
                 clean.push_back(ch);
             }
         }
+#ifdef _WIN32
         while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+#endif
         base = (clean.empty() || clean == "." || clean == "..") ? "script.js" : clean;
+#ifdef _WIN32
         // Avoid Windows reserved device basenames (CON, PRN, AUX, NUL, COM1-9, LPT1-9) even with extensions.
         auto dot = base.find('.');
         std::string stem = (dot == std::string::npos) ? base : base.substr(0, dot);
@@ -3310,6 +3313,7 @@ static std::string hermesSanitizeBytecodeBasename(const char *filename, size_t f
             reserved = true;
         }
         if (reserved) base.insert(base.begin(), '_');
+#endif
     }
     return base;
 }
