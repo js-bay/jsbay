@@ -1,5 +1,5 @@
---- a/src/api/EscargotPublic.cpp	2026-12-27 02:36:12.622732290 +0800
-+++ b/src/api/EscargotPublic.cpp	2026-12-27 02:36:12.646732218 +0800
+--- a/src/api/EscargotPublic.cpp	2026-12-27 02:47:16.128717421 +0800
++++ b/src/api/EscargotPublic.cpp	2026-12-27 02:47:16.148717360 +0800
 @@ -664,6 +664,29 @@
  void Memory::addGCEventListener(GCEventType type, OnGCEventListener l, void* data)
  {
@@ -72,8 +72,8 @@
  }
  
  #define GC_ATOMIC_UNCOLLECTABLE_KIND 3 // see mark.c
---- a/src/debugger/DebuggerDevtools.cpp	2026-12-27 02:36:12.626732279 +0800
-+++ b/src/debugger/DebuggerDevtools.cpp	2026-12-27 02:36:12.634732254 +0800
+--- a/src/debugger/DebuggerDevtools.cpp	2026-12-27 02:47:16.128717421 +0800
++++ b/src/debugger/DebuggerDevtools.cpp	2026-12-27 02:47:16.140717384 +0800
 @@ -1648,7 +1648,7 @@
              rapidjson::Value locationObject(rapidjson::kObjectType);
              locationObject.AddMember("scriptId", scriptIdValue, reply.GetAllocator());
@@ -92,8 +92,8 @@
  
              reply["result"]["locations"].PushBack(locationObject, reply.GetAllocator());
          }
---- a/src/heap/CustomAllocator.cpp	2026-12-27 02:36:12.630732266 +0800
-+++ b/src/heap/CustomAllocator.cpp	2026-12-27 02:36:12.646732218 +0800
+--- a/src/heap/CustomAllocator.cpp	2026-12-27 02:47:16.136717397 +0800
++++ b/src/heap/CustomAllocator.cpp	2026-12-27 02:47:16.148717360 +0800
 @@ -294,7 +294,12 @@
  static ByteCodeBlock* byteCodeBlockToTrace(InterpretedCodeBlock* codeBlock)
  {
@@ -108,8 +108,8 @@
          if (!codeBlock->context()->vmInstance()->inIdleMode()) {
              size_t bytecodeSize = block->currentCodeSize();
              uint32_t pruningCount = codeBlock->pruningCount();
---- a/src/heap/Heap.cpp	2026-12-27 02:36:12.630732266 +0800
-+++ b/src/heap/Heap.cpp	2026-12-27 02:36:12.646732218 +0800
+--- a/src/heap/Heap.cpp	2026-12-27 02:47:16.136717397 +0800
++++ b/src/heap/Heap.cpp	2026-12-27 02:47:16.148717360 +0800
 @@ -112,6 +112,10 @@
  
  void Heap::initialize()
@@ -132,7 +132,7 @@
  
  void Heap::finalize()
 --- a/src/parser/Script.cpp	2026-10-29 18:10:33.000000000 +0800
-+++ b/src/parser/Script.cpp	2026-12-27 02:36:12.646732218 +0800
++++ b/src/parser/Script.cpp	2026-12-27 02:47:16.148717360 +0800
 @@ -752,6 +752,15 @@
      // Append module to stack.
      stack.push_back(this);
@@ -178,7 +178,7 @@
      for (size_t i = 0; i < m_moduleData->m_importEntries.size(); i++) {
          auto& in = m_moduleData->m_importEntries[i];
 --- a/src/parser/Script.h	2026-10-29 18:10:33.000000000 +0800
-+++ b/src/parser/Script.h	2026-12-27 02:36:12.646732218 +0800
++++ b/src/parser/Script.h	2026-12-27 02:47:16.148717360 +0800
 @@ -309,6 +309,7 @@
      ModuleExecutionResult innerModuleEvaluation(ExecutionState& state, std::vector<Script*>& stack, uint32_t index);
  
@@ -187,8 +187,8 @@
      Value moduleInitializeEnvironment(ExecutionState& state);
  
      // https://tc39.es/ecma262/#sec-source-text-module-record-execute-module
---- a/src/parser/esprima_cpp/esprima.cpp	2026-12-27 02:36:12.626732279 +0800
-+++ b/src/parser/esprima_cpp/esprima.cpp	2026-12-27 02:36:12.646732218 +0800
+--- a/src/parser/esprima_cpp/esprima.cpp	2026-12-27 02:47:16.132717409 +0800
++++ b/src/parser/esprima_cpp/esprima.cpp	2026-12-27 02:47:16.152717348 +0800
 @@ -6926,8 +6926,20 @@
                      exportDeclaration = this->finalize(node, builder.createExportDefaultDeclarationNode(classNode, entry.m_exportName.value(), entry.m_localName.value()));
                  }
@@ -213,7 +213,7 @@
                  if (this->matchContextualKeyword(FromKeyword)) {
                      this->throwUnexpectedToken(this->lookahead);
 --- a/src/runtime/CompressibleString.cpp	2026-10-29 18:10:33.000000000 +0800
-+++ b/src/runtime/CompressibleString.cpp	2026-12-27 02:36:12.646732218 +0800
++++ b/src/runtime/CompressibleString.cpp	2026-12-27 02:47:16.152717348 +0800
 @@ -47,8 +47,13 @@
  {
      m_bufferData.hasSpecialImpl = true;
@@ -255,8 +255,8 @@
              }
          } }, nullptr, nullptr, nullptr);
  }
---- a/src/runtime/ThreadLocal.cpp	2026-12-27 02:36:12.630732266 +0800
-+++ b/src/runtime/ThreadLocal.cpp	2026-12-27 02:36:12.646732218 +0800
+--- a/src/runtime/ThreadLocal.cpp	2026-12-27 02:47:16.140717384 +0800
++++ b/src/runtime/ThreadLocal.cpp	2026-12-27 02:47:16.152717348 +0800
 @@ -108,6 +108,9 @@
  MAY_THREAD_LOCAL WASMContext ThreadLocal::g_wasmContext;
  #endif
@@ -389,7 +389,7 @@
 +    case GC_EVENT_RECLAIM_START: {
 +        // World is running (GC lock held): serialize against cross-thread ~VMInstance().
 +        std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
-+        const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
++        const auto listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
 +        for (const auto& entry : listeners) {
 +            entry.first(entry.second);
 +        }
@@ -399,7 +399,7 @@
 +        // World is running (GC lock held): serialize against cross-thread ~VMInstance().
 +        {
 +            std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
-+            const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
++            const auto listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
 +            for (const auto& entry : listeners) {
 +                entry.first(entry.second);
 +            }
@@ -559,8 +559,8 @@
  
  #if defined(ESCARGOT_USE_32BIT_IN_64BIT)
  #if defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
---- a/src/runtime/ThreadLocal.h	2026-12-27 02:36:12.630732266 +0800
-+++ b/src/runtime/ThreadLocal.h	2026-12-27 02:36:12.646732218 +0800
+--- a/src/runtime/ThreadLocal.h	2026-12-27 02:47:16.140717384 +0800
++++ b/src/runtime/ThreadLocal.h	2026-12-27 02:47:16.152717348 +0800
 @@ -34,6 +34,12 @@
  };
  #endif
@@ -705,7 +705,7 @@
          return g_gcEpoch;
  #endif
 --- a/src/runtime/VMInstance.cpp	2026-10-29 18:10:33.000000000 +0800
-+++ b/src/runtime/VMInstance.cpp	2026-12-27 02:36:12.646732218 +0800
++++ b/src/runtime/VMInstance.cpp	2026-12-27 02:47:16.152717348 +0800
 @@ -112,8 +112,19 @@
  #define ESCARGOT_COMPRESSIBLE_COMPRESS_MIN_SIZE 1024 * 128
  #endif
@@ -864,7 +864,7 @@
          auto& currentAllocatedCompressibleStrings = compressibleStrings();
          const size_t& currentAllocatedCompressibleStringsCount = currentAllocatedCompressibleStrings.size();
 --- a/src/runtime/VMInstance.h	2026-10-29 18:10:33.000000000 +0800
-+++ b/src/runtime/VMInstance.h	2026-12-27 02:36:12.646732218 +0800
++++ b/src/runtime/VMInstance.h	2026-12-27 02:47:16.152717348 +0800
 @@ -339,6 +339,9 @@
      {
          return m_compressibleStrings;

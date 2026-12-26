@@ -630,7 +630,7 @@ index 22885794..ee378a64 100644
 +    case GC_EVENT_RECLAIM_START: {
 +        // World is running (GC lock held): serialize against cross-thread ~VMInstance().
 +        std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
-+        const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
++        const auto listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
 +        for (const auto& entry : listeners) {
 +            entry.first(entry.second);
 +        }
@@ -640,7 +640,7 @@ index 22885794..ee378a64 100644
 +        // World is running (GC lock held): serialize against cross-thread ~VMInstance().
 +        {
 +            std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
-+            const auto& listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
++            const auto listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
 +            for (const auto& entry : listeners) {
 +                entry.first(entry.second);
 +            }

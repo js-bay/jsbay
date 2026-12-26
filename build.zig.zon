@@ -73,6 +73,8 @@
         "vendor/hermes-windows-llvh-atomic.patch",
         "vendor/escargot-debugger.patch",
         "vendor/escargot-shared-gc.patch",
+        "vendor/escargot-from-main.patch",
+        "vendor/escargot-from-previous.patch",
         "vendor/escargot-rapidjson-size_t.patch",
         "vendor/escargot-windows-interface.patch",
         "vendor/escargot-windows-debugger-tcp.patch",

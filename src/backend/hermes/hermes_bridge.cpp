@@ -4287,14 +4287,14 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                     }
                 }
 
-                try {
-                    callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
-                } catch (...) {
-                }
                 if (auto reported = c->observer_reported.find(item.id); reported != c->observer_reported.end()) {
                     reported->second.legacy_generation = tracker_generation;
                 } else if (auto weak = c->observer_reported_weak.find(item.id); weak != c->observer_reported_weak.end()) {
                     weak->second.legacy_generation = tracker_generation;
+                }
+                try {
+                    callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
+                } catch (...) {
                 }
             }
             if (observer_interrupted) break;

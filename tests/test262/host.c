@@ -171,6 +171,7 @@ int main(int argc, char **argv) {
     jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     if (jsbay_engine_create(NULL, &id) != JSBAY_OK)
         return 2;
+    g_engine_id = id;
     bool rejection_tracking = jsbay_test262_watch(id);
     if (capabilities) {
         printf("{\"unhandledPromiseRejection\":%s}\n", rejection_tracking ? "true" : "false");
