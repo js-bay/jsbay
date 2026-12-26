@@ -62,9 +62,8 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
   # Out-of-tree build with mixed Windows paths; rewrite any leftover spaced shell paths after configure.
   mkdir -p "$BUILD"
   cd "$BUILD"
-  if [[ ! -f ./config.status ]]; then
-    "$SRC_DIR/source/runConfigureICU" MinGW --prefix="$PREFIX" --disable-samples --disable-tests
-  fi
+  # Always configure with the current prefix: a cached config.status keeps the prefix from an earlier run.
+  "$SRC_DIR/source/runConfigureICU" MinGW --prefix="$PREFIX" --disable-samples --disable-tests
   find . -type f \( -name Makefile -o -name '*Makefile*' -o -name config.status -o -name '*.inc' -o -name '*.mk' \) -print0 \
     | xargs -0 -r sed -i \
       -e "s|C:/Program Files/Git/usr/bin/sh.exe|$CONFIG_SHELL|g" \

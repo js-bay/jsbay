@@ -249,7 +249,8 @@ inline fn callAndExtractOptionalF64(
         const c = @import("../backend/escargot/c_api.zig");
         const r = c.escargot_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
         if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
-        // A null result handle is the undefined sentinel.
+        // A successful undefined result is a retained undefined value; two null pointers mean the bridge could not allocate.
+        if (r.value == null) return error.OutOfMemory;
         defer ActiveEngine.freeValue(frame.ctx, r.value);
         if (out_value) |dst| {
             if (r.value == null or ActiveEngine.isUndefined(frame.ctx, r.value)) return error.InvalidArgument;

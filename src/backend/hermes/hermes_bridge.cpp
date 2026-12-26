@@ -760,15 +760,16 @@ extern "C" HermesValue hermes_null(void) {
 }
 extern "C" HermesValue hermes_new_bool(JsbayHermesContext *c, bool v) {
     if (!c) return nullptr;
-    return retainMove(c, jsi::Value(v));
+    // Allocation failure must return null across the C boundary so Zig maps it to out-of-memory.
+    try { return retainMove(c, jsi::Value(v)); } catch (...) { return nullptr; }
 }
 extern "C" HermesValue hermes_new_int32(JsbayHermesContext *c, int32_t v) {
     if (!c) return nullptr;
-    return retainMove(c, jsi::Value((double)v));
+    try { return retainMove(c, jsi::Value((double)v)); } catch (...) { return nullptr; }
 }
 extern "C" HermesValue hermes_new_float64(JsbayHermesContext *c, double v) {
     if (!c) return nullptr;
-    return retainMove(c, jsi::Value(v));
+    try { return retainMove(c, jsi::Value(v)); } catch (...) { return nullptr; }
 }
 
 extern "C" HermesValue hermes_new_string(JsbayHermesContext *c, const char *utf8, size_t len) {
@@ -2317,6 +2318,19 @@ extern "C" void hermes_promise_forget(JsbayHermesContext *c, HermesValue promise
         c->promise_state.erase(it);
     }
     if (result) release(c, result);
+}
+
+static jsi::Value makeTypeError(jsi::Runtime &rt, const char *msg);
+// Build a TypeError from the constructor captured at context creation, so a script that replaces globalThis.TypeError or Error cannot run guest code or change the error object.
+static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg) {
+    if (c->pristine_type_error) {
+        try {
+            auto text = jsi::String::createFromUtf8(*c->rt, msg ? msg : "TypeError");
+            return c->pristine_type_error->callAsConstructor(*c->rt, text);
+        } catch (...) {
+        }
+    }
+    return makeTypeError(*c->rt, msg);
 }
 
 static jsi::Value makeTypeError(jsi::Runtime &rt, const char *msg) {
@@ -4347,10 +4361,10 @@ static bool hermesIsNullish(HermesValue v) {
 extern "C" HermesOpResult hermes_get_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
     HermesOpResult out{nullptr, nullptr};
     if (!c || !c->rt || !atom) return out;
-    if (hermesIsNullish(obj)) return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+    if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
     try {
         jsi::Object target(*c->rt);
-        if (!hermesToObjectTarget(c, obj, &target)) return hopFail(c, makeTypeError(*c->rt, "Object unavailable"));
+        if (!hermesToObjectTarget(c, obj, &target)) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
         return hopOk(c, target.getProperty(*c->rt, hermesAtomName(*c->rt, atom)));
     } catch (const jsi::JSError &e) {
         try { return hopFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return out; }
@@ -4362,9 +4376,9 @@ extern "C" HermesOpResult hermes_get_atom_result(JsbayHermesContext *c, HermesVa
 extern "C" HermesOpResult hermes_set_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom, HermesValue val) {
     HermesOpResult out{nullptr, nullptr};
     if (!c || !c->rt || !atom) return out;
-    if (hermesIsNullish(obj)) return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+    if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
     try {
-        if (!asVal(obj)->isObject()) return hopFail(c, makeTypeError(*c->rt, "cannot set property of non-object"));
+        if (!asVal(obj)->isObject()) return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
         jsi::Value v = val ? jsi::Value(*c->rt, *asVal(val)) : jsi::Value::undefined();
         asVal(obj)->getObject(*c->rt).setProperty(*c->rt, hermesAtomName(*c->rt, atom), v);
         return hopOk(c, jsi::Value::undefined());
@@ -4377,9 +4391,9 @@ extern "C" HermesOpResult hermes_set_atom_result(JsbayHermesContext *c, HermesVa
 
 extern "C" HermesBoolOpResult hermes_has_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
     if (!c || !c->rt || !atom) return hboolOom();
-    if (hermesIsNullish(obj)) return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
+    if (hermesIsNullish(obj)) return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
     try {
-        if (!asVal(obj)->isObject()) return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
+        if (!asVal(obj)->isObject()) return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
         return hboolOk(asVal(obj)->getObject(*c->rt).hasProperty(*c->rt, hermesAtomName(*c->rt, atom)));
     } catch (const jsi::JSError &e) {
         try { return hboolFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return hboolOom(); }
@@ -4390,12 +4404,12 @@ extern "C" HermesBoolOpResult hermes_has_atom_result(JsbayHermesContext *c, Herm
 
 extern "C" HermesBoolOpResult hermes_delete_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
     if (!c || !c->rt || !atom) return hboolOom();
-    if (hermesIsNullish(obj)) return hboolFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+    if (hermesIsNullish(obj)) return hboolFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
     try {
         auto &rt = *c->rt;
         jsi::Object target(rt);
-        if (!hermesToObjectTarget(c, obj, &target)) return hboolFail(c, makeTypeError(rt, "Object unavailable"));
-        if (!c->pristine_reflect_delete_property) return hboolFail(c, makeTypeError(rt, "Reflect.deleteProperty unavailable"));
+        if (!hermesToObjectTarget(c, obj, &target)) return hboolFail(c, makeContextTypeError(c, "Object unavailable"));
+        if (!c->pristine_reflect_delete_property) return hboolFail(c, makeContextTypeError(c, "Reflect.deleteProperty unavailable"));
         auto &s = *static_cast<std::string *>(atom);
         jsi::String key = jsi::String::createFromUtf8(rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
         jsi::Value ok = c->pristine_reflect_delete_property->call(rt, target, key);
@@ -4410,11 +4424,11 @@ extern "C" HermesBoolOpResult hermes_delete_atom_result(JsbayHermesContext *c, H
 extern "C" HermesOpResult hermes_get_index_result(JsbayHermesContext *c, HermesValue obj, uint32_t index) {
     HermesOpResult out{nullptr, nullptr};
     if (!c || !c->rt) return out;
-    if (hermesIsNullish(obj)) return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+    if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
     try {
         auto &rt = *c->rt;
         jsi::Object target(rt);
-        if (!hermesToObjectTarget(c, obj, &target)) return hopFail(c, makeTypeError(rt, "Object unavailable"));
+        if (!hermesToObjectTarget(c, obj, &target)) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
         if (target.isArray(rt)) {
             auto arr = target.getArray(rt);
             if (index < arr.size(rt)) return hopOk(c, arr.getValueAtIndex(rt, index));
@@ -4430,10 +4444,10 @@ extern "C" HermesOpResult hermes_get_index_result(JsbayHermesContext *c, HermesV
 extern "C" HermesOpResult hermes_set_index_result(JsbayHermesContext *c, HermesValue obj, uint32_t index, HermesValue val) {
     HermesOpResult out{nullptr, nullptr};
     if (!c || !c->rt) return out;
-    if (hermesIsNullish(obj)) return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+    if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
     try {
         auto &rt = *c->rt;
-        if (!asVal(obj)->isObject()) return hopFail(c, makeTypeError(rt, "cannot set property of non-object"));
+        if (!asVal(obj)->isObject()) return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
         jsi::Value v = val ? jsi::Value(rt, *asVal(val)) : jsi::Value::undefined();
         auto o = asVal(obj)->getObject(rt);
         // jsi::Array::setValueAtIndex throws when index >= length; ordinary indexed assignment grows the array.
