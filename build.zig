@@ -466,6 +466,8 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         wireImports(fuzz_engine_mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+        // Engine inspector suites drive loopback sockets through the portable layer used by inspector_transport.
+        fuzz_engine_mod.addImport("portable_socket", inspector_transport_dep.module("portable_socket"));
         if (state_tcas) |state_tcas_mod| fuzz_engine_mod.addImport("state_tcas", state_tcas_mod);
         build_support.applyAppleSysroot(b, fuzz_engine_mod, apple_sysroot);
         fuzz_engine_mod.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");

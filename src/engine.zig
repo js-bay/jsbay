@@ -113,7 +113,7 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
     errdefer loop.destroy();
 
     {
-        const runtime = blk: {
+        const runtime_opt = blk: {
             if (comptime backend.isHermesBackend(backend.active_backend)) {
                 const build_opts = @import("build_options");
                 const from_config: u64 = config.max_heap_size;
@@ -128,12 +128,20 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
                 break :blk @import("backend/jsvm/lifecycle.zig").newRuntimeWithMaxHeap(config.max_heap_size);
             }
             break :blk ActiveEngine.newRuntime();
-        } orelse return error.RuntimeInitFailed;
+        };
+        if (runtime_opt == null) {
+            // Backends return null here when allocation fails; JavaScriptCore also returns null when its polling-trap environment setting is rejected.
+            if (comptime backend.active_backend == .jsc) {
+                if (@import("backend/jsc/polling_config.zig").configurationRejected()) return error.RuntimeInitFailed;
+            }
+            return error.OutOfMemory;
+        }
+        const runtime = runtime_opt.?;
         errdefer ActiveEngine.freeRuntime(runtime);
 
         ActiveEngine.setMaxStackSize(runtime, config.max_stack_size);
 
-        const ctx = ActiveEngine.newContext(runtime) orelse return error.ContextInitFailed;
+        const ctx = ActiveEngine.newContext(runtime) orelse return error.OutOfMemory;
         errdefer ActiveEngine.freeContext(ctx);
 
         ActiveEngine.setContextOpaque(ctx, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(instance_id))))));

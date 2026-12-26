@@ -204,16 +204,16 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
         turn_directory.ensureRouteForInstance(instance_id, inst.generation) orelse turn_directory.NO_ROUTE
     else
         turn_directory.NO_ROUTE;
-    const shard = Dir.createShard(alloc, instance_id, .{
+    const shard = Dir.createShardTyped(alloc, instance_id, .{
         .instance_id = instance_id,
         .turn_route_id = turn_route_id,
         .engine_generation = eng_gen,
         .owner_thread_id = owner_tid,
-    }) orelse {
-        last_note_created_oom = if (Dir.last_create_shard_error) |err| switch (err) {
+    }) catch |err| {
+        last_note_created_oom = switch (err) {
             error.OutOfMemory, error.HandleExhausted => true,
-            else => false,
-        } else false;
+            error.NotInitialized, error.DuplicateKey => false,
+        };
         return false;
     };
     if (maybe_inst) |inst| @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);

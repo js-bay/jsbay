@@ -671,16 +671,15 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             return initialized.load(.acquire);
         }
 
-        /// Error from the most recent failed createShard on this thread, or null after a success.
-        pub threadlocal var last_create_shard_error: ?anyerror = null;
+        pub const CreateShardError = error{ NotInitialized, DuplicateKey, OutOfMemory, HandleExhausted };
+
+        /// Create a shard and return the typed failure so callers can map each cause explicitly.
+        pub fn createShardTyped(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) CreateShardError!*Shard {
+            return createShardImpl(allocator, key, meta);
+        }
 
         pub fn createShard(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) ?*Shard {
-            const shard = createShardImpl(allocator, key, meta) catch |err| {
-                last_create_shard_error = err;
-                return null;
-            };
-            last_create_shard_error = null;
-            return shard;
+            return createShardTyped(allocator, key, meta) catch null;
         }
 
         fn createShardImpl(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) error{ NotInitialized, DuplicateKey, OutOfMemory, HandleExhausted }!*Shard {

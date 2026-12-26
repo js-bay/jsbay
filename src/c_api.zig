@@ -182,7 +182,8 @@ pub export fn jsbay_engine_create(
     const created_gen = engine.createWithError(id, config) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.ResourceInitFailed, error.ExecutionCpuInitFailed => API_OUT_OF_MEMORY,
-            error.InstanceAlreadyExists, error.RuntimeInitFailed, error.ContextInitFailed, error.InstanceInsertFailed, error.TeardownWorkerStartFailed => API_INVALID_ARGUMENT,
+            error.InstanceAlreadyExists, error.RuntimeInitFailed, error.InstanceInsertFailed, error.TeardownWorkerStartFailed => API_INVALID_ARGUMENT,
+            error.ContextInitFailed => API_OUT_OF_MEMORY,
         };
     };
     if (!runtime_control.init(id)) {

@@ -3324,6 +3324,10 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
     HANDLE err_file = CreateFileA(err_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
     if (err_file == INVALID_HANDLE_VALUE) return -1;
+    struct ErrFileGuard {
+        HANDLE h;
+        ~ErrFileGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } err_guard{err_file};
 
     HANDLE in_h = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE out_h = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -3356,14 +3360,15 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
     std::vector<uint8_t> attr_buf(attr_size);
     LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
     if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
-        CloseHandle(err_file);
         return -1;
     }
+    struct AttrListGuard {
+        LPPROC_THREAD_ATTRIBUTE_LIST list;
+        ~AttrListGuard() { DeleteProcThreadAttributeList(list); }
+    } attr_guard{attr_list};
     if (inherit_count > 0 &&
         !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                    inherit_handles, inherit_count * sizeof(HANDLE), nullptr, nullptr)) {
-        DeleteProcThreadAttributeList(attr_list);
-        CloseHandle(err_file);
         return -1;
     }
     siex.lpAttributeList = attr_list;
@@ -3384,8 +3389,6 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
 
     BOOL ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
                              EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &siex.StartupInfo, &pi);
-    DeleteProcThreadAttributeList(attr_list);
-    CloseHandle(err_file);
     if (!ok) return -1;
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD exit_code = 1;
@@ -3520,6 +3523,10 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         unlink(err_path.c_str());
         rmdir(dir.c_str());
     };
+    struct PosixDirGuard {
+        decltype(cleanupDir) &fn;
+        ~PosixDirGuard() { fn(); }
+    } posix_dir_guard{cleanupDir};
 
     int js_fd = open(js_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (js_fd < 0) {
@@ -3586,10 +3593,13 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     // Prefer O_NOFOLLOW so a replaced symlink/FIFO inside the private dir cannot redirect the read.
     int hbc_fd = open(hbc_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (hbc_fd < 0) {
-        cleanupDir();
         out.err = dupCString("failed to read hermesc output");
         return out;
     }
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) close(fd); }
+    } hbc_guard{hbc_fd};
     std::vector<uint8_t> bytes;
     {
         uint8_t buf[8192];
@@ -3597,8 +3607,6 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
             ssize_t n = read(hbc_fd, buf, sizeof(buf));
             if (n < 0) {
                 if (errno == EINTR) continue;
-                close(hbc_fd);
-                cleanupDir();
                 out.err = dupCString("failed to read hermesc output");
                 return out;
             }
@@ -3606,8 +3614,6 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
             bytes.insert(bytes.end(), buf, buf + n);
         }
     }
-    close(hbc_fd);
-    cleanupDir();
     if (bytes.empty()) {
         out.err = dupCString("empty hermesc output");
         return out;
