@@ -9,6 +9,8 @@ const lifecycle_count = 20_000;
 const mutex_contention_window_ms: u64 = 200;
 const mutex_contention_worker_count = 4;
 const mutex_contention_handoff_yields = 10_000;
+// Worker-side waits are bounded so a lost wake fails the run instead of hanging it.
+const worker_wait_timeout_ms: u64 = 30_000;
 
 const MutexContention = struct {
     mutex: waiter.Mutex = .{},
@@ -106,7 +108,10 @@ fn runNativeMutexChecks() !void {
     };
     const Counter = struct {
         fn run(shared: *Shared, start: *waiter.Waiter, seen: waiter.Generation) void {
-            _ = start.waitUntilChange(seen, null);
+            if (!start.waitUntilChange(seen, worker_wait_timeout_ms)) {
+                shared.failed.store(true, .release);
+                return;
+            }
             for (0..iterations_per_worker) |_| {
                 shared.mutex.lock();
                 if (shared.complement != ~shared.value) {
@@ -151,16 +156,23 @@ fn runNativeMutexChecks() !void {
         condition: waiter.Condition = .init,
         waiting: usize = 0,
         ready: bool = false,
+        timed_out: bool = false,
         completed: std.atomic.Value(usize) = .init(0),
     };
     const WaiterThread = struct {
         fn run(state: *Broadcast, entered: *waiter.Waiter) void {
+            const deadline = waiter.monotonicMilliseconds() + worker_wait_timeout_ms;
             state.mutex.lock();
             defer state.mutex.unlock();
+            state.waiting += 1;
+            entered.signal();
             while (!state.ready) {
-                state.waiting += 1;
-                entered.signal();
-                state.condition.wait(&state.mutex);
+                const now = waiter.monotonicMilliseconds();
+                if (now >= deadline) {
+                    state.timed_out = true;
+                    return;
+                }
+                _ = state.condition.waitTimeout(&state.mutex, deadline - now);
             }
             _ = state.completed.fetchAdd(1, .release);
         }
@@ -200,6 +212,7 @@ fn runNativeMutexChecks() !void {
     broadcast.mutex.unlock();
     for (wait_threads[0..wait_spawned]) |thread| thread.join();
     wait_joined = true;
+    if (broadcast.timed_out) return error.ConditionWaitTimedOut;
     if (broadcast.completed.load(.acquire) != worker_count) return error.ConditionBroadcastFailed;
     std.debug.print("native_mutex_checks=PASS lifecycle_rounds=1000 counter={d} condition_waiters={d}\n", .{ shared.count, broadcast.completed.load(.acquire) });
 }

@@ -313,7 +313,7 @@ test "paged_slab: keyForLiveRef and metaForLiveRef never misroute stale ref to n
         ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         live_hit_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        stale_raw: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        stale_raw: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         has_stale: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         probes: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         key_hits: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -376,7 +376,7 @@ test "paged_slab: keyForLiveRef and metaForLiveRef never misroute stale ref to n
     {
         const shard_live = TestDir.createShard(std.testing.allocator, 100, .{ .gen = 1, .tid = 1 }).?;
         const ref_live = try shard_live.allocLive(111, false);
-        const packed_live: u64 = (@as(u64, ref_live.generation) << 20) | (@as(u64, ref_live.page_id) << 6) | @as(u64, ref_live.offset);
+        const packed_live: u32 = (@as(u32, ref_live.generation) << 20) | (@as(u32, ref_live.page_id) << 6) | @as(u32, ref_live.offset);
         shared.stale_raw.store(packed_live, .release);
         shared.has_stale.store(true, .release);
         var attempts: usize = 0;
@@ -391,7 +391,7 @@ test "paged_slab: keyForLiveRef and metaForLiveRef never misroute stale ref to n
     for (0..4000) |_| {
         const shard_a = TestDir.createShard(std.testing.allocator, 100, .{ .gen = 1, .tid = 1 }).?;
         const ref_a = try shard_a.allocLive(111, false);
-        const packed_a: u64 = (@as(u64, ref_a.generation) << 20) | (@as(u64, ref_a.page_id) << 6) | @as(u64, ref_a.offset);
+        const packed_a: u32 = (@as(u32, ref_a.generation) << 20) | (@as(u32, ref_a.page_id) << 6) | @as(u32, ref_a.offset);
         shared.stale_raw.store(packed_a, .release);
         shared.has_stale.store(true, .release);
 
@@ -413,4 +413,147 @@ test "paged_slab: keyForLiveRef and metaForLiveRef never misroute stale ref to n
     try std.testing.expect(shared.key_hits.load(.acquire) > 0);
     try std.testing.expect(shared.meta_hits.load(.acquire) > 0);
     try std.testing.expect(!shared.misrouted.load(.acquire));
+}
+
+const PaddedMeta = struct {
+    instance_id: i32,
+    owner_thread_id: u64,
+    route_hint: u16,
+};
+
+const OwnerDir = paged_slab.Directory(u64, PaddedMeta, .{
+    .max_pages = 16,
+    .max_routes = 8,
+    .direct_route_cap = 4,
+    .gen_bits = 4,
+});
+
+fn poisonedPadded(comptime T: type, fields: T) T {
+    var value: T = undefined;
+    @memset(std.mem.asBytes(&value), 0xAA);
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        @field(value, name) = @field(fields, name);
+    }
+    return value;
+}
+
+test "paged_slab: route words ignore struct padding and round-trip fields" {
+    const Padded = struct { a: i32, b: u64, c: u16 };
+    const fields: Padded = .{ .a = -7, .b = 0x1122_3344_5566_7788, .c = 0xBEEF };
+
+    const from_poisoned = paged_slab.encodeWords(Padded, poisonedPadded(Padded, fields));
+    const from_zeroed = paged_slab.encodeWords(Padded, fields);
+    try std.testing.expectEqualSlices(paged_slab.Word, &from_zeroed, &from_poisoned);
+
+    // Every byte outside a field must be zero.
+    const bytes = std.mem.sliceAsBytes(from_poisoned[0..]);
+    var covered: [@sizeOf([paged_slab.wordCount(Padded)]paged_slab.Word)]bool = @splat(false);
+    inline for (@typeInfo(Padded).@"struct".field_names, @typeInfo(Padded).@"struct".field_types) |name, FieldT| {
+        const off = @offsetOf(Padded, name);
+        for (off..off + @sizeOf(FieldT)) |i| covered[i] = true;
+    }
+    for (bytes, covered) |byte, is_field| {
+        if (!is_field) try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+
+    try std.testing.expectEqual(fields, paged_slab.decodeWords(Padded, from_poisoned));
+}
+
+test "paged_slab: route words support nested arrays, enums, bools, and optional pointers" {
+    const Mode = enum(u8) { a, b, c };
+    const Nested = struct { id: u8, flag: bool };
+    const Mixed = struct {
+        mode: Mode,
+        pair: [2]Nested,
+        ptr: ?*anyopaque,
+        wide: u128,
+        signed: i64,
+    };
+    var target: u8 = 0;
+    const value: Mixed = .{
+        .mode = .c,
+        .pair = .{ .{ .id = 3, .flag = true }, .{ .id = 9, .flag = false } },
+        .ptr = &target,
+        .wide = (@as(u128, 1) << 100) | 5,
+        .signed = -123456789,
+    };
+    const words = paged_slab.encodeWords(Mixed, poisonedPadded(Mixed, value));
+    try std.testing.expectEqual(value, paged_slab.decodeWords(Mixed, words));
+    try std.testing.expectEqual(@as(usize, 0), paged_slab.wordCount(void));
+}
+
+test "paged_slab: padded route meta round-trips through createShard and resolveMetadata" {
+    OwnerDir.init(std.testing.allocator);
+    defer OwnerDir.deinit();
+
+    const shard = OwnerDir.createShard(std.testing.allocator, 2, poisonedPadded(PaddedMeta, .{
+        .instance_id = -42,
+        .owner_thread_id = 0xFEED_FACE_CAFE_BEEF,
+        .route_hint = 513,
+    })).?;
+    const ref = try shard.allocLive(1, false);
+
+    const resolved = OwnerDir.resolveMetadata(ref) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i32, -42), resolved.meta.instance_id);
+    try std.testing.expectEqual(@as(u64, 0xFEED_FACE_CAFE_BEEF), resolved.meta.owner_thread_id);
+    try std.testing.expectEqual(@as(u16, 513), resolved.meta.route_hint);
+    try std.testing.expectEqual(@as(i32, 2), resolved.key);
+
+    var dc = DestroyCounter{};
+    const detached = OwnerDir.detachShard(2, shard);
+    OwnerDir.retireDetachedShard(detached, null, &dc, DestroyCounter.destroy);
+}
+
+test "paged_slab: shardForRefIfOwner validates owner before exposing the shard" {
+    OwnerDir.init(std.testing.allocator);
+    defer OwnerDir.deinit();
+
+    const owner: u64 = 0x1234_5678_9ABC_DEF0;
+    const shard = OwnerDir.createShard(std.testing.allocator, 1, .{
+        .instance_id = 1,
+        .owner_thread_id = owner,
+        .route_hint = 0,
+    }).?;
+    const ref = try shard.allocLive(77, false);
+
+    const found = OwnerDir.shardForRefIfOwner(ref, owner) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(shard, found.shard);
+    try std.testing.expectEqual(owner, found.meta.owner_thread_id);
+    try std.testing.expectEqual(@as(u64, 77), found.page.payloads[ref.offset]);
+    try std.testing.expect(OwnerDir.shardForRefIfOwner(ref, owner +% 1) == null);
+
+    // The unconditional lookup keeps working for the same ref.
+    try std.testing.expect(OwnerDir.shardForRef(ref) != null);
+
+    // A stale ref never resolves, even for the right owner.
+    switch (shard.beginRevoke(ref)) {
+        .reclaim => shard.finishReclaim(ref.page_id, ref.offset),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(OwnerDir.shardForRefIfOwner(ref, owner) == null);
+
+    var dc = DestroyCounter{};
+    const detached = OwnerDir.detachShard(1, shard);
+    OwnerDir.retireDetachedShard(detached, null, &dc, DestroyCounter.destroy);
+}
+
+test "paged_slab: reused route slot keeps metadata resolvable on every cycle" {
+    OwnerDir.init(std.testing.allocator);
+    defer OwnerDir.deinit();
+
+    // Repeated create/retire cycles reuse the same route slot and advance its epoch.
+    var cycle: usize = 0;
+    while (cycle < 64) : (cycle += 1) {
+        const shard = OwnerDir.createShard(std.testing.allocator, 1, .{
+            .instance_id = @intCast(cycle),
+            .owner_thread_id = cycle,
+            .route_hint = 0,
+        }).?;
+        const ref = try shard.allocLive(cycle, false);
+        const resolved = OwnerDir.resolveMetadata(ref) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u64, cycle), resolved.meta.owner_thread_id);
+        var dc = DestroyCounter{};
+        const detached = OwnerDir.detachShard(1, shard);
+        OwnerDir.retireDetachedShard(detached, null, &dc, DestroyCounter.destroy);
+    }
 }

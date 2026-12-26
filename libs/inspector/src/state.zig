@@ -919,33 +919,309 @@ pub fn Module(comptime Host: type) type {
             if (ctx) |js_ctx| state.object_table.releaseConsoleCache(js_ctx, entry.object_ids);
         }
 
-        fn exerciseBufferConsoleEventAllocationFailure(allocator: std.mem.Allocator) !void {
-            var state = InspectorState{
-                .instance_id = -1,
-                .allocator = allocator,
-                .transport = undefined,
-                .title = &.{},
-                .url = &.{},
-                .target_id = &.{},
-                .sessions = .empty,
-                .object_table = ObjectTable.init(allocator),
-            };
-            defer state.sessions.deinit(allocator);
-            defer state.deinitSynchronization();
-            defer state.object_table.deinit(null);
-            defer deinitConsoleBuffer(&state);
-            var enabled: std.ArrayList(transport_mod.SessionId) = .empty;
-            defer enabled.deinit(allocator);
-            try bufferConsoleEvent(&state, "console-json", null, &.{}, &enabled);
-        }
-
         pub const TestCases = if (@import("builtin").is_test) struct {
             pub const CommandQueue = command_queue;
             pub const ConsoleReplay = console_replay;
 
+            // The sweeps below populate every Runtime session state. Console objects are seeded straight into the table, so no engine values are needed; the placeholder context is only ever passed through.
+            const oom_ctx: backend.ActiveEngine.Context = @ptrFromInt(0x1000);
+            const oom_object_id: u64 = 100;
+            const oom_event_json = "oom-console-event";
+
+            const OomProbe = struct {
+                closed: usize = 0,
+
+                const vtable: transport_mod.Transport.VTable = .{
+                    .start = start,
+                    .deinit = deinit,
+                    .send_text = sendText,
+                    .broadcast_text = broadcastText,
+                    .close_session = closeSession,
+                };
+
+                fn start(_: *anyopaque, _: ?*anyopaque, _: transport_mod.EventHandler) !void {}
+                fn deinit(_: *anyopaque) void {}
+                fn sendText(_: *anyopaque, _: transport_mod.SessionId, _: []const u8) bool {
+                    return true;
+                }
+                fn broadcastText(_: *anyopaque, _: []const u8) void {}
+                fn closeSession(ctx: *anyopaque, _: transport_mod.SessionId) void {
+                    const probe: *OomProbe = @ptrCast(@alignCast(ctx));
+                    probe.closed += 1;
+                }
+            };
+
+            fn oomState(allocator: std.mem.Allocator, transport: *transport_mod.Transport) InspectorState {
+                return .{
+                    .instance_id = -1,
+                    .allocator = allocator,
+                    .transport = transport,
+                    .title = &.{},
+                    .url = &.{},
+                    .target_id = &.{},
+                    .sessions = .empty,
+                    .object_table = ObjectTable.init(allocator),
+                };
+            }
+
+            fn deinitOomState(state: *InspectorState) void {
+                for (state.sessions.items) |*session| console_replay.deinitQueue(state, session);
+                state.sessions.deinit(state.allocator);
+                state.object_table.deinit(null);
+                deinitConsoleBuffer(state);
+                state.deinitSynchronization();
+            }
+
+            fn seedConsoleObjects(state: *InspectorState, count: usize) !void {
+                for (0..count) |i| {
+                    try state.object_table.console_objects.put(oom_object_id + i, {});
+                    try state.object_table.console_cache.put(oom_object_id + i, {});
+                }
+            }
+
+            const OomSessionMode = enum { idle, enabled, replaying };
+
+            fn addOomSession(state: *InspectorState, id: transport_mod.SessionId, mode: OomSessionMode) !void {
+                if (!addSession(state, id)) return error.OutOfMemory;
+                const session = &state.sessions.items[state.sessions.items.len - 1];
+                switch (mode) {
+                    .idle => {},
+                    .enabled => session.runtime.enabled = true,
+                    .replaying => session.runtime.replaying = true,
+                }
+            }
+
+            // Buffer `events` console events, each owning two seeded objects, while no session reacts to them.
+            fn bufferOomEvents(state: *InspectorState, events: usize) !void {
+                var enabled: std.ArrayList(transport_mod.SessionId) = .empty;
+                defer enabled.deinit(state.allocator);
+                for (0..events) |i| {
+                    var ids: [oom_ids_per_event]u64 = undefined;
+                    for (&ids, 0..) |*id, k| id.* = oom_object_id + oom_ids_per_event * i + k;
+                    try bufferConsoleEvent(state, oom_event_json, oom_ctx, &ids, &enabled);
+                }
+            }
+
+            // Seeded console objects have no engine value, so `getForSession` cannot see them; read the lease sets with the same closed-session rule.
+            fn hasLease(state: *InspectorState, session_id: transport_mod.SessionId, id: u64) bool {
+                const leases = state.object_table.console_leases.getPtr(session_id) orelse return false;
+                return !leases.closed and leases.ids.contains(id);
+            }
+
+            fn expectNoSessionLeases(state: *InspectorState, session_id: transport_mod.SessionId, object_count: usize) !void {
+                for (0..object_count) |i| {
+                    try std.testing.expect(!hasLease(state, session_id, oom_object_id + i));
+                }
+            }
+
+            const ConsoleOomHits = struct {
+                runs: usize = 0,
+                completed: usize = 0,
+                out_of_memory: usize = 0,
+                replay_failed: usize = 0,
+                grants_rolled_back: usize = 0,
+            };
+
+            fn exerciseBufferConsoleEvent(allocator: std.mem.Allocator, hits: *ConsoleOomHits) !void {
+                const testing = std.testing;
+                hits.runs += 1;
+                var probe = OomProbe{};
+                var transport = transport_mod.Transport{ .ctx = &probe, .vtable = &OomProbe.vtable };
+                var state = oomState(allocator, &transport);
+                defer deinitOomState(&state);
+                const object_ids = [_]u64{ oom_object_id, oom_object_id + 1 };
+                try seedConsoleObjects(&state, object_ids.len);
+                try addOomSession(&state, 1, .enabled);
+                try addOomSession(&state, 2, .replaying);
+                try addOomSession(&state, 3, .enabled);
+                var enabled: std.ArrayList(transport_mod.SessionId) = .empty;
+                defer enabled.deinit(allocator);
+
+                const replaying = &state.sessions.items[1];
+                bufferConsoleEvent(&state, oom_event_json, oom_ctx, &object_ids, &enabled) catch |err| {
+                    hits.out_of_memory += 1;
+                    try testing.expectEqual(@as(usize, 0), enabled.items.len);
+                    try testing.expectEqual(@as(usize, 0), state.console_entries.items.len);
+                    try expectNoSessionLeases(&state, 1, object_ids.len);
+                    try expectNoSessionLeases(&state, 3, object_ids.len);
+                    // Session 3 failing its grant after session 1 succeeded must hand session 1's leases back.
+                    if (state.object_table.console_leases.get(1)) |first| {
+                        if (first.ids.count() == 0 and state.object_table.console_leases.contains(3)) hits.grants_rolled_back += 1;
+                    }
+                    // The replaying session either keeps a fully accounted event or was failed with nothing left queued.
+                    var queued_bytes: usize = 0;
+                    for (replaying.runtime.queue.items) |entry| queued_bytes += entry.len;
+                    try testing.expectEqual(queued_bytes, state.runtime_delivery.bytes);
+                    if (replaying.runtime.replay_failed) {
+                        hits.replay_failed += 1;
+                        try testing.expectEqual(@as(usize, 0), replaying.runtime.queue.items.len);
+                        try testing.expect(!replaying.runtime.replaying);
+                        try expectNoSessionLeases(&state, 2, object_ids.len);
+                    }
+                    return err;
+                };
+
+                hits.completed += 1;
+                try testing.expectEqual(@as(usize, 0), probe.closed);
+                try testing.expectEqualSlices(transport_mod.SessionId, &.{ 1, 3 }, enabled.items);
+                try testing.expectEqual(@as(usize, 1), state.console_entries.items.len);
+                try testing.expectEqual(@as(usize, 1), replaying.runtime.queue.items.len);
+                try testing.expectEqual(oom_event_json.len, state.runtime_delivery.bytes);
+                for (1..4) |session_id| {
+                    for (object_ids) |id| try testing.expect(hasLease(&state, @intCast(session_id), id));
+                }
+            }
+
             pub fn consoleBufferReleasesEveryPartialAllocationFailure() !void {
                 const testing = std.testing;
-                try testing.checkAllAllocationFailures(testing.allocator, exerciseBufferConsoleEventAllocationFailure, .{});
+                var hits = ConsoleOomHits{};
+                try testing.checkAllAllocationFailures(testing.allocator, exerciseBufferConsoleEvent, .{&hits});
+                // Every branch must have been reached; a sweep that only fails the first two allocations proves nothing.
+                try testing.expect(hits.runs > 12);
+                try testing.expect(hits.completed >= 1);
+                try testing.expect(hits.out_of_memory >= 8);
+                try testing.expect(hits.replay_failed >= 1);
+                try testing.expect(hits.grants_rolled_back >= 1);
+            }
+
+            const ReplayOomHits = struct {
+                runs: usize = 0,
+                completed: usize = 0,
+                failed_before_grant: usize = 0,
+                failed_after_partial_grant: usize = 0,
+            };
+
+            // Enough objects per event that the replay's lease set has to grow while earlier events are already leased.
+            const oom_buffered_events = 3;
+            const oom_ids_per_event = 4;
+            const oom_replay_object_count = oom_buffered_events * oom_ids_per_event;
+
+            fn expectReplayFailureIsolated(state: *InspectorState, hits: *ReplayOomHits) !void {
+                const testing = std.testing;
+                const session = &state.sessions.items[0];
+                try testing.expect(!session.runtime.enabled);
+                try testing.expect(!session.runtime.enabling);
+                try testing.expect(!session.runtime.replaying);
+                try testing.expectEqual(@as(usize, 0), state.runtime_delivery.bytes);
+                try expectNoSessionLeases(state, 1, oom_replay_object_count);
+                if (state.object_table.console_leases.getPtr(1)) |leases| {
+                    // Leases granted for earlier events stay quarantined until the owner drains the closed session.
+                    try testing.expect(leases.closed);
+                    if (leases.ids.count() != 0) hits.failed_after_partial_grant += 1 else hits.failed_before_grant += 1;
+                } else {
+                    hits.failed_before_grant += 1;
+                }
+            }
+
+            fn exerciseBeginReplay(allocator: std.mem.Allocator, hits: *ReplayOomHits) !void {
+                const testing = std.testing;
+                hits.runs += 1;
+                var probe = OomProbe{};
+                var transport = transport_mod.Transport{ .ctx = &probe, .vtable = &OomProbe.vtable };
+                var state = oomState(allocator, &transport);
+                defer deinitOomState(&state);
+                try seedConsoleObjects(&state, oom_replay_object_count);
+                try addOomSession(&state, 1, .idle);
+                try bufferOomEvents(&state, oom_buffered_events);
+                try testing.expect(console_replay.beginEnable(&state, 1));
+
+                const buffered = console_replay.beginReplay(&state, 1);
+                if (buffered.failed) {
+                    try testing.expect(!buffered.owned);
+                    try testing.expect(state.sessions.items[0].runtime.replay_failed);
+                    try expectReplayFailureIsolated(&state, hits);
+                    state.object_table.drainClosedConsoleSessions(oom_ctx);
+                    return error.OutOfMemory;
+                }
+                defer console_replay.freeBuffered(&state, buffered);
+                hits.completed += 1;
+                try testing.expect(buffered.started and buffered.owned);
+                try testing.expectEqual(@as(usize, oom_buffered_events), buffered.entries.len);
+                try testing.expectEqual(oom_buffered_events * oom_event_json.len, buffered.accounted_bytes);
+                try testing.expect(state.sessions.items[0].runtime.replaying);
+                try expectSessionLeases(&state, 1, oom_replay_object_count);
+            }
+
+            fn expectSessionLeases(state: *InspectorState, session_id: transport_mod.SessionId, object_count: usize) !void {
+                for (0..object_count) |i| {
+                    try std.testing.expect(hasLease(state, session_id, oom_object_id + i));
+                }
+            }
+
+            pub fn consoleReplaySnapshotReleasesEveryPartialAllocationFailure() !void {
+                const testing = std.testing;
+                var hits = ReplayOomHits{};
+                try testing.checkAllAllocationFailures(testing.allocator, exerciseBeginReplay, .{&hits});
+                try testing.expect(hits.runs > 12);
+                try testing.expect(hits.completed >= 1);
+                try testing.expect(hits.failed_before_grant >= 1);
+                try testing.expect(hits.failed_after_partial_grant >= 1);
+            }
+
+            fn exerciseEnableRuntimeAndCopyConsole(allocator: std.mem.Allocator, hits: *ReplayOomHits) !void {
+                const testing = std.testing;
+                hits.runs += 1;
+                var probe = OomProbe{};
+                var transport = transport_mod.Transport{ .ctx = &probe, .vtable = &OomProbe.vtable };
+                var state = oomState(allocator, &transport);
+                defer deinitOomState(&state);
+                try seedConsoleObjects(&state, oom_replay_object_count);
+                try addOomSession(&state, 1, .idle);
+                try bufferOomEvents(&state, oom_buffered_events);
+
+                const buffered = enableRuntimeAndCopyConsole(&state, 1);
+                if (buffered.failed) {
+                    try testing.expect(!buffered.owned);
+                    try expectReplayFailureIsolated(&state, hits);
+                    state.object_table.drainClosedConsoleSessions(oom_ctx);
+                    return error.OutOfMemory;
+                }
+                defer freeBufferedConsole(&state, buffered);
+                hits.completed += 1;
+                try testing.expect(buffered.owned);
+                try testing.expectEqual(@as(usize, oom_buffered_events), buffered.entries.len);
+                try testing.expect(state.sessions.items[0].runtime.enabled);
+                try expectSessionLeases(&state, 1, oom_replay_object_count);
+            }
+
+            pub fn enableRuntimeCopyReleasesEveryPartialAllocationFailure() !void {
+                const testing = std.testing;
+                var hits = ReplayOomHits{};
+                try testing.checkAllAllocationFailures(testing.allocator, exerciseEnableRuntimeAndCopyConsole, .{&hits});
+                try testing.expect(hits.runs > 12);
+                try testing.expect(hits.completed >= 1);
+                try testing.expect(hits.failed_before_grant >= 1);
+                try testing.expect(hits.failed_after_partial_grant >= 1);
+            }
+
+            const CommandOomHits = struct { runs: usize = 0, completed: usize = 0, out_of_memory: usize = 0 };
+
+            fn exerciseCommandAdmit(allocator: std.mem.Allocator, hits: *CommandOomHits) !void {
+                const testing = std.testing;
+                hits.runs += 1;
+                var queue = command_queue.Queue{};
+                defer command_queue.deinit(&queue, allocator);
+                // The first message takes the drain slot without copying anything.
+                try testing.expect(try command_queue.admit(&queue, allocator, 7, "active"));
+                const drains = command_queue.admit(&queue, allocator, 7, "queued") catch |err| {
+                    hits.out_of_memory += 1;
+                    try testing.expectEqual(@as(usize, 0), queue.messages.items.len);
+                    try testing.expectEqual(@as(usize, 0), queue.bytes);
+                    return err;
+                };
+                hits.completed += 1;
+                try testing.expect(!drains);
+                try testing.expectEqual(@as(usize, 1), queue.messages.items.len);
+                try testing.expectEqual(@as(usize, "queued".len), queue.bytes);
+            }
+
+            pub fn commandQueueAdmitReleasesEveryPartialAllocationFailure() !void {
+                const testing = std.testing;
+                var hits = CommandOomHits{};
+                try testing.checkAllAllocationFailures(testing.allocator, exerciseCommandAdmit, .{&hits});
+                try testing.expect(hits.runs >= 3);
+                try testing.expect(hits.completed >= 1);
+                try testing.expect(hits.out_of_memory >= 2);
             }
 
             pub fn closedSessionRejectsLateConsoleChildren() !void {
@@ -1311,13 +1587,13 @@ pub fn Module(comptime Host: type) type {
             const pending = state.console_entries.items[state.console_entries_head..];
             const n = pending.len;
             if (n == 0) return .{};
-            const out = state.allocator.alloc([]u8, n) catch return .{};
+            const out = state.allocator.alloc([]u8, n) catch return failEnableCopyLocked(state, session_id);
             var filled: usize = 0;
             for (pending) |entry| {
                 const dup = state.allocator.dupe(u8, entry.json) catch {
                     for (out[0..filled]) |e| state.allocator.free(e);
                     state.allocator.free(out);
-                    return .{};
+                    return failEnableCopyLocked(state, session_id);
                 };
                 out[filled] = dup;
                 filled += 1;
@@ -1326,17 +1602,22 @@ pub fn Module(comptime Host: type) type {
                 state.object_table.grantConsoleLease(session_id, entry.object_ids) catch {
                     for (out) |entry_copy| state.allocator.free(entry_copy);
                     state.allocator.free(out);
-                    for (state.sessions.items) |*session| {
-                        if (session.id == session_id) {
-                            session.runtime.enabled = false;
-                            break;
-                        }
-                    }
-                    state.object_table.markConsoleSessionClosed(session_id);
-                    return .{ .failed = true };
+                    return failEnableCopyLocked(state, session_id);
                 };
             }
             return .{ .entries = out, .owned = true };
+        }
+
+        // Called under state.mutex. A copy that cannot be completed must not leave the session enabled without its replay.
+        fn failEnableCopyLocked(state: *InspectorState, session_id: transport_mod.SessionId) BufferedConsole {
+            for (state.sessions.items) |*session| {
+                if (session.id == session_id) {
+                    session.runtime.enabled = false;
+                    break;
+                }
+            }
+            state.object_table.markConsoleSessionClosed(session_id);
+            return .{ .failed = true };
         }
 
         pub fn freeBufferedConsole(state: *InspectorState, buffered: BufferedConsole) void {

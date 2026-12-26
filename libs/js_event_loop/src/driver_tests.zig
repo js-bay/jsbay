@@ -1497,3 +1497,22 @@ test "Driver.runFor releases the drive session on return" {
     }, 1);
     try std.testing.expect(driver.loop.run_state.load(.acquire) == .idle);
 }
+
+test "Driver.create releases every partial allocation failure" {
+    const Sweep = struct {
+        runs: usize = 0,
+        completed: usize = 0,
+
+        fn exercise(allocator: std.mem.Allocator, self: *@This()) !void {
+            self.runs += 1;
+            const driver = try js_event_loop.Driver.create(allocator);
+            driver.destroy();
+            self.completed += 1;
+        }
+    };
+    var sweep = Sweep{};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Sweep.exercise, .{&sweep});
+    // The driver and its loop are separate allocations; one run per failure point plus the clean run.
+    try std.testing.expect(sweep.runs >= 3);
+    try std.testing.expect(sweep.completed >= 1);
+}

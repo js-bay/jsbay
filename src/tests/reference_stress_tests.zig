@@ -35,6 +35,8 @@ const Population = struct {
     rooted: []bool,
     has_weak: []bool,
     created: usize = 0,
+    /// How many objects took each of the four handle shapes chosen in `spawnBatch`.
+    kind_counts: [4]usize = @splat(0),
 
     fn init(allocator: std.mem.Allocator, id: i32) !Population {
         const globals = try allocator.alloc(Global, total);
@@ -74,6 +76,7 @@ const Population = struct {
             try testing.expect(weakcb.attachFinalizer(id, obj, null, countFinalized));
             // 0: Global only, 1: Weak only, 2: both, 3: neither beyond the finalizer.
             const kind = rng.random().uintLessThan(u8, 4);
+            self.kind_counts[kind] += 1;
             if (kind == 0 or kind == 2) {
                 self.globals[i] = Global.init(id, obj);
                 self.rooted[i] = true;
@@ -153,6 +156,13 @@ test "reference stress: Global, Weak and finalizer churn is fully accounted for 
     }
 
     try helpers.expectEvalEquals(id, "1 + 1", "2");
+    // The seeded generator must have produced every handle shape, otherwise part of the churn silently went untested.
+    var kinds_total: usize = 0;
+    for (population.kind_counts) |count| {
+        try testing.expect(count > 0);
+        kinds_total += count;
+    }
+    try testing.expectEqual(total, kinds_total);
     engine.destroy(id);
     destroyed = true;
 

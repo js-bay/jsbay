@@ -9,6 +9,31 @@ const runtime_control = @import("../runtime/runtime_control.zig");
 const identity_cache = @import("../inspector/source_identity_cache.zig");
 const helpers = @import("test_helpers.zig");
 
+/// `Smith.slice` takes a little-endian u32 length before the bytes, so every corpus entry has to carry that header or its first four bytes are swallowed as the length.
+fn seed(comptime body: []const u8) []const u8 {
+    const Storage = struct {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, body.len))) ++ body[0..body.len].*;
+    };
+    return &Storage.bytes;
+}
+
+/// Branch counters shared by the corpus-driven runs; the tests assert each branch ran so a corpus that stops reaching it fails instead of passing silently.
+const LifecycleHits = struct {
+    evaluated: usize = 0,
+    no_copy_buffers: usize = 0,
+    retained: usize = 0,
+    stale_retains: usize = 0,
+    released: usize = 0,
+    text_reads: usize = 0,
+    gc_runs: usize = 0,
+    bounded_evals: usize = 0,
+};
+
+const IdentityHits = struct {
+    decoded: usize = 0,
+    encoded: usize = 0,
+};
+
 const BufferTracker = struct {
     allocated: usize = 0,
     freed: usize = 0,
@@ -28,6 +53,7 @@ const PersistentEngine = struct {
     runs: usize = 0,
     has_execution_budget: bool = false,
     tracker: BufferTracker = .{},
+    hits: LifecycleHits = .{},
 
     fn ensure(self: *PersistentEngine) !i32 {
         if (self.id) |id| {
@@ -59,12 +85,13 @@ const PersistentEngine = struct {
     }
 };
 
-fn fuzzIdentityCacheEnvelope(_: void, smith: *testing.Smith) !void {
+fn fuzzIdentityCacheEnvelope(hits: *IdentityHits, smith: *testing.Smith) !void {
     var buf: [512]u8 = undefined;
     const len = smith.slice(&buf);
     const input = buf[0..len];
 
     if (identity_cache.decode(input)) |entry| {
+        hits.decoded += 1;
         try testing.expect(entry.effective_url.len > 0);
         try testing.expect(entry.bytecode.len > 0);
         try testing.expect(std.mem.indexOfScalar(u8, entry.effective_url, 0) == null);
@@ -78,6 +105,7 @@ fn fuzzIdentityCacheEnvelope(_: void, smith: *testing.Smith) !void {
     const url = input[0..split];
     const code = input[split..];
     if (identity_cache.encode(testing.allocator, url, code)) |encoded| {
+        hits.encoded += 1;
         defer testing.allocator.free(encoded);
         const decoded = identity_cache.decode(encoded) orelse return error.ExpectedDecodedArtifact;
         try testing.expectEqualStrings(url, decoded.effective_url);
@@ -93,6 +121,7 @@ fn fuzzBoundedEval(state: *PersistentEngine, smith: *testing.Smith) !void {
 
     const res = engine.evalScript(id, buf[0..len], "<fuzz>");
     helpers.freeEvalResult(res);
+    state.hits.bounded_evals += 1;
 }
 
 fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
@@ -123,6 +152,7 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                 if (st == 0 and val != 0) {
                     handles[slot] = val;
                     live[slot] = true;
+                    state.hits.evaluated += 1;
                 }
             },
             1 => {
@@ -142,7 +172,8 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                         var loc: u64 = 0;
                         const st = c_api.jsbay_local_new_array_buffer_no_copy(scope, ctx.mem.ptr, ctx.mem.len, BufferTracker.dealloc, ctx.tracker, &loc);
                         if (st != 0) return st;
-                        return c_api.jsbay_scope_escape(scope, loc, &ctx.out_val);
+                        // A turn has no parent scope to escape into; retaining yields the owned public handle the later operations use.
+                        return c_api.jsbay_local_retain(scope, loc, &ctx.out_val);
                     }
                 };
                 var nctx = NoCopyCtx{ .mem = mem, .tracker = &state.tracker };
@@ -150,6 +181,7 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                 if (st == 0 and nctx.out_val != 0) {
                     handles[slot] = nctx.out_val;
                     live[slot] = true;
+                    state.hits.no_copy_buffers += 1;
                 }
             },
             2 => {
@@ -160,8 +192,10 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                     if (live[dst]) _ = c_api.jsbay_value_release(handles[dst]);
                     handles[dst] = retained;
                     live[dst] = true;
+                    state.hits.retained += 1;
                 } else if (!live[slot] and handles[slot] != 0) {
                     try testing.expect(st != 0);
+                    state.hits.stale_retains += 1;
                 }
             },
             3 => {
@@ -169,6 +203,7 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                 if (live[slot]) {
                     try testing.expectEqual(@as(c_int, 0), rel_st);
                     live[slot] = false;
+                    state.hits.released += 1;
                 }
             },
             4, 5 => {
@@ -192,9 +227,12 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                     }
                 };
                 var tctx = TextCtx{ .handle = handles[slot], .utf16 = (op == 5) };
-                _ = c_api.jsbay_engine_with_turn(id, TextCtx.run, &tctx);
+                if (c_api.jsbay_engine_with_turn(id, TextCtx.run, &tctx) == 0) state.hits.text_reads += 1;
             },
-            6 => _ = c_api.jsbay_engine_run_gc(id),
+            6 => {
+                _ = c_api.jsbay_engine_run_gc(id);
+                state.hits.gc_runs += 1;
+            },
             else => unreachable,
         }
     }
@@ -210,15 +248,18 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
 }
 
 test "fuzz source_identity_cache: decode and encode roundtrip" {
-    try testing.fuzz({}, fuzzIdentityCacheEnvelope, .{
+    var hits = IdentityHits{};
+    try testing.fuzz(&hits, fuzzIdentityCacheEnvelope, .{
         .corpus = &.{
-            "",
-            "JBSURL01\x03\x00\x00\x00urlbytecode",
-            "JBSURL01\x00\x00\x00\x00bytecode",
-            "JBSURL01\xff\xff\xff\xffurl",
-            "JBSURL01\x03\x00\x00\x00a\x00bbytecode",
+            seed(""),
+            seed("JBSURL01\x03\x00\x00\x00urlbytecode"),
+            seed("JBSURL01\x00\x00\x00\x00bytecode"),
+            seed("JBSURL01\xff\xff\xff\xffurl"),
+            seed("JBSURL01\x03\x00\x00\x00a\x00bbytecode"),
         },
     });
+    try testing.expect(hits.decoded > 0);
+    try testing.expect(hits.encoded > 0);
 }
 
 test "fuzz jsbay engine: evalScript handles arbitrary inputs within limits" {
@@ -228,15 +269,16 @@ test "fuzz jsbay engine: evalScript handles arbitrary inputs within limits" {
     if (!state.has_execution_budget) return error.SkipZigTest;
     try testing.fuzz(&state, fuzzBoundedEval, .{
         .corpus = &.{
-            "",
-            "1 + 2",
-            "throw new Error('x')",
-            "JSON.parse('{\"a\":[1,2,3]}')",
-            "while (true) {}",
-            "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; } f(10000);",
-            "\xff\xfe\x00",
+            seed(""),
+            seed("1 + 2"),
+            seed("throw new Error('x')"),
+            seed("JSON.parse('{\"a\":[1,2,3]}')"),
+            seed("while (true) {}"),
+            seed("function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; } f(10000);"),
+            seed("\xff\xfe\x00"),
         },
     });
+    try testing.expect(state.hits.bounded_evals >= 7);
 }
 
 test "fuzz jsbay c_api: stateful handle, SSO, and no-copy buffer lifecycle" {
@@ -244,12 +286,23 @@ test "fuzz jsbay c_api: stateful handle, SSO, and no-copy buffer lifecycle" {
     defer state.deinit();
     try testing.fuzz(&state, fuzzCApiLifecycle, .{
         .corpus = &.{
-            "",
-            "\x00\x00\x02\x08\x03\x00\x04\x01\x05\x01\x06\x00",
-            "\x01\x00\x02\x00\x03\x00\x06\x00",
-            "\x01\x02\x03\x02\x02\x02\x06\x00",
+            seed(""),
+            // Each pair is (operation, slot): evaluate, no-copy buffer, retain into another slot, UTF-8 and UTF-16 reads, GC, release both.
+            seed("\x00\x00\x01\x01\x02\x08\x04\x00\x05\x00\x06\x00\x03\x01\x03\x00"),
+            seed("\x01\x00\x01\x00\x06\x00"),
+            seed("\x00\x02\x04\x02\x05\x02\x03\x02\x03\x02"),
+            // Retaining a released handle must be refused.
+            seed("\x00\x00\x03\x00\x02\x00"),
         },
     });
     state.deinit();
     try testing.expectEqual(state.tracker.allocated, state.tracker.freed);
+    // Every lifecycle branch has to be reached by the corpus alone.
+    try testing.expect(state.hits.evaluated > 0);
+    try testing.expect(state.hits.no_copy_buffers > 0);
+    try testing.expect(state.hits.retained > 0);
+    try testing.expect(state.hits.stale_retains > 0);
+    try testing.expect(state.hits.released > 0);
+    try testing.expect(state.hits.text_reads > 0);
+    try testing.expect(state.hits.gc_runs > 0);
 }

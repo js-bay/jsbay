@@ -73,6 +73,7 @@ pub fn addSimplePackageTest(
     optimize: std.builtin.OptimizeMode,
     link_libc: bool,
     test_filter: ?[]const u8,
+    sanitize_thread: ?bool,
 ) *std.Build.Step.Compile {
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -80,6 +81,7 @@ pub fn addSimplePackageTest(
             .target = target,
             .optimize = optimize,
             .link_libc = link_libc,
+            .sanitize_thread = sanitize_thread,
             .imports = &.{.{ .name = mod_name, .module = mod }},
         }),
         .filters = if (test_filter) |filter| &.{filter} else &.{},

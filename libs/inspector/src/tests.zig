@@ -13,6 +13,7 @@ const InspectorTestApi = struct {
 comptime {
     _ = @import("protocol_tests.zig");
     _ = @import("fuzz_tests.zig");
+    _ = @import("oom_tests.zig");
 }
 
 const Probe = struct {
@@ -243,6 +244,18 @@ const StateTestHost = struct {
 
 test "console buffer releases every partial allocation failure" {
     try inspector.modules.state(StateTestHost).TestCases.consoleBufferReleasesEveryPartialAllocationFailure();
+}
+
+test "console replay snapshot releases every partial allocation failure" {
+    try inspector.modules.state(StateTestHost).TestCases.consoleReplaySnapshotReleasesEveryPartialAllocationFailure();
+}
+
+test "enabling Runtime with a console copy releases every partial allocation failure" {
+    try inspector.modules.state(StateTestHost).TestCases.enableRuntimeCopyReleasesEveryPartialAllocationFailure();
+}
+
+test "command queue admission releases every partial allocation failure" {
+    try inspector.modules.state(StateTestHost).TestCases.commandQueueAdmitReleasesEveryPartialAllocationFailure();
 }
 
 test "Runtime enable replay queues concurrent events in order and stays bounded" {

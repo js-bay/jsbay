@@ -12,7 +12,12 @@ fn root(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
 fn makeTemp(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
     var random: [12]u8 = undefined;
     io.random(&random);
-    const directory = try std.fmt.allocPrint(allocator, "/tmp/{s}-{s}", .{ prefix, std.fmt.bytesToHex(random, .lower) });
+    const base = testing.environ.getAlloc(allocator, "TMPDIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => try allocator.dupe(u8, "/tmp"),
+        else => return err,
+    };
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    const directory = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}", .{ if (trimmed.len == 0) "/tmp" else trimmed, prefix, std.fmt.bytesToHex(random, .lower) });
     try Dir.cwd().createDir(io, directory, .default_dir);
     return directory;
 }
@@ -140,13 +145,10 @@ test "zev delegates to the published wake_loop package without importing the eng
     try expectContains(manifest, "\"readme.md\"");
     const build = try read(allocator, io, cwd, &.{ "libs", "zev", "build.zig" });
     const support = try read(allocator, io, cwd, &.{ "libs", "zev", "build_support.zig" });
-    const native = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "native.zig" });
     const root_source = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "root.zig" });
-    try expectContains(native, "const uses_futex = builtin.os.tag == .linux;");
-    try expectContains(native, "const PthreadState = struct");
-    try expectContains(native, "@import(\"ohos_pthread\")");
-    try expectContains(native, "pthread_mutex_t");
-    try expectNotContains(native, "extern fn jsbay_");
+    for ([_][]const u8{ "loop.zig", "native.zig", "sync.zig" }) |removed| {
+        try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev", "src", removed }));
+    }
     try expectContains(build, ".@\"ohos-sysroot\" = if (ohos) ohos_sysroot else null");
     try expectContains(manifest, ".wake_loop = .{");
     try expectContains(manifest, ".url = \"git+https://github.com/js-bay/wake_loop.git#");
@@ -175,9 +177,6 @@ test "zev delegates to the published wake_loop package without importing the eng
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.c" }));
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.h" }));
 
-    const loop = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "loop.zig" });
-    for ([_][]const u8{ "Task", "RunOnceHooks", "RunOnceResult", "postTask", "takeTasks", "takeTaskForOwner", "releaseAllTasks", "closeTasks", "task_mutex", "tasks_closed", "std.ArrayList(Task)" }) |needle| try expectNotContains(loop, needle);
-
     const zig_sources = try sources(allocator, io, cwd, try path(allocator, package, &.{"src"}));
     var source_lines = std.mem.splitScalar(u8, zig_sources, '\n');
     while (source_lines.next()) |name| {
@@ -196,6 +195,65 @@ test "zev delegates to the published wake_loop package without importing the eng
         const lowered = try std.ascii.allocLowerString(allocator, text);
         const independent = if (std.mem.endsWith(u8, name, "/build.zig.zon")) try std.mem.replaceOwned(u8, allocator, lowered, "https://github.com/js-bay/wake_loop.git#", "") else lowered;
         for ([_][]const u8{ "jsbay", "js-bay", "jsbay" }) |engine_name| try expectNotContains(independent, engine_name);
+    }
+}
+
+fn collectRoots(allocator: std.mem.Allocator, io: std.Io, package: []const u8, roots: *std.ArrayList([]const u8)) !void {
+    const build = try Dir.cwd().readFileAlloc(io, try path(allocator, package, &.{"build.zig"}), allocator, .limited(1024 * 1024));
+    const marker = "b.path(\"";
+    var rest = build;
+    while (std.mem.indexOf(u8, rest, marker)) |start| {
+        rest = rest[start + marker.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+        const candidate = rest[0..end];
+        if (std.mem.startsWith(u8, candidate, "src/") and std.mem.endsWith(u8, candidate, ".zig")) {
+            try roots.append(allocator, try path(allocator, package, &.{candidate}));
+        }
+        rest = rest[end + 1 ..];
+    }
+}
+
+test "every package source file is reachable from a build root" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = testing.io;
+    const cwd = try root(allocator, io);
+
+    for ([_][]const u8{ "zev", "js_event_loop", "paged_slab", "inspector", "inspector_transport" }) |name| {
+        const package = try path(allocator, cwd, &.{ "libs", name });
+        var queue: std.ArrayList([]const u8) = .empty;
+        try collectRoots(allocator, io, package, &queue);
+        try testing.expect(queue.items.len != 0);
+
+        var reached: std.StringHashMapUnmanaged(void) = .empty;
+        while (queue.pop()) |file| {
+            if ((try reached.getOrPut(allocator, file)).found_existing) continue;
+            const text = Dir.cwd().readFileAlloc(io, file, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            var remaining = text;
+            while (std.mem.indexOf(u8, remaining, "@import(\"")) |start| {
+                remaining = remaining[start + "@import(\"".len ..];
+                const end = std.mem.indexOfScalar(u8, remaining, '"') orelse break;
+                const imported = remaining[0..end];
+                if (std.mem.endsWith(u8, imported, ".zig")) {
+                    try queue.append(allocator, try std.fs.path.resolve(allocator, &.{ std.fs.path.dirname(file) orelse return error.InvalidPath, imported }));
+                }
+                remaining = remaining[end + 1 ..];
+            }
+        }
+
+        const listing = try sources(allocator, io, cwd, try path(allocator, package, &.{"src"}));
+        var lines = std.mem.splitScalar(u8, listing, '\n');
+        while (lines.next()) |file| {
+            if (file.len == 0) continue;
+            if (!reached.contains(file)) {
+                std.debug.print("unreachable package source: {s}\n", .{file});
+                return error.UnreachablePackageSource;
+            }
+        }
     }
 }
 
