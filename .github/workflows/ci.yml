@@ -681,7 +681,7 @@ jobs:
           zig build -Dbackend=quickjs_ng -Dlibrary-only=true -Doptimize=ReleaseFast -Dinspector-transport=false --prefix "$core" --summary all
           cmake -S sdk/node -B "$addon" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node"
           cmake --build "$addon" --config Release
-          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node tests/node-sdk/native_consumer.cjs
+          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node --expose-gc tests/node-sdk/native_consumer.cjs
 
       - name: QuickJS GC stress
         shell: bash

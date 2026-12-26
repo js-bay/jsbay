@@ -164,20 +164,19 @@ async function main() {
     await syncEngine.closeAsync()
   }
   assert.ok(!addon.Engine.listEngines().includes(syncEngine.id), 'synchronous closeAsync destroys native engine')
-  if (typeof global.gc === 'function') {
-    const createUnclosedSync = () => {
-      const unclosed = addon.Engine.create({ mode: 'synchronous' })
-      assert.equal(unclosed.evaluate('1 + 1'), 2)
-      assert.ok(addon.Engine.listEngines().includes(unclosed.id), 'synchronous engine is live before GC')
-      return unclosed.id
-    }
-    const leakedId = createUnclosedSync()
-    for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leakedId); attempt++) {
-      global.gc()
-      await new Promise(resolve => setImmediate(resolve))
-    }
-    assert.ok(!addon.Engine.listEngines().includes(leakedId), 'unclosed synchronous engine is destroyed on GC')
+  assert.equal(typeof global.gc, 'function', 'native_consumer.cjs must run with --expose-gc')
+  const createUnclosedSync = () => {
+    const unclosed = addon.Engine.create({ mode: 'synchronous' })
+    assert.equal(unclosed.evaluate('1 + 1'), 2)
+    assert.ok(addon.Engine.listEngines().includes(unclosed.id), 'synchronous engine is live before GC')
+    return unclosed.id
   }
+  const leakedId = createUnclosedSync()
+  for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leakedId); attempt++) {
+    global.gc()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.ok(!addon.Engine.listEngines().includes(leakedId), 'unclosed synchronous engine is destroyed on GC')
   console.log('node SDK consumer passed')
 }
 

@@ -657,6 +657,14 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
             item = c->pending_rejections.front();
             c->pending_rejections.pop_front();
         }
+        struct ItemReleaseGuard {
+            EscargotContextOpaque *ctx;
+            EscargotContextOpaque::PendingRejection &rec;
+            ~ItemReleaseGuard() {
+                release(ctx, rec.promise);
+                release(ctx, rec.reason);
+            }
+        } item_guard{c, item};
         bool stopped = false;
         if (c->error_observer_fn) {
             {
@@ -667,16 +675,22 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
                     release(c, evicted.promise);
                     release(c, evicted.reason);
                 }
-                c->observer_reported.push_back({static_cast<ValueRef *>(retain(c, item.promise)),
-                                               static_cast<ValueRef *>(retain(c, item.reason))});
+                ValueRef *p_keep = nullptr;
+                ValueRef *r_keep = nullptr;
+                try {
+                    p_keep = static_cast<ValueRef *>(retain(c, item.promise));
+                    r_keep = static_cast<ValueRef *>(retain(c, item.reason));
+                    c->observer_reported.push_back({p_keep, r_keep});
+                } catch (...) {
+                    if (p_keep) release(c, p_keep);
+                    if (r_keep) release(c, r_keep);
+                }
             }
             notifyErrorObserver(c, 1, item.promise, item.reason);
             // An interrupt requested by the observer stops the batch; later candidates stay queued.
             stopped = shouldStopPendingJobDrain(c);
         }
         dispatchRejection(c, false, item.reason);
-        release(c, item.promise);
-        release(c, item.reason);
         if (stopped || shouldStopPendingJobDrain(c)) break;
     }
 }

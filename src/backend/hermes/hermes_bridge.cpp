@@ -2214,12 +2214,17 @@ extern "C" HermesOpResult hermes_value_to_string_result(JsbayHermesContext *c, H
         return out;
     }
 }
+static HermesBoolOpResult hboolOom() { return HermesBoolOpResult{false, nullptr, true}; }
 static HermesBoolOpResult hboolFail(JsbayHermesContextOpaque *c, jsi::Value &&exc) {
-    HermesBoolOpResult out{false, nullptr};
-    out.exception = retainMove(c, std::move(exc));
-    return out;
+    try {
+        HermesBoolOpResult out{false, nullptr, false};
+        out.exception = retainMove(c, std::move(exc));
+        return out;
+    } catch (...) {
+        return hboolOom();
+    }
 }
-static HermesBoolOpResult hboolOk(bool v) { return HermesBoolOpResult{v, nullptr}; }
+static HermesBoolOpResult hboolOk(bool v) { return HermesBoolOpResult{v, nullptr, false}; }
 
 extern "C" HermesOpResult hermes_get_property_result(JsbayHermesContext *c, HermesValue obj, const char *key) {
     HermesOpResult out{nullptr, nullptr};
@@ -4250,10 +4255,8 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                     uint64_t id = 0;
                     if (!hermes_rejection_id(args, count, &id) || (!ctx->rejection_fn && !ctx->error_observer_fn)) return jsi::Value(false);
                     if (ctx->tracker_pending_unhandled_ids.find(id) == ctx->tracker_pending_unhandled_ids.end()) {
-                        while (ctx->tracker_pending_unhandled.size() >= JsbayHermesContextOpaque::kMaxPendingRejections) {
-                            const uint64_t evict_id = ctx->tracker_pending_unhandled.front().id;
-                            ctx->tracker_pending_unhandled.pop_front();
-                            ctx->tracker_pending_unhandled_ids.erase(evict_id);
+                        if (ctx->tracker_pending_unhandled.size() >= JsbayHermesContextOpaque::kMaxPendingRejections) {
+                            return jsi::Value(false);
                         }
                         ctx->tracker_pending_unhandled_ids.insert(id);
                         inserted = true;
@@ -4373,20 +4376,20 @@ extern "C" HermesOpResult hermes_set_atom_result(JsbayHermesContext *c, HermesVa
 }
 
 extern "C" HermesBoolOpResult hermes_has_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
-    if (!c || !c->rt || !atom) return hboolOk(false);
+    if (!c || !c->rt || !atom) return hboolOom();
     if (hermesIsNullish(obj)) return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
     try {
         if (!asVal(obj)->isObject()) return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
         return hboolOk(asVal(obj)->getObject(*c->rt).hasProperty(*c->rt, hermesAtomName(*c->rt, atom)));
     } catch (const jsi::JSError &e) {
-        try { return hboolFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return hboolOk(false); }
+        try { return hboolFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return hboolOom(); }
     } catch (...) {
-        return hboolOk(false);
+        return hboolOom();
     }
 }
 
 extern "C" HermesBoolOpResult hermes_delete_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
-    if (!c || !c->rt || !atom) return hboolOk(false);
+    if (!c || !c->rt || !atom) return hboolOom();
     if (hermesIsNullish(obj)) return hboolFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
     try {
         auto &rt = *c->rt;
@@ -4398,9 +4401,9 @@ extern "C" HermesBoolOpResult hermes_delete_atom_result(JsbayHermesContext *c, H
         jsi::Value ok = c->pristine_reflect_delete_property->call(rt, target, key);
         return hboolOk(ok.isBool() && ok.getBool());
     } catch (const jsi::JSError &e) {
-        try { return hboolFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return hboolOk(false); }
+        try { return hboolFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return hboolOom(); }
     } catch (...) {
-        return hboolOk(false);
+        return hboolOom();
     }
 }
 

@@ -836,6 +836,9 @@ fn handleBridgeBoolResult(
         out_exception.* = captureOwnedBackendResult(frame, res.exception) orelse return error.OutOfMemory;
         return error.Exception;
     }
+    if (comptime @hasField(@TypeOf(res), "oom")) {
+        if (res.oom) return error.OutOfMemory;
+    }
     out_has.* = res.value;
 }
 
