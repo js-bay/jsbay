@@ -286,7 +286,7 @@ pub fn postGcWithAllocator(allocator: std.mem.Allocator, instance_id: i32, gener
     };
     task.* = .{ .allocator = allocator, .instance_id = instance_id, .inst = lease.inst };
     const token: dispatch.InstanceToken = .{ .instance_id = instance_id, .generation = generation };
-    const accepted = dispatch.postTaskWithToken(token, .{
+    switch (dispatch.postTaskWithTokenDetailed(token, .{
         .ctx = @ptrCast(task),
         .run = runGcTask,
         .cancel = cancelGcTask,
@@ -296,13 +296,19 @@ pub fn postGcWithAllocator(allocator: std.mem.Allocator, instance_id: i32, gener
         .resource_bytes = @sizeOf(GcTask),
         .admission_check = canAdmitGc,
         .on_admitted = onAdmitGc,
-    });
-    if (!accepted) {
-        lease.inst.gc_state.store(.idle, .release);
-        allocator.destroy(task);
-        return error.QueueRejected;
+    })) {
+        .ok => return true,
+        .closed => {
+            lease.inst.gc_state.store(.idle, .release);
+            allocator.destroy(task);
+            return error.ShutdownInProgress;
+        },
+        .rejected => {
+            lease.inst.gc_state.store(.idle, .release);
+            allocator.destroy(task);
+            return error.QueueRejected;
+        },
     }
-    return true;
 }
 
 /// Generation-scoped asynchronous GC request posted to the engine event loop. Redundant requests are debounced.

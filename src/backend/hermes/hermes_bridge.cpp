@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -88,6 +89,8 @@ struct JsbayHermesContextOpaque {
     std::unique_ptr<jsi::Function> pristine_reflect_delete_property;
     // Pristine Reflect.get so primitive property reads keep the primitive as the getter receiver.
     std::unique_ptr<jsi::Function> pristine_reflect_get;
+    // Pristine Reflect.set so primitive property writes invoke inherited setters with the primitive receiver.
+    std::unique_ptr<jsi::Function> pristine_reflect_set;
     // Pristine TypeError constructor so host-generated TypeErrors keep their name when the page replaces globalThis.TypeError.
     std::unique_ptr<jsi::Function> pristine_type_error;
     std::unique_ptr<jsi::Object> pristine_dataview_proto;
@@ -462,9 +465,12 @@ extern "C" JsbayHermesContext *hermes_context_new(JsbayHermesRuntime *rt) {
         c->pristine_reflect_delete_property = std::make_unique<jsi::Function>(std::move(del));
         auto get = Reflect.getPropertyAsFunction(*c->rt, "get");
         c->pristine_reflect_get = std::make_unique<jsi::Function>(std::move(get));
+        auto set = Reflect.getPropertyAsFunction(*c->rt, "set");
+        c->pristine_reflect_set = std::make_unique<jsi::Function>(std::move(set));
     } catch (...) {
         c->pristine_reflect_delete_property.reset();
         c->pristine_reflect_get.reset();
+        c->pristine_reflect_set.reset();
     }
     try {
         auto proto = c->rt->global()
@@ -3265,7 +3271,21 @@ static std::string hermesSanitizeBytecodeBasename(const char *filename, size_t f
                 clean.push_back(ch);
             }
         }
-        base = clean.empty() ? "script.js" : clean;
+        while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+        base = (clean.empty() || clean == "." || clean == "..") ? "script.js" : clean;
+        // Avoid Windows reserved device basenames (CON, PRN, AUX, NUL, COM1-9, LPT1-9) even with extensions.
+        auto dot = base.find('.');
+        std::string stem = (dot == std::string::npos) ? base : base.substr(0, dot);
+        std::string upper;
+        upper.reserve(stem.size());
+        for (unsigned char ch : stem) upper.push_back(static_cast<char>(std::toupper(ch)));
+        bool reserved = (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL");
+        if (!reserved && upper.size() == 4 &&
+            ((upper.compare(0, 3, "COM") == 0) || (upper.compare(0, 3, "LPT") == 0)) &&
+            upper[3] >= '1' && upper[3] <= '9') {
+            reserved = true;
+        }
+        if (reserved) base.insert(base.begin(), '_');
     }
     return base;
 }
@@ -3377,6 +3397,7 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         out.err = dupCString("null source");
         return out;
     }
+    try {
     // Prefer a temp path whose basename matches the caller's filename so -g1 debug info / stack traces carry "my-module.js" etc.
     std::string base = hermesSanitizeBytecodeBasename(filename, filename_len);
 #ifdef _WIN32
@@ -3401,6 +3422,11 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         DeleteFileA(err_path.c_str());
         RemoveDirectoryA(dir.c_str());
     };
+    struct WinDirGuard {
+        decltype(cleanupDir) &fn;
+        bool active = true;
+        ~WinDirGuard() { if (active) fn(); }
+    } win_guard{cleanupDir};
 
     {
         std::ofstream js(js_path, std::ios::binary | std::ios::trunc);
@@ -3589,6 +3615,10 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     out.len = bytes.size();
     return out;
 #endif
+    } catch (...) {
+        out.err = dupCString("oom");
+        return out;
+    }
 }
 
 extern "C" void hermes_compile_result_free(HermesCompileResult r) {
@@ -4101,6 +4131,11 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                             hermes_notify_error_observer(c, 2, promise_val, reason_val);
                         }
                     }
+                    if (tracker_generation != c->rejection_registration_generation ||
+                        c->rejection_fn != callback || c->rejection_ud != userdata) {
+                        if (observer_interrupted) break;
+                        continue;
+                    }
                     c->tracker_pending_handled.push_back({item.id, reason_str});
                 } else if (item.promise.isObject()) {
                     try {
@@ -4400,8 +4435,18 @@ extern "C" HermesOpResult hermes_set_atom_result(JsbayHermesContext *c, HermesVa
     if (!c || !c->rt || !atom) return out;
     try {
         if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
-        if (!asVal(obj)->isObject()) return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
         jsi::Value v = val ? jsi::Value(*c->rt, *asVal(val)) : jsi::Value::undefined();
+        if (!asVal(obj)->isObject()) {
+            jsi::Object target(*c->rt);
+            if (!hermesToObjectTarget(c, obj, &target) || !c->pristine_reflect_set) {
+                return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+            }
+            auto &s = *static_cast<std::string *>(atom);
+            jsi::String key = jsi::String::createFromUtf8(*c->rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
+            jsi::Value ok = c->pristine_reflect_set->call(*c->rt, target, key, v, *asVal(obj));
+            if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());
+            return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+        }
         asVal(obj)->getObject(*c->rt).setProperty(*c->rt, hermesAtomName(*c->rt, atom), v);
         return hopOk(c, jsi::Value::undefined());
     } catch (const jsi::JSError &e) {
@@ -4473,8 +4518,17 @@ extern "C" HermesOpResult hermes_set_index_result(JsbayHermesContext *c, HermesV
     try {
         if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
         auto &rt = *c->rt;
-        if (!asVal(obj)->isObject()) return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
         jsi::Value v = val ? jsi::Value(rt, *asVal(val)) : jsi::Value::undefined();
+        if (!asVal(obj)->isObject()) {
+            jsi::Object target(rt);
+            if (!hermesToObjectTarget(c, obj, &target) || !c->pristine_reflect_set) {
+                return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+            }
+            jsi::String key = jsi::String::createFromAscii(rt, std::to_string(index));
+            jsi::Value ok = c->pristine_reflect_set->call(rt, target, key, v, *asVal(obj));
+            if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());
+            return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+        }
         auto o = asVal(obj)->getObject(rt);
         // jsi::Array::setValueAtIndex throws when index >= length; ordinary indexed assignment grows the array.
         o.setProperty(rt, std::to_string(index).c_str(), v);

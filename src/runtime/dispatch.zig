@@ -357,8 +357,14 @@ pub fn captureInstanceToken(instance_id: i32) ?InstanceToken {
 }
 
 /// Post an asynchronous result only if it still belongs to the same published instance lifetime captured before the operation began.
+pub const PostTaskResult = enum { ok, closed, rejected };
+
+pub fn postTaskWithTokenDetailed(token: InstanceToken, task: NativeTask) PostTaskResult {
+    return postTaskCheckedDetailed(token.instance_id, token.generation, task);
+}
+
 pub fn postTaskWithToken(token: InstanceToken, task: NativeTask) bool {
-    return postTaskChecked(token.instance_id, token.generation, task);
+    return postTaskWithTokenDetailed(token, task) == .ok;
 }
 
 /// Reserve payload accounting before a caller copies source bytes. The later commit rechecks admission while holding the instance registry lock.
@@ -434,42 +440,46 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
 }
 
 fn postTaskChecked(instance_id: i32, expected_generation: ?u64, task: NativeTask) bool {
+    return postTaskCheckedDetailed(instance_id, expected_generation, task) == .ok;
+}
+
+fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: NativeTask) PostTaskResult {
     const Post = struct {
         task: NativeTask,
         expected_generation: ?u64,
-        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst.task_admission_closed) return false;
+        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?PostTaskResult {
+            if (inst.task_admission_closed) return .closed;
             if (self.expected_generation) |generation| {
-                if (inst.teardown_pending or inst.generation != generation) return false;
+                if (inst.teardown_pending or inst.generation != generation) return .closed;
             }
             if (self.task.admission_check) |check| {
-                if (!check(self.task.ctx)) return false;
+                if (!check(self.task.ctx)) return .closed;
             }
             runPostCheckedHookForTesting();
             if (fail_next_queue_allocation_for_testing) {
                 fail_next_queue_allocation_for_testing = false;
-                return false;
+                return .rejected;
             }
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
-            if (inst.native_task_queue.closed) return false;
-            if (!inst.resources.reserve(self.task.resource_kind, self.task.resource_bytes)) return false;
+            if (inst.native_task_queue.closed) return .closed;
+            if (!inst.resources.reserve(self.task.resource_kind, self.task.resource_bytes)) return .rejected;
             var admitted_task = self.task;
             admitted_task.resources = inst.resources;
             inst.native_task_queue.push(process_allocator.allocator, admitted_task) catch {
                 inst.resources.release(self.task.resource_kind, self.task.resource_bytes);
-                return false;
+                return .rejected;
             };
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
             inst.loop.wake();
-            return true;
+            return .ok;
         }
     };
-    const accepted = instance_map.withInstanceReturn(instance_id, Post{ .task = task, .expected_generation = expected_generation }) orelse return false;
-    if (!accepted) return false;
+    const result = instance_map.withInstanceReturn(instance_id, Post{ .task = task, .expected_generation = expected_generation }) orelse return .closed;
+    if (result != .ok) return result;
 
     wakeInstance(instance_id);
-    return true;
+    return .ok;
 }
 
 /// Drop any pending tasks for this instance. Called during engine teardown (and by tests that want a clean slate). Safe to call with no queue allocated.
