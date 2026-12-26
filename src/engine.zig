@@ -221,7 +221,7 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
 
         var assigned_generation: u64 = 0;
         var init_oom = false;
-        if (!instance_map.insertWith(instance, struct {
+        instance_map.insertWith(instance, struct {
             gen_out: *u64,
             init_oom_out: *bool,
             pub fn call(self: @This(), registered: *instance_map.EngineInstance) bool {
@@ -234,10 +234,11 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
                 self.gen_out.* = registered.generation;
                 return true;
             }
-        }{ .gen_out = &assigned_generation, .init_oom_out = &init_oom })) {
-            if (instance_map.last_insert_failure == .out_of_memory or instance_map.last_insert_failure == .generation_exhausted or init_oom) return error.OutOfMemory;
-            return error.InstanceInsertFailed;
-        }
+        }{ .gen_out = &assigned_generation, .init_oom_out = &init_oom }) catch |err| switch (err) {
+            error.OutOfMemory, error.GenerationExhausted => return error.OutOfMemory,
+            error.InstanceAlreadyExists => return error.InstanceAlreadyExists,
+            error.InsertRejected => return if (init_oom) error.OutOfMemory else error.InstanceInsertFailed,
+        };
         return assigned_generation;
     }
 }

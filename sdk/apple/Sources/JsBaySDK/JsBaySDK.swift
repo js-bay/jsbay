@@ -848,7 +848,7 @@ public final class Engine {
       let pending = self.loopBinding
       Engine.liveLock.unlock()
       if !retry {
-        if let pending {
+        if pending != nil {
           var destroyed = false
           _ = jsbay_engine_is_destroyed(id, &destroyed)
           if destroyed {
@@ -885,7 +885,7 @@ public final class Engine {
   ) throws {
     var detachStatus = detachStatus
     var detached = detached
-    if retryDetach, let binding {
+    if retryDetach, binding != nil {
       detachStatus = jsbay_engine_detach_loop(id)
       detached = detachStatus.rawValue == JSBAY_OK.rawValue
     }

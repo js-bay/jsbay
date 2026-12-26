@@ -154,6 +154,7 @@ struct EscargotContextOpaque {
         ValueRef *promise_weak = nullptr; // retained WeakRef, does not keep the promise alive
         ValueRef *reason_weak = nullptr;
         bool reason_is_object = false;
+        uint64_t seq = 0;
     };
     struct WeakReportedRejection {
         ValueRef *promise_weak = nullptr;
@@ -165,6 +166,7 @@ struct EscargotContextOpaque {
     static constexpr size_t kMaxPendingRejections = 1024;
     static constexpr size_t kMaxObserverReportedRejections = 1024;
     std::deque<PendingRejection> pending_rejections;
+    uint64_t pending_rejection_seq = 0;
     using RejectionTrackerFn = void (*)(int32_t, bool, const char *, size_t, void *);
     RejectionTrackerFn rejection_fn = nullptr;
     void *rejection_userdata = nullptr;
@@ -674,7 +676,15 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
         pending.promise_weak = escargotMakeWeakRef(c, state, p);
         pending.reason_is_object = r->isObject();
         if (pending.reason_is_object) pending.reason_weak = escargotMakeWeakRef(c, state, r);
-        c->pending_rejections.push_back(pending);
+        pending.seq = ++c->pending_rejection_seq;
+        try {
+            c->pending_rejections.push_back(pending);
+        } catch (...) {
+            release(c, pending.promise);
+            release(c, pending.reason);
+            if (pending.promise_weak) release(c, pending.promise_weak);
+            if (pending.reason_weak) release(c, pending.reason_weak);
+        }
         return;
     }
     if (event == VMInstanceRef::PromiseHandlerAddedAfterReject) {
@@ -796,16 +806,16 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
         explicit FlushGuard(bool &f) : flag(f) { flag = true; }
         ~FlushGuard() { flag = false; }
     } flush_guard(c->flushing_rejections);
-    size_t remaining = 0;
+    uint64_t batch_end = 0;
     {
         std::lock_guard<std::mutex> lock(c->rejection_mu);
-        remaining = c->pending_rejections.size();
+        batch_end = c->pending_rejection_seq;
     }
-    while (remaining-- > 0) {
+    while (true) {
         EscargotContextOpaque::PendingRejection item;
         {
             std::lock_guard<std::mutex> lock(c->rejection_mu);
-            if (c->pending_rejections.empty()) break;
+            if (c->pending_rejections.empty() || c->pending_rejections.front().seq > batch_end) break;
             item = c->pending_rejections.front();
             c->pending_rejections.pop_front();
         }

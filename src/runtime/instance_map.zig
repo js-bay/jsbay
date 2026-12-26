@@ -134,7 +134,7 @@ pub const waitForRefOps = ref_admission.waitForRefOps;
 pub const setRefHooksForTesting = ref_admission.setRefHooksForTesting;
 pub const noteRefBookkeepingDrainedForTesting = ref_admission.noteRefBookkeepingDrainedForTesting;
 
-pub fn insert(instance: *EngineInstance) bool {
+pub fn insert(instance: *EngineInstance) InsertError!void {
     return insertWith(instance, struct {
         fn call(_: @This(), _: *EngineInstance) bool {
             return true;
@@ -143,36 +143,21 @@ pub fn insert(instance: *EngineInstance) bool {
 }
 
 /// Publish an instance and finish its non-reentrant initialization while readers and teardown are excluded by the registry mutex. The callback must not look up instances or run JS callbacks.
-pub const InsertFailure = enum { none, exists, generation_exhausted, out_of_memory, rejected };
+pub const InsertError = error{ InstanceAlreadyExists, GenerationExhausted, OutOfMemory, InsertRejected };
 
-/// Failure cause of the most recent insertWith call on this thread. Read it immediately after a false result.
-pub threadlocal var last_insert_failure: InsertFailure = .none;
-
-pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) bool {
+pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) InsertError!void {
     mutex.lock();
     defer mutex.unlock();
-    last_insert_failure = .none;
-    if (instances.contains(instance.instance_id)) {
-        last_insert_failure = .exists;
-        return false;
-    }
+    if (instances.contains(instance.instance_id)) return error.InstanceAlreadyExists;
     if (next_generation == 0) next_generation = 1;
-    if (next_generation > std.math.maxInt(u32)) {
-        last_insert_failure = .generation_exhausted;
-        return false;
-    }
+    if (next_generation > std.math.maxInt(u32)) return error.GenerationExhausted;
     instance.generation = next_generation;
     next_generation += 1;
-    instances.put(instance.instance_id, instance) catch {
-        last_insert_failure = .out_of_memory;
-        return false;
-    };
+    instances.put(instance.instance_id, instance) catch return error.OutOfMemory;
     if (!on_inserted.call(instance)) {
         _ = instances.fetchRemove(instance.instance_id);
-        last_insert_failure = .rejected;
-        return false;
+        return error.InsertRejected;
     }
-    return true;
 }
 
 /// Read the current generation while the registry still admits work. This is intentionally one operation so callers cannot accidentally capture a token from an instance that teardown has already closed.
