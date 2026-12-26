@@ -16,11 +16,54 @@ pub fn wordCount(comptime T: type) usize {
     return if (@sizeOf(T) == 0) 0 else (@sizeOf(T) + @sizeOf(Word) - 1) / @sizeOf(Word);
 }
 
+/// Reject types whose layout could read uninitialized padding, drop a sentinel, or hold non-byte-sized representations.
+fn validateWordType(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .void, .bool, .pointer, .int => {},
+        .float => |info| {
+            if (info.bits != 16 and info.bits != 32 and info.bits != 64 and info.bits != 128) {
+                @compileError("paged_slab route words do not support " ++ @typeName(T));
+            }
+        },
+        .@"enum" => |info| {
+            if (@typeInfo(info.tag_type).int.bits != @sizeOf(T) * 8) {
+                @compileError("paged_slab route words need a byte-sized enum tag: " ++ @typeName(T));
+            }
+        },
+        .optional => |info| {
+            const child = @typeInfo(info.child);
+            if (child != .pointer or child.pointer.size == .slice or child.pointer.attrs.@"allowzero" or @sizeOf(T) != @sizeOf(info.child)) {
+                @compileError("paged_slab route words only support non-allowzero optional single-item pointers: " ++ @typeName(T));
+            }
+        },
+        .@"struct" => |info| {
+            if (info.layout == .@"packed") {
+                if (@bitSizeOf(T) != @sizeOf(T) * 8) {
+                    @compileError("paged_slab route words need a byte-sized packed struct: " ++ @typeName(T));
+                }
+            } else {
+                inline for (info.field_types, info.field_attrs) |FieldT, attrs| {
+                    if (attrs.@"comptime") continue;
+                    validateWordType(FieldT);
+                }
+            }
+        },
+        .array => |info| {
+            if (info.sentinel_ptr != null) {
+                @compileError("paged_slab route words do not support sentinel arrays: " ++ @typeName(T));
+            }
+            validateWordType(info.child);
+        },
+        else => @compileError("paged_slab route words do not support " ++ @typeName(T)),
+    }
+}
+
 /// Copy `val` field by field into `bytes` at each field's offset. Padding bytes are never read, so the destination keeps whatever it held there (zero for a fresh word array).
 fn encodeInto(comptime T: type, bytes: []u8, val: *const T) void {
+    comptime validateWordType(T);
     switch (@typeInfo(T)) {
         .void => {},
-        .bool, .pointer => @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val)),
+        .bool, .pointer, .float, .@"enum", .optional => @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val)),
         .int => |info| {
             if (info.bits == @sizeOf(T) * 8) {
                 @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val));
@@ -30,30 +73,8 @@ fn encodeInto(comptime T: type, bytes: []u8, val: *const T) void {
                 @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(&wide));
             }
         },
-        .float => |info| {
-            if (info.bits != 16 and info.bits != 32 and info.bits != 64 and info.bits != 128) {
-                @compileError("paged_slab route words do not support " ++ @typeName(T));
-            }
-            @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val));
-        },
-        .@"enum" => |info| {
-            if (@typeInfo(info.tag_type).int.bits != @sizeOf(T) * 8) {
-                @compileError("paged_slab route words need a byte-sized enum tag: " ++ @typeName(T));
-            }
-            @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val));
-        },
-        .optional => |info| {
-            const child = @typeInfo(info.child);
-            if (child != .pointer or child.pointer.size == .slice) {
-                @compileError("paged_slab route words only support optional single-item pointers: " ++ @typeName(T));
-            }
-            @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val));
-        },
         .@"struct" => |info| {
             if (info.layout == .@"packed") {
-                if (@bitSizeOf(T) != @sizeOf(T) * 8) {
-                    @compileError("paged_slab route words need a byte-sized packed struct: " ++ @typeName(T));
-                }
                 @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val));
             } else {
                 inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldT, attrs| {
@@ -67,12 +88,13 @@ fn encodeInto(comptime T: type, bytes: []u8, val: *const T) void {
                 encodeInto(info.child, bytes[i * @sizeOf(info.child) ..], &val[i]);
             }
         },
-        else => @compileError("paged_slab route words do not support " ++ @typeName(T)),
+        else => unreachable,
     }
 }
 
-/// Inverse of `encodeInto`. Integers are truncated rather than range-checked because a racing reader may observe a torn word before its epoch validation rejects the snapshot.
+/// Inverse of `encodeInto`. Only call after validating the snapshot epoch so torn multi-word reads never materialize invalid typed values.
 fn decodeFrom(comptime T: type, bytes: []const u8, out: *T) void {
+    comptime validateWordType(T);
     switch (@typeInfo(T)) {
         .void => {},
         .bool, .pointer, .float, .@"enum", .optional => @memcpy(std.mem.asBytes(out), bytes[0..@sizeOf(T)]),
@@ -101,7 +123,7 @@ fn decodeFrom(comptime T: type, bytes: []const u8, out: *T) void {
                 decodeFrom(info.child, bytes[i * @sizeOf(info.child) ..], &out[i]);
             }
         },
-        else => @compileError("paged_slab route words do not support " ++ @typeName(T)),
+        else => unreachable,
     }
 }
 
@@ -346,29 +368,29 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             }
         }
 
-        fn loadAtomicWords(comptime ValueType: type, comptime WORDS: usize, slots: *const [WORDS]std.atomic.Value(Word)) ValueType {
-            if (comptime WORDS == 0) return std.mem.zeroes(ValueType);
+        fn loadRawWords(comptime WORDS: usize, slots: *const [WORDS]std.atomic.Value(Word)) [WORDS]Word {
             var raw_words: [WORDS]Word = undefined;
+            if (comptime WORDS == 0) return raw_words;
             for (&raw_words, slots) |*dst, *slot| {
                 dst.* = slot.load(.acquire);
             }
-            return decodeWords(ValueType, raw_words);
+            return raw_words;
         }
 
         inline fn storeRouteKey(rm: *RouteSlot, key: Key) void {
             storeAtomicWords(Key, KEY_WORDS, &rm.key_words, key);
         }
 
-        inline fn loadRouteKey(rm: *const RouteSlot) Key {
-            return loadAtomicWords(Key, KEY_WORDS, &rm.key_words);
+        inline fn loadRawRouteKey(rm: *const RouteSlot) [KEY_WORDS]Word {
+            return loadRawWords(KEY_WORDS, &rm.key_words);
         }
 
         inline fn storeMeta(rm: *RouteSlot, meta: RouteMeta) void {
             storeAtomicWords(RouteMeta, META_WORDS, &rm.meta_words, meta);
         }
 
-        inline fn loadMeta(rm: *const RouteSlot) RouteMeta {
-            return loadAtomicWords(RouteMeta, META_WORDS, &rm.meta_words);
+        inline fn loadRawMeta(rm: *const RouteSlot) [META_WORDS]Word {
+            return loadRawWords(META_WORDS, &rm.meta_words);
         }
 
         fn keyIsDirect(key: Key) ?usize {
@@ -986,8 +1008,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             const epoch_before = rm.epoch.load(.acquire);
             if ((epoch_before & 1) != 0) return null;
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            const key = if (want_key) loadRouteKey(rm) else {};
-            const meta = if (want_meta) loadMeta(rm) else {};
+            const raw_key = if (want_key) loadRawRouteKey(rm) else undefined;
+            const raw_meta = if (want_meta) loadRawMeta(rm) else undefined;
 
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
             if (rm.epoch.load(.acquire) != epoch_before) return null;
@@ -995,8 +1017,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
 
             return .{
-                .key = key,
-                .meta = meta,
+                .key = if (want_key) decodeWords(Key, raw_key) else {},
+                .meta = if (want_meta) decodeWords(RouteMeta, raw_meta) else {},
                 .route_id = route_id,
             };
         }
@@ -1045,11 +1067,12 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             const epoch_before = rm.epoch.load(.acquire);
             if ((epoch_before & 1) != 0) return null;
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            if (!std.meta.eql(loadRouteKey(rm), key)) return null;
-            const meta = loadMeta(rm);
+            const raw_key = loadRawRouteKey(rm);
+            const raw_meta = loadRawMeta(rm);
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
             if (rm.epoch.load(.acquire) != epoch_before) return null;
-            return meta;
+            if (!std.meta.eql(decodeWords(Key, raw_key), key)) return null;
+            return decodeWords(RouteMeta, raw_meta);
         }
 
         pub fn shardForKey(key: Key) ?*Shard {
@@ -1062,10 +1085,11 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     const epoch_before = rm.epoch.load(.acquire);
                     if ((epoch_before & 1) != 0) return null;
                     if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-                    if (!std.meta.eql(loadRouteKey(rm), key)) return null;
+                    const raw_key = loadRawRouteKey(rm);
                     const addr = rm.shard_ptr.load(.acquire);
                     if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
                     if (rm.epoch.load(.acquire) != epoch_before) return null;
+                    if (!std.meta.eql(decodeWords(Key, raw_key), key)) return null;
                     return if (addr == 0) null else @ptrFromInt(addr);
                 }
             }
@@ -1109,8 +1133,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             const epoch_before = rm.epoch.load(.acquire);
             if ((epoch_before & 1) != 0) return null;
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            const key = loadRouteKey(rm);
-            const meta = loadMeta(rm);
+            const raw_key = loadRawRouteKey(rm);
+            const raw_meta = loadRawMeta(rm);
             const addr = rm.shard_ptr.load(.acquire);
             if (addr == 0) return null;
 
@@ -1118,6 +1142,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (rm.epoch.load(.acquire) != epoch_before) return null;
             if (pm.route_plus_one.load(.acquire) != route_raw) return null;
             if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+            const meta = decodeWords(RouteMeta, raw_meta);
             if (check_owner and @as(u64, meta.owner_thread_id) != owner_thread_id) return null;
 
             const page = page_ptrs[ref.page_id].load(.acquire) orelse return null;
@@ -1129,7 +1154,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 .page = page,
                 .page_id = ref.page_id,
                 .offset = ref.offset,
-                .key = key,
+                .key = decodeWords(Key, raw_key),
                 .meta = meta,
             };
         }

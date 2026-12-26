@@ -856,6 +856,7 @@ pub fn Module(comptime Host: type) type {
                 if (session.runtime.enabled) {
                     enabled_out.append(state.allocator, session.id) catch {
                         state.mutex.unlock();
+                        console_replay.closeFailedSessions(state);
                         if (ctx) |js_ctx| {
                             for (enabled_out.items[enabled_start..]) |granted| {
                                 for (object_ids) |id| _ = state.object_table.releaseConsoleLease(js_ctx, granted, id);
@@ -869,6 +870,7 @@ pub fn Module(comptime Host: type) type {
                     state.object_table.grantConsoleLease(session.id, object_ids) catch {
                         _ = enabled_out.pop();
                         state.mutex.unlock();
+                        console_replay.closeFailedSessions(state);
                         if (ctx) |js_ctx| {
                             for (enabled_out.items[enabled_start..]) |granted| {
                                 for (object_ids) |id| _ = state.object_table.releaseConsoleLease(js_ctx, granted, id);
@@ -1052,8 +1054,10 @@ pub fn Module(comptime Host: type) type {
                     var queued_bytes: usize = 0;
                     for (replaying.runtime.queue.items) |entry| queued_bytes += entry.len;
                     try testing.expectEqual(queued_bytes, state.runtime_delivery.bytes);
-                    if (replaying.runtime.replay_failed) {
+                    if (probe.closed > 0 or replaying.runtime.replay_failed) {
                         hits.replay_failed += 1;
+                        try testing.expectEqual(@as(usize, 1), probe.closed);
+                        try testing.expect(!replaying.runtime.replay_failed);
                         try testing.expectEqual(@as(usize, 0), replaying.runtime.queue.items.len);
                         try testing.expect(!replaying.runtime.replaying);
                         try expectNoSessionLeases(&state, 2, object_ids.len);

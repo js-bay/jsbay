@@ -16,6 +16,7 @@ fn makeTemp(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 
         error.EnvironmentVariableMissing => try allocator.dupe(u8, "/tmp"),
         else => return err,
     };
+    defer allocator.free(base);
     const trimmed = std.mem.trimEnd(u8, base, "/");
     const directory = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}", .{ if (trimmed.len == 0) "/tmp" else trimmed, prefix, std.fmt.bytesToHex(random, .lower) });
     try Dir.cwd().createDir(io, directory, .default_dir);
@@ -198,8 +199,22 @@ test "zev delegates to the published wake_loop package without importing the eng
     }
 }
 
+fn stripLineComments(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.startsWith(u8, trimmed, "//")) {
+            try out.appendSlice(allocator, line);
+        }
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn collectRoots(allocator: std.mem.Allocator, io: std.Io, package: []const u8, roots: *std.ArrayList([]const u8)) !void {
-    const build = try Dir.cwd().readFileAlloc(io, try path(allocator, package, &.{"build.zig"}), allocator, .limited(1024 * 1024));
+    const raw = try Dir.cwd().readFileAlloc(io, try path(allocator, package, &.{"build.zig"}), allocator, .limited(1024 * 1024));
+    const build = try stripLineComments(allocator, raw);
     const marker = "b.path(\"";
     var rest = build;
     while (std.mem.indexOf(u8, rest, marker)) |start| {
@@ -220,7 +235,17 @@ test "every package source file is reachable from a build root" {
     const io = testing.io;
     const cwd = try root(allocator, io);
 
-    for ([_][]const u8{ "zev", "js_event_loop", "paged_slab", "inspector", "inspector_transport" }) |name| {
+    for ([_][]const u8{
+        "bytecode_cache",
+        "commonjs",
+        "debug_gate",
+        "inspector",
+        "inspector_transport",
+        "js_event_loop",
+        "paged_slab",
+        "simd_utf",
+        "zev",
+    }) |name| {
         const package = try path(allocator, cwd, &.{ "libs", name });
         var queue: std.ArrayList([]const u8) = .empty;
         try collectRoots(allocator, io, package, &queue);
@@ -229,10 +254,11 @@ test "every package source file is reachable from a build root" {
         var reached: std.StringHashMapUnmanaged(void) = .empty;
         while (queue.pop()) |file| {
             if ((try reached.getOrPut(allocator, file)).found_existing) continue;
-            const text = Dir.cwd().readFileAlloc(io, file, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+            const raw = Dir.cwd().readFileAlloc(io, file, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
             };
+            const text = try stripLineComments(allocator, raw);
             var remaining = text;
             while (std.mem.indexOf(u8, remaining, "@import(\"")) |start| {
                 remaining = remaining[start + "@import(\"".len ..];

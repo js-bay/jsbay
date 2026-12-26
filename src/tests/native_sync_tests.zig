@@ -98,7 +98,7 @@ fn start(instance_id: i32, data: ?*anyopaque, request_id: u64, _: u64, _: usize,
             probe.completion_status.store(c_api.jsbay_sync_complete(request_id, 0, kind_string, .{ .data = "41".ptr, .len = 2 }), .seq_cst);
         },
         .close_late => {
-            probe.thread = std.Thread.spawn(.{}, completeLater, .{probe}) catch unreachable;
+            probe.thread = std.Thread.spawn(.{}, completeLater, .{probe}) catch @panic("spawn failed");
             probe.thread_ready.store(true, .release);
             c_api.jsbay_engine_destroy(instance_id);
             probe.destroy_done.store(true, .release);
@@ -154,6 +154,10 @@ test "native sync: close inside start rejects late completion and old IDs cannot
     const id = helpers.nextInstanceId();
     try testing.expect(c_api.jsbay_engine_create(id, null, null));
     var probe = Probe{ .id = id, .mode = .close_late, .after_close = true };
+    defer {
+        probe.destroy_done.store(true, .release);
+        if (probe.thread) |thread| thread.join();
+    }
     var function: u64 = 0;
     var exception: u64 = 0;
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_sync(id, .{ .data = "syncClose".ptr, .len = 9 }, &start, &probe, null, 500, &function, &exception));
@@ -162,7 +166,10 @@ test "native sync: close inside start rejects late completion and old IDs cannot
     try testing.expectEqual(@as(c_int, 4), c_api.jsbay_engine_evaluate(id, .{ .data = "syncClose()".ptr, .len = 11 }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception));
     const old_request = probe.request_id.load(.seq_cst);
     try testing.expect(probe.thread_ready.load(.acquire));
-    if (probe.thread) |thread| thread.join();
+    if (probe.thread) |thread| {
+        thread.join();
+        probe.thread = null;
+    }
     try testing.expectEqual(@as(c_int, 5), probe.completion_status.load(.seq_cst));
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_sync_complete(old_request, 0, kind_string, .{ .data = "41".ptr, .len = 2 }));
 

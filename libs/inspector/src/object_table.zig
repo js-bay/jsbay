@@ -282,6 +282,8 @@ pub fn Module(comptime Host: type) type {
                     if (owner == .console) {
                         _ = self.console_objects.remove(id);
                         _ = self.console_cache.remove(id);
+                        var sessions = self.console_leases.valueIterator();
+                        while (sessions.next()) |leases| _ = leases.ids.remove(id);
                     }
                     released += 1;
                 }
@@ -329,6 +331,7 @@ pub fn Module(comptime Host: type) type {
                 defer table.deinit(ctx);
                 const public_id = table.retain(ctx, value, "same-name").?;
                 const console_id = table.retainConsole(ctx, value, "same-name").?;
+                try table.grantConsoleLease(77, &.{console_id});
                 try testing.expectEqual(@as(usize, 1), table.releaseGroup(ctx, "same-name"));
                 try testing.expect(table.get(public_id) == null);
                 try testing.expect(table.get(console_id) != null);
@@ -338,6 +341,7 @@ pub fn Module(comptime Host: type) type {
                 try testing.expect(table.get(console_id) == null);
                 try testing.expect(!table.isConsole(console_id));
                 try testing.expect(!table.console_cache.contains(console_id));
+                try testing.expect(!table.console_leases.get(77).?.ids.contains(console_id));
                 table.allocator = testing.allocator;
                 const retained_public_id = table.retain(ctx, value, "same-name").?;
                 _ = table.retainConsole(ctx, value, "same-name").?;
