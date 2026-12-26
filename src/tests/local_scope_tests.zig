@@ -1471,8 +1471,7 @@ test "c_api: with_turn nested turn and bind_local callback share turn cleanly un
     try std.testing.expect(engine.getContext(helpers.internalId(id)) == null);
 
     const id_handle = try helpers.createHandle();
-    _ = id_handle;
-    _ = c_api.jsbay_engine_destroy(id);
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_destroy(id_handle));
 }
 
 test "c_api: cooperative execution_policy clears interrupt capability and refuses interruptControls while running turns" {

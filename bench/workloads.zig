@@ -286,12 +286,6 @@ fn buildLargeScript(allocator: std.mem.Allocator, repeat_lines: usize) ![:0]u8 {
     return try aw.toOwnedSliceSentinel(0);
 }
 
-fn allocId(next_id: *i32) i32 {
-    const id = next_id.*;
-    next_id.* += 1;
-    return id;
-}
-
 fn unsupportedOutcome(cfg: harness.BenchConfig, reason: []const u8, has_native_path: bool) WorkloadOutcome {
     return .{
         .jsbay = if (cfg.mode == .native) null else .{
@@ -1490,7 +1484,7 @@ const NativeRetainCtx = struct {
     }
 };
 
-fn benchHandleRetainReleaseWithId(a: std.mem.Allocator, cfg: harness.BenchConfig, _: i32) !WorkloadOutcome {
+fn benchHandleRetainReleaseWithId(a: std.mem.Allocator, cfg: harness.BenchConfig) !WorkloadOutcome {
     var id: u64 = 0;
     if (abi.jsbay_engine_create(null, &id) != 0) return error.EngineCreateFailed;
     defer _ = abi.jsbay_engine_destroy(id);
@@ -1527,17 +1521,8 @@ fn benchHandleRetainReleaseWithId(a: std.mem.Allocator, cfg: harness.BenchConfig
     );
 }
 
-fn benchHandleRetainRelease(a: std.mem.Allocator, cfg: harness.BenchConfig, nid: *i32, _: []const u8) !WorkloadOutcome {
-    return benchHandleRetainReleaseWithId(a, cfg, allocId(nid));
-}
-fn benchHandleRetainRelease8191(a: std.mem.Allocator, cfg: harness.BenchConfig, _: *i32, _: []const u8) !WorkloadOutcome {
-    return benchHandleRetainReleaseWithId(a, cfg, 8191);
-}
-fn benchHandleRetainRelease8192(a: std.mem.Allocator, cfg: harness.BenchConfig, _: *i32, _: []const u8) !WorkloadOutcome {
-    return benchHandleRetainReleaseWithId(a, cfg, 8192);
-}
-fn benchHandleRetainReleaseHighId(a: std.mem.Allocator, cfg: harness.BenchConfig, _: *i32, _: []const u8) !WorkloadOutcome {
-    return benchHandleRetainReleaseWithId(a, cfg, 200_000);
+fn benchHandleRetainRelease(a: std.mem.Allocator, cfg: harness.BenchConfig, _: *i32, _: []const u8) !WorkloadOutcome {
+    return benchHandleRetainReleaseWithId(a, cfg);
 }
 
 const JsbayStrCtx = struct {
@@ -2859,9 +2844,6 @@ pub const registry = [_]WorkloadSpec{
 
     // Values, Handles, Strings & Buffers
     .{ .name = "handle_retain_release", .category = "values", .supports_native = true, .run = benchHandleRetainRelease },
-    .{ .name = "handle_retain_release_8191", .category = "values", .supports_native = true, .run = benchHandleRetainRelease8191 },
-    .{ .name = "handle_retain_release_8192", .category = "values", .supports_native = true, .run = benchHandleRetainRelease8192 },
-    .{ .name = "handle_retain_release_high_id", .category = "values", .supports_native = true, .run = benchHandleRetainReleaseHighId },
     .{ .name = "string_roundtrip_16b", .category = "values", .payload_bytes = 16, .supports_native = true, .run = benchStr16B },
     .{ .name = "string_roundtrip_16k", .category = "values", .payload_bytes = 16384, .supports_native = true, .run = benchStr16K },
     .{ .name = "string_sso_6b", .category = "values", .payload_bytes = 6, .supports_native = false, .run = benchStringSso6B },
