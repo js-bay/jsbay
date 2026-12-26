@@ -45,6 +45,7 @@ pub fn addStateTcasExploreGateArgs(check_explore_gates: *std.Build.Step.Run) voi
             "--forbid",          "dispatchEventsUngated",
             "--forbid",          "dispatchEventsLimited",
             "--forbid",          ".loop.dispatchEvents",
+            "--forbid",          ".loop.dispatch",
             "--ignore-comments", "--rule-end",
         });
     }

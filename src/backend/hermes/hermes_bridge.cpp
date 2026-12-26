@@ -162,6 +162,7 @@ struct JsbayHermesContextOpaque {
         std::unique_ptr<jsi::WeakObject> reason_weak;
         std::unique_ptr<jsi::Value> reason_strong;
         uint64_t legacy_generation = 0;
+        size_t sweep_index = 0;
     };
     std::unordered_map<uint64_t, ObserverWeakEntry> observer_reported_weak;
     std::vector<uint64_t> observer_reported_weak_sweep;
@@ -4070,13 +4071,16 @@ static void hermes_notify_error_observer(JsbayHermesContextOpaque *ctx, int32_t 
 
 static void hermes_forget_weak_sweep_id(JsbayHermesContextOpaque *ctx, uint64_t id) {
     auto &sweep = ctx->observer_reported_weak_sweep;
-    for (size_t i = 0; i < sweep.size();) {
-        if (sweep[i] == id) {
-            sweep[i] = sweep.back();
-            sweep.pop_back();
-        } else {
-            ++i;
-        }
+    auto found = ctx->observer_reported_weak.find(id);
+    if (found == ctx->observer_reported_weak.end()) return;
+    const size_t i = found->second.sweep_index;
+    if (i >= sweep.size() || sweep[i] != id) return;
+    const uint64_t moved = sweep.back();
+    sweep[i] = moved;
+    sweep.pop_back();
+    if (moved != id) {
+        auto moved_entry = ctx->observer_reported_weak.find(moved);
+        if (moved_entry != ctx->observer_reported_weak.end()) moved_entry->second.sweep_index = i;
     }
     if (ctx->observer_reported_weak_sweep_at > sweep.size()) ctx->observer_reported_weak_sweep_at = 0;
 }
@@ -4152,9 +4156,15 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                                         auto sweep = c->observer_reported_weak.find(sweep_id);
                                         const bool dead = sweep == c->observer_reported_weak.end() || !sweep->second.promise || sweep->second.promise->lock(*c->rt).isUndefined();
                                         if (dead) {
-                                            if (sweep != c->observer_reported_weak.end()) c->observer_reported_weak.erase(sweep);
-                                            c->observer_reported_weak_sweep[c->observer_reported_weak_sweep_at] = c->observer_reported_weak_sweep.back();
+                                            const size_t dead_at = c->observer_reported_weak_sweep_at;
+                                            const uint64_t moved = c->observer_reported_weak_sweep.back();
+                                            c->observer_reported_weak_sweep[dead_at] = moved;
                                             c->observer_reported_weak_sweep.pop_back();
+                                            if (sweep != c->observer_reported_weak.end()) c->observer_reported_weak.erase(sweep);
+                                            if (moved != sweep_id && dead_at < c->observer_reported_weak_sweep.size()) {
+                                                auto moved_entry = c->observer_reported_weak.find(moved);
+                                                if (moved_entry != c->observer_reported_weak.end()) moved_entry->second.sweep_index = dead_at;
+                                            }
                                         } else {
                                             ++c->observer_reported_weak_sweep_at;
                                         }
@@ -4168,12 +4178,21 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                                         weak_entry.reason_strong = std::make_unique<jsi::Value>(*c->rt, evicted->second.reason);
                                     }
                                     c->observer_reported_weak[evict_id] = std::move(weak_entry);
-                                    c->observer_reported_weak_sweep.push_back(evict_id);
+                                    try {
+                                        c->observer_reported_weak_sweep.push_back(evict_id);
+                                    } catch (...) {
+                                        c->observer_reported_weak.erase(evict_id);
+                                        throw;
+                                    }
+                                    c->observer_reported_weak[evict_id].sweep_index = c->observer_reported_weak_sweep.size() - 1;
                                 } catch (...) {}
                             }
                             c->observer_reported.erase(evict_id);
                         }
-                        if (c->observer_reported_weak.erase(item.id) > 0) hermes_forget_weak_sweep_id(c, item.id);
+                        if (c->observer_reported_weak.find(item.id) != c->observer_reported_weak.end()) {
+                            hermes_forget_weak_sweep_id(c, item.id);
+                            c->observer_reported_weak.erase(item.id);
+                        }
                         auto order_it = c->observer_reported_order.insert(c->observer_reported_order.end(), item.id);
                         try {
                             c->observer_reported.emplace(
@@ -4243,8 +4262,8 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                         auto weak = c->observer_reported_weak.find(item.id);
                         if (weak != c->observer_reported_weak.end()) {
                             jsi::Value promise_val = weak->second.promise ? weak->second.promise->lock(*c->rt) : jsi::Value::undefined();
-                            c->observer_reported_weak.erase(weak);
                             hermes_forget_weak_sweep_id(c, item.id);
+                            c->observer_reported_weak.erase(weak);
                             if (!promise_val.isUndefined() && c->error_observer_fn && observer_generation == c->error_observer_registration_generation) {
                                 hermes_notify_error_observer(c, 2, promise_val, item.reason);
                             }
@@ -4269,9 +4288,9 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 } catch (...) {
                 }
                 if (auto reported = c->observer_reported.find(item.id); reported != c->observer_reported.end()) {
-                    reported->second.legacy_generation = c->rejection_registration_generation;
+                    reported->second.legacy_generation = tracker_generation;
                 } else if (auto weak = c->observer_reported_weak.find(item.id); weak != c->observer_reported_weak.end()) {
-                    weak->second.legacy_generation = c->rejection_registration_generation;
+                    weak->second.legacy_generation = tracker_generation;
                 }
             }
             if (observer_interrupted) break;
@@ -4503,8 +4522,8 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                                 jsi::Value reason_val = jsi::Value::undefined();
                                 if (weak->second.reason_weak) reason_val = weak->second.reason_weak->lock(rt0);
                                 else if (weak->second.reason_strong) reason_val = jsi::Value(rt0, *weak->second.reason_strong);
-                                ctx->observer_reported_weak.erase(weak);
                                 hermes_forget_weak_sweep_id(ctx, id);
+                                ctx->observer_reported_weak.erase(weak);
                                 if (!promise_val.isUndefined() && ctx->error_observer_fn) {
                                     hermes_notify_error_observer(ctx, 2, promise_val, reason_val);
                                 }

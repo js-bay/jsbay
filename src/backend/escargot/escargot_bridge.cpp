@@ -661,9 +661,9 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
         ValueRef *r = value ? value : ValueRef::createUndefined();
         while (c->pending_rejections.size() >= EscargotContextOpaque::kMaxPendingRejections) {
             auto evicted = c->pending_rejections.front();
-            c->pending_rejections.pop_front();
             sweepEscargotDeadWeakLocked(c);
             if (evicted.promise_weak) c->pending_evicted_unreported.push_back(evicted.promise_weak);
+            c->pending_rejections.pop_front();
             release(c, evicted.promise);
             release(c, evicted.reason);
             if (evicted.reason_weak) release(c, evicted.reason_weak);

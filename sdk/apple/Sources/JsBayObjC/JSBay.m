@@ -12,6 +12,7 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 @interface JSBayEngine ()
 @property(nonatomic) pthread_t owner;
 @property(atomic) BOOL open;
+@property(nonatomic) BOOL teardownPending;
 @property(nonatomic) BOOL allowMainRunLoopAttach;
 @property(nonatomic) BOOL synchronous;
 @property(nonatomic) void *loopUserData;
@@ -2004,6 +2005,16 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
 }
 - (BOOL)close:(NSError **)error {
     if (!self.open) {
+        if (!pthread_equal(_owner, pthread_self())) {
+            if (error)
+                *error = JSBayStatusError(JSBAY_WRONG_THREAD);
+            return NO;
+        }
+        if (self.teardownPending) {
+            void *pending = _loopUserData;
+            _loopUserData = NULL;
+            return [self finishClose:pending detachStatus:JSBAY_OK detached:pending == NULL retryDetach:pending != NULL error:error];
+        }
         void *pending = _loopUserData;
         if (pending) {
             bool destroyed = false;
@@ -2033,17 +2044,38 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
     [lock unlock];
 
     jsbay_status_t status = loopUser ? jsbay_engine_detach_loop(_identifier) : JSBAY_OK;
-    jsbay_engine_destroy(_identifier);
+    BOOL detached = loopUser == NULL || status == JSBAY_OK;
+    return [self finishClose:loopUser detachStatus:status detached:detached retryDetach:NO error:error];
+}
+
+- (BOOL)finishClose:(void *)loopUser
+       detachStatus:(jsbay_status_t)status
+           detached:(BOOL)detached
+        retryDetach:(BOOL)retryDetach
+              error:(NSError **)error {
+    if (retryDetach && loopUser) {
+        status = jsbay_engine_detach_loop(_identifier);
+        detached = status == JSBAY_OK;
+    }
+    jsbay_status_t destroyStatus = jsbay_engine_destroy(_identifier);
     bool destroyed = false;
     (void)jsbay_engine_is_destroyed(_identifier, &destroyed);
+    BOOL destroyAccepted = destroyStatus == JSBAY_OK || destroyed;
     // Release once detach succeeded or teardown has removed the engine. Otherwise keep the retain for a later close.
-    if (loopUser && (status == JSBAY_OK || destroyed)) {
+    if (loopUser && (detached || destroyed)) {
         [(__bridge JSBayLoopBinding *)loopUser shutdown];
         CFBridgingRelease(loopUser);
+        _loopUserData = NULL;
     } else if (loopUser) {
         _loopUserData = loopUser;
     }
-    if (status != JSBAY_OK) {
+    self.teardownPending = !destroyAccepted;
+    if (!destroyAccepted) {
+        if (error)
+            *error = JSBayStatusError(destroyStatus);
+        return NO;
+    }
+    if (!detached) {
         if (error)
             *error = JSBayStatusError(status);
         return NO;

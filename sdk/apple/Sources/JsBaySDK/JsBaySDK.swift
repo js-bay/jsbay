@@ -773,6 +773,7 @@ public final class Engine {
   private var loopBinding: UnsafeMutableRawPointer?
   private var loopRestoreFailure: Int32?
   fileprivate private(set) var isOpen = true
+  private var teardownPending = false
 
   public convenience init() throws {
     try self.init(limits: nil, allowMainRunLoopAttach: false, synchronous: false)
@@ -843,23 +844,27 @@ public final class Engine {
     try requireOwner()
     Engine.liveLock.lock()
     if !isOpen {
+      let retry = self.teardownPending
       let pending = self.loopBinding
       Engine.liveLock.unlock()
-      if let pending {
-        var destroyed = false
-        _ = jsbay_engine_is_destroyed(id, &destroyed)
-        if destroyed {
-          Engine.liveLock.lock()
-          let still = self.loopBinding
-          self.loopBinding = nil
-          Engine.liveLock.unlock()
-          if let still {
-            Unmanaged<LoopBinding>.fromOpaque(still).takeUnretainedValue().shutdown()
-            Unmanaged<LoopBinding>.fromOpaque(still).release()
+      if !retry {
+        if let pending {
+          var destroyed = false
+          _ = jsbay_engine_is_destroyed(id, &destroyed)
+          if destroyed {
+            Engine.liveLock.lock()
+            let still = self.loopBinding
+            self.loopBinding = nil
+            Engine.liveLock.unlock()
+            if let still {
+              Unmanaged<LoopBinding>.fromOpaque(still).takeUnretainedValue().shutdown()
+              Unmanaged<LoopBinding>.fromOpaque(still).release()
+            }
           }
         }
+        return
       }
-      return
+      return try finishClose(binding: pending, detachStatus: JSBAY_OK, detached: true, retryDetach: pending != nil)
     }
     isOpen = false
     Engine.live.removeValue(forKey: id)
@@ -871,18 +876,40 @@ public final class Engine {
     if binding != nil {
       detachStatus = jsbay_engine_detach_loop(id)
     }
-    let detached = detachStatus.rawValue == JSBAY_OK.rawValue
-    _ = jsbay_engine_destroy(id)
+    let detached = binding == nil || detachStatus.rawValue == JSBAY_OK.rawValue
+    try finishClose(binding: binding, detachStatus: detachStatus, detached: detached, retryDetach: false)
+  }
+
+  private func finishClose(
+    binding: UnsafeMutableRawPointer?, detachStatus: jsbay_status_t, detached: Bool, retryDetach: Bool
+  ) throws {
+    var detachStatus = detachStatus
+    var detached = detached
+    if retryDetach, let binding {
+      detachStatus = jsbay_engine_detach_loop(id)
+      detached = detachStatus.rawValue == JSBAY_OK.rawValue
+    }
+    let destroyStatus = jsbay_engine_destroy(id)
     var destroyed = false
     _ = jsbay_engine_is_destroyed(id, &destroyed)
+    let destroyAccepted = destroyStatus.rawValue == JSBAY_OK.rawValue || destroyed
     // Release once detach succeeded or teardown has removed the engine. Otherwise keep the retain for a later close.
     if let binding, detached || destroyed {
       Unmanaged<LoopBinding>.fromOpaque(binding).takeUnretainedValue().shutdown()
       Unmanaged<LoopBinding>.fromOpaque(binding).release()
+      Engine.liveLock.lock()
+      self.loopBinding = nil
+      Engine.liveLock.unlock()
     } else if let binding {
       Engine.liveLock.lock()
       self.loopBinding = binding
       Engine.liveLock.unlock()
+    }
+    Engine.liveLock.lock()
+    self.teardownPending = !destroyAccepted
+    Engine.liveLock.unlock()
+    if !destroyAccepted {
+      try requireOK(destroyStatus)
     }
     if !detached {
       try requireOK(detachStatus)
