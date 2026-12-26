@@ -12,8 +12,8 @@ test "mutex serializes updates and publishes protected state" {
         failed: std.atomic.Value(bool) = .init(false),
     };
     const Worker = struct {
-        fn run(shared: *Shared, start: *zev.Waiter) void {
-            _ = start.waitUntilChange(0, null);
+        fn run(shared: *Shared, start: *zev.Waiter, seen: zev.Generation) void {
+            _ = start.waitUntilChange(seen, null);
             for (0..iterations_per_worker) |_| {
                 shared.mutex.lock();
                 if (shared.complement != ~shared.value) {
@@ -41,8 +41,9 @@ test "mutex serializes updates and publishes protected state" {
         if (!started) start.broadcast();
         for (threads[0..spawned]) |thread| thread.join();
     };
+    const seen = start.generation();
     for (&threads) |*thread| {
-        thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &shared, &start });
+        thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &shared, &start, seen });
         spawned += 1;
     }
     start.broadcast();
@@ -208,9 +209,8 @@ test "condition broadcast wakes all predicate waiters" {
         thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &shared, &waiting });
         spawned += 1;
     }
-    const required_generation = initial_generation + worker_count;
     var generation = initial_generation;
-    while (generation < required_generation) {
+    while (@backingInt(generation) -% @backingInt(initial_generation) < worker_count) {
         try std.testing.expect(waiting.waitUntilChange(generation, 1_000));
         generation = waiting.generation();
     }

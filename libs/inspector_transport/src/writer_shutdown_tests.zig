@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const test_helpers = @import("test_helpers.zig");
 const transport = @import("inspector_transport");
 const zev = @import("zev");
 const test_client = @import("test_client");
@@ -127,7 +128,9 @@ fn waitForPeerCloseUntil(stream: Stream, deadline: u64) !void {
 }
 
 test "transport shutdown delivers accepted output before closing a paused writer" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -177,7 +180,9 @@ test "transport shutdown delivers accepted output before closing a paused writer
 }
 
 test "transport shutdown shares its deadline across slow sessions" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -233,7 +238,9 @@ test "transport shutdown shares its deadline across slow sessions" {
 }
 
 test "transport shutdown delivers accepted frames to multiple peers before closing" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();

@@ -319,7 +319,9 @@ const DestroyingDelivery = struct {
 };
 
 test "transport: tracked delivery reports its token regardless of local backlog threshold" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -361,7 +363,9 @@ test "transport: tracked delivery reports its token regardless of local backlog 
 }
 
 test "transport: delivery observer can unregister itself while completing a frame" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -692,7 +696,9 @@ const LockedFailingAllocator = struct {
 };
 
 test "transport: a message handler can close its own transport without waiting for itself" {
-    var observer = TransportFreeObserver.init(testing.allocator);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    var observer = TransportFreeObserver.init(worker_allocator.allocator());
     defer observer.deinit();
     const t = try transport.Transport.init(observer.allocator(), 0);
     var probe = ReentrantDeinitProbe{ .transport_ptr = t, .target_event = .message };
@@ -715,7 +721,9 @@ test "transport: a message handler can close its own transport without waiting f
 }
 
 test "transport: a session-opened handler can close its own transport without joining itself" {
-    var observer = TransportFreeObserver.init(testing.allocator);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    var observer = TransportFreeObserver.init(worker_allocator.allocator());
     defer observer.deinit();
     const t = try transport.Transport.init(observer.allocator(), 0);
     var probe = ReentrantDeinitProbe{ .transport_ptr = t, .target_event = .session_opened };
@@ -735,7 +743,9 @@ test "transport: a session-opened handler can close its own transport without jo
 }
 
 test "transport: a session-closed handler can close its own transport without waiting for itself" {
-    var observer = TransportFreeObserver.init(testing.allocator);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    var observer = TransportFreeObserver.init(worker_allocator.allocator());
     defer observer.deinit();
     const t = try transport.Transport.init(observer.allocator(), 0);
     var probe = ReentrantDeinitProbe{ .transport_ptr = t, .target_event = .session_closed };
@@ -755,7 +765,9 @@ test "transport: a session-closed handler can close its own transport without wa
 }
 
 test "transport: a peer that stops reading cannot indefinitely retain a send" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -785,7 +797,9 @@ test "transport: a peer that stops reading cannot indefinitely retain a send" {
 }
 
 test "transport: a slow session filling its budget does not block a second session or shutdown" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -825,7 +839,9 @@ test "transport: a slow session filling its budget does not block a second sessi
 }
 
 test "transport: single message exceeding budget is rejected without dropping session" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -851,7 +867,9 @@ test "transport: single message exceeding budget is rejected without dropping se
 }
 
 test "transport: large message within 64 MiB limit is delivered successfully and allows concurrent small messages" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -884,7 +902,9 @@ test "transport: large message within 64 MiB limit is delivered successfully and
 }
 
 test "transport: at most one large message waits in queue while another is being written" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var barrier = test_helpers.LargeWriteBarrier{};
     defer barrier.deinit();
     var opened = Opened{};
@@ -931,7 +951,9 @@ test "transport: at most one large message waits in queue while another is being
 }
 
 test "transport: a broadcast snapshot allocation failure releases every retained session" {
-    var failing = LockedFailingAllocator.init(testing.allocator, .{});
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    var failing = LockedFailingAllocator.init(worker_allocator.allocator(), .{});
     defer failing.deinit();
     var opened = Opened{};
     defer opened.changed.deinit();
@@ -965,7 +987,9 @@ test "transport: a broadcast snapshot allocation failure releases every retained
 }
 
 test "transport: the session cap rejects the next handshake and recovers after disconnect" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -1000,7 +1024,9 @@ test "transport: the session cap rejects the next handshake and recovers after d
 }
 
 test "transport: session_closed is not a session-slot release barrier" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var hold = SessionClosedHold{};
     defer hold.opened.changed.deinit();
     defer hold.opened.mutex.deinit();
@@ -1033,7 +1059,9 @@ test "transport: session_closed is not a session-slot release barrier" {
 }
 
 test "transport: repeated concurrent sends and disconnects reclaim every worker allocation" {
-    var failing = LockedFailingAllocator.init(testing.allocator, .{});
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    var failing = LockedFailingAllocator.init(worker_allocator.allocator(), .{});
     defer failing.deinit();
     for (0..4) |round| {
         var opened = Opened{};
@@ -1068,7 +1096,9 @@ test "transport: repeated concurrent sends and disconnects reclaim every worker 
 }
 
 test "transport: deinit returns only after live workers release sockets and allocations" {
-    var failing = LockedFailingAllocator.init(testing.allocator, .{});
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    var failing = LockedFailingAllocator.init(worker_allocator.allocator(), .{});
     defer failing.deinit();
     var opened = Opened{};
     defer opened.changed.deinit();
@@ -1099,7 +1129,9 @@ test "transport: deinit returns only after live workers release sockets and allo
 }
 
 test "transport: shutdown completes when an HTTP peer leaves its headers unfinished" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -1374,7 +1406,9 @@ test "transport: peer cleanup only closes sockets that finished connect" {
 }
 
 test "transport: continuously readable headers still honor the handshake deadline" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     const prefix = "HTTP/1.1 101 Switching Protocols\r\nX-Large: ";
     const suffix = "\r\n\r\n";
     const pad = 1024 * 1024;
@@ -1480,7 +1514,9 @@ test "transport: control frame with payload exceeding 125 bytes is rejected with
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
-    const t = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const t = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer t.deinit();
     t.setDiscoveryTarget(.{ .title = "governance", .kind = "node", .url = "file:///governance.js", .id = "control-frame-len-peer" });
     try t.start(&opened, Opened.handler);
@@ -1501,7 +1537,9 @@ test "transport: fragmented control frame is rejected with 1002" {
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
-    const t = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const t = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer t.deinit();
     t.setDiscoveryTarget(.{ .title = "governance", .kind = "node", .url = "file:///governance.js", .id = "control-frame-fin-peer" });
     try t.start(&opened, Opened.handler);
@@ -1532,7 +1570,9 @@ const TokenRecorder = struct {
 };
 
 test "transport: peer disconnect drains queued tracked tokens exactly once" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -1624,7 +1664,9 @@ const ReentrantDeliveryClosure = struct {
 };
 
 test "transport: reentrant session closure preserves queued delivery tokens" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened = Opened{};
     defer opened.changed.deinit();
     defer opened.mutex.deinit();
@@ -1665,7 +1707,9 @@ test "transport: reentrant session closure preserves queued delivery tokens" {
 }
 
 test "transport: nested delivery queues are isolated between transports" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     var opened_a = Opened{};
     defer opened_a.changed.deinit();
     defer opened_a.mutex.deinit();

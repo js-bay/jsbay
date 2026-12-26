@@ -1,4 +1,8 @@
+const std = @import("std");
 const zev = @import("zev");
+
+// Keep leak checks without unwinding stacks on transport worker threads.
+pub const WorkerAllocator = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 });
 
 pub const LargeWriteBarrier = struct {
     mutex: zev.Mutex = .{},

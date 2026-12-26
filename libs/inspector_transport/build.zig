@@ -1,15 +1,15 @@
 const std = @import("std");
-const zev_build = @import("zev");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const ohos_sysroot = b.option([]const u8, "ohos-sysroot", "OpenHarmony native sysroot (the native/sysroot directory from the SDK)");
+    const ohos = target.result.abi == .ohos or target.result.abi == .ohoseabi;
     const zev = b.dependency("zev", .{
         .target = target,
         .optimize = optimize,
+        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     }).module("zev");
-    if (b.isRoot()) zev_build.build_support_api.configureOhosMutex(b, zev, target, ohos_sysroot);
     const inspector = b.dependency("inspector", .{
         .target = target,
         .optimize = optimize,

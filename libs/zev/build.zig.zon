@@ -3,6 +3,12 @@
     .version = "0.1.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x7cb7f7f6fd909b7,
+    .dependencies = .{
+        .wake_loop = .{
+            .url = "git+https://github.com/js-bay/wake_loop.git#v0.1.0",
+            .hash = "wake_loop-0.1.0-J7pawap-AgA0cjPXZ7MO9PaV4zf6MnhBMc_qGI--okI3",
+        },
+    },
     .paths = .{
         "build.zig",
         "build_support.zig",

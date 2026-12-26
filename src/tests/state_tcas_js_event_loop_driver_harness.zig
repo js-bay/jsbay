@@ -84,7 +84,7 @@ test "state_tcas Driver: runOnce/advance honor sync_wait (no native dispatch)" {
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var timer: Timer = undefined;
+    var timer: Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(early_deadline);
@@ -107,7 +107,7 @@ test "state_tcas Driver: cancel after due before runOnce never delivers" {
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var timer: Timer = undefined;
+    var timer: Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(early_deadline);
@@ -138,8 +138,8 @@ test "state_tcas Driver: same-deadline timers fire FIFO by start order" {
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var a: Timer = undefined;
-    var b: Timer = undefined;
+    var a: Timer = .{};
+    var b: Timer = .{};
     a.init(driver, &probe, Probe.onA);
     defer a.close();
     b.init(driver, &probe, Probe.onB);
@@ -163,7 +163,7 @@ test "state_tcas Driver: Notifier delivers via runOnce; suspend blocks turn path
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var n: Notifier = undefined;
+    var n: Notifier = .{};
     n.init(driver, &probe, Probe.onNote);
     defer n.close();
     try std.testing.expect(n.notify());
@@ -239,7 +239,7 @@ test "state_tcas Driver: Safety rejects cancelled delivery (host contract)" {
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var timer: Timer = undefined;
+    var timer: Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(early_deadline);
@@ -349,7 +349,7 @@ test "state_tcas Driver: exhaust.play arm/cancel/advance/fire story" {
     {
         const driver = try Driver.create(std.testing.allocator);
         defer driver.destroy();
-        var timer: Timer = undefined;
+        var timer: Timer = .{};
         timer.init(driver, &probe, Probe.timer);
         defer timer.close();
         var ctx: Ctx = .{ .driver = driver, .timer = &timer, .probe = &probe };
@@ -361,7 +361,7 @@ test "state_tcas Driver: exhaust.play arm/cancel/advance/fire story" {
     {
         const driver = try Driver.create(std.testing.allocator);
         defer driver.destroy();
-        var timer: Timer = undefined;
+        var timer: Timer = .{};
         timer.init(driver, &probe, Probe.timer);
         defer timer.close();
         var ctx: Ctx = .{ .driver = driver, .timer = &timer, .probe = &probe };
@@ -373,7 +373,7 @@ test "state_tcas Driver: exhaust.play arm/cancel/advance/fire story" {
     {
         const driver = try Driver.create(std.testing.allocator);
         defer driver.destroy();
-        var timer: Timer = undefined;
+        var timer: Timer = .{};
         timer.init(driver, &probe, Probe.timer);
         defer timer.close();
         var fire_ctx: FireCtx = .{
@@ -452,7 +452,7 @@ test "state_tcas Driver: publish timer-fire picture lock" {
     const allocator = std.testing.allocator;
     const driver = try Driver.create(allocator);
     defer driver.destroy();
-    var timer: Timer = undefined;
+    var timer: Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     var fire_ctx: FireCtx = .{
