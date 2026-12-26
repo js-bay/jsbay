@@ -33,12 +33,12 @@ test "async send from another thread runs on the owner" {
     var state: State = .{};
     defer state.entered.deinit();
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     const before = state.entered.generation();
     const sender = try std.Thread.spawn(.{}, State.send, .{ &state, &handle });
     try std.testing.expect(state.entered.waitUntilChange(before, 1_000));
     sender.join();
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls.load(.seq_cst));
     try std.testing.expectEqual(@as(u64, @intCast(std.Thread.getCurrentId())), state.thread_id.load(.seq_cst));
     handle.close();
@@ -58,12 +58,12 @@ test "async notifications coalesce and self-send waits for the next dispatch" {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     try std.testing.expect(handle.notify());
     try std.testing.expect(handle.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 2), state.calls);
     handle.close();
 }
@@ -87,7 +87,7 @@ test "pending notify coalesces without an extra wake" {
     var done: zev.Waiter = .init;
     defer done.deinit();
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     const before = loop.wakeGeneration();
     const entered_before = state.entered.generation();
     const done_before = done.generation();
@@ -96,8 +96,8 @@ test "pending notify coalesces without an extra wake" {
     try std.testing.expect(done.waitUntilChange(done_before, 1_000));
     sender.join();
     // Remote first notify wakes once; the second pending notify must not bump generation again.
-    try std.testing.expect(loop.wakeGeneration() == before + 1);
-    loop.dispatchEvents();
+    try std.testing.expect(@backingInt(loop.wakeGeneration()) == @backingInt(before) +% 1);
+    loop.dispatch(.{});
     handle.close();
 }
 
@@ -114,14 +114,14 @@ test "notifier returns to idle after a successful dispatch" {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     try std.testing.expectEqual(.idle, handle.state);
     try std.testing.expect(handle.notify());
     try std.testing.expectEqual(.pending, handle.state);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     try std.testing.expectEqual(.idle, handle.state);
-    try std.testing.expectEqual(@as(?u64, null), loop.nextDeadline());
+    try std.testing.expect(loop.nextWake() == .idle);
     try std.testing.expect(handle.notify());
     try std.testing.expectEqual(.pending, handle.state);
     handle.close();
@@ -140,12 +140,12 @@ test "pending async reports an immediate deadline until consumed" {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     try std.testing.expect(handle.notify());
-    try std.testing.expectEqual(@as(?u64, 0), loop.nextDeadline());
-    loop.dispatchEvents();
+    try std.testing.expect(loop.nextWake() == .ready);
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
-    try std.testing.expectEqual(@as(?u64, null), loop.nextDeadline());
+    try std.testing.expect(loop.nextWake() == .idle);
     handle.close();
 }
 
@@ -165,11 +165,13 @@ test "host dispatch mode leaves event delivery to the host tick" {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     try std.testing.expect(handle.notify());
-    _ = loop.runOnce(.{ .ctx = &state, .tick = State.tick, .event_dispatch = .host });
+    try std.testing.expect(loop.enterDrive());
+    defer loop.leaveDrive();
+    _ = State.tick(&state, loop.nowMs());
     try std.testing.expectEqual(@as(u8, 0), state.calls);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     handle.close();
 }
@@ -195,11 +197,11 @@ test "async close discards pending work and can close another ready handle" {
     var second: zev.Notifier = .{};
     var state = State{ .other = &second };
     var first: zev.Notifier = .{};
-    first.init(loop, &state, State.first);
-    second.init(loop, &state, State.second);
+    first.open(loop, &state, State.first);
+    second.open(loop, &state, State.second);
     try std.testing.expect(first.notify());
     try std.testing.expect(second.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.first_calls);
     try std.testing.expectEqual(@as(u8, 0), state.second_calls);
     try std.testing.expect(!second.notify());
@@ -230,15 +232,15 @@ test "timers do not fire early and keep equal deadlines in FIFO order" {
     var state: State = .{};
     var first: zev.Timer = .{};
     var second: zev.Timer = .{};
-    first.init(loop, &state, State.first);
-    second.init(loop, &state, State.second);
+    first.open(loop, &state, State.first);
+    second.open(loop, &state, State.second);
     try first.startAt(100);
     try second.startAt(100);
     clock.now = 99;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(usize, 0), state.len);
     clock.now = 100;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, state.trace[0..state.len]);
     try std.testing.expect(!first.isActive());
     first.close();
@@ -262,18 +264,18 @@ test "timer cancel and rearm defer the next callback to a later dispatch" {
     defer loop.setClock(null, null);
     var state: State = .{};
     var timer: zev.Timer = .{};
-    timer.init(loop, &state, State.callback);
+    timer.open(loop, &state, State.callback);
     try timer.startAt(50);
     try std.testing.expect(timer.cancel());
     try std.testing.expect(!timer.cancel());
     clock.now = 50;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 0), state.calls);
     try timer.startAt(100);
     clock.now = 100;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 2), state.calls);
     timer.close();
 }
@@ -294,14 +296,14 @@ test "timer reset replaces its existing deadline" {
     defer loop.setClock(null, null);
     var state: State = .{};
     var timer: zev.Timer = .{};
-    timer.init(loop, &state, State.callback);
+    timer.open(loop, &state, State.callback);
     try timer.startAt(10);
     try timer.startAt(20);
     clock.now = 10;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 0), state.calls);
     clock.now = 20;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     timer.close();
 }
@@ -330,11 +332,11 @@ test "timer callback can close another ready timer" {
     var second: zev.Timer = .{};
     var state = State{ .other = &second };
     var first: zev.Timer = .{};
-    first.init(loop, &state, State.firstCallback);
-    second.init(loop, &state, State.secondCallback);
+    first.open(loop, &state, State.firstCallback);
+    second.open(loop, &state, State.secondCallback);
     try first.startAt(10);
     try second.startAt(10);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.first);
     try std.testing.expectEqual(@as(u8, 0), state.second);
     first.close();
@@ -366,13 +368,13 @@ test "notification callbacks may close and free their own handles" {
     var state = State{ .allocator = std.testing.allocator };
     const notifier_handle = try std.testing.allocator.create(zev.Notifier);
     notifier_handle.* = .{};
-    notifier_handle.init(loop, &state, State.asyncCallback);
+    notifier_handle.open(loop, &state, State.asyncCallback);
     const timer = try std.testing.allocator.create(zev.Timer);
     timer.* = .{};
-    timer.init(loop, &state, State.timerCallback);
+    timer.open(loop, &state, State.timerCallback);
     try std.testing.expect(notifier_handle.notify());
     try timer.startAt(10);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 2), state.calls);
 }
 
@@ -386,7 +388,7 @@ test "recursive dispatch does not execute a notification twice" {
         fn first(ctx: ?*anyopaque, _: *zev.Notifier) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.first_calls += 1;
-            self.loop.dispatchEvents();
+            self.loop.dispatch(.{});
         }
         fn secondCallback(ctx: ?*anyopaque, _: *zev.Notifier) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
@@ -398,11 +400,11 @@ test "recursive dispatch does not execute a notification twice" {
     var second: zev.Notifier = .{};
     var state = State{ .loop = loop, .second = &second };
     var first: zev.Notifier = .{};
-    first.init(loop, &state, State.first);
-    second.init(loop, &state, State.secondCallback);
+    first.open(loop, &state, State.first);
+    second.open(loop, &state, State.secondCallback);
     try std.testing.expect(first.notify());
     try std.testing.expect(second.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.first_calls);
     try std.testing.expectEqual(@as(u8, 1), state.second_calls);
     first.close();
@@ -416,9 +418,9 @@ test "timer registration failure leaves earlier timers active" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const loop = try zev.Loop.create(failing.allocator());
     defer loop.destroy();
-    var handles: [128]zev.Timer = undefined;
+    var handles: [128]zev.Timer = @splat(.{});
     handles[0] = .{};
-    handles[0].init(loop, null, State.callback);
+    handles[0].open(loop, null, State.callback);
     try handles[0].startAt(10);
     // The first live timer is our preservation baseline. From here, force the next allocation or in-place resize to fail without assuming how much spare capacity the implementation chose.
     failing.fail_index = failing.alloc_index;
@@ -427,7 +429,7 @@ test "timer registration failure leaves earlier timers active" {
     var failed: ?usize = null;
     while (successful < handles.len) : (successful += 1) {
         handles[successful] = .{};
-        handles[successful].init(loop, null, State.callback);
+        handles[successful].open(loop, null, State.callback);
         handles[successful].startAt(@intCast(10 + successful)) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             failed = successful;
@@ -438,7 +440,7 @@ test "timer registration failure leaves earlier timers active" {
     try std.testing.expect(successful > 0);
     try std.testing.expect(handles[0].isActive());
     try std.testing.expect(!handles[failed_index].isActive());
-    try std.testing.expectEqual(@as(?u64, 10), loop.nextDeadline());
+    try std.testing.expectEqual(zev.Loop.NextWake{ .at = 10 }, loop.nextWake());
     for (handles[0 .. failed_index + 1]) |*handle| handle.close();
 }
 
@@ -459,11 +461,11 @@ test "dispatching an already queued timer does not allocate" {
     defer loop.setClock(null, null);
     var state: State = .{};
     var timer: zev.Timer = .{};
-    timer.init(loop, &state, State.callback);
+    timer.open(loop, &state, State.callback);
     try timer.startAt(10);
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     timer.close();
 }
@@ -495,7 +497,7 @@ test "run wakes for the earlier timer deadline and host deadline" {
             self.tick_entered.signal();
             return now_ms + 1_000;
         }
-        fn advance(state: *Self, tick_generation: u64) void {
+        fn advance(state: *Self, tick_generation: zev.Generation) void {
             state.tick_wait_ok.store(state.tick_entered.waitUntilChange(tick_generation, 5_000), .seq_cst);
             state.clock.now.store(10, .seq_cst);
             state.loop.wake();
@@ -509,44 +511,50 @@ test "run wakes for the earlier timer deadline and host deadline" {
     var timer: zev.Timer = .{};
     var state = State{ .loop = loop, .clock = &clock };
     defer state.tick_entered.deinit();
-    timer.init(loop, &state, State.timerCallback);
+    timer.open(loop, &state, State.timerCallback);
     try timer.startAfter(10);
     // Prime both deadlines before the advancer waits for the running loop's next host tick.
-    try std.testing.expectEqual(@as(?u64, 10), loop.runOnce(.{ .ctx = &state, .tick = State.tick }));
+    try std.testing.expect(loop.enterDrive());
+    defer loop.leaveDrive();
+    const host_deadline = State.tick(&state, loop.nowMs()).?;
+    try std.testing.expectEqual(zev.Loop.NextWake{ .at = 10 }, loop.nextWake());
+    try std.testing.expect(loop.nextWake().at < host_deadline);
     const tick_generation = state.tick_entered.generation();
     const advancer = try std.Thread.spawn(.{}, State.advance, .{ &state, tick_generation });
     defer advancer.join();
-    loop.run(.{ .ctx = &state, .tick = State.tick });
+    const seen = loop.wakeGeneration();
+    _ = State.tick(&state, loop.nowMs());
+    try std.testing.expect(loop.waitForWake(seen, 5_000));
+    loop.dispatch(.{});
     try std.testing.expect(state.tick_wait_ok.load(.seq_cst));
     try std.testing.expectEqual(@as(u8, 1), state.timer_calls);
     try std.testing.expect(state.ticks >= 2);
     timer.close();
 }
 
-test "standalone dispatch callback cannot reenter runOnce" {
+test "standalone dispatch callback cannot reenter run" {
     const State = struct {
         const Self = @This();
         loop: *zev.Loop,
         callbacks: u8 = 0,
         host_ticks: u8 = 0,
-        fn tick(ctx: ?*anyopaque, _: u64) ?u64 {
-            const self: *Self = @ptrCast(@alignCast(ctx.?));
-            self.host_ticks += 1;
-            return null;
-        }
         fn callback(ctx: ?*anyopaque, _: *zev.Notifier) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.callbacks += 1;
-            _ = self.loop.runOnce(.{ .ctx = self, .tick = Self.tick });
+            self.loop.run(.{ .deadline_ms = self.loop.nowMs() }) catch |err| {
+                std.debug.assert(err == error.AlreadyRunning);
+                return;
+            };
+            self.host_ticks += 1;
         }
     };
     const loop = try zev.Loop.create(std.testing.allocator);
     defer loop.destroy();
     var state = State{ .loop = loop };
     var notifier_handle: zev.Notifier = .{};
-    notifier_handle.init(loop, &state, State.callback);
+    notifier_handle.open(loop, &state, State.callback);
     try std.testing.expect(notifier_handle.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.callbacks);
     try std.testing.expectEqual(@as(u8, 0), state.host_ticks);
     notifier_handle.close();
@@ -557,38 +565,26 @@ test "callback recursive run returns without changing the outer run" {
         const Self = @This();
         loop: *zev.Loop,
         callbacks: u8 = 0,
-        outer_ticks: u8 = 0,
         nested_ticks: u8 = 0,
-        fn outerTick(ctx: ?*anyopaque, _: u64) ?u64 {
-            const self: *Self = @ptrCast(@alignCast(ctx.?));
-            self.outer_ticks += 1;
-            return null;
-        }
-        fn nestedTick(ctx: ?*anyopaque, _: u64) ?u64 {
-            const self: *Self = @ptrCast(@alignCast(ctx.?));
-            self.nested_ticks += 1;
-            return null;
-        }
         fn callback(ctx: ?*anyopaque, _: *zev.Notifier) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.callbacks += 1;
-            self.loop.run(.{
-                .ctx = self,
-                .tick = Self.nestedTick,
-                .deadline_ms = zev.monotonicMilliseconds(),
-            });
-            self.loop.requestStop();
+            defer self.loop.requestStop();
+            self.loop.run(.{ .deadline_ms = zev.monotonicMilliseconds() }) catch |err| {
+                std.debug.assert(err == error.AlreadyRunning);
+                return;
+            };
+            self.nested_ticks += 1;
         }
     };
     const loop = try zev.Loop.create(std.testing.allocator);
     defer loop.destroy();
     var state = State{ .loop = loop };
     var notifier_handle: zev.Notifier = .{};
-    notifier_handle.init(loop, &state, State.callback);
+    notifier_handle.open(loop, &state, State.callback);
     try std.testing.expect(notifier_handle.notify());
-    loop.run(.{ .ctx = &state, .tick = State.outerTick, .deadline_ms = zev.monotonicMilliseconds() + 100 });
+    try loop.run(.{ .deadline_ms = zev.monotonicMilliseconds() + 100 });
     try std.testing.expectEqual(@as(u8, 1), state.callbacks);
-    try std.testing.expectEqual(@as(u8, 0), state.outer_ticks);
     try std.testing.expectEqual(@as(u8, 0), state.nested_ticks);
     notifier_handle.close();
 }
@@ -610,8 +606,8 @@ test "loop destruction detaches active handles without callbacks" {
     var state: State = .{};
     var notifier_handle: zev.Notifier = .{};
     var timer: zev.Timer = .{};
-    notifier_handle.init(loop, &state, State.asyncCallback);
-    timer.init(loop, &state, State.timerCallback);
+    notifier_handle.open(loop, &state, State.asyncCallback);
+    timer.open(loop, &state, State.timerCallback);
     try std.testing.expect(notifier_handle.notify());
     try timer.startAt(0);
     loop.destroy();
@@ -627,8 +623,8 @@ test "closed handles remain inert after their loop is destroyed" {
     const loop = try zev.Loop.create(std.testing.allocator);
     var notifier_handle: zev.Notifier = .{};
     var timer: zev.Timer = .{};
-    notifier_handle.init(loop, null, State.asyncCallback);
-    timer.init(loop, null, State.timerCallback);
+    notifier_handle.open(loop, null, State.asyncCallback);
+    timer.open(loop, null, State.timerCallback);
     notifier_handle.close();
     timer.close();
     loop.destroy();
@@ -646,8 +642,8 @@ test "owner-thread notify and startAt skip the waiter wake" {
         const Self = @This();
         rearm: ?*zev.Notifier = null,
         timer: ?*zev.Timer = null,
-        seen_before_nested: u64 = 0,
-        nested_wake: u64 = 0,
+        seen_before_nested: ?zev.Generation = null,
+        nested_wake: ?zev.Generation = null,
         fn onNotify(ctx: ?*anyopaque, _: *zev.Notifier) void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             if (self.rearm) |handle| {
@@ -666,28 +662,27 @@ test "owner-thread notify and startAt skip the waiter wake" {
     };
     const loop = try zev.Loop.create(std.testing.allocator);
     defer loop.destroy();
-    try std.testing.expect(loop.isOwnerThread());
     var state: State = .{};
     var notifier_handle: zev.Notifier = .{};
     var rearm: zev.Notifier = .{};
     var timer: zev.Timer = .{};
-    notifier_handle.init(loop, &state, State.onNotify);
-    rearm.init(loop, null, struct {
+    notifier_handle.open(loop, &state, State.onNotify);
+    rearm.open(loop, null, struct {
         fn cb(_: ?*anyopaque, _: *zev.Notifier) void {}
     }.cb);
-    timer.init(loop, null, State.onTimer);
+    timer.open(loop, null, State.onTimer);
     state.rearm = &rearm;
     state.timer = &timer;
 
     // Idle owner must still wake (manual waiters on other threads).
     const idle_before = loop.wakeGeneration();
     try std.testing.expect(notifier_handle.notify());
-    try std.testing.expect(loop.wakeGeneration() == idle_before + 1);
+    try std.testing.expectEqual(@backingInt(idle_before) +% 1, @backingInt(loop.wakeGeneration()));
 
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(state.seen_before_nested, state.nested_wake);
     try std.testing.expectEqual(.pending, rearm.state);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(.idle, rearm.state);
     notifier_handle.close();
     rearm.close();
@@ -709,14 +704,14 @@ test "remote notify still wakes the owner waiter" {
     var state: State = .{};
     defer state.entered.deinit();
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     const before = loop.wakeGeneration();
     const entered_before = state.entered.generation();
     const sender = try std.Thread.spawn(.{}, State.send, .{ &state, &handle });
     try std.testing.expect(state.entered.waitUntilChange(entered_before, 1_000));
     sender.join();
     try std.testing.expect(loop.wakeGeneration() != before);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     handle.close();
 }
 
@@ -742,24 +737,24 @@ test "dispatch budget preserves notifier-before-timer and leaves ready work" {
     var first: zev.Notifier = .{};
     var second: zev.Notifier = .{};
     var timer: zev.Timer = .{};
-    first.init(loop, &state, State.note);
-    second.init(loop, &state, State.note);
-    timer.init(loop, &state, State.tick);
+    first.open(loop, &state, State.note);
+    second.open(loop, &state, State.note);
+    timer.open(loop, &state, State.tick);
     try std.testing.expect(first.notify());
     try std.testing.expect(second.notify());
     try timer.startAt(0);
-    loop.dispatchEventsLimited(2, null);
+    loop.dispatch(.{ .max_callbacks = 2 });
     try std.testing.expectEqualSlices(u8, &.{ 1, 1 }, state.trace[0..state.len]);
-    try std.testing.expectEqual(@as(?u64, 0), loop.nextDeadline());
-    loop.dispatchEventsLimited(1, null);
+    try std.testing.expect(loop.nextWake() == .ready);
+    loop.dispatch(.{ .max_callbacks = 1 });
     try std.testing.expectEqualSlices(u8, &.{ 1, 1, 2 }, state.trace[0..state.len]);
-    try std.testing.expectEqual(@as(?u64, null), loop.nextDeadline());
+    try std.testing.expect(loop.nextWake() == .idle);
     first.close();
     second.close();
     timer.close();
 }
 
-test "runOnce default budget still drains a full ready snapshot" {
+test "dispatch default budget still drains a full ready snapshot" {
     const State = struct {
         const Self = @This();
         calls: u8 = 0,
@@ -771,13 +766,13 @@ test "runOnce default budget still drains a full ready snapshot" {
     const loop = try zev.Loop.create(std.testing.allocator);
     defer loop.destroy();
     var state: State = .{};
-    var handles: [3]zev.Notifier = undefined;
+    var handles: [3]zev.Notifier = @splat(.{});
     for (&handles) |*handle| {
         handle.* = .{};
-        handle.init(loop, &state, State.callback);
+        handle.open(loop, &state, State.callback);
         try std.testing.expect(handle.notify());
     }
-    _ = loop.runOnce(.{});
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 3), state.calls);
     for (&handles) |*handle| handle.close();
 }
@@ -804,13 +799,13 @@ test "virtual clock drives startAfter without wall time" {
     loop.setClock(&clock, Clock.read);
     var state: State = .{};
     var timer: zev.Timer = .{};
-    timer.init(loop, &state, State.callback);
+    timer.open(loop, &state, State.callback);
     try timer.startAfter(25);
-    try std.testing.expectEqual(@as(?u64, 1_025), loop.nextDeadline());
-    loop.dispatchEvents();
+    try std.testing.expectEqual(zev.Loop.NextWake{ .at = 1_025 }, loop.nextWake());
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 0), state.calls);
     clock.now = 1_025;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     timer.close();
     loop.setClock(null, null);
@@ -827,7 +822,7 @@ test "idle owner notify wakes a different waiting thread" {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.calls += 1;
         }
-        fn wait(self: *Self, loop: *zev.Loop, seen: u64, done: *zev.Waiter) void {
+        fn wait(self: *Self, loop: *zev.Loop, seen: zev.Generation, done: *zev.Waiter) void {
             self.entered.signal();
             _ = loop.waitForWake(seen, 2_000);
             done.signal();
@@ -838,7 +833,7 @@ test "idle owner notify wakes a different waiting thread" {
     var state: State = .{};
     defer state.entered.deinit();
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     var done: zev.Waiter = .init;
     defer done.deinit();
     const seen = loop.wakeGeneration();
@@ -851,7 +846,7 @@ test "idle owner notify wakes a different waiting thread" {
     try std.testing.expect(handle.notify());
     try std.testing.expect(done.waitUntilChange(done_before, 2_000));
     waiter.join();
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     handle.close();
 }
@@ -876,20 +871,20 @@ test "notify while ready with again still runs and re-arms across budget turns" 
     var rearm: Rearm = undefined;
     var first: zev.Notifier = .{};
     var second: zev.Notifier = .{};
-    first.init(loop, &rearm, Rearm.on_first);
-    second.init(loop, &rearm, Rearm.on_second);
+    first.open(loop, &rearm, Rearm.on_first);
+    second.open(loop, &rearm, Rearm.on_second);
     rearm = .{ .target = &first };
     // Pending order: second then first, so budget=1 runs second and notifies first while ready.
     try std.testing.expect(second.notify());
     try std.testing.expect(first.notify());
-    loop.dispatchEventsLimited(1, null);
+    loop.dispatch(.{ .max_callbacks = 1 });
     try std.testing.expectEqual(@as(u8, 1), rearm.calls);
     try std.testing.expectEqual(.ready, first.state);
     try std.testing.expect(first.again);
-    loop.dispatchEventsLimited(1, null);
+    loop.dispatch(.{ .max_callbacks = 1 });
     try std.testing.expectEqual(@as(u8, 11), rearm.calls);
     try std.testing.expectEqual(.pending, first.state);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 21), rearm.calls);
     try std.testing.expectEqual(.idle, first.state);
     first.close();
@@ -911,10 +906,10 @@ test "close during callback skips idle restore without losing the close" {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     state.handle = &handle;
     try std.testing.expect(handle.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     try std.testing.expectEqual(.closed, handle.state);
     try std.testing.expect(!handle.notify());
@@ -934,12 +929,12 @@ test "nested notify during callback stays pending after idle-restore path" {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.callback);
+    handle.open(loop, &state, State.callback);
     try std.testing.expect(handle.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
     try std.testing.expectEqual(.pending, handle.state);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 2), state.calls);
     try std.testing.expectEqual(.idle, handle.state);
     handle.close();
@@ -971,22 +966,22 @@ test "dispatch time budget stops further callbacks under a virtual clock" {
     var state: State = .{ .clock = &clock };
     var first: zev.Notifier = .{};
     var second: zev.Notifier = .{};
-    first.init(loop, &state, State.callback);
-    second.init(loop, &state, State.callback);
+    first.open(loop, &state, State.callback);
+    second.open(loop, &state, State.callback);
     try std.testing.expect(first.notify());
     try std.testing.expect(second.notify());
-    loop.dispatchEventsLimited(null, 5);
+    loop.dispatch(.{ .max_ms = 5 });
     try std.testing.expectEqual(@as(u8, 1), state.calls);
-    try std.testing.expectEqual(@as(?u64, 0), loop.nextDeadline());
-    loop.dispatchEventsLimited(null, 5);
+    try std.testing.expect(loop.nextWake() == .ready);
+    loop.dispatch(.{ .max_ms = 5 });
     try std.testing.expectEqual(@as(u8, 2), state.calls);
-    try std.testing.expectEqual(@as(?u64, null), loop.nextDeadline());
+    try std.testing.expect(loop.nextWake() == .idle);
     first.close();
     second.close();
     loop.setClock(null, null);
 }
 
-test "runOnce with exhausted count budget still reports immediate deadline" {
+test "dispatch with exhausted count budget reports ready work" {
     const State = struct {
         const Self = @This();
         calls: u8 = 0,
@@ -1001,81 +996,87 @@ test "runOnce with exhausted count budget still reports immediate deadline" {
     loop.setClock(&clock, VirtualClock.read);
     defer loop.setClock(null, null);
     var state: State = .{};
-    var handles: [2]zev.Notifier = undefined;
+    var handles: [2]zev.Notifier = @splat(.{});
     for (&handles) |*handle| {
         handle.* = .{};
-        handle.init(loop, &state, State.callback);
+        handle.open(loop, &state, State.callback);
         try std.testing.expect(handle.notify());
     }
-    const next = loop.runOnce(.{ .dispatch_budget = 1 });
+    loop.dispatch(.{ .max_callbacks = 1 });
     try std.testing.expectEqual(@as(u8, 1), state.calls);
-    try std.testing.expectEqual(@as(?u64, clock.now), next);
-    try std.testing.expectEqual(@as(?u64, 0), loop.nextDeadline());
-    _ = loop.runOnce(.{});
+    try std.testing.expect(loop.nextWake() == .ready);
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 2), state.calls);
     for (&handles) |*handle| handle.close();
 }
 
-test "beginRun enables owner wake-skip for the blocking-run window" {
+test "enterDrive enables owner wake-skip for the blocking-run window" {
     const loop = try zev.Loop.create(std.testing.allocator);
     defer loop.destroy();
     var handle: zev.Notifier = .{};
-    handle.init(loop, null, struct {
+    handle.open(loop, null, struct {
         fn cb(_: ?*anyopaque, _: *zev.Notifier) void {}
     }.cb);
     defer handle.close();
 
-    try std.testing.expect(!loop.isRunning());
+    try std.testing.expect(loop.enterDrive());
+    loop.leaveDrive();
     const idle_before = loop.wakeGeneration();
     try std.testing.expect(handle.notify());
-    try std.testing.expectEqual(idle_before + 1, loop.wakeGeneration());
-    loop.dispatchEvents();
+    try std.testing.expectEqual(@backingInt(idle_before) +% 1, @backingInt(loop.wakeGeneration()));
+    loop.dispatch(.{});
 
-    try std.testing.expect(loop.beginRun());
-    try std.testing.expect(loop.isRunning());
-    try std.testing.expect(!loop.beginRun()); // nested begin rejected
+    try std.testing.expect(loop.enterDrive());
+    try std.testing.expect(!loop.enterDrive());
+    try std.testing.expect(!loop.enterDrive());
     const running_before = loop.wakeGeneration();
     try std.testing.expect(handle.notify());
     try std.testing.expectEqual(running_before, loop.wakeGeneration());
-    loop.dispatchEvents();
-    try std.testing.expect(loop.isRunning());
+    loop.dispatch(.{});
+    try std.testing.expect(!loop.enterDrive());
     loop.requestStop();
-    try std.testing.expect(loop.isRunning()); // stopped still in session until endRun
+    try std.testing.expect(!loop.enterDrive());
     const after_stop = loop.wakeGeneration();
     try std.testing.expect(handle.notify());
     try std.testing.expectEqual(after_stop, loop.wakeGeneration());
-    loop.endRun();
-    try std.testing.expect(!loop.isRunning());
+    loop.leaveDrive();
+    try std.testing.expect(loop.enterDrive());
+    loop.leaveDrive();
 }
 
-test "rejected beginRun does not steal owner_thread" {
+test "rejected enterDrive preserves the active driver" {
     const State = struct {
         const Self = @This();
         loop: *zev.Loop,
         go: std.atomic.Value(bool) = .init(false),
         accepted: std.atomic.Value(bool) = .init(true),
-        saw_owner: std.atomic.Value(bool) = .init(true),
+        handle: *zev.Notifier,
         fn worker(self: *Self) void {
             while (!self.go.load(.acquire)) {
                 std.Thread.yield() catch {};
             }
-            self.accepted.store(self.loop.beginRun(), .release);
-            self.saw_owner.store(self.loop.isOwnerThread(), .release);
+            self.accepted.store(self.loop.enterDrive(), .release);
+            if (self.accepted.load(.acquire)) self.loop.leaveDrive();
+            std.debug.assert(self.handle.notify());
         }
     };
     const loop = try zev.Loop.create(std.testing.allocator);
     defer loop.destroy();
-    // Bind owner on the create thread without opening a beginRun session.
-    _ = loop.runOnce(.{});
-    try std.testing.expect(loop.isOwnerThread());
 
-    var state: State = .{ .loop = loop };
+    var handle: zev.Notifier = .{};
+    handle.open(loop, null, struct {
+        fn cb(_: ?*anyopaque, _: *zev.Notifier) void {}
+    }.cb);
+    defer handle.close();
+    var state: State = .{ .loop = loop, .handle = &handle };
+    try std.testing.expect(loop.enterDrive());
+    defer loop.leaveDrive();
     const thread = try std.Thread.spawn(.{}, State.worker, .{&state});
-    try std.testing.expect(loop.beginRun());
     state.go.store(true, .release);
     thread.join();
     try std.testing.expect(!state.accepted.load(.acquire));
-    try std.testing.expect(!state.saw_owner.load(.acquire));
-    try std.testing.expect(loop.isOwnerThread());
-    loop.endRun();
+    loop.dispatch(.{});
+    const before = loop.wakeGeneration();
+    try std.testing.expect(handle.notify());
+    try std.testing.expectEqual(before, loop.wakeGeneration());
 }

@@ -34,7 +34,7 @@ test "notifier can cancel or rearm timers already in the ready snapshot" {
 
     var cancelled_calls: u8 = 0;
     var cancelled_timer: zev.Timer = .{};
-    cancelled_timer.init(loop, &cancelled_calls, struct {
+    cancelled_timer.open(loop, &cancelled_calls, struct {
         fn callback(ctx: ?*anyopaque, _: *zev.Timer) void {
             const calls: *u8 = @ptrCast(@alignCast(ctx.?));
             calls.* += 1;
@@ -42,16 +42,16 @@ test "notifier can cancel or rearm timers already in the ready snapshot" {
     }.callback);
     var cancel_state = State{ .timer = &cancelled_timer, .rearm = false };
     var cancel_notifier: zev.Notifier = .{};
-    cancel_notifier.init(loop, &cancel_state, State.onNotify);
+    cancel_notifier.open(loop, &cancel_state, State.onNotify);
     try cancelled_timer.startAt(10);
     try std.testing.expect(cancel_notifier.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 0), cancelled_calls);
     try std.testing.expect(!cancelled_timer.isActive());
 
     var rearmed_calls: u8 = 0;
     var rearmed_timer: zev.Timer = .{};
-    rearmed_timer.init(loop, &rearmed_calls, struct {
+    rearmed_timer.open(loop, &rearmed_calls, struct {
         fn callback(ctx: ?*anyopaque, _: *zev.Timer) void {
             const calls: *u8 = @ptrCast(@alignCast(ctx.?));
             calls.* += 1;
@@ -59,16 +59,16 @@ test "notifier can cancel or rearm timers already in the ready snapshot" {
     }.callback);
     var rearm_state = State{ .timer = &rearmed_timer, .rearm = true };
     var rearm_notifier: zev.Notifier = .{};
-    rearm_notifier.init(loop, &rearm_state, State.onNotify);
+    rearm_notifier.open(loop, &rearm_state, State.onNotify);
     try rearmed_timer.startAt(10);
     try std.testing.expect(rearm_notifier.notify());
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 0), rearmed_calls);
     try std.testing.expect(rearmed_timer.isActive());
     clock.now = 20;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), rearmed_calls);
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), rearmed_calls);
     cancel_notifier.close();
     rearm_notifier.close();
@@ -80,12 +80,12 @@ test "closing a reserved timer releases its heap capacity reservation" {
     const loop = try zev.Loop.create(std.testing.allocator);
     defer loop.destroy();
     var timer: zev.Timer = .{};
-    timer.init(loop, null, struct {
+    timer.open(loop, null, struct {
         fn callback(_: ?*anyopaque, _: *zev.Timer) void {}
     }.callback);
     try timer.reserve();
     try std.testing.expect(timer.reserved);
-    try std.testing.expectEqual(@as(usize, 1), loop.reserved_timer_count);
+    try std.testing.expectEqual(@as(usize, 1), loop.unscheduled_reserved_count);
     timer.close();
-    try std.testing.expectEqual(@as(usize, 0), loop.reserved_timer_count);
+    try std.testing.expectEqual(@as(usize, 0), loop.unscheduled_reserved_count);
 }

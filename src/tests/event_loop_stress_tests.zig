@@ -68,7 +68,7 @@ test "event loop stress: zero-timeout waits and one million concurrent signals" 
     const elapsed_ms = zev.monotonicMilliseconds() - started_ms;
     try testing.expect(!timed_out_without_wake);
     try testing.expectEqual(@as(u32, total_signals), published.load(.acquire));
-    try testing.expectEqual(initial_generation + total_signals, loop.wakeGeneration());
+    try testing.expectEqual(@backingInt(initial_generation) +% total_signals, @backingInt(loop.wakeGeneration()));
     std.debug.print(
         "event-loop stress: signals={d} producers={d} elapsed_ms={d}\n",
         .{ total_signals, producer_count, elapsed_ms },

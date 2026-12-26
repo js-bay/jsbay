@@ -13,17 +13,20 @@ pub fn build(b: *std.Build) void {
     const ios_zig_lib_dir = b.option([]const u8, "ios-zig-lib-dir", "Patched Zig standard-library directory for iOS targets");
     const ohos = target.result.abi == .ohos or target.result.abi == .ohoseabi;
 
+    const wake_loop_dep = b.dependency("wake_loop", .{
+        .target = target,
+        .optimize = optimize,
+        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
+    });
+    const wake_loop_mod = wake_loop_dep.module("wake_loop");
     const zev = b.addModule("zev", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .link_libc = target.result.os.tag != .windows,
         .sanitize_thread = if (thread_sanitizer) true else null,
+        .imports = &.{.{ .name = "wake_loop", .module = wake_loop_mod }},
     });
-    if (ohos) {
-        // A parent that imports this module adds its SDK paths to the shared module instance. The standalone package configures its own module.
-        if (b.isRoot()) build_support.configureOhosMutex(b, zev, target, ohos_sysroot);
-    }
 
     const tests = b.addTest(.{
         .root_module = b.createModule(.{

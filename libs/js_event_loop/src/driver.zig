@@ -23,7 +23,7 @@ pub const Driver = struct {
     host_ops_cv: zev.Condition = .init,
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_error: ?Error = null,
-    /// Max Notifier+Timer callbacks per turn passed to `zev.Loop.dispatchEventsLimited`. `null` = unlimited.
+    /// Max Notifier+Timer callbacks per turn passed to `zev.Loop.dispatch`. `null` = unlimited.
     dispatch_budget: ?usize = null,
     /// Optional time cap for one native dispatch turn (`Loop.nowMs` from turn start). `null` = no limit.
     dispatch_time_budget_ms: ?u64 = null,
@@ -139,10 +139,10 @@ pub const Driver = struct {
                 const self_adapter: *@This() = @ptrCast(@alignCast(context.?));
                 self_adapter.prepared = if (self_adapter.hooks.prepare) |hook| hook(self_adapter.hooks.context, self_adapter.now) else true;
                 if (!self_adapter.prepared) return;
-                self_adapter.driver.loop.dispatchEventsLimited(
-                    self_adapter.driver.dispatch_budget,
-                    self_adapter.driver.dispatch_time_budget_ms,
-                );
+                self_adapter.driver.loop.dispatch(.{
+                    .max_callbacks = self_adapter.driver.dispatch_budget,
+                    .max_ms = self_adapter.driver.dispatch_time_budget_ms,
+                });
             }
             fn task(context: ?*anyopaque, source: Scheduler.TaskSource) bool {
                 const self_adapter: *@This() = @ptrCast(@alignCast(context.?));
@@ -174,13 +174,13 @@ pub const Driver = struct {
     pub fn run(self: *Driver, hooks: Hooks) Error!void {
         try self.beginRun();
         defer self.endRun();
-        while (!self.shouldStop(hooks)) {
+        while (true) {
+            const seen = self.loop.wakeGeneration();
+            if (self.shouldStop(hooks)) break;
             if (self.isSuspended()) {
-                const seen = self.loop.wakeGeneration();
                 _ = self.loop.waitForWake(seen, null);
                 continue;
             }
-            const seen = self.loop.wakeGeneration();
             const next = self.runOnce(hooks);
             if (self.shouldStop(hooks)) break;
             if (self.isSuspended()) continue;
@@ -201,12 +201,14 @@ pub const Driver = struct {
         try self.beginRun();
         defer self.endRun();
         var first_turn = true;
-        while (!self.shouldStop(hooks) and (first_turn or self.now() < deadline)) {
+        while (true) {
+            const seen = self.loop.wakeGeneration();
+            if (self.shouldStop(hooks)) break;
+            if (!first_turn and self.now() >= deadline) break;
             first_turn = false;
             if (self.isSuspended()) {
                 const current = self.now();
                 if (current >= deadline) break;
-                const seen = self.loop.wakeGeneration();
                 if (self.loop_clock_ms != null) {
                     _ = self.loop.waitForWake(seen, null);
                 } else {
@@ -214,7 +216,6 @@ pub const Driver = struct {
                 }
                 continue;
             }
-            const seen = self.loop.wakeGeneration();
             const next = self.runOnce(hooks);
             const current = self.now();
             if (self.shouldStop(hooks) or current >= deadline) break;
@@ -387,11 +388,11 @@ pub const Driver = struct {
         if (self.scheduler.isTurnActive() or !self.scheduler.allowsQueuedWork()) return error.AlreadyRunning;
         // Keep Loop.run_state aligned so owner wake-skip covers the whole blocking run,
         // including gaps between turns while waitForWake is active on this thread.
-        if (!self.loop.beginRun()) return error.AlreadyRunning;
+        if (!self.loop.enterDrive()) return error.AlreadyRunning;
         self.mode = .running;
     }
     fn endRun(self: *Driver) void {
-        self.loop.endRun();
+        self.loop.leaveDrive();
         self.state_mutex.lock();
         self.mode = .idle;
         self.stop_requested = false;
@@ -412,9 +413,13 @@ pub const Driver = struct {
     }
     fn nextDeadline(self: *Driver, hooks: Hooks) ?u64 {
         // Sample host first: hooks may notify/start timers. Then re-read native so a
-        // same-turn pending Notifier reports deadline 0 (Loop.runOnce does the same).
+        // same-turn pending Notifier reports deadline 0.
         const host = hooks.next_task_deadline(hooks.context);
-        const native = self.loop.nextDeadline();
+        const native: ?u64 = switch (self.loop.nextWake()) {
+            .ready => 0,
+            .at => |at| at,
+            .idle => null,
+        };
         if (native) |deadline| if (deadline == 0) return 0;
         if (host) |deadline| if (deadline == 0) return 0;
         if (native) |left| if (host) |right| return @min(left, right) else return left;
@@ -502,25 +507,29 @@ pub const Driver = struct {
 /// A one-shot native timer owned by a Driver.
 pub const Timer = struct {
     raw: zev.Timer = .{},
+    last_deadline_ms: u64 = 0,
     driver: ?*Driver = null,
     context: ?*anyopaque = null,
     callback: ?*const fn (?*anyopaque, *Timer) void = null,
 
     pub fn init(self: *Timer, driver: *Driver, context: ?*anyopaque, callback: *const fn (?*anyopaque, *Timer) void) void {
         self.driver = driver;
+        self.last_deadline_ms = 0;
         self.context = context;
         self.callback = callback;
-        self.raw.init(driver.loop, self, onTimer);
+        self.raw.open(driver.loop, self, onTimer);
     }
     pub fn reserve(self: *Timer) !void {
         try self.raw.reserve();
     }
     pub fn startAt(self: *Timer, deadline_ms: u64) !void {
         try self.raw.startAt(deadline_ms);
+        self.last_deadline_ms = deadline_ms;
         if (self.driver) |driver| driver.nudgeHost();
     }
     pub fn startAfter(self: *Timer, delay_ms: u64) !void {
         try self.raw.startAfter(delay_ms);
+        self.last_deadline_ms = @constCast(&self.raw).deadlineMs() orelse self.last_deadline_ms;
         if (self.driver) |driver| driver.nudgeHost();
     }
     pub fn cancel(self: *Timer) bool {
@@ -536,9 +545,9 @@ pub const Timer = struct {
     pub fn isActive(self: *Timer) bool {
         return self.raw.isActive();
     }
-    /// Returns the absolute monotonic deadline while the timer is active. The caller must own the timer.
+    /// Returns the active deadline or the last armed deadline after dispatch. The caller must own the timer.
     pub fn deadline(self: *const Timer) u64 {
-        return self.raw.deadline_ms;
+        return @constCast(&self.raw).deadlineMs() orelse self.last_deadline_ms;
     }
     fn onTimer(context: ?*anyopaque, _: *zev.Timer) void {
         const self: *Timer = @ptrCast(@alignCast(context.?));
@@ -557,7 +566,7 @@ pub const Notifier = struct {
         self.driver = driver;
         self.context = context;
         self.callback = callback;
-        self.raw.init(driver.loop, self, onNotifier);
+        self.raw.open(driver.loop, self, onNotifier);
     }
     pub fn notify(self: *Notifier) bool {
         const notified = self.raw.notify();
@@ -606,10 +615,13 @@ const DriverTesting = if (builtin.is_test) struct {
         return driver.runOnce(hooks);
     }
 
-    /// L2: clamp-push clock then `Loop.dispatchEventsLimited`, bypassing Scheduler/Driver turn gates. Full bypass set: suspend, SyncWait, hasFailure, before_turn, shouldStop/stop latch, turn_active, execution_depth / checkpoint (allowsQueuedWork). Clock push uses clamp, not `setNow` strict — so callers like `resource_limit(..., 0)` do not hit `ClockRewind`. Never use as an explore/exhaust act.
+    /// L2: clamp-push clock then `Loop.dispatch`, bypassing Scheduler/Driver turn gates. Full bypass set: suspend, SyncWait, hasFailure, before_turn, shouldStop/stop latch, turn_active, execution_depth / checkpoint (allowsQueuedWork). Clock push uses clamp, not `setNow` strict — so callers like `resource_limit(..., 0)` do not hit `ClockRewind`. Never use as an explore/exhaust act.
     pub fn dispatchEventsUngated(driver: *Driver, now: u64) void {
         driver.advanceLoopClock(now);
-        driver.loop.dispatchEventsLimited(driver.dispatch_budget, driver.dispatch_time_budget_ms);
+        driver.loop.dispatch(.{
+            .max_callbacks = driver.dispatch_budget,
+            .max_ms = driver.dispatch_time_budget_ms,
+        });
     }
 
     /// Removed: old name silently bypassed gates. Use L0 (`advance`/`runOnce`) or L2 (`dispatchEventsUngated`).

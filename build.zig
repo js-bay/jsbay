@@ -1,5 +1,4 @@
 const std = @import("std");
-const zev_build = @import("zev");
 const build_support = @import("build_support.zig");
 
 const quickjs_root = "vendor/quickjs";
@@ -242,14 +241,25 @@ pub fn build(b: *std.Build) void {
         _ = b.run(&.{ "bash", stamp_script, @tagName(backend), "check", install_path });
     }
 
-    const zev_dep = b.dependency("zev", .{ .target = target, .optimize = optimize });
+    const zev_dep = b.dependency("zev", .{
+        .target = target,
+        .optimize = optimize,
+        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
+    });
     const zev = zev_dep.module("zev");
-    zev_build.build_support_api.configureOhosMutex(b, zev, target, ohos_sysroot);
-    const js_event_loop_dep = b.dependency("js_event_loop", .{ .target = target, .optimize = optimize });
+    const js_event_loop_dep = b.dependency("js_event_loop", .{
+        .target = target,
+        .optimize = optimize,
+        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
+    });
     const js_event_loop = js_event_loop_dep.module("js_event_loop");
     const inspector_dep = b.dependency("inspector", .{ .target = target, .optimize = optimize });
     const inspector = inspector_dep.module("inspector");
-    const inspector_transport_dep = b.dependency("inspector_transport", .{ .target = target, .optimize = optimize });
+    const inspector_transport_dep = b.dependency("inspector_transport", .{
+        .target = target,
+        .optimize = optimize,
+        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
+    });
     const inspector_transport = inspector_transport_dep.module("inspector_transport");
     const bytecode_cache_dep = b.dependency("bytecode_cache", .{ .target = target, .optimize = optimize });
     const bytecode_cache = bytecode_cache_dep.module("bytecode_cache");
@@ -267,7 +277,11 @@ pub fn build(b: *std.Build) void {
     const simd_utf = simd_utf_dep.module("simd_utf");
     const debug_gate_dep = b.dependency("debug_gate", .{ .target = target, .optimize = optimize });
     const debug_gate = debug_gate_dep.module("debug_gate");
-    const paged_slab_dep = b.dependency("paged_slab", .{ .target = target, .optimize = optimize });
+    const paged_slab_dep = b.dependency("paged_slab", .{
+        .target = target,
+        .optimize = optimize,
+        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
+    });
     const paged_slab = paged_slab_dep.module("paged_slab");
     const state_tcas_dep = if (enable_state_tcas) b.lazyDependency("state_tcas", .{ .target = target, .optimize = optimize }) else null;
     const state_tcas = if (state_tcas_dep) |dep| dep.module("state_tcas") else null;

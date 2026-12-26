@@ -67,7 +67,7 @@ const Harness = struct {
     fn initTimer(self: *Harness, index: usize) !void {
         const slot = &self.timers[index];
         if (!slot.open) {
-            slot.raw.init(self.loop, self, onTimer);
+            slot.raw.open(self.loop, self, onTimer);
             slot.open = true;
             slot.reserved = false;
             slot.ready = false;
@@ -177,23 +177,23 @@ const Harness = struct {
         }
     }
 
-    fn expectedDeadline(self: *const Harness) ?u64 {
+    fn expectedWake(self: *const Harness) zev.Loop.NextWake {
         for (&self.notifiers) |slot| {
-            if (slot.open and (slot.pending or slot.ready)) return 0;
+            if (slot.open and (slot.pending or slot.ready)) return .ready;
         }
         var min_dl: ?u64 = null;
         for (&self.timers) |slot| {
             if (!slot.open) continue;
-            if (slot.ready) return 0;
+            if (slot.ready) return .ready;
             if (slot.armed_deadline) |dl| {
                 min_dl = if (min_dl) |prev| @min(prev, dl) else dl;
             }
         }
-        return min_dl;
+        return if (min_dl) |at| .{ .at = at } else .idle;
     }
 
     fn checkInvariants(self: *Harness) !void {
-        try std.testing.expectEqual(self.expectedDeadline(), self.loop.nextDeadline());
+        try std.testing.expectEqual(self.expectedWake(), self.loop.nextWake());
         for (&self.timers) |*slot| {
             const expected_active = slot.open and (slot.armed_deadline != null or slot.ready);
             try std.testing.expectEqual(expected_active, slot.raw.isActive());
@@ -269,7 +269,7 @@ fn fuzzZevLoopProperties(_: void, smith: *std.testing.Smith) !void {
                 const nidx = a % max_notifiers;
                 const slot = &h.notifiers[nidx];
                 if (!slot.open) {
-                    slot.raw.init(h.loop, h, Harness.onNotifier);
+                    slot.raw.open(h.loop, h, Harness.onNotifier);
                     slot.open = true;
                     slot.pending = false;
                     slot.ready = false;
@@ -307,14 +307,14 @@ fn fuzzZevLoopProperties(_: void, smith: *std.testing.Smith) !void {
                     if (n.open and (n.pending or n.ready)) pending_count += 1;
                 }
                 h.snapshotModel();
-                h.loop.dispatchEventsLimited(null, null);
+                h.loop.dispatch(.{});
                 try std.testing.expectEqual(fires_before + pending_count, h.notifier_fires);
             },
             9 => {
                 // Dispatch with finite budget leaving excess items in `.ready`.
                 const budget: usize = a % 4;
                 h.snapshotModel();
-                h.loop.dispatchEventsLimited(budget, null);
+                h.loop.dispatch(.{ .max_callbacks = budget });
             },
             else => unreachable,
         }
@@ -324,9 +324,9 @@ fn fuzzZevLoopProperties(_: void, smith: *std.testing.Smith) !void {
     // Drain any queued work at a future virtual timestamp so cleanup also covers idle timers.
     h.now_ms += 64;
     var guard: usize = 0;
-    while (guard < 8 and h.loop.nextDeadline() != null) : (guard += 1) {
+    while (guard < 8 and h.loop.nextWake() != .idle) : (guard += 1) {
         h.snapshotModel();
-        h.loop.dispatchEventsLimited(null, null);
+        h.loop.dispatch(.{});
     }
     for (&h.timers) |*slot| {
         if (slot.open) {

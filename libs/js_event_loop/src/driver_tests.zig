@@ -48,7 +48,7 @@ test "driver runs due native timers without a host clock" {
     var probe = Probe{};
     const driver = try js_event_loop.Driver.create(std.testing.allocator);
     defer driver.destroy();
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(driver.now());
@@ -72,7 +72,7 @@ test "driver returns the earlier native or host deadline" {
 
     const driver = try js_event_loop.Driver.create(std.testing.allocator);
     defer driver.destroy();
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, null, Probe.timer);
     defer timer.close();
     const now = driver.now();
@@ -133,7 +133,7 @@ test "attached driver schedules deadlines, merges wakes, and cancels on detach" 
     try std.testing.expectEqual(@as(u64, 0), fixture.delay);
     fixture.runScheduled();
 
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, null, struct {
         fn callback(_: ?*anyopaque, _: *js_event_loop.Timer) void {}
     }.callback);
@@ -298,7 +298,7 @@ test "attached scheduling failures stay visible and stop later turns" {
     var fixture = Fixture{ .driver = driver };
     try driver.attach(.{ .context = &fixture, .schedule = Fixture.schedule, .cancel = Fixture.cancel }, Fixture.drive, &fixture);
     fixture.fire();
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, null, struct {
         fn callback(_: ?*anyopaque, _: *js_event_loop.Timer) void {}
     }.callback);
@@ -378,7 +378,7 @@ test "suspend keeps timers registered and blocks turns until resume catch-up" {
         .next_task_deadline = Probe.nextDeadline,
     };
 
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(10);
@@ -466,7 +466,7 @@ test "attached suspend cancels Host schedule; wake stays dirty until resume" {
     try std.testing.expectEqual(@as(usize, 1), fixture.schedules);
     fixture.runScheduled();
 
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, &fixture, Fixture.timer);
     defer timer.close();
     try timer.startAt(2_000);
@@ -613,7 +613,7 @@ test "attached soft Host cancel survives suspend resume (SDK hard-cancel regress
         try driver.attach(.{ .context = &fixture, .schedule = Fixture.schedule, .cancel = Fixture.cancel }, Fixture.drive, &fixture);
         fixture.runScheduled();
 
-        var timer: js_event_loop.Timer = undefined;
+        var timer: js_event_loop.Timer = .{};
         timer.init(driver, &fixture, Fixture.timer);
         defer timer.close();
         try timer.startAt(2_000);
@@ -643,7 +643,7 @@ test "attached soft Host cancel survives suspend resume (SDK hard-cancel regress
         try driver.attach(.{ .context = &fixture, .schedule = Fixture.schedule, .cancel = Fixture.cancel }, Fixture.drive, &fixture);
         fixture.runScheduled();
 
-        var timer: js_event_loop.Timer = undefined;
+        var timer: js_event_loop.Timer = .{};
         timer.init(driver, &fixture, Fixture.timer);
         defer timer.close();
         try timer.startAt(2_000);
@@ -1104,7 +1104,7 @@ test "every notification from another thread wakes an idle blocking run" {
     const driver = try js_event_loop.Driver.create(std.testing.allocator);
     defer driver.destroy();
     var run = BlockingRun{ .driver = driver };
-    var notifier: js_event_loop.Notifier = undefined;
+    var notifier: js_event_loop.Notifier = .{};
     notifier.init(driver, &run, BlockingRun.onNotifier);
     defer notifier.close();
     const thread = try std.Thread.spawn(.{}, BlockingRun.body, .{&run});
@@ -1126,7 +1126,7 @@ test "a blocking run sleeps until a native timer is due and then fires it" {
     const driver = try js_event_loop.Driver.create(std.testing.allocator);
     defer driver.destroy();
     var run = BlockingRun{ .driver = driver };
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, &run, BlockingRun.onTimer);
     defer timer.close();
     const started = zev.monotonicMilliseconds();
@@ -1144,7 +1144,7 @@ test "a blocking run sleeps until a native timer is due and then fires it" {
 test "a notification posted at the end of a turn still wakes the wait that follows it" {
     const Turn = struct {
         run: BlockingRun,
-        notifier: js_event_loop.Notifier = undefined,
+        notifier: js_event_loop.Notifier = .{},
         posted: bool = false,
         fn nextDeadline(context: ?*anyopaque) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(context.?));
@@ -1266,7 +1266,7 @@ test "testing.advance installs Loop virtual clock for now and timers" {
     try std.testing.expectEqual(@as(u64, 1_000), driver.now());
     try std.testing.expectEqual(@as(u64, 1_000), driver.loop.nowMs());
 
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(1_500);
@@ -1310,8 +1310,8 @@ test "dispatch_budget limits native callbacks per driver turn" {
     defer driver.destroy();
     driver.dispatch_budget = 1;
 
-    var first: js_event_loop.Notifier = undefined;
-    var second: js_event_loop.Notifier = undefined;
+    var first: js_event_loop.Notifier = .{};
+    var second: js_event_loop.Notifier = .{};
     first.init(driver, &probe, Probe.notifier);
     defer first.close();
     second.init(driver, &probe, Probe.notifier);
@@ -1362,7 +1362,7 @@ test "Timer.startAfter uses Loop virtual clock after advance" {
         .next_task_deadline = Probe.nextDeadline,
     }, 50);
 
-    var timer: js_event_loop.Timer = undefined;
+    var timer: js_event_loop.Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAfter(25);
@@ -1404,7 +1404,7 @@ test "driver notifier pending coalesce does not double-wake the loop waiter" {
     const driver = try js_event_loop.Driver.create(std.testing.allocator);
     defer driver.destroy();
 
-    var handle: js_event_loop.Notifier = undefined;
+    var handle: js_event_loop.Notifier = .{};
     handle.init(driver, &probe, Probe.notifier);
     defer handle.close();
 
@@ -1412,20 +1412,20 @@ test "driver notifier pending coalesce does not double-wake the loop waiter" {
     // stays pending and must not bump generation again (Driver must not force a wake).
     const Ctx = struct {
         handle: *js_event_loop.Notifier,
-        before: u64,
-        after_first: std.atomic.Value(u64) = .init(0),
+        before: zev.Generation,
+        after_first: std.atomic.Value(u32) = .init(0),
         fn send(self: *@This()) void {
             std.debug.assert(self.handle.notify());
-            self.after_first.store(self.handle.driver.?.loop.wakeGeneration(), .release);
+            self.after_first.store(@backingInt(self.handle.driver.?.loop.wakeGeneration()), .release);
             std.debug.assert(self.handle.notify());
         }
     };
     var ctx = Ctx{ .handle = &handle, .before = driver.loop.wakeGeneration() };
     const thread = try std.Thread.spawn(.{}, Ctx.send, .{&ctx});
     thread.join();
-    const after_first = ctx.after_first.load(.acquire);
-    try std.testing.expect(after_first == ctx.before + 1);
-    try std.testing.expectEqual(after_first, driver.loop.wakeGeneration());
+    const after_first: u32 = ctx.after_first.load(.acquire);
+    try std.testing.expect(after_first == @backingInt(ctx.before) +% 1);
+    try std.testing.expectEqual(after_first, @backingInt(driver.loop.wakeGeneration()));
 
     _ = js_event_loop.Driver.testing.runOnce(driver, .{
         .context = &probe,
@@ -1436,7 +1436,7 @@ test "driver notifier pending coalesce does not double-wake the loop waiter" {
     try std.testing.expectEqual(@as(usize, 1), probe.fired);
 }
 
-test "Driver.run sets Loop.isRunning for the blocking wait loop" {
+test "Driver.run holds the drive session during blocking waits" {
     const Probe = struct {
         driver: *js_event_loop.Driver,
         saw_running: std.atomic.Value(bool) = .init(false),
@@ -1449,7 +1449,7 @@ test "Driver.run sets Loop.isRunning for the blocking wait loop" {
         }
         fn shouldStop(context: ?*anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            if (self.driver.loop.isRunning()) self.saw_running.store(true, .release);
+            if (self.driver.loop.run_state.load(.acquire) != .idle) self.saw_running.store(true, .release);
             return self.saw_running.load(.acquire);
         }
         fn run(self: *@This()) void {
@@ -1469,10 +1469,10 @@ test "Driver.run sets Loop.isRunning for the blocking wait loop" {
     const thread = try std.Thread.spawn(.{}, Probe.run, .{&probe});
     thread.join();
     try std.testing.expect(probe.saw_running.load(.acquire));
-    try std.testing.expect(!driver.loop.isRunning());
+    try std.testing.expect(driver.loop.run_state.load(.acquire) == .idle);
 }
 
-test "Driver.runFor clears Loop.isRunning after return" {
+test "Driver.runFor releases the drive session on return" {
     const Probe = struct {
         fn runTask(_: ?*anyopaque, _: js_event_loop.Scheduler.TaskSource, _: u64) bool {
             return false;
@@ -1495,5 +1495,5 @@ test "Driver.runFor clears Loop.isRunning after return" {
         .next_task_deadline = Probe.nextDeadline,
         .should_stop = Probe.shouldStop,
     }, 1);
-    try std.testing.expect(!driver.loop.isRunning());
+    try std.testing.expect(driver.loop.run_state.load(.acquire) == .idle);
 }

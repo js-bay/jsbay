@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const test_helpers = @import("test_helpers.zig");
 const transport = @import("inspector_transport");
 const zev = @import("zev");
 const test_client = @import("test_client");
@@ -176,7 +177,9 @@ fn handler(ctx: ?*anyopaque, event: transport.Event) void {
 // -- Tests ----------------------------------------------------------------
 
 test "transport: HTTP /json/version returns expected JSON" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     const t = try transport.Transport.init(alloc, 0);
     var state = HandlerState{};
     defer {
@@ -198,7 +201,9 @@ test "transport: HTTP /json/version returns expected JSON" {
 }
 
 test "transport: HTTP /json/list returns target array" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     const t = try transport.Transport.init(alloc, 0);
     var state = HandlerState{};
     defer {
@@ -238,7 +243,9 @@ test "transport: HTTP /json/list returns target array" {
 }
 
 test "transport: WebSocket handshake accepted" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     const t = try transport.Transport.init(alloc, 0);
     var state = HandlerState{};
     defer {
@@ -273,7 +280,9 @@ test "transport: WebSocket handshake accepted" {
 }
 
 test "transport: text frame roundtrip" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
     const t = try transport.Transport.init(alloc, 0);
 
     var state = HandlerState{
@@ -372,7 +381,9 @@ const Watchdog = struct {
 };
 
 test "transport: deinit joins all threads" {
-    const alloc = testing.allocator;
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const alloc = worker_allocator.allocator();
 
     // Part A: init + start + deinit with no connections.
     {

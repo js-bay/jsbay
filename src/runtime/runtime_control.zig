@@ -319,6 +319,7 @@ test "failed registration cleanup owns state while deinit waits for init waiters
         mutex: sync.Mutex = .{},
         changed: sync.Condition = .init,
         installer_entered: bool = false,
+        installer_done: bool = false,
         release_installer: bool = false,
         failure_published: bool = false,
         release_cleanup: bool = false,
@@ -349,11 +350,49 @@ test "failed registration cleanup owns state while deinit waits for init waiters
         }
     };
     const WaitContext = struct { gate: *Gate, state: *InterruptState };
+    const CountingAllocator = struct {
+        allocs: std.atomic.Value(usize) = .init(0),
+        frees: std.atomic.Value(usize) = .init(0),
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = std.heap.page_allocator.rawAlloc(len, alignment, ret_addr) orelse return null;
+            _ = self.allocs.fetchAdd(1, .monotonic);
+            return ptr;
+        }
+
+        fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            return std.heap.page_allocator.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            return std.heap.page_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            std.heap.page_allocator.rawFree(memory, alignment, ret_addr);
+            _ = self.frees.fetchAdd(1, .monotonic);
+        }
+    };
     const Probe = struct {
         id: i32,
         inst: *instance_map.EngineInstance,
         gate: *Gate,
         wait_context: WaitContext,
+        state_allocator: std.mem.Allocator,
 
         fn observeDeinitWait(context: ?*anyopaque) void {
             const wait_context: *WaitContext = @ptrCast(@alignCast(context.?));
@@ -371,13 +410,14 @@ test "failed registration cleanup owns state while deinit waits for init waiters
             const installed = initForInstanceWithHooks(
                 self.id,
                 self.inst,
-                std.testing.allocator,
+                self.state_allocator,
                 @ptrCast(self.gate),
                 Gate.failInstall,
                 Gate.pauseAfterFailure,
             );
             self.gate.mutex.lock();
             self.gate.installer_result = installed;
+            self.gate.installer_done = true;
             self.gate.changed.broadcast();
             self.gate.mutex.unlock();
         }
@@ -394,7 +434,7 @@ test "failed registration cleanup owns state while deinit waits for init waiters
             const removed = deinitForInstanceWithWaitObserver(
                 self.id,
                 self.inst,
-                std.testing.allocator,
+                self.state_allocator,
                 @ptrCast(&self.wait_context),
                 observeDeinitWait,
             );
@@ -406,12 +446,19 @@ test "failed registration cleanup owns state while deinit waits for init waiters
         }
     };
 
+    // Avoid SafeAllocator's MachO stack-trace capture on spawned threads (triggers a Zig 0.17.0 arm64 compact-unwind crash/deadlock on macOS).
+    var counting = CountingAllocator{};
     var gate = Gate{};
-    var probe = Probe{ .id = id, .inst = inst, .gate = &gate, .wait_context = undefined };
+    var probe = Probe{ .id = id, .inst = inst, .gate = &gate, .wait_context = undefined, .state_allocator = counting.allocator() };
     const installer_thread = try std.Thread.spawn(.{}, Probe.runInstaller, .{&probe});
     gate.mutex.lock();
-    while (!gate.installer_entered) gate.changed.wait(&gate.mutex);
+    while (!gate.installer_entered and !gate.installer_done) gate.changed.wait(&gate.mutex);
+    const installer_entered = gate.installer_entered;
     gate.mutex.unlock();
+    if (!installer_entered) {
+        installer_thread.join();
+        return error.InstallerNotCalled;
+    }
 
     registry_mutex.lock();
     const state = registry.get(id) orelse {
@@ -478,6 +525,8 @@ test "failed registration cleanup owns state while deinit waits for init waiters
     const still_registered = registry.get(id) != null;
     registry_mutex.unlock();
     try std.testing.expect(!still_registered);
+    try std.testing.expectEqual(counting.allocs.load(.monotonic), counting.frees.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), counting.allocs.load(.monotonic));
 }
 
 /// Clear a pending user interrupt. Lifecycle shutdown owns a separate bit, so this cannot resume a script that is being stopped.
