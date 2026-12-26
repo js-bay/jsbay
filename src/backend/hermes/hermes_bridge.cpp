@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <memory>
 #include <limits>
 #include <mutex>
@@ -31,6 +32,7 @@
 #else
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
@@ -138,8 +140,13 @@ struct JsbayHermesContextOpaque {
     int32_t error_observer_instance_id = 0;
     static constexpr size_t kMaxPendingRejections = 1024;
     static constexpr size_t kMaxObserverReportedRejections = 1024;
-    std::unordered_map<uint64_t, std::pair<jsi::Value, jsi::Value>> observer_reported;
-    std::deque<uint64_t> observer_reported_order;
+    struct ObserverReportedEntry {
+        jsi::Value promise;
+        jsi::Value reason;
+        std::list<uint64_t>::iterator order_it;
+    };
+    std::list<uint64_t> observer_reported_order;
+    std::unordered_map<uint64_t, ObserverReportedEntry> observer_reported;
     int32_t rejection_timer_next = 1;
     std::unordered_map<int32_t, std::shared_ptr<bool>> rejection_timer_cancelled;
     // Host macrotask pump for sync TLA waits (registered from Zig).
@@ -3311,11 +3318,18 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         out.err = dupCString("temp directory failed");
         return out;
     }
-    std::string js_path = dir + "\\" + base;
+    std::string src_dir = dir + "\\src";
+    if (!CreateDirectoryA(src_dir.c_str(), nullptr)) {
+        RemoveDirectoryA(dir.c_str());
+        out.err = dupCString("temp src directory failed");
+        return out;
+    }
+    std::string js_path = src_dir + "\\" + base;
     std::string hbc_path = dir + "\\out.hbc";
     std::string err_path = dir + "\\hermesc.err";
     auto cleanupDir = [&]() {
         DeleteFileA(js_path.c_str());
+        RemoveDirectoryA(src_dir.c_str());
         DeleteFileA(hbc_path.c_str());
         DeleteFileA(err_path.c_str());
         RemoveDirectoryA(dir.c_str());
@@ -3391,11 +3405,18 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         return out;
     }
     std::string dir(dir_tmpl.data());
-    std::string js_path = dir + "/" + base;
+    std::string src_dir = dir + "/src";
+    if (mkdir(src_dir.c_str(), 0700) != 0) {
+        rmdir(dir.c_str());
+        out.err = dupCString("temp src directory failed");
+        return out;
+    }
+    std::string js_path = src_dir + "/" + base;
     std::string hbc_path = dir + "/out.hbc";
     std::string err_path = dir + "/hermesc.err";
     auto cleanupDir = [&]() {
         unlink(js_path.c_str());
+        rmdir(src_dir.c_str());
         unlink(hbc_path.c_str());
         unlink(err_path.c_str());
         rmdir(dir.c_str());
@@ -3928,72 +3949,90 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 continue;
             }
 
-            HermesRejectionTrackerFn callback = c->rejection_fn;
-            void *userdata = c->rejection_ud;
-            int32_t instance_id = c->rejection_instance_id;
-
-            c->tracker_formatting_id = item.id;
-            c->tracker_formatting_handled = false;
-
-            std::string reason;
-            bool reason_formatted = false;
-            try {
-                reason = hermes_rejection_message(*c->rt, item.reason);
-                reason_formatted = true;
-            } catch (...) {
-            }
-
-            const bool reentrant_handled = c->tracker_formatting_handled;
-            c->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
-            c->tracker_formatting_handled = false;
-
-            if (generation != c->rejection_registration_generation ||
-                c->rejection_fn != callback || c->rejection_ud != userdata) {
-                break;
-            }
-
-            constexpr char fallback_reason[] = "Promise rejected";
-            std::string reason_str = reason_formatted ? std::move(reason) : std::string(fallback_reason, sizeof(fallback_reason) - 1);
-
-            if (c->error_observer_fn && !reentrant_handled && !shouldStopPendingJobDrain(c)) {
+            if (c->error_observer_fn && !shouldStopPendingJobDrain(c)) {
                 try {
-                    const bool is_new = c->observer_reported.find(item.id) == c->observer_reported.end();
-                    if (is_new) {
+                    auto existing = c->observer_reported.find(item.id);
+                    if (existing != c->observer_reported.end()) {
+                        existing->second.promise = jsi::Value(*c->rt, item.promise);
+                        existing->second.reason = jsi::Value(*c->rt, item.reason);
+                        c->observer_reported_order.splice(c->observer_reported_order.end(),
+                                                          c->observer_reported_order,
+                                                          existing->second.order_it);
+                    } else {
                         while (c->observer_reported.size() >= JsbayHermesContextOpaque::kMaxObserverReportedRejections &&
                                !c->observer_reported_order.empty()) {
                             const uint64_t evict_id = c->observer_reported_order.front();
                             c->observer_reported_order.pop_front();
                             c->observer_reported.erase(evict_id);
                         }
-                        if (c->observer_reported.size() >= JsbayHermesContextOpaque::kMaxObserverReportedRejections) {
-                            c->observer_reported.erase(c->observer_reported.begin());
+                        auto order_it = c->observer_reported_order.insert(c->observer_reported_order.end(), item.id);
+                        try {
+                            c->observer_reported.emplace(
+                                item.id,
+                                JsbayHermesContextOpaque::ObserverReportedEntry{
+                                    jsi::Value(*c->rt, item.promise),
+                                    jsi::Value(*c->rt, item.reason),
+                                    order_it,
+                                });
+                        } catch (...) {
+                            c->observer_reported_order.erase(order_it);
+                            throw;
                         }
                     }
-                    c->observer_reported[item.id] = {jsi::Value(*c->rt, item.promise), jsi::Value(*c->rt, item.reason)};
-                    if (is_new) c->observer_reported_order.push_back(item.id);
                 } catch (...) {}
                 hermes_notify_error_observer(c, 1, item.promise, item.reason);
                 // An interrupt requested by the observer stops the batch; later candidates stay queued for the next checkpoint.
                 if (shouldStopPendingJobDrain(c)) observer_interrupted = true;
             }
 
-            if (reentrant_handled) {
-                if (c->rejection_fn) c->tracker_pending_handled.push_back({item.id, reason_str});
-            } else if (!c->rejection_fn) {
-                // No legacy tracker: nothing else to report.
-            } else {
-                if (item.promise.isObject()) {
+            if (generation != c->rejection_registration_generation) {
+                break;
+            }
+
+            HermesRejectionTrackerFn callback = c->rejection_fn;
+            void *userdata = c->rejection_ud;
+            int32_t instance_id = c->rejection_instance_id;
+
+            // Format the reason string only when the legacy string rejection tracker is registered,
+            // so a typed-only error observer never triggers guest message/toString getters.
+            if (callback) {
+                c->tracker_formatting_id = item.id;
+                c->tracker_formatting_handled = false;
+
+                std::string reason;
+                bool reason_formatted = false;
+                try {
+                    reason = hermes_rejection_message(*c->rt, item.reason);
+                    reason_formatted = true;
+                } catch (...) {
+                }
+
+                const bool reentrant_handled = c->tracker_formatting_handled;
+                c->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
+                c->tracker_formatting_handled = false;
+
+                if (generation != c->rejection_registration_generation ||
+                    c->rejection_fn != callback || c->rejection_ud != userdata) {
+                    break;
+                }
+
+                constexpr char fallback_reason[] = "Promise rejected";
+                std::string reason_str = reason_formatted ? std::move(reason) : std::string(fallback_reason, sizeof(fallback_reason) - 1);
+
+                if (reentrant_handled) {
+                    c->tracker_pending_handled.push_back({item.id, reason_str});
+                } else if (item.promise.isObject()) {
                     try {
                         auto obj = item.promise.getObject(*c->rt);
                         obj.setProperty(*c->rt, "_R", jsi::String::createFromUtf8(*c->rt, reason_str));
                     } catch (...) {
                     }
                 }
-            }
 
-            if (callback) try {
-                callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
-            } catch (...) {
+                try {
+                    callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
+                } catch (...) {
+                }
             }
             if (observer_interrupted) break;
         }
@@ -4199,10 +4238,12 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                     } else {
                         auto reported = ctx->observer_reported.find(id);
                         if (reported != ctx->observer_reported.end()) {
-                            auto item = std::move(reported->second);
+                            auto promise_val = std::move(reported->second.promise);
+                            auto reason_val = std::move(reported->second.reason);
+                            ctx->observer_reported_order.erase(reported->second.order_it);
                             ctx->observer_reported.erase(reported);
                             if (ctx->error_observer_fn) {
-                                hermes_notify_error_observer(ctx, 2, item.first, item.second);
+                                hermes_notify_error_observer(ctx, 2, promise_val, reason_val);
                             }
                         }
                         std::string reason_str;
