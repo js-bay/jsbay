@@ -53,6 +53,10 @@ if [[ "$IS_WINDOWS" -eq 1 ]]; then
       fi
     done
   fi
+  if [[ -z "${CONFIG_SHELL:-}" ]]; then
+    echo "ERROR: CONFIG_SHELL is unset and no space-free sh.exe was found; create a space-free junction to sh.exe" >&2
+    exit 1
+  fi
   case "${CONFIG_SHELL:-}" in
     *' '*)
       echo "ERROR: CONFIG_SHELL path contains spaces ($CONFIG_SHELL); create a space-free junction to sh.exe" >&2

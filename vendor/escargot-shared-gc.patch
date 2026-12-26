@@ -428,7 +428,7 @@ index 22885794..ee378a64 100644
  class GlobalDeleteChecker {
  public:
      GlobalDeleteChecker();
-@@ -274,17 +285,158 @@ bool GCEventListenerSet::hasMarkStackEmptyListener(OnMarkStackEmptyListener list
+@@ -274,17 +285,161 @@ bool GCEventListenerSet::hasMarkStackEmptyListener(OnMarkStackEmptyListener list
      return std::find(listeners.begin(), listeners.end(), std::make_pair(listener, data)) != listeners.end();
  }
  
@@ -461,13 +461,21 @@ index 22885794..ee378a64 100644
 +{
 +    std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
 +    const EventListenerVector* src = m_eventSnapshots[slot] ? &m_eventSnapshots[slot]->listeners : nullptr;
-+    if (src && std::find(src->begin(), src->end(), std::make_pair(listener, data)) != src->end()) {
-+        return false;
++    if (src) {
++        for (const auto& entry : *src) {
++            if (entry.first == listener && entry.second == data) {
++                return false;
++            }
++        }
 +    }
 +    EventListenerVector next;
 +    if (src) {
 +        next.reserve(src->size() + 1);
-+        next.insert(next.end(), src->begin(), src->end());
++        for (const auto& entry : *src) {
++            if (entry.first) {
++                next.push_back(entry);
++            }
++        }
 +    }
 +    next.push_back(std::make_pair(listener, data));
 +    publishEventListenersLocked(slot, std::move(next));
@@ -480,21 +488,16 @@ index 22885794..ee378a64 100644
 +    if (!m_eventSnapshots[slot]) {
 +        return false;
 +    }
-+    const auto& src = m_eventSnapshots[slot]->listeners;
-+    EventListenerVector next;
 +    bool found = false;
-+    for (const auto& entry : src) {
-+        if (!found && entry.first == listener && entry.second == data) {
-+            found = true;
-+            continue;
++    for (EventListenerSnapshot* snapshot = m_eventSnapshots[slot].get(); snapshot; snapshot = snapshot->previous.get()) {
++        for (auto& entry : snapshot->listeners) {
++            if (entry.first == listener && entry.second == data) {
++                entry.first = nullptr;
++                found = true;
++            }
 +        }
-+        next.push_back(entry);
 +    }
-+    if (found) {
-+        publishEventListenersLocked(slot, std::move(next));
-+        return true;
-+    }
-+    return false;
++    return found;
 +}
 +
 +void GCEventListenerSet::addAsyncWaiterVMInstance(VMInstance* instance)
@@ -605,7 +608,7 @@ index 22885794..ee378a64 100644
      if (!ThreadLocal::isInited()) {
          return;
      }
-@@ -335,6 +487,67 @@ static void genericGCEventListener(GC_EventType evtType)
+@@ -335,6 +487,75 @@ static void genericGCEventListener(GC_EventType evtType)
          return;
      }
      GCEventListenerSet& list = ThreadLocal::gcEventListenerSet();
@@ -617,7 +620,9 @@ index 22885794..ee378a64 100644
 +        list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
 +        if (listeners) {
 +            for (const auto& entry : listeners->listeners) {
-+                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
 +            }
 +        }
 +        list.endEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
@@ -629,7 +634,9 @@ index 22885794..ee378a64 100644
 +        list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
 +        if (listeners) {
 +            for (const auto& entry : listeners->listeners) {
-+                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
 +            }
 +        }
 +        list.endEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
@@ -642,7 +649,9 @@ index 22885794..ee378a64 100644
 +        list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
 +        if (listeners) {
 +            for (const auto& entry : listeners->listeners) {
-+                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
 +            }
 +        }
 +        list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
@@ -656,7 +665,9 @@ index 22885794..ee378a64 100644
 +            list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);
 +            if (listeners) {
 +                for (const auto& entry : listeners->listeners) {
-+                    entry.first(entry.second);
++                    if (entry.first) {
++                        entry.first(entry.second);
++                    }
 +                }
 +            }
 +            list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);

@@ -284,7 +284,7 @@
  
  #if !defined(OS_BAREMETAL) && !defined(GC_THREADS)
  class GlobalDeleteChecker {
-@@ -288,6 +299,79 @@
+@@ -288,6 +299,82 @@
  static size_t s_activeEphemeronBufferIndex = 0;
  static std::atomic<const EphemeronRegistry*> s_publishedEphemerons{nullptr};
  
@@ -303,13 +303,21 @@
 +{
 +    std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
 +    const EventListenerVector* src = m_eventSnapshots[slot] ? &m_eventSnapshots[slot]->listeners : nullptr;
-+    if (src && std::find(src->begin(), src->end(), std::make_pair(listener, data)) != src->end()) {
-+        return false;
++    if (src) {
++        for (const auto& entry : *src) {
++            if (entry.first == listener && entry.second == data) {
++                return false;
++            }
++        }
 +    }
 +    EventListenerVector next;
 +    if (src) {
 +        next.reserve(src->size() + 1);
-+        next.insert(next.end(), src->begin(), src->end());
++        for (const auto& entry : *src) {
++            if (entry.first) {
++                next.push_back(entry);
++            }
++        }
 +    }
 +    next.push_back(std::make_pair(listener, data));
 +    publishEventListenersLocked(slot, std::move(next));
@@ -322,21 +330,16 @@
 +    if (!m_eventSnapshots[slot]) {
 +        return false;
 +    }
-+    const auto& src = m_eventSnapshots[slot]->listeners;
-+    EventListenerVector next;
 +    bool found = false;
-+    for (const auto& entry : src) {
-+        if (!found && entry.first == listener && entry.second == data) {
-+            found = true;
-+            continue;
++    for (EventListenerSnapshot* snapshot = m_eventSnapshots[slot].get(); snapshot; snapshot = snapshot->previous.get()) {
++        for (auto& entry : snapshot->listeners) {
++            if (entry.first == listener && entry.second == data) {
++                entry.first = nullptr;
++                found = true;
++            }
 +        }
-+        next.push_back(entry);
 +    }
-+    if (found) {
-+        publishEventListenersLocked(slot, std::move(next));
-+        return true;
-+    }
-+    return false;
++    return found;
 +}
 +
 +void GCEventListenerSet::addAsyncWaiterVMInstance(VMInstance* instance)
@@ -364,7 +367,7 @@
  bool GCEventListenerSet::removeEphemeronGlobalListener(OnMarkStackEmptyListener listener, void* data)
  {
      std::lock_guard<std::mutex> lock(s_ephemeronPublishMutex);
-@@ -407,6 +487,67 @@
+@@ -407,6 +487,75 @@
          return;
      }
      GCEventListenerSet& list = ThreadLocal::gcEventListenerSet();
@@ -376,7 +379,9 @@
 +        list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
 +        if (listeners) {
 +            for (const auto& entry : listeners->listeners) {
-+                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
 +            }
 +        }
 +        list.endEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
@@ -388,7 +393,9 @@
 +        list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
 +        if (listeners) {
 +            for (const auto& entry : listeners->listeners) {
-+                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
 +            }
 +        }
 +        list.endEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
@@ -401,7 +408,9 @@
 +        list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
 +        if (listeners) {
 +            for (const auto& entry : listeners->listeners) {
-+                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
 +            }
 +        }
 +        list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
@@ -415,7 +424,9 @@
 +            list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);
 +            if (listeners) {
 +                for (const auto& entry : listeners->listeners) {
-+                    entry.first(entry.second);
++                    if (entry.first) {
++                        entry.first(entry.second);
++                    }
 +                }
 +            }
 +            list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);

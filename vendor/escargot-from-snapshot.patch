@@ -1,0 +1,103 @@
+--- a/src/runtime/ThreadLocal.cpp	2026-12-27 03:27:28.473173725 +0800
++++ b/src/runtime/ThreadLocal.cpp	2026-12-27 03:27:28.473173725 +0800
+@@ -320,13 +320,21 @@
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
+     const EventListenerVector* src = m_eventSnapshots[slot] ? &m_eventSnapshots[slot]->listeners : nullptr;
+-    if (src && std::find(src->begin(), src->end(), std::make_pair(listener, data)) != src->end()) {
+-        return false;
++    if (src) {
++        for (const auto& entry : *src) {
++            if (entry.first == listener && entry.second == data) {
++                return false;
++            }
++        }
+     }
+     EventListenerVector next;
+     if (src) {
+         next.reserve(src->size() + 1);
+-        next.insert(next.end(), src->begin(), src->end());
++        for (const auto& entry : *src) {
++            if (entry.first) {
++                next.push_back(entry);
++            }
++        }
+     }
+     next.push_back(std::make_pair(listener, data));
+     publishEventListenersLocked(slot, std::move(next));
+@@ -336,24 +344,16 @@
+ bool GCEventListenerSet::removeEventListener(EventSlot slot, OnEventListener listener, void* data)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
+-    if (!m_eventSnapshots[slot]) {
+-        return false;
+-    }
+-    const auto& src = m_eventSnapshots[slot]->listeners;
+-    EventListenerVector next;
+     bool found = false;
+-    for (const auto& entry : src) {
+-        if (!found && entry.first == listener && entry.second == data) {
+-            found = true;
+-            continue;
++    for (EventListenerSnapshot* snapshot = m_eventSnapshots[slot].get(); snapshot; snapshot = snapshot->previous.get()) {
++        for (auto& entry : snapshot->listeners) {
++            if (entry.first == listener && entry.second == data) {
++                entry.first = nullptr;
++                found = true;
++            }
+         }
+-        next.push_back(entry);
+-    }
+-    if (found) {
+-        publishEventListenersLocked(slot, std::move(next));
+-        return true;
+     }
+-    return false;
++    return found;
+ }
+ 
+ void GCEventListenerSet::addAsyncWaiterVMInstance(VMInstance* instance)
+@@ -505,7 +505,9 @@
+         list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
+         if (listeners) {
+             for (const auto& entry : listeners->listeners) {
+-                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
+             }
+         }
+         list.endEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
+@@ -517,7 +519,9 @@
+         list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
+         if (listeners) {
+             for (const auto& entry : listeners->listeners) {
+-                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
+             }
+         }
+         list.endEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
+@@ -530,7 +534,9 @@
+         list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
+         if (listeners) {
+             for (const auto& entry : listeners->listeners) {
+-                entry.first(entry.second);
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
+             }
+         }
+         list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
+@@ -544,7 +550,9 @@
+             list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);
+             if (listeners) {
+                 for (const auto& entry : listeners->listeners) {
+-                    entry.first(entry.second);
++                    if (entry.first) {
++                        entry.first(entry.second);
++                    }
+                 }
+             }
+             list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);

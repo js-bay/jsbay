@@ -166,7 +166,11 @@ struct JsbayHermesContextOpaque {
     };
     std::unordered_map<uint64_t, ObserverWeakEntry> observer_reported_weak;
     // Legacy tracker generation that received each reported unhandled rejection. Kept when the typed observer cache is replaced.
-    std::unordered_map<uint64_t, uint64_t> legacy_rejection_delivery;
+    struct LegacyDeliveryEntry {
+        uint64_t generation = 0;
+        std::unique_ptr<jsi::WeakObject> promise;
+    };
+    std::unordered_map<uint64_t, LegacyDeliveryEntry> legacy_rejection_delivery;
     std::vector<uint64_t> observer_reported_weak_sweep;
     size_t observer_reported_weak_sweep_at = 0;
     int32_t rejection_timer_next = 1;
@@ -3353,7 +3357,7 @@ static std::string hermesSanitizeBytecodeBasename(const char *filename, size_t f
 }
 
 #ifdef _WIN32
-static bool hermesMakeTempDir(std::string *out_dir) {
+static bool hermesMakeTempDir(std::string *out_dir, std::wstring *out_wide) {
     wchar_t temp_root[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, temp_root);
     if (n == 0 || n >= MAX_PATH) return false;
@@ -3364,8 +3368,18 @@ static bool hermesMakeTempDir(std::string *out_dir) {
         // GetTempFileName creates a file; replace it with a directory.
         DeleteFileW(dir);
         if (CreateDirectoryW(dir, nullptr)) {
-            *out_dir = hermesWideToUtf8(dir);
-            return !out_dir->empty();
+            *out_wide = dir;
+            try {
+                *out_dir = hermesWideToUtf8(dir);
+            } catch (...) {
+                RemoveDirectoryW(dir);
+                throw;
+            }
+            if (out_dir->empty()) {
+                RemoveDirectoryW(dir);
+                return false;
+            }
+            return true;
         }
         if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
     }
@@ -3467,12 +3481,12 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     std::string base = hermesSanitizeBytecodeBasename(filename, filename_len);
 #ifdef _WIN32
     std::string dir;
-    if (!hermesMakeTempDir(&dir)) {
+    std::wstring dir_created_w;
+    if (!hermesMakeTempDir(&dir, &dir_created_w)) {
         out.err = dupCString("temp directory failed");
         return out;
     }
     std::string src_dir;
-    std::wstring dir_w = hermesUtf8ToWide(dir);
     std::wstring src_dir_w;
     struct WinEarlyDirGuard {
         std::wstring &dir;
@@ -3484,7 +3498,7 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
             if (src_created) RemoveDirectoryW(src_dir.c_str());
             RemoveDirectoryW(dir.c_str());
         }
-    } win_early_guard{dir_w, src_dir_w};
+    } win_early_guard{dir_created_w, src_dir_w};
     src_dir = dir + "\\src";
     src_dir_w = hermesUtf8ToWide(src_dir);
     if (!CreateDirectoryW(src_dir_w.c_str(), nullptr)) {
@@ -3503,7 +3517,7 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         RemoveDirectoryW(src_dir_w.c_str());
         DeleteFileW(hbc_path_w.c_str());
         DeleteFileW(err_path_w.c_str());
-        RemoveDirectoryW(dir_w.c_str());
+        RemoveDirectoryW(dir_created_w.c_str());
     };
     struct WinDirGuard {
         decltype(cleanupDir) &fn;
@@ -4113,19 +4127,49 @@ static void hermes_notify_error_observer(JsbayHermesContextOpaque *ctx, int32_t 
     if (v) release(ctx, asVal(v));
 }
 
-static void hermes_remember_legacy_delivery(JsbayHermesContextOpaque *ctx, uint64_t id, uint64_t generation) {
+static void hermes_remember_legacy_delivery(JsbayHermesContextOpaque *ctx, uint64_t id, uint64_t generation, const jsi::Value *promise) {
     try {
-        ctx->legacy_rejection_delivery[id] = generation;
+        auto &entry = ctx->legacy_rejection_delivery[id];
+        entry.generation = generation;
+        if (promise && promise->isObject() && ctx->rt) {
+            entry.promise = std::make_unique<jsi::WeakObject>(*ctx->rt, promise->getObject(*ctx->rt));
+        }
     } catch (...) {
     }
 }
 
 static void hermes_preserve_legacy_deliveries(JsbayHermesContextOpaque *ctx) {
     for (const auto &entry : ctx->observer_reported) {
-        hermes_remember_legacy_delivery(ctx, entry.first, entry.second.legacy_generation);
+        hermes_remember_legacy_delivery(ctx, entry.first, entry.second.legacy_generation, &entry.second.promise);
     }
-    for (const auto &entry : ctx->observer_reported_weak) {
-        hermes_remember_legacy_delivery(ctx, entry.first, entry.second.legacy_generation);
+    for (auto &entry : ctx->observer_reported_weak) {
+        try {
+            auto &legacy = ctx->legacy_rejection_delivery[entry.first];
+            legacy.generation = entry.second.legacy_generation;
+            if (entry.second.promise && ctx->rt) {
+                jsi::Value locked = entry.second.promise->lock(*ctx->rt);
+                if (locked.isObject()) {
+                    legacy.promise = std::make_unique<jsi::WeakObject>(*ctx->rt, locked.getObject(*ctx->rt));
+                }
+            }
+        } catch (...) {
+        }
+    }
+}
+
+static void hermes_sweep_legacy_deliveries(JsbayHermesContextOpaque *ctx) {
+    if (!ctx || !ctx->rt) return;
+    for (auto it = ctx->legacy_rejection_delivery.begin(); it != ctx->legacy_rejection_delivery.end();) {
+        bool dead = false;
+        if (it->second.promise) {
+            try {
+                dead = it->second.promise->lock(*ctx->rt).isUndefined();
+            } catch (...) {
+                dead = false;
+            }
+        }
+        if (dead) it = ctx->legacy_rejection_delivery.erase(it);
+        else ++it;
     }
 }
 
@@ -4146,7 +4190,9 @@ static void hermes_forget_weak_sweep_id(JsbayHermesContextOpaque *ctx, uint64_t 
 }
 
 static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
-    if (!c || (!c->rejection_fn && !c->error_observer_fn)) return;
+    if (!c) return;
+    hermes_sweep_legacy_deliveries(c);
+    if (!c->rejection_fn && !c->error_observer_fn) return;
     auto pending = std::move(c->pending_rejections);
     c->pending_rejections.clear();
     const uint64_t pending_generation = c->rejection_registration_generation;
@@ -4255,7 +4301,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                         }
                         auto order_it = c->observer_reported_order.insert(c->observer_reported_order.end(), item.id);
                         if (c->legacy_rejection_delivery.find(item.id) == c->legacy_rejection_delivery.end()) {
-                            hermes_remember_legacy_delivery(c, item.id, 0);
+                            hermes_remember_legacy_delivery(c, item.id, 0, &item.promise);
                         }
                         try {
                             c->observer_reported.emplace(
@@ -4351,7 +4397,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 } else if (auto weak = c->observer_reported_weak.find(item.id); weak != c->observer_reported_weak.end()) {
                     weak->second.legacy_generation = tracker_generation;
                 }
-                hermes_remember_legacy_delivery(c, item.id, tracker_generation);
+                hermes_remember_legacy_delivery(c, item.id, tracker_generation, &item.promise);
                 try {
                     callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
                 } catch (...) {
@@ -4581,7 +4627,7 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                         auto legacy = ctx->legacy_rejection_delivery.find(id);
                         if (legacy != ctx->legacy_rejection_delivery.end()) {
                             observer_recorded = true;
-                            legacy_generation = legacy->second;
+                            legacy_generation = legacy->second.generation;
                             ctx->legacy_rejection_delivery.erase(legacy);
                         }
                         auto reported = ctx->observer_reported.find(id);

@@ -49,6 +49,9 @@ do
   elif [[ "$(basename "$patch_file")" == escargot-shared-gc.patch ]] && [[ -f "$ROOT/vendor/escargot-from-previous.patch" ]] && patch -d "$SRC" -p1 --forward --batch --dry-run -i "$ROOT/vendor/escargot-from-previous.patch" < /dev/null >/dev/null 2>&1; then
     patch -d "$SRC" -p1 --forward --batch -i "$ROOT/vendor/escargot-from-previous.patch" < /dev/null
     echo "Escargot patch migrated from the previous patched checkout"
+  elif [[ "$(basename "$patch_file")" == escargot-shared-gc.patch ]] && [[ -f "$ROOT/vendor/escargot-from-snapshot.patch" ]] && patch -d "$SRC" -p1 --forward --batch --dry-run -i "$ROOT/vendor/escargot-from-snapshot.patch" < /dev/null >/dev/null 2>&1; then
+    patch -d "$SRC" -p1 --forward --batch -i "$ROOT/vendor/escargot-from-snapshot.patch" < /dev/null
+    echo "Escargot patch migrated from the previous patched checkout"
   else
     echo "ERROR: Escargot patch $(basename "$patch_file") does not apply" >&2
     exit 1
