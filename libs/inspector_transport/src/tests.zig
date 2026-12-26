@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
+const test_helpers = @import("test_helpers.zig");
 const transport = @import("inspector_transport");
 const test_client = @import("test_client");
 
@@ -74,7 +75,9 @@ fn handler(ctx: ?*anyopaque, event: transport.Event) void {
 }
 
 test "loopback HTTP discovery, WebSocket text, and close" {
-    const instance = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const instance = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer instance.deinit();
     instance.setProtocolJson("{\"version\":\"test\"}");
     instance.setDiscoveryTarget(.{ .title = "test", .kind = "node", .url = "file:///test.js", .id = "transport-test" });
@@ -127,7 +130,9 @@ fn expectStartRolledBack(instance: *transport.Transport, inject: transport.Trans
 }
 
 test "transport: a failed nonblocking setup rolls back the listener and allows retry" {
-    const instance = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const instance = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer instance.deinit();
     try expectStartRolledBack(instance, .nonblocking, error.NonBlockingFailed);
     try instance.start(null, ignoreStartEvents);
@@ -137,7 +142,9 @@ test "transport: a failed nonblocking setup rolls back the listener and allows r
 }
 
 test "transport: a failed accept-thread spawn rolls back the listener and allows retry" {
-    const instance = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const instance = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer instance.deinit();
     try expectStartRolledBack(instance, .spawn, error.SystemResources);
     try instance.start(null, ignoreStartEvents);
@@ -147,7 +154,9 @@ test "transport: a failed accept-thread spawn rolls back the listener and allows
 }
 
 test "transport: unknown route returns 404 and terminates cleanly" {
-    const instance = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const instance = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer instance.deinit();
     try instance.start(null, ignoreStartEvents);
 
@@ -160,7 +169,9 @@ test "transport: unknown route returns 404 and terminates cleanly" {
 }
 
 test "transport: bad request returns 400 and terminates cleanly" {
-    const instance = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const instance = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer instance.deinit();
     try instance.start(null, ignoreStartEvents);
 
@@ -173,7 +184,9 @@ test "transport: bad request returns 400 and terminates cleanly" {
 }
 
 test "transport: headerless discovery request succeeds without panic" {
-    const instance = try transport.Transport.init(testing.allocator, 0);
+    var worker_allocator: test_helpers.WorkerAllocator = .init;
+    defer std.debug.assert(worker_allocator.deinit() == .ok);
+    const instance = try transport.Transport.init(worker_allocator.allocator(), 0);
     defer instance.deinit();
     try instance.start(null, ignoreStartEvents);
 

@@ -14,18 +14,21 @@ test "stop applies only to the current run" {
     const State = struct {
         calls: u8 = 0,
         loop: *waiter.Loop,
-        fn tick(ctx: ?*anyopaque, _: u64) ?u64 {
+        fn tick(ctx: ?*anyopaque, _: *waiter.Notifier) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.calls += 1;
             self.loop.requestStop();
-            return null;
         }
     };
     const loop = try waiter.Loop.create(std.testing.allocator);
     defer loop.destroy();
     loop.requestStop();
     var state = State{ .loop = loop };
-    loop.run(.{ .ctx = &state, .tick = State.tick });
+    var notifier: waiter.Notifier = .{};
+    notifier.open(loop, &state, State.tick);
+    defer notifier.close();
+    try std.testing.expect(notifier.notify());
+    try loop.run(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
 }
 
@@ -115,7 +118,7 @@ fn awaitTurn(subject: *waiter.Waiter, turn: *std.atomic.Value(u32), wanted: u32)
     }
 }
 
-fn waitPromptly(subject: *waiter.Waiter, observed: u64) bool {
+fn waitPromptly(subject: *waiter.Waiter, observed: waiter.Generation) bool {
     const start = waiter.monotonicMilliseconds();
     if (!subject.waitUntilChange(observed, lost_wake_timeout_ms)) return false;
     return waiter.monotonicMilliseconds() - start < lost_wake_limit_ms;
@@ -130,7 +133,7 @@ test "signal before wait advances generation without blocking" {
     defer subject.deinit();
     const before = subject.generation();
     subject.signal();
-    try std.testing.expectEqual(before + 1, subject.generation());
+    try std.testing.expectEqual(@backingInt(before) +% 1, @backingInt(subject.generation()));
     try std.testing.expect(subject.waitUntilChange(before, 0));
 }
 test "timeout expires within its deadline" {
@@ -190,7 +193,7 @@ test "broadcast wakes every waiter" {
     var started = std.atomic.Value(u32).init(0);
     var woke = std.atomic.Value(u32).init(0);
     const Worker = struct {
-        fn run(target: *waiter.Waiter, expected: u64, started_ptr: *std.atomic.Value(u32), woke_ptr: *std.atomic.Value(u32)) void {
+        fn run(target: *waiter.Waiter, expected: waiter.Generation, started_ptr: *std.atomic.Value(u32), woke_ptr: *std.atomic.Value(u32)) void {
             _ = started_ptr.fetchAdd(1, .release);
             if (target.waitUntilChange(expected, 2_000)) _ = woke_ptr.fetchAdd(1, .release);
         }
@@ -217,7 +220,7 @@ test "concurrent signalers preserve every generation" {
     for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Producer.run, .{ &subject, &start });
     start.store(true, .release);
     for (threads) |thread| thread.join();
-    try std.testing.expectEqual(initial + producer_count * signals_per_producer, subject.generation());
+    try std.testing.expectEqual(@backingInt(initial) +% producer_count * signals_per_producer, @backingInt(subject.generation()));
 }
 test "clocks expose monotonic and realtime timestamps" {
     const first = waiter.monotonicMilliseconds();

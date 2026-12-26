@@ -1,6 +1,6 @@
-//! Microbenchmarks for zev Notifier/Timer P0–P1 changes.
-//! `wake_delta` is `Loop.wakeGeneration()` growth and equals Waiter.signal / futexWake count.
-//! Idle owner `notify`/`startAt` still wake (so other waiters are not starved); wake-skip applies while the owner is driving (`run` / `runOnce` / `dispatchEvents`). Pending coalesce still suppresses extra wakes. `*_force_wake` variants call `Loop.wake()` after each op for contrast.
+//! Microbenchmarks for notifier and timer dispatch.
+//! `wake_delta` counts changes to the loop wake generation.
+//! Idle owner `notify`/`startAt` still wake (so other waiters are not starved); wake-skip applies while the owner is driving (`run` / `dispatch`). Pending coalesce still suppresses extra wakes. `*_force_wake` variants call `Loop.wake()` after each op for contrast.
 
 const std = @import("std");
 const zev = @import("zev");
@@ -13,9 +13,8 @@ const dispatch_count: usize = 4_000;
 const warmup: usize = 1_000;
 
 fn nowNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    if (std.os.linux.clock_gettime(.MONOTONIC, &ts) != 0) @panic("clock_gettime failed");
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
 }
 
 fn nsPerOp(elapsed_ns: u64, ops: usize) f64 {
@@ -53,17 +52,17 @@ fn benchOwnerNestedNotifySkip() !void {
     const loop = try zev.Loop.create(std.heap.page_allocator);
     defer loop.destroy();
     var rearm: zev.Notifier = .{};
-    rearm.init(loop, null, emptyNotify);
+    rearm.open(loop, null, emptyNotify);
     defer rearm.close();
     var state: State = .{ .rearm = &rearm };
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.onNotify);
+    handle.open(loop, &state, State.onNotify);
     defer handle.close();
 
     for (0..warmup) |_| {
         _ = handle.notify();
-        loop.dispatchEvents();
-        loop.dispatchEvents();
+        loop.dispatch(.{});
+        loop.dispatch(.{});
     }
 
     const before_gen = loop.wakeGeneration();
@@ -71,11 +70,11 @@ fn benchOwnerNestedNotifySkip() !void {
     for (0..owner_iters) |_| {
         _ = handle.notify();
         // Idle notify wakes once; nested rearm.notify inside dispatch must not add another.
-        loop.dispatchEvents();
-        loop.dispatchEvents();
+        loop.dispatch(.{});
+        loop.dispatch(.{});
     }
     const elapsed: u64 = nowNs() - t0;
-    const wake_delta = loop.wakeGeneration() - before_gen;
+    const wake_delta = @backingInt(loop.wakeGeneration()) -% @backingInt(before_gen);
     printRow("owner_nested_notify_in_dispatch", owner_iters, elapsed, wake_delta, " (expect wake_delta==iters; nested skips)");
 }
 
@@ -83,13 +82,13 @@ fn benchOwnerNotifyCycle(force_wake: bool) !void {
     const loop = try zev.Loop.create(std.heap.page_allocator);
     defer loop.destroy();
     var handle: zev.Notifier = .{};
-    handle.init(loop, null, emptyNotify);
+    handle.open(loop, null, emptyNotify);
     defer handle.close();
 
     for (0..warmup) |_| {
         _ = handle.notify();
         if (force_wake) loop.wake();
-        loop.dispatchEvents();
+        loop.dispatch(.{});
     }
 
     const before_gen = loop.wakeGeneration();
@@ -97,10 +96,10 @@ fn benchOwnerNotifyCycle(force_wake: bool) !void {
     for (0..owner_iters) |_| {
         _ = handle.notify();
         if (force_wake) loop.wake();
-        loop.dispatchEvents();
+        loop.dispatch(.{});
     }
     const elapsed: u64 = nowNs() - t0;
-    const wake_delta = loop.wakeGeneration() - before_gen;
+    const wake_delta = @backingInt(loop.wakeGeneration()) -% @backingInt(before_gen);
     const name = if (force_wake) "owner_notify_cycle_force_wake" else "owner_notify_cycle";
     printRow(name, owner_iters, elapsed, wake_delta, "");
 }
@@ -109,13 +108,13 @@ fn benchOwnerTimerStartAt(force_wake: bool) !void {
     const loop = try zev.Loop.create(std.heap.page_allocator);
     defer loop.destroy();
     var timer: zev.Timer = .{};
-    timer.init(loop, null, emptyTimer);
+    timer.open(loop, null, emptyTimer);
     defer timer.close();
 
     for (0..warmup) |_| {
         try timer.startAt(0);
         if (force_wake) loop.wake();
-        loop.dispatchEvents();
+        loop.dispatch(.{});
     }
 
     const before_gen = loop.wakeGeneration();
@@ -123,10 +122,10 @@ fn benchOwnerTimerStartAt(force_wake: bool) !void {
     for (0..owner_iters) |_| {
         try timer.startAt(0);
         if (force_wake) loop.wake();
-        loop.dispatchEvents();
+        loop.dispatch(.{});
     }
     const elapsed: u64 = nowNs() - t0;
-    const wake_delta = loop.wakeGeneration() - before_gen;
+    const wake_delta = @backingInt(loop.wakeGeneration()) -% @backingInt(before_gen);
     const name = if (force_wake) "owner_timer_startAt_force_wake" else "owner_timer_startAt";
     printRow(name, owner_iters, elapsed, wake_delta, "");
 }
@@ -135,7 +134,7 @@ fn benchOwnerNotifyCoalesce(force_wake: bool) !void {
     const loop = try zev.Loop.create(std.heap.page_allocator);
     defer loop.destroy();
     var handle: zev.Notifier = .{};
-    handle.init(loop, null, emptyNotify);
+    handle.open(loop, null, emptyNotify);
     defer handle.close();
 
     _ = handle.notify();
@@ -148,8 +147,8 @@ fn benchOwnerNotifyCoalesce(force_wake: bool) !void {
         if (force_wake) loop.wake();
     }
     const elapsed: u64 = nowNs() - t0;
-    const wake_delta = loop.wakeGeneration() - before_gen;
-    loop.dispatchEvents();
+    const wake_delta = @backingInt(loop.wakeGeneration()) -% @backingInt(before_gen);
+    loop.dispatch(.{});
     const name = if (force_wake) "owner_notify_coalesce_force_wake" else "owner_notify_coalesce";
     printRow(name, coalesce_iters, elapsed, wake_delta, "");
 }
@@ -180,7 +179,7 @@ fn benchRemotePingPong() !void {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.onNotify);
+    handle.open(loop, &state, State.onNotify);
     defer handle.close();
 
     var ready = std.atomic.Value(bool).init(false);
@@ -192,13 +191,13 @@ fn benchRemotePingPong() !void {
     const t0 = nowNs();
     while (state.calls.load(.acquire) < remote_iters) {
         const seen = loop.wakeGeneration();
-        _ = loop.runOnce(.{});
+        loop.dispatch(.{});
         if (state.calls.load(.acquire) >= remote_iters) break;
         _ = loop.waitForWake(seen, 10);
     }
     const elapsed: u64 = nowNs() - t0;
     thread.join();
-    const wake_delta = loop.wakeGeneration() - before_gen;
+    const wake_delta = @backingInt(loop.wakeGeneration()) -% @backingInt(before_gen);
     printRow("remote_notify_pingpong", remote_iters, elapsed, wake_delta, "");
 }
 
@@ -229,7 +228,7 @@ fn benchRemoteBlast() !void {
     defer loop.destroy();
     var state: State = .{};
     var handle: zev.Notifier = .{};
-    handle.init(loop, &state, State.onNotify);
+    handle.open(loop, &state, State.onNotify);
     defer handle.close();
 
     var start = std.atomic.Value(bool).init(false);
@@ -242,24 +241,22 @@ fn benchRemoteBlast() !void {
     const t0 = nowNs();
     while (sent.load(.acquire) < remote_blast_iters or hasPendingWork(loop)) {
         const seen = loop.wakeGeneration();
-        _ = loop.runOnce(.{});
+        loop.dispatch(.{});
         if (sent.load(.acquire) >= remote_blast_iters and !hasPendingWork(loop)) break;
         _ = loop.waitForWake(seen, 1);
     }
     // Drain any leftover
-    while (hasPendingWork(loop)) _ = loop.runOnce(.{});
+    while (hasPendingWork(loop)) loop.dispatch(.{});
     const elapsed: u64 = nowNs() - t0;
     thread.join();
-    const wake_delta = loop.wakeGeneration() - before_gen;
+    const wake_delta = @backingInt(loop.wakeGeneration()) -% @backingInt(before_gen);
     var extra_buf: [96]u8 = undefined;
     const extra = try std.fmt.bufPrint(&extra_buf, " sent={d} callbacks={d}", .{ sent.load(.acquire), state.calls.load(.acquire) });
     printRow("remote_notify_blast", remote_blast_iters, elapsed, wake_delta, extra);
 }
 
-/// `nextDeadline() == 0` means pending/ready notifiers (or ready timers) remain.
 fn hasPendingWork(loop: *zev.Loop) bool {
-    const deadline = loop.nextDeadline() orelse return false;
-    return deadline == 0;
+    return loop.nextWake() == .ready;
 }
 
 fn benchDispatchBudget() !void {
@@ -279,14 +276,14 @@ fn benchDispatchBudget() !void {
     defer gpa.free(handles);
     for (handles) |*h| {
         h.* = .{};
-        h.init(loop, &state, State.onNotify);
+        h.open(loop, &state, State.onNotify);
     }
     defer for (handles) |*h| h.close();
 
     for (handles) |*h| _ = h.notify();
     state.calls = 0;
     const t0 = nowNs();
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     const unlimited_ns: u64 = nowNs() - t0;
     const unlimited_calls = state.calls;
 
@@ -295,7 +292,7 @@ fn benchDispatchBudget() !void {
     var turns: usize = 0;
     const t1 = nowNs();
     while (state.calls < dispatch_count) {
-        loop.dispatchEventsLimited(64, null);
+        loop.dispatch(.{ .max_callbacks = 64 });
         turns += 1;
     }
     const budget_ns: u64 = nowNs() - t1;

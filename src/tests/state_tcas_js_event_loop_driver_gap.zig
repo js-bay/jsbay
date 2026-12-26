@@ -32,7 +32,7 @@ fn emptyHooks(ctx: ?*anyopaque) Driver.Hooks {
 }
 
 test "state_tcas Driver gap: dispatchEventsUngated bypasses sync_wait" {
-    // L2 Ungated clamp-pushes the clock and calls Loop.dispatchEventsLimited directly — it does not go through Scheduler.runTurn. During an open SyncWait that means native Timer callbacks can still fire. L0 runOnce/advance is gated; Ungated is the explicit escape (never an explore act).
+    // L2 Ungated clamp-pushes the clock and calls Loop.dispatch directly — it does not go through Scheduler.runTurn. During an open SyncWait that means native Timer callbacks can still fire. L0 runOnce/advance is gated; Ungated is the explicit escape (never an explore act).
     const Probe = struct {
         fired: usize = 0,
         fn timer(context: ?*anyopaque, _: *Timer) void {
@@ -43,7 +43,7 @@ test "state_tcas Driver gap: dispatchEventsUngated bypasses sync_wait" {
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var timer: Timer = undefined;
+    var timer: Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(early_deadline);
@@ -67,7 +67,7 @@ test "state_tcas Driver gap: dispatchEventsUngated bypasses suspend" {
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var timer: Timer = undefined;
+    var timer: Timer = .{};
     timer.init(driver, &probe, Probe.timer);
     defer timer.close();
     try timer.startAt(early_deadline);
@@ -93,7 +93,7 @@ test "state_tcas Driver gap: dispatchEventsUngated drains Notifier while suspend
     const driver = try Driver.create(std.testing.allocator);
     defer driver.destroy();
     try Driver.testing.setNow(driver, 0);
-    var n: Notifier = undefined;
+    var n: Notifier = .{};
     n.init(driver, &probe, Probe.onNote);
     defer n.close();
 

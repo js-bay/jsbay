@@ -11,7 +11,7 @@ const VirtualClock = struct {
     }
 };
 
-test "dispatchEvents uses nowMs for timer due checks" {
+test "dispatch uses nowMs for timer due checks" {
     const State = struct {
         const Self = @This();
         calls: u8 = 0,
@@ -27,14 +27,14 @@ test "dispatchEvents uses nowMs for timer due checks" {
     defer loop.setClock(null, null);
     var state: State = .{};
     var timer: zev.Timer = .{};
-    timer.init(loop, &state, State.callback);
+    timer.open(loop, &state, State.callback);
     defer timer.close();
     try timer.startAt(100);
     // Due checks follow nowMs (50), not a host-supplied stale sample.
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 0), state.calls);
     clock.now = 100;
-    loop.dispatchEvents();
+    loop.dispatch(.{});
     try std.testing.expectEqual(@as(u8, 1), state.calls);
 }
 
@@ -55,13 +55,13 @@ test "frozen virtual clock keeps a time budget from elapsing" {
     var state: State = .{};
     var first: zev.Notifier = .{};
     var second: zev.Notifier = .{};
-    first.init(loop, &state, State.callback);
-    second.init(loop, &state, State.callback);
+    first.open(loop, &state, State.callback);
+    second.open(loop, &state, State.callback);
     defer first.close();
     defer second.close();
     try std.testing.expect(first.notify());
     try std.testing.expect(second.notify());
     // Clock stays at 1000 across callbacks, so a positive time budget never trips.
-    loop.dispatchEventsLimited(null, 5);
+    loop.dispatch(.{ .max_ms = 5 });
     try std.testing.expectEqual(@as(u8, 2), state.calls);
 }

@@ -25,11 +25,16 @@ pub fn run(comptime Host: type, comptime TestApi: type) !void {
     try testing.expectError(error.QueueFull, queue_mod.admit(&byte_queue, testing.allocator, 9, "x"));
     try testing.expectEqual(queue_mod.message_bytes_cap, byte_queue.bytes);
 
+    // Worker allocations must not capture test allocator stack traces on spawned threads.
+    var debug_allocator: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    defer std.debug.assert(debug_allocator.deinit() == .ok);
+    const concurrent_allocator = debug_allocator.allocator();
     var concurrent = queue_mod.Queue{};
-    defer queue_mod.deinit(&concurrent, testing.allocator);
-    try testing.expect(try queue_mod.admit(&concurrent, testing.allocator, 99, "active"));
+    defer queue_mod.deinit(&concurrent, concurrent_allocator);
+    try testing.expect(try queue_mod.admit(&concurrent, concurrent_allocator, 99, "active"));
     const Worker = struct {
         queue: *queue_mod.Queue,
+        allocator: std.mem.Allocator,
         session_id: u64,
         start: *std.atomic.Value(bool),
         done: *std.atomic.Value(bool),
@@ -39,7 +44,7 @@ pub fn run(comptime Host: type, comptime TestApi: type) !void {
         fn run(worker: *@This()) void {
             while (!worker.start.load(.acquire)) std.Thread.yield() catch {};
             for (0..80) |_| {
-                const result = queue_mod.admit(worker.queue, testing.allocator, worker.session_id, "x") catch {
+                const result = queue_mod.admit(worker.queue, worker.allocator, worker.session_id, "x") catch {
                     worker.failed.store(true, .release);
                     continue;
                 };
@@ -56,13 +61,13 @@ pub fn run(comptime Host: type, comptime TestApi: type) !void {
     var admitted_one = std.atomic.Value(usize).init(0);
     var admitted_two = std.atomic.Value(usize).init(0);
     var failed = std.atomic.Value(bool).init(false);
-    var first = Worker{ .queue = &concurrent, .session_id = 1, .start = &start, .done = &done_one, .admitted = &admitted_one, .failed = &failed };
-    var second = Worker{ .queue = &concurrent, .session_id = 2, .start = &start, .done = &done_two, .admitted = &admitted_two, .failed = &failed };
+    var first = Worker{ .queue = &concurrent, .allocator = concurrent_allocator, .session_id = 1, .start = &start, .done = &done_one, .admitted = &admitted_one, .failed = &failed };
+    var second = Worker{ .queue = &concurrent, .allocator = concurrent_allocator, .session_id = 2, .start = &start, .done = &done_two, .admitted = &admitted_two, .failed = &failed };
     const first_thread = try std.Thread.spawn(.{}, Worker.run, .{&first});
     const second_thread = try std.Thread.spawn(.{}, Worker.run, .{&second});
     start.store(true, .release);
     while (admitted_one.load(.acquire) < 20 or admitted_two.load(.acquire) < 20) std.Thread.yield() catch {};
-    queue_mod.discardSession(&concurrent, testing.allocator, 1);
+    queue_mod.discardSession(&concurrent, concurrent_allocator, 1);
     first_thread.join();
     second_thread.join();
     try testing.expect(done_one.load(.acquire) and done_two.load(.acquire));
@@ -73,7 +78,7 @@ pub fn run(comptime Host: type, comptime TestApi: type) !void {
     while (queue_mod.next(&concurrent)) |message| {
         try testing.expect(message.session_id == 1 or message.session_id == 2);
         try testing.expectEqualStrings("x", message.payload);
-        testing.allocator.free(message.payload);
+        concurrent_allocator.free(message.payload);
         drained += 1;
     }
     try testing.expect(drained > 0);

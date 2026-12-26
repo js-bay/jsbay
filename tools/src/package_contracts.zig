@@ -129,7 +129,7 @@ test "js_event_loop owns native helpers without importing the engine" {
     }
 }
 
-test "zev stays a self-contained native event-loop package" {
+test "zev delegates to the published wake_loop package without importing the engine" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -147,7 +147,10 @@ test "zev stays a self-contained native event-loop package" {
     try expectContains(native, "@import(\"ohos_pthread\")");
     try expectContains(native, "pthread_mutex_t");
     try expectNotContains(native, "extern fn jsbay_");
-    try expectContains(build, "if (ohos)");
+    try expectContains(build, ".@\"ohos-sysroot\" = if (ohos) ohos_sysroot else null");
+    try expectContains(manifest, ".wake_loop = .{");
+    try expectContains(manifest, ".url = \"git+https://github.com/js-bay/wake_loop.git#");
+    try expectContains(manifest, ".hash = \"wake_loop-");
     try expectContains(support, "addTranslateC");
     try expectContains(support, "configureOhosMutex");
     try expectContains(root_source, "pub const Loop");
@@ -191,7 +194,8 @@ test "zev stays a self-contained native event-loop package" {
         if (name.len == 0) continue;
         const text = Dir.cwd().readFileAlloc(io, name, allocator, .limited(16 * 1024 * 1024)) catch continue;
         const lowered = try std.ascii.allocLowerString(allocator, text);
-        for ([_][]const u8{ "jsbay", "js-bay", "jsbay" }) |engine_name| try expectNotContains(lowered, engine_name);
+        const independent = if (std.mem.endsWith(u8, name, "/build.zig.zon")) try std.mem.replaceOwned(u8, allocator, lowered, "https://github.com/js-bay/wake_loop.git#", "") else lowered;
+        for ([_][]const u8{ "jsbay", "js-bay", "jsbay" }) |engine_name| try expectNotContains(independent, engine_name);
     }
 }
 

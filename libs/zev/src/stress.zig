@@ -52,9 +52,8 @@ fn measureMutexContention() !void {
         thread.* = try std.Thread.spawn(.{}, MutexContention.run, .{&subject});
         spawned += 1;
     }
-    const required_generation = generation + mutex_contention_worker_count;
     var observed_generation = generation;
-    while (observed_generation < required_generation) {
+    while (@backingInt(observed_generation) -% @backingInt(generation) < mutex_contention_worker_count) {
         if (subject.attempted.waitUntilChange(observed_generation, 5_000)) {
             observed_generation = subject.attempted.generation();
             continue;
@@ -106,8 +105,8 @@ fn runNativeMutexChecks() !void {
         failed: std.atomic.Value(bool) = .init(false),
     };
     const Counter = struct {
-        fn run(shared: *Shared, start: *waiter.Waiter) void {
-            _ = start.waitUntilChange(0, null);
+        fn run(shared: *Shared, start: *waiter.Waiter, seen: waiter.Generation) void {
+            _ = start.waitUntilChange(seen, null);
             for (0..iterations_per_worker) |_| {
                 shared.mutex.lock();
                 if (shared.complement != ~shared.value) {
@@ -136,8 +135,9 @@ fn runNativeMutexChecks() !void {
             for (counter_threads[0..counter_spawned]) |thread| thread.join();
         }
     }
+    const seen = start.generation();
     for (&counter_threads) |*thread| {
-        thread.* = try std.Thread.spawn(.{}, Counter.run, .{ &shared, &start });
+        thread.* = try std.Thread.spawn(.{}, Counter.run, .{ &shared, &start, seen });
         counter_spawned += 1;
     }
     start.broadcast();
@@ -185,9 +185,8 @@ fn runNativeMutexChecks() !void {
         thread.* = try std.Thread.spawn(.{}, WaiterThread.run, .{ &broadcast, &entered });
         wait_spawned += 1;
     }
-    const required_generation = initial_generation + worker_count;
     var observed_generation = initial_generation;
-    while (observed_generation < required_generation) {
+    while (@backingInt(observed_generation) -% @backingInt(initial_generation) < worker_count) {
         if (!entered.waitUntilChange(observed_generation, 5_000)) return error.ConditionWaitersDidNotEnter;
         observed_generation = entered.generation();
     }
@@ -310,8 +309,8 @@ pub fn main() !void {
     spawned = 0;
     const final_generation = subject.generation();
     const elapsed = waiter.monotonicMilliseconds() - started;
-    const passed = published.load(.acquire) == total_signals and final_generation == initial_generation + total_signals;
-    std.debug.print("signals={d} producers={d} elapsed_ms={d} zero_timeout_waits=100000 generation_delta={d} lifecycles={d} lifecycle_ms={d} result={s}\n", .{ total_signals, producer_count, elapsed, final_generation - initial_generation, lifecycle_count, lifecycle_elapsed, if (passed) "PASS" else "FAIL" });
+    const passed = published.load(.acquire) == total_signals and @backingInt(final_generation) == @backingInt(initial_generation) +% total_signals;
+    std.debug.print("signals={d} producers={d} elapsed_ms={d} zero_timeout_waits=100000 generation_delta={d} lifecycles={d} lifecycle_ms={d} result={s}\n", .{ total_signals, producer_count, elapsed, @backingInt(final_generation) -% @backingInt(initial_generation), lifecycle_count, lifecycle_elapsed, if (passed) "PASS" else "FAIL" });
     if (!passed) return error.StressInvariantFailed;
     std.debug.print("native_mutex_checks=PASS mutex_contention_measurement=available result=PASS\n", .{});
 }
