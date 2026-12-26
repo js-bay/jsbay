@@ -191,8 +191,9 @@ pub export fn jsbay_engine_create(
     }
     ensureValueRegistry();
     if (!api_value.noteCreatedForGeneration(id, created_gen)) {
+        const oom = api_value.last_note_created_oom;
         engine.destroyGeneration(id, created_gen);
-        return API_INVALID_ARGUMENT;
+        return if (oom) API_OUT_OF_MEMORY else API_INVALID_ARGUMENT;
     }
     const handle = engine_handle.encode(id, created_gen);
     out_engine.* = handle;

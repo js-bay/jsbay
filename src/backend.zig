@@ -171,8 +171,7 @@ pub fn capabilityFlagsForInstance(tag: BackendType, cooperative: bool) u32 {
     return flags;
 }
 
-/// Declarations guaranteed to exist on every backend facade struct.
-/// Verified at compile time for ActiveEngine.
+/// Declarations guaranteed to exist on every backend facade struct. Verified at compile time for ActiveEngine.
 pub const required_backend_decls = [_][]const u8{
     "Context",
     "MapForEachFn",
@@ -548,8 +547,7 @@ comptime {
     assertBackendContract(ActiveEngine);
 }
 
-/// Comptime capability traits for the active backend, used by shared layers
-/// instead of ad-hoc backend tag comparisons.
+/// Comptime capability traits for the active backend, used by shared layers instead of ad-hoc backend tag comparisons.
 pub const Traits = struct {
     uses_quickjs_c_api: bool,
     uses_jsc_c_api: bool,

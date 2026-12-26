@@ -172,6 +172,8 @@ struct EscargotContextOpaque {
     // Pristine JSON.parse / JSON.stringify (C ABI must ignore script-replaced globalThis.JSON).
     PersistentRefHolder<ValueRef> pristine_json_parse;
     PersistentRefHolder<ValueRef> pristine_json_stringify;
+    // Pristine Reflect.get so primitive property reads keep the primitive as the getter receiver.
+    PersistentRefHolder<ValueRef> pristine_reflect_get;
 #ifdef ESCARGOT_DEBUGGER
     EscargotDebugSourceFn debug_source_cb = nullptr;
     EscargotDebugBreakLocationsFn debug_break_locations_cb = nullptr;
@@ -298,8 +300,7 @@ public:
         int column = 0;
         int depth = 0;
 #if defined(_WIN32)
-        // MinGW + BDWGC: tearing down a temporary DebuggerStackTraceDataVector after getStackTrace can trip STATUS_HEAP_CORRUPTION (c0000374) during RtlFreeHeap.
-        // Reuse a thread-local vector so shared stepping still sees real frame cardinality (stepOut needs depth < paused_depth) without destroying the backing store in this callback.
+        // MinGW + BDWGC: tearing down a temporary DebuggerStackTraceDataVector after getStackTrace can trip STATUS_HEAP_CORRUPTION (c0000374) during RtlFreeHeap. Reuse a thread-local vector so shared stepping still sees real frame cardinality (stepOut needs depth < paused_depth) without destroying the backing store in this callback.
         {
             thread_local DebuggerOperationsRef::DebuggerStackTraceDataVector stack;
             stack.clear();
@@ -823,6 +824,13 @@ extern "C" EscargotContext *escargot_context_new(EscargotRuntime *rt) {
             auto *stringify = JSON->asObject()->get(state, StringRef::createFromASCII("stringify"));
             if (parse) opaque->pristine_json_parse = PersistentRefHolder<ValueRef>(parse);
             if (stringify) opaque->pristine_json_stringify = PersistentRefHolder<ValueRef>(stringify);
+            auto *Reflect = state->context()->globalObject()->get(state, StringRef::createFromASCII("Reflect"));
+            if (Reflect && Reflect->isObject()) {
+                auto *get = Reflect->asObject()->get(state, StringRef::createFromASCII("get"));
+                if (get && get->isObject() && get->asObject()->isCallable()) {
+                    opaque->pristine_reflect_get = PersistentRefHolder<ValueRef>(get);
+                }
+            }
             return ValueRef::createUndefined();
         },
         c);
@@ -2566,13 +2574,20 @@ static EscargotOpResult opOk(EscargotContextOpaque *c, ValueRef *v) {
     }
     return out;
 }
+static EscargotBoolOpResult boolOom() {
+    return EscargotBoolOpResult{false, nullptr, true};
+}
 static EscargotBoolOpResult boolFail(EscargotContextOpaque *c, ValueRef *exc) {
-    EscargotBoolOpResult out{false, nullptr};
-    if (exc) out.exception = retain(c, exc);
-    return out;
+    try {
+        EscargotBoolOpResult out{false, nullptr, false};
+        if (exc) out.exception = retain(c, exc);
+        return out;
+    } catch (...) {
+        return boolOom();
+    }
 }
 static EscargotBoolOpResult boolOk(bool v) {
-    return EscargotBoolOpResult{v, nullptr};
+    return EscargotBoolOpResult{v, nullptr, false};
 }
 
 static ValueRef *retainedErrorOrNull(EscargotContextOpaque *c, const Evaluator::EvaluatorResult &er) {
@@ -2616,17 +2631,31 @@ extern "C" EscargotOpResult escargot_call_result(EscargotContext *c, EscargotVal
 }
 
 
+struct EscargotKeyPack {
+    ValueRef *obj;
+    const char *key;
+    size_t len;
+    ValueRef *val;
+    ValueRef *reflect_get = nullptr;
+};
+
 extern "C" EscargotOpResult escargot_get_property_result(EscargotContext *c, EscargotValue obj, const char *key) {
     EscargotOpResult out{nullptr, nullptr};
     if (!c || !key) return out;
     try {
+        EscargotKeyPack pack{obj ? asVal(obj) : ValueRef::createUndefined(), key, std::strlen(key), nullptr, c->pristine_reflect_get.get()};
         auto er = Evaluator::execute(c->ctx.get(),
-            [](ExecutionStateRef *state, ValueRef *o, const char *k) -> ValueRef * {
-                // GetV: null/undefined TypeError via toObject; other primitives box then get.
-                ObjectRef *target = o->toObject(state);
-                return target->get(state, StringRef::createFromUTF8(k, std::strlen(k)));
+            [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
+                // GetV: null/undefined TypeError via toObject; other primitives box then get with the primitive as receiver.
+                ObjectRef *target = p->obj->toObject(state);
+                StringRef *name = StringRef::createFromUTF8(p->key ? p->key : "", p->len);
+                if (!p->obj->isObject() && p->reflect_get && p->reflect_get->isObject()) {
+                    ValueRef *args[] = {target, name, p->obj};
+                    return p->reflect_get->asObject()->call(state, ValueRef::createUndefined(), 3, args);
+                }
+                return target->get(state, name);
             },
-            obj ? asVal(obj) : ValueRef::createUndefined(), key);
+            &pack);
         if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
         return opOk(c, er.result);
     } catch (...) {
@@ -2732,23 +2761,22 @@ extern "C" EscargotBoolOpResult escargot_delete_property(EscargotContext *c, Esc
     return boolOk(v);
 }
 
-struct EscargotKeyPack {
-    ValueRef *obj;
-    const char *key;
-    size_t len;
-    ValueRef *val;
-};
 
 extern "C" EscargotOpResult escargot_get_property_n_result(EscargotContext *c, EscargotValue obj, const char *key, size_t len) {
     EscargotOpResult out{nullptr, nullptr};
     if (!c || (!key && len != 0)) return out;
     try {
-        EscargotKeyPack pack{asValOrUndefined(obj), key, len, nullptr};
+        EscargotKeyPack pack{asValOrUndefined(obj), key, len, nullptr, c->pristine_reflect_get.get()};
         auto er = Evaluator::execute(c->ctx.get(),
             [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
-                // GetV: null/undefined TypeError via toObject; other primitives box then get.
+                // GetV: null/undefined TypeError via toObject; other primitives box then get with the primitive as receiver.
                 ObjectRef *target = p->obj->toObject(state);
-                return target->get(state, StringRef::createFromUTF8(p->key ? p->key : "", p->len));
+                StringRef *name = StringRef::createFromUTF8(p->key ? p->key : "", p->len);
+                if (!p->obj->isObject() && p->reflect_get && p->reflect_get->isObject()) {
+                    ValueRef *args[] = {target, name, p->obj};
+                    return p->reflect_get->asObject()->call(state, ValueRef::createUndefined(), 3, args);
+                }
+                return target->get(state, name);
             },
             &pack);
         if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
@@ -2802,7 +2830,7 @@ extern "C" EscargotBoolOpResult escargot_has_n_result(EscargotContext *c, Escarg
         bool v = er.result && er.result->isBoolean() && er.result->asBoolean();
         return boolOk(v);
     } catch (...) {
-        return out;
+        return boolOom();
     }
 }
 
@@ -2822,7 +2850,7 @@ extern "C" EscargotBoolOpResult escargot_delete_property_n_result(EscargotContex
         bool v = er.result && er.result->isBoolean() && er.result->asBoolean();
         return boolOk(v);
     } catch (...) {
-        return out;
+        return boolOom();
     }
 }
 
@@ -2830,12 +2858,18 @@ extern "C" EscargotOpResult escargot_get_index_result(EscargotContext *c, Escarg
     EscargotOpResult out{nullptr, nullptr};
     if (!c) return out;
     try {
+        EscargotKeyPack pack{asValOrUndefined(obj), nullptr, index, nullptr, c->pristine_reflect_get.get()};
         auto er = Evaluator::execute(c->ctx.get(),
-            [](ExecutionStateRef *state, ValueRef *o, uint32_t i) -> ValueRef * {
-                ObjectRef *target = o->toObject(state);
-                return target->getIndexedProperty(state, ValueRef::create(i));
+            [](ExecutionStateRef *state, EscargotKeyPack *p) -> ValueRef * {
+                ObjectRef *target = p->obj->toObject(state);
+                ValueRef *idx = ValueRef::create(static_cast<uint32_t>(p->len));
+                if (!p->obj->isObject() && p->reflect_get && p->reflect_get->isObject()) {
+                    ValueRef *args[] = {target, idx, p->obj};
+                    return p->reflect_get->asObject()->call(state, ValueRef::createUndefined(), 3, args);
+                }
+                return target->getIndexedProperty(state, idx);
             },
-            asValOrUndefined(obj), index);
+            &pack);
         if (!er.isSuccessful()) return opFail(c, retainedErrorOrNull(c, er));
         return opOk(c, er.result);
     } catch (...) {

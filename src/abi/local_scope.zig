@@ -685,6 +685,7 @@ pub fn escargotOpResult(result: @import("../backend/escargot/c_api.zig").OpResul
 
 fn escargotBoolResult(result: @import("../backend/escargot/c_api.zig").BoolOpResult) api_backend.BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
+    if (result.oom) return .out_of_memory;
     return .{ .ok = result.value };
 }
 

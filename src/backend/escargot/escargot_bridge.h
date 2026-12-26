@@ -255,6 +255,7 @@ typedef struct {
 typedef struct {
     bool value;
     EscargotValue exception;
+    bool oom;
 } EscargotBoolOpResult;
 
 EscargotOpResult escargot_call_result(EscargotContext *ctx, EscargotValue fn, EscargotValue this_val,

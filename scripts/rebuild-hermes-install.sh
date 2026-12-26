@@ -82,8 +82,7 @@ if [[ -n "$CMAKE_EXE_LINKER_FLAGS" ]]; then
 fi
 "${CMAKE_ARGS[@]}"
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
-  # Full `ninja` / `ninja install` also builds sandbox wasm and host tools that need MSVC-only APIs (rand_s).
-  # jsbay needs shared hermesvm + jsi, plus hermesc for bytecode compile (CreateProcess from the bridge).
+  # Full `ninja` / `ninja install` also builds sandbox wasm and host tools that need MSVC-only APIs (rand_s). jsbay needs shared hermesvm + jsi, plus hermesc for bytecode compile (CreateProcess from the bridge).
   ninja -C "$BUILD" -j"$JOBS" hermesvm jsi hermesc
   cmake --install "$BUILD" --prefix "$PREFIX" --component hermesvm 2>/dev/null || true
   mkdir -p "$PREFIX/bin"

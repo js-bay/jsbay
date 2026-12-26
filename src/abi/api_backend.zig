@@ -1591,6 +1591,7 @@ fn escargotOp(result: @import("../backend/escargot/c_api.zig").OpResult) Result 
 
 fn escargotBoolOp(result: @import("../backend/escargot/c_api.zig").BoolOpResult) BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
+    if (result.oom) return .out_of_memory;
     return .{ .ok = result.value };
 }
 

@@ -176,6 +176,7 @@ pub const OpResult = extern struct {
 pub const BoolOpResult = extern struct {
     value: bool,
     exception: Value,
+    oom: bool = false,
 };
 
 pub const ExternalFinalizer = *const fn (?*anyopaque) callconv(.c) void;

@@ -1,7 +1,6 @@
 //! Pure opaque engine handle codec (`jsbay_engine_t`).
 //!
-//! Layout: upper 32 bits = non-zero generation (1..0xFFFF_FFFF), lower 32 bits = internal instance_id.
-//! Handle 0 is always invalid.
+//! Layout: upper 32 bits = non-zero generation (1..0xFFFF_FFFF), lower 32 bits = internal instance_id. Handle 0 is always invalid.
 
 pub const Handle = u64;
 pub const INVALID: Handle = 0;

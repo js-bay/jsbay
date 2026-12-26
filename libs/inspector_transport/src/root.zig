@@ -44,9 +44,7 @@ const RawSocket = struct {
         (socket.Socket{ .handle = s.handle }).shutdownBoth();
     }
 
-    // Drain any already-buffered unread bytes on a non-blocking socket before
-    // closing so Windows TCP sends a clean FIN rather than an abortive RST
-    // that can discard a close frame still queued on the peer.
+    // Drain any already-buffered unread bytes on a non-blocking socket before closing so Windows TCP sends a clean FIN rather than an abortive RST that can discard a close frame still queued on the peer.
     fn drainReadable(s: RawSocket) void {
         var scratch: [1024]u8 = undefined;
         var budget: usize = 64 * 1024;

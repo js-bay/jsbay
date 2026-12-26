@@ -143,17 +143,33 @@ pub fn insert(instance: *EngineInstance) bool {
 }
 
 /// Publish an instance and finish its non-reentrant initialization while readers and teardown are excluded by the registry mutex. The callback must not look up instances or run JS callbacks.
+pub const InsertFailure = enum { none, exists, generation_exhausted, out_of_memory, rejected };
+
+/// Failure cause of the most recent insertWith call on this thread. Read it immediately after a false result.
+pub threadlocal var last_insert_failure: InsertFailure = .none;
+
 pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) bool {
     mutex.lock();
     defer mutex.unlock();
-    if (instances.contains(instance.instance_id)) return false;
+    last_insert_failure = .none;
+    if (instances.contains(instance.instance_id)) {
+        last_insert_failure = .exists;
+        return false;
+    }
     if (next_generation == 0) next_generation = 1;
-    if (next_generation > std.math.maxInt(u32)) return false;
+    if (next_generation > std.math.maxInt(u32)) {
+        last_insert_failure = .generation_exhausted;
+        return false;
+    }
     instance.generation = next_generation;
     next_generation += 1;
-    instances.put(instance.instance_id, instance) catch return false;
+    instances.put(instance.instance_id, instance) catch {
+        last_insert_failure = .out_of_memory;
+        return false;
+    };
     if (!on_inserted.call(instance)) {
         _ = instances.fetchRemove(instance.instance_id);
+        last_insert_failure = .rejected;
         return false;
     }
     return true;

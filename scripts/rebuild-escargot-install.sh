@@ -132,8 +132,7 @@ BRIDGE_CXX_FLAGS=(-c -std=c++17 -O0 -g)
 if [[ "$IS_WINDOWS" -eq 0 ]]; then
   BRIDGE_CXX_FLAGS+=(-fPIC)
 else
-  # MinGW makes gc_cpp.h inline global operator new/delete as GC_MALLOC/GC_FREE.
-  # libstdc++ allocates std::string with malloc, so that replacement frees non-GC pointers.
+  # MinGW makes gc_cpp.h inline global operator new/delete as GC_MALLOC/GC_FREE. libstdc++ allocates std::string with malloc, so that replacement frees non-GC pointers.
   BRIDGE_CXX_FLAGS+=(-DGC_NOT_DLL)
 fi
 "$CXX" "${BRIDGE_CXX_FLAGS[@]}" -DESCARGOT_DEBUGGER \

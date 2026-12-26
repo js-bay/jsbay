@@ -1,7 +1,6 @@
 //! Opaque engine handle encoding for the C ABI (`jsbay_engine_t`).
 //!
-//! Layout: upper 32 bits = non-zero generation (1..0xFFFF_FFFF), lower 32 bits = internal instance_id.
-//! Handle 0 is always invalid.
+//! Layout: upper 32 bits = non-zero generation (1..0xFFFF_FFFF), lower 32 bits = internal instance_id. Handle 0 is always invalid.
 
 const std = @import("std");
 const codec = @import("engine_handle_codec.zig");
@@ -18,7 +17,7 @@ var next_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
 /// Allocate a fresh positive i32 slot id not currently present in `instance_map`.
 pub fn allocateInstanceId() ?i32 {
     var attempts: usize = 0;
-    while (attempts < 4096) : (attempts += 1) {
+    while (attempts < 0x7FFF_FFFF) : (attempts += 1) {
         const raw = next_id.fetchAdd(1, .monotonic);
         const masked: u32 = raw & 0x7FFF_FFFF;
         if (masked == 0) continue;
