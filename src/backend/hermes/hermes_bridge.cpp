@@ -3472,19 +3472,22 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
         return out;
     }
     std::string src_dir;
+    std::wstring dir_w = hermesUtf8ToWide(dir);
+    std::wstring src_dir_w;
     struct WinEarlyDirGuard {
-        std::string &dir;
-        std::string &src_dir;
+        std::wstring &dir;
+        std::wstring &src_dir;
         bool src_created = false;
         bool active = true;
         ~WinEarlyDirGuard() {
             if (!active) return;
-            if (src_created) RemoveDirectoryW(hermesUtf8ToWide(src_dir).c_str());
-            RemoveDirectoryW(hermesUtf8ToWide(dir).c_str());
+            if (src_created) RemoveDirectoryW(src_dir.c_str());
+            RemoveDirectoryW(dir.c_str());
         }
-    } win_early_guard{dir, src_dir};
+    } win_early_guard{dir_w, src_dir_w};
     src_dir = dir + "\\src";
-    if (!CreateDirectoryW(hermesUtf8ToWide(src_dir).c_str(), nullptr)) {
+    src_dir_w = hermesUtf8ToWide(src_dir);
+    if (!CreateDirectoryW(src_dir_w.c_str(), nullptr)) {
         out.err = dupCString("temp src directory failed");
         return out;
     }
@@ -3492,12 +3495,15 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     std::string js_path = src_dir + "\\" + base;
     std::string hbc_path = dir + "\\out.hbc";
     std::string err_path = dir + "\\hermesc.err";
+    std::wstring js_path_w = hermesUtf8ToWide(js_path);
+    std::wstring hbc_path_w = hermesUtf8ToWide(hbc_path);
+    std::wstring err_path_w = hermesUtf8ToWide(err_path);
     auto cleanupDir = [&]() {
-        DeleteFileW(hermesUtf8ToWide(js_path).c_str());
-        RemoveDirectoryW(hermesUtf8ToWide(src_dir).c_str());
-        DeleteFileW(hermesUtf8ToWide(hbc_path).c_str());
-        DeleteFileW(hermesUtf8ToWide(err_path).c_str());
-        RemoveDirectoryW(hermesUtf8ToWide(dir).c_str());
+        DeleteFileW(js_path_w.c_str());
+        RemoveDirectoryW(src_dir_w.c_str());
+        DeleteFileW(hbc_path_w.c_str());
+        DeleteFileW(err_path_w.c_str());
+        RemoveDirectoryW(dir_w.c_str());
     };
     struct WinDirGuard {
         decltype(cleanupDir) &fn;

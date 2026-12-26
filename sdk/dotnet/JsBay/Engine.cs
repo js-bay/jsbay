@@ -7,9 +7,7 @@ using System.Threading.Tasks;
 namespace JsBay;
 
 /// <summary>
-/// A js-bay engine bound to its creating thread. The creating thread owns every operation except
-/// <see cref="RequestInterrupt"/>, <see cref="StopLoop"/>, <see cref="BeginShutdown"/>,
-/// <see cref="GetShutdownStatus"/>, and <see cref="Cancel"/>; this class deliberately does not create a thread.
+/// A js-bay engine bound to its creating thread. The creating thread owns every operation except <see cref="RequestInterrupt"/>, <see cref="StopLoop"/>, <see cref="BeginShutdown"/>, <see cref="GetShutdownStatus"/>, and <see cref="Cancel"/>; this class deliberately does not create a thread.
 /// </summary>
 public sealed class Engine : IDisposable
 {
