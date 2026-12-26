@@ -151,6 +151,15 @@ struct EscargotContextOpaque {
     struct PendingRejection {
         ValueRef *promise = nullptr; // retained via protect map
         ValueRef *reason = nullptr;
+        ValueRef *promise_weak = nullptr; // retained WeakRef, does not keep the promise alive
+        ValueRef *reason_weak = nullptr;
+        bool reason_is_object = false;
+    };
+    struct WeakReportedRejection {
+        ValueRef *promise_weak = nullptr;
+        ValueRef *reason_weak = nullptr;
+        ValueRef *reason_strong = nullptr; // primitives only
+        bool reason_is_object = false;
     };
     std::mutex rejection_mu;
     static constexpr size_t kMaxPendingRejections = 1024;
@@ -170,6 +179,10 @@ struct EscargotContextOpaque {
     uint64_t error_observer_registration_generation = 0;
     // Rejections already reported to the observer as unhandled, bounded FIFO so a later handler reports late handling without unbounded root retention.
     std::deque<PendingRejection> observer_reported;
+    // Reported promises evicted from observer_reported, kept only through WeakRef so a later catch can still pair the handled event.
+    std::deque<WeakReportedRejection> observer_reported_weak;
+    // Promises dropped from pending_rejections before any unhandled notification. A same-turn catch must stay quiet.
+    std::deque<ValueRef *> pending_evicted_unreported;
     // Pristine JSON.parse / JSON.stringify (C ABI must ignore script-replaced globalThis.JSON).
     PersistentRefHolder<ValueRef> pristine_json_parse;
     PersistentRefHolder<ValueRef> pristine_json_stringify;
@@ -502,16 +515,22 @@ static void clearPendingRejectionsLocked(EscargotContextOpaque *c) {
     for (auto &p : c->pending_rejections) {
         release(c, p.promise);
         release(c, p.reason);
+        if (p.promise_weak) release(c, p.promise_weak);
+        if (p.reason_weak) release(c, p.reason_weak);
     }
     c->pending_rejections.clear();
 }
 
+static void clearEscargotWeakReportedLocked(EscargotContextOpaque *c);
 static void clearObserverReportedLocked(EscargotContextOpaque *c) {
     for (auto &p : c->observer_reported) {
         release(c, p.promise);
         release(c, p.reason);
+        if (p.promise_weak) release(c, p.promise_weak);
+        if (p.reason_weak) release(c, p.reason_weak);
     }
     c->observer_reported.clear();
+    clearEscargotWeakReportedLocked(c);
 }
 
 // Deliver one typed event. Handles are retained for the callback duration only; the observer retains what it keeps.
@@ -550,6 +569,42 @@ static void dispatchRejection(EscargotContextOpaque *c, bool handled, ValueRef *
     fn(id, handled, text.data(), text.size(), ud);
 }
 
+static ValueRef *escargotMakeWeakRef(EscargotContextOpaque *c, ExecutionStateRef *state, ValueRef *target) {
+    if (!c || !state || !target || !target->isObject()) return nullptr;
+    try {
+        auto created = WeakRefObjectRef::create(state, target);
+        if (!created.hasValue()) return nullptr;
+        ValueRef *weak = created.value();
+        retain(c, weak);
+        return weak;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+static ValueRef *escargotWeakDeref(ValueRef *weak) {
+    if (!weak || !weak->isObject()) return nullptr;
+    auto deref = static_cast<WeakRefObjectRef *>(weak->asObject())->deref();
+    if (!deref.hasValue()) return nullptr;
+    return deref.value();
+}
+
+static void escargotReleaseWeakReported(EscargotContextOpaque *c, EscargotContextOpaque::WeakReportedRejection &item) {
+    if (item.promise_weak) release(c, item.promise_weak);
+    if (item.reason_weak) release(c, item.reason_weak);
+    if (item.reason_strong) release(c, item.reason_strong);
+    item = {};
+}
+
+static void clearEscargotWeakReportedLocked(EscargotContextOpaque *c) {
+    for (auto &item : c->observer_reported_weak) escargotReleaseWeakReported(c, item);
+    c->observer_reported_weak.clear();
+    for (auto *weak : c->pending_evicted_unreported) {
+        if (weak) release(c, weak);
+    }
+    c->pending_evicted_unreported.clear();
+}
+
 static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *promise, ValueRef *value,
                                     VMInstanceRef::PromiseRejectEvent event) {
     if (!state || !promise) return;
@@ -563,12 +618,18 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
         while (c->pending_rejections.size() >= EscargotContextOpaque::kMaxPendingRejections) {
             auto evicted = c->pending_rejections.front();
             c->pending_rejections.pop_front();
+            if (evicted.promise_weak) c->pending_evicted_unreported.push_back(evicted.promise_weak);
             release(c, evicted.promise);
             release(c, evicted.reason);
+            if (evicted.reason_weak) release(c, evicted.reason_weak);
         }
         retain(c, p);
         retain(c, r);
-        c->pending_rejections.push_back({p, r});
+        EscargotContextOpaque::PendingRejection pending{p, r};
+        pending.promise_weak = escargotMakeWeakRef(c, state, p);
+        pending.reason_is_object = r->isObject();
+        if (pending.reason_is_object) pending.reason_weak = escargotMakeWeakRef(c, state, r);
+        c->pending_rejections.push_back(pending);
         return;
     }
     if (event == VMInstanceRef::PromiseHandlerAddedAfterReject) {
@@ -577,8 +638,17 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
             if (c->pending_rejections[i].promise == p) {
                 release(c, c->pending_rejections[i].promise);
                 release(c, c->pending_rejections[i].reason);
+                if (c->pending_rejections[i].promise_weak) release(c, c->pending_rejections[i].promise_weak);
+                if (c->pending_rejections[i].reason_weak) release(c, c->pending_rejections[i].reason_weak);
                 c->pending_rejections.erase(c->pending_rejections.begin() + static_cast<std::ptrdiff_t>(i));
                 return; // caught before flush — stay quiet
+            }
+        }
+        for (size_t i = 0; i < c->pending_evicted_unreported.size(); ++i) {
+            if (escargotWeakDeref(c->pending_evicted_unreported[i]) == p) {
+                release(c, c->pending_evicted_unreported[i]);
+                c->pending_evicted_unreported.erase(c->pending_evicted_unreported.begin() + static_cast<std::ptrdiff_t>(i));
+                return; // dropped before any unhandled notification — stay quiet
             }
         }
         bool has_observer_item = false;
@@ -589,6 +659,18 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
                 c->observer_reported.erase(c->observer_reported.begin() + static_cast<std::ptrdiff_t>(i));
                 has_observer_item = true;
                 break;
+            }
+        }
+        EscargotContextOpaque::WeakReportedRejection weak_item{};
+        bool has_weak_item = false;
+        if (!has_observer_item) {
+            for (size_t i = 0; i < c->observer_reported_weak.size(); ++i) {
+                if (escargotWeakDeref(c->observer_reported_weak[i].promise_weak) == p) {
+                    weak_item = c->observer_reported_weak[i];
+                    c->observer_reported_weak.erase(c->observer_reported_weak.begin() + static_cast<std::ptrdiff_t>(i));
+                    has_weak_item = true;
+                    break;
+                }
             }
         }
         EscargotContextOpaque::RejectionTrackerFn fn = c->rejection_fn;
@@ -626,6 +708,24 @@ static void onPromiseRejectCallback(ExecutionStateRef *state, PromiseObjectRef *
             }
             release(c, observer_item.promise);
             release(c, observer_item.reason);
+            if (observer_item.promise_weak) release(c, observer_item.promise_weak);
+            if (observer_item.reason_weak) release(c, observer_item.reason_weak);
+        } else if (has_weak_item) {
+            bool obs_still_registered = false;
+            {
+                std::lock_guard<std::mutex> check_lock(c->rejection_mu);
+                obs_still_registered = (obs_fn != nullptr &&
+                                        c->error_observer_registration_generation == obs_gen &&
+                                        c->error_observer_fn == obs_fn &&
+                                        c->error_observer_ud == obs_ud &&
+                                        c->error_observer_instance_id == obs_id);
+            }
+            ValueRef *live_promise = escargotWeakDeref(weak_item.promise_weak);
+            ValueRef *live_reason = weak_item.reason_is_object ? escargotWeakDeref(weak_item.reason_weak) : weak_item.reason_strong;
+            if (obs_still_registered && live_promise) {
+                notifyErrorObserver(c, 2, live_promise, live_reason ? live_reason : ValueRef::createUndefined());
+            }
+            escargotReleaseWeakReported(c, weak_item);
         }
         if (fn) {
             bool still_registered = false;
@@ -670,6 +770,8 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
             ~ItemReleaseGuard() {
                 release(ctx, rec.promise);
                 release(ctx, rec.reason);
+                if (rec.promise_weak) release(ctx, rec.promise_weak);
+                if (rec.reason_weak) release(ctx, rec.reason_weak);
             }
         } item_guard{c, item};
         bool stopped = false;
@@ -679,15 +781,35 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
                 while (c->observer_reported.size() >= EscargotContextOpaque::kMaxObserverReportedRejections) {
                     auto evicted = c->observer_reported.front();
                     c->observer_reported.pop_front();
+                    if (evicted.promise_weak) {
+                        EscargotContextOpaque::WeakReportedRejection weak_keep{};
+                        weak_keep.promise_weak = evicted.promise_weak;
+                        weak_keep.reason_weak = evicted.reason_weak;
+                        weak_keep.reason_is_object = evicted.reason_is_object;
+                        if (!evicted.reason_is_object && evicted.reason) {
+                            weak_keep.reason_strong = static_cast<ValueRef *>(retain(c, evicted.reason));
+                        }
+                        c->observer_reported_weak.push_back(weak_keep);
+                        evicted.promise_weak = nullptr;
+                        evicted.reason_weak = nullptr;
+                    }
                     release(c, evicted.promise);
                     release(c, evicted.reason);
+                    if (evicted.promise_weak) release(c, evicted.promise_weak);
+                    if (evicted.reason_weak) release(c, evicted.reason_weak);
                 }
                 ValueRef *p_keep = nullptr;
                 ValueRef *r_keep = nullptr;
                 try {
                     p_keep = static_cast<ValueRef *>(retain(c, item.promise));
                     r_keep = static_cast<ValueRef *>(retain(c, item.reason));
-                    c->observer_reported.push_back({p_keep, r_keep});
+                    EscargotContextOpaque::PendingRejection kept{p_keep, r_keep};
+                    kept.promise_weak = item.promise_weak;
+                    kept.reason_weak = item.reason_weak;
+                    kept.reason_is_object = item.reason_is_object;
+                    item.promise_weak = nullptr;
+                    item.reason_weak = nullptr;
+                    c->observer_reported.push_back(kept);
                 } catch (...) {
                     if (p_keep) release(c, p_keep);
                     if (r_keep) release(c, r_keep);

@@ -153,8 +153,15 @@ struct JsbayHermesContextOpaque {
     };
     std::list<uint64_t> observer_reported_order;
     std::unordered_map<uint64_t, ObserverReportedEntry> observer_reported;
-    // Promises evicted from the bounded strong cache stay weakly reachable so a later handled event can still name the original promise.
-    std::unordered_map<uint64_t, std::unique_ptr<jsi::WeakObject>> observer_reported_weak;
+    // Promises evicted from the bounded strong cache stay weakly reachable so a later handled event can still name the original promise and reason.
+    struct ObserverWeakEntry {
+        std::unique_ptr<jsi::WeakObject> promise;
+        std::unique_ptr<jsi::WeakObject> reason_weak;
+        std::unique_ptr<jsi::Value> reason_strong;
+    };
+    std::unordered_map<uint64_t, ObserverWeakEntry> observer_reported_weak;
+    std::vector<uint64_t> observer_reported_weak_sweep;
+    size_t observer_reported_weak_sweep_at = 0;
     int32_t rejection_timer_next = 1;
     std::unordered_map<int32_t, std::shared_ptr<bool>> rejection_timer_cancelled;
     // Host macrotask pump for sync TLA waits (registered from Zig).
@@ -643,6 +650,8 @@ extern "C" void hermes_context_free(JsbayHermesContext *ctx) {
     ctx->observer_reported.clear();
     ctx->observer_reported_order.clear();
     ctx->observer_reported_weak.clear();
+    ctx->observer_reported_weak_sweep.clear();
+    ctx->observer_reported_weak_sweep_at = 0;
     ++ctx->rejection_registration_generation;
     ++ctx->error_observer_registration_generation;
     ctx->pending_rejections.clear();
@@ -4113,11 +4122,30 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                             auto evicted = c->observer_reported.find(evict_id);
                             if (evicted != c->observer_reported.end() && evicted->second.promise.isObject()) {
                                 try {
-                                    for (auto wit = c->observer_reported_weak.begin(); wit != c->observer_reported_weak.end();) {
-                                        if (!wit->second || wit->second->lock(*c->rt).isUndefined()) wit = c->observer_reported_weak.erase(wit);
-                                        else ++wit;
+                                    // Bounded sweep: a full walk on every eviction is quadratic when evicted promises stay live.
+                                    for (size_t swept = 0; swept < 8 && !c->observer_reported_weak.empty(); ++swept) {
+                                        if (c->observer_reported_weak_sweep_at >= c->observer_reported_weak_sweep.size()) c->observer_reported_weak_sweep_at = 0;
+                                        if (c->observer_reported_weak_sweep.empty()) break;
+                                        const uint64_t sweep_id = c->observer_reported_weak_sweep[c->observer_reported_weak_sweep_at];
+                                        auto sweep = c->observer_reported_weak.find(sweep_id);
+                                        const bool dead = sweep == c->observer_reported_weak.end() || !sweep->second.promise || sweep->second.promise->lock(*c->rt).isUndefined();
+                                        if (dead) {
+                                            if (sweep != c->observer_reported_weak.end()) c->observer_reported_weak.erase(sweep);
+                                            c->observer_reported_weak_sweep[c->observer_reported_weak_sweep_at] = c->observer_reported_weak_sweep.back();
+                                            c->observer_reported_weak_sweep.pop_back();
+                                        } else {
+                                            ++c->observer_reported_weak_sweep_at;
+                                        }
                                     }
-                                    c->observer_reported_weak[evict_id] = std::make_unique<jsi::WeakObject>(*c->rt, evicted->second.promise.getObject(*c->rt));
+                                    JsbayHermesContextOpaque::ObserverWeakEntry weak_entry;
+                                    weak_entry.promise = std::make_unique<jsi::WeakObject>(*c->rt, evicted->second.promise.getObject(*c->rt));
+                                    if (evicted->second.reason.isObject()) {
+                                        weak_entry.reason_weak = std::make_unique<jsi::WeakObject>(*c->rt, evicted->second.reason.getObject(*c->rt));
+                                    } else {
+                                        weak_entry.reason_strong = std::make_unique<jsi::Value>(*c->rt, evicted->second.reason);
+                                    }
+                                    c->observer_reported_weak[evict_id] = std::move(weak_entry);
+                                    c->observer_reported_weak_sweep.push_back(evict_id);
                                 } catch (...) {}
                             }
                             c->observer_reported.erase(evict_id);
@@ -4191,7 +4219,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                     } else {
                         auto weak = c->observer_reported_weak.find(item.id);
                         if (weak != c->observer_reported_weak.end()) {
-                            jsi::Value promise_val = weak->second ? weak->second->lock(*c->rt) : jsi::Value::undefined();
+                            jsi::Value promise_val = weak->second.promise ? weak->second.promise->lock(*c->rt) : jsi::Value::undefined();
                             c->observer_reported_weak.erase(weak);
                             if (!promise_val.isUndefined() && c->error_observer_fn && observer_generation == c->error_observer_registration_generation) {
                                 hermes_notify_error_observer(c, 2, promise_val, item.reason);
@@ -4299,6 +4327,8 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
         ctx->observer_reported.clear();
         ctx->observer_reported_order.clear();
         ctx->observer_reported_weak.clear();
+        ctx->observer_reported_weak_sweep.clear();
+        ctx->observer_reported_weak_sweep_at = 0;
         ++ctx->error_observer_registration_generation;
         if (!ctx->rejection_fn) {
             ctx->tracker_pending_unhandled.clear();
@@ -4313,6 +4343,8 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
     ctx->observer_reported.clear();
     ctx->observer_reported_order.clear();
     ctx->observer_reported_weak.clear();
+    ctx->observer_reported_weak_sweep.clear();
+    ctx->observer_reported_weak_sweep_at = 0;
     ctx->error_observer_fn = fn;
     ctx->error_observer_ud = ud;
     ctx->error_observer_instance_id = instance_id;
@@ -4432,10 +4464,12 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                         } else {
                             auto weak = ctx->observer_reported_weak.find(id);
                             if (weak != ctx->observer_reported_weak.end()) {
-                                jsi::Value promise_val = weak->second ? weak->second->lock(rt0) : jsi::Value::undefined();
+                                jsi::Value promise_val = weak->second.promise ? weak->second.promise->lock(rt0) : jsi::Value::undefined();
+                                jsi::Value reason_val = jsi::Value::undefined();
+                                if (weak->second.reason_weak) reason_val = weak->second.reason_weak->lock(rt0);
+                                else if (weak->second.reason_strong) reason_val = jsi::Value(rt0, *weak->second.reason_strong);
                                 ctx->observer_reported_weak.erase(weak);
                                 if (!promise_val.isUndefined() && ctx->error_observer_fn) {
-                                    jsi::Value reason_val = count >= 2 ? jsi::Value(rt0, args[1]) : jsi::Value::undefined();
                                     hermes_notify_error_observer(ctx, 2, promise_val, reason_val);
                                 }
                             }
