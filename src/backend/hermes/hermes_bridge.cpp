@@ -165,6 +165,8 @@ struct JsbayHermesContextOpaque {
         size_t sweep_index = 0;
     };
     std::unordered_map<uint64_t, ObserverWeakEntry> observer_reported_weak;
+    // Legacy tracker generation that received each reported unhandled rejection. Kept when the typed observer cache is replaced.
+    std::unordered_map<uint64_t, uint64_t> legacy_rejection_delivery;
     std::vector<uint64_t> observer_reported_weak_sweep;
     size_t observer_reported_weak_sweep_at = 0;
     int32_t rejection_timer_next = 1;
@@ -657,6 +659,7 @@ extern "C" void hermes_context_free(JsbayHermesContext *ctx) {
     ctx->observer_reported_weak.clear();
     ctx->observer_reported_weak_sweep.clear();
     ctx->observer_reported_weak_sweep_at = 0;
+    ctx->legacy_rejection_delivery.clear();
     ++ctx->rejection_registration_generation;
     ++ctx->error_observer_registration_generation;
     ctx->pending_rejections.clear();
@@ -4104,6 +4107,22 @@ static void hermes_notify_error_observer(JsbayHermesContextOpaque *ctx, int32_t 
     if (v) release(ctx, asVal(v));
 }
 
+static void hermes_remember_legacy_delivery(JsbayHermesContextOpaque *ctx, uint64_t id, uint64_t generation) {
+    try {
+        ctx->legacy_rejection_delivery[id] = generation;
+    } catch (...) {
+    }
+}
+
+static void hermes_preserve_legacy_deliveries(JsbayHermesContextOpaque *ctx) {
+    for (const auto &entry : ctx->observer_reported) {
+        hermes_remember_legacy_delivery(ctx, entry.first, entry.second.legacy_generation);
+    }
+    for (const auto &entry : ctx->observer_reported_weak) {
+        hermes_remember_legacy_delivery(ctx, entry.first, entry.second.legacy_generation);
+    }
+}
+
 static void hermes_forget_weak_sweep_id(JsbayHermesContextOpaque *ctx, uint64_t id) {
     auto &sweep = ctx->observer_reported_weak_sweep;
     auto found = ctx->observer_reported_weak.find(id);
@@ -4229,6 +4248,9 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                             c->observer_reported_weak.erase(item.id);
                         }
                         auto order_it = c->observer_reported_order.insert(c->observer_reported_order.end(), item.id);
+                        if (c->legacy_rejection_delivery.find(item.id) == c->legacy_rejection_delivery.end()) {
+                            hermes_remember_legacy_delivery(c, item.id, 0);
+                        }
                         try {
                             c->observer_reported.emplace(
                                 item.id,
@@ -4323,6 +4345,7 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 } else if (auto weak = c->observer_reported_weak.find(item.id); weak != c->observer_reported_weak.end()) {
                     weak->second.legacy_generation = tracker_generation;
                 }
+                hermes_remember_legacy_delivery(c, item.id, tracker_generation);
                 try {
                     callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
                 } catch (...) {
@@ -4407,6 +4430,7 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
     if (!fn) {
         ctx->error_observer_fn = nullptr;
         ctx->error_observer_ud = nullptr;
+        hermes_preserve_legacy_deliveries(ctx);
         ctx->observer_reported.clear();
         ctx->observer_reported_order.clear();
         ctx->observer_reported_weak.clear();
@@ -4423,6 +4447,7 @@ extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t insta
         return true;
     }
     if (!ctx->rejection_hook_installed && !hermes_install_rejection_hook(ctx)) return false;
+    hermes_preserve_legacy_deliveries(ctx);
     ctx->observer_reported.clear();
     ctx->observer_reported_order.clear();
     ctx->observer_reported_weak.clear();
@@ -4505,6 +4530,16 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                     if (!hermes_rejection_id(args, count, &id) || (!ctx->rejection_fn && !ctx->error_observer_fn)) return jsi::Value(false);
                     if (ctx->tracker_pending_unhandled_ids.find(id) == ctx->tracker_pending_unhandled_ids.end()) {
                         if (ctx->tracker_pending_unhandled.size() >= JsbayHermesContextOpaque::kMaxPendingRejections) {
+                            const size_t pending_count = ctx->tracker_pending_unhandled.size();
+                            for (size_t i = 0; i < pending_count; ++i) {
+                                HermesPendingTrackerRejection pending = std::move(ctx->tracker_pending_unhandled.front());
+                                ctx->tracker_pending_unhandled.pop_front();
+                                if (ctx->tracker_pending_unhandled_ids.find(pending.id) != ctx->tracker_pending_unhandled_ids.end()) {
+                                    ctx->tracker_pending_unhandled.push_back(std::move(pending));
+                                }
+                            }
+                        }
+                        if (ctx->tracker_pending_unhandled.size() >= JsbayHermesContextOpaque::kMaxPendingRejections) {
                             return jsi::Value(false);
                         }
                         ctx->tracker_pending_unhandled_ids.insert(id);
@@ -4537,6 +4572,12 @@ static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
                     } else {
                         bool observer_recorded = false;
                         uint64_t legacy_generation = 0;
+                        auto legacy = ctx->legacy_rejection_delivery.find(id);
+                        if (legacy != ctx->legacy_rejection_delivery.end()) {
+                            observer_recorded = true;
+                            legacy_generation = legacy->second;
+                            ctx->legacy_rejection_delivery.erase(legacy);
+                        }
                         auto reported = ctx->observer_reported.find(id);
                         if (reported != ctx->observer_reported.end()) {
                             observer_recorded = true;

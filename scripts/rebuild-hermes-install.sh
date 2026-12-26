@@ -128,12 +128,16 @@ if [[ "$BUILD_OS" == Darwin ]]; then
   install_name_tool -id '@rpath/libhermesvm.dylib' "$PREFIX/lib/libhermesvm.dylib"
 elif [[ "$IS_WINDOWS" -eq 1 ]]; then
   JSI_LIB=""
-  for jsi_name in libjsi.dll libjsi.dll.a jsi.dll libjsi.so; do
+  for jsi_name in libjsi.dll jsi.dll; do
     JSI_LIB="$(find "$BUILD" -name "$jsi_name" -print -quit || true)"
     if [[ -n "$JSI_LIB" ]]; then
       break
     fi
   done
+  if [[ -z "$JSI_LIB" ]]; then
+    echo "ERROR: Hermes build did not produce the JSI runtime DLL" >&2
+    exit 1
+  fi
   BRIDGE_NAME="libhermes_bridge.dll"
   : "${CXX:=g++}"
 else
@@ -153,11 +157,15 @@ else
 fi
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
   JSI_DIR="$(dirname "$JSI_LIB")"
-  for companion in libjsi.dll libjsi.dll.a jsi.dll; do
+  for companion in libjsi.dll jsi.dll; do
     if [[ -f "$JSI_DIR/$companion" && "$JSI_DIR/$companion" != "$JSI_LIB" ]]; then
       cp -f "$JSI_DIR/$companion" "$PREFIX/lib/"
     fi
   done
+  JSI_IMPLIB="$(find "$BUILD" -name 'libjsi.dll.a' -print -quit || true)"
+  if [[ -n "$JSI_IMPLIB" ]]; then
+    cp -f "$JSI_IMPLIB" "$PREFIX/lib/"
+  fi
   for hermes_name in libhermesvm.dll libhermesvm.dll.a hermesvm.dll; do
     found="$(find "$BUILD" -name "$hermes_name" -print -quit || true)"
     if [[ -n "$found" ]]; then
