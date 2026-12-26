@@ -84,7 +84,6 @@ export class Value {
   private raw: NativeValue;
   private readonly borrowed: boolean;
   private closed: boolean = false;
-  private loopTimer: number | undefined = undefined;
   private constructor(raw: NativeValue, borrowed: boolean = false) {
     this.raw = raw;
     this.borrowed = borrowed;
@@ -415,8 +414,7 @@ export interface ResourceLimits {
   maxPendingTasks: number;
 }
 export interface InstanceSnapshot {
-  instanceId: number;
-  generation: bigint;
+  engine: bigint;
   ownerThreadId: bigint;
   loopMode: number;
   flags: number;
@@ -470,7 +468,7 @@ export interface ResourceGlobalUsage {
   bgEffectiveMaxPendingBytes: bigint;
 }
 
-/** Create, evaluate, access values, and close on one ArkTS Worker. The native bridge pins the owner to the creating thread and returns `JsBayStatus.WrongThread` for Engine/Value work elsewhere. Never transfer `Engine` or `Value` wrappers (or their N-API handles) to another Worker; multi-instance hosts use one Worker per instance id. The SDK returns queued loop work to the creating Worker automatically. */
+/** Create, evaluate, access values, and close on one ArkTS Worker. The native bridge pins the owner to the creating thread and returns `JsBayStatus.WrongThread` for Engine/Value work elsewhere. Never transfer `Engine` or `Value` wrappers (or their N-API handles) to another Worker; multi-instance hosts use one Worker per Engine. The SDK returns queued loop work to the creating Worker automatically. */
 /** Create, evaluate, access values, and close on one ArkTS Worker. The SDK returns queued work to that Worker automatically. Never transfer Engine or Value wrappers between Workers. */
 export interface MemoryUsage {
   mallocCount: bigint;
@@ -492,26 +490,39 @@ export interface ValueUsage {
 }
 
 export interface ShutdownStatus { phase: number; remainingMs: bigint; }
+export interface EngineCapabilities {
+  backend: string;
+  flags: number;
+  sourceDebugger: boolean;
+  memoryLimit: boolean;
+  bytecode: boolean;
+  bytecodeCache: boolean;
+  executionLimit: boolean;
+}
 export interface QueueOutcome { status: number; error: string; }
 export type QueueCallback = (outcome: QueueOutcome) => void;
 
 export class Engine {
   private raw: NativeEngine;
-  private instanceId: number;
+  readonly id: bigint;
+  private readonly synchronous: boolean;
   private closed: boolean = false;
   private loopTimer: number | undefined = undefined;
-  private constructor(raw: NativeEngine, instanceId: number) {
+  private constructor(raw: NativeEngine, synchronous: boolean = false) {
     this.raw = raw;
-    this.instanceId = instanceId;
-    try {
-      this.attachLoop();
-    } catch (cause) {
-      native.close(raw);
-      this.closed = true;
-      if (cause instanceof Error) {
-        throw cause;
+    this.id = native.engineId(raw);
+    this.synchronous = synchronous;
+    if (!synchronous) {
+      try {
+        this.attachLoop();
+      } catch (cause) {
+        native.close(raw);
+        this.closed = true;
+        if (cause instanceof Error) {
+          throw cause;
+        }
+        throw new Error(String(cause));
       }
-      throw new Error(String(cause));
     }
   }
   private attachLoop(): void {
@@ -539,28 +550,30 @@ export class Engine {
     this.loopTimer = undefined;
   }
   /** Constructs an Engine bound to the current ArkTS Worker thread. Call only on that Worker for the lifetime of the instance. Optional limits map to createWithLimits. */
-  static create(instanceId: number, limits?: ResourceLimits): Engine {
+  static create(limits?: ResourceLimits): Engine {
     return invoke(() => {
       if (limits === undefined) {
-        return new Engine(native.create(instanceId), instanceId);
+        return new Engine(native.create());
       }
 
       return new Engine(native.createWithLimits(
-        instanceId,
         limits.maxTimers,
         limits.maxTsfnHandles,
         limits.maxPendingCalls,
         limits.maxPendingBytes,
         limits.maxPendingTasks,
-      ), instanceId);
+      ));
     });
   }
   /** Constructs a lightweight synchronous Engine without scheduling dispatcher overhead. */
-  static createSynchronous(instanceId: number): Engine {
-    return invoke(() => new Engine(native.createSynchronous(instanceId), instanceId));
+  static createSynchronous(): Engine {
+    return invoke(() => new Engine(native.createSynchronous(), true));
   }
   static globalResourceUsage(): ResourceGlobalUsage {
     return invoke(() => native.globalResourceUsage() as ResourceGlobalUsage);
+  }
+  static capabilities(): EngineCapabilities {
+    return invoke(() => native.capabilities() as EngineCapabilities);
   }
   evaluate(source: string | BinarySource, filename: string, cacheDir?: string, cacheVersion?: string): Value {
     const checkedSource = typeof source === 'string' ? requireWellFormedText(source) : source;
@@ -700,7 +713,7 @@ export class Engine {
       native.runLoop(this.live());
     });
     this.clearLoopTimer();
-    if (!this.closed) {
+    if (!this.closed && !this.synchronous) {
       this.attachLoop();
     }
   }
@@ -726,22 +739,22 @@ export class Engine {
       return null;
     }
 
-    return native.snapshotEngine(this.instanceId) as InstanceSnapshot | null;
+    return native.snapshotEngine(this.id) as InstanceSnapshot | null;
   }
-  static listEngines(): number[] {
-    return native.listEngines() as number[];
+  static listEngines(): bigint[] {
+    return native.listEngines() as bigint[];
   }
-  static snapshot(id: number): InstanceSnapshot | null {
-    return native.snapshotEngine(id) as InstanceSnapshot | null;
+  static snapshot(engine: bigint): InstanceSnapshot | null {
+    return native.snapshotEngine(engine) as InstanceSnapshot | null;
   }
-  static cancel(instanceId: number, generation: bigint): boolean {
-    return native.cancelEngine(instanceId, generation) as boolean;
+  static cancel(engine: bigint): boolean {
+    return native.cancelEngine(engine) as boolean;
   }
-  static beginShutdown(instanceId: number, generation: bigint, graceMs: bigint): boolean {
-    return native.beginShutdown(instanceId, generation, graceMs) as boolean;
+  static beginShutdown(engine: bigint, graceMs: bigint): boolean {
+    return native.beginShutdown(engine, graceMs) as boolean;
   }
-  static shutdownStatus(instanceId: number, generation: bigint): ShutdownStatus | null {
-    return native.shutdownStatus(instanceId, generation) as ShutdownStatus | null;
+  static shutdownStatus(engine: bigint): ShutdownStatus | null {
+    return native.shutdownStatus(engine) as ShutdownStatus | null;
   }
   /** Keep-alive pause for Hide. Does not detach or clear JS VM timers; clears the platform setTimeout only. */
   suspendLoop(): boolean {

@@ -82,19 +82,19 @@ export interface TurnScope {
 }
 
 export interface EngineOptions {
-  instanceId?: number
   limits?: ResourceLimits
+  /** 'synchronous' creates an engine without attaching the libuv event loop; timers and async host callbacks are not driven. */
   mode?: 'async' | 'synchronous'
-  onLog?: (instanceId: number, level: number, message: string) => void
+  onLog?: (engine: bigint, level: number, message: string) => void
   onEvent?: (event: EngineEvent) => void
 }
 
-export interface ControlToken { instanceId: number; generation: bigint }
+export interface ControlToken { engine: bigint }
 export interface ShutdownStatus { phase: 0 | 1 | 2 | 3 | 4; remainingMs: bigint }
-export interface EngineEvent { kind: number; instanceId: number; status: number; detail: bigint; message: string | null }
+export interface EngineEvent { kind: number; engine: bigint; status: number; detail: bigint; message: string | null }
 export interface ResourceLimits { maxTimers: number | bigint; maxTsfnHandles: number | bigint; maxPendingCalls: number | bigint; maxPendingBytes: number | bigint; maxPendingTasks: number | bigint }
 export interface SubmissionResult { status: 'completed' | 'exception' | 'cancelled'; error: string | null }
-export interface EngineSnapshot { instanceId: number; generation: bigint; ownerThreadId: bigint; loopMode: number; flags: number; admissionClass: 'foreground' | 'background'; timersReserved: bigint; timersRegistered: bigint; scriptTasksQueued: bigint; nativeTasksQueued: bigint; pendingBytes: bigint; limits: { maxTimers: bigint; maxPendingTasks: bigint; maxPendingBytes: bigint } }
+export interface EngineSnapshot { engine: bigint; ownerThreadId: bigint; loopMode: number; flags: number; admissionClass: 'foreground' | 'background'; timersReserved: bigint; timersRegistered: bigint; scriptTasksQueued: bigint; nativeTasksQueued: bigint; pendingBytes: bigint; limits: { maxTimers: bigint; maxPendingTasks: bigint; maxPendingBytes: bigint } }
 
 export interface EvaluateOptions {
   cacheDir?: string
@@ -139,8 +139,7 @@ export interface MemoryUsage {
 }
 
 export interface Engine {
-  readonly id: number
-  readonly generation: bigint
+  readonly id: bigint
   readonly controlToken: ControlToken
   evaluate(source: ScriptSource, filename?: string, options?: EvaluateOptions): HostValue
   evaluateAsync(source: ScriptSource, filename?: string, options?: EvaluateOptions): Promise<HostValue>
@@ -173,7 +172,7 @@ export interface Engine {
   setAdmissionClass(value: 'foreground' | 'background'): boolean
   admissionClass(): 'foreground' | 'background'
   snapshot(): EngineSnapshot | undefined
-  setLogHandler(callback: ((instanceId: number, level: number, message: string) => void) | null): boolean
+  setLogHandler(callback: ((engine: bigint, level: number, message: string) => void) | null): boolean
   setEventHandler(callback: ((event: EngineEvent) => void) | null): boolean
   postScript(source: ScriptSource, filename?: string): Promise<SubmissionResult>
   postFence(options?: { sealShutdown?: boolean }): Promise<SubmissionResult>
@@ -190,6 +189,6 @@ export const Engine: {
   cancel(token: ControlToken): boolean
   beginShutdown(token: ControlToken, graceMs: number | bigint): boolean
   shutdownStatus(token: ControlToken): ShutdownStatus | undefined
-  listEngines(): number[]
+  listEngines(): bigint[]
   globalResourceUsage(): Record<string, bigint>
 }

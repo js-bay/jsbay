@@ -14,13 +14,11 @@ int jsbay_objc_sdk_probe(void) {
         NSError *error = nil;
         {
             NSError *refused = nil;
-            JSBayEngine *mainDenied = [[JSBayEngine alloc] initWithIdentifier:81090 error:&refused];
+            JSBayEngine *mainDenied = [[JSBayEngine alloc] initWithError:&refused];
             Check(mainDenied == nil && refused.code == JSBayErrorInvalidArgument,
                   @"main run loop attach must be refused without opt-in");
         }
-        JSBayEngine *engine = [[JSBayEngine alloc] initWithIdentifier:81002
-                                               allowMainRunLoopAttach:YES
-                                                                error:&error];
+        JSBayEngine *engine = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES error:&error];
         Check(engine != nil, error.localizedDescription);
         NSData *sourceBytes = [@"40+2" dataUsingEncoding:NSUTF8StringEncoding];
         JSBayValue *byteAnswer = [engine evaluateUTF8Data:sourceBytes
@@ -51,17 +49,23 @@ int jsbay_objc_sdk_probe(void) {
         error = nil;
 
         error = nil;
-        JSBayEngine *duplicate = [[JSBayEngine alloc] initWithIdentifier:81002
-                                                  allowMainRunLoopAttach:YES
-                                                                   error:&error];
-        Check(duplicate == nil && error.code == JSBayErrorInvalidArgument,
-              @"duplicate engine ID must be invalid argument");
+        JSBayEngine *sibling = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                             error:&error];
+        Check(sibling != nil, error.localizedDescription);
+        Check(sibling.identifier != engine.identifier,
+              @"sibling engine reused the first opaque handle");
+        double siblingNumber = 0;
+        Check([[sibling evaluate:@"1+1" filename:@"sibling-engine.js" cache:nil
+                           error:&error] numberValue:&siblingNumber error:&error] &&
+                  siblingNumber == 2,
+              @"sibling engine evaluate failed");
+        Check([sibling close:&error], error.localizedDescription);
         error = nil;
-        double duplicateNumber = 0;
-        Check([[engine evaluate:@"40+2" filename:@"duplicate-id.js" cache:nil
-                          error:&error] numberValue:&duplicateNumber error:&error] &&
-                  duplicateNumber == 42,
-              @"duplicate create disturbed the original engine");
+        double originalNumber = 0;
+        Check([[engine evaluate:@"40+2" filename:@"original-engine.js" cache:nil
+                          error:&error] numberValue:&originalNumber error:&error] &&
+                  originalNumber == 42,
+              @"sibling create disturbed the original engine");
         JSBayValue *sync =
             [engine bindSync:@"objcSync"
                 timeoutMilliseconds:1000
@@ -77,9 +81,10 @@ int jsbay_objc_sdk_probe(void) {
                             }
                               error:&error];
         Check(sync != nil, error.localizedDescription);
+        double syncNumber = 0;
         Check([[engine evaluate:@"Number(objcSync())" filename:@"sync.js" cache:nil
-                          error:&error] numberValue:&duplicateNumber error:&error] &&
-                  duplicateNumber == 42,
+                          error:&error] numberValue:&syncNumber error:&error] &&
+                  syncNumber == 42,
               @"sync completion mismatch");
         Check([engine bindSync:@"objcSyncThrow"
                   timeoutMilliseconds:1000
@@ -109,8 +114,8 @@ int jsbay_objc_sdk_probe(void) {
                   error == nil,
               @"sync callback throw message mismatch");
         Check([[engine evaluate:@"40+2" filename:@"sync-throw-recovery.js" cache:nil
-                          error:&error] numberValue:&duplicateNumber error:&error] &&
-                  duplicateNumber == 42,
+                          error:&error] numberValue:&syncNumber error:&error] &&
+                  syncNumber == 42,
               @"sync callback throw damaged engine");
         const unichar loneSurrogateCodeUnit[] = {0xD800};
         NSString *invalidUnicode = [NSString stringWithCharacters:loneSurrogateCodeUnit length:1];
@@ -649,9 +654,8 @@ int jsbay_objc_sdk_probe(void) {
               error.localizedDescription);
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, false);
         Check(automaticTimerCount == 2, @"CFRunLoop driver did not run both timers");
-        JSBayEngine *submission = [[JSBayEngine alloc] initWithIdentifier:81008
-                                                   allowMainRunLoopAttach:YES
-                                                                    error:&error];
+        JSBayEngine *submission = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                                error:&error];
         Check(submission != nil, error.localizedDescription);
         __block NSMutableArray<NSNumber *> *submissionOutcomes = [NSMutableArray array];
         NSMutableData *submittedBytes = [[@"globalThis.__objcSubmission = 40 + 2"
@@ -726,9 +730,8 @@ int jsbay_objc_sdk_probe(void) {
               @"Objective-C sealed shutdown accepted a script");
         Check([submission close:&error], error.localizedDescription);
 
-        JSBayEngine *busySubmission = [[JSBayEngine alloc] initWithIdentifier:81009
-                                                       allowMainRunLoopAttach:YES
-                                                                        error:&error];
+        JSBayEngine *busySubmission = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                                    error:&error];
         Check(busySubmission != nil, error.localizedDescription);
         dispatch_semaphore_t busyEntered = dispatch_semaphore_create(0);
         dispatch_semaphore_t controllerFinished = dispatch_semaphore_create(0);
@@ -771,9 +774,8 @@ int jsbay_objc_sdk_probe(void) {
         Check([busySubmission close:&error], error.localizedDescription);
 
         for (NSUInteger round = 0; round < 8; round++) {
-            JSBayEngine *polling = [[JSBayEngine alloc] initWithIdentifier:81010
-                                                    allowMainRunLoopAttach:YES
-                                                                     error:&error];
+            JSBayEngine *polling = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                                 error:&error];
             Check(polling != nil, error.localizedDescription);
             NSLock *pollingLock = [NSLock new];
             __block BOOL keepPolling = YES;
@@ -797,9 +799,8 @@ int jsbay_objc_sdk_probe(void) {
                                           dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0,
                   @"Objective-C shutdown poll controller did not start");
             Check([polling close:&error], error.localizedDescription);
-            JSBayEngine *replacementPolling = [[JSBayEngine alloc] initWithIdentifier:81010
-                                                               allowMainRunLoopAttach:YES
-                                                                                error:&error];
+            JSBayEngine *replacementPolling =
+                [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES error:&error];
             Check(replacementPolling != nil, error.localizedDescription);
             double pollingAnswer = 0;
             Check([[replacementPolling evaluate:@"40 + 2"
@@ -807,20 +808,19 @@ int jsbay_objc_sdk_probe(void) {
                                           cache:nil
                                           error:&error] numberValue:&pollingAnswer error:&error] &&
                       pollingAnswer == 42,
-                  @"Objective-C same-id replacement after polling");
+                  @"Objective-C replacement after polling");
             [pollingLock lock];
             keepPolling = NO;
             [pollingLock unlock];
             Check(dispatch_semaphore_wait(pollingFinished,
                                           dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0 &&
                       [polling shutdownStatus] == nil,
-                  @"Objective-C shutdown polling raced with same-id replacement");
+                  @"Objective-C shutdown polling raced with replacement");
             Check([replacementPolling close:&error], error.localizedDescription);
         }
 
-        JSBayEngine *pending = [[JSBayEngine alloc] initWithIdentifier:81006
-                                                allowMainRunLoopAttach:YES
-                                                                 error:&error];
+        JSBayEngine *pending = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                             error:&error];
         __block BOOL closedTimerFired = NO;
         Check([pending bind:@"objcClosedTimer"
                    callback:^JSBayValue *(JSBayValue *thisValue, NSArray<JSBayValue *> *arguments,
@@ -893,9 +893,7 @@ int jsbay_objc_sdk_probe(void) {
         Check(rejectedNestedRunLoop && recoveredTimerCount == 1,
               @"rejected runLoop did not restore the automatic driver");
 
-        JSBayEngine *other = [[JSBayEngine alloc] initWithIdentifier:81004
-                                              allowMainRunLoopAttach:YES
-                                                               error:&error];
+        JSBayEngine *other = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES error:&error];
         dispatch_semaphore_t wrongThreadDone = dispatch_semaphore_create(0);
         __block BOOL rejectedWrongThread = NO;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
@@ -939,9 +937,8 @@ int jsbay_objc_sdk_probe(void) {
                          error:&error] == nil,
               @"foreign callback value accepted");
         error = nil;
-        JSBayEngine *closing = [[JSBayEngine alloc] initWithIdentifier:81005
-                                                allowMainRunLoopAttach:YES
-                                                                 error:&error];
+        JSBayEngine *closing = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                             error:&error];
         JSBayValue *closingValue = [closing numberValue:1 error:&error];
         Check([closing bind:@"closeDuringCallback"
                    callback:^JSBayValue *(JSBayValue *thisValue, NSArray<JSBayValue *> *arguments,
@@ -970,11 +967,10 @@ int jsbay_objc_sdk_probe(void) {
         Check([saved valueForKey:@"value" error:&error] == nil &&
                   error.code == JSBayErrorStaleValue,
               @"value survived close");
-        JSBayEngine *replacement = [[JSBayEngine alloc] initWithIdentifier:engine.identifier
-                                                    allowMainRunLoopAttach:YES
-                                                                     error:&error];
+        JSBayEngine *replacement = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                                 error:&error];
         Check(replacement != nil, error.localizedDescription);
-        Check(![engine stopLoop], @"closed engine stopped same-id replacement");
+        Check(![engine stopLoop], @"closed engine stopped replacement");
         Check([replacement
                       bind:@"replacementStopLoop"
                   callback:^JSBayValue *(JSBayValue *thisValue, NSArray<JSBayValue *> *arguments,
@@ -992,19 +988,18 @@ int jsbay_objc_sdk_probe(void) {
                               error:&error] != nil,
               error.localizedDescription);
         Check([replacement runLoop:&error], error.localizedDescription);
-        Check(![engine requestInterrupt], @"closed engine interrupted same-id replacement");
+        Check(![engine requestInterrupt], @"closed engine interrupted replacement");
         JSBayValue *replacementValue = [replacement evaluate:@"40+2"
                                                     filename:@"replacement.js"
                                                        cache:nil
                                                        error:&error];
         Check([replacementValue numberValue:&number error:&error] && number == 42,
-              @"same-id replacement did not evaluate");
+              @"replacement did not evaluate");
         Check([replacementValue close:&error], error.localizedDescription);
         Check([replacement close:&error], error.localizedDescription);
 
-        JSBayEngine *turnEngine = [[JSBayEngine alloc] initWithIdentifier:81901
-                                                   allowMainRunLoopAttach:YES
-                                                                    error:&error];
+        JSBayEngine *turnEngine = [[JSBayEngine alloc] initWithAllowMainRunLoopAttach:YES
+                                                                                error:&error];
         Check(turnEngine != nil, error.localizedDescription);
         JSBayPropertyKey *turnKey = [turnEngine createKey:@"score" error:&error];
         Check(turnKey != nil, error.localizedDescription);

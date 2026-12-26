@@ -42,21 +42,21 @@ const ErrorLog = struct {
 };
 
 test "rejection: nested drain reports the inner instance" {
-    const outer_id = helpers.nextInstanceId();
-    const inner_id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(outer_id, null, null));
-    defer c_api.jsbay_engine_destroy(outer_id);
-    try testing.expect(c_api.jsbay_engine_create(inner_id, null, null));
-    defer c_api.jsbay_engine_destroy(inner_id);
+    const outer_eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(outer_eng);
+    const outer_id = helpers.internalId(outer_eng);
+    const inner_eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(inner_eng);
+    const inner_id = helpers.internalId(inner_eng);
 
     var log = ErrorLog{};
-    const observer_status = c_api.jsbay_engine_set_error_observer(inner_id, ErrorLog.callback, &log);
+    const observer_status = c_api.jsbay_engine_set_error_observer(inner_eng, ErrorLog.callback, &log);
     if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), observer_status);
         return;
     }
     try testing.expectEqual(@as(c_int, 0), observer_status);
-    defer _ = c_api.jsbay_engine_set_error_observer(inner_id, null, null);
+    defer _ = c_api.jsbay_engine_set_error_observer(inner_eng, null, null);
     defer {
         if (log.retained_value != 0) _ = c_api.jsbay_value_release(log.retained_value);
     }
@@ -65,7 +65,7 @@ test "rejection: nested drain reports the inner instance" {
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "nestedEvaluate";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(outer_id, .{ .data = name.ptr, .len = name.len }, NestedEval.callback, &nested, null, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(outer_eng, .{ .data = name.ptr, .len = name.len }, NestedEval.callback, &nested, null, &function, &exception));
     defer _ = c_api.jsbay_value_release(function);
 
     try helpers.evalOk(outer_id, "Promise.resolve().then(function () { nestedEvaluate(); });");

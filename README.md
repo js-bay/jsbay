@@ -6,7 +6,7 @@
 
 [![QuickJS and QuickJS-NG compiled Zig line coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjs-bay%2Fjsbay%2Fcoverage-badge%2Fcoverage.json)](https://github.com/js-bay/jsbay/actions/workflows/ci.yml)
 
-JS Bay is a Zig package and typed C ABI for embedding QuickJS-NG, QuickJS, JavaScriptCore, OpenHarmony JSVM, or V8. Choose statically linked backends at build time; multi-engine packs select a backend at instance creation. The C API and platform SDKs share the same instance, value, timer, and callback model.
+JS Bay is a Zig package and typed C ABI for embedding QuickJS-NG, QuickJS, JavaScriptCore, OpenHarmony JSVM, or V8. Choose a statically linked backend at build time via `-Dbackend=`. The C API and platform SDKs share the same instance, value, timer, and callback model.
 
 ### Supported engines
 
@@ -37,7 +37,7 @@ zig build -Dbackend=quickjs_ng
 zig build test -Dbackend=quickjs_ng
 ```
 
-Unconfigured `zig build` defaults to QuickJS. The quick start above selects QuickJS-NG explicitly. Mainline multi-pack builds (`-Dbackends=`) support `quickjs_ng`, `quickjs`, and `jsc`; JavaScriptCore requires an Apple target. Single-backend targets also include `-Dbackend=jsvm` (requires an OpenHarmony target and `-Dohos-sysroot=...`) and `-Dbackend=v8` (requires `-Dv8-install=...` or `JSBAY_V8_INSTALL`).
+Unconfigured `zig build` defaults to QuickJS. The quick start above selects QuickJS-NG explicitly. Mainline builds select one backend with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc` (Apple targets), `-Dbackend=jsvm` (OpenHarmony targets with `-Dohos-sysroot=...`), or `-Dbackend=v8` (requires `-Dv8-install=...` or `JSBAY_V8_INSTALL`).
 
 The public C header is [`include/jsbay.h`](include/jsbay.h). Create and use each engine on one owner thread, prefer `jsbay_engine_with_turn` or `jsbay_engine_with_local_scope` for scoped local values and host calls, release every owned `jsbay_value_t`, and destroy the engine on that same thread. `jsbay_engine_request_interrupt` and `jsbay_engine_stop_loop` are the ordinary cross-thread controls.
 
@@ -48,16 +48,17 @@ const uint8_t source[] = "1 + 2";
 const uint8_t filename[] = "app.js";
 jsbay_value_t value = 0;
 jsbay_value_t exception = 0;
+jsbay_engine_t engine = JSBAY_ENGINE_INVALID;
 
-if (!jsbay_engine_create(1, NULL, NULL)) return 1;
+if (jsbay_engine_create(NULL, &engine) != JSBAY_OK) return 1;
 jsbay_status_t status = jsbay_engine_evaluate(
-    1,
+    engine,
     (jsbay_utf8_t){source, sizeof(source) - 1},
     (jsbay_utf8_t){filename, sizeof(filename) - 1},
     NULL, &value, &exception);
 if (status == JSBAY_OK) jsbay_value_release(value);
 if (status == JSBAY_EXCEPTION) jsbay_value_release(exception);
-jsbay_engine_destroy(1);
+jsbay_engine_destroy(engine);
 ```
 
 The JavaScript event loop owns its monotonic clock, timers, waiting, and wakeups. Call `jsbay_engine_run_loop` on a dedicated owner thread, or let the SDK connect it to the platform owner thread. `jsbay_engine_stop_loop` is thread-safe. Each queued JavaScript task finishes with a microtask checkpoint; callers do not supply timestamps or compute deadlines.

@@ -16,7 +16,7 @@ async function main() {
     try { assert.throws(() => noTransportEngine.inspectorStart(0), /transport may be disabled/) }
     finally { noTransportEngine.close() }
   }
-  const engine = addon.Engine.create({ instanceId: 4111 })
+  const engine = addon.Engine.create()
   for (const source of [Buffer.from('40+2'), new Uint8Array([255, 52, 48, 43, 50, 255]).subarray(1, 5), new DataView(new Uint8Array([255, 52, 48, 43, 50, 255]).buffer, 1, 4), new Uint8Array([52, 48, 43, 50]).buffer]) {
     assert.equal(engine.evaluate(source), 42)
     const value = engine.evaluateValue(source)
@@ -152,13 +152,34 @@ async function main() {
     first.close()
     second.close()
   }
-  const duplicate = addon.Engine.create({ instanceId: 8137 })
+  const syncEngine = addon.Engine.create({ mode: 'synchronous' })
   try {
-    assert.throws(() => addon.Engine.create({ instanceId: 8137 }))
-    assert.equal(duplicate.evaluate('40 + 2'), 42)
+    assert.equal(typeof syncEngine.id, 'bigint')
+    assert.equal(syncEngine.evaluate('40 + 2'), 42)
+    syncEngine.bind('addTwo', (a, b) => a + b)
+    assert.equal(syncEngine.evaluate('addTwo(20, 22)'), 42)
+    assert.throws(() => syncEngine.evaluate('throw new TypeError("sync boom")'), /sync boom/)
+    assert.equal(await syncEngine.evaluateAsync('Promise.resolve(99)'), 99)
   } finally {
-    duplicate.close()
+    await syncEngine.closeAsync()
   }
+  assert.ok(!addon.Engine.listEngines().includes(syncEngine.id), 'synchronous closeAsync destroys native engine')
+  assert.equal(typeof global.gc, 'function', 'native_consumer.cjs must run with --expose-gc')
+  const createUnclosedSync = () => {
+    const unclosed = addon.Engine.create({ mode: 'synchronous' })
+    assert.equal(unclosed.evaluate('1 + 1'), 2)
+    const pending = unclosed.evaluateAsync('new Promise(() => {})')
+    assert.ok(addon.Engine.listEngines().includes(unclosed.id), 'synchronous engine is live before GC')
+    return { id: unclosed.id, pending }
+  }
+  const leaked = createUnclosedSync()
+  const leakedRejection = assert.rejects(leaked.pending, /JsBay engine closed/)
+  for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leaked.id); attempt++) {
+    global.gc()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.ok(!addon.Engine.listEngines().includes(leaked.id), 'unclosed synchronous engine is destroyed on GC')
+  await leakedRejection
   console.log('node SDK consumer passed')
 }
 

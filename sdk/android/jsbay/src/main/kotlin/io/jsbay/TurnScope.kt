@@ -238,7 +238,10 @@ class TurnScope internal constructor(
         values: DoubleArray,
         sloppyThis: Boolean = false,
     ): Double {
-        val rawKeys = LongArray(keys.size) { keys[it].live() }
+        val rawKeys = LongArray(keys.size) {
+            if (keys[it].engine !== engine) throw JsBayException(Status.STALE_VALUE)
+            keys[it].live()
+        }
         return Native.localRecordCallNumber(
             engine,
             liveScope(),
@@ -259,7 +262,10 @@ class TurnScope internal constructor(
         f64Stride: Int = keys.size,
         sloppyThis: Boolean = false,
     ): Double {
-        val rawKeys = LongArray(keys.size) { keys[it].live() }
+        val rawKeys = LongArray(keys.size) {
+            if (keys[it].engine !== engine) throw JsBayException(Status.STALE_VALUE)
+            keys[it].live()
+        }
         return Native.localRecordCallManyNumber(
             engine,
             liveScope(),
@@ -283,7 +289,10 @@ class TurnScope internal constructor(
         byteOffset: Int = 0,
         sloppyThis: Boolean = false,
     ): Double {
-        val rawKeys = LongArray(keys.size) { keys[it].live() }
+        val rawKeys = LongArray(keys.size) {
+            if (keys[it].engine !== engine) throw JsBayException(Status.STALE_VALUE)
+            keys[it].live()
+        }
         return Native.localRecordCallManyBuffer(
             engine,
             liveScope(),

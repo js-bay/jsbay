@@ -671,8 +671,15 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             return initialized.load(.acquire);
         }
 
+        pub const CreateShardError = error{ NotInitialized, DuplicateKey, OutOfMemory, HandleExhausted };
+
+        /// Create a shard and return the typed failure so callers can map each cause explicitly.
+        pub fn createShardTyped(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) CreateShardError!*Shard {
+            return createShardImpl(allocator, key, meta);
+        }
+
         pub fn createShard(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) ?*Shard {
-            return createShardImpl(allocator, key, meta) catch null;
+            return createShardTyped(allocator, key, meta) catch null;
         }
 
         fn createShardImpl(allocator: std.mem.Allocator, key: Key, meta: RouteMeta) error{ NotInitialized, DuplicateKey, OutOfMemory, HandleExhausted }!*Shard {

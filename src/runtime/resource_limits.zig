@@ -1,5 +1,6 @@
 //! Native allocations are separate from the VM heap and require their own budgets.
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const sync = @import("zev");
 
 pub const Limits = struct {
@@ -83,7 +84,7 @@ pub const AdmissionClass = enum(u8) {
 };
 
 pub const Budget = struct {
-    allocator: std.mem.Allocator = std.heap.c_allocator,
+    allocator: std.mem.Allocator = process_allocator.allocator,
     limits: Limits,
     /// Affects future `reserve` only (see FG headroom). Default foreground preserves single-instance hosts.
     admission_class: AdmissionClass = .foreground,

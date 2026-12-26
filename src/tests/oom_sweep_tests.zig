@@ -26,7 +26,7 @@ const Tally = struct {
 };
 
 const Fixture = struct {
-    id: i32,
+    id: u64,
     big_object: u64 = 0,
     big_string: u64 = 0,
     expected_json: []u8 = &.{},
@@ -316,18 +316,18 @@ const Steps = struct {
 };
 
 test "oom sweep: host APIs stay valid and the engine recovers at every memory headroom" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
+    const id = helpers.internalId(eng);
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
         // JSC has no heap cap; the rejection itself is the contract (see runtime_control_tests).
         try testing.expect(!rc.setMemoryLimit(id, 1));
-        try testing.expect(!c_api.jsbay_engine_set_memory_limit(id, 1));
+        try testing.expect(c_api.jsbay_engine_set_memory_limit(eng, 1) != 0);
         return;
     }
 
-    var fixture: Fixture = .{ .id = id };
+    var fixture: Fixture = .{ .id = eng };
     defer fixture.deinit();
     try fixture.prepare();
 
@@ -340,13 +340,13 @@ test "oom sweep: host APIs stay valid and the engine recovers at every memory he
     for (Steps.values) |headroom| {
         _ = rc.runGc(id);
         const usage = rc.getMemoryUsage(id) orelse return error.NoUsage;
-        try testing.expect(c_api.jsbay_engine_set_memory_limit(id, usage.malloc_size + headroom));
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(eng, usage.malloc_size + headroom));
         const limited = rc.getMemoryUsage(id) orelse return error.NoUsage;
         try testing.expectEqual(usage.malloc_size + headroom, limited.malloc_limit);
 
         try fixture.runAll();
 
-        try testing.expect(c_api.jsbay_engine_set_memory_limit(id, 0));
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_memory_limit(eng, 0));
         const lifted = rc.getMemoryUsage(id) orelse return error.NoUsage;
         try testing.expectEqual(@as(u64, 0), lifted.malloc_limit);
         try fixture.expectAnswer();

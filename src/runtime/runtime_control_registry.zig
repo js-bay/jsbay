@@ -1,4 +1,5 @@
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const instance_map = @import("instance_map.zig");
@@ -62,7 +63,7 @@ pub const InterruptState = extern struct {
     generation: u64 = 0,
     cooperative: bool = false,
     /// Backend tag used by control-plane calls while holding registry_mutex.
-    backend_tag: backend.BackendC = .primary,
+    backend_tag: backend.BackendC = backend.libraryBackendC(),
     handler_status: HandlerStatus = .ready,
     registration_waiters: usize = 0,
     active_handler_users: usize = 0,
@@ -96,13 +97,13 @@ fn assertTrampolinePrefix(comptime Shadow: type) void {
 }
 
 comptime {
-    if (backend.isPacked(.quickjs)) {
+    if ((backend.active_backend == .quickjs)) {
         assertTrampolinePrefix(@import("../backend/quickjs/runtime_control.zig").QjsInterruptState);
     }
-    if (backend.isPacked(.quickjs_ng)) {
+    if ((backend.active_backend == .quickjs_ng)) {
         assertTrampolinePrefix(@import("../backend/quickjs_ng/runtime_control.zig").QjsInterruptState);
     }
-    if (backend.isPacked(.jsc)) {
+    if ((backend.active_backend == .jsc)) {
         assertTrampolinePrefix(@import("../backend/jsc/runtime_control.zig").JscInterruptState);
     }
 }
@@ -110,7 +111,7 @@ comptime {
 // ---- Module-global state registry --------------------------------------------
 
 pub var registry: std.AutoHashMap(i32, *InterruptState) =
-    std.AutoHashMap(i32, *InterruptState).init(std.heap.c_allocator);
+    std.AutoHashMap(i32, *InterruptState).init(process_allocator.allocator);
 // Lock order: instance_map.mutex may precede this mutex during engine publication; this mutex may precede polling_config.mutex. Never acquire instance_map.mutex or call JSC while holding this mutex.
 pub var registry_mutex: sync.Mutex = .{};
 pub var registry_condition: sync.Condition = .init;
@@ -131,10 +132,18 @@ pub fn takeState(instance_id: i32) ?*InterruptState {
 
 // ---- Public API --------------------------------------------------------------
 
+/// True when the most recent init/initForInstance call on this thread failed due to allocation failure.
+pub threadlocal var last_init_oom: bool = false;
+
+pub fn lastInitOom() bool {
+    return last_init_oom;
+}
+
 /// Arm interrupt + time-limit support for the given instance. Must be called after `engine.create` and before any other runtime_control operation on this instance. Idempotent for the same instance generation and backend.
 ///
 /// Returns false if the instance does not exist.
 pub fn init(instance_id: i32) bool {
+    last_init_oom = false;
     const lease = instance_map.beginControlPlane(instance_id) orelse return false;
     defer lease.end();
     return initForInstance(instance_id, lease.inst);
@@ -142,7 +151,7 @@ pub fn init(instance_id: i32) bool {
 
 /// Install control state while an instance is being published under the instance-map lock. It must not look the instance up again: creation uses it before the instance becomes observable to normal readers.
 pub fn initForInstance(instance_id: i32, inst: *instance_map.EngineInstance) bool {
-    return initForInstanceWithHooks(instance_id, inst, std.heap.c_allocator, null, installInterruptHandlerAdapter, null);
+    return initForInstanceWithHooks(instance_id, inst, process_allocator.allocator, null, installInterruptHandlerAdapter, null);
 }
 
 pub const HandlerInstaller = *const fn (*instance_map.EngineInstance, *InterruptState, ?*anyopaque) bool;
@@ -160,6 +169,7 @@ pub fn initForInstanceWithHooks(
     installer: HandlerInstaller,
     failure_hook: ?RegistrationFailureHook,
 ) bool {
+    last_init_oom = false;
     const generation = inst.generation;
     const backend_tag = backend.backendToC(inst.backendTag());
 
@@ -193,7 +203,10 @@ pub fn initForInstanceWithHooks(
     }
     registry_mutex.unlock();
 
-    const state = allocator.create(InterruptState) catch return false;
+    const state = allocator.create(InterruptState) catch {
+        last_init_oom = true;
+        return false;
+    };
     state.* = .{
         .interrupt_requested = 0,
         .deadline_ms = 0,
@@ -246,6 +259,7 @@ pub fn initForInstanceWithHooks(
         }
     }
     registry.put(instance_id, state) catch {
+        last_init_oom = true;
         registry_mutex.unlock();
         allocator.destroy(state);
         return false;
@@ -325,28 +339,6 @@ fn installInterruptHandler(inst: *instance_map.EngineInstance, state: *Interrupt
             },
             .escargot, .hermes, .jsvm, .v8 => {},
         },
-        .packed_alt => |a| {
-            // Dispatch by the instance backend so non-primary packs get interrupt/time-limit handlers too.
-            inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
-                if (a.tag == cand) {
-                    if (comptime !(backend.isPacked(cand) or cand == backend.active_backend)) return false;
-                    if (comptime backend.isQuickJsApiBackend(cand)) {
-                        const E = backend.Engine(cand);
-                        const Mod = backend.EngineModule(cand);
-                        const qjs_state: *Mod.QjsInterruptState = @ptrCast(state);
-                        const rt: E.Runtime = @ptrFromInt(a.runtime_addr);
-                        Mod.qjsInstallInterruptHandler(rt, qjs_state);
-                    } else if (!state.cooperative) {
-                        const jsc_mod = @import("../backend/jsc.zig");
-                        const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(state);
-                        const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
-                        const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(ctx));
-                        jsc_mod.jscInstallInterruptHandler(group, jsc_state);
-                    }
-                    break;
-                }
-            } else return false;
-        },
     }
 
     return true;
@@ -361,7 +353,7 @@ pub fn deinit(instance_id: i32) bool {
 
 /// Remove handler state while the caller owns the instance lifetime, either through a control-plane lease or teardown ownership.
 pub fn deinitForInstance(instance_id: i32, inst: *instance_map.EngineInstance) bool {
-    return deinitForInstanceWithWaitObserver(instance_id, inst, std.heap.c_allocator, null, null);
+    return deinitForInstanceWithWaitObserver(instance_id, inst, process_allocator.allocator, null, null);
 }
 
 const DeinitWaitObserver = *const fn (?*anyopaque) void;
@@ -416,25 +408,6 @@ pub fn deinitForInstanceWithWaitObserver(
                 },
                 .escargot, .hermes, .jsvm, .v8 => {},
             },
-            .packed_alt => |a| {
-                inline for (.{ .quickjs_ng, .quickjs, .jsc }) |cand| {
-                    if (a.tag == cand) {
-                        if (comptime !(backend.isPacked(cand) or cand == backend.active_backend)) break;
-                        if (comptime backend.isQuickJsApiBackend(cand)) {
-                            const E = backend.Engine(cand);
-                            const Mod = backend.EngineModule(cand);
-                            const rt: E.Runtime = @ptrFromInt(a.runtime_addr);
-                            Mod.qjsUninstallInterruptHandler(rt);
-                        } else if (!state.cooperative) {
-                            const jsc_mod = @import("../backend/jsc.zig");
-                            const ctx: jsc_mod.jsc.JSGlobalContextRef = @ptrFromInt(a.ctx_addr);
-                            const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(ctx));
-                            jsc_mod.jscUninstallInterruptHandler(group);
-                        }
-                        break;
-                    }
-                }
-            },
         }
     }
 
@@ -450,7 +423,7 @@ pub fn deinitForInstanceWithWaitObserver(
 }
 
 pub fn hermesTriggerTimeout(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     // Control-plane lease: refuse teardown_pending and keep destroyRuntime waiting so asyncTriggerTimeout cannot touch a freed Hermes runtime.
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
@@ -460,7 +433,7 @@ pub fn hermesTriggerTimeout(instance_id: i32) void {
 }
 
 pub fn hermesWatchTimeLimit(instance_id: i32, millis: u64) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     // Lease across watch/unwatch so clear_interrupt cannot race destroyRuntime freeing the Hermes runtime while the map entry still exists.
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
@@ -475,7 +448,7 @@ pub fn hermesWatchTimeLimit(instance_id: i32, millis: u64) void {
 }
 
 pub fn hermesDrainAsyncTimeout(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     // Same lease as watch/trigger: drain touches native Hermes timeout state that destroyRuntime frees.
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
@@ -494,7 +467,16 @@ pub fn supportsMidScriptUserInterruptForBackend(tag: backend.BackendType, jsc_po
 
 pub fn supportsMidScriptUserInterruptForState(state: *const InterruptState, jsc_polling_enabled: bool) bool {
     if (state.cooperative) return false;
-    const tag = backend.backendFromC(@backingInt(state.backend_tag)) orelse return false;
+    const tag: backend.BackendType = switch (state.backend_tag) {
+        .quickjs_ng => .quickjs_ng,
+        .quickjs => .quickjs,
+        .jsc => .jsc,
+        .escargot => .escargot,
+        .hermes => .hermes,
+        .jsvm => .jsvm,
+        .v8 => .v8,
+        _ => return false,
+    };
     return supportsMidScriptUserInterruptForBackend(tag, jsc_polling_enabled);
 }
 

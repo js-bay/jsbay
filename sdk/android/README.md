@@ -5,8 +5,8 @@
 For batched operations or zero-boxing host callbacks, use `engine.withTurn { scope -> ... }`, `engine.createKey(name)`, and `engine.bindLocal(name, LocalCallback { scope, thisValue, args -> ... })`. Inside `TurnScope`, `Long` local handles encode inline primitives (`TurnScope.UNDEFINED`, `NULL`, `FALSE`, `TRUE`, `boolean(...)`, `int32(...)`, `number(...)`, `asNumber(...)`) or frame-scoped values valid until `rewind(mark)` or scope exit. Use `mark()` and `rewind(mark)` to reclaim temporary handles inside loops, `importValue(value)` to bring a persistent `Value` into the scope, `retain(local)` to promote a local handle to an owned `Value`, and pre-interned `PropertyKey` handles (`AutoCloseable`) for repeated `getKey`, `setKey`, `hasKey`, and `deleteKey` property accesses. `TurnScope` also supports `global()`, `evaluate`, `newObject`, `newArray`, `string`, `json`, `error`, `arrayBuffer`, `type`, `booleanValue`, `numberValue`, `stringValue`, `jsonString`, `copyBuffer`, `get`/`set`/`has`/`delete` (by `String` or `PropertyKey`), `getIndex`/`setIndex`, `keys`, `instanceOf`, `call`, and `construct`.
 
 Do **not** create an `Engine` on the UI/main `Looper` in production: synchronous
-`evaluate` will ANR. Prefer `Engine.createOnBackground(id) { engine -> ... }`,
-which starts a `HandlerThread` named `jsbay-<id>` and runs `ready` on that owner
+`evaluate` will ANR. Prefer `Engine.createOnBackground { engine -> ... }`,
+which starts a `HandlerThread` named `jsbay-background` and runs `ready` on that owner
 thread. Quit the returned thread after `engine.close()` on the owner thread.
 
 Same-process native crashes still kill the host process; time/memory limits and
@@ -17,7 +17,7 @@ Observability: optional `LogHandler` / `EventHandler` on create (or
 `setEventHandler` later), plus owner-thread `getMemoryUsage()` and `runGc()` for
 reporting pipelines.
 
-`postScript` and `postFence` submit work to the core FIFO; they do not add an Android queue. Capture completion outcomes after their checkpoint, including script exceptions and cancellation. `beginShutdown(graceMillis)` and a sealing `postFence` provide graceful drain; `shutdownStatus()` reports the core phase. `cancel()` is scoped to the immutable generation captured when this `Engine` was created, so it cannot cancel a replacement using the same id. `setExecutionBudget` sets the per-entry bound; `setExecutionTimeLimit` and `setMemoryLimit` retain their existing instance-wide meanings.
+`postScript` and `postFence` submit work to the core FIFO; they do not add an Android queue. Capture completion outcomes after their checkpoint, including script exceptions and cancellation. `beginShutdown(graceMillis)` and a sealing `postFence` provide graceful drain; `shutdownStatus()` reports the core phase. `cancel()` is scoped to the engine handle captured when this `Engine` was created, so a stale handle cannot cancel a later engine. `setExecutionBudget` sets the per-entry bound; `setExecutionTimeLimit` and `setMemoryLimit` retain their existing instance-wide meanings.
 
 ## Minimum supported versions
 
@@ -41,25 +41,25 @@ For a USB-connected device, forward the returned loopback port before opening Ch
 
 ## Owner thread and multi-instance hosts
 
-Create one `Engine` per instance id on a **dedicated** Looper thread. Do not create engines on the process main/UI thread: automatic LoopDriver attach would schedule JavaScript there and share one thread across many instances.
+Create each `Engine` on its own **dedicated** Looper thread. Do not create engines on the process main/UI thread: automatic LoopDriver attach would schedule JavaScript there and share one thread across many instances.
 
-By default, `new Engine(id)` refuses automatic attach when `Looper.myLooper() == Looper.getMainLooper()` and throws `JsBayException(INVALID_ARGUMENT)`. Opt in only when you intentionally own that risk:
+By default, `new Engine()` refuses automatic attach when `Looper.myLooper() == Looper.getMainLooper()` and throws `JsBayException(INVALID_ARGUMENT)`. Opt in only when you intentionally own that risk:
 
 ```kotlin
-Engine(id, EngineOptions(allowMainLooperAttach = true))
+Engine(EngineOptions(allowMainLooperAttach = true))
 ```
 
 Prefer the factory that starts a dedicated owner thread:
 
 ```kotlin
-DedicatedEngineThread.start(instanceId).use { dedicated ->
+DedicatedEngineThread.start().use { dedicated ->
   dedicated.runOnOwner { engine ->
     engine.evaluate("1 + 2", "boot.js").use { println(it.number()) }
   }
 }
 ```
 
-`DedicatedEngineThread.post` / `runOnOwner` marshal work onto the owner thread. `close()` closes the engine on that thread and quits its Looper. Calling `close(timeoutMillis)` waits for shutdown completion and throws `DedicatedEngineThreadTimeoutException` when the deadline expires before shutdown completes; callers cannot assume the engine is destroyed or that its instance ID is safe for reuse until shutdown completes. Threads without a Looper still use `runLoop()` on the owner thread; never call `runLoop()` on the main/UI thread.
+`DedicatedEngineThread.post` / `runOnOwner` marshal work onto the owner thread. `close()` closes the engine on that thread and quits its Looper. Calling `close(timeoutMillis)` waits for shutdown completion and throws `DedicatedEngineThreadTimeoutException` when the deadline expires before shutdown completes; callers cannot assume the engine is destroyed or that its handle can no longer be observed until shutdown completes. Threads without a Looper still use `runLoop()` on the owner thread; never call `runLoop()` on the main/UI thread.
 
 JavaScript throws are `JsBayException` values. The original thrown `Value` is available through `getValue()` in Java and `value` in Kotlin. Use `describeAndClose()` when only display text is needed: it reads and closes the original value, preserves embedded NUL and Unicode, and returns `"JavaScript exception"` if coercion throws another JavaScript value. Owner-thread, borrowed, and stale-value errors still throw instead of becoming fallback text.
 

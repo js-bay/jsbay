@@ -92,7 +92,7 @@ fn waitForSessionCount(state: *inspector_state.InspectorState, expected: usize) 
 fn disconnect(session: *Session) void {
     session.reader.deinit(session.alloc);
     session.stream.close();
-    session.stream.handle = -1;
+    session.stream.invalidate();
 }
 
 fn reconnect(session: *Session, target_id: []const u8) !void {

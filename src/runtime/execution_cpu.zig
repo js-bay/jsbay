@@ -1,8 +1,9 @@
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const thread_cpu = @import("../platform/thread_cpu.zig");
 
 pub const Ledger = struct {
-    allocator: std.mem.Allocator = std.heap.c_allocator,
+    allocator: std.mem.Allocator = process_allocator.allocator,
     refs: std.atomic.Value(usize) = .init(1),
     total_ns: std.atomic.Value(u64) = .init(0),
     closing: std.atomic.Value(bool) = .init(false),
@@ -190,7 +191,7 @@ pub const Scope = struct {
             if (!previous.suspended() and now != 0) previous.last_ns = now;
         }
         frame.ledger.release();
-        std.heap.c_allocator.destroy(frame);
+        process_allocator.allocator.destroy(frame);
     }
 };
 
@@ -236,7 +237,7 @@ pub fn begin(ledger: *Ledger) Scope {
         }
         Scope.flush(current, now);
     }
-    const frame = std.heap.c_allocator.create(Frame) catch {
+    const frame = process_allocator.allocator.create(Frame) catch {
         invalidateActiveLedgers();
         ledger.measurable.store(false, .release);
         ledger.release();

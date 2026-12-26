@@ -27,9 +27,10 @@
 //! `setRejectionTracker` registers a per-instance host callback. QuickJS uses `JS_SetHostPromiseRejectionTracker`; Escargot uses `VMInstanceRef::registerPromiseRejectCallback`. Both report an unhandled rejection only after the current microtask drain. A synchronous `.catch` therefore does not notify; a later `.catch` notifies with `handled=true`. JSC has no equivalent public hook (returns false). Hermes uses HermesInternal.enablePromiseRejectionTracker plus a host flush after microtask drain (Escargot-style).
 
 const std = @import("std");
+const sync = @import("zev");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("engine_thread.zig");
+const engine_thread = @import("owner_admission.zig");
 const instance_map = @import("instance_map.zig");
 const reference = @import("../value/reference.zig");
 
@@ -87,7 +88,7 @@ pub const Deferred = struct {
         defer ActiveEngine.freeValue(ctx, fn_val);
 
         // A previous eval may have left a QuickJS exception pending when the caller did not inspect the exception object. Drop it so resolve / reject still run. This does not make later evals fail; it clears the slot the same way a caught exception would.
-        if (comptime backend.isQuickJsApiBackend(backend.active_backend)) clearStaleQuickJsException(ctx);
+        if (comptime backend.active_traits.uses_quickjs_c_api) clearStaleQuickJsException(ctx);
 
         var args = [_]Local{value};
         const undef = ActiveEngine.newUndefinedVal(ctx);
@@ -118,7 +119,7 @@ pub const Deferred = struct {
         // Drain microtask queue so .then / .catch callbacks run synchronously.
         ActiveEngine.processPendingJobs(ctx);
 
-        if (backend.isJscApiBackend(backend.active_backend) and call_ok) {
+        if (backend.active_traits.uses_jsc_c_api and call_ok) {
             noteJscSettlement(ctx, self.instance_id, self.promise, slot == &self.resolve_fn, value);
         }
         // Release the resolving callbacks but keep `promise_keep` alive — the caller may still be holding `self.promise` (e.g. it was already returned to JS, but the Deferred remains on their stack until deinit).
@@ -136,7 +137,7 @@ pub const Deferred = struct {
 
     /// Release the promise Local and any still-held resolving callbacks. Safe to call multiple times, and safe if the promise was already settled.
     pub fn deinit(self: *Deferred) void {
-        if (backend.isJscApiBackend(backend.active_backend)) {
+        if (backend.active_traits.uses_jsc_c_api) {
             if (ctxFor(self.instance_id)) |ctx| forgetJscPromise(ctx, self.promise);
         }
         if (comptime backend.active_backend == .hermes) {
@@ -267,8 +268,116 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
             const ctx = ctxFor(instance_id) orelse return .unsupported;
             return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
         },
-        .jsc, .escargot, .hermes, .jsvm, .v8 => return .unsupported,
+        .escargot => {
+            const ctx = ctxFor(instance_id) orelse return .unsupported;
+            const c = @import("../backend/escargot/c_api.zig");
+            if (observer) |func| {
+                {
+                    escargot_observer_mu.lock();
+                    defer escargot_observer_mu.unlock();
+                    escargotRemoveObserverLocked(instance_id);
+                    if (escargot_observer_count == max_escargot_observers) return .out_of_memory;
+                    escargot_observers[escargot_observer_count] = .{ .instance_id = instance_id, .observer = func, .userdata = userdata };
+                    escargot_observer_count += 1;
+                }
+                if (!c.escargot_set_error_observer(ctx, instance_id, &escargotObserverTrampoline, null)) {
+                    escargotRemoveObserver(instance_id);
+                    return .out_of_memory;
+                }
+            } else {
+                _ = c.escargot_set_error_observer(ctx, instance_id, null, null);
+                escargotRemoveObserver(instance_id);
+            }
+            return .applied;
+        },
+        .hermes => {
+            const ctx = ctxFor(instance_id) orelse return .unsupported;
+            const c = @import("../backend/hermes/c_api.zig");
+            if (observer) |func| {
+                {
+                    hermes_observer_mu.lock();
+                    defer hermes_observer_mu.unlock();
+                    hermesRemoveObserverLocked(instance_id);
+                    if (hermes_observer_count == max_hermes_observers) return .out_of_memory;
+                    hermes_observers[hermes_observer_count] = .{ .instance_id = instance_id, .observer = func, .userdata = userdata };
+                    hermes_observer_count += 1;
+                }
+                if (!c.hermes_set_error_observer(ctx, instance_id, &hermesObserverTrampoline, null)) {
+                    hermesRemoveObserver(instance_id);
+                    return .out_of_memory;
+                }
+            } else {
+                _ = c.hermes_set_error_observer(ctx, instance_id, null, null);
+                hermesRemoveObserver(instance_id);
+            }
+            return .applied;
+        },
+        .jsc, .jsvm, .v8 => return .unsupported,
     }
+}
+
+// Escargot typed observers are kept per instance; the bridge calls back with borrowed Escargot values and the instance id.
+const EscargotObserverEntry = struct { instance_id: i32, observer: ErrorObserver, userdata: ?*anyopaque };
+const max_escargot_observers = 256;
+var escargot_observer_mu: sync.Mutex = .{};
+var escargot_observers: [max_escargot_observers]EscargotObserverEntry = undefined;
+var escargot_observer_count: usize = 0;
+
+fn escargotObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.ActiveEngine.Value, value_val: backend.ActiveEngine.Value, _: ?*anyopaque) callconv(.c) void {
+    const entry: EscargotObserverEntry = blk: {
+        escargot_observer_mu.lock();
+        defer escargot_observer_mu.unlock();
+        var found: ?EscargotObserverEntry = null;
+        for (escargot_observers[0..escargot_observer_count]) |item| {
+            if (item.instance_id == instance_id) found = item;
+        }
+        break :blk found orelse return;
+    };
+    const api_value = @import("../abi/api_value.zig");
+    const types = @import("../types.zig");
+    const promise_handle: u64 = if (kind == 0 or promise_val == null) 0 else api_value.putBorrowed(instance_id, promise_val) orelse return;
+    defer if (promise_handle != 0) api_value.revokeBorrowed(promise_handle);
+    // A null Escargot handle is the undefined sentinel.
+    const value_handle = api_value.putBorrowed(instance_id, value_val orelse backend.ActiveEngine.undefinedValue()) orelse return;
+    defer api_value.revokeBorrowed(value_handle);
+    var event = types.ErrorEvent{
+        .struct_size = @sizeOf(types.ErrorEvent),
+        .kind = @fromBackingInt(@intCast(kind)),
+        .engine = @import("../abi/engine_handle.zig").handleForInstance(instance_id),
+        .promise = promise_handle,
+        .value = value_handle,
+    };
+    entry.observer(&event, entry.userdata);
+}
+
+pub fn dropEscargotErrorObserver(instance_id: i32) void {
+    if (comptime backend.active_backend != .escargot) return;
+    escargotRemoveObserver(instance_id);
+}
+
+fn escargotRemoveObserverLocked(instance_id: i32) void {
+    var i: usize = 0;
+    while (i < escargot_observer_count) {
+        if (escargot_observers[i].instance_id == instance_id) {
+            escargot_observer_count -= 1;
+            escargot_observers[i] = escargot_observers[escargot_observer_count];
+        } else i += 1;
+    }
+}
+
+fn escargotRemoveObserver(instance_id: i32) void {
+    escargot_observer_mu.lock();
+    defer escargot_observer_mu.unlock();
+    escargotRemoveObserverLocked(instance_id);
+}
+
+pub fn escargotHasErrorObserver(instance_id: i32) bool {
+    escargot_observer_mu.lock();
+    defer escargot_observer_mu.unlock();
+    for (escargot_observers[0..escargot_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) return true;
+    }
+    return false;
 }
 
 // ----------------------------------------------------------------------
@@ -470,7 +579,7 @@ fn jscPromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
 }
 
 fn noteJscSettlement(ctx: ActiveEngine.Context, instance_id: i32, promise: Local, fulfilled: bool, value: Local) void {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.uses_jsc_c_api) return;
     const eh = @import("../backend/jsc/error_handling.zig");
     eh.jscPromiseNote(
         @ptrCast(ctx),
@@ -482,7 +591,7 @@ fn noteJscSettlement(ctx: ActiveEngine.Context, instance_id: i32, promise: Local
 }
 
 fn forgetJscPromise(ctx: ActiveEngine.Context, promise: Local) void {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.uses_jsc_c_api) return;
     const eh = @import("../backend/jsc/error_handling.zig");
     eh.jscPromiseForget(@ptrCast(ctx), @ptrCast(promise));
 }
@@ -648,4 +757,68 @@ fn v8PromiseResult(ctx: ActiveEngine.Context, value: Local) ?Local {
     const st = c.v8_promise_state(ctx, value);
     if (st != 1 and st != 2) return null;
     return c.v8_promise_result(ctx, value);
+}
+
+// Hermes typed observers are kept per instance; the bridge calls back with borrowed Hermes values and the instance id.
+const HermesObserverEntry = struct { instance_id: i32, observer: ErrorObserver, userdata: ?*anyopaque };
+const max_hermes_observers = 256;
+var hermes_observer_mu: sync.Mutex = .{};
+var hermes_observers: [max_hermes_observers]HermesObserverEntry = undefined;
+var hermes_observer_count: usize = 0;
+
+fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.ActiveEngine.Value, value_val: backend.ActiveEngine.Value, _: ?*anyopaque) callconv(.c) void {
+    const entry: HermesObserverEntry = blk: {
+        hermes_observer_mu.lock();
+        defer hermes_observer_mu.unlock();
+        var found: ?HermesObserverEntry = null;
+        for (hermes_observers[0..hermes_observer_count]) |item| {
+            if (item.instance_id == instance_id) found = item;
+        }
+        break :blk found orelse return;
+    };
+    const api_value = @import("../abi/api_value.zig");
+    const types = @import("../types.zig");
+    const promise_handle: u64 = if (kind == 0 or promise_val == null) 0 else api_value.putBorrowed(instance_id, promise_val) orelse return;
+    defer if (promise_handle != 0) api_value.revokeBorrowed(promise_handle);
+    const value_handle = api_value.putBorrowed(instance_id, value_val) orelse return;
+    defer api_value.revokeBorrowed(value_handle);
+    var event = types.ErrorEvent{
+        .struct_size = @sizeOf(types.ErrorEvent),
+        .kind = @fromBackingInt(@intCast(kind)),
+        .engine = @import("../abi/engine_handle.zig").handleForInstance(instance_id),
+        .promise = promise_handle,
+        .value = value_handle,
+    };
+    entry.observer(&event, entry.userdata);
+}
+
+/// Drop a destroyed Hermes instance's typed observer entry so the fixed table does not fill with entries of dead instances.
+pub fn dropHermesErrorObserver(instance_id: i32) void {
+    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    hermesRemoveObserver(instance_id);
+}
+
+fn hermesRemoveObserverLocked(instance_id: i32) void {
+    var i: usize = 0;
+    while (i < hermes_observer_count) {
+        if (hermes_observers[i].instance_id == instance_id) {
+            hermes_observer_count -= 1;
+            hermes_observers[i] = hermes_observers[hermes_observer_count];
+        } else i += 1;
+    }
+}
+
+fn hermesRemoveObserver(instance_id: i32) void {
+    hermes_observer_mu.lock();
+    defer hermes_observer_mu.unlock();
+    hermesRemoveObserverLocked(instance_id);
+}
+
+pub fn hermesHasErrorObserver(instance_id: i32) bool {
+    hermes_observer_mu.lock();
+    defer hermes_observer_mu.unlock();
+    for (hermes_observers[0..hermes_observer_count]) |entry| {
+        if (entry.instance_id == instance_id) return true;
+    }
+    return false;
 }

@@ -56,14 +56,14 @@ public final class DedicatedEngineThread: @unchecked Sendable {
   private init(worker: DedicatedEngineThreadWorker) { self.worker = worker }
 
   /// Creates and starts an engine on a private dedicated thread.
-  public convenience init(id: Int32, limits: ResourceLimits? = nil) throws {
-    self.init(worker: try DedicatedEngineThreadWorker.start(id: id, limits: limits))
+  public convenience init(limits: ResourceLimits? = nil) throws {
+    self.init(worker: try DedicatedEngineThreadWorker.start(limits: limits))
   }
 
   /// Starts an engine on a private dedicated thread.
-  public static func start(id: Int32, limits: ResourceLimits? = nil) throws -> DedicatedEngineThread
+  public static func start(limits: ResourceLimits? = nil) throws -> DedicatedEngineThread
   {
-    try DedicatedEngineThread(id: id, limits: limits)
+    try DedicatedEngineThread(limits: limits)
   }
 
   /// Returns the current lifecycle state of the dedicated engine thread.
@@ -176,7 +176,6 @@ private final class DedicatedEngineThreadWorker: @unchecked Sendable {
 
   private typealias Job = (Engine?) -> Void
 
-  private let id: Int32
   private let limits: ResourceLimits?
   private let lock = NSLock()
   private let started = DispatchSemaphore(value: 0)
@@ -194,17 +193,16 @@ private final class DedicatedEngineThreadWorker: @unchecked Sendable {
   private var shutdownCompleted = false
   private var thread: Thread!
 
-  private init(id: Int32, limits: ResourceLimits?) {
-    self.id = id
+  private init(limits: ResourceLimits?) {
     self.limits = limits
     shutdown.enter()
   }
 
   /// Starts the owner thread, creates its Engine there, and returns after initialization succeeds or fails.
-  static func start(id: Int32, limits: ResourceLimits?) throws -> DedicatedEngineThreadWorker {
-    let owner = DedicatedEngineThreadWorker(id: id, limits: limits)
+  static func start(limits: ResourceLimits?) throws -> DedicatedEngineThreadWorker {
+    let owner = DedicatedEngineThreadWorker(limits: limits)
     owner.thread = Thread { [weak owner] in owner?.runOwnerLoop() }
-    owner.thread.name = "jsbay-owner-\(id)"
+    owner.thread.name = "jsbay-owner"
     owner.thread.start()
     owner.started.wait()
     if let error = owner.startupError { throw error }
@@ -449,7 +447,7 @@ private final class DedicatedEngineThreadWorker: @unchecked Sendable {
 
   private func runOwnerLoop() {
     do {
-      engine = try Engine(id: id, limits: limits)
+      engine = try Engine(limits: limits)
     } catch {
       lock.lock()
       startupError = error

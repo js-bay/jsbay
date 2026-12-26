@@ -104,8 +104,8 @@ test "containment limits bound script dispatch and reclaim queue bytes" {
 test "containment limits survive interval callback destruction and instance id reuse" {
     const types = @import("../types.zig");
     const Host = struct {
-        fn log(id: i32, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
-            engine.destroy(id);
+        fn log(id: u64, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+            engine.destroy(helpers.internalId(id));
         }
     };
     const id = helpers.nextInstanceId();
@@ -124,8 +124,8 @@ test "containment limits keep direct timer drains alive through callback destruc
     const timers = @import("../runtime/timers.zig");
     const instances = @import("../runtime/instance_map.zig");
     const Host = struct {
-        fn log(id: i32, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
-            engine.destroy(id);
+        fn log(id: u64, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+            engine.destroy(helpers.internalId(id));
         }
     };
     for ([_]bool{ false, true }) |single| {
@@ -146,8 +146,8 @@ test "containment limits keep direct timer drains alive through callback destruc
 test "containment limits keep direct TSFN drain alive through callback destruction" {
     const types = @import("../types.zig");
     const Host = struct {
-        fn log(id: i32, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
-            engine.destroy(id);
+        fn log(id: u64, _: types.LogLevel, _: [*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+            engine.destroy(helpers.internalId(id));
         }
     };
     const id = helpers.nextInstanceId();

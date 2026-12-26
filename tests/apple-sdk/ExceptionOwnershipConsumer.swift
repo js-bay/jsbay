@@ -21,7 +21,7 @@ private final class DeallocationCount: @unchecked Sendable {
 @main
 struct ExceptionOwnershipConsumer {
   static func main() throws {
-    let engine = try Engine(id: 82_001, allowMainRunLoopAttach: true)
+    let engine = try Engine(allowMainRunLoopAttach: true)
     defer { try? engine.close() }
 
     let deallocationCount = DeallocationCount()

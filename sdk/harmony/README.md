@@ -4,7 +4,7 @@ Create each `Engine` on one ArkTS Worker and call all its `Engine` and `Value` m
 
 When consuming the packaged bytecode HAR, set `app.products[].runtimeOS` to `HarmonyOS` and enable `app.buildModeSet[].buildOption.strictMode.useNormalizedOHMUrl` in the consumer app's `build-profile.json5`. Hvigor requires normalized OHM URLs for projects that depend on a bytecode HAR; see [Huawei's HAR build guidance](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-hvigor-build-har/). The fixture at `tests/harmony-sdk/fixture/build-profile.json5` shows the required settings.
 
-Close owned values explicitly. Callback values are borrowed and remain valid only for the callback; call `retain()` inside the callback before it returns to keep a value afterward. Create engines with `Engine.create(instanceId)`; the `Engine` and `Value` constructors are private. Internally, the native N-API bridge runs `Engine`, `Value`, and callback operations inside `jsbay_engine_with_turn` and `jsbay_engine_bind_local` scopes without exposing a separate ArkTS `TurnScope` class.
+Close owned values explicitly. Callback values are borrowed and remain valid only for the callback; call `retain()` inside the callback before it returns to keep a value afterward. Create engines with `Engine.create()` (optionally passing `ResourceLimits`); the `Engine` and `Value` constructors are private. For batched local operations and zero-boxing host callbacks, use `engine.withTurn(scope => ...)`, `engine.createKey(name)`, `engine.releaseKey(key)`, and `engine.bindLocal(name, callback)` with the `TurnScope` interface.
 
 ## Install from OHPM
 
@@ -41,7 +41,7 @@ import { Engine } from '@jsbay/quickjs';
 const port: ThreadWorkerGlobalScope = worker.workerPort;
 port.onmessage = (message: MessageEvents): void => {
   if (message.data !== 'start') return;
-  const engine = Engine.create(1);
+  const engine = Engine.create();
   try {
     const result = engine.evaluate('40 + 2', 'example.js');
     try {
@@ -72,7 +72,7 @@ For a complete application fixture, see `tests/harmony-sdk/prepare-ohpm-consumer
 
 ## Owner Worker and multi-instance hosts
 
-Pin each instance id to one dedicated ArkTS Worker for its whole lifetime. The native bridge records the creating thread id and raises `JsBayStatus.WrongThread` if Engine or Value APIs run elsewhere. Do not send `Engine`, `Value`, or their N-API wrappers to another Worker, and do not create many engines on the UI/main thread of a Worker that also renders.
+Pin each `Engine` to one dedicated ArkTS Worker for its whole lifetime. The native bridge records the creating thread id and raises `JsBayStatus.WrongThread` if Engine or Value APIs run elsewhere. Do not send `Engine`, `Value`, or their N-API wrappers to another Worker, and do not create many engines on the UI/main thread of a Worker that also renders.
 
 ## CDP debugging
 
@@ -84,7 +84,7 @@ Prepare a device test app with `node tests/harmony-sdk/prepare-inspector-hap.cjs
 
 For host-side protocol checks, build the N-API consumer with `tests/harmony-sdk/run_native_consumer.sh`, then run `JSBAY_HARMONY_NODE=<addon> node tests/harmony-sdk/inspector_consumer.cjs`. This exercises the same native bridge and core from a Worker; device verification also requires the Harmony SDK and its debugging transport.
 
-The C ABI `jsbay_engine_request_interrupt(instanceId)` may run on an independent native thread. The ArkTS `requestInterrupt()` instance method still needs a wrapper available in the current Worker; it cannot interrupt a synchronous evaluation that is blocking that same Worker.
+The C ABI `jsbay_engine_request_interrupt(engine)` may run on an independent native thread. The ArkTS `requestInterrupt()` instance method still needs a wrapper available in the current Worker; it cannot interrupt a synchronous evaluation that is blocking that same Worker.
 
 `Value.string()` decodes the engine's UTF-8 bytes with ArkTS `util.TextDecoder` and preserves embedded NUL and Unicode. JavaScript throws remain `JsException` with their original `value`. Use `details()` to copy message, stack text, and available source location without closing the value. `detailsAndClose()` returns the snapshot and consumes the value; `describeDetailedAndClose()` returns both message and stack, adding the message before the stack unless its first line already contains the message. It returns the message when the stack is empty and the stack when the message is empty. The snapshot is plain data and remains usable after the value is closed. Location fields use `fileName`/`sourceURL`, `lineNumber`/`line`, and `columnNumber`/`column`; locations are not guessed by parsing stack text. A JavaScript getter that throws while reading metadata leaves that field empty. `describeAndClose()` remains the short display-text operation. Owner-thread, borrowed, and stale-value failures remain visible. `JsBayStatusError.status` and `.code` identify C ABI failures; its constructor accepts `(status, code?)`, and `JsException` accepts an owned `Value`.
 
@@ -94,9 +94,9 @@ The C ABI `jsbay_engine_request_interrupt(instanceId)` may run on an independent
 
 `postScript(source, filename, callback?)` copies a script into the core owner-thread FIFO. `postFence(callback, sealShutdown?)` completes after preceding submissions and their immediate microtask checkpoints; it does not wait for future timers or another host transport. Accepted submissions report completed, exception, or cancelled exactly once while the environment remains alive. A rejected submission returns `false` without calling its callback; the host must propagate that rejection when reporting delivery or shutdown success. Synchronous `evaluate` remains available.
 
-Start graceful shutdown with `Engine.beginShutdown(instanceId, generation, milliseconds)`. The first positive grace period establishes a monotonic deadline that repeated calls cannot extend. Stop external producers, let in-transit host messages reach the owner, then post a sealing fence through the same transport. Successful fence admission seals new submissions and fresh synchronous VM entries while accepted work finishes. `Engine.shutdownStatus` reports open, closing, sealed, drained, or cancelled. Drained confirms this queue's progress; the platform adapter must still terminate its Worker and confirm exit. Keep an independent host timer for a blocked Worker or a producer that never resolves.
+Start graceful shutdown with `Engine.beginShutdown(engine, milliseconds)`. The first positive grace period establishes a monotonic deadline that repeated calls cannot extend. Stop external producers, let in-transit host messages reach the owner, then post a sealing fence through the same transport. Successful fence admission seals new submissions and fresh synchronous VM entries while accepted work finishes. `Engine.shutdownStatus` reports open, closing, sealed, drained, or cancelled. Drained confirms this queue's progress; the platform adapter must still terminate its Worker and confirm exit. Keep an independent host timer for a blocked Worker or a producer that never resolves.
 
-Use `Engine.cancel(instanceId, generation)` for a shutdown request sent from a different Worker. Obtain `generation` from `Engine.snapshot(instanceId)` before handing the token to another Worker. The request is persistent for that engine generation: `clearInterrupt()` cannot resume it, and an old generation token cannot cancel an instance that reused the same id. Cancel is a shutdown operation, not a pause or a recovery mechanism.
+Use `Engine.cancel(engine)` for a shutdown request sent from a different Worker. Send the engine handle (`engine.id`) to the other Worker. The request is persistent for that engine: `clearInterrupt()` cannot resume it, and because handles are never reused, a cancel cannot reach a later engine. Cancel is a shutdown operation, not a pause or a recovery mechanism.
 
 `setExecutionBudget(milliseconds)` sets a deadline for each outer VM entry. `0n` disables it. The budget covers evaluation, timer callbacks, Promise draining, executable Value operations such as `call`, getters, and `toJson`, and synchronous bridge waits through the earlier of the active budget and a manual execution limit. Nested JavaScript entries retain the outer deadline. It cannot preempt arbitrary native code that has not returned to an engine interrupt or synchronous-wait boundary.
 

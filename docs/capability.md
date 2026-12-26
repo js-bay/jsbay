@@ -1,6 +1,6 @@
 # Backend capability notes (Escargot / Hermes / JSVM / V8)
 
-Select these non-default or target-specific backends with `-Dbackend=escargot`, `-Dbackend=hermes`, `-Dbackend=jsvm`, or `-Dbackend=v8`. Build one at a time via `-Dbackend=…` (not `-Dbackends=` multi-pack). For `quickjs`, `quickjs_ng`, and `jsc` overview, see [embedding](embedding.md). Escargot and Hermes are experimental spikes with known limits listed in [production gaps](production-gaps.md); `jsvm` targets OpenHarmony NDK API 12+ (`-Dohos-sysroot=…`), and `v8` links a local V8 C++ prefix (`-Dv8-install=…`).
+Select these non-default or target-specific backends with `-Dbackend=escargot`, `-Dbackend=hermes`, `-Dbackend=jsvm`, or `-Dbackend=v8`. Select one backend per build via `-Dbackend=…`. For `quickjs`, `quickjs_ng`, and `jsc` overview, see [embedding](embedding.md). Escargot and Hermes are experimental spikes with known limits listed in [production gaps](production-gaps.md); `jsvm` targets OpenHarmony NDK API 12+ (`-Dohos-sysroot=…`), and `v8` links a local V8 C++ prefix (`-Dv8-install=…`).
 
 QuickJS-family engines and Escargot use native source locations for stepping. Step out pauses at the first shallower caller location, which can be on the call line before an assignment completes; V8 may instead advance to the next statement. Before/after locations can share coordinates, so inspect variable values and callee effects to distinguish them. Recursive callers remain observable one at a time.
 
@@ -12,7 +12,7 @@ Scope: eval, value/object, Promise (+ host rejection tracker), buffers, timers, 
 |------|--------|-------|
 | eval / script | **yes** | `initializeScript` + `Evaluator::execute` |
 | value / object / atoms | **yes** | primitives, objects, arrays, construct, keys, delete, instanceof |
-| object_ops suite | **yes** | imported; destroy-during-trap green (`jsbay_engine_bind` spikeInstall trampoline) |
+| object_ops suite | **yes** | imported; destroy-during-trap green (`jsbay_engine_bind_local` spikeInstall trampoline) |
 | strictEquals (`===`) | **yes** | `ValueRef::equalsTo` |
 | arrayGet / arraySet / arrayClear | **yes** | holes → `undefined` |
 | defineDataProperty | **yes** | writable true/false |
@@ -30,8 +30,8 @@ Scope: eval, value/object, Promise (+ host rejection tracker), buffers, timers, 
 | bytecode / .hbc blob | **no** | no Public bytecode blob API |
 | disk bytecode cache | **no** | |
 | native_handle | **partial** | ExtraData opaque + call + finalize (teardown-forced; no GC finalizer — UAF with pending_finals); MethodBox this-binding; no QJS class_id / CallbackStore suite |
-| engine_thread / thick C ABI | **partial** | full suite; hostInstall **same-thread only**; `skipEscargotEtHost` kept (Context thread-affine); DestroyDefer×2 permanent (bdwgc ABRT); mid-script interrupt **permanent** (no EscargotPublic hook) |
-| heap limit / interrupt | **partial** | `runGc` → `Memory::gc`; soft `getMemoryUsage` via `Memory::heapSize`/`totalSize`; no mid-script interrupt; `requestInterrupt` always returns false; `setMemoryLimit`→false; no create-time heap cap |
+| owner-thread / C ABI | **partial** | full suite; hostInstall **same-thread only**; `skipEscargotEtHost` kept (Context thread-affine); DestroyDefer×2 permanent (bdwgc ABRT); mid-script interrupt **permanent** (no EscargotPublic hook) |
+| heap limit / interrupt | **partial** | `runGc` → `Memory::gc`; soft `getMemoryUsage` via `Memory::heapSize`/`totalSize`; no mid-script interrupt; `requestInterrupt` returns `true` only while a typed error observer is registered (latching to stop pending job drains and async error delivery) and `false` otherwise; `setMemoryLimit`→`JSBAY_UNSUPPORTED`; no create-time heap cap |
 | inspector / CDP / debugger | **yes** | Shared transport and native execution hooks; line breakpoints, stepping, source retrieval, and top-frame evaluation |
 | rejection tracker | **yes** | `registerPromiseRejectCallback`; report after microtask drain |
 | buffer copy / transferable | **partial** | native transfer green; C `copyBuffer` imported; DataView OOB-after-resize → INVALID (aligned with QJS) |
@@ -63,7 +63,7 @@ Scope: eval, value/object, Promise, buffers, timers, host_object, `.hbc` bytecod
 | host `throwError` | **yes** | `hermes_throw` + HostFunction `throw jsi::JSError` via `libhermes_bridge.so` (shared libstdc++/libgcc_s with hermesvm; avoids Zig libunwind ABRT) |
 | native_handle | **partial** | NativeState opaque + call + finalize (NativeState dtor + pending_finals claim); MethodBox this-binding (hermes_dup on setMethod); no QJS class_id suite |
 | engine_thread / thick C ABI | **partial** | full suite; hostInstall + destroy-defer + nested + filename + after-stop + stop-interrupt green; bind_sync 5/5 |
-| heap limit / interrupt | **partial** | soft `getMemoryUsage` via `getHeapInfo`; create-time `MaxHeapSize` via Zig `EngineConfig.max_heap_size`, `-Dhermes-max-heap`, or `jsbay_engine_create_with_options`; `setMemoryLimit` returns false; `requestInterrupt` returns false; stop/destroy can interrupt a running script via `asyncTriggerTimeout` and then soft-rearm or drain |
+| heap limit / interrupt | **partial** | soft `getMemoryUsage` via `getHeapInfo`; create-time `MaxHeapSize` via Zig `EngineConfig.max_heap_size`, `-Dhermes-max-heap`, or `jsbay_engine_create`; `setMemoryLimit` returns false; `requestInterrupt` returns `true` only on non-cooperative instances while a typed error observer is registered (latching to stop pending job drains and async error delivery) and `false` otherwise; stop/destroy can interrupt a running script via `asyncTriggerTimeout` and then soft-rearm or drain |
 | inspector / CDP / debugger | **yes** | Shared transport with native CDPAgent; engine-owned Runtime and Debugger object handles |
 | rejection tracker | **yes** | `HermesInternal.enablePromiseRejectionTracker` queues candidate IDs and flushes after each microtask drain; synchronous and same-drain catches cancel candidates; ordinary timers retain their scheduled deadlines; module-shim top-level throw via `hermes_report_unhandled_rejection` |
 | buffer copy / transferable | **partial** | transfer polyfill green; C `copyBuffer` imported; exotic-getter green (pristine `%TypedArray%` brand+getters); Hermes `.resize` windows still Skip |
@@ -93,7 +93,7 @@ Scope: eval, value/object/symbol/date/bigint/map/set, Promise (+ rejection track
 |------|--------|-------|
 | eval / value / object_ops | **yes** | `v8::Script` + typed `v8_eval_value` |
 | ES modules / bytecode cache | **yes** | `v8::Module` (`ModuleLoader`) and `ScriptCompiler::CachedData` (`explicit_bytecode` + `persistent_bytecode_cache`) |
-| heap limit / interrupt | **partial** | `getHeapStatistics` + create-time `max_heap_size` (`EngineConfig` / `jsbay_engine_create_with_options`); `setMemoryLimit` returns false; `requestInterrupt` + watchdog use `Isolate::TerminateExecution` |
+| heap limit / interrupt | **partial** | `getHeapStatistics` + create-time `max_heap_size` (`EngineConfig` / `jsbay_engine_create`); `setMemoryLimit` returns false; `requestInterrupt` + watchdog use `Isolate::TerminateExecution` |
 | inspector / CDP / debugger | **yes** | Native `v8_inspector::V8Inspector` session; breakpoints, `Debugger.pause` interrupt, frame evaluation, profiling, and heap snapshots |
 | build flags | **prefix** | `-Dv8-install=<prefix>` (or `JSBAY_V8_INSTALL`, default `/opt/homebrew/opt/v8`), plus `-Dv8-compress-pointers`, `-Dv8-cppgc-microtask-queue`, and `-Dv8-icu-data` / `JSBAY_V8_ICU_DATA_PATH` |
 
@@ -157,7 +157,7 @@ zig build test-engine -Dbackend=hermes \
   -Dlibstdcxx="$JSBAY_LIBSTDCXX" \
   -Dicu-lib-dir="$JSBAY_ICU_LIB_DIR" \
   -Dhermes-max-heap=67108864   # optional create-time MaxHeapSize (bytes); 0=default 3GiB
-# Or per-instance: engine.create(id, .{ .max_heap_size = 64 * 1024 * 1024 })
+# Or per engine: set options.max_heap_size = 64 * 1024 * 1024 in the jsbay_engine_options_t passed to jsbay_engine_create.
 # setMemoryLimit(...) still returns false on Hermes.
 
 # The default backend is QuickJS
@@ -182,8 +182,8 @@ Supported threading configuration: `ENABLE_THREADING`, `ENABLE_TLS_ACCESS_BY_PTH
 ## Remaining skips (engine / API limits)
 
 - **Escargot mid-script interrupt — permanent**: no hook in `EscargotPublic.h` (this pin)
-- **`setMemoryLimit` — permanent false** both backends; Hermes **create-time** max heap via Zig `EngineConfig.max_heap_size` or `-Dhermes-max-heap=N` (bytes; 0=default 3GiB). **`jsbay_engine_create_with_options`** exposes create-time `max_heap_size` (Hermes); plain `create` leaves 0. `set_memory_limit` still false on spike.
-- **User `requestInterrupt`**: spike returns **false** (`supportsMidScriptUserInterrupt()==false`); Hermes mid-script remains stop/destroy only. `runtime_control_tests` not imported on spike.
+- **`setMemoryLimit` — permanent `JSBAY_UNSUPPORTED`** on both backends; Hermes **create-time** max heap via Zig `EngineConfig.max_heap_size` or `-Dhermes-max-heap=N` (bytes; 0=default 3GiB). **`jsbay_engine_create`** exposes create-time `max_heap_size` (Hermes) through `jsbay_engine_options_t`; `NULL` options leave 0. `jsbay_engine_set_memory_limit` still returns `JSBAY_UNSUPPORTED` on spike.
+- **User `requestInterrupt`**: `supportsMidScriptUserInterrupt()==false` (no mid-script abort; `JSBAY_CAP_INTERRUPT_DEADLINE` is unset), so Hermes mid-script interruption remains stop/destroy only. `requestInterrupt` returns `true` only while a typed error observer is registered (and on Hermes when non-cooperative) to stop pending job drains and async error delivery, and `false` otherwise.
 - **`getMemoryUsage` soft stats** (Escargot `Memory::heapSize`/`totalSize`; Hermes `instrumentation().getHeapInfo`)
 - Hermes stop/destroy: soft `watchTimeLimit` + `softRearmHermesStopAfterHost` + idle drain
 - Escargot ET+host: **same-thread only**; `skipEscargotEtHost` — diminishing returns vs per-ET Context
@@ -195,11 +195,11 @@ Supported threading configuration: `ENABLE_THREADING`, `ENABLE_TLS_ACCESS_BY_PTH
 
 **Near QuickJS experience (usable spike main paths)**
 - eval / value / object_ops / Promise / text CJS / host throw / native_handle (method + finalize)
-- Hermes: engine_thread contracts including destroy-defer, soft interrupt, bind_sync, exotic TypedArray copy
+- Hermes: owner-thread C ABI contracts including destroy-defer, soft interrupt, bind_sync, exotic TypedArray copy
 - Escargot: THREADING smoke, same-thread host, ESM ModuleLoader, basic buffers
 - Both: `runGc` + soft `getMemoryUsage` (observation-only; not QuickJS malloc layout)
-- Hermes: create-time heap cap via `EngineConfig.max_heap_size` / `-Dhermes-max-heap` / `jsbay_engine_create_with_options` using `jsbay_engine_create_options_t.max_heap_size` (not runtime `setMemoryLimit`)
-- Spike: `requestInterrupt` returns `false` (no mid-script claim)
+- Hermes: create-time heap cap via `EngineConfig.max_heap_size` / `-Dhermes-max-heap` / `jsbay_engine_create` using `jsbay_engine_options_t.max_heap_size` (not runtime `setMemoryLimit`)
+- Spike: no mid-script user interrupt (`JSBAY_CAP_INTERRUPT_DEADLINE` unset; `requestInterrupt` only latches when a typed error observer is registered, otherwise returns `false`)
 
 **Hard gaps (accept or switch engines before a production tag)**
 - Escargot: no mid-script interrupt; ET×host cannot cross threads (needs per-thread VM)

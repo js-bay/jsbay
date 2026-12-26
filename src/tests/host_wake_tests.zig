@@ -18,9 +18,9 @@ const Counter = struct {
 };
 
 test "host wake: an idle foreign host receives work without a timer" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(api.jsbay_engine_create(id, null, null));
-    defer api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = api.jsbay_engine_destroy(eng);
+    const id = helpers.internalId(eng);
     try std.testing.expectEqual(@as(c_int, 0), api.test_only.setWakeHandler(id, null, null));
     var count: Counter = .{};
     try std.testing.expectEqual(@as(c_int, 0), api.test_only.setWakeHandler(id, Counter.wake, &count));
@@ -41,8 +41,8 @@ test "host wake: an idle foreign host receives work without a timer" {
 }
 
 test "host wake: replacement removal and id reuse detach old userdata" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(api.jsbay_engine_create(id, null, null));
+    const eng = try helpers.createHandle();
+    const id = helpers.internalId(eng);
     var old: Counter = .{};
     var current: Counter = .{};
     try std.testing.expectEqual(@as(c_int, 0), api.test_only.setWakeHandler(id, Counter.wake, &old));
@@ -53,17 +53,17 @@ test "host wake: replacement removal and id reuse detach old userdata" {
     try std.testing.expectEqual(@as(c_int, 0), api.test_only.setWakeHandler(id, null, null));
     try std.testing.expect(dispatch.postTask(id, .{ .ctx = &current, .run = Counter.run }));
     try std.testing.expectEqual(@as(usize, 2), current.hints.load(.seq_cst));
-    api.jsbay_engine_destroy(id);
-    try std.testing.expect(api.jsbay_engine_create(id, null, null));
-    defer api.jsbay_engine_destroy(id);
-    try std.testing.expect(dispatch.postTask(id, .{ .ctx = &old, .run = Counter.run }));
+    _ = api.jsbay_engine_destroy(helpers.handleForInstance(id));
+    const eng2 = try helpers.createHandle();
+    defer _ = api.jsbay_engine_destroy(eng2);
+    try std.testing.expect(dispatch.postTask(helpers.internalId(eng2), .{ .ctx = &old, .run = Counter.run }));
     try std.testing.expectEqual(@as(usize, 1), old.hints.load(.seq_cst));
 }
 
 test "host wake: registration rejects foreign threads and reentrant teardown" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(api.jsbay_engine_create(id, null, null));
-    defer api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = api.jsbay_engine_destroy(eng);
+    const id = helpers.internalId(eng);
     var result: c_int = 0;
     const Foreign = struct {
         fn call(instance: i32, out: *c_int) void {
@@ -77,7 +77,7 @@ test "host wake: registration rejects foreign threads and reentrant teardown" {
         fn wake(instance: c_int, ptr: ?*anyopaque) callconv(.c) void {
             const out: *c_int = @ptrCast(@alignCast(ptr.?));
             out.* = api.test_only.setWakeHandler(instance, null, null);
-            api.jsbay_engine_destroy(instance);
+            _ = api.jsbay_engine_destroy(helpers.handleForInstance(instance));
         }
     };
     try std.testing.expectEqual(@as(c_int, 0), api.test_only.setWakeHandler(id, Reentrant.wake, &result));
@@ -117,9 +117,9 @@ test "host wake: unregister waits for admitted foreign notifications" {
         }
         fn noop(_: ?*anyopaque) void {}
     };
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(api.jsbay_engine_create(id, null, null));
-    defer api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = api.jsbay_engine_destroy(eng);
+    const id = helpers.internalId(eng);
     var gate: Gate = .{};
     defer gate.changed.deinit();
     defer gate.mutex.deinit();
@@ -142,24 +142,24 @@ test "host wake: unregister waits for admitted foreign notifications" {
 }
 
 test "host wake: deferred destroy detaches notifications before returning" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(api.jsbay_engine_create(id, null, null));
+    const eng = try helpers.createHandle();
+    const id = helpers.internalId(eng);
     var counter: Counter = .{};
     try std.testing.expectEqual(@as(c_int, 0), api.test_only.setWakeHandler(id, Counter.wake, &counter));
     const Close = struct {
-        fn start(instance: c_int, ptr: ?*anyopaque, _: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
-            api.jsbay_engine_destroy(instance);
-            _ = dispatch.postTask(instance, .{ .ctx = ptr, .run = Counter.run });
+        fn start(instance: u64, ptr: ?*anyopaque, _: u64, _: u64, _: usize, _: ?[*]const u64) callconv(.c) void {
+            _ = api.jsbay_engine_destroy(instance);
+            _ = dispatch.postTask(helpers.internalId(instance), .{ .ctx = ptr, .run = Counter.run });
         }
     };
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "closeDuringSync";
-    try std.testing.expectEqual(@as(c_int, 0), api.jsbay_engine_bind_sync(id, .{ .data = name.ptr, .len = name.len }, Close.start, &counter, null, 100, &function, &exception));
+    try std.testing.expectEqual(@as(c_int, 0), api.jsbay_engine_bind_sync(eng, .{ .data = name.ptr, .len = name.len }, Close.start, &counter, null, 100, &function, &exception));
     _ = api.jsbay_value_release(function);
     var value: u64 = 0;
     const script = "closeDuringSync()";
     const filename = "wake-close.js";
-    try std.testing.expectEqual(@as(c_int, 4), api.jsbay_engine_evaluate(id, .{ .data = script.ptr, .len = script.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
+    try std.testing.expectEqual(@as(c_int, 4), api.jsbay_engine_evaluate(helpers.handleForInstance(id), .{ .data = script.ptr, .len = script.len }, .{ .data = filename.ptr, .len = filename.len }, null, &value, &exception));
     try std.testing.expectEqual(@as(usize, 1), counter.hints.load(.seq_cst));
 }

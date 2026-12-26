@@ -1,0 +1,29 @@
+diff --git a/src/runtime/ThreadLocal.cpp b/src/runtime/ThreadLocal.cpp
+--- a/src/runtime/ThreadLocal.cpp
++++ b/src/runtime/ThreadLocal.cpp
+@@ -17,6 +17,15 @@
+  *  USA
+  */
+ 
++/* GetCurrentThreadStackLimits requires Windows 8 (_WIN32_WINNT >= 0x0602).
++ * Escargot.h pulls Windows headers via BDWGC, so raise the API level first. */
++#if defined(_WIN32)
++#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0602)
++#undef _WIN32_WINNT
++#define _WIN32_WINNT 0x0602
++#endif
++#endif
++
+ #include "Escargot.h"
+ #include "runtime/ThreadLocal.h"
+ #include "heap/Heap.h"
+@@ -36,9 +45,6 @@
+ #if defined(OS_WINDOWS)
+ #include <Windows.h>
+ #include <processthreadsapi.h>
+-#ifndef _WIN32_WINNT
+-#define 0x0602
+-#endif
+ #elif defined(OS_BAREMETAL)
+ // stack base is obtained from the embedder's Platform (see
+ // PlatformRef::stackBase() in src/api/EscargotPublic.h) below, not from a

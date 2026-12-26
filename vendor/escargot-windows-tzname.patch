@@ -1,0 +1,15 @@
+diff --git a/src/runtime/VMInstance.cpp b/src/runtime/VMInstance.cpp
+--- a/src/runtime/VMInstance.cpp
++++ b/src/runtime/VMInstance.cpp
+@@ -876,8 +876,9 @@
+ #else
+     tzset();
+ #if defined(OS_WINDOWS)
+-    m_tzname[0] = ::_tzname[0];
+-    m_tzname[1] = ::_tzname[1];
++    // MinGW defines _tzname as a macro expanding to (__tzname()); do not qualify with ::.
++    m_tzname[0] = _tzname[0];
++    m_tzname[1] = _tzname[1];
+ #else
+     m_tzname[0] = ::tzname[0];
+     m_tzname[1] = ::tzname[1];

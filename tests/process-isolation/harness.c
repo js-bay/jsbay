@@ -48,13 +48,13 @@ static jsbay_status_t healthy_read_number_cb(jsbay_scope_t scope, void *user_dat
 }
 
 static int run_healthy_engine(void) {
-    const int id = 7701;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     jsbay_value_t value = 0;
     jsbay_value_t exception = 0;
     jsbay_status_t st;
     struct healthy_num_ctx nctx = {0, 0.0, JSBAY_OK};
 
-    if (!jsbay_engine_create(id, NULL, NULL)) {
+    if (jsbay_engine_create(NULL, &id) != JSBAY_OK) {
         fprintf(stderr, "healthy: create failed\n");
         return 2;
     }

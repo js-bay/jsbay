@@ -1,4 +1,5 @@
 const std = @import("std");
+const process_allocator = @import("process_allocator.zig");
 const io = @import("../platform/io.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
@@ -52,10 +53,6 @@ pub fn runGc(instance_id: i32) bool {
                 }
             },
         },
-        .packed_alt => |a| @import("../backend_dispatch.zig").runGcPacked(a.tag, .{
-            .runtime_addr = a.runtime_addr,
-            .ctx_addr = a.ctx_addr,
-        }),
     }
     return true;
 }
@@ -68,27 +65,11 @@ pub fn setMemoryLimit(instance_id: i32, bytes: u64) bool {
         .mono => |m| switch (backend.active_backend) {
             .quickjs, .quickjs_ng => {
                 const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                qjs_mod.qjsSetMemoryLimit(m.runtime, @intCast(bytes));
+                const capped: usize = std.math.cast(usize, bytes) orelse std.math.maxInt(usize);
+                qjs_mod.qjsSetMemoryLimit(m.runtime, capped);
                 return true;
             },
             .jsc, .escargot, .hermes, .jsvm, .v8 => return false,
-        },
-        .packed_alt => |a| {
-            if (!backend.isQuickJsApiBackend(a.tag)) return false;
-            inline for (.{ .quickjs_ng, .quickjs }) |cand| {
-                if (a.tag == cand) {
-                    // Gate EngineModule imports on pack membership so mono-JSC builds do not pull qjs.
-                    if (comptime backend.isPacked(cand) or cand == backend.active_backend) {
-                        const E = backend.Engine(cand);
-                        const Mod = backend.EngineModule(cand);
-                        const rt = @as(E.Runtime, @ptrFromInt(a.runtime_addr));
-                        Mod.qjsSetMemoryLimit(rt, @intCast(bytes));
-                        return true;
-                    }
-                    return false;
-                }
-            }
-            return false;
         },
     }
 }
@@ -170,10 +151,6 @@ pub fn noteIdle(instance_id: i32) bool {
                 }
             },
         },
-        .packed_alt => |a| @import("../backend_dispatch.zig").runGcPacked(a.tag, .{
-            .runtime_addr = a.runtime_addr,
-            .ctx_addr = a.ctx_addr,
-        }),
     }
     return true;
 }
@@ -201,7 +178,7 @@ fn adoptSlot(slot: *IdleSlot, owner: usize) void {
     if (slot.owner != owner) slot.* = .{ .owner = owner };
 }
 
-var idle_map: std.AutoHashMap(i32, IdleSlot) = std.AutoHashMap(i32, IdleSlot).init(std.heap.c_allocator);
+var idle_map: std.AutoHashMap(i32, IdleSlot) = std.AutoHashMap(i32, IdleSlot).init(process_allocator.allocator);
 var idle_mutex: sync.Mutex = .{};
 
 fn monotonicMs() u64 {
@@ -285,33 +262,6 @@ pub fn getMemoryUsage(instance_id: i32) ?MemoryUsage {
                 }
                 return .{};
             },
-        },
-        .packed_alt => |a| {
-            if (!backend.isQuickJsApiBackend(a.tag)) return .{};
-            inline for (.{ .quickjs_ng, .quickjs }) |cand| {
-                if (a.tag == cand) {
-                    if (comptime backend.isPacked(cand) or cand == backend.active_backend) {
-                        const E = backend.Engine(cand);
-                        const Mod = backend.EngineModule(cand);
-                        const rt = @as(E.Runtime, @ptrFromInt(a.runtime_addr));
-                        const snap = Mod.qjsMemoryUsage(rt);
-                        return .{
-                            .malloc_count = snap.malloc_count,
-                            .malloc_size = snap.malloc_size,
-                            .malloc_limit = snap.malloc_limit,
-                            .memory_used_count = snap.memory_used_count,
-                            .memory_used_size = snap.memory_used_size,
-                            .atom_count = snap.atom_count,
-                            .atom_size = snap.atom_size,
-                            .obj_count = snap.obj_count,
-                            .obj_size = snap.obj_size,
-                            .shape_count = snap.shape_count,
-                        };
-                    }
-                    return .{};
-                }
-            }
-            return .{};
         },
     }
 }

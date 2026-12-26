@@ -3,12 +3,13 @@
 //! Bindings deliberately survive replacement of their global property: an old function can still be held by JavaScript.  They are released only during runtime teardown, after no callback can remain on the JS stack.
 
 const std = @import("std");
+const process_allocator = @import("../runtime/process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const api_value = @import("api_value.zig");
 const local_scope = @import("local_scope.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
 const jsc_val_mod = @import("../backend/jsc/value.zig");
 const qjs = backend.ActiveEngineModule.qjs;
@@ -138,15 +139,14 @@ pub fn installLocalF64(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEng
 
 fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
     ensureInitialized(alloc);
-    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscInstall(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
-    if (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_jsc_c_api) return jscInstall(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
+    if (comptime backend.active_traits.uses_bridge_local_bind) {
         return spikeInstallEx(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
     }
     if (comptime backend.isSpikeBackend(backend.active_backend)) {
-        if (callback) |cb| return spikeInstallEx(alloc, id, ctx, name, cb, null, null, user_data, finalize);
-        return .out_of_memory;
+        return spikeInstallEx(alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize);
     }
-    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) {
         _ = .{ alloc, id, ctx, name, callback, local_callback, f64_callback, user_data, finalize };
         return .out_of_memory;
     }
@@ -235,7 +235,7 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
 }
 
 fn releaseJscRoot(binding: *Binding) void {
-    if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.uses_jsc_c_api) return;
     const ctx = binding.vm_ctx orelse return;
     const root = binding.jsc_root orelse return;
     binding.jsc_root = null;
@@ -271,7 +271,7 @@ fn spikeThrow(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend
 }
 
 fn spikeThrowValue(ctx: backend.ActiveEngine.Context, exception: backend.ActiveEngine.Value) backend.ActiveEngine.Value {
-    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_spike_throw) {
         if (comptime backend.active_backend == .escargot) {
             @import("../backend/escargot/c_api.zig").escargot_throw_value(ctx, exception);
         } else if (comptime backend.active_backend == .v8) {
@@ -340,9 +340,21 @@ fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.C
                 return .out_of_memory;
             };
         }
+        if (comptime backend.active_backend == .escargot) {
+            break :blk backend.ActiveEngine.makeNativeFunction(ctx, name, &spikeEscargotF64Trampoline, slot_ud) orelse {
+                kill(slot);
+                return .out_of_memory;
+            };
+        }
+        if (comptime backend.isHermesBackend(backend.active_backend)) {
+            break :blk backend.ActiveEngine.makeNativeFunction(ctx, name, &spikeHermesF64Trampoline, slot_ud) orelse {
+                kill(slot);
+                return .out_of_memory;
+            };
+        }
         kill(slot);
         return .out_of_memory;
-    } else if (local_callback != null and (comptime backend.isV8Backend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend))) blk: {
+    } else if (local_callback != null and (comptime backend.active_traits.uses_bridge_local_bind)) blk: {
         if (comptime backend.isV8Backend(backend.active_backend)) {
             break :blk @import("../backend/v8/c_api.zig").v8_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
                 kill(slot);
@@ -429,11 +441,11 @@ fn spikeTrampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEn
     defer api_value.revokeBorrowed(borrowed_this);
     var stack_handles: [INLINE_HANDLES_CAP]u64 = undefined;
     var heap_handles: ?[]u64 = null;
-    defer if (heap_handles) |h| std.heap.c_allocator.free(h);
+    defer if (heap_handles) |h| process_allocator.allocator.free(h);
     const handles_slice = if (argc <= INLINE_HANDLES_CAP)
         stack_handles[0..argc]
     else blk: {
-        const h = std.heap.c_allocator.alloc(u64, argc) catch return spikeThrow(ctx, "out of memory");
+        const h = process_allocator.allocator.alloc(u64, argc) catch return spikeThrow(ctx, "out of memory");
         heap_handles = h;
         break :blk h;
     };
@@ -470,6 +482,75 @@ fn spikeF64AbortCheck(slot_ud: ?*anyopaque) callconv(.c) ?[*:0]const u8 {
     if (slot_addr == 0) return "native binding is gone";
     const binding = lookupQjsBindingPtr(slot_addr - 1) orelse return "native binding is gone";
     return bindingAbortCheck(binding);
+}
+
+fn spikeEscargotF64Trampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEngine.Value, args: ?[*]const backend.ActiveEngine.Value, argc: usize, user_data: ?*anyopaque) callconv(.c) backend.ActiveEngine.Value {
+    _ = this_val;
+    const slot_addr = @intFromPtr(user_data orelse return spikeThrow(ctx, "native binding is gone"));
+    if (slot_addr == 0) return spikeThrow(ctx, "native binding is gone");
+    const binding = lookupQjsBindingPtr(slot_addr - 1) orelse return spikeThrow(ctx, "native binding is gone");
+    if (bindingAbortCheck(binding)) |msg| return spikeThrow(ctx, msg);
+    const f64_cb = binding.f64_callback orelse return spikeThrow(ctx, "native binding is gone");
+    var stack_args: [8]f64 = undefined;
+    var heap_args: ?[]f64 = null;
+    defer if (heap_args) |h| binding.allocator.free(h);
+    const args_slice = if (argc <= stack_args.len) stack_args[0..argc] else blk: {
+        const h = binding.allocator.alloc(f64, argc) catch return spikeThrow(ctx, "out of memory");
+        heap_args = h;
+        break :blk h;
+    };
+    var coerced = false;
+    for (0..argc) |i| {
+        const raw = args.?[i];
+        if (backend.ActiveEngine.isUndefined(ctx, raw)) {
+            // ToNumber(undefined) is NaN; the Zig helper reports the null undefined sentinel as a failed conversion.
+            coerced = true;
+            args_slice[i] = std.math.nan(f64);
+            continue;
+        }
+        if (!backend.ActiveEngine.isNumber(ctx, raw)) coerced = true;
+        // A failed conversion leaves the thrown value pending; the native trampoline rethrows it.
+        args_slice[i] = backend.ActiveEngine.toFloat64(ctx, raw) orelse return null;
+    }
+    if (coerced) if (bindingAbortCheck(binding)) |msg| return spikeThrow(ctx, msg);
+    var out_val: f64 = 0;
+    const rc = f64_cb(binding.user_data, argc, if (argc == 0) null else args_slice.ptr, &out_val);
+    if (rc == 0) return backend.ActiveEngine.newFloat64Val(ctx, out_val);
+    return spikeThrow(ctx, "native f64 callback failed");
+}
+
+fn spikeHermesF64Trampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEngine.Value, args: ?[*]const backend.ActiveEngine.Value, argc: usize, user_data: ?*anyopaque) callconv(.c) backend.ActiveEngine.Value {
+    _ = this_val;
+    const slot_addr = @intFromPtr(user_data orelse return spikeThrow(ctx, "native binding is gone"));
+    if (slot_addr == 0) return spikeThrow(ctx, "native binding is gone");
+    const binding = lookupQjsBindingPtr(slot_addr - 1) orelse return spikeThrow(ctx, "native binding is gone");
+    if (bindingAbortCheck(binding)) |msg| return spikeThrow(ctx, msg);
+    const f64_cb = binding.f64_callback orelse return spikeThrow(ctx, "native binding is gone");
+    var stack_args: [8]f64 = undefined;
+    var heap_args: ?[]f64 = null;
+    defer if (heap_args) |h| binding.allocator.free(h);
+    const args_slice = if (argc <= stack_args.len) stack_args[0..argc] else blk: {
+        const h = binding.allocator.alloc(f64, argc) catch return spikeThrow(ctx, "out of memory");
+        heap_args = h;
+        break :blk h;
+    };
+    var coerced = false;
+    for (0..argc) |i| {
+        const raw = args.?[i];
+        if (backend.ActiveEngine.isUndefined(ctx, raw)) {
+            coerced = true;
+            args_slice[i] = std.math.nan(f64);
+            continue;
+        }
+        if (!backend.ActiveEngine.isNumber(ctx, raw)) coerced = true;
+        // A failed conversion leaves the thrown value pending; the native trampoline rethrows it.
+        args_slice[i] = backend.ActiveEngine.toFloat64(ctx, raw) orelse return null;
+    }
+    if (coerced) if (bindingAbortCheck(binding)) |msg| return spikeThrow(ctx, msg);
+    var out_val: f64 = 0;
+    const rc = f64_cb(binding.user_data, argc, if (argc == 0) null else args_slice.ptr, &out_val);
+    if (rc == 0) return backend.ActiveEngine.newFloat64Val(ctx, out_val);
+    return spikeThrow(ctx, "native f64 callback failed");
 }
 
 fn spikeLocalTrampoline(ctx: backend.ActiveEngine.Context, this_val: backend.ActiveEngine.Value, args: ?[*]const backend.ActiveEngine.Value, argc: usize, user_data: ?*anyopaque) callconv(.c) backend.ActiveEngine.Value {

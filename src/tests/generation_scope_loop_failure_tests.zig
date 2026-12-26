@@ -23,90 +23,92 @@ const GenerationScopeProbe = struct {
     }
 };
 
-fn checkGenerationScopeAfterLoopFailure(tag: backend.BackendType, use_primary: bool) !void {
-    const id = helpers.nextInstanceId();
-    if (use_primary) {
-        try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    } else {
-        var options = c_api.EngineCreateOptionsC{
-            .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-            .backend = backend.backendToC(tag),
-        };
-        try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
-    }
-    defer engine.destroy(id);
+test "with_access remains available after loop failure" {
+    var eng: u64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
+    defer _ = c_api.jsbay_engine_destroy(eng);
 
-    try std.testing.expectError(error.ScheduleFailed, engine.attachLoop(id, .{
-        .context = null,
-        .schedule = FailedLoopHost.schedule,
-        .cancel = FailedLoopHost.cancel,
-    }));
-    try std.testing.expectEqual(@as(c_int, 8), c_api.jsbay_engine_loop_status(id));
+    _ = c_api.jsbay_engine_attach_loop(eng, FailedLoopHost.schedule, FailedLoopHost.cancel, null);
+    const src = "setTimeout(() => {}, 1); 1";
+    const fname = "loop-fail.js";
+    var val: u64 = 0;
+    var exc: u64 = 0;
+    _ = c_api.jsbay_engine_evaluate(eng, .{ .data = src.ptr, .len = src.len }, .{ .data = fname.ptr, .len = fname.len }, null, &val, &exc);
+    if (val != 0) _ = c_api.jsbay_value_release(val);
+    if (exc != 0) _ = c_api.jsbay_value_release(exc);
+    try std.testing.expectEqual(@as(c_int, 8), c_api.jsbay_engine_loop_status(eng));
 
-    const generation = instance_map.generationOf(id) orelse return error.MissingGeneration;
     var probe = GenerationScopeProbe{};
-    try std.testing.expectEqual(
-        @as(c_int, 0),
-        c_api.jsbay_engine_with_generation_scope(id, generation, GenerationScopeProbe.callback, &probe),
-    );
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_access(eng, GenerationScopeProbe.callback, &probe));
     try std.testing.expect(probe.called);
 }
 
-test "generation scope remains available after loop failure for mono and packed backends" {
-    try checkGenerationScopeAfterLoopFailure(backend.active_backend, true);
-    const candidates = [_]backend.BackendType{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes };
-    for (candidates) |tag| {
-        if (tag == backend.active_backend or !backend.isPacked(tag)) continue;
-        try checkGenerationScopeAfterLoopFailure(tag, false);
-    }
-}
+test "value_release and key_release succeed inside and outside with_access after loop failure" {
+    var eng: u64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
+    defer _ = c_api.jsbay_engine_destroy(eng);
 
-const PackedGenerationReplacement = struct {
-    id: i32,
-    old_generation: u64,
-    tag: backend.BackendType,
-    created: bool = false,
-    new_generation: u64 = 0,
+    var val_in_access: u64 = 0;
+    var val_standalone: u64 = 0;
+    var exc: u64 = 0;
+    const obj_src = "({ a: 1 })";
+    const fname = "loop-fail-release.js";
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(eng, .{ .data = obj_src.ptr, .len = obj_src.len }, .{ .data = fname.ptr, .len = fname.len }, null, &val_in_access, &exc));
+    try std.testing.expect(val_in_access != 0);
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(eng, .{ .data = obj_src.ptr, .len = obj_src.len }, .{ .data = fname.ptr, .len = fname.len }, null, &val_standalone, &exc));
+    try std.testing.expect(val_standalone != 0);
 
-    fn replace(user_data: ?*anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(user_data.?));
-        engine.destroyGeneration(self.id, self.old_generation);
-        var options = c_api.EngineCreateOptionsC{
-            .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-            .backend = backend.backendToC(self.tag),
-        };
-        self.created = c_api.jsbay_engine_create_with_options(self.id, &options);
-        if (self.created) self.new_generation = instance_map.generationOf(self.id) orelse 0;
-    }
-};
+    var key_in_access: u64 = 0;
+    var key_standalone: u64 = 0;
+    const kname = "prop";
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_key_create(eng, .{ .data = kname.ptr, .len = kname.len }, &key_in_access));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_key_create(eng, .{ .data = kname.ptr, .len = kname.len }, &key_standalone));
 
-test "packed generation scope rejects replacement before entering the old context" {
-    const candidates = [_]backend.BackendType{ .quickjs_ng, .quickjs, .jsc, .escargot, .hermes };
-    for (candidates) |tag| {
-        if (tag == backend.active_backend or !backend.isPacked(tag)) continue;
-        const id = helpers.nextInstanceId();
-        var options = c_api.EngineCreateOptionsC{
-            .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-            .backend = backend.backendToC(tag),
-        };
-        try std.testing.expect(c_api.jsbay_engine_create_with_options(id, &options));
-        const old_generation = instance_map.generationOf(id) orelse return error.MissingGeneration;
-        var replacement = PackedGenerationReplacement{
-            .id = id,
-            .old_generation = old_generation,
-            .tag = tag,
-        };
-        generation_scope.setBeforePackedAdmissionHookForTesting(PackedGenerationReplacement.replace, &replacement);
-        defer generation_scope.setBeforePackedAdmissionHookForTesting(null, null);
-        var probe = GenerationScopeProbe{};
-        try std.testing.expectEqual(
-            @as(c_int, 4),
-            c_api.jsbay_engine_with_generation_scope(id, old_generation, GenerationScopeProbe.callback, &probe),
-        );
-        try std.testing.expect(replacement.created);
-        try std.testing.expect(replacement.new_generation != old_generation);
-        try std.testing.expect(!probe.called);
-        try std.testing.expectEqual(replacement.new_generation, instance_map.generationOf(id).?);
-        engine.destroy(id);
-    }
+    _ = c_api.jsbay_engine_attach_loop(eng, FailedLoopHost.schedule, FailedLoopHost.cancel, null);
+    const timer_src = "setTimeout(() => {}, 1); 1";
+    var tval: u64 = 0;
+    _ = c_api.jsbay_engine_evaluate(eng, .{ .data = timer_src.ptr, .len = timer_src.len }, .{ .data = fname.ptr, .len = fname.len }, null, &tval, &exc);
+    if (tval != 0) _ = c_api.jsbay_value_release(tval);
+    if (exc != 0) _ = c_api.jsbay_value_release(exc);
+    try std.testing.expectEqual(@as(c_int, 8), c_api.jsbay_engine_loop_status(eng));
+
+    const TurnProbe = struct {
+        called: bool = false,
+        fn run(_: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.called = true;
+            return 0;
+        }
+    };
+    var turn_probe = TurnProbe{};
+    try std.testing.expectEqual(@as(c_int, 8), c_api.jsbay_engine_with_turn(eng, TurnProbe.run, &turn_probe));
+    try std.testing.expect(!turn_probe.called);
+
+    const ReleaseProbe = struct {
+        val: u64,
+        key: u64,
+        val_status: c_int = -1,
+        val_second_status: c_int = -1,
+        key_status: c_int = -1,
+        key_second_status: c_int = -1,
+
+        fn run(ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.val_status = c_api.jsbay_value_release(self.val);
+            self.val_second_status = c_api.jsbay_value_release(self.val);
+            self.key_status = c_api.jsbay_key_release(self.key);
+            self.key_second_status = c_api.jsbay_key_release(self.key);
+        }
+    };
+    var rel_probe = ReleaseProbe{ .val = val_in_access, .key = key_in_access };
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_access(eng, ReleaseProbe.run, &rel_probe));
+    try std.testing.expectEqual(@as(c_int, 0), rel_probe.val_status);
+    try std.testing.expectEqual(@as(c_int, 5), rel_probe.val_second_status);
+    try std.testing.expectEqual(@as(c_int, 0), rel_probe.key_status);
+    try std.testing.expectEqual(@as(c_int, 5), rel_probe.key_second_status);
+
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(val_standalone));
+    try std.testing.expectEqual(@as(c_int, 5), c_api.jsbay_value_release(val_standalone));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_key_release(key_standalone));
+    try std.testing.expectEqual(@as(c_int, 5), c_api.jsbay_key_release(key_standalone));
 }

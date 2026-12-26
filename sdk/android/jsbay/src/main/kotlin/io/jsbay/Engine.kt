@@ -7,21 +7,19 @@ import kotlin.jvm.JvmSynthetic
 class Engine
     @JvmOverloads
     constructor(
-        val id: Int,
         options: EngineOptions = EngineOptions(),
     ) : AutoCloseable {
         /** Convenience: create with per-instance Limits and default main-Looper refusal. */
-        constructor(id: Int, limits: ResourceLimits?) : this(id, EngineOptions(limits = limits))
+        constructor(limits: ResourceLimits?) : this(EngineOptions(limits = limits))
 
         /** Convenience: create with optional log/event handlers (wiring observability). */
         constructor(
-            id: Int,
             logHandler: LogHandler?,
             eventHandler: EventHandler? = null,
-        ) : this(id, EngineOptions(logHandler = logHandler, eventHandler = eventHandler))
+        ) : this(EngineOptions(logHandler = logHandler, eventHandler = eventHandler))
 
+        val id: Long
         private val owner = Thread.currentThread()
-        private val generation: Long
 
         @Volatile private var closed = false
 
@@ -38,14 +36,11 @@ class Engine
             val logHandler = options.logHandler
             val eventHandler = options.eventHandler
             if (logHandler != null || eventHandler != null) {
-                if (!Native.createWithHandlers(id, logHandler, eventHandler)) {
+                val created = Native.createWithHandlers(logHandler, eventHandler)
+                if (created == 0L) {
                     throw JsBayException(Status.INVALID_ARGUMENT)
                 }
-                generation = Native.snapshotEngine(id)?.getOrNull(1)
-                    ?: run {
-                        Native.destroy(id)
-                        throw JsBayException(Status.INSTANCE_NOT_FOUND)
-                    }
+                id = created
                 if (limits != null) {
                     if (!Native.setResourceLimits(
                             id,
@@ -61,10 +56,9 @@ class Engine
                     }
                 }
             } else {
-                val createdGen =
+                val created =
                     if (limits != null) {
                         Native.createEx(
-                            id,
                             limits.maxTimers,
                             limits.maxTsfnHandles,
                             limits.maxPendingCalls,
@@ -74,10 +68,10 @@ class Engine
                             options.synchronous,
                         )
                     } else {
-                        Native.createEx(id, 0L, 0L, 0L, 0L, 0L, false, options.synchronous)
+                        Native.createEx(0L, 0L, 0L, 0L, 0L, false, options.synchronous)
                     }
-                if (createdGen == 0L) throw JsBayException(Status.INVALID_ARGUMENT)
-                generation = createdGen
+                if (created == 0L) throw JsBayException(Status.INVALID_ARGUMENT)
+                id = created
             }
             if (!options.synchronous && LoopDriver.hasCurrentLooper()) {
                 if (LoopDriver.isCurrentMainLooper() && !options.allowMainLooperAttach) {
@@ -398,7 +392,6 @@ class Engine
             checkOwner()
             return Native.postScript(
                 id,
-                generation,
                 source,
                 text(filename),
                 submissionCallback(completion),
@@ -411,7 +404,7 @@ class Engine
             completion: ((SubmissionResult) -> Unit)? = null,
         ): Boolean {
             checkOwner()
-            return Native.postFence(id, generation, sealShutdown, submissionCallback(completion))
+            return Native.postFence(id, sealShutdown, submissionCallback(completion))
         }
 
         private fun submissionCallback(completion: ((SubmissionResult) -> Unit)?): SubmissionCallback? =
@@ -428,19 +421,19 @@ class Engine
 
         fun beginShutdown(graceMillis: Long): Boolean =
             synchronized(lifecycleLock) {
-                !closed && graceMillis > 0 && Native.beginShutdown(id, generation, graceMillis)
+                !closed && graceMillis > 0 && Native.beginShutdown(id, graceMillis)
             }
 
         fun shutdownStatus(): ShutdownStatus? =
             synchronized(lifecycleLock) {
                 if (closed) return@synchronized null
-                val raw = Native.shutdownStatus(id, generation) ?: return@synchronized null
+                val raw = Native.shutdownStatus(id) ?: return@synchronized null
                 if (raw.size < 2) return@synchronized null
                 ShutdownPhase.of(raw[0].toInt())?.let { ShutdownStatus(it, raw[1]) }
             }
 
         /** Cancels only the immutable generation created by this Engine object. */
-        fun cancel(): Boolean = synchronized(lifecycleLock) { !closed && Native.cancel(id, generation) }
+        fun cancel(): Boolean = synchronized(lifecycleLock) { !closed && Native.cancel(id) }
 
         fun setResourceLimits(limits: ResourceLimits): Boolean {
             checkOwner()
@@ -589,30 +582,29 @@ class Engine
             }
 
         companion object {
-            /** Live non-teardown-pending instance ids (arbitrary order). Any thread. */
-            fun listEngines(): IntArray = Native.listEngines()
+            /** Live non-teardown-pending engine handles (arbitrary order). Any thread. */
+            fun listEngines(): LongArray = Native.listEngines()
 
             /** Any-thread snapshot by id; null if missing or teardown-pending. */
-            fun snapshot(id: Int): InstanceSnapshot? = parseSnapshot(Native.snapshotEngine(id))
+            fun snapshot(engine: Long): InstanceSnapshot? = parseSnapshot(Native.snapshotEngine(engine))
 
             private fun parseSnapshot(raw: LongArray?): InstanceSnapshot? {
                 if (raw == null) return null
-                require(raw.size >= 14) { "instance snapshot payload truncated" }
+                require(raw.size >= 13) { "instance snapshot payload truncated" }
                 return InstanceSnapshot(
-                    instanceId = raw[0].toInt(),
-                    generation = raw[1],
-                    ownerThreadId = raw[2],
-                    loopMode = raw[3].toInt(),
-                    flags = raw[4].toInt(),
-                    admissionClass = AdmissionClass.fromNative(raw[5].toInt()) ?: AdmissionClass.FOREGROUND,
-                    timersReserved = raw[6],
-                    timersRegistered = raw[7],
-                    scriptTasksQueued = raw[8],
-                    nativeTasksQueued = raw[9],
-                    pendingBytes = raw[10],
-                    maxTimers = raw[11],
-                    maxPendingTasks = raw[12],
-                    maxPendingBytes = raw[13],
+                    engine = raw[0],
+                    ownerThreadId = raw[1],
+                    loopMode = raw[2].toInt(),
+                    flags = raw[3].toInt(),
+                    admissionClass = AdmissionClass.fromNative(raw[4].toInt()) ?: AdmissionClass.FOREGROUND,
+                    timersReserved = raw[5],
+                    timersRegistered = raw[6],
+                    scriptTasksQueued = raw[7],
+                    nativeTasksQueued = raw[8],
+                    pendingBytes = raw[9],
+                    maxTimers = raw[10],
+                    maxPendingTasks = raw[11],
+                    maxPendingBytes = raw[12],
                 )
             }
 
@@ -650,7 +642,7 @@ class Engine
             private val currentNativeEngine = ThreadLocal<Engine>()
 
             /**
-             * Creates the engine on a dedicated [android.os.HandlerThread] named `jsbay-<id>`.
+             * Creates the engine on a dedicated [android.os.HandlerThread] named `jsbay-background`.
              * [ready] runs on that owner thread; every Engine/Value call must stay there.
              * `requestInterrupt` / `stopLoop` remain cross-thread. The returned thread is owned by
              * the caller — quit it after [Engine.close] on the owner thread.
@@ -658,15 +650,14 @@ class Engine
             @JvmStatic
             @JvmOverloads
             fun createOnBackground(
-                id: Int,
                 logHandler: LogHandler? = null,
                 eventHandler: EventHandler? = null,
                 ready: (Engine) -> Unit,
             ): android.os.HandlerThread {
-                val thread = android.os.HandlerThread("jsbay-$id")
+                val thread = android.os.HandlerThread("jsbay-background")
                 thread.start()
                 android.os.Handler(thread.looper).post {
-                    val engine = Engine(id, logHandler, eventHandler)
+                    val engine = Engine(logHandler, eventHandler)
                     engine.backgroundThread = thread
                     ready(engine)
                 }

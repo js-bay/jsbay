@@ -30,7 +30,7 @@ function expectStatus(operation: () => void, status: JsBayStatus, message: strin
 
 /* This is deliberately exported so a Worker consumer can invoke it on a device. It covers synchronous callback scope ownership without creating a second JavaScript or QuickJS thread. */
 export function harmonyConformance(): boolean {
-  const engine = Engine.create(904);
+  const engine = Engine.create();
 
   let escaped: Value | undefined;
   let borrowed: Value | undefined;
@@ -243,7 +243,7 @@ export function harmonyConformance(): boolean {
       typed.close(); dataView.close();
     }
 
-    const other = Engine.create(905);
+    const other = Engine.create();
     try {
       const foreign = engine.newNumber(1);
       const target = other.newObject();

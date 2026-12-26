@@ -13,7 +13,7 @@ function release(value) {
 
 if (!isMainThread) {
   const bridge = require(workerData.addon)
-  parentPort.postMessage(bridge.cancelEngine(workerData.id, BigInt(workerData.generation)))
+  parentPort.postMessage(bridge.cancelEngine(BigInt(workerData.engine)))
   return
 }
 
@@ -22,18 +22,17 @@ function evaluateNumber(engine, source, message) {
   try { expect(native.toNumber(value) === 42, message) } finally { release(value) }
 }
 
-async function cancelFromWorker(id, generation) {
+async function cancelFromWorker(engineHandle) {
   return await new Promise((resolve, reject) => {
-    const worker = new Worker(__filename, { workerData: { addon: process.env.JSBAY_HARMONY_NODE, id, generation: generation.toString() } })
+    const worker = new Worker(__filename, { workerData: { addon: process.env.JSBAY_HARMONY_NODE, engine: engineHandle.toString() } })
     worker.once('message', resolve)
     worker.once('error', reject)
   })
 }
 
 async function main() {
-  const id = 17701
-  const engine = native.create(id)
-  let retiredGeneration
+  const engine = native.create()
+  const retiredHandle = native.engineId(engine)
   try {
     const dropped = []
     for (let index = 0; index < 20000; index += 1) dropped.push(native.newObject(engine))
@@ -52,10 +51,9 @@ async function main() {
     evaluateNumber(engine, '6 * 7', 'budget interruption did not recover')
     expect(native.setExecutionBudget(engine, 0n), 'budget disabled before cancellation test')
 
-    const snapshot = native.snapshotEngine(id)
-    expect(snapshot && typeof snapshot.generation === 'bigint', 'missing generation snapshot')
-    retiredGeneration = snapshot.generation
-    expect(await cancelFromWorker(id, snapshot.generation), 'cross-thread cancel was rejected')
+    const snapshot = native.snapshotEngine(retiredHandle)
+    expect(snapshot && snapshot.engine === retiredHandle, 'missing handle snapshot')
+    expect(await cancelFromWorker(retiredHandle), 'cross-thread cancel was rejected')
     expect(native.clearInterrupt(engine), 'clearInterrupt rejected')
     let shutdownInterrupted = false
     try { native.evaluate(engine, 'for (;;) {}', 'shutdown.js') } catch (_) { shutdownInterrupted = true }
@@ -64,11 +62,11 @@ async function main() {
     native.close(engine)
   }
 
-  const replacement = native.create(id)
+  const replacement = native.create()
   try {
     const usage = native.getValueUsage(replacement)
     expect(usage.live === 0n && usage.peak === 0n && usage.abandoned === 0n, 'close did not reset value diagnostics for replacement')
-    expect(!native.cancelEngine(id, retiredGeneration), 'stale generation cancelled a replacement')
+    expect(!native.cancelEngine(retiredHandle), 'stale handle cancelled a replacement')
     evaluateNumber(replacement, '6 * 7', 'replacement did not run')
   } finally {
     native.close(replacement)

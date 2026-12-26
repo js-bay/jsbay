@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 typedef struct {
-    int id;
+    jsbay_engine_t id;
     uint16_t port;
     bool ready;
     bool failed;
@@ -29,11 +29,11 @@ static void signal_ready(ctx_t *ctx, bool failed) {
 
 static void *owner(void *arg) {
     ctx_t *ctx = arg;
-    if (!jsbay_engine_create(ctx->id, NULL, NULL)) {
+    if (jsbay_engine_create(NULL, &ctx->id) != JSBAY_OK) {
         signal_ready(ctx, true);
         return NULL;
     }
-    if (!jsbay_engine_inspector_start(ctx->id, 0, &ctx->port)) {
+    if (jsbay_engine_inspector_start(ctx->id, 0, &ctx->port) != JSBAY_OK) {
         jsbay_engine_destroy(ctx->id);
         signal_ready(ctx, true);
         return NULL;
@@ -48,7 +48,7 @@ static void *owner(void *arg) {
 int main(void) {
     ctx_t ctx;
     memset(&ctx, 0, sizeof ctx);
-    ctx.id = 9043;
+    ctx.id = JSBAY_ENGINE_INVALID;
     ctx.loop_status = JSBAY_LOOP_FAILED;
     pthread_mutex_init(&ctx.mu, NULL);
     pthread_cond_init(&ctx.cv, NULL);
@@ -68,7 +68,7 @@ int main(void) {
     }
 
     usleep(50 * 1000);
-    if (!jsbay_engine_stop_loop(ctx.id)) {
+    if (jsbay_engine_stop_loop(ctx.id) != JSBAY_OK) {
         pthread_join(thread, NULL);
         return 3;
     }

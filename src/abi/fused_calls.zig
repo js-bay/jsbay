@@ -127,6 +127,12 @@ inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Va
         if (comptime @sizeOf(usize) == 8) if (jsc_val.hasVerifiedNanBox()) return jsc_val.nanBoxDouble(v);
         return @import("../backend/jsc.zig").jsc.JSValueMakeNumber(@ptrCast(ctx), v);
     }
+    if (comptime backend.active_backend == .escargot) {
+        return ActiveEngine.newFloat64Val(ctx, v);
+    }
+    if (comptime backend.isHermesBackend(backend.active_backend)) {
+        return @import("../backend/hermes/c_api.zig").hermes_new_float64(ctx, v);
+    }
     unreachable;
 }
 
@@ -239,6 +245,31 @@ inline fn callAndExtractOptionalF64(
         if (out_value) |dst| return backendValueToF64(frame.ctx, ret, dst);
         return;
     }
+    if (comptime backend.active_backend == .escargot) {
+        const c = @import("../backend/escargot/c_api.zig");
+        const r = c.escargot_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
+        if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
+        // A successful undefined result is a retained undefined value; two null pointers mean the bridge could not allocate.
+        if (r.value == null) return error.OutOfMemory;
+        defer ActiveEngine.freeValue(frame.ctx, r.value);
+        if (out_value) |dst| {
+            if (r.value == null or ActiveEngine.isUndefined(frame.ctx, r.value)) return error.InvalidArgument;
+            return backendValueToF64(frame.ctx, r.value, dst);
+        }
+        return;
+    }
+    if (comptime backend.isHermesBackend(backend.active_backend)) {
+        const hc = @import("../backend/hermes/c_api.zig");
+        const r = hc.hermes_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
+        if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
+        if (r.value == null) return error.OutOfMemory;
+        defer ActiveEngine.freeValue(frame.ctx, r.value);
+        if (out_value) |dst| {
+            if (ActiveEngine.isUndefined(frame.ctx, r.value)) return error.InvalidArgument;
+            return backendValueToF64(frame.ctx, r.value, dst);
+        }
+        return;
+    }
     return error.Unsupported;
 }
 
@@ -266,9 +297,15 @@ inline fn buildAndCallRecordRow(
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             break :blk @import("../backend/jsc.zig").jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
         }
+        if (comptime backend.active_backend == .escargot) {
+            break :blk ActiveEngine.newObject(frame.ctx) orelse return error.OutOfMemory;
+        }
+        if (comptime backend.isHermesBackend(backend.active_backend)) {
+            break :blk @import("../backend/hermes/c_api.zig").hermes_new_object(frame.ctx) orelse return error.OutOfMemory;
+        }
         return error.Unsupported;
     };
-    defer if (comptime backend.isQuickJsApiBackend(backend.active_backend)) ActiveEngine.freeValue(frame.ctx, obj);
+    defer if (comptime backend.isQuickJsApiBackend(backend.active_backend) or backend.active_backend == .escargot or backend.isHermesBackend(backend.active_backend)) ActiveEngine.freeValue(frame.ctx, obj);
 
     for (pins, 0..) |pin, fi| {
         if (fi > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
@@ -278,6 +315,24 @@ inline fn buildAndCallRecordRow(
             if (m.qjs.JS_SetProperty(frame.ctx, obj, @intCast(pin.backend_key.atom), val) < 0) {
                 return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), null, out_exception);
             }
+        } else if (comptime backend.active_backend == .escargot) {
+            if (val == null) return error.OutOfMemory;
+            defer ActiveEngine.freeValue(frame.ctx, val);
+            const c = @import("../backend/escargot/c_api.zig");
+            const key_ptr: ?[*]const u8 = if (pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
+            const key_len: usize = pin.backend_key.atom;
+            const r = c.escargot_set_property_n_result(frame.ctx, obj, key_ptr, key_len, val);
+            if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
+            if (r.value == null and r.exception == null) return error.OutOfMemory;
+            ActiveEngine.freeValue(frame.ctx, r.value);
+        } else if (comptime backend.isHermesBackend(backend.active_backend)) {
+            if (val == null) return error.OutOfMemory;
+            defer ActiveEngine.freeValue(frame.ctx, val);
+            const hc = @import("../backend/hermes/c_api.zig");
+            const r = hc.hermes_set_atom_result(frame.ctx, obj, pin.backend_key.ptr, val);
+            if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
+            if (r.value == null) return error.OutOfMemory;
+            ActiveEngine.freeValue(frame.ctx, r.value);
         } else {
             const m = @import("../backend/jsc.zig");
             var exc: m.jsc.JSValueRef = null;
@@ -418,6 +473,12 @@ pub fn localRecordCallManyF64(
         const row_vals = if (field_count == 0) &[_]f64{} else values_ptr.?[run_i * f64_stride ..][0..field_count];
         const dst = if (run_i + 1 == run_count) out_last else null;
         buildAndCallRecordRow(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, active_pins, row_vals, run_i, out_completed, dst, out_exception) catch |err| {
+            if (err == error.InvalidArgument and dst != null) {
+                if (!op_exec.finishOkOrTeardown()) {
+                    if (out_completed) |c| c.* = run_i + 1;
+                    return error.InstanceNotFound;
+                }
+            }
             if (out_completed) |c| c.* = run_i;
             return err;
         };
@@ -499,16 +560,35 @@ pub fn localCallManyF64(
         return;
     }
 
+    const owns_arg_handles = comptime (backend.active_backend == .escargot or backend.isHermesBackend(backend.active_backend));
     var call_i: usize = 0;
     while (call_i < call_count) : (call_i += 1) {
         if (call_i > 0) if (checkStepAbort(frame, call_i, out_completed, out_exception)) |abort_err| return abort_err;
         const base = call_i * argc_per_call;
         var arg_vals: [MAX_CALL_MANY_ARGC]ActiveEngine.Value = undefined;
+        var created_args: usize = 0;
+        defer if (comptime owns_arg_handles) {
+            for (0..created_args) |ai| ActiveEngine.freeValue(frame.ctx, arg_vals[ai]);
+        };
         for (0..argc_per_call) |ai| {
-            arg_vals[ai] = backendValueFromF64(frame.ctx, args_ptr.?[base + ai]);
+            const v = backendValueFromF64(frame.ctx, args_ptr.?[base + ai]);
+            if (comptime owns_arg_handles) {
+                if (v == null) {
+                    if (out_completed) |c| c.* = call_i;
+                    return error.OutOfMemory;
+                }
+            }
+            arg_vals[ai] = v;
+            created_args = ai + 1;
         }
         const dst = if (call_i + 1 == call_count) out_last else null;
         callAndExtractOptionalF64(frame, &op_exec, fn_op.val, this_op.val, jsc_dispatch, arg_vals[0..argc_per_call], dst, out_exception) catch |err| {
+            if (err == error.InvalidArgument and dst != null) {
+                if (!op_exec.finishOkOrTeardown()) {
+                    if (out_completed) |c| c.* = call_i + 1;
+                    return error.InstanceNotFound;
+                }
+            }
             if (out_completed) |c| c.* = call_i;
             return err;
         };

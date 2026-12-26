@@ -31,7 +31,7 @@ pub const EvalResult = struct {
 };
 
 /// Log handler callback type. Consumers provide this to receive console.log output.
-pub const LogHandler = *const fn (i32, LogLevel, [*:0]const u8, ?*anyopaque) callconv(.c) void;
+pub const LogHandler = *const fn (u64, LogLevel, [*:0]const u8, ?*anyopaque) callconv(.c) void;
 
 /// Telemetry event kinds for `EngineEventHandler` (mirrors jsbay_engine_event_kind_t).
 pub const EngineEventKind = enum(c_int) {
@@ -45,7 +45,7 @@ pub const EngineEventKind = enum(c_int) {
 pub const EngineEvent = extern struct {
     struct_size: u32,
     kind: EngineEventKind,
-    instance_id: c_int,
+    engine: u64,
     status: i32 = 0,
     detail: u64 = 0,
     message: ?[*:0]const u8 = null,
@@ -65,7 +65,7 @@ pub const ErrorKind = enum(c_int) {
 pub const ErrorEvent = extern struct {
     struct_size: u32,
     kind: ErrorKind,
-    instance_id: c_int,
+    engine: u64,
     promise: u64,
     value: u64,
 };
@@ -96,8 +96,6 @@ pub const EngineConfig = struct {
     max_heap_size: usize = 0,
     /// Instance-level execution policy. Cooperative instances omit runtime interrupt watchdogs where optional and disable mid-script interrupt/budget APIs.
     execution_policy: ExecutionPolicy = .interruptible,
-    /// When true, the caller runs synchronous turns without host loop scheduling.
-    synchronous_mode: bool = false,
     /// Optional ES module loader vtable. When non-null, top-level `import` statements in sources evaluated through `engine.evalModule` / `engine.importModule` are dispatched here. The pointed-to `ModuleLoader` must outlive the engine instance — the engine does not take ownership.
     ///
     /// QuickJS / QuickJS-NG: `resolve`, `load`, and `free_resolved` are wired through the runtime module callbacks.

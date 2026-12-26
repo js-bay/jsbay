@@ -1,5 +1,5 @@
 # JS Bay CI — see docs/testing.md#ci for the matrix rationale.
-# PR fast lane routes by changed paths via `scope`; coverage shards and heavy extras run on main pushes (or PRs labeled `full-ci`). Dual-pack (-Dbackends=quickjs_ng,jsc) stays on macos (JSC needs Apple).
+# PR fast lane routes by changed paths via `scope`; coverage shards and heavy extras run on main pushes (or PRs labeled `full-ci`).
 name: CI
 
 on:
@@ -105,13 +105,13 @@ jobs:
                 ;;
               tests/android-sdk/*|tests/apple-sdk/*|tests/ci/*|tests/objc_benchmark_failure_contract.sh)
                 ;;
-              src/*|libs/*|bench/*|sdk/harmony/*|sdk/node/*|sdk/dotnet/*|tests/*|vendor/quickjs*|tools/*|scripts/bench-diff*)
+              src/*|libs/*|bench/*|sdk/common/*|sdk/harmony/*|sdk/node/*|sdk/dotnet/*|tests/*|vendor/quickjs*|tools/*|scripts/bench-diff*)
                 run_core=true
                 ;;
             esac
 
             case "$path" in
-              src/root.zig|src/engine.zig|src/backend.zig|src/backend_dispatch.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/node/*|sdk/dotnet/*|tests/c_consumer.c|tests/zig-consumer/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
+              src/root.zig|src/engine.zig|src/backend.zig|src/platform/*|src/runtime/*|src/abi/*|src/value/*|src/backend/quickjs*|vendor/quickjs*|libs/*|sdk/common/*|sdk/node/*|sdk/dotnet/*|tests/c_consumer.c|tests/zig-consumer/*|tests/node-sdk/*|tests/dotnet-sdk/*|.github/workflows/npm-packages.yml|scripts/*npm*|scripts/ci/*|global.json)
                 run_node_windows=true
                 ;;
             esac
@@ -681,7 +681,7 @@ jobs:
           zig build -Dbackend=quickjs_ng -Dlibrary-only=true -Doptimize=ReleaseFast -Dinspector-transport=false --prefix "$core" --summary all
           cmake -S sdk/node -B "$addon" -DCMAKE_BUILD_TYPE=Release -DJSBAY_LIBRARY="$core/lib/libjsbay.a" -DNODE_INCLUDE="$node_root/include/node"
           cmake --build "$addon" --config Release
-          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node tests/node-sdk/native_consumer.cjs
+          JSBAY_NODE_DISABLE_INSPECTOR_TRANSPORT=1 JSBAY_NODE_ADDON="$addon/jsbay_node.node" node --expose-gc tests/node-sdk/native_consumer.cjs
 
       - name: QuickJS GC stress
         shell: bash
@@ -868,28 +868,6 @@ jobs:
 
       - name: .NET SDK consumer (jsc)
         run: tests/dotnet-sdk/run.sh jsc
-
-      - name: Multi-engine pack filters (quickjs_ng,jsc)
-        run: |
-          set -euo pipefail
-          for test_filter in             "packed"             "create_with_options"             "adversarial"
-          do
-            zig build test-engine -Dbackends=quickjs_ng,jsc -Dtest-filter="$test_filter" --summary all
-          done
-
-      - name: Multi-engine pack rejects quickjs+quickjs_ng
-        run: |
-          set -euo pipefail
-          if output=$(zig build -Dbackends=quickjs,quickjs_ng 2>&1); then
-            echo "$output"
-            echo "::error::expected -Dbackends=quickjs,quickjs_ng to fail configure" >&2
-            exit 1
-          fi
-          echo "$output" | rg -q "QuickJS|quickjs|backends" || {
-            echo "$output"
-            echo "::error::configure failed but without an expected backends conflict message" >&2
-            exit 1
-          }
 
       - name: Build inspector demo (quickjs_ng)
         if: github.event_name != 'pull_request' || needs.scope.outputs.full_ci == 'true'

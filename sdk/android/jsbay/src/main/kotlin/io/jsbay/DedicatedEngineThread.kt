@@ -16,9 +16,9 @@ enum class DedicatedEngineThreadState {
     FAILED,
 }
 
-/** One [Engine] owned by a dedicated Looper thread. Matches the multi-instance host pattern: one owner thread per instance id, never the process main/UI thread. Construct with [start], post work with [post], and [close] on any thread (close runs on the owner thread). */
+/** One [Engine] owned by a dedicated Looper thread. Matches the multi-instance host pattern: one owner thread per Engine, never the process main/UI thread. Construct with [start], post work with [post], and [close] on any thread (close runs on the owner thread). */
 class DedicatedEngineThread private constructor(
-    val id: Int,
+    val id: Long,
     private val thread: Thread,
     private val handler: Any,
     private val postMethod: java.lang.reflect.Method,
@@ -70,12 +70,18 @@ class DedicatedEngineThread private constructor(
                     try {
                         action.run()
                     } finally {
-                        synchronized(lock) {
-                            isExecutingJob = false
-                            if (shutdownInterruptedJob) {
-                                shutdownInterruptedJob = false
-                                engineRef.get()?.clearInterrupt()
+                        val shouldClear =
+                            synchronized(lock) {
+                                isExecutingJob = false
+                                if (shutdownInterruptedJob) {
+                                    shutdownInterruptedJob = false
+                                    true
+                                } else {
+                                    false
+                                }
                             }
+                        if (shouldClear) {
+                            runCatching { engineRef.get()?.clearInterrupt() }
                         }
                     }
                 }
@@ -270,17 +276,15 @@ class DedicatedEngineThread private constructor(
         /** Creates and starts an engine on a private dedicated thread. */
         @JvmSynthetic
         operator fun invoke(
-            id: Int,
-            name: String = "jsbay-$id",
+            name: String = "jsbay-engine",
             options: EngineOptions = EngineOptions(),
-        ): DedicatedEngineThread = start(id, name, options)
+        ): DedicatedEngineThread = start(name, options)
 
         /** Starts a dedicated Looper thread, constructs [Engine] there (auto-attaches LoopDriver), and returns a handle. The creating caller's thread is not the Engine owner. Use [post] / [runOnOwner] for Engine work, then [close]. */
         @JvmStatic
         @JvmOverloads
         fun start(
-            id: Int,
-            name: String = "jsbay-$id",
+            name: String = "jsbay-engine",
             options: EngineOptions = EngineOptions(),
         ): DedicatedEngineThread {
             val ready = CountDownLatch(1)
@@ -298,7 +302,7 @@ class DedicatedEngineThread private constructor(
                         if (LoopDriver.isCurrentMainLooper() && !options.allowMainLooperAttach) {
                             throw JsBayException(Status.INVALID_ARGUMENT)
                         }
-                        val created = Engine(id, options)
+                        val created = Engine(options)
                         val looperClass = Class.forName("android.os.Looper")
                         val looper =
                             looperClass.getMethod("myLooper").invoke(null)
@@ -335,7 +339,7 @@ class DedicatedEngineThread private constructor(
             }
             val instance =
                 DedicatedEngineThread(
-                    id,
+                    engineRef.get()!!.id,
                     thread,
                     handlerRef.get()!!,
                     postRef.get()!!,

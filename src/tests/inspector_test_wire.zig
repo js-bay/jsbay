@@ -1,56 +1,125 @@
 //! TCP and WebSocket helpers shared by inspector test suites.
+//!
+//! Uses the inspector_transport portable socket layer so the same helpers compile and run on POSIX and Windows.
+
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const io = @import("../platform/io.zig");
+const socket = @import("portable_socket");
 
 pub const TestStream = struct {
-    handle: std.posix.fd_t,
+    handle: socket.Handle,
 
-    pub fn read(s: TestStream, buf: []u8) !usize {
-        return std.posix.read(s.handle, buf);
+    fn raw(self: TestStream) socket.Socket {
+        return .{ .handle = self.handle };
     }
 
-    pub fn writeAll(s: TestStream, bytes: []const u8) !void {
+    pub fn read(self: TestStream, buf: []u8) !usize {
+        return self.raw().read(buf);
+    }
+
+    pub fn writeAll(self: TestStream, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
         var off: usize = 0;
         while (off < bytes.len) {
-            const n = std.posix.system.write(s.handle, bytes.ptr + off, bytes.len - off);
-            if (n < 0) {
-                if (std.posix.errno(n) == .INTR) continue;
+            const n = self.raw().write(bytes[off..]) catch |err| {
+                if (err == error.Interrupted) continue;
                 return error.WriteFailed;
-            }
-            off += @intCast(n);
+            };
+            if (n == 0) return error.WriteFailed;
+            off += n;
         }
     }
 
-    pub fn close(s: TestStream) void {
-        _ = std.posix.system.close(s.handle);
+    pub fn close(self: TestStream) void {
+        if (self.handle == socket.invalid_handle) return;
+        self.raw().close();
+    }
+
+    /// Clear the handle after close when a deferred close must not run again.
+    pub fn invalidate(self: *TestStream) void {
+        self.handle = socket.invalid_handle;
+    }
+
+    pub fn pollReadable(self: TestStream, timeout_ms: i32) !socket.PollResult {
+        return self.raw().poll(.read, timeout_ms);
+    }
+};
+
+pub const BoundTestPort = struct {
+    listener: socket.Listener,
+
+    pub fn open() !BoundTestPort {
+        return .{ .listener = try socket.listenLoopback(0) };
+    }
+
+    pub fn port(self: BoundTestPort) u16 {
+        return self.listener.port;
+    }
+
+    pub fn close(self: BoundTestPort) void {
+        self.listener.close();
+    }
+
+    pub fn acceptStream(self: BoundTestPort) !TestStream {
+        const deadline = io.monotonicMilliseconds() + 5_000;
+        while (io.monotonicMilliseconds() < deadline) {
+            switch (try self.listener.accept()) {
+                .accepted => |handle| return .{ .handle = handle },
+                .retry => io.sleepMs(1),
+            }
+        }
+        return error.AcceptFailed;
     }
 };
 
 pub fn connectLoopback(port: u16) !TestStream {
-    const raw_fd = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    if (raw_fd < 0) return error.SocketFailed;
-    const fd: std.posix.fd_t = @intCast(raw_fd);
-    errdefer _ = std.posix.system.close(fd);
-    var addr: std.posix.sockaddr.in = .{
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, 0x7F000001), // 127.0.0.1
-    };
-    if (std.posix.system.connect(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) < 0) return error.ConnectFailed;
-    return .{ .handle = fd };
+    const client = try socket.connectLoopback(port);
+    return .{ .handle = client.handle };
+}
+
+/// Apply a short receive timeout so reads return WouldBlock instead of blocking forever.
+/// POSIX uses SO_RCVTIMEO; Windows uses non-blocking mode with the same WouldBlock surface.
+pub fn setShortReceiveTimeout(stream: TestStream) !void {
+    if (builtin.os.tag == .windows) {
+        try (socket.Socket{ .handle = stream.handle }).setNonBlocking(true);
+        return;
+    }
+    var tv: std.posix.timeval = .{ .sec = 0, .usec = 50_000 };
+    try std.posix.setsockopt(
+        @intCast(stream.handle),
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&tv),
+    );
 }
 
 pub fn connect(port: u16) !TestStream {
     const stream = try connectLoopback(port);
-    // Apply SO_RCVTIMEO so reads return EAGAIN after ~50ms instead of blocking. The tests poll read + tickInstance in a loop; without a timeout, evaluate responses that require a JS-thread tick can't arrive because the test is stuck in a blocking read.
-    var tv: std.posix.timeval = .{ .sec = 0, .usec = 50_000 };
-    std.posix.setsockopt(
-        stream.handle,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        std.mem.asBytes(&tv),
-    ) catch {};
+    // Apply SO_RCVTIMEO / nonblocking so reads return WouldBlock after a short wait instead of blocking. The tests poll read + tickInstance in a loop; without a timeout, evaluate responses that require a JS-thread tick can't arrive because the test is stuck in a blocking read.
+    setShortReceiveTimeout(stream) catch {};
     return stream;
+}
+
+pub fn openSocketPair(with_receive_timeout: bool) !struct { client: TestStream, server: TestStream } {
+    const listener = try BoundTestPort.open();
+    defer listener.close();
+    const client = if (with_receive_timeout) try connect(listener.port()) else try connectLoopback(listener.port());
+    errdefer client.close();
+    const server = try listener.acceptStream();
+    return .{ .client = client, .server = server };
+}
+
+fn waitReadable(stream: TestStream, deadline: i64) !void {
+    while (true) {
+        const remaining = deadline - io.monotonicMilliseconds();
+        if (remaining <= 0) return error.FrameTimeout;
+        const polled = try stream.pollReadable(@intCast(@min(remaining, std.math.maxInt(i32))));
+        if (polled.timed_out) return error.FrameTimeout;
+        // A peer close can arrive with unread bytes still buffered. Treat readiness or close as a signal to attempt read; only a zero-length read is EOF.
+        if (polled.ready or polled.closed) return;
+    }
 }
 
 pub fn readUntilEof(alloc: std.mem.Allocator, stream: TestStream, out: *std.ArrayList(u8)) !void {
@@ -61,11 +130,10 @@ pub fn readUntilEofWithTimeout(alloc: std.mem.Allocator, stream: TestStream, out
     const deadline = io.monotonicMilliseconds() + @as(i64, @intCast(timeout_ms));
     var buf: [4096]u8 = undefined;
     while (true) {
-        const remaining = deadline - io.monotonicMilliseconds();
-        if (remaining <= 0) return error.HttpResponseTimeout;
-        // Poll up to the caller's deadline so SO_RCVTIMEO WouldBlock splits do not masquerade as EOF.
-        var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, @intCast(@min(remaining, std.math.maxInt(i32)))) == 0) return error.HttpResponseTimeout;
+        waitReadable(stream, deadline) catch |err| switch (err) {
+            error.FrameTimeout => return error.HttpResponseTimeout,
+            else => return err,
+        };
         const n = stream.read(&buf) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
@@ -85,11 +153,10 @@ pub fn readHttpHeadersWithTimeout(alloc: std.mem.Allocator, stream: TestStream, 
     const deadline = io.monotonicMilliseconds() + @as(i64, @intCast(timeout_ms));
     var buf: [1]u8 = undefined;
     while (true) {
-        const remaining = deadline - io.monotonicMilliseconds();
-        if (remaining <= 0) return error.HttpHeadersTimeout;
-        // Poll first so a failed SO_RCVTIMEO setup cannot leave this helper blocked past its deadline.
-        var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, @intCast(@min(remaining, std.math.maxInt(i32)))) == 0) return error.HttpHeadersTimeout;
+        waitReadable(stream, deadline) catch |err| switch (err) {
+            error.FrameTimeout => return error.HttpHeadersTimeout,
+            else => return err,
+        };
         const n = stream.read(&buf) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
@@ -173,7 +240,12 @@ pub const FrameReader = struct {
         self.payload = null;
     }
 
-    fn readPartial(self: *FrameReader, target: []u8, have: *usize) !bool {
+    fn readPartial(self: *FrameReader, target: []u8, have: *usize, deadline: i64) !bool {
+        const remaining = deadline - io.milliTimestamp();
+        if (remaining <= 0) return false;
+        const polled = try self.stream.pollReadable(@intCast(@min(remaining, std.math.maxInt(i32))));
+        if (polled.timed_out) return false;
+        if (!polled.ready and !polled.closed) return false;
         const n = self.stream.read(target[have.*..]) catch |err| switch (err) {
             error.WouldBlock => return false,
             else => return err,
@@ -203,18 +275,18 @@ pub const FrameReader = struct {
         errdefer self.deinit(alloc);
         while (io.milliTimestamp() < deadline) {
             if (self.header_len < self.header.len) {
-                if (!try self.readPartial(&self.header, &self.header_len)) return null;
+                if (!try self.readPartial(&self.header, &self.header_len, deadline)) return null;
                 if (self.header_len < self.header.len) continue;
                 const encoded_len = self.header[1] & 0x7f;
                 self.extended_need = if (encoded_len == 126) 2 else if (encoded_len == 127) 8 else 0;
             }
             if (self.extended_len < self.extended_need) {
-                if (!try self.readPartial(self.extended[0..self.extended_need], &self.extended_len)) return null;
+                if (!try self.readPartial(self.extended[0..self.extended_need], &self.extended_len, deadline)) return null;
                 if (self.extended_len < self.extended_need) continue;
             }
             if (self.payload == null) try self.beginPayload(alloc);
             if (self.payload_read < self.payload_len) {
-                if (!try self.readPartial(self.payload.?[0..self.payload_len], &self.payload_read)) return null;
+                if (!try self.readPartial(self.payload.?[0..self.payload_len], &self.payload_read, deadline)) return null;
                 if (self.payload_read < self.payload_len) continue;
             }
             const frame = Frame{ .opcode = self.header[0] & 0x0f, .payload = self.payload.? };

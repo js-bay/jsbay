@@ -51,7 +51,7 @@ static jsbay_status_t eval_number_turn(jsbay_scope_t scope, void *user_data) {
     return JSBAY_OK;
 }
 
-static int eval_number(int id, const char *source) {
+static int eval_number(jsbay_engine_t id, const char *source) {
     struct eval_number_ctx ctx = {source, 1};
     if (jsbay_engine_with_turn(id, eval_number_turn, &ctx) != JSBAY_OK)
         return 1;
@@ -73,7 +73,7 @@ static jsbay_status_t text_json_turn(jsbay_scope_t scope, void *user_data) {
     return JSBAY_OK;
 }
 
-static int text_json(int id) {
+static int text_json(jsbay_engine_t id) {
     int failed = 1;
     if (jsbay_engine_with_turn(id, text_json_turn, &failed) != JSBAY_OK)
         return 1;
@@ -97,14 +97,14 @@ static jsbay_status_t buffer_copy_turn(jsbay_scope_t scope, void *user_data) {
     return JSBAY_OK;
 }
 
-static int buffer_copy(int id, const uint8_t *input) {
+static int buffer_copy(jsbay_engine_t id, const uint8_t *input) {
     struct buffer_copy_ctx ctx = {input, 1};
     if (jsbay_engine_with_turn(id, buffer_copy_turn, &ctx) != JSBAY_OK)
         return 1;
     return ctx.failed;
 }
 
-static uint64_t measure_eval(int id) {
+static uint64_t measure_eval(jsbay_engine_t id) {
     for (unsigned i = 0; i < WARMUP; ++i)
         if (eval_number(id, "var n=0; for(var i=0;i<64;i++)n+=i; 42") != 0)
             return 0;
@@ -115,7 +115,7 @@ static uint64_t measure_eval(int id) {
     return now_ns() - start;
 }
 
-static uint64_t measure_callback(int id) {
+static uint64_t measure_callback(jsbay_engine_t id) {
     for (unsigned i = 0; i < WARMUP; ++i)
         if (eval_number(id, "benchCallback()") != 0)
             return 0;
@@ -126,7 +126,7 @@ static uint64_t measure_callback(int id) {
     return now_ns() - start;
 }
 
-static uint64_t measure_text_json(int id) {
+static uint64_t measure_text_json(jsbay_engine_t id) {
     for (unsigned i = 0; i < WARMUP; ++i)
         if (text_json(id) != 0)
             return 0;
@@ -137,7 +137,7 @@ static uint64_t measure_text_json(int id) {
     return now_ns() - start;
 }
 
-static uint64_t measure_buffer(int id) {
+static uint64_t measure_buffer(jsbay_engine_t id) {
     uint8_t input[PAYLOAD_BYTES];
     memset(input, 7, sizeof(input));
     for (unsigned i = 0; i < WARMUP; ++i)
@@ -152,15 +152,15 @@ static uint64_t measure_buffer(int id) {
 
 static uint64_t measure_lifecycle(void) {
     for (unsigned i = 0; i < WARMUP; ++i) {
-        const int id = 900000 + (int)i;
-        if (!jsbay_engine_create(id, NULL, NULL) || eval_number(id, "42") != 0)
+        jsbay_engine_t id = JSBAY_ENGINE_INVALID;
+        if (jsbay_engine_create(NULL, &id) != JSBAY_OK || eval_number(id, "42") != 0)
             return 0;
         jsbay_engine_destroy(id);
     }
     uint64_t start = now_ns();
     for (unsigned i = 0; i < 100; ++i) {
-        const int id = 900100 + (int)i;
-        if (!jsbay_engine_create(id, NULL, NULL) || eval_number(id, "42") != 0)
+        jsbay_engine_t id = JSBAY_ENGINE_INVALID;
+        if (jsbay_engine_create(NULL, &id) != JSBAY_OK || eval_number(id, "42") != 0)
             return 0;
         jsbay_engine_destroy(id);
     }
@@ -168,9 +168,9 @@ static uint64_t measure_lifecycle(void) {
 }
 
 int main(void) {
-    const int id = 899999;
+    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
     jsbay_value_t function = 0, exception = 0;
-    if (!jsbay_engine_create(id, NULL, NULL) ||
+    if (jsbay_engine_create(NULL, &id) != JSBAY_OK ||
         jsbay_engine_bind_local(id, TEXT("benchCallback"), add_one, NULL, NULL, &function, &exception) !=
             JSBAY_OK ||
         release_value(function))

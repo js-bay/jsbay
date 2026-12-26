@@ -57,7 +57,7 @@ function attachLoop(engine) {
 }
 
 function cycle(id, keepClosedValues) {
-  const engine = native.create(id)
+  const engine = native.create()
   const stop = attachLoop(engine)
   let escaped
   const binding = native.bind(engine, 'lifecycleEcho', (_this, input) => {
@@ -101,7 +101,7 @@ async function serialCreateClose() {
 }
 
 function residentGcPressure() {
-  const engine = native.create(11500)
+  const engine = native.create()
   const stop = attachLoop(engine)
   try {
     const warmup = native.evaluate(engine, '(() => new Array(4096).fill("warm").join(""))()', 'resident-gc.js')
@@ -132,7 +132,7 @@ async function partialMultiInstanceClose() {
   sample('multi-before')
   try {
     for (let index = 0; index < 12; index += 1) {
-      const engine = native.create(12000 + index)
+      const engine = native.create()
       engines.push(engine)
       stops.push(attachLoop(engine))
       const value = native.evaluate(engine, `globalThis.owner=${index}; setTimeout(() => { globalThis.timer=${index} }, 60000); owner`, 'multi-instance.js')
@@ -186,9 +186,9 @@ async function workerEnvironmentCleanup() {
       const id = 13000 + batch * 40 + index
       const code = await runNoCloseWorker(process.env.JSBAY_HARMONY_NODE, id, 'jsbay')
       expect(typeof code === 'number', `worker ${id}: termination has no exit code`)
-      const engine = native.create(id)
+      const engine = native.create()
       const value = native.evaluate(engine, '6 * 7', 'worker-reuse.js')
-      try { expect(native.toNumber(value) === 42, `worker ${id}: instance id is not reusable`) } finally { release(value) }
+      try { expect(native.toNumber(value) === 42, `worker ${id}: engine cannot be created again`) } finally { release(value) }
       native.close(engine)
     }
     assertGlobalIdle(`worker-environment-cleanup-${batch}`)
@@ -227,7 +227,7 @@ if (!require('worker_threads').isMainThread) {
     require('worker_threads').parentPort.postMessage({ ready: true })
   } else {
     const n = require(data.addon)
-    const engine = n.create(data.id)
+    const engine = n.create()
     n.attachLoop(engine, () => {})
     const value = n.evaluate(engine, 'setInterval(() => {}, 60000); new Array(2048).fill(1); 0', 'worker-no-close.js')
     n.release(value)

@@ -246,14 +246,14 @@ test "host: emitJson survives a native callback that destroys its registered ins
         }
     };
 
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const eng = try helpers.createHandle();
+    const id = helpers.internalId(eng);
     const ctx = engine.getContext(id) orelse return error.NoContext;
     var state = Destroy{ .id = id };
     var native: u64 = 0;
     var exception: u64 = 0;
     const native_name = "__host_destroy_from_callback__";
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(id, .{ .data = native_name.ptr, .len = native_name.len }, Destroy.callback, &state, null, &native, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_local(eng, .{ .data = native_name.ptr, .len = native_name.len }, Destroy.callback, &state, null, &native, &exception));
     defer _ = c_api.jsbay_value_release(native);
     try installScript(ctx, "globalThis.__host_lifetime_handler__ = () => __host_destroy_from_callback__();");
 

@@ -30,8 +30,7 @@ workerPort.onmessage = (e: MessageEvents): void => {
   const command = data['command'] as string;
   try {
     if (command === 'init-owner-close') {
-      const instanceId = data['instanceId'] as number;
-      engine = Engine.create(instanceId);
+      engine = Engine.create();
       stopBinding = engine.bind('stopWorkerLoop', (_this: Value, _args: Value[]): Value => {
         engine!.stopLoop();
         return engine!.undefined();
@@ -45,8 +44,7 @@ workerPort.onmessage = (e: MessageEvents): void => {
       return;
     }
     if (command === 'init-no-close') {
-      const instanceId = data['instanceId'] as number;
-      engine = Engine.create(instanceId);
+      engine = Engine.create();
       const setup = engine.evaluate(
         'globalThis.__spin=0; setInterval(() => { __spin++ }, 20); 0',
         'orphan-timer.js');

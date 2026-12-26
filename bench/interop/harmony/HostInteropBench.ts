@@ -25,7 +25,7 @@ function expectNumber(engine: Engine, source: string): void {
   } finally { value.close(); }
 }
 
-const engine = Engine.create(1700001);
+const engine = Engine.create();
 try {
   const binding = engine.bind('benchCallback', (_self: Value, _args: Value[]): Value => engine.newNumber(42));
   try {
@@ -46,7 +46,7 @@ try {
       } finally { value.close(); }
     });
     const lifeTime = elapsed(() => {
-      const life = Engine.create(1800000 + Math.floor(Number(process.hrtime.bigint() % 100000n)));
+      const life = Engine.create();
       try { expectNumber(life, '42'); } finally { life.close(); }
     }, 100);
     console.log(`${evalTime} ${callbackTime} ${textTime} ${bufferTime} ${lifeTime}`);

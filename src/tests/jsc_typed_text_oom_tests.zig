@@ -11,10 +11,11 @@ const api_out_of_memory: c_int = 6;
 
 test "JSC typed text conversion OOM does not read or write the empty key" {
     if (comptime !backend.isJscApiBackend(backend.active_backend)) return error.SkipZigTest;
+    const helpers = @import("test_helpers.zig");
     const common = @import("../backend/jsc/common.zig");
-    const id = @import("test_helpers.zig").nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
+    const id = helpers.internalId(eng);
     {
         const ctx = engine.getContext(id) orelse return error.MissingContext;
         common.failNextTypedStringForTesting();
@@ -145,7 +146,7 @@ test "JSC typed text conversion OOM does not read or write the empty key" {
             }
         };
         var body = TurnBody{};
-        try testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(id, TurnBody.run, &body));
+        try testing.expectEqual(api_ok, c_api.jsbay_engine_with_turn(eng, TurnBody.run, &body));
         if (body.err) |e| return e;
 
         const empty = common.jsStringFromSlice("") orelse return error.MissingEmptyString;

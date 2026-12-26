@@ -240,6 +240,7 @@ typedef struct {
 typedef struct {
     bool value;
     HermesValue exception;
+    bool oom;
 } HermesBoolOpResult;
 
 HermesOpResult hermes_get_property_result(JsbayHermesContext *ctx, HermesValue obj, const char *key);

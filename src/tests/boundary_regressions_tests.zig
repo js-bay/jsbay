@@ -8,7 +8,6 @@ const engine = @import("../engine.zig");
 const value_mod = @import("../value/root.zig");
 const buffers = @import("../value/buffers.zig");
 const api_value = @import("../abi/api_value.zig");
-const packed_value_bytes = @import("../abi/packed_value_bytes.zig");
 const sso_api = @import("../abi/sso_api.zig");
 const helpers = @import("test_helpers.zig");
 
@@ -87,15 +86,14 @@ test "regression: forged invalid UTF-8 SSO tag is rejected as stale across C ABI
     try testing.expectEqual(@as(c_int, 5), Sso.toUtf8(forged_sso, &buf, &out_len));
     try testing.expectEqual(@as(usize, 0), out_len);
 
-    var dup_buf: [16]u8 = undefined;
-    try testing.expectEqual(packed_value_bytes.PackedDupResult.stale, packed_value_bytes.packedDupBytes(forged_sso, 1, backend.active_backend, &dup_buf));
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    var engine_handle: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &engine_handle));
+    defer _ = c_api.jsbay_engine_destroy(engine_handle);
+    const id = helpers.internalId(engine_handle);
     try testing.expect(api_value.takeOwnedOrSynthesize(id, forged_sso) == null);
 
     const Probe = struct {
-        instance_id: i32,
+        engine_handle: u64,
         ok: bool = false,
         fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(raw orelse return 2));
@@ -120,7 +118,7 @@ test "regression: forged invalid UTF-8 SSO tag is rejected as stale across C ABI
             var num: f64 = 0;
 
             const Inner = struct {
-                instance_id: i32 = 0,
+                engine_handle: u64 = 0,
                 ok: bool = false,
                 fn run(child_scope: u64, inner_raw: ?*anyopaque) callconv(.c) c_int {
                     const inner: *@This() = @ptrCast(@alignCast(inner_raw orelse return 2));
@@ -153,8 +151,8 @@ test "regression: forged invalid UTF-8 SSO tag is rejected as stale across C ABI
                 if (c_api.jsbay_local_to_bool(scope, bad, &flag) != 5) return 16;
                 if (c_api.jsbay_local_to_number(scope, bad, &num) != 5) return 17;
             }
-            var inner = Inner{ .instance_id = self.instance_id };
-            if (c_api.jsbay_engine_with_turn(self.instance_id, Inner.run, &inner) != 0 or !inner.ok) return 18;
+            var inner = Inner{ .engine_handle = self.engine_handle };
+            if (c_api.jsbay_engine_with_turn(self.engine_handle, Inner.run, &inner) != 0 or !inner.ok) return 18;
 
             if (c_api.jsbay_local_to_utf8_into(scope, forged_sso, &u8_buf, u8_buf.len, &u8_len, &lex) != 5) return 2;
 
@@ -169,8 +167,8 @@ test "regression: forged invalid UTF-8 SSO tag is rejected as stale across C ABI
             return 0;
         }
     };
-    var probe = Probe{ .instance_id = id };
-    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(id, Probe.run, &probe));
+    var probe = Probe{ .engine_handle = engine_handle };
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(engine_handle, Probe.run, &probe));
     try testing.expect(probe.ok);
 
     // Explicitly instantiate and exercise value_operation.pinValue & duplicateForConsume.

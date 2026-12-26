@@ -140,7 +140,7 @@ pub fn create(
             var event = types.ErrorEvent{
                 .struct_size = @sizeOf(types.ErrorEvent),
                 .kind = kind,
-                .instance_id = instance_id,
+                .engine = @import("../../abi/engine_handle.zig").handleForInstance(instance_id),
                 .promise = promise_handle,
                 .value = value_handle,
             };

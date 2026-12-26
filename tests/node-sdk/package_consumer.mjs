@@ -29,7 +29,7 @@ if (publicVersion) {
 const addon = require(name)
 
 assert.equal(typeof addon.Engine.create, 'function')
-const engine = addon.Engine.create({ instanceId: 4381 })
+const engine = addon.Engine.create()
 try {
   assert.equal(engine.evaluate('6 * 7', 'package.mjs'), 42)
 } finally {

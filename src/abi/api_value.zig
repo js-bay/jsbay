@@ -165,6 +165,9 @@ pub fn isInitialized() bool {
     return Dir.isInitialized();
 }
 
+/// True when the most recent noteCreated failure on this thread was a shard allocation failure or exhaustion of the value-shard route table.
+pub threadlocal var last_note_created_oom: bool = false;
+
 /// Allocate and publish a thread-confined ValueShard for a newly created instance.
 pub fn noteCreated(instance_id: i32) bool {
     return noteCreatedImpl(instance_id, null);
@@ -176,6 +179,7 @@ pub fn noteCreatedForGeneration(instance_id: i32, expected_generation: u64) bool
 }
 
 fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
+    last_note_created_oom = false;
     const lease = instance_map.beginControlPlane(instance_id);
     defer if (lease) |l| l.end();
     const maybe_inst: ?*instance_map.EngineInstance = if (lease) |l| blk: {
@@ -200,12 +204,18 @@ fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) bool {
         turn_directory.ensureRouteForInstance(instance_id, inst.generation) orelse turn_directory.NO_ROUTE
     else
         turn_directory.NO_ROUTE;
-    const shard = Dir.createShard(alloc, instance_id, .{
+    const shard = Dir.createShardTyped(alloc, instance_id, .{
         .instance_id = instance_id,
         .turn_route_id = turn_route_id,
         .engine_generation = eng_gen,
         .owner_thread_id = owner_tid,
-    }) orelse return false;
+    }) catch |err| {
+        last_note_created_oom = switch (err) {
+            error.OutOfMemory, error.HandleExhausted => true,
+            error.NotInitialized, error.DuplicateKey => false,
+        };
+        return false;
+    };
     if (maybe_inst) |inst| @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);
     return true;
 }
@@ -310,7 +320,7 @@ pub inline fn ownerThreadId(instance_id: i32) ?u64 {
 /// Public Value operations use this to enforce the owner-thread contract.
 pub inline fn isOwner(instance_id: i32) bool {
     const tid = ownerThreadId(instance_id) orelse return false;
-    return tid == @import("../runtime/engine_thread.zig").currentThreadIdFast();
+    return tid == @import("../runtime/owner_admission.zig").currentThreadIdFast();
 }
 
 /// True while noteCreated has recorded an owner and dropInstance has not yet cleared it.
@@ -584,26 +594,30 @@ pub fn freeTaken(entry: Entry) void {
     if (instance_map.getPtrs(entry.instance_id)) |ptrs| ActiveEngine.freeValue(ptrs.ctx, entry.value);
 }
 
-pub const RetainRefResult = union(enum) {
+pub const RetainResult = union(enum) {
     ok: u64,
     stale,
     out_of_memory,
 };
 
 /// Duplicate a backend value from a pre-decoded SlotRef within an already-admitted shard.
-pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) RetainRefResult {
+pub inline fn retainRefInShardResult(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) RetainResult {
     const found = shard.lookupLive(ref) orelse return .stale;
     return switch (found.value) {
         .backend => |v| blk: {
-            const duplicate = validateDuplicatedValue(ctx, v, ActiveEngine.dupValue(ctx, v)) orelse return .out_of_memory;
-            const handle = putOwnedOnShard(shard, duplicate) orelse {
+            const duplicate = validateDuplicatedValue(ctx, v, ActiveEngine.dupValue(ctx, v)) orelse break :blk .out_of_memory;
+            const h = putOwnedOnShard(shard, duplicate) orelse {
                 ActiveEngine.freeValue(ctx, duplicate);
-                return .out_of_memory;
+                break :blk .out_of_memory;
             };
-            break :blk .{ .ok = handle };
+            break :blk .{ .ok = h };
         },
         else => |sv| if (putScalarOnShard(shard, sv)) |h| .{ .ok = h } else .out_of_memory,
     };
+}
+
+pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) RetainResult {
+    return retainRefInShardResult(shard, ctx, ref);
 }
 
 /// Duplicate a backend value within an already-admitted shard and store the duplicate as a new handle.
@@ -618,22 +632,30 @@ pub fn retainInShard(shard: *ValueShard, ctx: ActiveEngine.Context, value: u64) 
 }
 
 /// Duplicate a backend value and store the duplicate as a new handle.
-pub fn retain(value: u64) ?u64 {
+pub fn retainResult(value: u64) RetainResult {
     const val = HyperValue{ .raw = value };
-    if (val.isPrimitive()) return value;
-    const d = Codec.decode(value) orelse return null;
-    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
+    if (val.isPrimitive()) return .{ .ok = value };
+    const d = Codec.decode(value) orelse return .stale;
+    const meta = Dir.metaForLiveRef(d.ref) orelse return .stale;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    if (meta.owner_thread_id != cur_tid) return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
-    if (found.meta.owner_thread_id != cur_tid) return null;
+    if (meta.owner_thread_id != cur_tid) return .stale;
+    const found = Dir.shardForRef(d.ref) orelse return .stale;
+    if (found.meta.owner_thread_id != cur_tid) return .stale;
     const sv = found.page.payloads[found.offset];
-    if (sv != .backend) return putScalarOnShard(found.shard, sv);
-    const ctx = (instance_map.getPtrs(found.meta.instance_id) orelse return null).ctx;
-    const duplicate = validateDuplicatedValue(ctx, sv.backend, ActiveEngine.dupValue(ctx, sv.backend)) orelse return null;
-    return putOwnedOnShard(found.shard, duplicate) orelse {
+    if (sv != .backend) return if (putScalarOnShard(found.shard, sv)) |h| .{ .ok = h } else .out_of_memory;
+    const ctx = (instance_map.getPtrs(found.meta.instance_id) orelse return .stale).ctx;
+    const duplicate = validateDuplicatedValue(ctx, sv.backend, ActiveEngine.dupValue(ctx, sv.backend)) orelse return .out_of_memory;
+    const h = putOwnedOnShard(found.shard, duplicate) orelse {
         ActiveEngine.freeValue(ctx, duplicate);
-        return null;
+        return .out_of_memory;
+    };
+    return .{ .ok = h };
+}
+
+pub fn retain(value: u64) ?u64 {
+    return switch (retainResult(value)) {
+        .ok => |h| h,
+        .stale, .out_of_memory => null,
     };
 }
 

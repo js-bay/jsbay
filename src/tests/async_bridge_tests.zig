@@ -9,7 +9,7 @@ const host_value = @import("../abi/host_value.zig");
 const c_api = @import("../c_api.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const backend = @import("../backend.zig");
 const errors = @import("../value/errors.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
@@ -203,7 +203,7 @@ const DestroyAwait = struct {
     entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn log(_: i32, _: types.LogLevel, _: [*:0]const u8, user: ?*anyopaque) callconv(.c) void {
+    fn log(_: u64, _: types.LogLevel, _: [*:0]const u8, user: ?*anyopaque) callconv(.c) void {
         const self: *DestroyAwait = @ptrCast(@alignCast(user.?));
         self.entered.store(true, .seq_cst);
     }
@@ -248,10 +248,10 @@ test "async_bridge: destroy releases a pending await" {
 const SelfDestroyAwait = struct {
     called: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn log(instance_id: i32, _: types.LogLevel, _: [*:0]const u8, user: ?*anyopaque) callconv(.c) void {
+    fn log(instance_id: u64, _: types.LogLevel, _: [*:0]const u8, user: ?*anyopaque) callconv(.c) void {
         const self: *SelfDestroyAwait = @ptrCast(@alignCast(user.?));
         self.called.store(true, .seq_cst);
-        engine.destroy(instance_id);
+        engine.destroy(helpers.internalId(instance_id));
     }
 };
 
@@ -297,7 +297,7 @@ const ShutdownCancelAwait = struct {
 
     fn cancelAfterReady(self: *ShutdownCancelAwait) void {
         waitForOrExit(&self.ready, 1_000, "awaitPromise did not install its pending handler");
-        self.cancel_accepted.store(c_api.jsbay_engine_cancel(self.instance_id, self.generation), .seq_cst);
+        self.cancel_accepted.store(c_api.jsbay_engine_cancel(helpers.handleForInstance(self.instance_id)) == 0, .seq_cst);
         const started = io.monotonicMilliseconds();
         while (!self.owner_done.load(.seq_cst)) {
             if (io.monotonicMilliseconds() - started >= 1_000) {

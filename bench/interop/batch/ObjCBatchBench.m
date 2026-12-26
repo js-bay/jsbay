@@ -15,7 +15,7 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         const char *backend = argc > 1 ? argv[1] : "quickjs_ng";
         NSError *error = nil;
-        JSBayEngine *engine = [[JSBayEngine alloc] initWithIdentifier:1
+        JSBayEngine *engine = [[JSBayEngine alloc] initWithLimits:nil
                                                allowMainRunLoopAttach:YES
                                                                 error:&error];
         if (!engine) {

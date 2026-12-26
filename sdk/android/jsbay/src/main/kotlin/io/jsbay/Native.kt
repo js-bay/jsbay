@@ -6,10 +6,9 @@ internal object Native {
         System.loadLibrary("jsbay_android")
     }
 
-    external fun create(id: Int): Boolean
+    external fun create(): Long
 
     external fun createEx(
-        id: Int,
         maxTimers: Long,
         maxTsfnHandles: Long,
         maxPendingCalls: Long,
@@ -19,17 +18,8 @@ internal object Native {
         synchronous: Boolean,
     ): Long
 
-    external fun createWithLimits(
-        id: Int,
-        maxTimers: Long,
-        maxTsfnHandles: Long,
-        maxPendingCalls: Long,
-        maxPendingBytes: Long,
-        maxPendingTasks: Long,
-    ): Boolean
-
     external fun setResourceLimits(
-        id: Int,
+        id: Long,
         maxTimers: Long,
         maxTsfnHandles: Long,
         maxPendingCalls: Long,
@@ -37,106 +27,96 @@ internal object Native {
         maxPendingTasks: Long,
     ): Boolean
 
-    external fun resourceUsage(id: Int): LongArray?
+    external fun resourceUsage(id: Long): LongArray?
 
     external fun globalResourceUsage(): LongArray?
 
     external fun createWithHandlers(
-        id: Int,
         logHandler: LogHandler?,
         eventHandler: EventHandler?,
-    ): Boolean
+    ): Long
 
-    external fun destroy(id: Int)
+    external fun destroy(id: Long)
 
     external fun setEventHandler(
-        id: Int,
+        id: Long,
         eventHandler: EventHandler?,
     ): Boolean
 
-    external fun getMemoryUsage(id: Int): LongArray?
+    external fun getMemoryUsage(id: Long): LongArray?
 
-    external fun runGc(id: Int): Boolean
+    external fun runGc(id: Long): Boolean
 
-    external fun requestInterrupt(id: Int): Boolean
+    external fun requestInterrupt(id: Long): Boolean
 
-    external fun clearInterrupt(id: Int): Boolean
+    external fun clearInterrupt(id: Long): Boolean
 
     external fun timeLimit(
-        id: Int,
+        id: Long,
         millis: Long,
     ): Boolean
 
     external fun executionBudget(
-        id: Int,
+        id: Long,
         millis: Long,
     ): Boolean
 
     external fun memoryLimit(
-        id: Int,
+        id: Long,
         bytes: Long,
     ): Boolean
 
-    external fun attachLoop(id: Int): Long
+    external fun attachLoop(id: Long): Long
 
     external fun detachLoop(
-        id: Int,
+        id: Long,
         binding: Long,
     ): Int
 
-    external fun loopStatus(id: Int): Int
+    external fun loopStatus(id: Long): Int
 
-    external fun runLoop(id: Int): Int
+    external fun runLoop(id: Long): Int
 
-    external fun stopLoop(id: Int): Boolean
+    external fun stopLoop(id: Long): Boolean
 
-    external fun suspendLoop(id: Int): Boolean
+    external fun suspendLoop(id: Long): Boolean
 
-    external fun resumeLoop(id: Int): Boolean
+    external fun resumeLoop(id: Long): Boolean
 
-    external fun isSuspended(id: Int): Boolean
+    external fun isSuspended(id: Long): Boolean
 
     external fun setAdmissionClass(
-        id: Int,
+        id: Long,
         cls: Int,
     ): Boolean
 
-    external fun getAdmissionClass(id: Int): Int
+    external fun getAdmissionClass(id: Long): Int
 
-    external fun listEngines(): IntArray
+    external fun listEngines(): LongArray
 
-    external fun snapshotEngine(id: Int): LongArray?
+    external fun snapshotEngine(id: Long): LongArray?
 
-    external fun cancel(
-        id: Int,
-        generation: Long,
-    ): Boolean
+    external fun cancel(id: Long): Boolean
 
     external fun postScript(
-        id: Int,
-        generation: Long,
+        id: Long,
         source: ByteArray,
         filename: String,
         callback: SubmissionCallback?,
     ): Boolean
 
     external fun postFence(
-        id: Int,
-        generation: Long,
+        id: Long,
         sealShutdown: Boolean,
         callback: SubmissionCallback?,
     ): Boolean
 
     external fun beginShutdown(
-        id: Int,
-        generation: Long,
+        id: Long,
         millis: Long,
     ): Boolean
 
-    external fun shutdownStatus(
-        id: Int,
-        generation: Long,
-    ): LongArray?
+    external fun shutdownStatus(id: Long): LongArray?
 
     external fun runLoopTask(
         binding: Long,
@@ -144,7 +124,7 @@ internal object Native {
     )
 
     external fun evaluate(
-        id: Int,
+        id: Long,
         source: ByteArray,
         filename: String,
         dir: String?,
@@ -160,98 +140,98 @@ internal object Native {
 
     external fun type(
         engine: Engine,
-        id: Int,
+        id: Long,
         value: Long,
     ): Int
 
     external fun number(
         engine: Engine,
-        id: Int,
+        id: Long,
         value: Long,
     ): Double
 
     external fun bool(
         engine: Engine,
-        id: Int,
+        id: Long,
         value: Long,
     ): Boolean
 
     external fun toUtf8(
         engine: Engine,
-        id: Int,
+        id: Long,
         value: Long,
     ): String
 
     external fun toJson(
         engine: Engine,
-        id: Int,
+        id: Long,
         value: Long,
     ): String
 
     external fun get(
-        id: Int,
+        id: Long,
         value: Long,
         key: String,
     ): LongArray
 
     external fun set(
         engine: Engine,
-        id: Int,
+        id: Long,
         objectValue: Long,
         key: String,
         value: Long,
     )
 
     external fun call(
-        id: Int,
+        id: Long,
         function: Long,
         thisValue: Long,
         args: LongArray,
     ): LongArray
 
     external fun construct(
-        id: Int,
+        id: Long,
         function: Long,
         args: LongArray,
     ): LongArray
 
     external fun has(
-        id: Int,
+        id: Long,
         value: Long,
         key: String,
     ): LongArray
 
     external fun delete(
-        id: Int,
+        id: Long,
         value: Long,
         key: String,
     ): LongArray
 
     external fun keys(
-        id: Int,
+        id: Long,
         value: Long,
     ): LongArray
 
     external fun instanceOf(
-        id: Int,
+        id: Long,
         value: Long,
         constructor: Long,
     ): LongArray
 
-    external fun undefined(id: Int): LongArray
+    external fun undefined(id: Long): LongArray
 
-    external fun nullValue(id: Int): LongArray
+    external fun nullValue(id: Long): LongArray
 
-    external fun global(id: Int): LongArray
+    external fun global(id: Long): LongArray
 
     external fun bind(
-        id: Int,
+        id: Long,
         name: String,
         callback: Callback,
     ): LongArray
 
     external fun bindSync(
-        id: Int,
+        id: Long,
         name: String,
         starter: SyncStarter,
         timeoutMillis: Long,
@@ -265,68 +245,68 @@ internal object Native {
     ): Int
 
     external fun startInspector(
-        id: Int,
+        id: Long,
         port: Short,
     ): Int
 
-    external fun stopInspector(id: Int)
+    external fun stopInspector(id: Long)
 
     external fun newBool(
-        id: Int,
+        id: Long,
         value: Boolean,
     ): LongArray
 
     external fun newNumber(
-        id: Int,
+        id: Long,
         value: Double,
     ): LongArray
 
     external fun newString(
-        id: Int,
+        id: Long,
         value: String,
     ): LongArray
 
     external fun newJson(
-        id: Int,
+        id: Long,
         value: String,
     ): LongArray
 
     external fun newError(
-        id: Int,
+        id: Long,
         value: String,
     ): LongArray
 
-    external fun newObject(id: Int): LongArray
+    external fun newObject(id: Long): LongArray
 
-    external fun newArray(id: Int): LongArray
+    external fun newArray(id: Long): LongArray
 
     external fun newArrayBuffer(
-        id: Int,
+        id: Long,
         value: ByteArray,
     ): LongArray
 
     external fun copyBuffer(
         engine: Engine,
-        id: Int,
+        id: Long,
         value: Long,
     ): ByteArray
 
     external fun withTurn(
-        id: Int,
+        id: Long,
         engine: Engine,
         callback: TurnCallback<*>,
     ): Any?
 
     external fun keyCreate(
         engine: Engine,
-        id: Int,
+        id: Long,
         name: String,
     ): Long
 
     external fun keyRelease(key: Long)
 
     external fun bindLocal(
-        id: Int,
+        id: Long,
         name: String,
         callback: LocalCallback,
     ): LongArray

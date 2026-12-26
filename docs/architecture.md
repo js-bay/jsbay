@@ -1,6 +1,6 @@
 # Architecture
 
-JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaScriptCore, OpenHarmony JSVM, V8, and experimental Escargot/Hermes backends. Build options select statically linked backends and a primary backend in `src/backend.zig`; multi-engine packs select a packed backend at instance creation, not by loading runtime plug-ins. `src/root.zig` is the public Zig entry point, and `src/engine.zig` owns instance creation, evaluation, event-loop progress, and destruction.
+JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaScriptCore, OpenHarmony JSVM, V8, and experimental Escargot/Hermes backends. Build options select one statically linked backend (`-Dbackend=`) in `src/backend.zig` at build time rather than loading runtime plug-ins. `src/root.zig` is the public Zig entry point, and `src/engine.zig` owns instance creation, evaluation, event-loop progress, and destruction.
 
 ## Package boundaries
 
@@ -25,8 +25,9 @@ Zev owns OS waiting, wakeups, timer deadlines, and snapshots of ready notifier a
 Root-level `src/` files are public facades or build/test entry points, including:
 
 ```text
-root.zig  engine.zig  backend.zig  backend_dispatch.zig  types.zig  c_api.zig
-internal_tools.zig  multi_pack.zig  test262_host.zig  cjs_component_tests.zig
+root.zig  engine.zig  backend.zig  types.zig  c_api.zig
+c_api_bind_async.zig  c_api_bytecode.zig  c_api_local.zig  c_api_loop.zig  c_api_value.zig
+internal_tools.zig  test262_host.zig  test_api.zig  cjs_component_tests.zig  utf16_backend.zig
 ```
 
 All new implementation files belong to one of these directories.
@@ -42,7 +43,7 @@ All new implementation files belong to one of these directories.
 | `script/` | Evaluation, modules, bytecode, and persistent-cache integration. |
 | `tests/` | Root-package Zig tests. Consumer and platform tests are in the repository-level `tests/`. |
 
-The packable backend tags are `quickjs_ng`, `quickjs`, and `jsc`; single-backend builds also support `jsvm`, `v8`, `escargot`, and `hermes`. A backend facade at `src/backend/<name>.zig` selects and exports the implementation below `src/backend/<name>/`. Shared QuickJS-family C and Zig support belongs in `src/backend/quickjs_common/`; it must not acquire a JSC dependency.
+Supported single-backend build targets are `quickjs_ng`, `quickjs`, `jsc`, `jsvm`, `v8`, `escargot`, and `hermes`. A backend facade at `src/backend/<name>.zig` selects and exports the implementation below `src/backend/<name>/`. Shared QuickJS-family C and Zig support belongs in `src/backend/quickjs_common/`; it must not acquire a JSC dependency.
 
 Do not add root-level forwarding files or move engine implementation into a standalone package merely to shorten imports. Directory placement follows ownership and dependency boundaries, not file size.
 
