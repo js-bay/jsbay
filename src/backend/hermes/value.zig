@@ -232,7 +232,13 @@ pub fn callFunctionNoArgsObserved(ctx: Context, fn_val: Value, instance_id: i32)
     if (exc == null) return null;
     defer c_api.hermes_free_value(ctx, exc);
     c_api.hermes_report_async_uncaught(ctx, exc);
-    return valueToStringVal(ctx, exc);
+    if (valueToStringVal(ctx, exc)) |message| return message;
+    // Formatting can fail when the thrown value's toString throws or allocation fails; keep the exception observable.
+    const fallback = "JavaScript error";
+    const owned = std.c.malloc(fallback.len) orelse return null;
+    const bytes: [*]u8 = @ptrCast(owned);
+    @memcpy(bytes[0..fallback.len], fallback);
+    return bytes[0..fallback.len];
 }
 pub fn valueToStringVal(ctx: Context, v: Value) ?[]const u8 {
     return valueToStringAlloc(std.heap.c_allocator, ctx, v);

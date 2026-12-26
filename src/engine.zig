@@ -225,7 +225,7 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
                 return true;
             }
         }{ .gen_out = &assigned_generation, .init_oom_out = &init_oom })) {
-            if (instance_map.last_insert_failure == .out_of_memory or init_oom) return error.OutOfMemory;
+            if (instance_map.last_insert_failure == .out_of_memory or instance_map.last_insert_failure == .generation_exhausted or init_oom) return error.OutOfMemory;
             return error.InstanceInsertFailed;
         }
         return assigned_generation;

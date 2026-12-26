@@ -2631,3 +2631,43 @@ test "c_api: property writes on primitive receivers invoke inherited setters wit
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, PrimitiveSetterProbe.run, &probe));
     try std.testing.expect(!probe.failed);
 }
+
+const RejectedWriteProbe = struct {
+    key_mark: u64,
+    failed: bool = false,
+
+    fn check(self: *RejectedWriteProbe, ok: bool) bool {
+        if (!ok) self.failed = true;
+        return ok;
+    }
+
+    fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        var exc: u64 = 0;
+        var frozen: u64 = 0;
+        if (!self.check(c_api.jsbay_local_evaluate(scope, textArg("Object.freeze({ mark: 1, 0: 1 })"), textArg("rejected_write.js"), null, &frozen, &exc) == API_OK)) return API_INVALID_ARGUMENT;
+        const seven = hyper_value.Value.fromInt32(7).raw;
+        if (!self.check(c_api.jsbay_local_set_key(scope, frozen, self.key_mark, seven, &exc) == API_EXCEPTION and exc != 0)) return API_INVALID_ARGUMENT;
+        exc = 0;
+        if (!self.check(c_api.jsbay_local_set(scope, frozen, textArg("mark"), seven, &exc) == API_EXCEPTION and exc != 0)) return API_INVALID_ARGUMENT;
+        exc = 0;
+        if (!self.check(c_api.jsbay_local_set_index(scope, frozen, 0, seven, &exc) == API_EXCEPTION and exc != 0)) return API_INVALID_ARGUMENT;
+        var verdict: u64 = 0;
+        exc = 0;
+        if (!self.check(c_api.jsbay_local_evaluate(scope, textArg("Object.isFrozen(globalThis) ? 0 : 1"), textArg("rejected_write.js"), null, &verdict, &exc) == API_OK)) return API_INVALID_ARGUMENT;
+        return API_OK;
+    }
+};
+
+test "c_api: rejected property writes on frozen objects throw instead of succeeding" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    var key_mark: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg("mark"), &key_mark));
+    defer _ = c_api.jsbay_key_release(key_mark);
+
+    var probe = RejectedWriteProbe{ .key_mark = key_mark };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, RejectedWriteProbe.run, &probe));
+    try std.testing.expect(!probe.failed);
+}

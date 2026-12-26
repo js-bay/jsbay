@@ -2723,7 +2723,11 @@ extern "C" EscargotOpResult escargot_set_property_result(EscargotContext *c, Esc
         [](ExecutionStateRef *state, ValueRef *o, const char *k, ValueRef *v, EscargotContextOpaque *ctx) -> ValueRef * {
             StringRef *name = StringRef::createFromUTF8(k, std::strlen(k));
             if (!o->isObject()) return escargotSetOnPrimitive(state, ctx, o, name, v);
-            o->asObject()->set(state, name, v ? v : ValueRef::createUndefined());
+            bool ok = o->asObject()->set(state, name, v ? v : ValueRef::createUndefined());
+            if (!ok) {
+                state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+                    StringRef::createFromUTF8("cannot assign to read only property", 33)));
+            }
             return ValueRef::createUndefined();
         },
         obj ? asVal(obj) : ValueRef::createUndefined(), key, val ? asVal(val) : ValueRef::createUndefined(), c);
@@ -2822,7 +2826,11 @@ extern "C" EscargotOpResult escargot_set_property_n_result(EscargotContext *c, E
             [](ExecutionStateRef *state, EscargotKeyPack *p, EscargotContextOpaque *ctx) -> ValueRef * {
                 StringRef *name = StringRef::createFromUTF8(p->key ? p->key : "", p->len);
                 if (!p->obj->isObject()) return escargotSetOnPrimitive(state, ctx, p->obj, name, p->val);
-                p->obj->asObject()->set(state, name, p->val ? p->val : ValueRef::createUndefined());
+                bool ok = p->obj->asObject()->set(state, name, p->val ? p->val : ValueRef::createUndefined());
+                if (!ok) {
+                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+                        StringRef::createFromUTF8("cannot assign to read only property", 33)));
+                }
                 return ValueRef::createUndefined();
             },
             &pack, c);
@@ -2908,7 +2916,11 @@ extern "C" EscargotOpResult escargot_set_index_result(EscargotContext *c, Escarg
             [](ExecutionStateRef *state, ValueRef *o, uint32_t i, ValueRef *v, EscargotContextOpaque *ctx) -> ValueRef * {
                 ValueRef *idx = ValueRef::create(i);
                 if (!o->isObject()) return escargotSetOnPrimitive(state, ctx, o, idx, v);
-                o->asObject()->setIndexedProperty(state, idx, v ? v : ValueRef::createUndefined());
+                bool ok = o->asObject()->setIndexedProperty(state, idx, v ? v : ValueRef::createUndefined());
+                if (!ok) {
+                    state->throwException(ErrorObjectRef::create(state, ErrorObjectRef::Code::TypeError,
+                        StringRef::createFromUTF8("cannot assign to read only property", 33)));
+                }
                 return ValueRef::createUndefined();
             },
             asValOrUndefined(obj), index, asVal(val), c);
