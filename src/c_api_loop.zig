@@ -268,15 +268,23 @@ pub export fn jsbay_engine_post_script(engine_raw: u64, source_arg: Utf8, filena
     if (!std.unicode.utf8ValidateSlice(source) or !std.unicode.utf8ValidateSlice(filename) or !noEmbeddedNul(filename)) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     if (!acceptsPublicSubmission(decoded.id, decoded.generation)) return API_INSTANCE_NOT_FOUND;
-    if (submission.postScript(decoded.id, decoded.generation, source, filename, callback, user_data)) return API_OK;
-    return if (!acceptsPublicSubmission(decoded.id, decoded.generation)) API_INSTANCE_NOT_FOUND else API_OUT_OF_MEMORY;
+    submission.postScriptChecked(decoded.id, decoded.generation, source, filename, callback, user_data) catch |err| return switch (err) {
+        error.ShutdownInProgress => API_INSTANCE_NOT_FOUND,
+        error.OutOfMemory => API_OUT_OF_MEMORY,
+        error.QueueRejected => if (!acceptsPublicSubmission(decoded.id, decoded.generation)) API_INSTANCE_NOT_FOUND else API_OUT_OF_MEMORY,
+    };
+    return API_OK;
 }
 
 pub export fn jsbay_engine_post_fence(engine_raw: u64, seal_shutdown: bool, callback: ?submission.Callback, user_data: ?*anyopaque) c_int {
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     if (!acceptsPublicSubmission(decoded.id, decoded.generation)) return API_INSTANCE_NOT_FOUND;
-    if (submission.postFence(decoded.id, decoded.generation, seal_shutdown, callback, user_data)) return API_OK;
-    return if (!acceptsPublicSubmission(decoded.id, decoded.generation)) API_INSTANCE_NOT_FOUND else API_OUT_OF_MEMORY;
+    submission.postFenceChecked(decoded.id, decoded.generation, seal_shutdown, callback, user_data) catch |err| return switch (err) {
+        error.ShutdownInProgress => API_INSTANCE_NOT_FOUND,
+        error.OutOfMemory => API_OUT_OF_MEMORY,
+        error.QueueRejected => if (!acceptsPublicSubmission(decoded.id, decoded.generation)) API_INSTANCE_NOT_FOUND else API_OUT_OF_MEMORY,
+    };
+    return API_OK;
 }
 
 /// Cap the runtime's heap at `bytes` (0 = unlimited). QuickJS enforces it via JS_SetMemoryLimit. Backends without a heap-cap API return JSBAY_UNSUPPORTED.

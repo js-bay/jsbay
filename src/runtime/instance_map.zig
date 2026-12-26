@@ -148,8 +148,9 @@ pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) bool {
     defer mutex.unlock();
     if (instances.contains(instance.instance_id)) return false;
     if (next_generation == 0) next_generation = 1;
+    if (next_generation > std.math.maxInt(u32)) return false;
     instance.generation = next_generation;
-    next_generation = if (next_generation >= std.math.maxInt(u32)) 1 else next_generation + 1;
+    next_generation += 1;
     instances.put(instance.instance_id, instance) catch return false;
     if (!on_inserted.call(instance)) {
         _ = instances.fetchRemove(instance.instance_id);

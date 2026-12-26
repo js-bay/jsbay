@@ -632,7 +632,7 @@ pub fn executeBridgeCallSlice(
     const res = if (comptime backend.isV8Backend(backend.active_backend))
         @import("../backend/v8/c_api.zig").v8_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
     else if (comptime backend.isHermesBackend(backend.active_backend))
-        @import("../backend/hermes/local_ops.zig").callLocal(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
+        @import("../backend/hermes/local_ops.zig").callLocal(frame.allocator, frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
     else
         @import("../backend/jsvm/c_api.zig").jsvm_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len);
     return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
@@ -834,7 +834,7 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         const res = if (comptime backend.isV8Backend(backend.active_backend))
             @import("../backend/v8/c_api.zig").v8_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").constructLocal(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
+            @import("../backend/hermes/local_ops.zig").constructLocal(frame.allocator, frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
         else
             @import("../backend/jsvm/c_api.zig").jsvm_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len);
         return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);

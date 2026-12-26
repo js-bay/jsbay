@@ -644,7 +644,12 @@ static void flushPendingRejections(EscargotContextOpaque *c) {
         explicit FlushGuard(bool &f) : flag(f) { flag = true; }
         ~FlushGuard() { flag = false; }
     } flush_guard(c->flushing_rejections);
-    for (;;) {
+    size_t remaining = 0;
+    {
+        std::lock_guard<std::mutex> lock(c->rejection_mu);
+        remaining = c->pending_rejections.size();
+    }
+    while (remaining-- > 0) {
         EscargotContextOpaque::PendingRejection item;
         {
             std::lock_guard<std::mutex> lock(c->rejection_mu);

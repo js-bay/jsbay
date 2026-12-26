@@ -3269,13 +3269,48 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
     if (err_file == INVALID_HANDLE_VALUE) return -1;
 
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = err_file;
+    HANDLE in_h = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE inherit_handles[3];
+    DWORD inherit_count = 0;
+    auto addInheritable = [&](HANDLE h) -> HANDLE {
+        if (!h || h == INVALID_HANDLE_VALUE) return nullptr;
+        DWORD flags = 0;
+        if (!GetHandleInformation(h, &flags) || (flags & HANDLE_FLAG_INHERIT) == 0) return nullptr;
+        for (DWORD i = 0; i < inherit_count; ++i) {
+            if (inherit_handles[i] == h) return h;
+        }
+        inherit_handles[inherit_count++] = h;
+        return h;
+    };
+    HANDLE child_in = addInheritable(in_h);
+    HANDLE child_out = addInheritable(out_h);
+    HANDLE child_err = addInheritable(err_file);
+
+    STARTUPINFOEXA siex{};
+    siex.StartupInfo.cb = sizeof(siex);
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    siex.StartupInfo.hStdInput = child_in;
+    siex.StartupInfo.hStdOutput = child_out;
+    siex.StartupInfo.hStdError = child_err;
     PROCESS_INFORMATION pi{};
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<uint8_t> attr_buf(attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+        CloseHandle(err_file);
+        return -1;
+    }
+    if (inherit_count > 0 &&
+        !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   inherit_handles, inherit_count * sizeof(HANDLE), nullptr, nullptr)) {
+        DeleteProcThreadAttributeList(attr_list);
+        CloseHandle(err_file);
+        return -1;
+    }
+    siex.lpAttributeList = attr_list;
 
     // Quote paths so spaces in WinLibs / user temp dirs do not break CreateProcess parsing.
     auto quote = [](const std::string &s) {
@@ -3291,7 +3326,9 @@ static int hermesRunHermescWindows(const std::string &hermesc, const std::string
     std::vector<char> cmdline(cmd.begin(), cmd.end());
     cmdline.push_back('\0');
 
-    BOOL ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    BOOL ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                             EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &siex.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attr_list);
     CloseHandle(err_file);
     if (!ok) return -1;
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -4020,6 +4057,16 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 std::string reason_str = reason_formatted ? std::move(reason) : std::string(fallback_reason, sizeof(fallback_reason) - 1);
 
                 if (reentrant_handled) {
+                    auto reported = c->observer_reported.find(item.id);
+                    if (reported != c->observer_reported.end()) {
+                        auto promise_val = std::move(reported->second.promise);
+                        auto reason_val = std::move(reported->second.reason);
+                        c->observer_reported_order.erase(reported->second.order_it);
+                        c->observer_reported.erase(reported);
+                        if (c->error_observer_fn) {
+                            hermes_notify_error_observer(c, 2, promise_val, reason_val);
+                        }
+                    }
                     c->tracker_pending_handled.push_back({item.id, reason_str});
                 } else if (item.promise.isObject()) {
                     try {

@@ -149,22 +149,22 @@ pub fn setIndexLocal(ctx: ?*Context, obj: LocalValueC, index: u32, val: LocalVal
     return .{ .status = 0, .kind = 1 };
 }
 
-pub fn callLocal(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*]const LocalValueC, argc: usize) LocalValueC {
+pub fn callLocal(allocator: std.mem.Allocator, ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*]const LocalValueC, argc: usize) LocalValueC {
     if (argc > 0 and args == null) return failed();
     const t = materialize(ctx, this_val) orelse return failed();
     defer release(ctx, t);
     var stack: [8]Materialized = undefined;
     var heap: ?[]Materialized = null;
-    defer if (heap) |h| std.heap.smp_allocator.free(h);
+    defer if (heap) |h| allocator.free(h);
     const mats: []Materialized = if (argc <= stack.len) stack[0..argc] else blk: {
-        heap = std.heap.smp_allocator.alloc(Materialized, argc) catch return failed();
+        heap = allocator.alloc(Materialized, argc) catch return failed();
         break :blk heap.?;
     };
     var vals_stack: [8]Value = undefined;
     var vals_heap: ?[]Value = null;
-    defer if (vals_heap) |h| std.heap.smp_allocator.free(h);
+    defer if (vals_heap) |h| allocator.free(h);
     const vals: []Value = if (argc <= vals_stack.len) vals_stack[0..argc] else blk: {
-        vals_heap = std.heap.smp_allocator.alloc(Value, argc) catch return failed();
+        vals_heap = allocator.alloc(Value, argc) catch return failed();
         break :blk vals_heap.?;
     };
     var materialized_count: usize = 0;
@@ -177,20 +177,20 @@ pub fn callLocal(ctx: ?*Context, fn_val: Value, this_val: LocalValueC, args: ?[*
     return fromOp(ctx, c.hermes_call_result(ctx, fn_val, t.val, if (argc == 0) null else vals.ptr, argc));
 }
 
-pub fn constructLocal(ctx: ?*Context, ctor: Value, args: ?[*]const LocalValueC, argc: usize) LocalValueC {
+pub fn constructLocal(allocator: std.mem.Allocator, ctx: ?*Context, ctor: Value, args: ?[*]const LocalValueC, argc: usize) LocalValueC {
     if (argc > 0 and args == null) return failed();
     var stack: [8]Materialized = undefined;
     var heap: ?[]Materialized = null;
-    defer if (heap) |h| std.heap.smp_allocator.free(h);
+    defer if (heap) |h| allocator.free(h);
     const mats: []Materialized = if (argc <= stack.len) stack[0..argc] else blk: {
-        heap = std.heap.smp_allocator.alloc(Materialized, argc) catch return failed();
+        heap = allocator.alloc(Materialized, argc) catch return failed();
         break :blk heap.?;
     };
     var vals_stack: [8]Value = undefined;
     var vals_heap: ?[]Value = null;
-    defer if (vals_heap) |h| std.heap.smp_allocator.free(h);
+    defer if (vals_heap) |h| allocator.free(h);
     const vals: []Value = if (argc <= vals_stack.len) vals_stack[0..argc] else blk: {
-        vals_heap = std.heap.smp_allocator.alloc(Value, argc) catch return failed();
+        vals_heap = allocator.alloc(Value, argc) catch return failed();
         break :blk vals_heap.?;
     };
     var materialized_count: usize = 0;

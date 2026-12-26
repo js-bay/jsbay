@@ -153,13 +153,21 @@ fn submit(submission: *Submission, run: *const fn (?*anyopaque) void) bool {
 
 fn runFence(_: ?*anyopaque) void {}
 
-pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
-    const bytes = std.math.add(usize, source.len, filename.len) catch return false;
-    if (!runtime_control.canSubmit(instance_id)) return false;
+pub const PostError = error{
+    ShutdownInProgress,
+    OutOfMemory,
+    QueueRejected,
+};
+
+pub fn postScriptCheckedWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) PostError!void {
+    const bytes = std.math.add(usize, source.len, filename.len) catch return error.OutOfMemory;
+    if (!runtime_control.canSubmit(instance_id)) return error.ShutdownInProgress;
     const token: dispatch.InstanceToken = .{ .instance_id = instance_id, .generation = generation };
-    var reservation = dispatch.reserveTaskWithToken(token, .script_task, bytes) orelse return false;
+    var reservation = dispatch.reserveTaskWithToken(token, .script_task, bytes) orelse {
+        return if (!runtime_control.canSubmit(instance_id)) error.ShutdownInProgress else error.QueueRejected;
+    };
     defer reservation.deinit();
-    const submission = Submission.fromSourceWithAllocator(allocator, instance_id, generation, source, filename, callback, user_data) catch return false;
+    const submission = Submission.fromSourceWithAllocator(allocator, instance_id, generation, source, filename, callback, user_data) catch return error.OutOfMemory;
     const accepted = dispatch.postReservedTaskWithToken(token, &reservation, .{
         .ctx = @ptrCast(submission),
         .run = runScript,
@@ -170,19 +178,39 @@ pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, g
         .resource_bytes = bytes,
         .admission_check = canAdmit,
     });
-    if (!accepted) submission.destroy();
-    return accepted;
+    if (!accepted) {
+        submission.destroy();
+        return if (!runtime_control.canSubmit(instance_id)) error.ShutdownInProgress else error.QueueRejected;
+    }
+}
+
+pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
+    postScriptCheckedWithAllocator(allocator, instance_id, generation, source, filename, callback, user_data) catch return false;
+    return true;
+}
+
+pub fn postScriptChecked(instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) PostError!void {
+    return postScriptCheckedWithAllocator(process_allocator.allocator, instance_id, generation, source, filename, callback, user_data);
 }
 
 /// Copies source and filename before returning. An accepted submission completes exactly once after the dispatch turn checkpoint.
 pub fn postScript(instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
-    return postScriptWithAllocator(process_allocator.allocator, instance_id, generation, source, filename, callback, user_data);
+    postScriptChecked(instance_id, generation, source, filename, callback, user_data) catch return false;
+    return true;
+}
+
+pub fn postFenceChecked(instance_id: i32, generation: u64, seal_shutdown: bool, callback: ?Callback, user_data: ?*anyopaque) PostError!void {
+    if (!runtime_control.canSubmit(instance_id)) return error.ShutdownInProgress;
+    const submission = Submission.fence(instance_id, generation, seal_shutdown, callback, user_data) orelse return error.OutOfMemory;
+    if (!submit(submission, runFence)) {
+        return if (!runtime_control.canSubmit(instance_id)) error.ShutdownInProgress else error.QueueRejected;
+    }
 }
 
 /// A fence preserves queue order and can atomically seal a graceful shutdown once it entered the instance queue.
 pub fn postFence(instance_id: i32, generation: u64, seal_shutdown: bool, callback: ?Callback, user_data: ?*anyopaque) bool {
-    const submission = Submission.fence(instance_id, generation, seal_shutdown, callback, user_data) orelse return false;
-    return submit(submission, runFence);
+    postFenceChecked(instance_id, generation, seal_shutdown, callback, user_data) catch return false;
+    return true;
 }
 
 const GcTask = struct {
