@@ -89,12 +89,16 @@ test "submission: source copy failure releases reservation before destroy" {
 
 test "submission: exhausted pending-byte budget rejects before source allocation" {
     const instance_id: i32 = 58_310;
-    try testing.expect(engine.create(instance_id, .{ .resource_limits = .{ .max_pending_bytes = 1 } }));
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    try testing.expect(engine.create(instance_id, .{ .allocator = failing.allocator(), .resource_limits = .{ .max_pending_bytes = 1 } }));
+    errdefer engine.destroy(instance_id);
     const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
-    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    failing.fail_index = failing.alloc_index;
     var probe = Probe{};
+    try testing.expectError(error.QueueRejected, submission.postScriptChecked(instance_id, token.generation, "source", "<over-budget>", record, &probe));
     try testing.expect(!postScriptWithAllocator(failing.allocator(), instance_id, token.generation, "source", "<over-budget>", record, @ptrCast(&probe)));
-    try testing.expectEqual(@as(usize, 0), failing.alloc_index);
+    try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqual(failing.fail_index, failing.alloc_index);
     try testing.expectEqual(@as(usize, 0), probe.calls);
     engine.destroy(instance_id);
     try testing.expect(engine.getContext(instance_id) == null);
@@ -122,7 +126,10 @@ test "submission: close between reserve and commit releases the reservation" {
     };
     const destroyer = try std.Thread.spawn(.{}, Destroyer.run, .{ instance_id, &destroy_done });
     var joined = false;
-    defer if (!joined) destroyer.join();
+    defer if (!joined) {
+        reservation.deinit();
+        destroyer.join();
+    };
 
     var spins: usize = 0;
     while (spins < 10_000 and !instance_map.isTeardownPending(instance_id)) : (spins += 1) std.Thread.yield() catch {};
@@ -218,6 +225,31 @@ test "submission: shutdown cancellation skips an accepted script before it runs"
     try testing.expectEqual(Status.cancelled, callback_probe.statuses[0]);
 }
 
+test "submission: sealing fence closes admission before draining earlier callbacks" {
+    const instance_id: i32 = 58_318;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    try testing.expect(engine.create(instance_id, .{ .allocator = failing.allocator(), .resource_limits = .{ .max_pending_tasks = 2 } }));
+    defer engine.destroy(instance_id);
+    const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
+    var probe = Probe{};
+    try testing.expect(runtime_control.beginShutdown(instance_id, 1_000));
+    try testing.expect(postScript(instance_id, token.generation, "throw 'before fence'", "first.js", record, &probe));
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, submission.postFenceChecked(instance_id, token.generation, true, record, &probe));
+    try testing.expectEqual(runtime_control.ShutdownPhase.closing, runtime_control.shutdownStatus(instance_id).?.phase);
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(postFence(instance_id, token.generation, true, record, &probe));
+    try testing.expectEqual(runtime_control.ShutdownPhase.sealed, runtime_control.shutdownStatus(instance_id).?.phase);
+    try testing.expect(!postScript(instance_id, token.generation, "1", "late.js", record, &probe));
+    try testing.expectEqual(@as(usize, 0), probe.calls);
+    engine.runEventLoopOnce(instance_id);
+    engine.runEventLoopOnce(instance_id);
+    try testing.expectEqual(runtime_control.ShutdownPhase.drained, runtime_control.shutdownStatus(instance_id).?.phase);
+    try testing.expectEqual(@as(usize, 2), probe.calls);
+    try testing.expectEqual(Status.exception, probe.statuses[0]);
+    try testing.expectEqual(Status.completed, probe.statuses[1]);
+}
+
 test "submission: cancelled sealing fence does not mark shutdown drained" {
     const instance_id: i32 = 58_305;
     try testing.expect(engine.create(instance_id, .{}));
@@ -245,10 +277,12 @@ test "submission: asynchronous GC task debouncing and lifecycle" {
     defer engine.destroy(instance_id);
     const token = dispatch.captureInstanceToken(instance_id) orelse return error.MissingToken;
 
-    const posted = try postGcWithAllocator(testing.allocator, instance_id, token.generation);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, postGcWithAllocator(failing.allocator(), instance_id, token.generation));
+    const posted = try submission.postGc(instance_id, token.generation);
     try testing.expect(posted);
 
-    const debounced = try postGcWithAllocator(testing.allocator, instance_id, token.generation);
+    const debounced = try submission.postGc(instance_id, token.generation);
     try testing.expect(!debounced);
 
     engine.runEventLoopOnce(instance_id);

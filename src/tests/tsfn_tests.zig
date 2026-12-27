@@ -576,3 +576,237 @@ test "TSFN: release with partially consumed queue allocates nothing" {
         \\delete globalThis.__tsfn_oom_log__;
     );
 }
+
+const CopyBarrier = struct {
+    const sync = @import("zev");
+    mutex: sync.Mutex = .{},
+    changed: sync.Condition = .init,
+    entered: bool = false,
+    proceed: bool = false,
+    timed_out: bool = false,
+    copy_address: std.atomic.Value(usize) = .init(0),
+    const payload = "paused payload";
+    fn deinit(self: *CopyBarrier) void {
+        self.changed.deinit();
+        self.mutex.deinit();
+    }
+
+    fn pause(raw: ?*anyopaque) void {
+        const self: *CopyBarrier = @ptrCast(@alignCast(raw.?));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.entered = true;
+        self.changed.broadcast();
+        while (!self.proceed) {
+            if (self.changed.waitTimeout(&self.mutex, 3000) == .timed_out) {
+                self.timed_out = true;
+                return;
+            }
+        }
+    }
+
+    fn waitForPause(self: *CopyBarrier) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (!self.entered) {
+            if (self.changed.waitTimeout(&self.mutex, 3000) == .timed_out) return error.ProducerDidNotPause;
+        }
+    }
+
+    fn allow(raw: ?*anyopaque) void {
+        const self: *CopyBarrier = @ptrCast(@alignCast(raw.?));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.proceed = true;
+        self.changed.broadcast();
+    }
+
+    fn allocator(self: *CopyBarrier) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *CopyBarrier = @ptrCast(@alignCast(raw));
+        const ptr = std.heap.c_allocator.rawAlloc(len, alignment, ret) orelse return null;
+        if (Producer.copying and len == payload.len and alignment == .@"1") {
+            self.copy_address.store(@intFromPtr(ptr), .release);
+            pause(self);
+        }
+        return ptr;
+    }
+
+    fn free(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *CopyBarrier = @ptrCast(@alignCast(raw));
+        const is_copy = @intFromPtr(bytes.ptr) == self.copy_address.load(.acquire);
+        std.heap.c_allocator.rawFree(bytes, alignment, ret);
+        if (is_copy) self.copy_address.store(0, .release);
+    }
+};
+
+const Producer = struct {
+    threadlocal var copying = false;
+    handle: tsfn.TsfnHandle,
+    accepted: bool = false,
+
+    fn run(self: *Producer) void {
+        copying = true;
+        defer copying = false;
+        self.accepted = tsfn.call(self.handle, CopyBarrier.payload);
+    }
+};
+
+fn acquireAccumulator(id: i32) !tsfn.TsfnHandle {
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    const cb = try installAccumulator(id, "__tsfn_copy_cb__", "__tsfn_copy_log__");
+    defer ActiveEngine.freeValue(ctx, cb);
+    return tsfn.acquire(id, cb) orelse error.AcquireFailed;
+}
+
+test "TSFN: paused payload copy allows another handle to commit first" {
+    var barrier: CopyBarrier = .{};
+    defer barrier.deinit();
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = barrier.allocator() }));
+    defer engine.destroy(id);
+    const a = try acquireAccumulator(id);
+    const b = try acquireAccumulator(id);
+    var producer: Producer = .{ .handle = a };
+    {
+        const thread = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+        defer thread.join();
+        defer CopyBarrier.allow(&barrier);
+        try barrier.waitForPause();
+        try testing.expect(tsfn.call(b, "first"));
+    }
+    try testing.expect(!barrier.timed_out);
+    try testing.expect(producer.accepted);
+    try testing.expectEqual(@as(usize, 2), tsfn.drainPending(id));
+    try helpers.expectEvalEquals(id, "__tsfn_copy_log__.join(',')", "first,paused payload");
+}
+
+fn checkReleaseDuringCopy(comptime destroy: bool) !void {
+    var barrier: CopyBarrier = .{};
+    defer barrier.deinit();
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = barrier.allocator(), .resource_limits = .{ .max_pending_calls = 1 } }));
+    var live = true;
+    defer if (live) engine.destroy(id);
+    const handle = try acquireAccumulator(id);
+    const other = try acquireAccumulator(id);
+    var producer: Producer = .{ .handle = handle };
+    tsfn.test_only.context = &barrier;
+    tsfn.test_only.on_wait = CopyBarrier.allow;
+    defer {
+        tsfn.test_only.on_wait = null;
+        tsfn.test_only.context = null;
+    }
+    {
+        const thread = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+        defer thread.join();
+        defer CopyBarrier.allow(&barrier);
+        try barrier.waitForPause();
+        try testing.expect(!tsfn.call(other, "over budget"));
+        if (destroy) {
+            engine.destroy(id);
+            live = false;
+        } else {
+            tsfn.release(handle);
+        }
+        // The allocator must already have received the rollback free when teardown returns.
+        try testing.expectEqual(@as(usize, 0), barrier.copy_address.load(.acquire));
+        try testing.expect(barrier.proceed);
+    }
+    try testing.expect(!barrier.timed_out);
+    try testing.expect(!producer.accepted);
+    try testing.expect(!tsfn.call(handle, "late"));
+    if (destroy) {
+        try testing.expect(!tsfn.call(other, "late"));
+    } else {
+        try testing.expect(tsfn.call(other, "reclaimed"));
+    }
+}
+
+test "TSFN: release waits for a paused producer to return its copy and budget" {
+    try checkReleaseDuringCopy(false);
+}
+
+test "TSFN: destroy waits for a paused producer before retiring the instance allocator" {
+    try checkReleaseDuringCopy(true);
+}
+
+test "TSFN: a delayed wake cannot notify a replacement instance" {
+    const host_wake = @import("js_event_loop").host_wake;
+    const Counter = struct {
+        fn wake(_: c_int, raw: ?*anyopaque) callconv(.c) void {
+            const count: *std.atomic.Value(usize) = @ptrCast(@alignCast(raw.?));
+            _ = count.fetchAdd(1, .seq_cst);
+        }
+    };
+    var count = std.atomic.Value(usize).init(0);
+    var barrier: CopyBarrier = .{};
+    defer barrier.deinit();
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    var live = true;
+    defer if (live) engine.destroy(id);
+    const handle = try acquireAccumulator(id);
+    var producer: Producer = .{ .handle = handle };
+    tsfn.test_only.context = &barrier;
+    tsfn.test_only.before_wake = CopyBarrier.pause;
+    defer {
+        tsfn.test_only.before_wake = null;
+        tsfn.test_only.context = null;
+    }
+    {
+        const thread = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+        defer thread.join();
+        defer CopyBarrier.allow(&barrier);
+        try barrier.waitForPause();
+        engine.destroy(id);
+        live = false;
+        try testing.expect(engine.create(id, .{}));
+        live = true;
+        try host_wake.set(id, Counter.wake, &count);
+        try testing.expectEqual(@as(usize, 1), count.load(.seq_cst));
+    }
+    try testing.expect(!barrier.timed_out);
+    try testing.expect(producer.accepted);
+    try testing.expectEqual(@as(usize, 1), count.load(.seq_cst));
+    tsfn.test_only.before_wake = null;
+    try testing.expect(tsfn.call(try acquireAccumulator(id), "current"));
+    try testing.expectEqual(@as(usize, 2), count.load(.seq_cst));
+}
+
+test "TSFN: bulk release drops partially consumed queues without allocation or affecting other instances" {
+    var counting = std.testing.FailingAllocator.init(std.heap.c_allocator, .{});
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = counting.allocator() }));
+    defer engine.destroy(id);
+    const other_id = helpers.nextInstanceId();
+    try testing.expect(engine.create(other_id, .{}));
+    defer engine.destroy(other_id);
+    const other = try acquireAccumulator(other_id);
+    const handle = try acquireAccumulator(id);
+    try testing.expect(tsfn.call(handle, "first"));
+    try testing.expect(tsfn.call(handle, "unread"));
+    try testing.expect(tsfn.runOne(id));
+    var handles: [32]tsfn.TsfnHandle = undefined;
+    for (&handles) |*h| {
+        h.* = try acquireAccumulator(id);
+        try testing.expect(tsfn.call(h.*, "queued"));
+    }
+
+    const allocations_before = counting.alloc_index;
+    tsfn.releaseAllForInstance(id);
+    try testing.expectEqual(allocations_before, counting.alloc_index);
+    try testing.expect(!tsfn.call(handle, "late"));
+    for (handles) |h| try testing.expect(!tsfn.call(h, "late"));
+    try testing.expect(!tsfn.hasPending(id));
+    try testing.expect(tsfn.call(other, "live"));
+    try testing.expectEqual(@as(usize, 1), tsfn.drainPending(other_id));
+}

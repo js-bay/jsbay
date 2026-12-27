@@ -40,6 +40,7 @@
 const std = @import("std");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
+const dispatch = @import("dispatch.zig");
 const engine = @import("../engine.zig");
 const instance_map = @import("instance_map.zig");
 
@@ -52,7 +53,7 @@ pub const TsfnHandle = extern struct {
 
 /// Single queued call targeted at a specific handle.
 const PendingCall = struct {
-    /// Owned, heap-allocated UTF-8 payload (process allocator). Freed after the call is dispatched or when the handle is released.
+    /// Owned, heap-allocated UTF-8 payload (instance allocator). Freed after the call is dispatched or when the handle is released.
     payload: []u8,
     sequence: u64,
 };
@@ -62,7 +63,11 @@ const HandleEntry = struct {
     allocator: std.mem.Allocator,
     id: u64,
     resources: *@import("resource_limits.zig").Budget = undefined,
-    instance_id: i32,
+    token: dispatch.InstanceToken,
+    next_teardown: ?*HandleEntry = null,
+    /// Protected by table_mutex. The detached table owner waits for all allocator users before releasing this entry.
+    active_calls: usize = 0,
+    calls_done: sync.Condition = .init,
     /// The pinned JS function. Duped/protected on `acquire`, freed on `release`. Must only be accessed from the instance's owning thread.
     pinned: ActiveEngine.Value,
     queue: std.ArrayList(PendingCall),
@@ -137,6 +142,7 @@ fn releaseRef(entry: *HandleEntry) void {
     const previous = entry.refs.fetchSub(1, .seq_cst);
     std.debug.assert(previous != 0);
     if (previous == 1) {
+        entry.calls_done.deinit();
         entry.queue_mutex.deinit();
         const resources = entry.resources;
         entry.allocator.destroy(entry);
@@ -163,7 +169,7 @@ pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
     entry.* = .{
         .allocator = alloc,
         .id = 0, // set below under the table lock
-        .instance_id = instance_id,
+        .token = undefined,
         .pinned = ActiveEngine.dupValue(ctx, js_function),
         .queue = .empty,
     };
@@ -187,6 +193,7 @@ pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
                 return false;
             };
             next_id += 1;
+            self.entry.token = .{ .instance_id = inst.instance_id, .generation = inst.generation };
             self.entry.resources = inst.resources;
             self.entry.id = id;
             return true;
@@ -195,6 +202,7 @@ pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
     if (!inserted) {
         ActiveEngine.freeValue(ctx, entry.pinned);
         entry.queue.deinit(alloc);
+        entry.calls_done.deinit();
         entry.queue_mutex.deinit();
         alloc.destroy(entry);
         return null;
@@ -213,34 +221,55 @@ pub fn call(handle: TsfnHandle, payload: []const u8) bool {
         table_mutex.unlock();
         return false;
     };
-    const inst_id = entry.instance_id;
-    retainRef(entry);
-    defer releaseRef(entry);
-    entry.queue_mutex.lock();
     if (entry.dead or next_call_sequence == std.math.maxInt(u64) or !entry.resources.reserve(.tsfn_call, payload.len)) {
-        entry.queue_mutex.unlock();
         table_mutex.unlock();
         return false;
     }
-    const copy = entry.allocator.dupe(u8, payload) catch {
-        entry.resources.release(.tsfn_call, payload.len);
-        entry.queue_mutex.unlock();
-        table_mutex.unlock();
-        return false;
-    };
-    const sequence = next_call_sequence;
-    entry.queue.append(entry.allocator, .{ .payload = copy, .sequence = sequence }) catch {
-        entry.allocator.free(copy);
-        entry.resources.release(.tsfn_call, payload.len);
-        entry.queue_mutex.unlock();
-        table_mutex.unlock();
-        return false;
-    };
-    next_call_sequence += 1;
-    entry.queue_mutex.unlock();
+    retainRef(entry);
+    entry.active_calls += 1;
+    const allocator = entry.allocator;
+    const token = entry.token;
     table_mutex.unlock();
-    signalInstance(inst_id);
+
+    {
+        defer finishCall(entry);
+        const copy = allocator.dupe(u8, payload) catch {
+            entry.resources.release(.tsfn_call, payload.len);
+            return false;
+        };
+        if (!commitCall(entry, copy)) {
+            allocator.free(copy);
+            entry.resources.release(.tsfn_call, payload.len);
+            return false;
+        }
+    }
+
+    // A host notification can re-enter release. Only the copied token may outlive the producer lease.
+    signalInstance(token);
     return true;
+}
+
+fn commitCall(entry: *HandleEntry, copy: []u8) bool {
+    table_mutex.lock();
+    defer table_mutex.unlock();
+    if (handles.get(entry.id) != entry or next_call_sequence == std.math.maxInt(u64)) return false;
+    entry.queue_mutex.lock();
+    defer entry.queue_mutex.unlock();
+    if (entry.dead) return false;
+
+    // Assign the sequence at publication so runOne sees commit order across handles.
+    entry.queue.append(entry.allocator, .{ .payload = copy, .sequence = next_call_sequence }) catch return false;
+    next_call_sequence += 1;
+    return true;
+}
+
+fn finishCall(entry: *HandleEntry) void {
+    table_mutex.lock();
+    defer table_mutex.unlock();
+    // The table or its detached owner still holds a reference until the last producer exits.
+    releaseRef(entry);
+    entry.active_calls -= 1;
+    if (entry.active_calls == 0) entry.calls_done.signal();
 }
 
 /// Release the handle. Must be called on the JS thread. Any pending calls that have not been drained yet are dropped (their payloads are freed).
@@ -259,8 +288,15 @@ pub fn release(handle: TsfnHandle) void {
 
 /// Release a detached entry. The caller must have removed it from `handles`. JS values are released outside the table lock because freeing one can run a finalizer that re-enters host code.
 fn releaseEntry(entry: *HandleEntry) void {
+    table_mutex.lock();
+    while (entry.active_calls != 0) {
+        if (@import("builtin").is_test) {
+            if (test_only.on_wait) |notify| notify(test_only.context);
+        }
+        entry.calls_done.wait(&table_mutex);
+    }
+    table_mutex.unlock();
 
-    // Mark dead + snapshot the queue under the per-handle mutex so any concurrent `call` that raced past the table lookup observes `dead` before appending, or appends into a queue we're about to drain.
     entry.queue_mutex.lock();
     entry.dead = true;
     var pending = queueTakeAll(entry);
@@ -274,12 +310,12 @@ fn releaseEntry(entry: *HandleEntry) void {
     pending.queue.deinit(entry.allocator);
 
     // Free the pinned value on the JS thread (freeValue requires a live ctx).
-    if (engine.getContext(entry.instance_id)) |ctx| {
+    if (engine.getContext(entry.token.instance_id)) |ctx| {
         ActiveEngine.freeValue(ctx, entry.pinned);
     }
 
     entry.queue.deinit(entry.allocator);
-    // Removing the table owner does not invalidate concurrent foreign calls or a drain snapshot. The final such user frees the native entry.
+    // A callback can release its own handle while runOne still holds a drain reference.
     releaseRef(entry);
 }
 
@@ -292,7 +328,7 @@ pub fn hasPending(instance_id: i32) bool {
     var it = handles.valueIterator();
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
-        if (entry.instance_id != instance_id) continue;
+        if (entry.token.instance_id != instance_id) continue;
         entry.queue_mutex.lock();
         const pending = !entry.dead and queuePendingLen(entry) != 0;
         entry.queue_mutex.unlock();
@@ -316,7 +352,7 @@ pub fn runOne(instance_id: i32) bool {
     var it = handles.valueIterator();
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
-        if (entry.instance_id != instance_id) continue;
+        if (entry.token.instance_id != instance_id) continue;
         entry.queue_mutex.lock();
         if (!entry.dead) {
             if (queueFront(entry)) |front| {
@@ -391,7 +427,7 @@ fn pendingCount(instance_id: i32) usize {
     var it = handles.valueIterator();
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
-        if (entry.instance_id != instance_id) continue;
+        if (entry.token.instance_id != instance_id) continue;
         entry.queue_mutex.lock();
         if (!entry.dead) count += queuePendingLen(entry);
         entry.queue_mutex.unlock();
@@ -400,30 +436,40 @@ fn pendingCount(instance_id: i32) usize {
 }
 
 /// Wake the instance's event loop so it drains.
-fn signalInstance(instance_id: i32) void {
-    @import("dispatch.zig").wakeInstance(instance_id);
+fn signalInstance(token: dispatch.InstanceToken) void {
+    if (@import("builtin").is_test) {
+        if (test_only.before_wake) |pause| pause(test_only.context);
+    }
+    dispatch.wakeInstanceWithToken(token);
 }
 
-// ---------------------------------------------------------------------------
-// Test-only helper — not exported publicly via root.zig. Used to cleanly tear down the global table between tests that exercise failure paths. Real consumers should rely on `release` + instance destruction.
-// ---------------------------------------------------------------------------
+pub const test_only = if (@import("builtin").is_test) struct {
+    pub var context: ?*anyopaque = null;
+    pub var on_wait: ?*const fn (?*anyopaque) void = null;
+    pub var before_wake: ?*const fn (?*anyopaque) void = null;
+} else struct {};
 
-/// Release every handle owned by `instance_id`. This performs no allocation:
-/// teardown must be able to invalidate all handles even under OOM.
+/// Release every handle owned by the instance without allocating, including under OOM.
 pub fn releaseAllForInstance(instance_id: i32) void {
-    while (true) {
-        table_mutex.lock();
-        var found_id: ?u64 = null;
-        var it = handles.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.*.instance_id == instance_id) {
-                found_id = kv.key_ptr.*;
-                break;
-            }
-        }
-        const entry = if (found_id) |id| handles.fetchRemove(id).?.value else null;
-        table_mutex.unlock();
-        const detached = entry orelse break;
-        releaseEntry(detached);
+    var detached: ?*HandleEntry = null;
+    table_mutex.lock();
+    var it = handles.iterator();
+    while (it.next()) |kv| {
+        const entry = kv.value_ptr.*;
+        if (entry.token.instance_id != instance_id) continue;
+        entry.next_teardown = detached;
+        detached = entry;
+
+        // Removal invalidates the iterator but leaves the remaining slots in place.
+        const next_index = it.index;
+        handles.removeByPtr(kv.key_ptr);
+        it = handles.iterator();
+        it.index = next_index;
+    }
+    table_mutex.unlock();
+
+    while (detached) |entry| {
+        detached = entry.next_teardown;
+        releaseEntry(entry);
     }
 }

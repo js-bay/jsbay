@@ -249,7 +249,6 @@ pub const baseline_c_allocator_limits = [_]AllocatorLimit{
     .{ .path = "src/runtime/instance_map.zig", .max = 1 },
     .{ .path = "src/runtime/owner_admission.zig", .max = 1 },
     .{ .path = "src/runtime/runtime_control_registry.zig", .max = 1 },
-    .{ .path = "src/runtime/runtime_observation.zig", .max = 1 },
     .{ .path = "src/runtime/submission.zig", .max = 2 },
     .{ .path = "src/runtime/timers.zig", .max = 1 },
     .{ .path = "src/runtime/tsfn.zig", .max = 1 },

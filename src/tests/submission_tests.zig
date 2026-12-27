@@ -87,22 +87,21 @@ test "submission: cancelled work does not invoke its host side effect" {
     try std.testing.expectEqual(submission.Status.cancelled, probe.status);
 }
 
+fn countCallback(_: u64, _: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
+    const count: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
+    count.* += 1;
+}
+
 test "submission: public C API accepts primary and rejects stale generation" {
     const id = try helpers.createHandle();
     var snapshot: c_api.InstanceSnapshotC = undefined;
     snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
     try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(id, &snapshot));
     var callbacks: usize = 0;
-    const Callback = struct {
-        fn record(_: u64, _: submission.Status, _: ?[*]const u8, _: usize, user_data: ?*anyopaque) callconv(.c) void {
-            const count: *usize = @ptrCast(@alignCast(user_data orelse unreachable));
-            count.* += 1;
-        }
-    };
     const source = "globalThis.publicSubmit = true";
     const filename = "public-submit.js";
-    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_script(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Callback.record, @ptrCast(&callbacks)));
-    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_fence(id, false, Callback.record, @ptrCast(&callbacks)));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_script(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, countCallback, @ptrCast(&callbacks)));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_fence(id, false, countCallback, @ptrCast(&callbacks)));
     try std.testing.expect(dispatch.tickInstance(helpers.internalId(id)) >= 1);
     try std.testing.expect(dispatch.tickInstance(helpers.internalId(id)) >= 1);
     try std.testing.expectEqual(@as(usize, 2), callbacks);
@@ -110,9 +109,26 @@ test "submission: public C API accepts primary and rejects stale generation" {
 
     const id_new = try helpers.createHandle();
     defer _ = c_api.jsbay_engine_destroy(id_new);
-    try std.testing.expect(c_api.jsbay_engine_post_script(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, Callback.record, @ptrCast(&callbacks)) != 0);
-    try std.testing.expect(c_api.jsbay_engine_post_fence(id, false, Callback.record, @ptrCast(&callbacks)) != 0);
+    try std.testing.expect(c_api.jsbay_engine_post_script(id, .{ .data = source.ptr, .len = source.len }, .{ .data = filename.ptr, .len = filename.len }, countCallback, @ptrCast(&callbacks)) != 0);
+    try std.testing.expect(c_api.jsbay_engine_post_fence(id, false, countCallback, @ptrCast(&callbacks)) != 0);
     try std.testing.expectEqual(@as(usize, 2), callbacks);
+}
+
+test "submission: stale generation rejects script, sealing fence and GC before allocation" {
+    const instance_id: i32 = 58_317;
+    const stale = engine.createGeneration(instance_id, .{}) orelse return error.CreateFailed;
+    engine.destroy(instance_id);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    try std.testing.expect(engine.create(instance_id, .{ .allocator = failing.allocator() }));
+    defer engine.destroy(instance_id);
+    var callbacks: usize = 0;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.QueueRejected, submission.postScriptChecked(instance_id, stale, "1", "stale.js", countCallback, &callbacks));
+    try std.testing.expectError(error.QueueRejected, submission.postFenceChecked(instance_id, stale, true, countCallback, &callbacks));
+    try std.testing.expectError(error.StaleGeneration, submission.postGc(instance_id, stale));
+    try std.testing.expect(!failing.has_induced_failure);
+    engine.runEventLoopOnce(instance_id);
+    try std.testing.expectEqual(@as(usize, 0), callbacks);
 }
 
 test "submission: destroy caller completes queued work on its own thread" {

@@ -131,25 +131,29 @@ pub fn complete(ctx: ?*anyopaque) void {
     }
 }
 
-fn submit(submission: *Submission, run: *const fn (?*anyopaque) void) bool {
-    const bytes = std.math.add(usize, submission.source.len, submission.filename.len) catch {
-        submission.destroy();
-        return false;
+fn reserveSubmission(token: dispatch.InstanceToken, bytes: usize) PostError!dispatch.TaskReservation {
+    if (!runtime_control.canSubmit(token.instance_id)) return error.ShutdownInProgress;
+    return dispatch.reserveTaskWithToken(token, .script_task, bytes) orelse {
+        return if (!runtime_control.canSubmit(token.instance_id)) error.ShutdownInProgress else error.QueueRejected;
     };
-    const token: dispatch.InstanceToken = .{ .instance_id = submission.instance_id, .generation = submission.generation };
-    const accepted = dispatch.postTaskWithToken(token, .{
+}
+
+fn submit(token: dispatch.InstanceToken, reservation: *dispatch.TaskReservation, submission: *Submission, run: *const fn (?*anyopaque) void) PostError!void {
+    const accepted = dispatch.postReservedTaskWithToken(token, reservation, .{
         .ctx = @ptrCast(submission),
         .run = run,
         .cancel = cancel,
         .complete = complete,
         .completion_ctx = @ptrCast(submission),
         .resource_kind = .script_task,
-        .resource_bytes = bytes,
+        .resource_bytes = reservation.bytes,
         .admission_check = canAdmit,
         .on_admitted = if (submission.seal_shutdown) sealAfterAdmission else null,
     });
-    if (!accepted) submission.destroy();
-    return accepted;
+    if (!accepted) {
+        submission.destroy();
+        return if (!runtime_control.canSubmit(token.instance_id)) error.ShutdownInProgress else error.QueueRejected;
+    }
 }
 
 fn runFence(_: ?*anyopaque) void {}
@@ -161,28 +165,17 @@ pub const PostError = error{
 };
 
 pub fn postScriptCheckedWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) PostError!void {
+    return postScriptReserved(allocator, instance_id, generation, source, filename, callback, user_data);
+}
+
+fn postScriptReserved(allocator_override: ?std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) PostError!void {
     const bytes = std.math.add(usize, source.len, filename.len) catch return error.OutOfMemory;
-    if (!runtime_control.canSubmit(instance_id)) return error.ShutdownInProgress;
     const token: dispatch.InstanceToken = .{ .instance_id = instance_id, .generation = generation };
-    var reservation = dispatch.reserveTaskWithToken(token, .script_task, bytes) orelse {
-        return if (!runtime_control.canSubmit(instance_id)) error.ShutdownInProgress else error.QueueRejected;
-    };
+    var reservation = try reserveSubmission(token, bytes);
     defer reservation.deinit();
+    const allocator = allocator_override orelse reservation.lease.?.inst.allocator;
     const submission = Submission.fromSourceWithAllocator(allocator, instance_id, generation, source, filename, callback, user_data) catch return error.OutOfMemory;
-    const accepted = dispatch.postReservedTaskWithToken(token, &reservation, .{
-        .ctx = @ptrCast(submission),
-        .run = runScript,
-        .cancel = cancel,
-        .complete = complete,
-        .completion_ctx = @ptrCast(submission),
-        .resource_kind = .script_task,
-        .resource_bytes = bytes,
-        .admission_check = canAdmit,
-    });
-    if (!accepted) {
-        submission.destroy();
-        return if (!runtime_control.canSubmit(instance_id)) error.ShutdownInProgress else error.QueueRejected;
-    }
+    return submit(token, &reservation, submission, runScript);
 }
 
 pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) bool {
@@ -191,8 +184,7 @@ pub fn postScriptWithAllocator(allocator: std.mem.Allocator, instance_id: i32, g
 }
 
 pub fn postScriptChecked(instance_id: i32, generation: u64, source: []const u8, filename: []const u8, callback: ?Callback, user_data: ?*anyopaque) PostError!void {
-    const alloc = if (@import("instance_map.zig").getInstance(instance_id)) |inst| inst.allocator else return error.ShutdownInProgress;
-    return postScriptCheckedWithAllocator(alloc, instance_id, generation, source, filename, callback, user_data);
+    return postScriptReserved(null, instance_id, generation, source, filename, callback, user_data);
 }
 
 /// Copies source and filename before returning. An accepted submission completes exactly once after the dispatch turn checkpoint.
@@ -202,12 +194,12 @@ pub fn postScript(instance_id: i32, generation: u64, source: []const u8, filenam
 }
 
 pub fn postFenceChecked(instance_id: i32, generation: u64, seal_shutdown: bool, callback: ?Callback, user_data: ?*anyopaque) PostError!void {
-    if (!runtime_control.canSubmit(instance_id)) return error.ShutdownInProgress;
-    const alloc = if (@import("instance_map.zig").getInstance(instance_id)) |inst| inst.allocator else return error.ShutdownInProgress;
-    const submission = Submission.fence(alloc, instance_id, generation, seal_shutdown, callback, user_data) orelse return error.OutOfMemory;
-    if (!submit(submission, runFence)) {
-        return if (!runtime_control.canSubmit(instance_id)) error.ShutdownInProgress else error.QueueRejected;
-    }
+    const token: dispatch.InstanceToken = .{ .instance_id = instance_id, .generation = generation };
+    var reservation = try reserveSubmission(token, 0);
+    defer reservation.deinit();
+    const allocator = reservation.lease.?.inst.allocator;
+    const submission = Submission.fence(allocator, instance_id, generation, seal_shutdown, callback, user_data) orelse return error.OutOfMemory;
+    return submit(token, &reservation, submission, runFence);
 }
 
 /// A fence preserves queue order and can atomically seal a graceful shutdown once it entered the instance queue.
@@ -262,6 +254,10 @@ pub const PostGcError = error{
 
 /// Generation-scoped asynchronous GC request posted to the engine event loop with an explicit allocator. Redundant requests are debounced.
 pub fn postGcWithAllocator(allocator: std.mem.Allocator, instance_id: i32, generation: u64) PostGcError!bool {
+    return postGcLeased(allocator, instance_id, generation);
+}
+
+fn postGcLeased(allocator_override: ?std.mem.Allocator, instance_id: i32, generation: u64) PostGcError!bool {
     const lease = instance_map.beginControlPlane(instance_id) orelse return error.InstanceNotFound;
     defer lease.end();
     if (lease.inst.generation != generation) return error.StaleGeneration;
@@ -283,6 +279,7 @@ pub fn postGcWithAllocator(allocator: std.mem.Allocator, instance_id: i32, gener
         }
     }
 
+    const allocator = allocator_override orelse lease.inst.allocator;
     const task = allocator.create(GcTask) catch {
         lease.inst.gc_state.store(.idle, .release);
         return error.OutOfMemory;
@@ -316,8 +313,7 @@ pub fn postGcWithAllocator(allocator: std.mem.Allocator, instance_id: i32, gener
 
 /// Generation-scoped asynchronous GC request posted to the engine event loop. Redundant requests are debounced.
 pub fn postGc(instance_id: i32, generation: u64) PostGcError!bool {
-    const alloc = if (@import("instance_map.zig").getInstance(instance_id)) |inst| inst.allocator else return error.InstanceNotFound;
-    return postGcWithAllocator(alloc, instance_id, generation);
+    return postGcLeased(null, instance_id, generation);
 }
 
 const testing = std.testing;
