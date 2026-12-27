@@ -73,24 +73,41 @@ const Snapshot = struct {
     groups: usize,
     console_objects: usize,
     console_cache: usize,
+    console_leases: usize,
+    leased_ids: usize,
+    closed_sessions: usize,
     live_refs: isize,
 
     fn take(table: *const ObjectTable, engine: *const Engine) Snapshot {
+        var leased_ids: usize = 0;
+        var closed_sessions: usize = 0;
+        var sessions = table.console_leases.valueIterator();
+        while (sessions.next()) |set| {
+            leased_ids += set.ids.count();
+            if (set.closed) closed_sessions += 1;
+        }
         return .{
             .entries = table.entries.count(),
             .groups = table.groups.count(),
             .console_objects = table.console_objects.count(),
             .console_cache = table.console_cache.count(),
+            .console_leases = table.console_leases.count(),
+            .leased_ids = leased_ids,
+            .closed_sessions = closed_sessions,
             .live_refs = engine.live_references,
         };
     }
 
     fn expectEqual(before: Snapshot, table: *const ObjectTable, engine: *const Engine) !void {
-        try testing.expectEqual(before.entries, table.entries.count());
-        try testing.expectEqual(before.groups, table.groups.count());
-        try testing.expectEqual(before.console_objects, table.console_objects.count());
-        try testing.expectEqual(before.console_cache, table.console_cache.count());
-        try testing.expectEqual(before.live_refs, engine.live_references);
+        const after = Snapshot.take(table, engine);
+        try testing.expectEqual(before.entries, after.entries);
+        try testing.expectEqual(before.groups, after.groups);
+        try testing.expectEqual(before.console_objects, after.console_objects);
+        try testing.expectEqual(before.console_cache, after.console_cache);
+        try testing.expectEqual(before.console_leases, after.console_leases);
+        try testing.expectEqual(before.leased_ids, after.leased_ids);
+        try testing.expectEqual(before.closed_sessions, after.closed_sessions);
+        try testing.expectEqual(before.live_refs, after.live_refs);
     }
 };
 

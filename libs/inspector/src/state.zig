@@ -1048,7 +1048,7 @@ pub fn Module(comptime Host: type) type {
                     try expectNoSessionLeases(&state, 3, object_ids.len);
                     // Session 3 failing its grant after session 1 succeeded must hand session 1's leases back.
                     if (state.object_table.console_leases.get(1)) |first| {
-                        if (first.ids.count() == 0 and state.object_table.console_leases.contains(3)) hits.grants_rolled_back += 1;
+                        if (first.ids.count() == 0 and !state.object_table.console_leases.contains(3)) hits.grants_rolled_back += 1;
                     }
                     // The replaying session either keeps a fully accounted event or was failed with nothing left queued.
                     var queued_bytes: usize = 0;

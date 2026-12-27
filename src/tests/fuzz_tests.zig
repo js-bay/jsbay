@@ -3,6 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const backend = @import("../backend.zig");
+const js_value = @import("../abi/js_value.zig");
 const c_api = @import("../c_api.zig");
 const engine = @import("../engine.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
@@ -140,7 +141,7 @@ fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
 
     var i: usize = 0;
     while (i + 1 < steps.len) : (i += 2) {
-        const op = steps[i] % 7;
+        const op = steps[i] % 8;
         const slot = steps[i + 1] % handles.len;
         switch (op) {
             0 => {
@@ -158,7 +159,6 @@ fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
                     handles[slot] = val;
                     live[slot] = true;
                     state.hits.evaluated += 1;
-                    if (steps[i + 1] % scripts.len == 1) state.hits.sso_evaluated += 1;
                 }
             },
             1 => {
@@ -172,9 +172,11 @@ fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
                 const NoCopyCtx = struct {
                     mem: []u8,
                     tracker: *BufferTracker,
+                    entered: bool = false,
                     out_val: u64 = 0,
                     fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
                         const ctx: *@This() = @ptrCast(@alignCast(raw orelse return 2));
+                        ctx.entered = true;
                         var loc: u64 = 0;
                         const st = c_api.jsbay_local_new_array_buffer_no_copy(scope, ctx.mem.ptr, ctx.mem.len, BufferTracker.dealloc, ctx.tracker, &loc);
                         if (st != 0) return st;
@@ -184,7 +186,10 @@ fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
                 };
                 var nctx = NoCopyCtx{ .mem = mem, .tracker = &state.tracker };
                 const st = c_api.jsbay_engine_with_turn(id, NoCopyCtx.run, &nctx);
-                if (st == 0 and nctx.out_val != 0) {
+                if (!nctx.entered) {
+                    std.heap.c_allocator.free(mem);
+                    state.tracker.allocated -= 1;
+                } else if (st == 0 and nctx.out_val != 0) {
                     handles[slot] = nctx.out_val;
                     live[slot] = true;
                     state.hits.no_copy_buffers += 1;
@@ -246,6 +251,41 @@ fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
             6 => {
                 if (c_api.jsbay_engine_run_gc(id)) state.hits.gc_runs += 1;
             },
+            7 => {
+                const SsoCtx = struct {
+                    is_sso: bool = false,
+                    utf8_ok: bool = false,
+                    utf16_ok: bool = false,
+                    retain_ok: bool = false,
+                    fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                        const ctx: *@This() = @ptrCast(@alignCast(raw orelse return 2));
+                        var loc: u64 = 0;
+                        const text = "hello!";
+                        if (c_api.jsbay_local_new_string(scope, .{ .data = text.ptr, .len = text.len }, &loc) != 0) return 0;
+                        ctx.is_sso = (js_value.Value{ .raw = loc }).isSso();
+                        var lex: u64 = 0;
+                        var u8_buf: [16]u8 = undefined;
+                        var u8_len: usize = 0;
+                        if (c_api.jsbay_local_to_utf8_into(scope, loc, &u8_buf, u8_buf.len, &u8_len, &lex) == 0 and std.mem.eql(u8, u8_buf[0..u8_len], text)) {
+                            ctx.utf8_ok = true;
+                        }
+                        var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
+                        if (c_api.jsbay_local_to_utf16(scope, loc, &u16_buf, &lex) == 0) {
+                            ctx.utf16_ok = (u16_buf.len == text.len);
+                            c_api.jsbay_free_utf16(u16_buf);
+                        }
+                        var retained: u64 = 0;
+                        if (c_api.jsbay_local_retain(scope, loc, &retained) == 0 and retained != 0 and !(js_value.Value{ .raw = retained }).isSso()) {
+                            ctx.retain_ok = (c_api.jsbay_value_release(retained) == 0);
+                        }
+                        return 0;
+                    }
+                };
+                var sctx = SsoCtx{};
+                if (c_api.jsbay_engine_with_turn(id, SsoCtx.run, &sctx) == 0 and sctx.is_sso and sctx.utf8_ok and sctx.utf16_ok and sctx.retain_ok) {
+                    state.hits.sso_evaluated += 1;
+                }
+            },
             else => unreachable,
         }
     }
@@ -288,8 +328,8 @@ const lifecycle_corpus_raw = [_][]const u8{
     "",
     // Each pair is (operation, slot): evaluate, no-copy buffer, retain into another slot, UTF-8 and UTF-16 reads, GC, release both.
     "\x00\x00\x01\x01\x02\x08\x04\x00\x05\x00\x06\x00\x03\x01\x03\x00",
-    // Evaluate slot 1 ("'hello!'", 6-byte SSO), read as UTF-8 and UTF-16, then release.
-    "\x00\x01\x04\x01\x05\x01\x03\x01",
+    // Exercise real 6-byte SSO creation, UTF-8/UTF-16 reads, and retain inside a turn.
+    "\x07\x00",
     "\x01\x00\x01\x00\x06\x00",
     "\x00\x02\x04\x02\x05\x02\x03\x02\x03\x02",
     // Retaining a released handle must be refused.

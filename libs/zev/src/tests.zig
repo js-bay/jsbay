@@ -104,7 +104,6 @@ test "condition signal wakes a waiting thread" {
             }
         }
     };
-    const seen = entered.generation();
     const thread = try std.Thread.spawn(.{}, Worker.run, .{ &mutex, &changed, &entered, &waiting, &ready, &timed_out });
     const handoff_deadline = waiter.monotonicMilliseconds() + lost_wake_timeout_ms;
     var wait_started = waiting.load(.acquire);
@@ -116,7 +115,7 @@ test "condition signal wakes a waiting thread" {
             wait_started = true;
             break;
         }
-        _ = entered.waitUntilChange(if (gen == seen) seen else gen, handoff_deadline - now);
+        _ = entered.waitUntilChange(gen, handoff_deadline - now);
         wait_started = waiting.load(.acquire);
     }
     mutex.lock();

@@ -209,20 +209,21 @@ fn extractBuildPaths(allocator: std.mem.Allocator, source: [:0]const u8, package
         try tokens.append(allocator, tok);
     }
     var i: usize = 0;
-    while (i + 4 < tokens.items.len) : (i += 1) {
+    while (i + 7 < tokens.items.len) : (i += 1) {
         const t = tokens.items;
-        if (t[i].tag == .identifier and std.mem.eql(u8, source[t[i].loc.start..t[i].loc.end], "b") and
-            t[i + 1].tag == .period and
-            t[i + 2].tag == .identifier and std.mem.eql(u8, source[t[i + 2].loc.start..t[i + 2].loc.end], "path") and
-            t[i + 3].tag == .l_paren and
-            t[i + 4].tag == .string_literal)
+        if (t[i].tag == .period and
+            t[i + 1].tag == .identifier and std.mem.eql(u8, source[t[i + 1].loc.start..t[i + 1].loc.end], "root_source_file") and
+            t[i + 2].tag == .equal and
+            t[i + 3].tag == .identifier and std.mem.eql(u8, source[t[i + 3].loc.start..t[i + 3].loc.end], "b") and
+            t[i + 4].tag == .period and
+            t[i + 5].tag == .identifier and std.mem.eql(u8, source[t[i + 5].loc.start..t[i + 5].loc.end], "path") and
+            t[i + 6].tag == .l_paren and
+            t[i + 7].tag == .string_literal)
         {
-            const literal = source[t[i + 4].loc.start..t[i + 4].loc.end];
-            if (literal.len >= 2 and literal[0] == '"' and literal[literal.len - 1] == '"') {
-                const candidate = literal[1 .. literal.len - 1];
-                if (std.mem.startsWith(u8, candidate, "src/") and std.mem.endsWith(u8, candidate, ".zig")) {
-                    try roots.append(allocator, try path(allocator, package, &.{candidate}));
-                }
+            const literal = source[t[i + 7].loc.start..t[i + 7].loc.end];
+            const candidate = try std.zig.string_literal.parseAlloc(allocator, literal);
+            if (std.mem.startsWith(u8, candidate, "src/") and std.mem.endsWith(u8, candidate, ".zig")) {
+                try roots.append(allocator, try path(allocator, package, &.{candidate}));
             }
         }
     }
@@ -246,11 +247,9 @@ fn extractRelativeImports(allocator: std.mem.Allocator, source: [:0]const u8, fi
             t[i + 2].tag == .string_literal)
         {
             const literal = source[t[i + 2].loc.start..t[i + 2].loc.end];
-            if (literal.len >= 2 and literal[0] == '"' and literal[literal.len - 1] == '"') {
-                const imported = literal[1 .. literal.len - 1];
-                if (std.mem.endsWith(u8, imported, ".zig")) {
-                    try queue.append(allocator, try std.fs.path.resolve(allocator, &.{ base_dir, imported }));
-                }
+            const imported = try std.zig.string_literal.parseAlloc(allocator, literal);
+            if (std.mem.endsWith(u8, imported, ".zig")) {
+                try queue.append(allocator, try std.fs.path.resolve(allocator, &.{ base_dir, imported }));
             }
         }
     }
@@ -274,8 +273,9 @@ test "reachability scanner ignores trailing comments and string literals" {
     const allocator = arena.allocator();
 
     const build_src: [:0]const u8 =
-        \\const a = b.path("src/root.zig"); // b.path("src/commented.zig")
-        \\const s = "b.path(\"src/in_string.zig\")";
+        \\const m = .{ .root_source_file = b.path("src/root.zig") }; // .root_source_file = b.path("src/commented.zig")
+        \\const fmt_only = b.path("src/non_root.zig");
+        \\const s = ".root_source_file = b.path(\"src/in_string.zig\")";
     ;
     var roots: std.ArrayList([]const u8) = .empty;
     try extractBuildPaths(allocator, build_src, "libs/demo", &roots);
@@ -284,13 +284,15 @@ test "reachability scanner ignores trailing comments and string literals" {
 
     const file_src: [:0]const u8 =
         \\const ok = @import("real.zig"); // @import("trailing_comment.zig")
+        \\const esc = @import("escaped\x2ezig");
         \\const txt = "@import(\"in_string.zig\")";
         \\// @import("line_comment.zig")
     ;
     var queue: std.ArrayList([]const u8) = .empty;
     try extractRelativeImports(allocator, file_src, "libs/demo/src/root.zig", &queue);
-    try testing.expectEqual(@as(usize, 1), queue.items.len);
+    try testing.expectEqual(@as(usize, 2), queue.items.len);
     try testing.expectEqualStrings("libs/demo/src/real.zig", queue.items[0]);
+    try testing.expectEqualStrings("libs/demo/src/escaped.zig", queue.items[1]);
 }
 
 test "every package source file is reachable from a build root" {

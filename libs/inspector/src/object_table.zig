@@ -146,6 +146,12 @@ pub fn Module(comptime Host: type) type {
             fn grantConsoleLeaseLocked(self: *ObjectTable, session_id: u64, object_ids: []const u64) !void {
                 var gop = try self.console_leases.getOrPut(session_id);
                 if (!gop.found_existing) gop.value_ptr.* = .{ .ids = std.AutoHashMap(u64, void).init(self.allocator) };
+                errdefer if (!gop.found_existing) {
+                    if (self.console_leases.fetchRemove(session_id)) |removed| {
+                        var set = removed.value;
+                        set.ids.deinit();
+                    }
+                };
                 if (gop.value_ptr.closed) return error.SessionClosed;
                 var additional: usize = 0;
                 for (object_ids) |id| {
