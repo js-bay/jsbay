@@ -18,7 +18,7 @@ function withTimeout(promise, label, milliseconds = 300) {
 }
 
 async function timerMicrotask() {
-  const engine = Engine.create({ instanceId: 9601 })
+  const engine = Engine.create()
   const started = Date.now()
   const keepAlive = setInterval(() => {}, 1000)
   try {
@@ -32,14 +32,14 @@ async function timerMicrotask() {
 }
 
 async function nestedThenable() {
-  const engine = Engine.create({ instanceId: 9602 })
+  const engine = Engine.create()
   try {
     assert.equal(await engine.evaluateAsync('({ then(resolve) { resolve(Promise.resolve(42)) } })'), 42)
   } finally { engine.close() }
 }
 
 function guestThenGetter() {
-  const engine = Engine.create({ instanceId: 9603 })
+  const engine = Engine.create()
   try {
     assert.throws(() => engine.evaluate('globalThis.reads = 0; ({ get then() { reads++; return undefined } })'))
     assert.equal(engine.evaluate('reads'), 0, 'sync evaluate must not invoke a guest then getter')
@@ -47,16 +47,16 @@ function guestThenGetter() {
 }
 
 function explicitUndefined() {
-  const engine = Engine.create({ instanceId: 9604 })
+  const engine = Engine.create()
   try {
     assert.equal(engine.evaluate('42', undefined), 42)
   } finally { engine.close() }
-  const defaultEngine = Engine.create({ instanceId: undefined })
+  const defaultEngine = Engine.create()
   try { assert.equal(defaultEngine.evaluate('42'), 42) } finally { defaultEngine.close() }
 }
 
 function errorProperties() {
-  const engine = Engine.create({ instanceId: 9605 })
+  const engine = Engine.create()
   try {
     engine.bind('hostError', () => new Error('x'))
     const keys = engine.evaluate('Object.keys(hostError()).sort().join(",")')
@@ -66,7 +66,7 @@ function errorProperties() {
 
 function cleanupPending() {
   const before = addon._testState()
-  const engine = Engine.create({ instanceId: 9608 })
+  const engine = Engine.create()
   engine.bindAsync('wait', () => new Promise(() => {}))
   engine.evaluate('void wait()')
   assert.equal(addon._testState().pendingCalls, before.pendingCalls + 1, 'guest call reserves a native request')
@@ -76,7 +76,7 @@ function cleanupPending() {
 }
 
 function sparseArray() {
-  const engine = Engine.create({ instanceId: 9609 })
+  const engine = Engine.create()
   try {
     const value = engine.evaluate('(()=>{ const value=[]; value.length=2147483648; return value })()')
     assert.equal(value.length, 2147483648, 'a sparse guest array keeps its length')
@@ -86,7 +86,7 @@ function sparseArray() {
 
 async function completionReasons() {
   assert.equal(typeof addon._testFail, 'function', 'completion reasons require the test addon')
-  const engine = Engine.create({ instanceId: 9613 })
+  const engine = Engine.create()
   try {
     engine.bindAsync('unsupported', () => () => {})
     await assert.rejects(engine.evaluateAsync('unsupported()'), error => {
@@ -105,7 +105,7 @@ async function completionReasons() {
 
 async function sharedHandlerError() {
   assert.equal(typeof addon._testFail, 'function', 'shared handler errors require the test addon')
-  const engine = Engine.create({ instanceId: 9614 })
+  const engine = Engine.create()
   try {
     engine.bindAsync('value', () => Promise.resolve(42))
     addon._testFail('create_first')
@@ -123,7 +123,7 @@ async function flush() {
 }
 
 async function timerCloseObserver() {
-  const engine = Engine.create({ instanceId: 9615 })
+  const engine = Engine.create()
   let inner
   try {
     engine.bind('closeIt', () => engine.close())
@@ -139,7 +139,7 @@ async function timerCloseObserver() {
 async function synchronousThrowCompletions() {
   assert.equal(typeof global.gc, 'function', 'run this case with --expose-gc')
   const before = addon._testState()
-  const engine = Engine.create({ instanceId: 9616 })
+  const engine = Engine.create()
   try {
     engine.bindAsync('fail', () => { throw new Error('synchronous host failure') })
     for (let index = 0; index < 100; index++) await assert.rejects(engine.evaluateAsync('fail()'), /synchronous host failure/)
@@ -149,7 +149,7 @@ async function synchronousThrowCompletions() {
 }
 
 async function conversionRejects() {
-  const engine = Engine.create({ instanceId: 9617 })
+  const engine = Engine.create()
   try {
     let thrown
     assert.doesNotThrow(() => { thrown = engine.evaluateAsync('throw Object.create({})') })
@@ -159,14 +159,14 @@ async function conversionRejects() {
 }
 
 async function conversionObserverRejects() {
-  const engine = Engine.create({ instanceId: 9619 })
+  const engine = Engine.create()
   try {
     await assert.rejects(withTimeout(engine.evaluateAsync('Promise.reject(Object.create({}))'), 'rejected unsupported prototype'), error => error instanceof Error)
   } finally { engine.close() }
 }
 
 function syncHostThrow() {
-  const engine = Engine.create({ instanceId: 9620 })
+  const engine = Engine.create()
   try {
     engine.bind('partial', () => { throw { ok: 1, bad() {} } })
     const partial = engine.evaluate("(()=>{try { partial() } catch (error) { return { error: error instanceof Error, ok: Object.hasOwn(error, 'ok'), message: String(error.message || '') } }})()")
@@ -186,7 +186,7 @@ function syncHostThrow() {
 }
 
 function argumentBudget() {
-  const engine = Engine.create({ instanceId: 9621 })
+  const engine = Engine.create()
   let calls = 0
   try {
     engine.bind('receive', () => { calls++; return 42 })
@@ -199,7 +199,7 @@ function argumentBudget() {
 
 async function callHostFailure() {
   assert.equal(typeof addon._testFail, 'function', 'call-host failure requires the test addon')
-  const engine = Engine.create({ instanceId: 9622 })
+  const engine = Engine.create()
   try {
     engine.bind('sync', () => 42)
     addon._testFail('call_host')
@@ -213,7 +213,7 @@ async function callHostFailure() {
 }
 
 function constructorFailure() {
-  const engine = Engine.create({ instanceId: 9624 })
+  const engine = Engine.create()
   const descriptor = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor')
   let calls = 0
   try {
@@ -322,7 +322,7 @@ function workerFinalizer() {
   return new Promise((resolve, reject) => {
     const worker = new Worker(`
       const { Engine } = require(process.env.JSBAY_NODE_ADDON)
-      let engine = Engine.create({ instanceId: 9606 })
+      let engine = Engine.create()
       engine.evaluate('1')
       engine = null
       if (typeof global.gc !== 'function') throw new Error('gc unavailable')
@@ -355,7 +355,7 @@ function workerPendingNaturalExit() {
   return new Promise((resolve, reject) => {
     const worker = new Worker(`
       const { Engine } = require(process.env.JSBAY_NODE_ADDON)
-      const engine = Engine.create({ instanceId: 9618 })
+      const engine = Engine.create()
       engine.bindAsync('hostPending', () => new Promise(() => {}))
       void engine.evaluateAsync('hostPending()')
       void engine.evaluateAsync('new Promise(() => {})')
@@ -383,7 +383,7 @@ async function pendingEngineGc() {
 let releasePending
 function createPendingWithoutWrapper() {
   const engine = (() => {
-    const engine = Engine.create({ instanceId: 9607 })
+    const engine = Engine.create()
     engine.bindAsync('wait', () => new Promise(resolve => { releasePending = resolve }))
     return engine
   })()

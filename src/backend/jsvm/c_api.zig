@@ -61,12 +61,12 @@ pub const MapForEachFn = *const fn (ctx: ?*Context, cb_ctx: ?*anyopaque, key: Va
 pub const SetForEachFn = *const fn (ctx: ?*Context, cb_ctx: ?*anyopaque, val: Value) callconv(.c) bool;
 pub const RejectionTrackerFn = *const fn (instance_id: i32, handled: bool, reason: [*]const u8, len: usize, user_data: ?*anyopaque) callconv(.c) void;
 
-pub extern fn jsvm_runtime_new(max_heap_bytes: u64) ?*Runtime;
+pub extern fn jsvm_runtime_new(max_heap_bytes: u64, out_init_failed: ?*c_int) ?*Runtime;
 pub extern fn jsvm_runtime_free(rt: ?*Runtime) void;
 pub extern fn jsvm_runtime_gc(rt: ?*Runtime) void;
 pub extern fn jsvm_runtime_heap_stats(rt: ?*Runtime, out_used: *u64, out_total: *u64) void;
 
-pub extern fn jsvm_context_new(rt: ?*Runtime) ?*Context;
+pub extern fn jsvm_context_new(rt: ?*Runtime, out_oom: ?*c_int) ?*Context;
 pub extern fn jsvm_context_free(ctx: ?*Context) void;
 pub extern fn jsvm_context_set_opaque(ctx: ?*Context, opaque_ptr: ?*anyopaque) void;
 pub extern fn jsvm_context_get_opaque(ctx: ?*Context) ?*anyopaque;

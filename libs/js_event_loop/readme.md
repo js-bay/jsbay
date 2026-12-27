@@ -22,7 +22,7 @@ JavaScript scheduling on `zev`. Depends on `zev` and the Zig stdlib; no JS engin
 
 ## Attach / suspend
 
-Platform supplies coalescing async `Host.schedule` and owner-thread `Host.cancel`, then invokes the drive callback (`runAttached` under the engine lease). Driver schedules its next callback after each turn, wakes early on timer/notify, idle otherwise. `detach` on the owner thread before releasing the runtime; it waits for in-flight Host schedule/cancel so the Host may free `context` only after that cancel returns. Blocking `run` and attached driving are mutually exclusive.
+The platform supplies coalescing async `Host.schedule` and reusable `Host.cancel`. Both may run on any thread. The platform invokes the drive callback on the owner thread (`runAttached` under the engine lease). Driver schedules its next callback after each turn, wakes early on timer/notify, idle otherwise. `detach` on the owner thread before releasing the runtime; it waits for in-flight Host schedule/cancel so the Host may free `context` only after that cancel returns. Blocking `run` and attached driving are mutually exclusive.
 
 `suspendScheduling` / `resumeScheduling` pause turns and Host schedules without detaching or clearing timers/tasks (Hide/Show). Soft `Host.cancel` must stay reusable; hard teardown belongs to detach/destroy.
 

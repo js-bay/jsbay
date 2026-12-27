@@ -22,9 +22,9 @@ public final class HostLoopMain {
   }
 
   private static void runStaleStopLoop(Looper looper) {
-    Engine closed = new Engine(7124);
+    Engine closed = new Engine();
     closed.close();
-    try (Engine replacement = new Engine(7124)) {
+    try (Engine replacement = new Engine()) {
       if (closed.stopLoop()) {
         throw new AssertionError("closed Engine must not stop a replacement loop");
       }
@@ -47,7 +47,7 @@ public final class HostLoopMain {
   }
 
   private static void runHostLoopDriver(Looper looper) {
-    try (Engine engine = new Engine(7120)) {
+    try (Engine engine = new Engine()) {
       boolean[] callbackRan = {false};
       boolean[] stopped = {false};
       try (Value callback =
@@ -66,7 +66,7 @@ public final class HostLoopMain {
       }
     }
 
-    Engine closedEngine = new Engine(7121);
+    Engine closedEngine = new Engine();
     boolean[] callbackAfterClose = {false};
     Value callback =
         closedEngine.bind(
@@ -83,7 +83,7 @@ public final class HostLoopMain {
       throw new AssertionError("Looper driver cancels a queued callback during close");
     }
 
-    Engine closingEngine = new Engine(7122);
+    Engine closingEngine = new Engine();
     boolean[] laterCallbackRan = {false};
     Value closeCallback =
         closingEngine.bind(
@@ -109,7 +109,7 @@ public final class HostLoopMain {
     if (laterCallbackRan[0]) {
       throw new AssertionError("Looper driver runs a callback after a timer closes the engine");
     }
-    try (Engine rebuilt = new Engine(7122)) {
+    try (Engine rebuilt = new Engine()) {
       rebuilt.close();
     }
   }
@@ -117,14 +117,14 @@ public final class HostLoopMain {
   private static void runRejectedLoopDriver() {
     Looper.rejectNextPost();
     try {
-      new Engine(7123);
+      new Engine();
       throw new AssertionError("Looper rejection must reject engine creation");
     } catch (io.jsbay.JsBayException error) {
       if (error.getStatus() != io.jsbay.Status.LOOP_FAILED) {
         throw new AssertionError("Looper rejection status: " + error.getStatus());
       }
     }
-    try (Engine rebuilt = new Engine(7123)) {
+    try (Engine rebuilt = new Engine()) {
       rebuilt.close();
     }
   }
@@ -139,14 +139,14 @@ public final class HostLoopMain {
               try {
                 Looper.prepareMainLooper();
                 try {
-                  new Engine(7140);
+                  new Engine();
                   throw new AssertionError("main Looper attach must be refused by default");
                 } catch (io.jsbay.JsBayException error) {
                   if (error.getStatus() != io.jsbay.Status.INVALID_ARGUMENT) {
                     throw new AssertionError("main Looper refusal status: " + error.getStatus());
                   }
                 }
-                try (Engine allowed = new Engine(7140, new EngineOptions(true))) {
+                try (Engine allowed = new Engine(new EngineOptions(true))) {
                   allowed.close();
                 }
               } catch (Throwable error) {
@@ -169,8 +169,7 @@ public final class HostLoopMain {
   }
 
   private static void runDedicatedEngineThread() {
-    try (DedicatedEngineThread dedicated =
-        DedicatedEngineThread.start(7141, "jsbay-dedicated-7141")) {
+    try (DedicatedEngineThread dedicated = DedicatedEngineThread.start("jsbay-dedicated-7141")) {
       String answer =
           dedicated.runOnOwner(
               engine -> {
@@ -189,7 +188,7 @@ public final class HostLoopMain {
    * LOOP_FAILED.
    */
   private static void runSuspendResumeKeepsLoopAlive(Looper looper) {
-    try (Engine engine = new Engine(7142)) {
+    try (Engine engine = new Engine()) {
       boolean[] fired = {false};
       boolean[] stopped = {false};
       try (Value callback =

@@ -55,7 +55,7 @@ pub fn processPendingJobs(ctx: Context) void {
         @bitCast(@as(u32, @truncate(@intFromPtr(p))))
     else
         @import("../../runtime/instance_map.zig").findByContextAddr(@intFromPtr(ctx.?)) orelse return;
-    @import("../../runtime/engine_thread.zig").runDeferredDrain(instance_id);
+    @import("../../runtime/owner_admission.zig").runDeferredDrain(instance_id);
 }
 
 fn toEvalResult(raw: c_api.EvalResultC, discard_result: bool) types.EvalResult {
@@ -78,4 +78,8 @@ pub fn eval(ctx: Context, script: []const u8, filename: []const u8) types.EvalRe
 pub fn evalDiscardingResult(ctx: Context, script: []const u8, filename: []const u8) types.EvalResult {
     const raw = c_api.v8_eval_discarding_result(ctx, script.ptr, script.len, filename.ptr, filename.len);
     return toEvalResult(raw, true);
+}
+
+pub fn runtimeInitConfigFailed() bool {
+    return c_api.v8_runtime_init_config_failed() != 0;
 }

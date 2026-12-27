@@ -20,7 +20,7 @@ pub const LogLevel = enum(c_int) {
     err = 3, // "error" is a Zig keyword
 };
 
-/// Result of evaluating a script — either a result string, an error string, or neither. `result` and `err` are heap-allocated via c_allocator when `err_is_heap` is true.
+/// The caller owns the result string and any heap-allocated error string. Backends use the C allocator for both.
 pub const EvalResult = struct {
     result: ?[]const u8 = null,
     err: ?[]const u8 = null,
@@ -28,10 +28,18 @@ pub const EvalResult = struct {
     err_is_heap: bool = true,
     /// true when `err` came from *decoding* previously-serialized payloads (e.g. stale/corrupt QuickJS bytecode), as opposed to a runtime exception from the script itself. Consumers of persistent caches use this to decide whether a failed replay is worth deleting and rebuilding — a live script that throws must NOT be re-run (double side effects), while undecodable bytes justify a recompile.
     decode_failed: bool = false,
+
+    /// Release owned strings with the allocator that produced them. Empty slices require no allocation or release.
+    pub fn deinit(self: EvalResult, allocator: std.mem.Allocator) void {
+        if (self.result) |value| allocator.free(value);
+        if (self.err_is_heap) {
+            if (self.err) |message| allocator.free(message);
+        }
+    }
 };
 
 /// Log handler callback type. Consumers provide this to receive console.log output.
-pub const LogHandler = *const fn (i32, LogLevel, [*:0]const u8, ?*anyopaque) callconv(.c) void;
+pub const LogHandler = *const fn (u64, LogLevel, [*:0]const u8, ?*anyopaque) callconv(.c) void;
 
 /// Telemetry event kinds for `EngineEventHandler` (mirrors jsbay_engine_event_kind_t).
 pub const EngineEventKind = enum(c_int) {
@@ -45,7 +53,7 @@ pub const EngineEventKind = enum(c_int) {
 pub const EngineEvent = extern struct {
     struct_size: u32,
     kind: EngineEventKind,
-    instance_id: c_int,
+    engine: u64,
     status: i32 = 0,
     detail: u64 = 0,
     message: ?[*:0]const u8 = null,
@@ -65,7 +73,7 @@ pub const ErrorKind = enum(c_int) {
 pub const ErrorEvent = extern struct {
     struct_size: u32,
     kind: ErrorKind,
-    instance_id: c_int,
+    engine: u64,
     promise: u64,
     value: u64,
 };
@@ -96,8 +104,6 @@ pub const EngineConfig = struct {
     max_heap_size: usize = 0,
     /// Instance-level execution policy. Cooperative instances omit runtime interrupt watchdogs where optional and disable mid-script interrupt/budget APIs.
     execution_policy: ExecutionPolicy = .interruptible,
-    /// When true, the caller runs synchronous turns without host loop scheduling.
-    synchronous_mode: bool = false,
     /// Optional ES module loader vtable. When non-null, top-level `import` statements in sources evaluated through `engine.evalModule` / `engine.importModule` are dispatched here. The pointed-to `ModuleLoader` must outlive the engine instance — the engine does not take ownership.
     ///
     /// QuickJS / QuickJS-NG: `resolve`, `load`, and `free_resolved` are wired through the runtime module callbacks.

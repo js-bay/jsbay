@@ -17,17 +17,15 @@ fn utf8(s: []const u8) c_api.Utf8 {
     return .{ .data = s.ptr, .len = s.len };
 }
 
-fn createEngine() !i32 {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    return id;
+fn createEngine() !u64 {
+    return helpers.createHandle();
 }
 
-fn destroyEngine(id: i32) void {
-    c_api.jsbay_engine_destroy(id);
+fn destroyEngine(id: u64) void {
+    _ = c_api.jsbay_engine_destroy(id);
 }
 
-fn withPublicEngine(comptime run: fn (i32) anyerror!void) !void {
+fn withPublicEngine(comptime run: fn (u64) anyerror!void) !void {
     const id = try createEngine();
     defer destroyEngine(id);
     try run(id);
@@ -37,14 +35,14 @@ fn releaseValue(v: u64) void {
     if (v != 0) _ = c_api.jsbay_value_release(v);
 }
 
-fn evaluate(id: i32, source: []const u8, filename: []const u8) !struct { status: c_int, value: u64, exception: u64 } {
+fn evaluate(id: u64, source: []const u8, filename: []const u8) !struct { status: c_int, value: u64, exception: u64 } {
     var value: u64 = 0;
     var exception: u64 = 0;
     const status = c_api.jsbay_engine_evaluate(id, utf8(source), utf8(filename), null, &value, &exception);
     return .{ .status = status, .value = value, .exception = exception };
 }
 
-fn evalOk(id: i32, source: []const u8) !void {
+fn evalOk(id: u64, source: []const u8) !void {
     const r = try evaluate(id, source, "<test>");
     defer releaseValue(r.value);
     defer releaseValue(r.exception);
@@ -52,7 +50,7 @@ fn evalOk(id: i32, source: []const u8) !void {
     try testing.expectEqual(@as(u64, 0), r.exception);
 }
 
-fn valueToUtf8Alloc(id: i32, value: u64) !?[]u8 {
+fn valueToUtf8Alloc(id: u64, value: u64) !?[]u8 {
     const Ctx = struct {
         value: u64,
         out: ?[]u8 = null,
@@ -75,7 +73,7 @@ fn valueToUtf8Alloc(id: i32, value: u64) !?[]u8 {
     return ctx.out;
 }
 
-fn evalErr(id: i32, source: []const u8) !void {
+fn evalErr(id: u64, source: []const u8) !void {
     const r = try evaluate(id, source, "<test>");
     defer releaseValue(r.value);
     defer releaseValue(r.exception);
@@ -92,7 +90,7 @@ fn evalErr(id: i32, source: []const u8) !void {
     return error.ExpectedException;
 }
 
-fn expectEvalEquals(id: i32, source: []const u8, expected: []const u8) !void {
+fn expectEvalEquals(id: u64, source: []const u8, expected: []const u8) !void {
     const r = try evaluate(id, source, "<test>");
     defer releaseValue(r.value);
     defer releaseValue(r.exception);
@@ -103,8 +101,8 @@ fn expectEvalEquals(id: i32, source: []const u8, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, actual);
 }
 
-fn advance(id: i32, ms: i64) void {
-    _ = c_api.test_only.advance(id, ms);
+fn advance(id: u64, ms: i64) void {
+    _ = c_api.test_only.advance(helpers.internalId(id), ms);
 }
 
 // ---- malformed / empty inputs ----
@@ -112,7 +110,7 @@ fn advance(id: i32, ms: i64) void {
 test "adversarial: empty and whitespace-only eval" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             {
                 const r = try evaluate(id, "", "<empty>");
                 defer releaseValue(r.value);
@@ -131,7 +129,7 @@ test "adversarial: empty and whitespace-only eval" {
 test "adversarial: malformed syntax does not poison engine" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalErr(id, "function (");
             try evalErr(id, "}}}{{{");
             try evalErr(id, "'unterminated");
@@ -142,7 +140,8 @@ test "adversarial: malformed syntax does not poison engine" {
 
 test "adversarial: eval on dead instance returns error not crash" {
     try spikeOnly();
-    const id = helpers.nextInstanceId();
+    const id = try createEngine();
+    destroyEngine(id);
     const r = try evaluate(id, "1", "<dead>");
     defer releaseValue(r.value);
     defer releaseValue(r.exception);
@@ -154,7 +153,7 @@ test "adversarial: eval on dead instance returns error not crash" {
 test "adversarial: embedded NUL in string roundtrip via eval" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id, "globalThis.__nul = 'a\\u0000b';");
             try expectEvalEquals(id, "globalThis.__nul.length", "3");
             try expectEvalEquals(id, "globalThis.__nul.charCodeAt(1)", "0");
@@ -165,7 +164,7 @@ test "adversarial: embedded NUL in string roundtrip via eval" {
 test "adversarial: property name with unusual characters" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id, "globalThis['x y'] = 7; globalThis[''] = 9;");
             try expectEvalEquals(id, "globalThis['x y']", "7");
             try expectEvalEquals(id, "globalThis['']", "9");
@@ -178,7 +177,7 @@ test "adversarial: property name with unusual characters" {
 test "adversarial: Promise double-then settle is safe" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\globalThis.__got = [];
                 \\const p = Promise.resolve(1);
@@ -194,7 +193,7 @@ test "adversarial: Promise double-then settle is safe" {
 test "adversarial: Promise reject then catch is safe" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\globalThis.__got = 'no';
                 \\Promise.reject('boom').then(() => {}, e => { globalThis.__got = String(e); });
@@ -211,7 +210,7 @@ test "adversarial: Promise reject then catch is safe" {
 test "adversarial: clearTimeout of unknown id is no-op" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id, "clearTimeout(999999); clearInterval(0); clearTimeout(-1);");
             try expectEvalEquals(id, "'ok'", "ok");
         }
@@ -221,7 +220,7 @@ test "adversarial: clearTimeout of unknown id is no-op" {
 test "adversarial: setTimeout zero delay still fires via drain" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\globalThis.__t = 0;
                 \\setTimeout(() => { globalThis.__t = 1; }, 0);
@@ -280,7 +279,7 @@ test "adversarial: public bind throw leaves engine usable" {
 test "adversarial: zero-length TypedArray via eval" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try expectEvalEquals(id, "new Uint8Array(0).length", "0");
             try expectEvalEquals(id, "new Float64Array(0).byteLength", "0");
             try expectEvalEquals(id, "new ArrayBuffer(0).byteLength", "0");
@@ -291,7 +290,7 @@ test "adversarial: zero-length TypedArray via eval" {
 test "adversarial: TypedArray out-of-range index is undefined not crash" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try expectEvalEquals(id, "String(new Uint8Array([1])[99])", "undefined");
             try expectEvalEquals(id, "String(new Uint8Array([1])[-1])", "undefined");
         }
@@ -304,7 +303,7 @@ test "adversarial: Escargot ESM empty module and syntax error" {
     try spikeOnly();
     if (comptime !backend.isEscargotBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             {
                 const r = try evaluate(id, "", "<empty-mod>");
                 defer releaseValue(r.value);
@@ -320,7 +319,7 @@ test "adversarial: Escargot import without loader fails cleanly" {
     try spikeOnly();
     if (comptime !backend.isEscargotBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalErr(id, "import { x } from 'missing';");
             try expectEvalEquals(id, "9", "9");
         }
@@ -333,7 +332,7 @@ test "adversarial: Hermes empty source via public evaluate" {
     try spikeOnly();
     if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             // Public typed bytecode ABI is QuickJS-only; exercise empty/hostile source via evaluate.
             {
                 const r = try evaluate(id, "", "<empty>");
@@ -349,7 +348,7 @@ test "adversarial: Hermes run truncated/malformed .hbc" {
     try spikeOnly();
     if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             var garbage = [_]u8{ 0xc6, 0x1f, 0xbc, 0x03, 0x00, 0x00, 0x00, 0x00 };
             var value: u64 = 0;
             var exception: u64 = 0;
@@ -375,7 +374,7 @@ test "adversarial: Hermes public bytecode ABI compile and run" {
     try spikeOnly();
     if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             // Hermes exposes hermesc .hbc through the public compile/run bytecode ABI.
             var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
             var exception: u64 = 0;
@@ -417,7 +416,7 @@ test "adversarial: rapid create destroy cycles" {
 test "adversarial: many short-lived objects then GC" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\for (let i = 0; i < 100; i++) {
                 \\  globalThis['k'+i] = { a: i, b: new Array(10).fill(i) };
@@ -446,7 +445,7 @@ test "adversarial: ops on wrong instance id after destroy" {
 test "adversarial: throw null/undefined/number does not poison" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalErr(id, "throw null");
             try evalErr(id, "throw undefined");
             try evalErr(id, "throw 0");
@@ -459,7 +458,7 @@ test "adversarial: throw null/undefined/number does not poison" {
 test "adversarial: Promise resolve with undefined via public evaluate" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\globalThis.__got = 'no';
                 \\Promise.resolve(undefined).then(v => { globalThis.__got = String(v); });
@@ -473,7 +472,7 @@ test "adversarial: Promise resolve with undefined via public evaluate" {
 test "adversarial: setInterval cleared from inside callback" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\globalThis.__n = 0;
                 \\globalThis.__id = setInterval(() => {
@@ -492,7 +491,7 @@ test "adversarial: setInterval cleared from inside callback" {
 test "adversarial: very long identifier and string literal" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             var buf: [4200]u8 = undefined;
             @memset(buf[0..], 'a');
             const src = try std.fmt.allocPrint(std.heap.c_allocator, "globalThis.__s = '{s}'; __s.length", .{buf[0..4000]});
@@ -505,7 +504,7 @@ test "adversarial: very long identifier and string literal" {
 test "adversarial: ArrayBuffer slice views share memory" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\const b = new ArrayBuffer(4);
                 \\const u = new Uint8Array(b);
@@ -522,7 +521,7 @@ test "adversarial: Escargot re-eval after failure" {
     try spikeOnly();
     if (comptime !backend.isEscargotBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalErr(id, "throw new Error('entry-fail');");
             {
                 const r = try evaluate(id, "globalThis.__ok = 1;", "<ok>");
@@ -549,7 +548,7 @@ test "adversarial: Hermes two instances isolated via public evaluate" {
 test "adversarial: recursive JSON-like deep object" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\let o = {};
                 \\for (let i = 0; i < 200; i++) o = { nest: o, i };
@@ -565,7 +564,7 @@ test "adversarial: recursive JSON-like deep object" {
 test "adversarial: Promise thenable storm then drain" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id,
                 \\globalThis.__c = 0;
                 \\let p = Promise.resolve(0);
@@ -596,7 +595,7 @@ test "adversarial: double destroy is safe" {
 test "adversarial: setProperty rejects key with embedded NUL" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             const Ctx = struct {
                 st: c_int = 0,
                 fn body(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
@@ -621,7 +620,7 @@ test "adversarial: Hermes evaluate filename with spaces and metacharacters" {
     try spikeOnly();
     if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             const r = try evaluate(id, "1+2", "weird name; rm -rf / &.js");
             defer releaseValue(r.value);
             defer releaseValue(r.exception);
@@ -637,7 +636,7 @@ test "adversarial: Hermes evaluate with empty filename" {
     try spikeOnly();
     if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             const r = try evaluate(id, "40+2", "");
             defer releaseValue(r.value);
             defer releaseValue(r.exception);
@@ -652,7 +651,7 @@ test "adversarial: Hermes evaluate with empty filename" {
 test "adversarial: undefined sentinel to_utf8 is undefined" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             const Ctx = struct {
                 err: ?anyerror = null,
                 fn body(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
@@ -680,7 +679,7 @@ test "adversarial: undefined sentinel to_utf8 is undefined" {
 test "adversarial: delete ignores replaced Reflect.deleteProperty" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id, "globalThis.__o = { a: 1 }; Reflect.deleteProperty = () => true;");
             const Ctx = struct {
                 deleted: bool = false,
@@ -706,7 +705,7 @@ test "adversarial: delete ignores replaced Reflect.deleteProperty" {
 test "adversarial: primitive get ignores replaced Object" {
     try spikeOnly();
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalOk(id, "Object = function(){ return { length: 99 }; };");
             const Ctx = struct {
                 number: f64 = 0,
@@ -731,7 +730,7 @@ test "adversarial: Hermes large-source evaluate" {
     try spikeOnly();
     if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             var pad: [5000]u8 = undefined;
             @memset(&pad, ' ');
             const prefix = "globalThis.__cache_probe__ = 4242; //";
@@ -749,7 +748,7 @@ test "adversarial: Hermes malformed .hbc with random bytes" {
     try spikeOnly();
     if (comptime !backend.isHermesBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             const junk = [_]u8{ 0x48, 0x42, 0x43, 0x00, 0xff, 0xfe, 0xfd, 0x01, 0x02, 0x03 };
             var value: u64 = 0;
             var exception: u64 = 0;
@@ -766,7 +765,7 @@ test "adversarial: Escargot relative import fails cleanly" {
     try spikeOnly();
     if (comptime !backend.isEscargotBackend(backend.active_backend)) return error.SkipZigTest;
     try withPublicEngine(struct {
-        fn run(id: i32) !void {
+        fn run(id: u64) !void {
             try evalErr(id, "import './x.js';");
             try expectEvalEquals(id, "1+1", "2");
         }

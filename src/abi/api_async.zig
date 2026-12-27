@@ -22,6 +22,7 @@ const types = @import("../types.zig");
 const Action = enum { complete, cancel };
 
 const Request = struct {
+    allocator: std.mem.Allocator,
     id: u64,
     instance_id: types.InstanceId,
     token: dispatch.InstanceToken,
@@ -42,6 +43,7 @@ const Delivery = struct {
 };
 
 var mutex: sync.Mutex = .{};
+// Process-global table uses a fixed lifetime allocator while each Request and Delivery uses its instance allocator.
 var requests = std.AutoHashMap(u64, *Request).init(std.heap.c_allocator);
 var next_id: u64 = 1;
 
@@ -50,6 +52,7 @@ var after_claim_context: ?*anyopaque = null;
 
 /// Run test interleavings after pinning metadata and before taking an instance lease.
 pub fn setAfterClaimHookForTesting(hook: ?*const fn (u64, ?*anyopaque) void, context: ?*anyopaque) void {
+    if (!builtin.is_test) return;
     if (builtin.is_test) {
         after_claim_hook = hook;
         after_claim_context = context;
@@ -72,7 +75,6 @@ pub fn create(instance_id: types.InstanceId) CreateResult {
     const raw_id = instance_id.toInt();
     if (!api_value.isOwner(raw_id)) return .{ .status = 3 };
     const instance = instance_map.getInstance(raw_id) orelse return .{ .status = 4 };
-    if (!instance.isPrimaryBackend()) return .{ .status = 7 };
     const token = dispatch.captureInstanceToken(raw_id) orelse return .{ .status = 4 };
     if (!instance.resources.reserve(.tsfn_call, 0)) return .{ .status = 6 };
     var committed = false;
@@ -97,13 +99,13 @@ pub fn create(instance_id: types.InstanceId) CreateResult {
     defer if (!committed) {
         _ = api_value.release(public_handle);
     };
-    const request = std.heap.c_allocator.create(Request) catch return .{ .status = 6 };
-    defer if (!committed) std.heap.c_allocator.destroy(request);
+    const request = instance.allocator.create(Request) catch return .{ .status = 6 };
+    defer if (!committed) instance.allocator.destroy(request);
     mutex.lock();
     defer mutex.unlock();
     if (next_id == 0 or next_id == std.math.maxInt(u64)) return .{ .status = 6 };
     const id = next_id;
-    request.* = .{ .id = id, .instance_id = instance_id, .token = token, .deferred = deferred, .failure = failure, .budget = instance.resources };
+    request.* = .{ .allocator = instance.allocator, .id = id, .instance_id = instance_id, .token = token, .deferred = deferred, .failure = failure, .budget = instance.resources };
     requests.put(id, request) catch return .{ .status = 6 };
     next_id += 1;
     committed = true;
@@ -116,21 +118,18 @@ pub fn settle(request_id: u64, outcome: Outcome, value_handle: u64) c_int {
     if (!api_value.isOwner(instance_id.toInt())) return 3;
     const meta = api_value.resolveMetadata(value_handle) orelse return 5;
     if (meta.instance_id != instance_id.toInt()) return 2;
-    const entry = api_value.get(value_handle) orelse return 5;
+    const shard = api_value.shardForInstance(instance_id.toInt()) orelse return 5;
+    const ctx = instance_map.getPtrs(instance_id.toInt()) orelse return 4;
+    const pin = api_value.pinInShard(shard, ctx.ctx, value_handle) orelse return 5;
+    defer pin.unpin(ctx.ctx);
     const request = switch (claim(request_id)) {
         .ok => |request| request,
         .status => |status| return status,
     };
     markAdmitted(request);
-    const ctx = instance_map.getPtrs(request.instance_id.toInt()) orelse {
-        unclaim(request);
-        return 4;
-    };
-    const value = ActiveEngine.dupValue(ctx.ctx, entry.value);
-    defer ActiveEngine.freeValue(ctx.ctx, value);
     const settled = switch (outcome) {
-        .ok => request.deferred.resolve(value),
-        .exception => request.deferred.reject(value),
+        .ok => request.deferred.resolve(pin.value),
+        .exception => request.deferred.reject(pin.value),
     };
     if (take(request) != .missing) {
         dropForOwner(request);
@@ -153,21 +152,21 @@ pub fn complete(request_id: u64, outcome: Outcome, kind: PayloadKind, bytes: []c
         unclaim(request);
         return if (stale) 5 else 6;
     };
-    const data = std.heap.c_allocator.dupe(u8, bytes) catch {
+    const data = request.allocator.dupe(u8, bytes) catch {
         reservation.deinit();
         unclaim(request);
         return 6;
     };
-    const delivery = std.heap.c_allocator.create(Delivery) catch {
-        std.heap.c_allocator.free(data);
+    const delivery = request.allocator.create(Delivery) catch {
+        request.allocator.free(data);
         reservation.deinit();
         unclaim(request);
         return 6;
     };
     delivery.* = .{ .request = request, .action = .complete, .outcome = outcome, .kind = kind, .data = data };
     if (!dispatch.postReservedTaskWithToken(request.token, &reservation, .{ .ctx = delivery, .owner = request, .run = runDelivery, .cancel = cancelDelivery, .on_admitted = deliveryAdmitted, .resource_bytes = data.len })) {
-        std.heap.c_allocator.free(delivery.data);
-        std.heap.c_allocator.destroy(delivery);
+        request.allocator.free(delivery.data);
+        request.allocator.destroy(delivery);
         const stale = expiredGeneration(request.token);
         reservation.deinit();
         unclaim(request);
@@ -182,13 +181,13 @@ pub fn cancel(request_id: u64) c_int {
         .status => |status| return status,
     };
     notifyAfterClaim(request);
-    const delivery = std.heap.c_allocator.create(Delivery) catch {
+    const delivery = request.allocator.create(Delivery) catch {
         unclaim(request);
         return 6;
     };
     delivery.* = .{ .request = request, .action = .cancel };
     if (!dispatch.postTaskWithToken(request.token, .{ .ctx = delivery, .owner = request, .run = runDelivery, .cancel = cancelDelivery, .on_admitted = deliveryAdmitted })) {
-        std.heap.c_allocator.destroy(delivery);
+        request.allocator.destroy(delivery);
         const stale = expiredGeneration(request.token);
         unclaim(request);
         return if (stale) 5 else 6;
@@ -265,24 +264,26 @@ fn dropForOwner(request: *Request) void {
 }
 
 fn release(request: *Request) void {
-    if (request.refs.fetchSub(1, .seq_cst) == 1) std.heap.c_allocator.destroy(request);
+    if (request.refs.fetchSub(1, .seq_cst) == 1) request.allocator.destroy(request);
 }
 
 fn cancelDelivery(context: ?*anyopaque) void {
     const delivery: *Delivery = @ptrCast(@alignCast(context orelse return));
-    if (delivery.data.len != 0) std.heap.c_allocator.free(delivery.data);
+    const alloc = delivery.request.allocator;
+    if (delivery.data.len != 0) alloc.free(delivery.data);
     if (take(delivery.request) != .missing) {
         dropForOwner(delivery.request);
         release(delivery.request); // map reference
     }
     release(delivery.request); // delivery reference
-    std.heap.c_allocator.destroy(delivery);
+    alloc.destroy(delivery);
 }
 
 fn runDelivery(context: ?*anyopaque) void {
     const delivery: *Delivery = @ptrCast(@alignCast(context orelse return));
-    defer std.heap.c_allocator.destroy(delivery);
-    defer if (delivery.data.len != 0) std.heap.c_allocator.free(delivery.data);
+    const alloc = delivery.request.allocator;
+    defer alloc.destroy(delivery);
+    defer if (delivery.data.len != 0) alloc.free(delivery.data);
     const taken = take(delivery.request);
     if (taken == .missing) {
         release(delivery.request); // delivery reference

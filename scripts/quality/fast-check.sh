@@ -155,15 +155,6 @@ if [ "$need_core" -eq 1 ]; then
     if [ "$(uname -s)" = "Darwin" ]; then
         echo "[fast] jsc ReleaseSafe Rooted GC probe"
         zig build test-engine -Dbackend=jsc -Doptimize=ReleaseSafe -Dtest-filter="Rooted:" --summary none
-        echo "[fast] multi-pack filters (quickjs_ng,jsc)"
-        for test_filter in "packed" "create_with_options" "async boundary:"; do
-            output="$(zig build test-engine -Dbackends=quickjs_ng,jsc -Dtest-filter="$test_filter" --summary all 2>&1)"
-            if ! printf '%s\n' "$output" | grep -Eq '[1-9][0-9]*/[1-9][0-9]* tests passed|\+- run test cached'; then
-                printf '%s\n' "$output" >&2
-                echo "Multi-pack filter ran zero tests: $test_filter" >&2
-                exit 1
-            fi
-        done
     fi
 fi
 

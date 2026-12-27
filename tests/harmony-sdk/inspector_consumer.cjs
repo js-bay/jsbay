@@ -9,7 +9,7 @@ const { isMainThread, parentPort, Worker } = require('node:worker_threads');
 // The Worker runs the unmodified Harmony N-API bridge and core under a Node host.
 if (!isMainThread) {
   const native = require(process.env.JSBAY_HARMONY_NODE);
-  const engine = native.create(7132);
+  const engine = native.create();
   let timer;
   native.attachLoop(engine, (delay, generation) => {
     clearTimeout(timer);

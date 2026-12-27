@@ -54,9 +54,8 @@ test "cjs: exact dot and dotdot versions fall back to plain eval, no artifact" {
     try cwd.createDirPath(testing.io, cache_dir);
     defer cwd.deleteTree(testing.io, cache_dir) catch {};
 
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     // Large enough that a safe version would publish; reserved versions must still leave the dir empty.
     var src_buf: [5 * 1024]u8 = undefined;

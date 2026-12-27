@@ -164,11 +164,20 @@ pub const OpResult = extern struct {
 pub const BoolOpResult = extern struct {
     value: bool,
     exception: Value,
+    oom: bool = false,
 };
 
 pub const ExternalFinalizer = *const fn (?*anyopaque) callconv(.c) void;
 pub const WeakFinalizer = *const fn (?*anyopaque) callconv(.c) void;
 
+pub const Atom = ?*anyopaque;
+pub extern fn hermes_get_atom_result(ctx: ?*Context, obj: Value, atom: Atom) OpResult;
+pub extern fn hermes_set_atom_result(ctx: ?*Context, obj: Value, atom: Atom, val: Value) OpResult;
+pub extern fn hermes_has_atom_result(ctx: ?*Context, obj: Value, atom: Atom) BoolOpResult;
+pub extern fn hermes_delete_atom_result(ctx: ?*Context, obj: Value, atom: Atom) BoolOpResult;
+pub extern fn hermes_get_index_result(ctx: ?*Context, obj: Value, index: u32) OpResult;
+pub extern fn hermes_set_index_result(ctx: ?*Context, obj: Value, index: u32, val: Value) OpResult;
+pub extern fn hermes_string_copy_utf8_into(ctx: ?*Context, v: Value, dst: ?[*]u8, capacity: usize, out_len: *usize) c_int;
 pub extern fn hermes_call_result(ctx: ?*Context, fn_val: Value, this_val: Value, args: ?[*]const Value, argc: usize) OpResult;
 pub extern fn hermes_get_property_result(ctx: ?*Context, obj: Value, key: [*:0]const u8) OpResult;
 pub extern fn hermes_json_parse_result(ctx: ?*Context, utf8: [*]const u8, len: usize) OpResult;
@@ -204,7 +213,6 @@ pub fn cStringToOwned(ptr: ?[*:0]u8) ?[]u8 {
     const p = ptr orelse return null;
     const slice = std.mem.span(p);
     const out = std.heap.c_allocator.dupe(u8, slice) catch {
-        std.heap.c_allocator.free(slice);
         // pointer from malloc in bridge — free via c free
         _ = std.c.free(p);
         return null;
@@ -261,3 +269,24 @@ pub extern fn hermes_set_host_progress(
     fn_ptr: ?HostProgressFn,
     userdata: ?*anyopaque,
 ) void;
+
+/// Typed asynchronous-error observer trampoline target. `kind` matches types.ErrorKind. Handles are borrowed Hermes values owned by the bridge for the callback duration.
+pub const ErrorObserverBridgeFn = *const fn (
+    instance_id: i32,
+    kind: i32,
+    promise: Value,
+    value: Value,
+    userdata: ?*anyopaque,
+) callconv(.c) void;
+
+pub extern fn hermes_set_error_observer(
+    ctx: ?*Context,
+    instance_id: i32,
+    fn_ptr: ?ErrorObserverBridgeFn,
+    userdata: ?*anyopaque,
+) bool;
+
+pub extern fn hermes_report_async_uncaught(ctx: ?*Context, value: Value) void;
+
+/// Call `fn_val`; returns the owned exception value when the call threw, otherwise null.
+pub extern fn hermes_call_exception(ctx: ?*Context, fn_val: Value, this_val: Value, args: ?[*]const Value, argc: usize, out_err: ?*?[*:0]u8) Value;

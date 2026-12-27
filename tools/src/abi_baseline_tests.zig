@@ -26,7 +26,7 @@ test "ABI baseline checks reject dropped symbol, dropped export, namespace misma
     ));
     try testing.expectError(error.PolicyFailure, abi_baseline.checkAllocatorFileCount("src/runtime/new_module.zig", 1));
     try testing.expectError(error.PolicyFailure, abi_baseline.checkAllocatorFileCount("src/engine.zig", 999));
-    try testing.expectEqual(@as(usize, 3), abi_baseline.countNonCommentCAllocator("const q = '\"'; const url = \"https://x\"; _ = std.heap.c_allocator; _ = std.heap.c_allocator; _ = std.heap.raw_c_allocator; // c_allocator\n"));
+    try testing.expectEqual(@as(usize, 4), abi_baseline.countNonCommentCAllocator("const q = '\"'; const url = \"https://x\"; _ = std.heap.c_allocator; _ = std.heap.c_allocator; _ = std.heap.raw_c_allocator; _ = process_allocator.allocator; // c_allocator process_allocator\n"));
     try testing.expect(!abi_baseline.isTestSourceFileName("attestation.zig"));
     try testing.expect(abi_baseline.isTestSourceFileName("foo_tests.zig"));
 }

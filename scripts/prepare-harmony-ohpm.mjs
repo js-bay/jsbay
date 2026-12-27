@@ -72,7 +72,7 @@ import { Engine } from '${name}';
 const port: ThreadWorkerGlobalScope = worker.workerPort;
 port.onmessage = (message: MessageEvents): void => {
   if (message.data !== 'start') return;
-  const engine = Engine.create(1);
+  const engine = Engine.create();
   try {
     const result = engine.evaluate('40 + 2', 'example.js');
     try {

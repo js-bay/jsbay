@@ -10,7 +10,6 @@ pub fn create(
     comptime c: type,
     comptime backend_mod: type,
     comptime runtime_control: type,
-    comptime api_value: type,
     comptime types: type,
     comptime inspector_exceptions: type,
     comptime is_handled_bool: bool,
@@ -40,8 +39,10 @@ pub fn create(
             userdata: ?*anyopaque,
         };
 
-        const ErrorObserver = struct {
-            func: types.ErrorObserver,
+        /// The runtime receives borrowed values for the duration of dispatch. Uncaught exceptions have no promise.
+        pub const ErrorObserver = struct {
+            dispatch: *const fn (ErrorObserver, i32, types.ErrorKind, ?qjs.JSValue, qjs.JSValue) void,
+            observer: types.ErrorObserver,
             userdata: ?*anyopaque,
         };
 
@@ -127,33 +128,22 @@ pub fn create(
             return errorObserverMap().get(instance_id);
         }
 
-        fn dispatchError(_: ?*qjs.JSContext, instance_id: i32, kind: types.ErrorKind, promise: qjs.JSValue, value: qjs.JSValue) bool {
-            // Typed observer handles use the primary backend's value representation. The C API rejects registration for packed instances.
+        fn dispatchError(instance_id: i32, kind: types.ErrorKind, promise: ?qjs.JSValue, value: qjs.JSValue) bool {
+            // The runtime observer accepts primary-backend values. The C API rejects registration for packed instances.
             if (comptime !backend_mod.isQuickJsApiBackend(backend_mod.active_backend)) return true;
             if (runtime_control.isInterruptRequested(instance_id) or runtime_control.isStopRequested(instance_id)) return false;
             if (runtime_control.remainingEffectiveExecutionLimitMillis(instance_id)) |remaining| if (remaining == 0) return false;
             const target = copyErrorObserver(instance_id) orelse return true;
-            const promise_handle = if (kind == .async_uncaught) 0 else api_value.putBorrowed(instance_id, promise) orelse return true;
-            defer if (promise_handle != 0) api_value.revokeBorrowed(promise_handle);
-            const value_handle = api_value.putBorrowed(instance_id, value) orelse return true;
-            defer api_value.revokeBorrowed(value_handle);
-            var event = types.ErrorEvent{
-                .struct_size = @sizeOf(types.ErrorEvent),
-                .kind = kind,
-                .instance_id = instance_id,
-                .promise = promise_handle,
-                .value = value_handle,
-            };
-            target.func(&event, target.userdata);
+            target.dispatch(target, instance_id, kind, promise, value);
             return true;
         }
 
         /// Notify only the typed observer for an asynchronous uncaught exception. The caller retains ownership of `value`.
-        pub fn reportAsyncUncaught(ctx: ?*qjs.JSContext, instance_id: i32, value: qjs.JSValue) void {
+        pub fn reportAsyncUncaught(_: ?*qjs.JSContext, instance_id: i32, value: qjs.JSValue) void {
             if (runtime_control.isInterruptRequested(instance_id) or runtime_control.isStopRequested(instance_id)) return;
             if (runtime_control.remainingEffectiveExecutionLimitMillis(instance_id)) |remaining| if (remaining == 0) return;
             if (check_uncatchable_error and qjs.JS_IsUncatchableError(value)) return;
-            _ = dispatchError(ctx, instance_id, .async_uncaught, value, value);
+            _ = dispatchError(instance_id, .async_uncaught, null, value);
         }
 
         fn pushPending(ctx: ?*qjs.JSContext, instance_id: i32, promise: qjs.JSValue, reason: qjs.JSValue) void {
@@ -310,7 +300,7 @@ pub fn create(
                     return;
                 }
                 dispatch(ctx, id, true, promise, reason);
-                _ = dispatchError(ctx, id, .rejection_handled, promise, reason);
+                _ = dispatchError(id, .rejection_handled, promise, reason);
                 return;
             }
             const kept_promise = c.jsbay_qjs_JS_DupValue(ctx, promise);
@@ -341,11 +331,11 @@ pub fn create(
             }
         }
 
-        pub fn setErrorObserver(ctx: ?*qjs.JSContext, instance_id: i32, observer: ?types.ErrorObserver, userdata: ?*anyopaque) bool {
+        pub fn setErrorObserver(ctx: ?*qjs.JSContext, instance_id: i32, observer: ?ErrorObserver) bool {
             if (observer != null and !ensureRejectionTrackerFallible(ctx)) return false;
             rejection_lock.lock();
-            if (observer) |func| {
-                if (registerObserver(errorObserverMap(), instance_id, .{ .func = func, .userdata = userdata }) == .out_of_memory) {
+            if (observer) |target| {
+                if (registerObserver(errorObserverMap(), instance_id, target) == .out_of_memory) {
                     rejection_lock.unlock();
                     return false;
                 }
@@ -393,7 +383,7 @@ pub fn create(
                         return;
                     }
                     const item = queued.items[index];
-                    if (!dispatchError(ctx, id, .unhandled_rejection, item.promise, item.reason)) {
+                    if (!dispatchError(id, .unhandled_rejection, item.promise, item.reason)) {
                         restorePendingTail(ctx, id, &queued, index);
                         return;
                     }
@@ -464,17 +454,18 @@ pub fn create(
         test "error observer registry OOM preserves existing observer" {
             const testing = std.testing;
             const Dummy = struct {
+                fn dispatch(_: ErrorObserver, _: i32, _: types.ErrorKind, _: ?qjs.JSValue, _: qjs.JSValue) void {}
                 fn callback(_: *const types.ErrorEvent, _: ?*anyopaque) callconv(.c) void {}
             };
             var failing = testing.FailingAllocator.init(testing.allocator, .{});
             var map = std.AutoHashMap(i32, ErrorObserver).init(failing.allocator());
             defer map.deinit();
-            const old = ErrorObserver{ .func = Dummy.callback, .userdata = null };
+            const old = ErrorObserver{ .dispatch = Dummy.dispatch, .observer = Dummy.callback, .userdata = null };
             try testing.expectEqual(ObserverRegistration.applied, registerObserver(&map, 1, old));
             failing.fail_index = failing.alloc_index;
             var id: i32 = 2;
             while (registerObserver(&map, id, old) == .applied) : (id += 1) try testing.expect(id < 1024);
-            try testing.expectEqual(old.func, map.get(1).?.func);
+            try testing.expectEqual(old, map.get(1).?);
         }
     };
 }

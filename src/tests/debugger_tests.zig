@@ -213,7 +213,7 @@ test "debugger: classic stripped bytecode rebinds cached nested functions" {
         \\outer();
         \\//# sourceURL=classic-stripped-cache-source.js
     ;
-    const lease = @import("../runtime/engine_thread.zig").beginEval(id);
+    const lease = @import("../runtime/owner_admission.zig").beginEval(id);
     defer engine.finishEvalEntry(id, lease);
     try testing.expect(lease.allowed);
     const ctx = engine.getContext(id) orelse return error.MissingContext;

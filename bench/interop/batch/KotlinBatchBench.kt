@@ -28,7 +28,7 @@ object KotlinBatchBench {
         val backend = if (args.isNotEmpty()) args[0] else "quickjs_ng"
         val sizes = intArrayOf(1, 16, 64, 65, 256, 1024)
         var checksum = 0.0
-        Engine(1).use { engine ->
+        Engine().use { engine ->
             engine.createKey("x").use { kx ->
                 engine.createKey("y").use { ky ->
                     val keys = arrayOf(kx, ky)

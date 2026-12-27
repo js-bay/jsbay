@@ -1,2 +1,2 @@
 export { Engine, JsBayStatus, JsBayStatusError, JsException, Value, ValueKind } from './JsBay';
-export type { BinarySource, HostCallback, JsExceptionDetails, LocalHostCallback, PropertyKey, SyncStarter, TurnScope, TurnSlot } from './JsBay';
+export type { BinarySource, EngineCapabilities, HostCallback, InstanceSnapshot, JsExceptionDetails, LocalHostCallback, MemoryUsage, PropertyKey, QueueCallback, QueueOutcome, ResourceGlobalUsage, ResourceLimits, ResourceUsage, ShutdownStatus, SyncStarter, TurnScope, TurnSlot, ValueUsage } from './JsBay';

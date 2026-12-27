@@ -1,0 +1,12 @@
+diff --git a/lib/Platform/Unicode/PlatformUnicodeICU.cpp b/lib/Platform/Unicode/PlatformUnicodeICU.cpp
+--- a/lib/Platform/Unicode/PlatformUnicodeICU.cpp
++++ b/lib/Platform/Unicode/PlatformUnicodeICU.cpp
+@@ -99,7 +99,7 @@
+   char tz[50];
+   time_t t = time(nullptr);
+   struct tm timeInfo;
+-#ifdef _WINDOWS
++#if defined(_WIN32)
+   localtime_s(&timeInfo, &t);
+ #else
+   localtime_r(&t, &timeInfo);

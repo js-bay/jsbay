@@ -46,12 +46,12 @@ const LegacyCount = struct {
 };
 
 test "rejection: nested legacy callback reports the inner legacy tracker" {
-    const outer_id = helpers.nextInstanceId();
-    const inner_id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(outer_id, null, null));
-    defer c_api.jsbay_engine_destroy(outer_id);
-    try testing.expect(c_api.jsbay_engine_create(inner_id, null, null));
-    defer c_api.jsbay_engine_destroy(inner_id);
+    const outer_eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(outer_eng);
+    const outer_id = helpers.internalId(outer_eng);
+    const inner_eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(inner_eng);
+    const inner_id = helpers.internalId(inner_eng);
 
     var events = LegacyCount{};
     const installed = promise.setRejectionTracker(inner_id, LegacyCount.callback, &events);
@@ -72,21 +72,21 @@ test "rejection: nested legacy callback reports the inner legacy tracker" {
 }
 
 test "rejection: nested legacy callback flushes the inner instance" {
-    const outer_id = helpers.nextInstanceId();
-    const inner_id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(outer_id, null, null));
-    defer c_api.jsbay_engine_destroy(outer_id);
-    try testing.expect(c_api.jsbay_engine_create(inner_id, null, null));
-    defer c_api.jsbay_engine_destroy(inner_id);
+    const outer_eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(outer_eng);
+    const outer_id = helpers.internalId(outer_eng);
+    const inner_eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(inner_eng);
+    const inner_id = helpers.internalId(inner_eng);
 
     var events = EventCount{};
-    const observer_status = c_api.jsbay_engine_set_error_observer(inner_id, EventCount.callback, &events);
+    const observer_status = c_api.jsbay_engine_set_error_observer(inner_eng, EventCount.callback, &events);
     if (backend.active_backend == .jsc or backend.isV8Backend(backend.active_backend)) {
         try testing.expectEqual(@as(c_int, 7), observer_status);
         return;
     }
     try testing.expectEqual(@as(c_int, 0), observer_status);
-    defer _ = c_api.jsbay_engine_set_error_observer(inner_id, null, null);
+    defer _ = c_api.jsbay_engine_set_error_observer(inner_eng, null, null);
 
     var nested = NestedReject{ .target_id = inner_id };
     try testing.expect(promise.setRejectionTracker(outer_id, NestedReject.callback, &nested));

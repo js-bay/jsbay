@@ -1,9 +1,10 @@
 const std = @import("std");
 const Dir = std.Io.Dir;
 const maven_artifact = @import("maven_artifact.zig");
+const docs_gen = @import("docs_gen.zig");
 
 pub fn handles(command: []const u8) bool {
-    inline for (.{ "privacy", "release-version", "check-release-assets", "package-apple-release", "export-public-source", "patch-quickjs", "patch-quickjs-ng", "check-docs", "check-tooling", "simulator-list", "harmony-facade", "check-maven" }) |name| {
+    inline for (.{ "privacy", "release-version", "check-release-assets", "package-apple-release", "export-public-source", "patch-quickjs", "patch-quickjs-ng", "check-docs", "generate-docs", "check-tooling", "simulator-list", "harmony-facade", "check-maven" }) |name| {
         if (std.mem.eql(u8, command, name)) return true;
     }
     return false;
@@ -66,6 +67,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (std.mem.eql(u8, command, "privacy")) return privacy(c, tail);
     if (std.mem.eql(u8, command, "check-release-assets")) return releaseAssets(c, tail);
     if (std.mem.eql(u8, command, "check-docs")) return checkDocs(c, tail);
+    if (std.mem.eql(u8, command, "generate-docs")) return generateDocs(c, tail);
     if (std.mem.eql(u8, command, "check-tooling")) return checkTooling(c, tail);
     if (std.mem.eql(u8, command, "simulator-list")) return simulatorList(c, tail);
     if (std.mem.eql(u8, command, "harmony-facade")) return harmonyFacade(c, tail);
@@ -357,7 +359,14 @@ fn checkDocs(c: Context, args: []const []const u8) !void {
         count += 1;
     }
     if (count == 0) return error.MissingDocumentation;
-    try c.output("docs: flat lowercase English documentation\n");
+    try docs_gen.checkDrift(c.allocator(), c.init.io);
+    try c.output("docs: flat lowercase English documentation and C ABI reference are in sync\n");
+}
+
+fn generateDocs(c: Context, args: []const []const u8) !void {
+    if (args.len != 0) return error.Usage;
+    try docs_gen.writeReference(c.allocator(), c.init.io);
+    try c.output("docs: generated docs/c-abi-reference.md\n");
 }
 
 fn checkTooling(c: Context, args: []const []const u8) !void {

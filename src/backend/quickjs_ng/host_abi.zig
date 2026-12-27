@@ -2,7 +2,7 @@
 
 const c = @import("c_api.zig");
 const instance_map = @import("../../runtime/instance_map.zig");
-const host_value = @import("../../abi/host_value.zig");
+const host_value = @import("../../host_value.zig");
 
 const shared = @import("../quickjs_common/host_abi.zig").create(c, instance_map, host_value);
 

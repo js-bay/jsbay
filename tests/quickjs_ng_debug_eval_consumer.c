@@ -23,7 +23,7 @@ struct state {
     int failed;
     int engine_started;
     int generation;
-    int instance_id;
+    jsbay_engine_t instance_id;
     uint16_t port;
 };
 
@@ -42,9 +42,9 @@ static int start_engine(struct state *state) {
         realm);
     if (length < 0 || (size_t)length >= sizeof(source))
         return 0;
-    if (!jsbay_engine_create(state->instance_id, NULL, NULL))
+    if (jsbay_engine_create(NULL, &state->instance_id) != JSBAY_OK)
         return 0;
-    if (!jsbay_engine_inspector_start(state->instance_id, 0, &state->port))
+    if (jsbay_engine_inspector_start(state->instance_id, 0, &state->port) != JSBAY_OK)
         goto failed;
     if (jsbay_engine_evaluate(state->instance_id,
                               (jsbay_utf8_t){(const uint8_t *)source, (size_t)length},
@@ -141,7 +141,7 @@ static void *owner_main(void *opaque) {
         if (command == COMMAND_RUN) {
             failed = !run_frame(state);
         } else if (command == COMMAND_GC) {
-            if (!jsbay_engine_run_gc(state->instance_id))
+            if (jsbay_engine_run_gc(state->instance_id) != JSBAY_OK)
                 failed = 1;
             else {
                 puts("GC");
@@ -170,7 +170,7 @@ int main(void) {
     pthread_attr_t attributes;
     char line[32];
     memset(&state, 0, sizeof(state));
-    state.instance_id = 744002;
+    state.instance_id = JSBAY_ENGINE_INVALID;
     pthread_mutex_init(&state.mutex, NULL);
     pthread_cond_init(&state.changed, NULL);
     if (pthread_attr_init(&attributes) != 0)
@@ -201,7 +201,7 @@ int main(void) {
         state.command = command;
         state.complete = 0;
         pthread_mutex_unlock(&state.mutex);
-        if (!jsbay_engine_stop_loop(state.instance_id))
+        if (jsbay_engine_stop_loop(state.instance_id) != JSBAY_OK)
             break;
         if (command == COMMAND_QUIT)
             break;

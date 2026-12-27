@@ -1,0 +1,114 @@
+//! HyperValue local-slot encoding, token/scope-id allocation, and scope error mapping.
+const std = @import("std");
+const hyper_value = @import("js_value.zig");
+const ls = @import("local_scope.zig");
+const HyperValue = ls.HyperValue;
+const LOCAL_KIND_BITS = ls.LOCAL_KIND_BITS;
+const LOCAL_KIND_MASK = ls.LOCAL_KIND_MASK;
+const LocalHint = ls.LocalHint;
+const HINT_SENTINEL = ls.HINT_SENTINEL;
+const LocalToken = ls.LocalToken;
+const TOKEN_BLOCK_SIZE = ls.TOKEN_BLOCK_SIZE;
+const MAX_LOCAL_TOKEN = ls.MAX_LOCAL_TOKEN;
+
+pub const ScopeError = error{
+    Exception,
+    InvalidArgument,
+    WrongThread,
+    InstanceNotFound,
+    StaleValue,
+    OutOfMemory,
+    Unsupported,
+    LoopFailed,
+};
+
+pub const FrameError = ScopeError;
+
+pub fn statusToScopeError(status: c_int) ScopeError!void {
+    return switch (status) {
+        0 => {},
+        1 => error.Exception,
+        2 => error.InvalidArgument,
+        3 => error.WrongThread,
+        4 => error.InstanceNotFound,
+        5 => error.StaleValue,
+        6 => error.OutOfMemory,
+        7 => error.Unsupported,
+        8 => error.LoopFailed,
+        else => error.InvalidArgument,
+    };
+}
+
+pub const LocalScopeCallback = *const fn (u64, ?*anyopaque) callconv(.c) c_int;
+pub const LocalCallback = *const fn (u64, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int;
+
+var next_token_block = std.atomic.Value(u64).init(1);
+var next_scope_block = std.atomic.Value(u64).init(0x1000);
+
+threadlocal var tl_token_cur: u64 = 0;
+threadlocal var tl_token_end: u64 = 0;
+threadlocal var tl_scope_cur: u64 = 0;
+threadlocal var tl_scope_end: u64 = 0;
+
+pub fn allocLocalTokenFromCounter(counter: *std.atomic.Value(u64), cur_ref: *u64, end_ref: *u64) ?LocalToken {
+    if (cur_ref.* >= end_ref.*) {
+        var cur = counter.load(.monotonic);
+        while (true) {
+            if (cur > MAX_LOCAL_TOKEN) return null;
+            const next = @min(cur +| TOKEN_BLOCK_SIZE, @as(u64, MAX_LOCAL_TOKEN) + 1);
+            if (counter.cmpxchgWeak(cur, next, .monotonic, .monotonic)) |actual| {
+                cur = actual;
+                continue;
+            }
+            cur_ref.* = cur;
+            end_ref.* = next;
+            break;
+        }
+    }
+    const tok = cur_ref.*;
+    cur_ref.* += 1;
+    return @intCast(tok);
+}
+
+pub fn allocLocalToken() ?LocalToken {
+    return allocLocalTokenFromCounter(&next_token_block, &tl_token_cur, &tl_token_end);
+}
+
+pub fn allocScopeId() u64 {
+    if (tl_scope_cur >= tl_scope_end) {
+        const start = next_scope_block.fetchAdd(TOKEN_BLOCK_SIZE, .monotonic);
+        tl_scope_cur = start;
+        tl_scope_end = start + TOKEN_BLOCK_SIZE;
+    }
+    const id = tl_scope_cur;
+    tl_scope_cur += 1;
+    return id;
+}
+
+pub inline fn packLocalSlot(slot_idx: usize, token: LocalToken) u64 {
+    const hint: LocalHint = @intCast(@min(slot_idx, HINT_SENTINEL));
+    const lo8: u64 = @as(u64, token & 0xFF) << 12;
+    const hi26: u64 = @as(u64, token >> 8) << 22;
+    return hyper_value.TAG_HANDLE | LOCAL_KIND_BITS | hi26 | lo8 | @as(u64, hint);
+}
+
+pub const DecodedLocal = struct {
+    hint: LocalHint,
+    token: LocalToken,
+};
+
+pub inline fn decodeLocalSlot(raw: u64) ?DecodedLocal {
+    if ((raw & hyper_value.TAG_MASK) != hyper_value.TAG_HANDLE) return null;
+    if ((raw & LOCAL_KIND_MASK) != LOCAL_KIND_BITS) return null;
+    const hint: LocalHint = @intCast(raw & 0xFFF);
+    const lo: LocalToken = @intCast((raw >> 12) & 0xFF);
+    const hi: LocalToken = @intCast((raw >> 22) & 0x3FF_FFFF);
+    const token: LocalToken = lo | (hi << 8);
+    if (token == 0) return null;
+    return .{ .hint = hint, .token = token };
+}
+
+pub const FLAG_OWNED: u8 = 1 << 0;
+pub const FLAG_IS_OBJ: u8 = 1 << 1;
+pub const FLAG_IS_STR: u8 = 1 << 2;
+pub const FLAG_JSC_STRING_REF: u8 = 1 << 3;

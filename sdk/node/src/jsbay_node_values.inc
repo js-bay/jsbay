@@ -71,7 +71,7 @@ static void nodeValueFinalizer(napi_env, void *data, void *) {
                               engine->owner == std::this_thread::get_id() &&
                               !engine->environment_cleaning_up;
     if (release_core &&
-        jsbay_engine_with_generation_scope(engine->id, engine->core_generation,
+        jsbay_engine_with_access(engine->id,
                                            releaseNodeValueFinalizerInScope, state) == JSBAY_OK) {
         delete state;
         return;
@@ -881,8 +881,10 @@ static napi_value nodeValueBoundary(napi_env env, napi_callback_info info) noexc
         if (!requireEngine(env, engine))
             return nullptr;
         NodeValueInvocation invocation{env, info, Callback};
-        const auto status = jsbay_engine_with_generation_scope(
-            engine->id, engine->core_generation, invokeNodeValueCallback, &invocation);
+        const auto status = jsbay_engine_with_access(
+            engine->id, invokeNodeValueCallback, &invocation);
+        if (engine->destroy_pending && !engine->destroyed && engine->active_operations == 0 && !engine->loop)
+            finishClose(engine);
         if (status == JSBAY_OK)
             return invocation.result;
         if (status == JSBAY_INSTANCE_NOT_FOUND) {

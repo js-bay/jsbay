@@ -1,0 +1,41 @@
+diff --git a/src/runtime/ValueInlines.h b/src/runtime/ValueInlines.h
+index 9f8ea84e..ed68df37 100644
+--- a/src/runtime/ValueInlines.h
++++ b/src/runtime/ValueInlines.h
+@@ -956,11 +956,12 @@ inline bool Value::isPrimitive() const
+ // https://www.ecma-international.org/ecma-262/6.0/#sec-tonumber
+ inline double Value::toNumber(ExecutionState& state) const
+ {
+-// there is optimizer bug on clang-cl with below block
+-#if defined(ESCARGOT_64) && !defined(COMPILER_CLANG_CL)
+-    auto n = u.asInt64 & TagTypeNumber;
+-    if (LIKELY(n)) {
+-        if (n == TagTypeNumber) {
++#ifdef ESCARGOT_64
++    // Shift the number tag instead of masking with TagTypeNumber.
++    // clang-cl and MinGW GCC can drop the mask test when this function is
++    // inlined into the interpreter, so an Int32 0 takes the slow path.
++    if (LIKELY(isNumber())) {
++        if (isInt32()) {
+             return FastI2D(asInt32());
+         } else {
+             return asDouble();
+@@ -988,16 +989,11 @@ inline double Value::toNumber(ExecutionState& state) const
+ inline std::pair<Value, bool> Value::toNumeric(ExecutionState& state) const // <Value, isBigInt>
+ {
+ // fast path
+-#ifdef ESCARGOT_64
+-    auto n = u.asInt64 & TagTypeNumber;
+-    if (LIKELY(n)) {
+-        return std::make_pair(*this, false);
+-    }
+-#else
++    // Same shift-based number test as toNumber. The TagTypeNumber mask can be
++    // dropped by clang-cl and by MinGW GCC when this check is inlined.
+     if (LIKELY(isNumber())) {
+         return std::make_pair(*this, false);
+     }
+-#endif
+     else if (isUndefined()) {
+         return std::make_pair(Value(Value::NanInit), false);
+     } else if (isNull()) {

@@ -22,14 +22,14 @@ private func evalNumber(_ turn: TurnScope, _ source: String) throws {
 }
 
 private func lifecycle() throws -> UInt64 {
-  for index in 0..<warmup {
-    let engine = try Engine(id: Int32(1_500_000 + index), allowMainRunLoopAttach: true)
+  for _ in 0..<warmup {
+    let engine = try Engine(allowMainRunLoopAttach: true)
     defer { try? engine.close() }
     try engine.withTurn { turn in try evalNumber(turn, "42") }
   }
   let start = DispatchTime.now().uptimeNanoseconds
-  for index in 0..<100 {
-    let engine = try Engine(id: Int32(1_500_100 + index), allowMainRunLoopAttach: true)
+  for _ in 0..<100 {
+    let engine = try Engine(allowMainRunLoopAttach: true)
     defer { try? engine.close() }
     try engine.withTurn { turn in try evalNumber(turn, "42") }
   }
@@ -37,7 +37,7 @@ private func lifecycle() throws -> UInt64 {
 }
 
 do {
-  let engine = try Engine(id: 1_400_001, allowMainRunLoopAttach: true)
+  let engine = try Engine(allowMainRunLoopAttach: true)
   defer { try? engine.close() }
   let callback = try engine.bindLocal("benchCallback") { _, _, _ in TurnScope.int32(42) }
   defer { try? callback.close() }

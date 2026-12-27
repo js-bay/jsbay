@@ -176,7 +176,7 @@ public sealed class TurnScope
     public ulong Evaluate(string source, string filename = "eval.js")
     {
         var active = RequireActive();
-        return engine.WithUtf8(source, allowNul: false, sourceUtf8 =>
+        return engine.WithUtf8(source, allowNul: true, sourceUtf8 =>
             engine.WithUtf8(filename, allowNul: false, fileUtf8 =>
             {
                 var status = Native.LocalEvaluate(active, sourceUtf8, fileUtf8, IntPtr.Zero, out var value, out var exception);

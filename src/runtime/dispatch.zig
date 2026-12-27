@@ -3,10 +3,12 @@
 //! Consumers should keep protocol semantics outside the engine, but common work like resolving a global function, creating JS argument values, invoking it, and draining pending jobs belongs here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const tsfn = @import("tsfn.zig");
 const instance_map = @import("instance_map.zig");
+const js_scheduler = @import("js_scheduler.zig");
 const resource_limits = @import("resource_limits.zig");
 
 const ActiveEngine = backend.ActiveEngine;
@@ -316,11 +318,13 @@ pub fn isRunningTaskForInstance(instance_id: i32) bool {
 }
 
 pub fn setPostCheckedHookForTesting(hook: ?*const fn (?*anyopaque) void, ctx: ?*anyopaque) void {
+    if (!builtin.is_test) return;
     post_checked_hook = hook;
     post_checked_hook_ctx = ctx;
 }
 
 pub fn failNextQueueAllocationForTesting() void {
+    if (!builtin.is_test) return;
     fail_next_queue_allocation_for_testing = true;
 }
 
@@ -330,21 +334,35 @@ fn runPostCheckedHookForTesting() void {
     if (hook) |callback| callback(ctx);
 }
 
-/// Wake the instance's event loop so a blocked owner thread drains the task.
-fn wakeInstance(instance_id: i32) void {
-    instance_map.withInstance(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) void {
-            if (!inst.task_admission_closed) inst.loop.wake();
+/// Wake the instance's event loop so a blocked owner thread drains the task, then notify the foreign host. Neither step runs under a registry or queue lock because both can re-enter host code.
+pub fn wakeInstance(instance_id: i32) void {
+    const token = captureInstanceToken(instance_id) orelse return;
+    wakeInstanceWithToken(token);
+}
+
+/// Pin the admitted generation across both notifications so teardown cannot recycle the id between them.
+pub fn wakeInstanceWithToken(token: InstanceToken) void {
+    const Pin = struct {
+        generation: u64,
+        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?*instance_map.EngineInstance {
+            if (inst.generation != self.generation or inst.lifecycle != .live or inst.task_admission_closed) return null;
+            inst.dispatch_mutex.lock();
+            inst.active_control_ops += 1;
+            inst.dispatch_mutex.unlock();
+            return inst;
         }
-    }{});
-    @import("js_event_loop").host_wake.notify(instance_id);
+    };
+    const inst = instance_map.withInstanceReturn(token.instance_id, Pin{ .generation = token.generation }) orelse return;
+    defer instance_map.endControlPlane(inst);
+    inst.loop.wake();
+    @import("js_event_loop").host_wake.notify(token.instance_id);
 }
 
 /// Enqueue a native closure to run on the owning JS thread. Safe to call from any thread. The Driver drains tasks in FIFO order.
 ///
-/// Returns `false` when the instance does not exist (engine destroyed) or when allocation fails. On success the owning thread is woken via the platform wait primitive so a consumer blocked in the event loop returns promptly.
+/// New work requires live admission even without a generation token. Only previously admitted tasks may drain after closure.
 pub fn postTask(instance_id: i32, task: NativeTask) bool {
-    return postTaskChecked(instance_id, null, task);
+    return postTaskCheckedDetailed(instance_id, null, task) == .ok;
 }
 
 pub fn captureInstanceToken(instance_id: i32) ?InstanceToken {
@@ -353,8 +371,14 @@ pub fn captureInstanceToken(instance_id: i32) ?InstanceToken {
 }
 
 /// Post an asynchronous result only if it still belongs to the same published instance lifetime captured before the operation began.
+pub const PostTaskResult = enum { ok, closed, rejected };
+
+pub fn postTaskWithTokenDetailed(token: InstanceToken, task: NativeTask) PostTaskResult {
+    return postTaskCheckedDetailed(token.instance_id, token.generation, task);
+}
+
 pub fn postTaskWithToken(token: InstanceToken, task: NativeTask) bool {
-    return postTaskChecked(token.instance_id, token.generation, task);
+    return postTaskWithTokenDetailed(token, task) == .ok;
 }
 
 /// Reserve payload accounting before a caller copies source bytes. The later commit rechecks admission while holding the instance registry lock.
@@ -408,10 +432,9 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
             if (inst.native_task_queue.closed) return false;
             var admitted_task = self.task;
             admitted_task.resources = self.reservation.resources;
-            inst.native_task_queue.push(std.heap.c_allocator, admitted_task) catch return false;
+            inst.native_task_queue.push(inst.allocator, admitted_task) catch return false;
             self.reservation.resources = null;
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
-            inst.loop.wake();
             return true;
         }
     };
@@ -424,62 +447,69 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
     if (accepted) {
         lease.end();
         reservation.lease = null;
-        wakeInstance(token.instance_id);
+        wakeInstanceWithToken(token);
     }
     return accepted;
 }
 
-fn postTaskChecked(instance_id: i32, expected_generation: ?u64, task: NativeTask) bool {
+fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: NativeTask) PostTaskResult {
     const Post = struct {
         task: NativeTask,
         expected_generation: ?u64,
-        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst.task_admission_closed) return false;
+        admitted_token: *InstanceToken,
+        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?PostTaskResult {
+            if (inst.lifecycle != .live or inst.task_admission_closed) return .closed;
             if (self.expected_generation) |generation| {
-                if (inst.teardown_pending or inst.generation != generation) return false;
+                if (inst.generation != generation) return .closed;
             }
             if (self.task.admission_check) |check| {
-                if (!check(self.task.ctx)) return false;
+                if (!check(self.task.ctx)) return .closed;
             }
             runPostCheckedHookForTesting();
             if (fail_next_queue_allocation_for_testing) {
                 fail_next_queue_allocation_for_testing = false;
-                return false;
+                return .rejected;
             }
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
-            if (inst.native_task_queue.closed) return false;
-            if (!inst.resources.reserve(self.task.resource_kind, self.task.resource_bytes)) return false;
+            if (inst.native_task_queue.closed) return .closed;
+            if (!inst.resources.reserve(self.task.resource_kind, self.task.resource_bytes)) return .rejected;
             var admitted_task = self.task;
             admitted_task.resources = inst.resources;
-            inst.native_task_queue.push(std.heap.c_allocator, admitted_task) catch {
+            inst.native_task_queue.push(inst.allocator, admitted_task) catch {
                 inst.resources.release(self.task.resource_kind, self.task.resource_bytes);
-                return false;
+                return .rejected;
             };
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
-            inst.loop.wake();
-            return true;
+            self.admitted_token.* = .{ .instance_id = inst.instance_id, .generation = inst.generation };
+            return .ok;
         }
     };
-    const accepted = instance_map.withInstanceReturn(instance_id, Post{ .task = task, .expected_generation = expected_generation }) orelse return false;
-    if (!accepted) return false;
+    var token: InstanceToken = undefined;
+    const result = instance_map.withInstanceReturn(instance_id, Post{
+        .task = task,
+        .expected_generation = expected_generation,
+        .admitted_token = &token,
+    }) orelse return .closed;
+    if (result != .ok) return result;
 
-    wakeInstance(instance_id);
-    return true;
+    wakeInstanceWithToken(token);
+    return .ok;
 }
 
 /// Drop any pending tasks for this instance. Called during engine teardown (and by tests that want a clean slate). Safe to call with no queue allocated.
 pub fn releaseAllTasksForInstance(instance_id: i32) void {
-    var pending = instance_map.withInstanceReturn(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?std.ArrayList(NativeTask) {
+    const Taken = struct { pending: std.ArrayList(NativeTask), allocator: std.mem.Allocator };
+    var taken = instance_map.withInstanceReturn(instance_id, struct {
+        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?Taken {
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
             const pending = inst.native_task_queue.takeAll();
-            return pending;
+            return .{ .pending = pending, .allocator = inst.allocator };
         }
     }{}) orelse return;
-    defer pending.deinit(std.heap.c_allocator);
-    for (pending.items) |task| {
+    defer taken.pending.deinit(taken.allocator);
+    for (taken.pending.items) |task| {
         defer if (task.resources) |resources| resources.release(task.resource_kind, task.resource_bytes);
         if (task.cancel) |cancel| cancel(task.ctx);
         if (task.complete) |complete| complete(task.completion_ctx);
@@ -489,18 +519,21 @@ pub fn releaseAllTasksForInstance(instance_id: i32) void {
 /// Atomically stop task admission and remove queued work before an engine context is torn down. `postTask` checks admission while holding the instance registry lock, so it cannot add work after this returns.
 pub fn closeInstanceTasks(instance_id: i32) bool {
     var pending: std.ArrayList(NativeTask) = .empty;
+    var alloc: ?std.mem.Allocator = null;
     const Close = struct {
         pending: *std.ArrayList(NativeTask),
+        alloc: *?std.mem.Allocator,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
             inst.task_admission_closed = true;
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
             inst.native_task_queue.closed = true;
             self.pending.* = inst.native_task_queue.takeAll();
+            self.alloc.* = inst.allocator;
             return true;
         }
     };
-    const found = instance_map.withInstanceReturn(instance_id, Close{ .pending = &pending }) orelse false;
+    const found = instance_map.withInstanceReturn(instance_id, Close{ .pending = &pending, .alloc = &alloc }) orelse false;
     if (!found) {
         return true;
     }
@@ -510,7 +543,7 @@ pub fn closeInstanceTasks(instance_id: i32) bool {
         if (task.complete) |complete| complete(task.completion_ctx);
     }
     var to_free = pending;
-    to_free.deinit(std.heap.c_allocator);
+    if (alloc) |a| to_free.deinit(a);
     return true;
 }
 
@@ -593,7 +626,7 @@ pub fn runOneTask(instance_id: i32, completion: *?TaskCompletion) bool {
 
 /// Run only Inspector control tasks while the debugger has paused an ordinary JavaScript execution. This deliberately does not touch TSFN work, timers, application dispatch, or the backend microtask queue. Non-control tasks remain in their original queue order for the next normal owner turn.
 pub fn drainPausedDebuggerControl(instance_id: i32) usize {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const eval_lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, eval_lease);
     if (!eval_lease.allowed) return 0;
@@ -635,14 +668,39 @@ pub const DispatchArg = union(enum) {
     bool: bool,
 };
 
+/// Return only owned arguments. A failed QuickJS conversion also leaves an exception in the context.
+pub fn createArgument(ctx: ActiveEngine.Context, arg: DispatchArg) ?ActiveEngine.Value {
+    const value = switch (arg) {
+        .string => |s| ActiveEngine.newStringVal(ctx, s),
+        .int32 => |v| ActiveEngine.newInt32Val(ctx, v),
+        .bool => |v| ActiveEngine.newBoolVal(ctx, v),
+    };
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (ActiveEngine.jsIsException(value)) {
+            backend.ActiveEngineModule.exception.clearPendingException(ctx);
+            return null;
+        }
+    } else if (value == null) return null;
+    return value;
+}
+
 pub fn callGlobalRetained(
     ctx: ActiveEngine.Context,
     name: [*:0]const u8,
     args: []const ActiveEngine.Value,
 ) ?ActiveEngine.Value {
-    var execution = @import("js_scheduler.zig").beginContextExecution(ctx);
+    var execution = js_scheduler.beginContextExecution(ctx);
     if (!execution.admitted) return null;
     defer execution.end();
+    return callGlobalInExecution(&execution, name, args);
+}
+
+fn callGlobalInExecution(
+    execution: *const js_scheduler.ContextExecution,
+    name: [*:0]const u8,
+    args: []const ActiveEngine.Value,
+) ?ActiveEngine.Value {
+    const ctx = execution.ctx;
     const global = ActiveEngine.getGlobalObject(ctx);
     defer ActiveEngine.freeValue(ctx, global);
 
@@ -664,22 +722,36 @@ pub fn callGlobalRetainedArgs(
     name: [*:0]const u8,
     args: []const DispatchArg,
 ) ?ActiveEngine.Value {
-    const allocator = std.heap.c_allocator;
-    const js_args = allocator.alloc(ActiveEngine.Value, args.len) catch return null;
-    defer allocator.free(js_args);
+    var execution = js_scheduler.beginContextExecution(ctx);
+    if (!execution.admitted) return null;
+    defer execution.end();
+    return callGlobalArgsInExecution(&execution, name, args);
+}
 
-    for (args, 0..) |arg, i| {
-        js_args[i] = switch (arg) {
-            .string => |s| ActiveEngine.newStringVal(ctx, s),
-            .int32 => |v| ActiveEngine.newInt32Val(ctx, v),
-            .bool => |v| ActiveEngine.newBoolVal(ctx, v),
-        };
-    }
-    defer for (js_args) |arg| {
+fn callGlobalArgsInExecution(
+    execution: *const js_scheduler.ContextExecution,
+    name: [*:0]const u8,
+    args: []const DispatchArg,
+) ?ActiveEngine.Value {
+    const ctx = execution.ctx;
+    var stack_args: [8]ActiveEngine.Value = undefined;
+    const needs_heap = args.len > stack_args.len;
+    const js_args = if (needs_heap)
+        execution.scratchAllocator().alloc(ActiveEngine.Value, args.len) catch return null
+    else
+        stack_args[0..args.len];
+    defer if (needs_heap) execution.scratchAllocator().free(js_args);
+
+    var initialized: usize = 0;
+    defer for (js_args[0..initialized]) |arg| {
         ActiveEngine.freeValue(ctx, arg);
     };
+    for (args) |arg| {
+        js_args[initialized] = createArgument(ctx, arg) orelse return null;
+        initialized += 1;
+    }
 
-    return callGlobalRetained(ctx, name, js_args);
+    return callGlobalInExecution(execution, name, js_args);
 }
 
 pub fn emitGlobal(
@@ -687,10 +759,10 @@ pub fn emitGlobal(
     name: [*:0]const u8,
     args: []const DispatchArg,
 ) bool {
-    var execution = @import("js_scheduler.zig").beginContextExecution(ctx);
+    var execution = js_scheduler.beginContextExecution(ctx);
     if (!execution.admitted) return false;
     defer execution.end();
-    const result = callGlobalRetainedArgs(ctx, name, args) orelse return false;
+    const result = callGlobalArgsInExecution(&execution, name, args) orelse return false;
     ActiveEngine.freeValue(ctx, result);
     execution.checkpoint();
     return !execution.isClosing();
@@ -700,7 +772,7 @@ pub fn emitGlobal(
 ///
 /// Returns the total number of async calls dispatched. Idempotent and safe to call when there is nothing pending.
 pub fn tickInstance(instance_id: i32) usize {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const eval_lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, eval_lease);
     if (!eval_lease.allowed) return 0;

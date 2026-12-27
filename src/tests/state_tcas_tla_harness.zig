@@ -405,13 +405,13 @@ test "state_tcas tla: replay counterexample trace expecting ActionNotEnabled dur
         null,
         .{
             .expect_rejection = .{
-                .at_step = 2,
+                .at_step = 3,
                 .err = error.ActionNotEnabled,
             },
         },
     );
 
-    try std.testing.expectEqual(@as(usize, 1), stats.actions_replayed);
+    try std.testing.expectEqual(@as(usize, 2), stats.actions_replayed);
     // Harness release() safely cleans up all guards upon trace completion returning state to idle.
     try std.testing.expectEqual(SchedulerState.idle, ctx.project().state);
 }

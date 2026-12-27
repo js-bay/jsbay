@@ -109,8 +109,8 @@ pub const JscBackend = struct {
     pub const throwError = common.throwError;
     pub const jsStringFromSlice = common.jsStringFromSlice;
     pub const jsStringToOwned = common.jsStringToOwned;
-    pub const valueToString = common.valueToString;
-    pub const jsonStringify = common.jsonStringify;
+    pub const valueToString = value_mod.valueToStringVal;
+    pub const jsonStringify = value_mod.jsonStringifyVal;
     pub const jsonParse = common.jsonParse;
     pub const formatException = common.formatException;
 

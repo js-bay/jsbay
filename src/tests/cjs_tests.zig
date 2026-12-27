@@ -272,7 +272,7 @@ test "cjs: compile+run round-trips a module body and returns module.exports" {
         if (backend.isJscApiBackend(backend.active_backend)) {
             try testing.expectEqualStrings("runCommonJS not supported on JSC", run.err.?);
         } else {
-            try testing.expectEqualStrings("runCommonJS bytecode path not supported on Escargot/Hermes", run.err.?);
+            try testing.expectEqualStrings("runCommonJS bytecode path not supported on this backend", run.err.?);
         }
         return;
     }

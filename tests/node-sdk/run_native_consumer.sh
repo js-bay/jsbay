@@ -68,7 +68,7 @@ case "$(uname -s)" in
 esac
 run_stage 'build test addon' "${CXX:-c++}" -std=c++17 -DJSBAY_NODE_TESTING=1 "${flags[@]}" -I"$root/include" -I"$root/sdk/node/include" -I"$node_include" -I"$(dirname "$node_include")" "$root/sdk/node/src/jsbay_node.cpp" "$archive" -o "$temporary_addon"
 mv -f "$temporary_addon" "$addon"
-run_stage 'test addon: native consumer' env JSBAY_NODE_ADDON="$addon" "$node_bin" "$root/tests/node-sdk/native_consumer.cjs"
+run_stage 'test addon: native consumer' env JSBAY_NODE_ADDON="$addon" "$node_bin" --expose-gc "$root/tests/node-sdk/native_consumer.cjs"
 run_stage 'test addon: independent consumer' env JSBAY_NODE_ADDON="$addon" "$node_bin" --expose-gc "$root/tests/node-sdk/independent_consumer.cjs"
 run_stage 'test addon: fault consumer' env JSBAY_NODE_ADDON="$addon" "$node_bin" --expose-gc "$root/tests/node-sdk/fault_consumer.cjs"
 for review_case in timer-microtask nested-thenable guest-then-getter explicit-undefined error-properties worker-finalizer worker-close-async-gc pending-engine-gc sparse-array timer-close-observer conversion-rejects conversion-observer-rejects conversion-closes-engine close-async-contract cache-option-reentrancy worker-pending-natural-exit sync-host-throw argument-budget constructor-failure; do
@@ -94,7 +94,7 @@ if [[ -z $production_addon ]]; then
   production_addon="$cmake_output/jsbay_node.node"
 fi
 test -s "$production_addon"
-run_stage 'release addon: native consumer' env JSBAY_NODE_ADDON="$production_addon" "$node_bin" "$root/tests/node-sdk/native_consumer.cjs"
+run_stage 'release addon: native consumer' env JSBAY_NODE_ADDON="$production_addon" "$node_bin" --expose-gc "$root/tests/node-sdk/native_consumer.cjs"
 run_stage 'release addon: independent consumer' env JSBAY_NODE_ADDON="$production_addon" "$node_bin" --expose-gc "$root/tests/node-sdk/independent_consumer.cjs"
 run_extended_contract_consumer 'release addon: extended contract consumer' "$production_addon"
 run_stage 'release addon: value contract consumer' env JSBAY_NODE_ADDON="$production_addon" "$node_bin" --expose-gc "$root/tests/node-sdk/value_contract_consumer.cjs"

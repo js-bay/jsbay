@@ -26,6 +26,14 @@ fn currentEnvironmentState() State {
     return parse(std.mem.span(value));
 }
 
+/// True when runtime creation was refused because JSC_usePollingTraps holds an unsupported value or could not be set, rather than because allocation failed.
+pub fn configurationRejected() bool {
+    if (!applies) return false;
+    mutex.lock();
+    defer mutex.unlock();
+    return state == .invalid;
+}
+
 /// Report the capability implied by the current process environment without freezing JSC options.
 pub fn supportsInterrupt() bool {
     if (!applies) return true;

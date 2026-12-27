@@ -37,7 +37,7 @@ function workerWithPending(mode) {
     const instance = new Worker(`
       const { parentPort } = require('node:worker_threads')
       const { Engine } = require(process.env.JSBAY_NODE_ADDON)
-      const engine = Engine.create({ instanceId: ${mode === 'terminate' ? '9022' : '9021'} })
+      const engine = Engine.create()
       engine.bindAsync('pending', () => new Promise(() => {}))
       void engine.evaluateAsync('pending()', 'worker-pending.js')
       if (${JSON.stringify(mode)} === 'terminate') {
@@ -73,7 +73,7 @@ async function rejected(promise, expected, label) {
 
 async function main() {
   assert.equal(typeof global.gc, 'function', 'run this consumer with node --expose-gc')
-  const engine = addon.Engine.create({ instanceId: 9011 })
+  const engine = addon.Engine.create()
   try {
     assert.equal(engine.evaluate('6 * 7', 'sync.js'), 42)
     const asyncValue = engine.evaluateAsync('Promise.resolve(40 + 2)', 'async.js')
@@ -119,11 +119,13 @@ async function main() {
     assert.equal(first.evaluate('local + 2', 'first-result.js'), 22)
     assert.equal(second.evaluate('local + 2', 'second-result.js'), 42)
   } finally { first.close(); second.close() }
-  const named = addon.Engine.create({ instanceId: 9012 })
+  const handleA = addon.Engine.create()
+  const handleB = addon.Engine.create()
   try {
-    assert.throws(() => addon.Engine.create({ instanceId: 9012 }), 'duplicate ID is rejected')
-    assert.equal(named.evaluate('40 + 2', 'duplicate-survival.js'), 42, 'duplicate failure preserves the old engine')
-  } finally { named.close() }
+    assert.equal(typeof handleA.id, 'bigint')
+    assert.notEqual(handleA.id, handleB.id, 'library-allocated handles are unique')
+    assert.equal(handleA.evaluate('40 + 2', 'handle-a.js'), 42)
+  } finally { handleA.close(); handleB.close() }
 
   for (let index = 0; index < 100; index++) {
     const transient = addon.Engine.create()
@@ -145,9 +147,9 @@ async function main() {
 
 async function childMain(mode) {
   const { Engine } = require(addonPath)
-  if (mode === 'idle') { Engine.create({ instanceId: 9022 }); return }
+  if (mode === 'idle') { Engine.create(); return }
   if (mode === 'timer') {
-    const engine = Engine.create({ instanceId: 9023 })
+    const engine = Engine.create()
     engine.bind('finish', () => { console.log('timer-fired'); engine.close() })
     engine.evaluate('setTimeout(finish, 1)', 'timer.js')
     return
@@ -163,7 +165,7 @@ async function childMain(mode) {
     console.log('gc-finalizers: second collection returned')
     return
   }
-  let engine = Engine.create({ instanceId: 9024 })
+  let engine = Engine.create()
   try {
     if (mode === 'thenable') {
       let calls = 0

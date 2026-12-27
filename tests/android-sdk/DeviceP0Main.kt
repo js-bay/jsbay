@@ -23,7 +23,7 @@ object DeviceP0Main {
         val fired = AtomicBoolean(false)
         val firedLatch = CountDownLatch(1)
         val callbackRef = AtomicReference<Value?>()
-        DedicatedEngineThread.start(7201, "jsbay-device-p0-suspend").use { dedicated ->
+        DedicatedEngineThread.start("jsbay-device-p0-suspend").use { dedicated ->
             dedicated.runOnOwner { engine ->
                 val callback =
                     engine.bind("afterResume") { _, _ ->
@@ -63,7 +63,7 @@ object DeviceP0Main {
     }
 
     private fun runAdmissionClassAndObservability() {
-        DedicatedEngineThread.start(7202, "jsbay-device-p0-admission").use { dedicated ->
+        DedicatedEngineThread.start("jsbay-device-p0-admission").use { dedicated ->
             dedicated.runOnOwner { engine ->
                 check(engine.getAdmissionClass() == AdmissionClass.FOREGROUND) {
                     "default admission class must be FOREGROUND"
@@ -80,7 +80,7 @@ object DeviceP0Main {
                 check(engine.setAdmissionClass(AdmissionClass.FOREGROUND)) { "set FOREGROUND" }
                 check(Engine.listEngines().contains(engine.id)) { "listEngines missing ${engine.id}" }
                 val snap = engine.snapshot()
-                check(snap != null && snap.instanceId == engine.id) { "snapshot missing or wrong id" }
+                check(snap != null && snap.engine == engine.id) { "snapshot missing or wrong id" }
                 check(snap!!.admissionClass == AdmissionClass.FOREGROUND) { "snapshot admissionClass" }
             }
         }
@@ -88,7 +88,7 @@ object DeviceP0Main {
     }
 
     private fun runBindSyncTyped() {
-        DedicatedEngineThread.start(7203, "jsbay-device-p0-sync").use { dedicated ->
+        DedicatedEngineThread.start("jsbay-device-p0-sync").use { dedicated ->
             dedicated.runOnOwner { engine ->
                 engine
                     .bindSync("p0SyncStr", 2000) { call ->

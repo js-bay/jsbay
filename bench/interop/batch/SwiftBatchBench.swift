@@ -19,7 +19,7 @@ private func measureNs(_ iters: Int, _ body: () throws -> Double) throws -> (UIn
 }
 
 private func runBench(backend: String) throws {
-  let engine = try Engine(id: 1, limits: nil, allowMainRunLoopAttach: true, synchronous: true)
+  let engine = try Engine(limits: nil, allowMainRunLoopAttach: true, synchronous: true)
   defer { try? engine.close() }
   let kx = try engine.createKey("x")
   let ky = try engine.createKey("y")

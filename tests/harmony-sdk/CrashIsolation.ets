@@ -40,11 +40,11 @@ function releaseQuiet(value: Value | undefined): void {
   }
 }
 
-/** Happy path: create → timers → engine.close on owner → no crash; instanceId reusable. */
+/** Happy path: create → timers → engine.close on owner → no crash; engine creatable again. */
 function caseHappyCloseOrdering(): void {
   const name = 'happy-close-ordering';
   try {
-    const engine = Engine.create(9301);
+    const engine = Engine.create();
     const stop = engine.bind('stopHappy', (_this: Value, _args: Value[]): Value => {
       engine.stopLoop();
       return engine.undefined();
@@ -68,12 +68,12 @@ function caseHappyCloseOrdering(): void {
       engine.runGc();
       engine.close();
       engine.close(); /* idempotent */
-      const again = Engine.create(9301);
+      const again = Engine.create();
       try {
         const v = again.evaluate('9*9', 'reuse.js');
         try {
           if (v.toNumber() !== 81) {
-            fail(name, 'instanceId not reusable');
+            fail(name, 'engine not creatable again');
             return;
           }
         } finally {
@@ -95,7 +95,7 @@ function caseHappyCloseOrdering(): void {
 function caseCloseWhileTimerPending(): void {
   const name = 'close-while-timer-pending';
   try {
-    const engine = Engine.create(9302);
+    const engine = Engine.create();
     const setup = engine.evaluate(
       'setTimeout(() => { globalThis.__late = 1 }, 500); 0',
       'pending.js');
@@ -110,7 +110,7 @@ function caseCloseWhileTimerPending(): void {
 
 /**
  * Anti: create in Worker, host terminate() WITHOUT posting/awaiting close.
- * Expect envCleanup path; UI ability / harness process stays alive; instanceId free.
+ * Expect envCleanup path; UI ability / harness process stays alive; engine slot released.
  */
 async function caseNoCloseTerminate(workerScript: string): Promise<void> {
   const name = 'no-close-terminate-envCleanup';
@@ -131,17 +131,17 @@ async function caseNoCloseTerminate(workerScript: string): Promise<void> {
         clearTimeout(timer);
         reject(new Error(`ww onerror ${err.message}`));
       };
-      w.postMessage({ command: 'init-no-close', instanceId: 9303 });
+      w.postMessage({ command: 'init-no-close' });
     });
     /* Host anti-pattern: terminate without destroy ack. */
     w.terminate();
     await new Promise<void>((resolve) => setTimeout(resolve, 200));
-    const engine = Engine.create(9303);
+    const engine = Engine.create();
     try {
       const v = engine.evaluate('4+4', 'after-envCleanup.js');
       try {
         if (v.toNumber() !== 8) {
-          fail(name, 'instanceId not free after envCleanup');
+          fail(name, 'engine not creatable after envCleanup');
           return;
         }
       } finally {
@@ -180,7 +180,7 @@ async function caseTerminateBeforeDestroyAck(workerScript: string): Promise<void
         console.error(`Tags.JS_ENGINE ww onerror ${err.message}`);
         reject(new Error(err.message));
       };
-      w.postMessage({ command: 'init-owner-close', instanceId: 9304 });
+      w.postMessage({ command: 'init-owner-close' });
     });
     w.postMessage({ command: 'close' });
     w.terminate(); /* do not await close ack — host anti-pattern under test */
@@ -206,7 +206,7 @@ async function caseTerminateBeforeDestroyAck(workerScript: string): Promise<void
 function caseWrongThreadAndAfterClose(): void {
   const name = 'wrong-thread-close';
   try {
-    const engine = Engine.create(9305);
+    const engine = Engine.create();
     /* Same-thread close is correct. Cross-Worker transfer of Engine is unsupported by ArkTS. */
     engine.close();
     let status: JsBayStatus | undefined = undefined;
@@ -235,7 +235,7 @@ function caseWrongThreadAndAfterClose(): void {
 function caseSoftException(): void {
   const name = 'soft-exception';
   try {
-    const engine = Engine.create(9306);
+    const engine = Engine.create();
     try {
       engine.evaluate('throw 1', 'soft.js');
       fail(name, 'evaluate should throw');
@@ -268,7 +268,33 @@ function caseSoftException(): void {
 function caseTimeLimitInterrupt(): void {
   const name = 'time-limit-interrupt';
   try {
-    const engine = Engine.create(9307);
+    const caps = Engine.capabilities();
+    const engine = Engine.create();
+    if (!caps.executionLimit) {
+      try {
+        if (engine.requestInterrupt()) {
+          fail(name, 'requestInterrupt succeeded despite executionLimit=false');
+          return;
+        }
+        if (!engine.setExecutionTimeLimit(50n) || !engine.setExecutionTimeLimit(0n)) {
+          fail(name, 'setExecutionTimeLimit host-deadline arm/clear rejected');
+          return;
+        }
+        const v = engine.evaluate("'ok'", 'after-unsupported-interrupt.js');
+        try {
+          if (v.string() !== 'ok') {
+            fail(name, 'engine unusable after unsupported interrupt check');
+            return;
+          }
+        } finally {
+          v.close();
+        }
+        skip(name, `backend ${caps.backend} does not support mid-script interrupt/time limit`);
+      } finally {
+        engine.close();
+      }
+      return;
+    }
     if (!engine.setExecutionTimeLimit(50n)) {
       fail(name, 'setExecutionTimeLimit rejected');
       return;
@@ -309,7 +335,7 @@ function caseTimeLimitInterrupt(): void {
 function caseMemoryLimit(): void {
   const name = 'memory-limit';
   try {
-    const engine = Engine.create(9308);
+    const engine = Engine.create();
     const before = engine.getMemoryUsage();
     let cap = before.mallocSize + 64n * 1024n;
     if (cap < 256n * 1024n) {

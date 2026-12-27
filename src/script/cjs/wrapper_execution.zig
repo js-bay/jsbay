@@ -40,7 +40,7 @@ pub fn invoke(ctx: ActiveEngine.Context, wrapper_fn: ActiveEngine.Value, require
 }
 
 fn callWrapper(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value, exception_sink: ExceptionSink) error{CallFailed}!ActiveEngine.Value {
-    if (comptime backend.active_backend == .jsc) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc = @import("../../backend/jsc.zig").jsc;
         const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
         var exception: jsc.JSValueRef = null;
@@ -54,7 +54,7 @@ fn callWrapper(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []
         jsc.JSValueProtect(ctx_ref, result);
         return result;
     }
-    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_spike_throw) {
         if (comptime backend.active_backend == .escargot) {
             const api = @import("../../backend/escargot/c_api.zig");
             const result = api.escargot_call_result(ctx, function, ActiveEngine.undefinedValue(), if (args.len == 0) null else args.ptr, args.len);
@@ -79,7 +79,7 @@ fn callWrapper(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []
 /// The registry and wrapper share this module and its initial exports object.
 pub fn newExports(ctx: ActiveEngine.Context) error{OutOfMemory}!ActiveEngine.Value {
     const value = ActiveEngine.newObject(ctx);
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         if (backend.ActiveEngineModule.jsIsException(value)) return error.OutOfMemory;
     } else if (value == null) return error.OutOfMemory;
     return value;
@@ -88,11 +88,11 @@ pub fn newExports(ctx: ActiveEngine.Context) error{OutOfMemory}!ActiveEngine.Val
 pub fn newModule(ctx: ActiveEngine.Context, exports: ActiveEngine.Value) error{OutOfMemory}!ActiveEngine.Value {
     const module = try newExports(ctx);
     errdefer ActiveEngine.freeValue(ctx, module);
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
         // Define an own data property with the intrinsic C API: assignment can invoke an inherited setter before the registry has its loading entry. The C API consumes the duplicate on success AND failure.
         if (m.qjs.JS_DefinePropertyValueStr(ctx, module, "exports", ActiveEngine.dupValue(ctx, exports), m.qjs.JS_PROP_C_W_E) < 0) return error.OutOfMemory;
-    } else if (comptime backend.active_backend == .jsc) {
+    } else if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc = @import("../../backend/jsc.zig").jsc;
         const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
         // JSC's set API is not DefineOwnProperty. Temporarily detach only this fresh, unpublished object's prototype, never the global prototype.
@@ -120,7 +120,7 @@ pub fn readFinalExports(
     module_obj: ActiveEngine.Value,
     exception_sink: ExceptionSink,
 ) error{CallFailed}!ActiveEngine.Value {
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
         const qjs_mod = backend.ActiveEngineModule;
         const val = qjs_mod.qjs.JS_GetPropertyStr(ctx, module_obj, "exports");
         if (qjs_mod.jsIsException(val)) {
@@ -130,7 +130,7 @@ pub fn readFinalExports(
         }
         return val;
     }
-    if (comptime backend.active_backend == .jsc) {
+    if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc_mod = @import("../../backend/jsc.zig");
         const jsc = jsc_mod.jsc;
         const common = @import("../../backend/jsc/common.zig");
@@ -151,7 +151,7 @@ pub fn readFinalExports(
         jsc.JSValueProtect(ctx_ref, val);
         return val;
     }
-    if (comptime backend.isSpikeBackend(backend.active_backend) or backend.isJsvmBackend(backend.active_backend)) {
+    if (comptime backend.active_traits.uses_spike_throw) {
         const key: [:0]const u8 = "exports";
         if (comptime backend.active_backend == .escargot) {
             const result = @import("../../backend/escargot/c_api.zig").escargot_get_property_result(ctx, module_obj, key.ptr);

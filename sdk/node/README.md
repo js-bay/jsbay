@@ -1,6 +1,6 @@
 # JS Bay Node.js SDK
 
-The Node.js SDK loads JsBay through Node-API. `Engine` is thread-affine: create, evaluate, bind, and close it on the same JavaScript thread. Each engine attaches to the Node.js event loop. Explicitly close engines when their work is complete; garbage collection and environment cleanup provide fallback disposal.
+The Node.js SDK loads JsBay through Node-API. `Engine` is thread-affine: create, evaluate, bind, and close it on the same JavaScript thread. By default each engine attaches to the Node.js event loop; pass `{ mode: 'synchronous' }` to skip event-loop attachment. Explicitly close engines when their work is complete; garbage collection and environment cleanup provide fallback disposal.
 
 `bind` exposes a synchronous host callback. `bindAsync` returns a guest Promise and accepts a host value, Promise, or thenable. Native Promise creation and settlement use the [public asynchronous C ABI](../../docs/native-async.md). `evaluate` copies a synchronous result and rejects Promise results; `evaluateAsync` returns a Node.js Promise and waits for guest thenables. The SDK does not inject JavaScript source or a request table into the guest.
 
@@ -46,8 +46,7 @@ main().catch(console.error)
 
 | Call | Behavior |
 | --- | --- |
-| `Engine.create({ instanceId? })` | Creates an engine and attaches its owner loop; omitted IDs are allocated automatically |
-| `Engine.create({ limits, onLog, onEvent })` | Sets all five resource caps and optionally forwards logs and telemetry events to the owner thread |
+| `Engine.create({ mode?, limits?, onLog?, onEvent? })` | Creates an engine with a library-allocated `bigint` handle, optional resource caps, and optional owner-thread log/event callbacks; `mode: 'synchronous'` skips attaching the libuv event loop (timers and async host callbacks are not driven) |
 | `engine.evaluate(source, filename?)` | Returns a copied synchronous result; throws for a Promise result |
 | `engine.evaluateAsync(source, filename?)` | Returns a Node.js Promise for a copied result or guest thenable settlement |
 | `engine.evaluateValue(source, filename?, options?)` | Returns an owned `NodeValue` handle for a raw guest result, including functions and objects |
@@ -56,10 +55,10 @@ main().catch(console.error)
 | `engine.bindAsync(name, callback)` | Installs a global native function returning a guest Promise |
 | `engine.close()` | Closes once, rejects pending evaluations, and ignores later host completions |
 | `engine.closeAsync()` | Starts the same close and resolves after native teardown completes |
-| `engine.postScript(source, filename?)` / `engine.postFence(options?)` | Submits work to the generation-scoped core FIFO and resolves at its VM checkpoint; a fence does not drain ordinary evaluation, Worker messages, or timers |
-| `engine.requestInterrupt()` / `engine.cancel()` | Applies generation-scoped interruption or terminal cancellation from the engine's owner thread |
+| `engine.postScript(source, filename?)` / `engine.postFence(options?)` | Submits work to the handle-scoped core FIFO and resolves at its VM checkpoint; a fence does not drain ordinary evaluation, Worker messages, or timers |
+| `engine.requestInterrupt()` / `engine.cancel()` | Applies handle-scoped interruption or terminal cancellation from the engine's owner thread |
 | `Engine.requestInterrupt(token)` / `Engine.cancel(token)` | Applies the same controls across Workers using the structured-cloneable `engine.controlToken` |
-| `engine.beginShutdown(graceMs)` / `Engine.beginShutdown(token, graceMs)` | Starts the one-time generation-scoped graceful shutdown period |
+| `engine.beginShutdown(graceMs)` / `Engine.beginShutdown(token, graceMs)` | Starts the one-time handle-scoped graceful shutdown period |
 | `engine.shutdownStatus()` / `Engine.shutdownStatus(token)` | Reads shutdown phase and remaining milliseconds; remaining time is a `bigint` |
 | `engine.suspend()` / `engine.resume()` / `engine.runGc()` | Pauses or resumes loop work and runs a synchronous owner-thread GC pass |
 | `engine.setExecutionTimeLimit(milliseconds)` | Sets the shared deadline for engine entries; zero disables it |
@@ -68,10 +67,10 @@ main().catch(console.error)
 | `engine.inspectorStart(port)` / `engine.inspectorStop()` | Starts or stops the backend inspector; start returns its selected port |
 | `engine.resourceUsage()` / `engine.memoryUsage()` | Returns snapshots with exact `bigint` counters |
 | `engine.setLogHandler(callbackOrNull)` / `engine.setEventHandler(callbackOrNull)` | Replaces or clears one listener; queued notifications from a previous listener are discarded |
-| `Engine.globalResourceUsage()` / `Engine.listEngines()` | Reads process-wide resource reservations or lists live instance IDs |
+| `Engine.globalResourceUsage()` / `Engine.listEngines()` | Reads process-wide resource reservations or lists live engine handles |
 | `Engine.capabilities()` | Reports backend identity and supported optional features |
 
-An explicit `instanceId` must be a positive int32 and unique across live engines in the process. Duplicate IDs fail without closing the existing engine. Resource limit options require all five non-negative integer fields: `maxTimers`, `maxTsfnHandles`, `maxPendingCalls`, `maxPendingBytes`, and `maxPendingTasks`. `Engine` is a factory object, not a constructor. `JsBayError` is a TypeScript interface, not an exported Error class; native status errors may carry a numeric `status`. A guest can throw or reject with a primitive value, so callers must not assume every failure is an Error. Optional backend features are reported by `Engine.capabilities()`; `sourceDebugger` reports debugger hooks, while `inspectorStart()` confirms that the build includes a listener transport and can bind the requested port. Other unsupported operations throw an error with status `JSBAY_UNSUPPORTED`.
+Engine handles are allocated by the library as opaque `bigint` values (`engine.id`). Setting `mode: 'synchronous'` skips attaching the libuv event loop so timers and async host callbacks are not driven, while synchronous `evaluate`, `bind`, `withTurn`, and control APIs remain available. Resource limit options require all five non-negative integer fields: `maxTimers`, `maxTsfnHandles`, `maxPendingCalls`, `maxPendingBytes`, and `maxPendingTasks`. `Engine` is a factory object, not a constructor. `JsBayError` is a TypeScript interface, not an exported Error class; native status errors may carry a numeric `status`. A guest can throw or reject with a primitive value, so callers must not assume every failure is an Error. Optional backend features are reported by `Engine.capabilities()`; `sourceDebugger` reports debugger hooks, while `inspectorStart()` confirms that the build includes a listener transport and can bind the requested port. Other unsupported operations throw an error with status `JSBAY_UNSUPPORTED`.
 
 ## JSC on macOS arm64
 
@@ -107,7 +106,7 @@ An existing Node-API addon can compile `src/jsbay_node.cpp` into its own module 
 
 Native addons can group related synchronous operations into one local execution turn with `jsbay_engine_with_turn`. The Node.js SDK uses turn-scoped local values for intrinsic setup, host callback arguments/results, and value conversion without persistent handle churn. The callback runs synchronously inside the VM turn, reuses an active turn safely when nested, and invalidates non-retained local handles when the turn exits.
 
-Call `jsbay_node_create` with a positive instance id, optional native log handler, and a destruction callback. After creation succeeds, the destruction callback owns the supplied user data and runs once after the core engine has been destroyed. It can release native and Node-API references but must not call JavaScript or use JsBay values. `jsbay_node_set_task_observer` is for native metrics only; its callbacks must not call Node-API or JsBay APIs. `jsbay_node_close` requests the same deferred close used by `Engine.close` and is safe during a log callback or host callback.
+Call `jsbay_node_create` with an optional native log handler and a destruction callback. After creation succeeds, the destruction callback owns the supplied user data and runs once after the core engine has been destroyed. It can release native and Node-API references but must not call JavaScript or use JsBay values. `jsbay_node_set_task_observer` is for native metrics only; its callbacks must not call Node-API or JsBay APIs. `jsbay_node_close` requests the same deferred close used by `Engine.close` and is safe during a log callback or host callback.
 
 ## UTF-8 script sources
 

@@ -189,7 +189,7 @@ pub fn countNonCommentCAllocator(source: []const u8) usize {
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
         const code = codeSliceBeforeComment(line);
-        for ([_][]const u8{ "c_allocator", "raw_c_allocator" }) |needle| {
+        for ([_][]const u8{ "c_allocator", "raw_c_allocator", "process_allocator" }) |needle| {
             var pos: usize = 0;
             while (std.mem.indexOfPos(u8, code, pos, needle)) |at| {
                 const before_ok = at == 0 or !(std.ascii.isAlphanumeric(code[at - 1]) or code[at - 1] == '_');

@@ -7,7 +7,7 @@ const jsc = @import("jsc_c.zig");
 const common = @import("common.zig");
 const sync = @import("zev");
 const instance_map = @import("../../runtime/instance_map.zig");
-const host_value = @import("../../abi/host_value.zig");
+const host_value = @import("../../host_value.zig");
 
 const Binding = struct {
     instance_id: i32,

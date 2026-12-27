@@ -17,7 +17,6 @@ const API_UNSUPPORTED: c_int = 7;
 const API_LOOP_FAILED: c_int = 8;
 
 test "c_api: create_with_limits rejects excess timers and reports usage" {
-    const id = helpers.nextInstanceId();
     var limits = c_api.ResourceLimitsC{
         .struct_size = @sizeOf(c_api.ResourceLimitsC),
         .max_timers = 1,
@@ -26,26 +25,25 @@ test "c_api: create_with_limits rejects excess timers and reports usage" {
         .max_pending_bytes = 8 * 1024 * 1024,
         .max_pending_tasks = 4096,
     };
-    try std.testing.expect(c_api.jsbay_engine_create_with_limits(id, null, null, &limits));
-    defer c_api.jsbay_engine_destroy(id);
+    var opts = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .limits = &limits };
+    const id = try helpers.createHandleWithOptions(&opts);
+    defer _ = c_api.jsbay_engine_destroy(id);
 
-    try helpers.evalOk(id, "setTimeout(()=>{},2147483647)");
-    try helpers.evalErr(id, "setTimeout(()=>{},2147483647)");
+    try helpers.evalOk(helpers.internalId(id), "setTimeout(()=>{},2147483647)");
+    try helpers.evalErr(helpers.internalId(id), "setTimeout(()=>{},2147483647)");
 
     var usage = c_api.ResourceUsageC{ .struct_size = @sizeOf(c_api.ResourceUsageC), .timers = 0, .tsfn_handles = 0, .pending_calls = 0, .native_tasks = 0, .script_tasks = 0, .pending_bytes = 0, .max_timers = 0, .max_tsfn_handles = 0, .max_pending_calls = 0, .max_pending_bytes = 0, .max_pending_tasks = 0 };
-    try std.testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
     try std.testing.expectEqual(@as(usize, 1), usage.timers);
     try std.testing.expectEqual(@as(usize, 1), usage.max_timers);
 
     var global = c_api.ResourceGlobalUsageC{ .struct_size = @sizeOf(c_api.ResourceGlobalUsageC), .timers = 0, .tsfn_handles = 0, .pending_calls = 0, .native_tasks = 0, .script_tasks = 0, .pending_bytes = 0, .max_timers = 0, .max_tsfn_handles = 0, .max_pending_calls = 0, .max_native_tasks = 0, .max_script_tasks = 0, .max_pending_bytes = 0 };
-    try std.testing.expect(c_api.jsbay_resource_global_usage(&global));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_resource_global_usage(&global));
     try std.testing.expect(global.timers >= 1);
     try std.testing.expectEqual(@as(usize, 65536), global.max_timers);
 }
 
 test "c_api: independent instance budgets coexist under the process cap" {
-    const a = helpers.nextInstanceId();
-    const b = helpers.nextInstanceId();
     var limits_a = c_api.ResourceLimitsC{
         .struct_size = @sizeOf(c_api.ResourceLimitsC),
         .max_timers = 1,
@@ -56,61 +54,62 @@ test "c_api: independent instance budgets coexist under the process cap" {
     };
     var limits_b = limits_a;
     limits_b.max_timers = 2;
-    try std.testing.expect(c_api.jsbay_engine_create_with_limits(a, null, null, &limits_a));
-    defer c_api.jsbay_engine_destroy(a);
-    try std.testing.expect(c_api.jsbay_engine_create_with_limits(b, null, null, &limits_b));
-    defer c_api.jsbay_engine_destroy(b);
+    var opts_a = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .limits = &limits_a };
+    const a = try helpers.createHandleWithOptions(&opts_a);
+    defer _ = c_api.jsbay_engine_destroy(a);
+    var opts_b = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC), .limits = &limits_b };
+    const b = try helpers.createHandleWithOptions(&opts_b);
+    defer _ = c_api.jsbay_engine_destroy(b);
 
-    try helpers.evalOk(a, "setTimeout(()=>{},2147483647)");
-    try helpers.evalErr(a, "setTimeout(()=>{},2147483647)");
-    try helpers.evalOk(b, "setTimeout(()=>{},2147483647)");
-    try helpers.evalOk(b, "setTimeout(()=>{},2147483647)");
-    try helpers.evalErr(b, "setTimeout(()=>{},2147483647)");
+    try helpers.evalOk(helpers.internalId(a), "setTimeout(()=>{},2147483647)");
+    try helpers.evalErr(helpers.internalId(a), "setTimeout(()=>{},2147483647)");
+    try helpers.evalOk(helpers.internalId(b), "setTimeout(()=>{},2147483647)");
+    try helpers.evalOk(helpers.internalId(b), "setTimeout(()=>{},2147483647)");
+    try helpers.evalErr(helpers.internalId(b), "setTimeout(()=>{},2147483647)");
 
     var usage_a = c_api.ResourceUsageC{ .struct_size = @sizeOf(c_api.ResourceUsageC), .timers = 0, .tsfn_handles = 0, .pending_calls = 0, .native_tasks = 0, .script_tasks = 0, .pending_bytes = 0, .max_timers = 0, .max_tsfn_handles = 0, .max_pending_calls = 0, .max_pending_bytes = 0, .max_pending_tasks = 0 };
     var usage_b = usage_a;
-    try std.testing.expect(c_api.jsbay_engine_get_resource_usage(a, &usage_a));
-    try std.testing.expect(c_api.jsbay_engine_get_resource_usage(b, &usage_b));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(a, &usage_a));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(b, &usage_b));
     try std.testing.expectEqual(@as(usize, 1), usage_a.timers);
     try std.testing.expectEqual(@as(usize, 2), usage_b.timers);
 
     limits_b.max_timers = 1;
-    try std.testing.expect(c_api.jsbay_engine_set_resource_limits(b, &limits_b));
-    try helpers.evalErr(b, "setTimeout(()=>{},2147483647)");
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_resource_limits(b, &limits_b));
+    try helpers.evalErr(helpers.internalId(b), "setTimeout(()=>{},2147483647)");
 }
 
 test "c_api: admission class defaults to FOREGROUND and mid-flight set keeps usage" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var cls: c_api.AdmissionClassC = .background;
-    try std.testing.expect(c_api.jsbay_engine_get_admission_class(id, &cls));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_admission_class(id, &cls));
     try std.testing.expectEqual(c_api.AdmissionClassC.foreground, cls);
 
-    try helpers.evalOk(id, "setTimeout(()=>{},2147483647)");
-    try std.testing.expect(c_api.jsbay_engine_set_admission_class(id, @backingInt(c_api.AdmissionClassC.background)));
-    try std.testing.expect(c_api.jsbay_engine_get_admission_class(id, &cls));
+    try helpers.evalOk(helpers.internalId(id), "setTimeout(()=>{},2147483647)");
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_admission_class(id, @backingInt(c_api.AdmissionClassC.background)));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_admission_class(id, &cls));
     try std.testing.expectEqual(c_api.AdmissionClassC.background, cls);
 
     var usage = c_api.ResourceUsageC{ .struct_size = @sizeOf(c_api.ResourceUsageC), .timers = 0, .tsfn_handles = 0, .pending_calls = 0, .native_tasks = 0, .script_tasks = 0, .pending_bytes = 0, .max_timers = 0, .max_tsfn_handles = 0, .max_pending_calls = 0, .max_pending_bytes = 0, .max_pending_tasks = 0 };
-    try std.testing.expect(c_api.jsbay_engine_get_resource_usage(id, &usage));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_get_resource_usage(id, &usage));
     try std.testing.expectEqual(@as(usize, 1), usage.timers);
 
-    try std.testing.expect(!c_api.jsbay_engine_set_admission_class(id, 99));
-    try std.testing.expect(!c_api.jsbay_engine_get_admission_class(id, null));
-    try std.testing.expect(!c_api.jsbay_engine_set_admission_class(helpers.nextInstanceId(), 0));
+    try std.testing.expect(c_api.jsbay_engine_set_admission_class(id, 99) != 0);
+    try std.testing.expect(c_api.jsbay_engine_get_admission_class(id, null) != 0);
+    try std.testing.expect(c_api.jsbay_engine_set_admission_class(0xdead_beef, 0) != 0);
 
     var global = std.mem.zeroes(c_api.ResourceGlobalUsageC);
     global.struct_size = @sizeOf(c_api.ResourceGlobalUsageC);
-    try std.testing.expect(c_api.jsbay_resource_global_usage(&global));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_resource_global_usage(&global));
     try std.testing.expectEqual(@as(usize, 16384), global.fg_headroom_timers);
     try std.testing.expectEqual(@as(usize, 49152), global.bg_effective_max_timers);
     try std.testing.expectEqual(@as(usize, 1024), global.fg_headroom_tsfn_handles);
 
     var legacy = std.mem.zeroes(c_api.ResourceGlobalUsageC);
     legacy.struct_size = @intCast(c_api.resource_global_usage_legacy_size);
-    try std.testing.expect(c_api.jsbay_resource_global_usage(&legacy));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_resource_global_usage(&legacy));
     try std.testing.expectEqual(@as(u32, @intCast(c_api.resource_global_usage_legacy_size)), legacy.struct_size);
 }
 
@@ -130,8 +129,7 @@ const NoCopyTestState = struct {
 };
 
 test "c_api: jsbay_local_new_array_buffer_no_copy lifecycle and failure guarantees" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
 
     // 1. Normal buffer (JSVM requires 8-byte aligned external backing pointers)
     var state = NoCopyTestState{};
@@ -173,13 +171,12 @@ test "c_api: jsbay_local_new_array_buffer_no_copy lifecycle and failure guarante
     // Release retained value and destroy engine to ensure collection across all backends
     try std.testing.expectEqual(API_OK, c_api.jsbay_value_release(create_ctx.out_val));
     _ = c_api.jsbay_engine_run_gc(id);
-    c_api.jsbay_engine_destroy(id);
+    _ = c_api.jsbay_engine_destroy(id);
     try std.testing.expectEqual(@as(usize, 1), state.dealloc_calls);
     try std.testing.expectEqual(payload.len, state.last_len);
 
-    const id2 = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id2, null, null));
-    defer c_api.jsbay_engine_destroy(id2);
+    const id2 = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id2);
 
     var state_zero = NoCopyTestState{};
     var state_bad = NoCopyTestState{};
@@ -240,25 +237,22 @@ test "c_api: jsbay_local_new_array_buffer_no_copy lifecycle and failure guarante
 }
 
 test "c_api: jsbay_engine_post_gc accepts and coalesces" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
-    const snapshot = @import("../runtime/instance_map.zig").getInstance(id).?;
-    try std.testing.expect(c_api.jsbay_engine_post_gc(id, snapshot.generation));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_gc(id));
     // Concurrent/repeated calls coalesce and return true
-    try std.testing.expect(c_api.jsbay_engine_post_gc(id, snapshot.generation));
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_post_gc(id));
 
     // Stale generation or missing instance rejects
-    try std.testing.expect(!c_api.jsbay_engine_post_gc(id, snapshot.generation + 1));
-    try std.testing.expect(!c_api.jsbay_engine_post_gc(999999, 0));
+    try std.testing.expect(c_api.jsbay_engine_post_gc(id ^ (@as(u64, 1) << 32)) != 0);
+    try std.testing.expect(c_api.jsbay_engine_post_gc(0xdead_beef) != 0);
 }
 
 test "c_api: nanbox hyper_value local primitive fast paths bypass heap handles" {
     const HV = value_mod.HyperValue;
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     const FastCtx = struct {
         err: ?anyerror = null,
@@ -407,35 +401,34 @@ test "c_api: nanbox hyper_value local primitive fast paths bypass heap handles" 
 }
 
 test "api_value: native callback returning unboxed double synthesizes float without error" {
-    const id = helpers.nextInstanceId();
-    try std.testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     // IEEE-754 double
     const dbl_val = value_mod.HyperValue.fromFloat(3.1415926535);
-    const dbl_entry = api_value.takeOwnedOrSynthesize(id, dbl_val.raw);
+    const dbl_entry = api_value.takeOwnedOrSynthesize(helpers.internalId(id), dbl_val.raw);
     try std.testing.expect(dbl_entry != null);
-    try std.testing.expectEqual(id, dbl_entry.?.instance_id);
+    try std.testing.expectEqual(helpers.internalId(id), dbl_entry.?.instance_id);
     api_value.freeTaken(dbl_entry.?);
 
     // Negative zero double
     const neg_zero = value_mod.HyperValue.fromFloat(-0.0);
-    const neg_entry = api_value.takeOwnedOrSynthesize(id, neg_zero.raw);
+    const neg_entry = api_value.takeOwnedOrSynthesize(helpers.internalId(id), neg_zero.raw);
     try std.testing.expect(neg_entry != null);
     api_value.freeTaken(neg_entry.?);
 
     // Int32
     const int_val = value_mod.HyperValue.fromInt32(42);
-    const int_entry = api_value.takeOwnedOrSynthesize(id, int_val.raw);
+    const int_entry = api_value.takeOwnedOrSynthesize(helpers.internalId(id), int_val.raw);
     try std.testing.expect(int_entry != null);
     api_value.freeTaken(int_entry.?);
 
     // Boolean
     const bool_val = value_mod.HyperValue.fromBool(true);
-    const bool_entry = api_value.takeOwnedOrSynthesize(id, bool_val.raw);
+    const bool_entry = api_value.takeOwnedOrSynthesize(helpers.internalId(id), bool_val.raw);
     try std.testing.expect(bool_entry != null);
     api_value.freeTaken(bool_entry.?);
 
     // Empty value returns null
-    try std.testing.expect(api_value.takeOwnedOrSynthesize(id, 0) == null);
+    try std.testing.expect(api_value.takeOwnedOrSynthesize(helpers.internalId(id), 0) == null);
 }

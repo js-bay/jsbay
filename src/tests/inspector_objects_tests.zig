@@ -11,75 +11,13 @@ const engine = @import("../engine.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const inspector = @import("../inspector/root.zig");
 const helpers = @import("test_helpers.zig");
+const test_wire = @import("inspector_test_wire.zig");
 
-// ---------------------------------------------------------------------------
-// Minimal WebSocket client helpers — mirrored from inspector_tests.zig so this file is self-contained and doesn't introduce cross-file coupling.
-// ---------------------------------------------------------------------------
-
-const TestStream = struct {
-    handle: std.posix.fd_t,
-
-    fn read(s: TestStream, buf: []u8) !usize {
-        return std.posix.read(s.handle, buf);
-    }
-
-    fn writeAll(s: TestStream, bytes: []const u8) !void {
-        var off: usize = 0;
-        while (off < bytes.len) {
-            const n = std.posix.system.write(s.handle, bytes.ptr + off, bytes.len - off);
-            if (n < 0) {
-                if (std.posix.errno(n) == .INTR) continue;
-                return error.WriteFailed;
-            }
-            off += @intCast(n);
-        }
-    }
-
-    fn close(s: TestStream) void {
-        _ = std.posix.system.close(s.handle);
-    }
-};
-
-fn connectLoopback(port: u16) !TestStream {
-    const raw_fd = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    if (raw_fd < 0) return error.SocketFailed;
-    const fd: std.posix.fd_t = @intCast(raw_fd);
-    errdefer _ = std.posix.system.close(fd);
-    var addr: std.posix.sockaddr.in = .{
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = std.mem.nativeToBig(u32, 0x7F000001), // 127.0.0.1
-    };
-    if (std.posix.system.connect(fd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) < 0) return error.ConnectFailed;
-    return .{ .handle = fd };
-}
-
-fn connect(port: u16) !TestStream {
-    const stream = try connectLoopback(port);
-    var tv: std.posix.timeval = .{ .sec = 0, .usec = 50_000 };
-    std.posix.setsockopt(
-        stream.handle,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        std.mem.asBytes(&tv),
-    ) catch {};
-    return stream;
-}
-
-fn readHttpHeaders(alloc: std.mem.Allocator, stream: TestStream) ![]u8 {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(alloc);
-    var buf: [1]u8 = undefined;
-    while (true) {
-        const n = try stream.read(&buf);
-        if (n == 0) return error.EndOfStream;
-        try list.append(alloc, buf[0]);
-        if (list.items.len >= 4) {
-            const tail = list.items[list.items.len - 4 ..];
-            if (std.mem.eql(u8, tail, "\r\n\r\n")) break;
-        }
-    }
-    return list.toOwnedSlice(alloc);
-}
+const TestStream = test_wire.TestStream;
+const connect = test_wire.connect;
+const writeMaskedText = test_wire.writeMaskedText;
+const doWsHandshake = test_wire.doWsHandshake;
+const Frame = test_wire.Frame;
 
 /// Preserve partial progress until the absolute frame deadline; readiness never implies the entire TCP frame is available.
 fn readExactlyUntil(stream: TestStream, buf: []u8, deadline: i64) !void {
@@ -87,8 +25,10 @@ fn readExactlyUntil(stream: TestStream, buf: []u8, deadline: i64) !void {
     while (got < buf.len) {
         const remaining = deadline - io.monotonicMilliseconds();
         if (remaining <= 0) return error.FrameTimeout;
-        var fds = [_]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, @intCast(@min(remaining, std.math.maxInt(i32)))) == 0) return error.FrameTimeout;
+        const polled = try stream.pollReadable(@intCast(@min(remaining, std.math.maxInt(i32))));
+        if (polled.timed_out) return error.FrameTimeout;
+        // Peer close can still leave buffered bytes; attempt the read whenever the socket is readable or closed.
+        if (!polled.ready and !polled.closed) continue;
         const n = stream.read(buf[got..]) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
@@ -97,44 +37,6 @@ fn readExactlyUntil(stream: TestStream, buf: []u8, deadline: i64) !void {
         got += n;
     }
 }
-
-fn writeMaskedText(stream: TestStream, text: []const u8) !void {
-    var header: [14]u8 = undefined;
-    var hlen: usize = 0;
-    header[0] = 0x80 | 0x1;
-    if (text.len <= 125) {
-        header[1] = 0x80 | @as(u8, @intCast(text.len));
-        hlen = 2;
-    } else if (text.len <= 0xFFFF) {
-        header[1] = 0x80 | 126;
-        std.mem.writeInt(u16, header[2..4], @as(u16, @intCast(text.len)), .big);
-        hlen = 4;
-    } else {
-        header[1] = 0x80 | 127;
-        std.mem.writeInt(u64, header[2..10], @as(u64, text.len), .big);
-        hlen = 10;
-    }
-    const mask_key: [4]u8 = .{ 0x12, 0x34, 0x56, 0x78 };
-    @memcpy(header[hlen..][0..4], &mask_key);
-    hlen += 4;
-    try stream.writeAll(header[0..hlen]);
-
-    var masked_buf: [1024]u8 = undefined;
-    var off: usize = 0;
-    while (off < text.len) {
-        const chunk = @min(masked_buf.len, text.len - off);
-        for (0..chunk) |i| {
-            masked_buf[i] = text[off + i] ^ mask_key[(off + i) & 3];
-        }
-        try stream.writeAll(masked_buf[0..chunk]);
-        off += chunk;
-    }
-}
-
-const Frame = struct {
-    opcode: u8,
-    payload: []u8,
-};
 
 fn readFrameTimed(alloc: std.mem.Allocator, stream: TestStream, timeout_ms: u64) !?Frame {
     return readFrameUntil(alloc, stream, timeout_ms, io.monotonicMilliseconds() + @as(i64, @intCast(timeout_ms)));
@@ -166,20 +68,6 @@ fn readFrameUntil(alloc: std.mem.Allocator, stream: TestStream, idle_ms: u64, de
     errdefer alloc.free(payload);
     try readExactlyUntil(stream, payload, deadline);
     return .{ .opcode = opcode, .payload = payload };
-}
-
-fn doWsHandshake(alloc: std.mem.Allocator, stream: TestStream, target_id: []const u8) !void {
-    const req = try std.fmt.allocPrint(
-        alloc,
-        "GET /{s} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        .{target_id},
-    );
-    defer alloc.free(req);
-    try stream.writeAll(req);
-
-    const hdrs = try readHttpHeaders(alloc, stream);
-    defer alloc.free(hdrs);
-    try testing.expect(std.mem.startsWith(u8, hdrs, "HTTP/1.1 101"));
 }
 
 /// Pump JS thread + wait for the next text frame whose payload contains `needle`. Caller owns the returned payload.
@@ -798,16 +686,9 @@ test "inspector: getProperties on primitive string objectId is rejected" {
     try testing.expectEqual(@as(usize, 1), countOf(reply.payload, "\"id\":1"));
 }
 
-extern "c" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, pair: *[2]std.posix.fd_t) c_int;
-
 fn frameTestPair() ![2]TestStream {
-    var fds: [2]std.posix.fd_t = undefined;
-    if (socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketFailed;
-    const pair = [2]TestStream{ .{ .handle = fds[0] }, .{ .handle = fds[1] } };
-    errdefer for (pair) |stream| stream.close();
-    var timeout = std.posix.timeval{ .sec = 0, .usec = 50_000 };
-    try std.posix.setsockopt(pair[0].handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-    return pair;
+    const pair = try test_wire.openSocketPair(true);
+    return .{ pair.client, pair.server };
 }
 
 test "inspector frame helper: delayed payload remains one complete frame" {

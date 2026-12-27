@@ -31,9 +31,8 @@ const Probe = struct {
 };
 
 test "c_api: retain upgrades a callback-borrowed arg; release on borrowed fails" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     var probe = Probe{};
     var function: u64 = 0;

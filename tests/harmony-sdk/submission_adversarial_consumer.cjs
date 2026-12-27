@@ -24,10 +24,11 @@ function attachLoop(engine) {
   return { stop: () => { if (timer !== undefined) clearTimeout(timer) }, generation: () => loopGeneration }
 }
 
-function generation(id) {
+function handleOf(engine) {
+  const id = native.engineId(engine)
   const snapshot = native.snapshotEngine(id)
-  assert(snapshot && typeof snapshot.generation === 'bigint', 'missing core generation')
-  return snapshot.generation
+  assert(snapshot && snapshot.engine === id, 'missing engine snapshot')
+  return id
 }
 
 function number(engine, source) {
@@ -45,7 +46,7 @@ function fence(engine, seal, callback) {
 
 async function fifoReentrant() {
   const id = 28101
-  const engine = native.create(id)
+  const engine = native.create()
   const loop = attachLoop(engine)
   const events = []
   let binding
@@ -85,7 +86,7 @@ async function fifoReentrant() {
 }
 
 async function pendingClose() {
-  const engine = native.create(28102)
+  const engine = native.create()
   const loop = attachLoop(engine)
   const outcomes = []
   try {
@@ -104,7 +105,7 @@ async function pendingClose() {
 }
 
 async function throwingCallback() {
-  const engine = native.create(28103)
+  const engine = native.create()
   const loop = attachLoop(engine)
   const outcomes = []
   try {
@@ -127,11 +128,11 @@ async function throwingCallback() {
 
 async function sealAdmission() {
   const id = 28104
-  const engine = native.create(id)
+  const engine = native.create()
   const loop = attachLoop(engine)
   try {
-    const coreGeneration = generation(id)
-    assert.equal(native.beginShutdown(id, coreGeneration, 1000n), true)
+    const handle = handleOf(engine)
+    assert.equal(native.beginShutdown(handle, 1000n), true)
     const drained = new Promise((resolve, reject) => {
       submit(engine, 'globalThis.__terminal = 41', 'terminal.js', outcome => {
         if (outcome.status !== Status.completed) reject(new Error(`terminal status ${outcome.status}`))
@@ -141,23 +142,22 @@ async function sealAdmission() {
     assert.equal(native.postScript(engine, 'globalThis.__late = 1', 'late.js', () => {}), false, 'sealed queue accepted ordinary work')
     assert.throws(() => number(engine, '6 * 7'), 'sealed engine accepted direct evaluation')
     await drained
-    const status = native.shutdownStatus(id, coreGeneration)
+    const status = native.shutdownStatus(handle)
     assert(status && status.phase === 3, `expected drained phase, got ${status && status.phase}`)
   } finally { loop.stop(); native.close(engine) }
 }
 
 async function staleGeneration() {
-  const id = 28105
-  const old = native.create(id)
-  const oldGeneration = generation(id)
+  const old = native.create()
+  const oldHandle = handleOf(old)
   native.close(old)
-  const replacement = native.create(id)
+  const replacement = native.create()
   const loop = attachLoop(replacement)
   try {
-    assert.notEqual(generation(id), oldGeneration, 'id reuse did not change core generation')
-    assert.equal(native.beginShutdown(id, oldGeneration, 1000n), false, 'old generation began replacement shutdown')
-    assert.equal(native.shutdownStatus(id, oldGeneration), null, 'old generation observed replacement status')
-    assert.equal(native.cancelEngine(id, oldGeneration), false, 'old generation cancelled replacement')
+    assert.notEqual(handleOf(replacement), oldHandle, 'replacement did not allocate a distinct handle')
+    assert.equal(native.beginShutdown(oldHandle, 1000n), false, 'old handle began replacement shutdown')
+    assert.equal(native.shutdownStatus(oldHandle), null, 'old handle observed replacement status')
+    assert.equal(native.cancelEngine(oldHandle), false, 'old handle cancelled replacement')
     await new Promise((resolve, reject) => {
       submit(replacement, 'globalThis.__replacement = 42', 'replacement.js', outcome => {
         if (outcome.status !== Status.completed) reject(new Error(`replacement status ${outcome.status}`))
@@ -173,7 +173,7 @@ async function ownerWorker() {
     const state = new Int32Array(workerData.signal)
     parentPort.postMessage({ type: 'ready' })
     if (Atomics.wait(state, 0, 0, 2000) === 'timed-out') throw new Error('submission did not start')
-    const accepted = native.cancelEngine(workerData.id, BigInt(workerData.generation))
+    const accepted = native.cancelEngine(BigInt(workerData.handle))
     Atomics.store(state, 1, accepted ? 1 : -1)
     Atomics.notify(state, 1)
     return
@@ -182,16 +182,16 @@ async function ownerWorker() {
     const state = new Int32Array(workerData.signal)
     parentPort.postMessage({ type: 'ready' })
     if (Atomics.wait(state, 0, 0, 2000) !== 'ok') throw new Error('sync wait did not start')
-    const accepted = native.beginShutdown(workerData.id, BigInt(workerData.generation), 40n)
+    const accepted = native.beginShutdown(BigInt(workerData.handle), 40n)
     parentPort.postMessage({ type: 'begun', accepted })
     return
   }
   const { id } = workerData
-  const engine = native.create(id)
+  const engine = native.create()
   const loop = attachLoop(engine)
   const startupTimeout = setTimeout(() => { throw new Error('owner submission did not settle') }, 2200)
   try {
-    const coreGeneration = generation(id)
+    const coreGeneration = handleOf(engine)
     await new Promise((resolve, reject) => {
       submit(engine, 'globalThis.__ownerValue = 1', 'owner-start.js', outcome => {
         if (outcome.status !== Status.completed) reject(new Error(`owner start ${outcome.status}`))
@@ -244,7 +244,7 @@ function waitMessage(worker, type) {
 }
 
 async function multiOwner() {
-  const seed = native.create(28106)
+  const seed = native.create()
   native.close(seed)
   const first = new Worker(__filename, { workerData: { role: 'owner', id: 28107 }, env: process.env })
   const second = new Worker(__filename, { workerData: { role: 'owner', id: 28108 }, env: process.env })
@@ -266,12 +266,12 @@ async function multiOwner() {
 
 async function tightenExistingSyncWait() {
   const id = 28109
-  const engine = native.create(id)
+  const engine = native.create()
   const loop = attachLoop(engine)
   const signal = new Int32Array(new SharedArrayBuffer(4))
-  const coreGeneration = generation(id)
+  const handle = handleOf(engine)
   const worker = new Worker(__filename, {
-    workerData: { role: 'deadline', id, generation: coreGeneration.toString(), signal: signal.buffer },
+    workerData: { role: 'deadline', handle: handle.toString(), signal: signal.buffer },
     env: process.env
   })
   let binding
@@ -299,11 +299,11 @@ async function tightenExistingSyncWait() {
 
 async function inflightCancellation() {
   const id = 28111
-  const engine = native.create(id)
+  const engine = native.create()
   const loop = attachLoop(engine)
   const signal = new SharedArrayBuffer(8)
   const state = new Int32Array(signal)
-  const worker = new Worker(__filename, { workerData: { role: 'cancel', id, generation: generation(id).toString(), signal } })
+  const worker = new Worker(__filename, { workerData: { role: 'cancel', handle: handleOf(engine).toString(), signal } })
   let binding
   try {
     await waitMessage(worker, 'ready')
@@ -328,17 +328,17 @@ async function inflightCancellation() {
 
 async function shutdownDeadlineOutcome() {
   const id = 28112
-  const engine = native.create(id)
+  const engine = native.create()
   const loop = attachLoop(engine)
   try {
-    assert.equal(native.beginShutdown(id, generation(id), 40n), true)
+    assert.equal(native.beginShutdown(handleOf(engine), 40n), true)
     const outcome = await new Promise(resolve => submit(engine, 'for (;;) {}', 'shutdown-deadline.js', resolve))
     assert.equal(outcome.status, Status.cancelled, 'shutdown deadline must cancel in-flight submission')
   } finally { loop.stop(); native.close(engine) }
 }
 
 async function recoverableExceptions() {
-  const engine = native.create(28113)
+  const engine = native.create()
   const loop = attachLoop(engine)
   try {
     const thrown = await new Promise(resolve => submit(engine, 'throw Error("expected")', 'ordinary-throw.js', resolve))

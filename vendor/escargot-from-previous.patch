@@ -1,0 +1,216 @@
+--- a/src/runtime/ThreadLocal.cpp	2026-12-27 03:27:28.473173725 +0800
++++ b/src/runtime/ThreadLocal.cpp	2026-12-27 03:27:28.473173725 +0800
+@@ -305,51 +305,55 @@
+ static size_t s_activeEphemeronBufferIndex = 0;
+ static std::atomic<const EphemeronRegistry*> s_publishedEphemerons{nullptr};
+ 
++void GCEventListenerSet::publishEventListenersLocked(EventSlot slot, EventListenerVector listeners)
++{
++    auto next = std::make_shared<EventListenerSnapshot>();
++    next->listeners = std::move(listeners);
++    if (m_eventDispatchDepth[slot] > 0) {
++        next->previous = m_eventSnapshots[slot];
++    }
++    m_publishedEvents[slot].store(&next->listeners, std::memory_order_release);
++    m_eventSnapshots[slot] = std::move(next);
++}
++
+ bool GCEventListenerSet::addEventListener(EventSlot slot, OnEventListener listener, void* data)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
+-    const size_t current = m_activeEventBuffer[slot];
+-    const size_t next = 1 - current;
+-    const auto& src = m_eventBuffers[slot][current];
+-    if (std::find(src.begin(), src.end(), std::make_pair(listener, data)) != src.end()) {
+-        return false;
+-    }
+-    auto& dst = m_eventBuffers[slot][next];
+-    dst.clear();
+-    if (dst.capacity() < src.size() + 1) {
+-        dst.reserve((src.size() + 1) * 2);
++    const EventListenerVector* src = m_eventSnapshots[slot] ? &m_eventSnapshots[slot]->listeners : nullptr;
++    if (src) {
++        for (const auto& entry : *src) {
++            if (entry.first == listener && entry.second == data) {
++                return false;
++            }
++        }
+     }
+-    for (const auto& entry : src) {
+-        dst.push_back(entry);
++    EventListenerVector next;
++    if (src) {
++        next.reserve(src->size() + 1);
++        for (const auto& entry : *src) {
++            if (entry.first) {
++                next.push_back(entry);
++            }
++        }
+     }
+-    dst.push_back(std::make_pair(listener, data));
+-    m_publishedEvents[slot].store(&dst, std::memory_order_release);
+-    m_activeEventBuffer[slot] = next;
++    next.push_back(std::make_pair(listener, data));
++    publishEventListenersLocked(slot, std::move(next));
+     return true;
+ }
+ 
+ bool GCEventListenerSet::removeEventListener(EventSlot slot, OnEventListener listener, void* data)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_eventMutex);
+-    const size_t current = m_activeEventBuffer[slot];
+-    const size_t next = 1 - current;
+-    const auto& src = m_eventBuffers[slot][current];
+-    auto& dst = m_eventBuffers[slot][next];
+-    dst.clear();
+     bool found = false;
+-    for (const auto& entry : src) {
+-        if (!found && entry.first == listener && entry.second == data) {
+-            found = true;
+-            continue;
++    for (EventListenerSnapshot* snapshot = m_eventSnapshots[slot].get(); snapshot; snapshot = snapshot->previous.get()) {
++        for (auto& entry : snapshot->listeners) {
++            if (entry.first == listener && entry.second == data) {
++                entry.first = nullptr;
++                found = true;
++            }
+         }
+-        dst.push_back(entry);
+-    }
+-    if (found) {
+-        m_publishedEvents[slot].store(&dst, std::memory_order_release);
+-        m_activeEventBuffer[slot] = next;
+-        return true;
+     }
+-    return false;
++    return found;
+ }
+ 
+ void GCEventListenerSet::addAsyncWaiterVMInstance(VMInstance* instance)
+@@ -497,41 +501,61 @@
+     switch (evtType) {
+     case GC_EVENT_MARK_START: {
+         // World is stopped: read published snapshot lock-free.
+-        const auto* listeners = list.publishedEventListeners(GCEventListenerSet::SlotMarkStart);
++        const auto listeners = list.snapshotEventListenersLocked(GCEventListenerSet::SlotMarkStart);
++        list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
+         if (listeners) {
+-            for (const auto& entry : *listeners) {
+-                entry.first(entry.second);
++            for (const auto& entry : listeners->listeners) {
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
+             }
+         }
++        list.endEventDispatchLocked(GCEventListenerSet::SlotMarkStart);
+         break;
+     }
+     case GC_EVENT_MARK_END: {
+         // World is stopped: read published snapshot lock-free.
+-        const auto* listeners = list.publishedEventListeners(GCEventListenerSet::SlotMarkEnd);
++        const auto listeners = list.snapshotEventListenersLocked(GCEventListenerSet::SlotMarkEnd);
++        list.beginEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
+         if (listeners) {
+-            for (const auto& entry : *listeners) {
+-                entry.first(entry.second);
++            for (const auto& entry : listeners->listeners) {
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
+             }
+         }
++        list.endEventDispatchLocked(GCEventListenerSet::SlotMarkEnd);
+         break;
+     }
+     case GC_EVENT_RECLAIM_START: {
+         // World is running (GC lock held): serialize against cross-thread ~VMInstance().
+         std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
+-        const auto listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
+-        for (const auto& entry : listeners) {
+-            entry.first(entry.second);
++        const auto listeners = list.snapshotEventListenersLocked(GCEventListenerSet::SlotReclaimStart);
++        list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
++        if (listeners) {
++            for (const auto& entry : listeners->listeners) {
++                if (entry.first) {
++                    entry.first(entry.second);
++                }
++            }
+         }
++        list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimStart);
+         break;
+     }
+     case GC_EVENT_RECLAIM_END: {
+         // World is running (GC lock held): serialize against cross-thread ~VMInstance().
+         {
+             std::lock_guard<std::recursive_mutex> lock(list.eventMutex());
+-            const auto listeners = list.activeEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
+-            for (const auto& entry : listeners) {
+-                entry.first(entry.second);
++            const auto listeners = list.snapshotEventListenersLocked(GCEventListenerSet::SlotReclaimEnd);
++            list.beginEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);
++            if (listeners) {
++                for (const auto& entry : listeners->listeners) {
++                    if (entry.first) {
++                        entry.first(entry.second);
++                    }
++                }
+             }
++            list.endEventDispatchLocked(GCEventListenerSet::SlotReclaimEnd);
+         }
+         ThreadLocal::gcEpoch() = GC_get_gc_no();
+         s_isFullGC.store(false, std::memory_order_release);
+--- a/src/runtime/ThreadLocal.h	2026-12-27 03:27:28.473173725 +0800
++++ b/src/runtime/ThreadLocal.h	2026-12-27 03:27:28.473173725 +0800
+@@ -61,7 +61,7 @@
+     {
+ #if defined(GC_THREADS)
+         for (size_t i = 0; i < 4; i++) {
+-            m_activeEventBuffer[i] = 0;
++            m_eventDispatchDepth[i] = 0;
+             m_publishedEvents[i].store(nullptr, std::memory_order_relaxed);
+         }
+ #endif
+@@ -98,10 +98,28 @@
+     {
+         return m_eventMutex;
+     }
+-    const EventListenerVector& activeEventListenersLocked(EventSlot slot) const
++    struct EventListenerSnapshot {
++        EventListenerVector listeners;
++        std::shared_ptr<EventListenerSnapshot> previous;
++    };
++    std::shared_ptr<EventListenerSnapshot> snapshotEventListenersLocked(EventSlot slot) const
++    {
++        return m_eventSnapshots[slot];
++    }
++    void beginEventDispatchLocked(EventSlot slot)
+     {
+-        return m_eventBuffers[slot][m_activeEventBuffer[slot]];
++        ++m_eventDispatchDepth[slot];
++    }
++    void endEventDispatchLocked(EventSlot slot)
++    {
++        if (m_eventDispatchDepth[slot] > 0) {
++            --m_eventDispatchDepth[slot];
++        }
++        if (m_eventDispatchDepth[slot] == 0 && m_eventSnapshots[slot]) {
++            m_eventSnapshots[slot]->previous.reset();
++        }
+     }
++    void publishEventListenersLocked(EventSlot slot, EventListenerVector listeners);
+     void addAsyncWaiterVMInstance(VMInstance* instance);
+     void removeAsyncWaiterVMInstance(VMInstance* instance);
+     void cancelAllAsyncWaiters();
+@@ -161,8 +179,8 @@
+     bool m_isFullGC;
+ #if defined(GC_THREADS)
+     std::recursive_mutex m_eventMutex;
+-    EventListenerVector m_eventBuffers[4][2];
+-    size_t m_activeEventBuffer[4];
++    std::shared_ptr<EventListenerSnapshot> m_eventSnapshots[4];
++    size_t m_eventDispatchDepth[4] = {};
+     std::atomic<const EventListenerVector*> m_publishedEvents[4];
+     std::mutex m_asyncWaitersMutex;
+     std::vector<VMInstance*> m_asyncWaiterVMInstances;

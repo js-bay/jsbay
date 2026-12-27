@@ -4,7 +4,7 @@ const instance_map = @import("instance_map.zig");
 const runtime_control = @import("runtime_control.zig");
 
 pub fn hermesTriggerTimeout(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
     const rt = lease.inst.monoRuntime() orelse return;
@@ -12,7 +12,7 @@ pub fn hermesTriggerTimeout(instance_id: i32) void {
 }
 
 pub fn hermesTriggerTeardownTimeout(instance_id: i32, generation: u64) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     const lease = instance_map.beginTeardownSignals(instance_id, generation) orelse return;
     defer lease.end();
     const rt = lease.inst.monoRuntime() orelse return;
@@ -20,7 +20,7 @@ pub fn hermesTriggerTeardownTimeout(instance_id: i32, generation: u64) void {
 }
 
 pub fn hermesWatchTimeLimit(instance_id: i32, millis: u64) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
     const rt = lease.inst.monoRuntime() orelse return;
@@ -34,7 +34,7 @@ pub fn hermesWatchTimeLimit(instance_id: i32, millis: u64) void {
 }
 
 pub fn hermesDrainAsyncTimeout(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     const lease = instance_map.beginControlPlane(instance_id) orelse return;
     defer lease.end();
     const rt = lease.inst.monoRuntime() orelse return;
@@ -42,14 +42,14 @@ pub fn hermesDrainAsyncTimeout(instance_id: i32) void {
 }
 
 pub fn softRearmHermesStopAfterHost(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
-    const et = @import("engine_thread.zig");
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
+    const et = @import("owner_admission.zig");
     rearmOneHermesStop(instance_id);
     et.forEachEvalActiveOnCurrentThread(rearmOneHermesStop);
 }
 
 fn rearmOneHermesStop(instance_id: i32) void {
-    if (comptime !backend.isHermesBackend(backend.active_backend)) return;
+    if (comptime !backend.active_traits.supports_hermes_watchdog) return;
     if (!runtime_control.isStopRequested(instance_id)) return;
     const lease = instance_map.beginControlPlane(instance_id) orelse blk: {
         const generation = instance_map.registeredGeneration(instance_id) orelse return;

@@ -142,7 +142,7 @@ function checkObjectOperations(engine) {
 
 const { mkdtempSync, rmSync } = require('node:fs')
 const cacheDirectory = mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'jsbay-byte-cache-'))
-const engine = native.create(1001)
+const engine = native.create()
 let escaped
 let borrowed
 try {
@@ -312,7 +312,7 @@ try {
   if (syncWorker) syncWorker.unref()
 
   /* The Worker deliberately omits Engine.close(). Its idle loop must release the platform keepalive so environment cleanup can detach before disposing callback data. */
-  const cleanupWorker = new Worker(`const { workerData } = require('worker_threads'); const native = require(workerData.addon); const engine = native.create(1006); native.attachLoop(engine, (delay, generation) => setTimeout(() => native.runLoopTask(engine, generation), delay));`, { eval: true, workerData: { addon: process.env.JSBAY_HARMONY_NODE } })
+  const cleanupWorker = new Worker(`const { workerData } = require('worker_threads'); const native = require(workerData.addon); const engine = native.create(); native.attachLoop(engine, (delay, generation) => setTimeout(() => native.runLoopTask(engine, generation), delay));`, { eval: true, workerData: { addon: process.env.JSBAY_HARMONY_NODE } })
   cleanupWorker.on('exit', (code) => {
     if (code !== 0) process.nextTick(() => { throw new Error(`wake cleanup Worker exit ${code}`) })
   })
@@ -385,7 +385,7 @@ try {
 
   checkObjectOperations(engine)
 
-  const other = native.create(1002)
+  const other = native.create()
   try {
     const foreign = native.newNumber(engine, 1)
     const target = native.newObject(other)
@@ -399,7 +399,7 @@ try {
     } finally { release(foreign); release(target) }
   } finally { native.close(other) }
 
-  const closingEngine = native.create(1003)
+  const closingEngine = native.create()
   let closeRequest = 0n
   const closeSync = native.bindSync(closingEngine, 'syncClose', 100n, (requestId) => {
     closeRequest = requestId
@@ -413,7 +413,7 @@ try {
     try { native.close(closingEngine) } catch (_) {}
   }
 
-  const loopEngine = native.create(1004)
+  const loopEngine = native.create()
   let timerCalls = 0
   let autoTimer
   native.attachLoop(loopEngine, (delay, generation) => {
@@ -445,7 +445,7 @@ try {
     console.log('harmony automatic loop consumer: PASS')
   })
 
-  const blockingEngine = native.create(1005)
+  const blockingEngine = native.create()
   let blockingCalls = 0
   const stopBinding = native.bind(blockingEngine, 'stopLoop', () => {
     blockingCalls += 1
@@ -458,7 +458,7 @@ try {
   expect(blockingCalls === 1, 'blocking loop automatically executes its timer')
   native.close(blockingEngine)
 
-  const turnEngine = native.create(1007)
+  const turnEngine = native.create()
   const kX = native.createKey(turnEngine, 'x')
   const kY = native.createKey(turnEngine, 'y')
   const kOk = native.createKey(turnEngine, 'ok')
@@ -506,7 +506,7 @@ try {
     expect(g2 !== g1, 'rewind past cached global slot invalidates active_global_slot')
     expect(scope.toNumber(scope.callKey(g2, kAddTouch, scope.evaluate('({ x: 3, y: 4, ok: false })'))) === 7, 'global slot after rewind works')
   })
-  const foreignKeyEngine = native.create(1008)
+  const foreignKeyEngine = native.create()
   try {
     const foreignKey = native.createKey(foreignKeyEngine, 'x')
     native.withTurn(turnEngine, scope => {
@@ -591,7 +591,7 @@ try {
     })
     scope.rewind(outerMark)
   })
-  const foreignMarkEngine = native.create(1009)
+  const foreignMarkEngine = native.create()
   try {
     native.withTurn(turnEngine, outerScope => {
       const mOther = outerScope.mark()
@@ -605,6 +605,16 @@ try {
   native.releaseKey(turnEngine, kXRecord)
   native.close(turnEngine)
   expectStatus(() => escapedScope.global(), Status.INSTANCE_NOT_FOUND, 'escaped TurnScope after close reports InstanceNotFound')
+
+  const syncEngine = native.createSynchronous()
+  try {
+    const syncId = native.engineId(syncEngine)
+    const snap = native.snapshotEngine(syncId)
+    expect(snap !== null && snap.loopMode === 0, 'synchronous engine starts with idle loopMode')
+    evaluated(syncEngine, '40 + 2', 'sync.js', value => expect(native.toNumber(value) === 42, 'synchronous evaluate'))
+  } finally {
+    native.close(syncEngine)
+  }
 
   const stale = native.newNumber(engine, 9)
   native.close(engine)

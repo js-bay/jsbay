@@ -1,0 +1,25 @@
+diff --git a/src/util/Util.h b/src/util/Util.h
+index 12df2bb8..3450c783 100644
+--- a/src/util/Util.h
++++ b/src/util/Util.h
+@@ -50,7 +50,19 @@ inline void clearStack()
+ #error
+ #endif
+ 
+-#if defined(COMPILER_GCC) || defined(COMPILER_CLANG)
++#if defined(__MINGW32__) && (defined(__x86_64__) || defined(_M_X64))
++// Reading the frame pointer with __builtin_frame_address(0) forces MinGW x64
++// GCC to emit .seh_setframe before callee-saved pushes and fixed stack
++// allocation. In functions that also call alloca(), Windows RtlVirtualUnwind
++// then restores callee-saved registers from the alloca buffer before resetting
++// RSP from RBP. Reading RSP directly preserves valid SEH unwind order.
++inline void* currentStackPointer()
++{
++    void* sp;
++    __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
++    return sp;
++}
++#elif defined(COMPILER_GCC) || defined(COMPILER_CLANG)
+ inline void* currentStackPointer()
+ {
+     return __builtin_frame_address(0);

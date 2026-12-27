@@ -36,21 +36,20 @@ pub const RefBookkeeping = struct {
     admission_closed: bool = false,
 };
 
-pub const EngineHandles = union(enum) {
-    /// Pack primary — typed ActiveEngine handles used by the monomorphic shared layers.
-    mono: struct {
-        runtime: ActiveEngine.Runtime,
-        ctx: ActiveEngine.Context,
-    },
-    /// Non-primary packed backend — erased pointers; lifecycle via `backend_dispatch`.
-    packed_alt: struct {
-        tag: backend.BackendType,
-        runtime_addr: usize,
-        ctx_addr: usize,
-    },
+pub const EngineHandles = struct {
+    runtime: ActiveEngine.Runtime,
+    ctx: ActiveEngine.Context,
 };
 
 pub const GcSubmissionState = @import("gc_submission_state.zig").GcSubmissionState;
+
+pub const Lifecycle = enum { initializing, live, closing, draining, releasing };
+
+const IdleSlot = struct {
+    pending: bool = false,
+    cooldown_until_ms: u64 = 0,
+    collections: u64 = 0,
+};
 
 pub const EngineInstance = struct {
     /// Called after registry removal and all admitted users have drained.
@@ -63,29 +62,20 @@ pub const EngineInstance = struct {
         self.ref_bookkeeping.mutex.deinit();
     }
 
-    pub fn backendTag(self: *const EngineInstance) backend.BackendType {
-        return switch (self.engine_handles) {
-            .mono => backend.active_backend,
-            .packed_alt => |a| a.tag,
-        };
+    pub fn backendTag(_: *const EngineInstance) backend.BackendType {
+        return backend.active_backend;
     }
 
-    pub fn isPrimaryBackend(self: *const EngineInstance) bool {
-        return self.engine_handles == .mono;
+    pub fn handle(self: *const EngineInstance) u64 {
+        return @import("../abi/engine_handle_codec.zig").encode(self.instance_id, self.generation);
     }
 
     pub fn monoCtx(self: *const EngineInstance) ?ActiveEngine.Context {
-        return switch (self.engine_handles) {
-            .mono => |m| m.ctx,
-            .packed_alt => null,
-        };
+        return self.engine_handles.ctx;
     }
 
     pub fn monoRuntime(self: *const EngineInstance) ?ActiveEngine.Runtime {
-        return switch (self.engine_handles) {
-            .mono => |m| m.runtime,
-            .packed_alt => null,
-        };
+        return self.engine_handles.runtime;
     }
 
     pub fn isTeardownPendingAtomic(self: *const EngineInstance) bool {
@@ -101,7 +91,6 @@ pub const EngineInstance = struct {
     generation: u64 = 0,
     op_flags: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     execution_policy: @import("../types.zig").ExecutionPolicy = .interruptible,
-    synchronous_mode: bool = false,
     resources: *@import("resource_limits.zig").Budget,
     execution_cpu: ?*@import("execution_cpu.zig").Ledger = null,
     engine_handles: EngineHandles,
@@ -111,23 +100,27 @@ pub const EngineInstance = struct {
     task_mutex: sync.Mutex = .{},
     task_admission_closed: bool = false,
     native_task_queue: @import("dispatch.zig").NativeTaskQueue = .{},
-    /// Blocks new work before destruction can detach engine-thread state.
+    /// The registry mutex serializes lifecycle transitions and the first C destroy request.
+    lifecycle: Lifecycle = .initializing,
+    c_destroy_started: bool = false,
+    /// Mirror admission closure for fast paths that cannot take the registry mutex.
     teardown_pending: bool = false,
     control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
     value_shard: ?*anyopaque = null,
     property_keys: ?*anyopaque = null,
-    teardown_generation: u64 = 0,
-    teardown_owner_claimed: bool = false,
-    teardown_claimed: bool = false,
     dispatch_mutex: sync.Mutex = .{},
     dispatch_wake: sync.Condition = .init,
     active_dispatch_tasks: usize = 0,
     /// In-flight cross-thread control-plane ops (suspend/resume/stop/is_suspended). Destroy waits before freeing the Driver.
     active_control_ops: usize = 0,
+    /// Protected by dispatch_mutex. Each new instance starts with an empty slot.
+    idle_gc: IdleSlot = .{},
     /// Coalesces concurrent cross-thread post_gc requests before the scheduled run executes.
     gc_state: std.atomic.Value(GcSubmissionState) = std.atomic.Value(GcSubmissionState).init(.idle),
     // Extension points for host apps
     log_handler: ?types.LogHandler = null,
+    error_observer: ?*const anyopaque = null,
+    error_observer_userdata: ?*anyopaque = null,
     log_user_data: ?*anyopaque = null,
     event_handler: ?types.EngineEventHandler = null,
     event_user_data: ?*anyopaque = null,
@@ -139,6 +132,7 @@ const TaskQueue = @import("task_queue.zig").TaskQueue;
 
 const InstanceMap = std.AutoHashMap(i32, *EngineInstance);
 
+// Process-global registry uses a fixed lifetime allocator to avoid mismatched alloc/free across instances with different allocators.
 pub var instances: InstanceMap = InstanceMap.init(std.heap.c_allocator);
 pub var mutex: sync.Mutex = .{};
 var next_generation: u64 = 1;
@@ -149,28 +143,27 @@ pub const waitForRefOps = ref_admission.waitForRefOps;
 pub const setRefHooksForTesting = ref_admission.setRefHooksForTesting;
 pub const noteRefBookkeepingDrainedForTesting = ref_admission.noteRefBookkeepingDrainedForTesting;
 
-pub fn insert(instance: *EngineInstance) bool {
+pub fn insert(instance: *EngineInstance) InsertError!void {
     return insertWith(instance, struct {
-        fn call(_: @This(), _: *EngineInstance) bool {
-            return true;
-        }
+        pub fn call(_: @This(), _: *EngineInstance) InsertError!void {}
     }{});
 }
 
-/// Publish an instance and finish its non-reentrant initialization while readers and teardown are excluded by the registry mutex. The callback must not look up instances or run JS callbacks.
-pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) bool {
+pub const InsertError = error{ InstanceAlreadyExists, GenerationExhausted, OutOfMemory, InsertRejected };
+
+/// Reserve capacity before initialization so publication cannot fail after the callback succeeds. The callback runs under the registry mutex and must not look up instances or invoke JS.
+pub fn insertWith(instance: *EngineInstance, initializer: anytype) InsertError!void {
     mutex.lock();
     defer mutex.unlock();
-    if (instances.contains(instance.instance_id)) return false;
-    if (next_generation == 0) return false;
+    if (instances.contains(instance.instance_id)) return error.InstanceAlreadyExists;
+    if (next_generation == 0) next_generation = 1;
+    if (next_generation > std.math.maxInt(u32)) return error.GenerationExhausted;
+    instances.ensureUnusedCapacity(1) catch return error.OutOfMemory;
     instance.generation = next_generation;
-    next_generation +%= 1;
-    instances.put(instance.instance_id, instance) catch return false;
-    if (!on_inserted.call(instance)) {
-        _ = instances.fetchRemove(instance.instance_id);
-        return false;
-    }
-    return true;
+    next_generation += 1;
+    try initializer.call(instance);
+    instance.lifecycle = .live;
+    instances.putAssumeCapacityNoClobber(instance.instance_id, instance);
 }
 
 /// Read the current generation while the registry still admits work. This is intentionally one operation so callers cannot accidentally capture a token from an instance that teardown has already closed.
@@ -178,7 +171,7 @@ pub fn captureGeneration(instance_id: i32) ?u64 {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.task_admission_closed or inst.teardown_pending) return null;
+    if (inst.task_admission_closed or inst.lifecycle != .live) return null;
     return inst.generation;
 }
 
@@ -190,23 +183,12 @@ pub fn generationOf(instance_id: i32) ?u64 {
     return inst.generation;
 }
 
-/// Read the packed backend tag (or null for mono primary) under the registry lock.
-pub fn backendTagOf(instance_id: i32) ?backend.BackendType {
-    mutex.lock();
-    defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return null;
-    return switch (inst.engine_handles) {
-        .mono => null,
-        .packed_alt => |a| a.tag,
-    };
-}
-
 /// Read the generation while synchronous evaluation is admitted.
 pub fn captureEvalGeneration(instance_id: i32) ?u64 {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.teardown_pending) return null;
+    if (inst.lifecycle != .live) return null;
     return inst.generation;
 }
 
@@ -221,8 +203,6 @@ pub fn markTeardownPendingForGeneration(instance_id: i32, generation: u64) bool 
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return false;
     if (inst.generation != generation) return false;
-    if (inst.teardown_generation != 0 and inst.teardown_generation != generation) return false;
-    inst.teardown_generation = generation;
     closeInstanceAdmission(inst);
     return true;
 }
@@ -235,11 +215,9 @@ pub fn claimTeardownForGeneration(instance_id: i32, generation: u64) TeardownCla
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return .stale;
     if (inst.generation != generation) return .stale;
-    if (inst.teardown_generation != 0 and inst.teardown_generation != generation) return .stale;
-    inst.teardown_generation = generation;
     closeInstanceAdmission(inst);
-    if (inst.teardown_owner_claimed) return .already_claimed;
-    inst.teardown_owner_claimed = true;
+    if (inst.lifecycle != .closing) return .already_claimed;
+    inst.lifecycle = .draining;
     return .claimed;
 }
 
@@ -270,25 +248,15 @@ pub fn isDestroyed(instance_id: i32, generation: u64) bool {
 }
 
 pub const InstancePtrs = struct {
-    /// Valid ActiveEngine context only when `backend_tag == active_backend` (mono handle).
     ctx: ActiveEngine.Context,
     loop: *event_loop.Driver,
-    backend_tag: backend.BackendType = backend.active_backend,
 };
 
 pub fn getPtrs(instance_id: i32) ?InstancePtrs {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    return switch (inst.engine_handles) {
-        .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
-        // Existence must succeed for packed-alt; ctx is a typed placeholder and must not be used with ActiveEngine.* — use backend_dispatch instead.
-        .packed_alt => |a| .{
-            .ctx = @ptrFromInt(0),
-            .loop = inst.loop,
-            .backend_tag = a.tag,
-        },
-    };
+    return .{ .ctx = inst.engine_handles.ctx, .loop = inst.loop };
 }
 
 /// Short-lived lease for cross-thread control-plane entry points that touch `loop` outside the registry lock.
@@ -307,20 +275,13 @@ pub fn beginControlPlane(instance_id: i32) ?ControlLease {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.teardown_pending) return null;
+    if (inst.lifecycle != .live) return null;
     inst.dispatch_mutex.lock();
     inst.active_control_ops += 1;
     inst.dispatch_mutex.unlock();
     return .{
         .inst = inst,
-        .ptrs = switch (inst.engine_handles) {
-            .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
-            .packed_alt => |a| .{
-                .ctx = @ptrFromInt(0),
-                .loop = inst.loop,
-                .backend_tag = a.tag,
-            },
-        },
+        .ptrs = .{ .ctx = inst.engine_handles.ctx, .loop = inst.loop },
     };
 }
 
@@ -329,16 +290,13 @@ pub fn beginTeardownSignals(instance_id: i32, generation: u64) ?ControlLease {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.generation != generation or !inst.teardown_pending or inst.teardown_claimed) return null;
+    if (inst.generation != generation or (inst.lifecycle != .closing and inst.lifecycle != .draining)) return null;
     inst.dispatch_mutex.lock();
     inst.active_control_ops += 1;
     inst.dispatch_mutex.unlock();
     return .{
         .inst = inst,
-        .ptrs = switch (inst.engine_handles) {
-            .mono => |m| .{ .ctx = m.ctx, .loop = inst.loop, .backend_tag = backend.active_backend },
-            .packed_alt => |a| .{ .ctx = @ptrFromInt(0), .loop = inst.loop, .backend_tag = a.tag },
-        },
+        .ptrs = .{ .ctx = inst.engine_handles.ctx, .loop = inst.loop },
     };
 }
 
@@ -385,16 +343,18 @@ pub fn closeAdmissionAndGetGeneration(instance_id: i32) ?u64 {
     return inst.generation;
 }
 
-/// Claim the final runtime teardown for one published instance generation.
-pub fn claimTeardown(instance_id: i32, expected_generation: ?u64) ?*EngineInstance {
+pub const CloseAdmissionResult = enum { closed_now, already_closing, not_found };
+
+pub fn closeAdmissionForGeneration(instance_id: i32, expected_generation: u64) CloseAdmissionResult {
     mutex.lock();
     defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return null;
-    if (expected_generation) |generation| if (inst.generation != generation) return null;
-    if (inst.teardown_owner_claimed or inst.teardown_claimed) return null;
-    inst.teardown_claimed = true;
+    const inst = instances.get(instance_id) orelse return .not_found;
+    if (inst.generation != expected_generation) return .not_found;
+    // A prior admission close can precede the first C destroy, which still owes the host its early signals.
+    if (inst.c_destroy_started) return .already_closing;
+    inst.c_destroy_started = true;
     closeInstanceAdmission(inst);
-    return inst;
+    return .closed_now;
 }
 
 /// Claim runtime release after the generation-scoped teardown owner has stopped admitted work.
@@ -402,13 +362,14 @@ pub fn claimRuntimeTeardownForGeneration(instance_id: i32, generation: u64) ?*En
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.generation != generation or !inst.teardown_pending) return null;
-    if (inst.teardown_generation != generation or !inst.teardown_owner_claimed or inst.teardown_claimed) return null;
-    inst.teardown_claimed = true;
+    if (inst.generation != generation or inst.lifecycle != .draining) return null;
+    inst.lifecycle = .releasing;
     return inst;
 }
 
 fn closeInstanceAdmission(inst: *EngineInstance) void {
+    if (inst.lifecycle != .live) return;
+    inst.lifecycle = .closing;
     @atomicStore(bool, &inst.teardown_pending, true, .release);
     _ = inst.op_flags.fetchOr(EngineInstance.OP_FLAG_TEARDOWN, .release);
     @import("turn_directory.zig").setClosing(inst.instance_id, inst.generation);
@@ -423,7 +384,7 @@ pub fn isTeardownPending(instance_id: i32) bool {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return true;
-    return inst.teardown_pending;
+    return inst.lifecycle != .live;
 }
 
 /// Access an instance with a short operation. Lock is held only for the call. IMPORTANT: Do NOT call JS execution or anything that may trigger JS callbacks inside — that would deadlock.
@@ -487,7 +448,7 @@ pub fn listIds(out_ids: ?[*]i32, cap: usize) usize {
     var written: usize = 0;
     var it = instances.iterator();
     while (it.next()) |entry| {
-        if (entry.value_ptr.*.teardown_pending) continue;
+        if (entry.value_ptr.*.lifecycle != .live) continue;
         total += 1;
         if (out_ids) |buf| {
             if (written < cap) {
@@ -499,8 +460,26 @@ pub fn listIds(out_ids: ?[*]i32, cap: usize) usize {
     return total;
 }
 
-/// Match a raw JS context pointer against mono or packed-alt instance handles.
-/// Used by scheduler_gate callbacks that may receive a non-primary packed context.
+pub fn listHandles(out_handles: ?[*]u64, cap: usize) usize {
+    mutex.lock();
+    defer mutex.unlock();
+    var total: usize = 0;
+    var written: usize = 0;
+    var it = instances.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.*.lifecycle != .live) continue;
+        total += 1;
+        if (out_handles) |buf| {
+            if (written < cap) {
+                buf[written] = entry.value_ptr.*.handle();
+                written += 1;
+            }
+        }
+    }
+    return total;
+}
+
+/// Find the live instance for a raw JS context address passed to a scheduler callback.
 pub fn findByContextAddr(ctx_addr: usize) ?i32 {
     if (ctx_addr == 0) return null;
     mutex.lock();
@@ -508,12 +487,8 @@ pub fn findByContextAddr(ctx_addr: usize) ?i32 {
     var it = instances.iterator();
     while (it.next()) |entry| {
         const inst = entry.value_ptr.*;
-        if (inst.teardown_pending) continue;
-        const match = switch (inst.engine_handles) {
-            .mono => |m| @intFromPtr(m.ctx) == ctx_addr,
-            .packed_alt => |a| a.ctx_addr == ctx_addr,
-        };
-        if (match) return entry.key_ptr.*;
+        if (inst.lifecycle != .live) continue;
+        if (@intFromPtr(inst.engine_handles.ctx) == ctx_addr) return entry.key_ptr.*;
     }
     return null;
 }
@@ -521,4 +496,21 @@ pub fn findByContextAddr(ctx_addr: usize) ?i32 {
 /// Recover instance_id from a raw context via the backend's opaque data slot.
 pub fn instanceIdFromCtx(ctx: ActiveEngine.Context) i32 {
     return ActiveEngine.instanceIdFromCtx(ctx);
+}
+
+pub fn setErrorObserverSlot(instance_id: i32, observer: ?*const anyopaque, userdata: ?*anyopaque) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    inst.error_observer = observer;
+    inst.error_observer_userdata = userdata;
+    @import("runtime_control_registry.zig").setErrorObserverRegistered(instance_id, observer != null);
+    return true;
+}
+
+pub fn getErrorObserverSlot(instance_id: i32) ?struct { observer: ?*const anyopaque, userdata: ?*anyopaque } {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return .{ .observer = inst.error_observer, .userdata = inst.error_observer_userdata };
 }

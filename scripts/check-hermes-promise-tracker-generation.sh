@@ -20,7 +20,7 @@ git -C "$SRC" show "$PINNED_REVISION:lib/InternalBytecode/01-Promise.js" > "$WOR
 
 patch -d "$WORK" -p1 --forward --batch < "$ROOT/vendor/hermes-promise-generator-hook.patch"
 JSBAY_HERMES_PROMISE_TRACKER_PATCH="$ROOT/vendor/hermes-promise-tracker-source.patch" \
-  sh "$WORK/utils/gen-promise-internal-bc.sh"
+  bash "$WORK/utils/gen-promise-internal-bc.sh"
 cp "$WORK/lib/InternalBytecode/01-Promise.js" "$TMP/generated-01-Promise.js"
 git -C "$SRC" show "$PINNED_REVISION:lib/InternalBytecode/01-Promise.js" > "$WORK/lib/InternalBytecode/01-Promise.js"
 patch -d "$WORK" -p1 --forward --batch < "$ROOT/vendor/hermes-promise-tracker-checkpoint.patch"

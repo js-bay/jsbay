@@ -4,9 +4,76 @@ const testing = std.testing;
 const backend = @import("../backend.zig");
 const helpers = @import("test_helpers.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const c_api = @import("../c_api.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
+const host_value = @import("../abi/host_value.zig");
+
+const HostArguments = struct {
+    expected: []const []const u8 = &.{},
+    calls: usize = 0,
+
+    fn check(_: i32, data: ?*anyopaque, argc: u32, argv: ?[*]const host_value.HostValue, _: *host_value.HostValue) callconv(.c) c_int {
+        const self: *HostArguments = @ptrCast(@alignCast(data.?));
+        self.calls += 1;
+        if (argc != self.expected.len) return 1;
+        const args = argv orelse return 1;
+        for (self.expected, 0..) |expected, i| {
+            const arg = args[i];
+            if (arg.tag != host_value.tag_string or arg.len != expected.len) return 1;
+            if (arg.len == 0) continue;
+            const bytes = arg.ptr orelse return 1;
+            if (!std.mem.eql(u8, expected, bytes[0..arg.len])) return 1;
+        }
+        return 0;
+    }
+};
+
+test "spike host arguments preserve string bytes across the inline limit" {
+    var allocator = testing.FailingAllocator.init(testing.allocator, .{});
+    var host: HostArguments = .{};
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = allocator.allocator() }));
+    defer engine.destroy(id);
+    try testing.expect(engine_thread.hostInstall(id, "checkArgs", HostArguments.check, &host));
+
+    const expected = [_][]const u8{ "a\x00b", "", "c", "d", "e", "f", "g", "h", "i" };
+    host.expected = expected[0..1];
+    try helpers.evalOk(id, "checkArgs('a\\x00b')");
+    host.expected = expected[0..8];
+    try helpers.evalOk(id, "checkArgs('a\\x00b', '', 'c', 'd', 'e', 'f', 'g', 'h')");
+    host.expected = &expected;
+    try helpers.evalOk(id, "checkArgs('a\\x00b', '', 'c', 'd', 'e', 'f', 'g', 'h', 'i')");
+    try testing.expectEqual(@as(usize, 3), host.calls);
+}
+
+test "spike host arguments release partial conversions and skip the callback on OOM" {
+    var allocator = testing.FailingAllocator.init(testing.allocator, .{});
+    var host: HostArguments = .{};
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = allocator.allocator() }));
+    defer engine.destroy(id);
+    try testing.expect(engine_thread.hostInstall(id, "checkArgs", HostArguments.check, &host));
+
+    // Use the backend directly to isolate argument allocations from debugger and exception reporting.
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    const cases = [_]struct { script: []const u8, array_allocations: usize }{
+        .{ .script = "checkArgs('first', 'second')", .array_allocations = 0 },
+        .{ .script = "checkArgs('first', 'second', 3, 4, 5, 6, 7, 8, 9)", .array_allocations = 2 },
+    };
+    for (cases) |case| {
+        const live_bytes = allocator.allocated_bytes - allocator.freed_bytes;
+        allocator.has_induced_failure = false;
+        allocator.fail_index = allocator.alloc_index + case.array_allocations + 1;
+        const result = backend.ActiveEngine.eval(ctx, case.script, "<test>");
+        defer helpers.freeEvalResult(result);
+        allocator.fail_index = std.math.maxInt(usize);
+        try testing.expect(allocator.has_induced_failure);
+        try testing.expectEqual(@as(usize, 0), host.calls);
+        try testing.expectEqual(live_bytes, allocator.allocated_bytes - allocator.freed_bytes);
+        try testing.expect(std.mem.indexOf(u8, result.err orelse return error.ExpectedException, "out of memory") != null);
+    }
+}
 
 test "spike smoke: Global survives unrelated eval" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
@@ -34,33 +101,36 @@ test "spike smoke: create/destroy engine cycle" {
 }
 
 test "spike smoke: foreign destroy joins after creator thread exits" {
-    const id = helpers.nextInstanceId();
     const Create = struct {
-        fn run(instance_id: i32, created: *bool) void {
-            created.* = c_api.jsbay_engine_create(instance_id, null, null);
+        fn run(out_handle: *u64, ok: *bool) void {
+            ok.* = c_api.jsbay_engine_create(null, out_handle) == 0;
         }
     };
+    var handle: u64 = 0;
     var created = false;
-    const creator = try std.Thread.spawn(.{}, Create.run, .{ id, &created });
+    const creator = try std.Thread.spawn(.{}, Create.run, .{ &handle, &created });
     creator.join();
-    try testing.expect(created);
-    c_api.jsbay_engine_destroy(id);
-    try testing.expect(engine.getContext(id) == null);
+    try testing.expect(created and handle != 0);
+    const internal = helpers.internalId(handle);
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_destroy(handle));
+    try testing.expect(engine.getContext(internal) == null);
 }
 
 test "spike smoke: repeated engine lifetimes on one worker" {
-    const id = helpers.nextInstanceId();
     const Cycles = struct {
-        fn run(instance_id: i32, completed: *usize) void {
+        fn run(completed: *usize) void {
             for (0..30) |_| {
-                if (!c_api.jsbay_engine_create(instance_id, null, null)) return;
-                c_api.jsbay_engine_destroy(instance_id);
+                var handle: u64 = 0;
+                if (c_api.jsbay_engine_create(null, &handle) != 0) return;
+                if (c_api.jsbay_engine_destroy(handle) != 0) return;
+                var destroyed = false;
+                if (c_api.jsbay_engine_is_destroyed(handle, &destroyed) != 0 or !destroyed) return;
                 completed.* += 1;
             }
         }
     };
     var completed: usize = 0;
-    const worker = try std.Thread.spawn(.{}, Cycles.run, .{ id, &completed });
+    const worker = try std.Thread.spawn(.{}, Cycles.run, .{&completed});
     worker.join();
     try testing.expectEqual(@as(usize, 30), completed);
 }
@@ -117,8 +187,7 @@ fn bindIncCounter(_: u64, data: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64,
 test "spike smoke: public bind finalize on teardown" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
     g_bind_fin_count = 0;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    const id = try helpers.createHandle();
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "spikeBindFin";
@@ -133,15 +202,14 @@ test "spike smoke: public bind finalize on teardown" {
     ));
     if (function != 0) _ = c_api.jsbay_value_release(function);
     if (exception != 0) _ = c_api.jsbay_value_release(exception);
-    c_api.jsbay_engine_destroy(id);
+    _ = c_api.jsbay_engine_destroy(id);
     try testing.expect(g_bind_fin_count >= 1);
 }
 
 test "spike smoke: public bind callable returns 42" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var function: u64 = 0;
     var exception: u64 = 0;
     const name = "nh";
@@ -160,15 +228,14 @@ test "spike smoke: public bind callable returns 42" {
     defer if (exception != 0) {
         _ = c_api.jsbay_value_release(exception);
     };
-    try helpers.expectEvalEquals(id, "nh()", "42");
-    try helpers.expectEvalEquals(id, "typeof nh", "function");
+    try helpers.expectEvalEquals(helpers.internalId(id), "nh()", "42");
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof nh", "function");
 }
 
 test "spike smoke: public bind mutates userdata counter" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
     var counter: i32 = 0;
     var function: u64 = 0;
     var exception: u64 = 0;
@@ -188,63 +255,10 @@ test "spike smoke: public bind mutates userdata counter" {
     defer if (exception != 0) {
         _ = c_api.jsbay_value_release(exception);
     };
-    try helpers.expectEvalEquals(id, "typeof inc", "function");
-    try helpers.expectEvalEquals(id, "inc()", "1");
-    try helpers.expectEvalEquals(id, "inc()", "2");
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof inc", "function");
+    try helpers.expectEvalEquals(helpers.internalId(id), "inc()", "1");
+    try helpers.expectEvalEquals(helpers.internalId(id), "inc()", "2");
     try testing.expectEqual(@as(i32, 2), counter);
-}
-
-test "spike smoke: engine_thread start / id / stop" {
-    if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    // Minimal contract only: post/wait still throws on Escargot spike (status=exception) — leave full suite to non-spike.
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer {
-        engine_thread.threadStop(id);
-        engine.destroy(id);
-    }
-    try testing.expect(engine_thread.threadStart(id));
-    var spins: usize = 0;
-    while (engine_thread.threadId(id) == 0 and spins < 10_000) : (spins += 1) {
-        std.Thread.yield() catch {};
-    }
-    try testing.expect(engine_thread.threadId(id) != 0);
-    engine_thread.threadStop(id);
-    try testing.expectEqual(@as(u64, 0), engine_thread.threadId(id));
-}
-
-test "spike smoke: engine_thread post/wait eval" {
-    if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;
-    // Escargot: vendor rebuilt with ENABLE_THREADING + TLS_ACCESS_BY_PTHREAD_KEY;
-    // escargot_thread_enter/leave call Globals::initializeThread/finalizeThread.
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer {
-        engine_thread.threadStop(id);
-        engine.destroy(id);
-    }
-    try testing.expect(engine_thread.threadStart(id));
-    var spins: usize = 0;
-    while (engine_thread.threadId(id) == 0 and spins < 10_000) : (spins += 1) {
-        std.Thread.yield() catch {};
-    }
-    try testing.expect(engine_thread.threadId(id) != 0);
-    const src = "40 + 2";
-    const fname = "<spike-et>";
-    const job = c_api.test_only.threadPost(id, src.ptr, src.len, fname.ptr, fname.len);
-    try testing.expect(job != 0);
-    var result: ?[*:0]u8 = null;
-    var err: ?[*:0]u8 = null;
-    const st = c_api.test_only.threadWait(id, job, 2000, &result, &err);
-    defer if (result) |r| c_api.test_only.freeCString(r);
-    defer if (err) |e| c_api.test_only.freeCString(e);
-    if (st != 0) {
-        const msg = if (err) |e| std.mem.span(e) else "(null)";
-        std.debug.print("spike et post/wait status={d} err={s}\n", .{ st, msg });
-    }
-    try testing.expectEqual(@as(c_int, 0), st);
-    try testing.expect(result != null);
-    try testing.expectEqualStrings("42", std.mem.span(result.?));
 }
 
 test "spike smoke: getMemoryUsage soft stats; setMemoryLimit rejected" {
@@ -282,23 +296,22 @@ test "spike smoke: Hermes/V8 create-time MaxHeapSize; setMemoryLimit still false
     }.run);
 }
 
-test "spike smoke: C ABI create_with_options MaxHeapSize; set_memory_limit false; interrupt follows backend" {
+test "spike smoke: C ABI create options MaxHeapSize; set_memory_limit rejected; interrupt follows backend" {
     if (comptime !(backend.isHermesBackend(backend.active_backend) or backend.isV8Backend(backend.active_backend))) return error.SkipZigTest;
-    const id = helpers.nextInstanceId();
-    var opts = c_api.EngineCreateOptionsC{
-        .struct_size = @sizeOf(c_api.EngineCreateOptionsC),
-        .backend = .primary,
+    var opts = c_api.EngineOptionsC{
+        .struct_size = @sizeOf(c_api.EngineOptionsC),
         .log_handler = null,
         .log_user_data = null,
         .max_heap_size = 64 * 1024 * 1024,
     };
-    try testing.expect(c_api.jsbay_engine_create_with_options(id, &opts));
-    defer engine.destroy(id);
-    try helpers.expectEvalEquals(id, "2+2", "4");
-    try testing.expect(!c_api.jsbay_engine_set_memory_limit(id, 1));
-    try testing.expectEqual(backend.isV8Backend(backend.active_backend), c_api.jsbay_engine_request_interrupt(id));
+    var id: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(&opts, &id));
+    defer _ = c_api.jsbay_engine_destroy(id);
+    try helpers.expectEvalEquals(helpers.internalId(id), "2+2", "4");
+    try testing.expect(c_api.jsbay_engine_set_memory_limit(id, 1) != 0);
+    try testing.expectEqual(backend.isV8Backend(backend.active_backend), c_api.jsbay_engine_request_interrupt(id) == 0);
     try testing.expectEqual(backend.isV8Backend(backend.active_backend), runtime_control.supportsMidScriptUserInterrupt());
     if (backend.isV8Backend(backend.active_backend)) {
-        try testing.expect(c_api.jsbay_engine_clear_interrupt(id));
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_clear_interrupt(id));
     }
 }

@@ -42,6 +42,7 @@ export declare class Value {
   toUtf8(): ArrayBuffer;
   string(): string;
   toJson(): ArrayBuffer;
+  jsonString(): string;
   copyBuffer(): ArrayBuffer;
   cacheHit(): boolean;
   get(key: string): Value;
@@ -87,6 +88,10 @@ export declare interface TurnScope {
   call1(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot): TurnSlot;
   call2(fn: TurnSlot, thisSlot: TurnSlot, arg0: TurnSlot, arg1: TurnSlot): TurnSlot;
   call(fn: TurnSlot, thisSlot?: TurnSlot, ...args: TurnSlot[]): TurnSlot;
+  callWithDefaultThis(fn: TurnSlot, ...args: TurnSlot[]): TurnSlot;
+  recordCallNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: PropertyKey[], values: Float64Array | number[], sloppyThis?: boolean): number;
+  recordCallManyNumber(fn: TurnSlot, thisSlot: TurnSlot, keys: PropertyKey[], values: Float64Array | number[], runCount: number, f64Stride: number, sloppyThis?: boolean): number;
+  callManyNumber(fn: TurnSlot, thisSlot: TurnSlot, args: Float64Array | number[], argcPerCall: number, sloppyThis?: boolean): number;
   callKey(object: TurnSlot, key: PropertyKey, ...args: TurnSlot[]): TurnSlot;
   evaluate(source: string, filename?: string): TurnSlot;
   toNumber(slot: TurnSlot): number;
@@ -126,8 +131,7 @@ export declare interface ResourceLimits {
 }
 
 export declare interface InstanceSnapshot {
-  instanceId: number;
-  generation: bigint;
+  engine: bigint;
   ownerThreadId: bigint;
   loopMode: number;
   flags: number;
@@ -198,22 +202,25 @@ export declare interface MemoryUsage {
 
 export declare interface ValueUsage { live: bigint; peak: bigint; abandoned: bigint; }
 export declare interface ShutdownStatus { phase: number; remainingMs: bigint; }
+export declare interface EngineCapabilities {
+  backend: string;
+  flags: number;
+  sourceDebugger: boolean;
+  memoryLimit: boolean;
+  bytecode: boolean;
+  bytecodeCache: boolean;
+  executionLimit: boolean;
+}
 export declare interface QueueOutcome { status: number; error: string; }
 export type QueueCallback = (outcome: QueueOutcome) => void;
 
-export declare enum EngineEventKind {
-  Log = 0,
-  ExecutionInterrupted = 1,
-  MemoryLimit = 2,
-  LoopFailed = 3,
-}
-
-export type EventHandler = (kind: EngineEventKind, instanceId: number, status: number, detail: bigint, message: string | null) => void;
-
 export declare class Engine {
   private constructor();
-  static create(instanceId: number, limits?: ResourceLimits): Engine;
+  readonly id: bigint;
+  static create(limits?: ResourceLimits): Engine;
+  static createSynchronous(): Engine;
   static globalResourceUsage(): ResourceGlobalUsage;
+  static capabilities(): EngineCapabilities;
   evaluate(source: string | BinarySource, filename: string, cacheDir?: string, cacheVersion?: string): Value;
   postScript(source: string | BinarySource, filename: string, callback?: QueueCallback): boolean;
   postFence(callback?: QueueCallback, sealShutdown?: boolean): boolean;
@@ -246,11 +253,11 @@ export declare class Engine {
   setAdmissionClass(cls: number): boolean;
   getAdmissionClass(): number;
   snapshot(): InstanceSnapshot | null;
-  static listEngines(): number[];
-  static snapshot(id: number): InstanceSnapshot | null;
-  static cancel(instanceId: number, generation: bigint): boolean;
-  static beginShutdown(instanceId: number, generation: bigint, graceMs: bigint): boolean;
-  static shutdownStatus(instanceId: number, generation: bigint): ShutdownStatus | null;
+  static listEngines(): bigint[];
+  static snapshot(engine: bigint): InstanceSnapshot | null;
+  static cancel(engine: bigint): boolean;
+  static beginShutdown(engine: bigint, graceMs: bigint): boolean;
+  static shutdownStatus(engine: bigint): ShutdownStatus | null;
   requestInterrupt(): boolean;
   clearInterrupt(): boolean;
   setExecutionTimeLimit(milliseconds: number | bigint): boolean;

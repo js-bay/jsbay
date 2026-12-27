@@ -17,15 +17,7 @@ const openSession = cdp_session.openSession;
 const send = cdp_session.send;
 
 fn writeAll(stream: wire.TestStream, bytes: []const u8) !void {
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        const wrote = std.posix.system.write(stream.handle, bytes.ptr + offset, bytes.len - offset);
-        if (wrote < 0) {
-            if (std.posix.errno(wrote) == .INTR) continue;
-            return error.WriteFailed;
-        }
-        offset += @intCast(wrote);
-    }
+    try stream.writeAll(bytes);
 }
 
 fn readHttp(alloc: std.mem.Allocator, stream: wire.TestStream) ![]u8 {

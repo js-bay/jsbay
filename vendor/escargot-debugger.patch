@@ -130,7 +130,7 @@ index 854a4ce4..f4e1c6de 100644
      virtual void byteCodeReleaseNotification(ByteCodeBlock* byteCodeBlock) = 0;
      virtual void exceptionCaught(String* message, SavedStackTraceDataVector& exceptionTrace) = 0;
 diff --git a/src/debugger/DebuggerDevtools.cpp b/src/debugger/DebuggerDevtools.cpp
-index 55cb2938..9d73e42f 100644
+index 55cb2938..1a4e8aeb 100644
 --- a/src/debugger/DebuggerDevtools.cpp
 +++ b/src/debugger/DebuggerDevtools.cpp
 @@ -295,7 +295,9 @@ ObjectDescription DebuggerDevtools::generateObjectDescription(ExecutionState* st
@@ -154,6 +154,24 @@ index 55cb2938..9d73e42f 100644
      if (m_stopState == ESCARGOT_DEBUGGER_IN_EVAL_MODE) {
          m_delay--;
          if (m_delay == 0) {
+@@ -1645,7 +1648,7 @@ bool DebuggerDevtools::setBreakpointByUrl(rapidjson::Document& jsonMessage)
+             rapidjson::Value locationObject(rapidjson::kObjectType);
+             locationObject.AddMember("scriptId", scriptIdValue, reply.GetAllocator());
+             locationObject.AddMember("lineNumber", breakpointInfo.line - 1, reply.GetAllocator());
+-            locationObject.AddMember("columnNumber", breakpointInfo.byteCode->m_loc.column - 1, reply.GetAllocator());
++            locationObject.AddMember("columnNumber", static_cast<uint64_t>(breakpointInfo.byteCode->m_loc.column - 1), reply.GetAllocator());
+             reply["result"]["locations"].PushBack(locationObject, reply.GetAllocator());
+ 
+             std::string breakpointIdString = string_format("%s:%d:%lu", breakpointFile.c_str(), breakpointInfo.line, breakpointInfo.byteCode->m_loc.column);
+@@ -1734,7 +1737,7 @@ bool DebuggerDevtools::sendPossibleBreakpoints(rapidjson::Document& jsonMessage)
+ 
+             locationObject.AddMember("scriptId", scriptIdValue, reply.GetAllocator());
+             locationObject.AddMember("lineNumber", breakpointInfo.line - 1, reply.GetAllocator());
+-            locationObject.AddMember("columnNumber", breakpointInfo.byteCode->m_loc.column - 1, reply.GetAllocator());
++            locationObject.AddMember("columnNumber", static_cast<uint64_t>(breakpointInfo.byteCode->m_loc.column - 1), reply.GetAllocator());
+ 
+             reply["result"]["locations"].PushBack(locationObject, reply.GetAllocator());
+         }
 diff --git a/src/debugger/DebuggerDevtools.h b/src/debugger/DebuggerDevtools.h
 index 4fbdfa13..b186c3c3 100644
 --- a/src/debugger/DebuggerDevtools.h

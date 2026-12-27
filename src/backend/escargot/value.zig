@@ -191,6 +191,24 @@ pub fn callFunctionNoArgs(ctx: Context, fn_val: Value) ?[]const u8 {
     }
     return null;
 }
+/// Timer callback: report the original thrown value to the typed observer, then format that same value for diagnostics without running the callback twice. The returned text is allocated like other Escargot error text, which the timer runtime releases with the C allocator.
+pub fn callFunctionNoArgsObserved(ctx: Context, fn_val: Value, instance_id: i32) ?[]const u8 {
+    _ = instance_id;
+    const this_val = c_api.escargot_get_global(ctx);
+    defer c_api.escargot_free_value(ctx, this_val);
+    const r = c_api.escargot_call_result(ctx, fn_val, this_val, null, 0);
+    if (r.exception == null) {
+        if (r.value != null) c_api.escargot_free_value(ctx, r.value);
+        return null;
+    }
+    defer c_api.escargot_free_value(ctx, r.exception);
+    c_api.escargot_report_async_uncaught(ctx, r.exception);
+    if (valueToStringVal(ctx, r.exception)) |msg| return msg;
+    const fallback = c_api.escargot_new_string(ctx, "JavaScript error", "JavaScript error".len);
+    if (fallback == null) return null;
+    defer c_api.escargot_free_value(ctx, fallback);
+    return valueToStringVal(ctx, fallback);
+}
 pub fn jsonParseVal(ctx: Context, input: []const u8) ?Value {
     const v = c_api.escargot_json_parse(ctx, input.ptr, input.len);
     return if (v == null) null else v;

@@ -1,0 +1,275 @@
+diff --git a/src/debugger/DebuggerTcp.cpp b/src/debugger/DebuggerTcp.cpp
+--- a/src/debugger/DebuggerTcp.cpp
++++ b/src/debugger/DebuggerTcp.cpp
+@@ -27,7 +27,7 @@
+ #ifdef ESCARGOT_DEBUGGER
+ namespace Escargot {
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+ #include <BaseTsd.h>
+ typedef SSIZE_T ssize_t;
+ #include <WS2tcpip.h>
+@@ -38,7 +38,7 @@
+ /* On Windows the invalid socket's value of INVALID_SOCKET */
+ #define ESCARGOT_INVALID_SOCKET INVALID_SOCKET
+ 
+-#else /* !WIN32 */
++#else /* !Windows */
+ 
+ #include <arpa/inet.h>
+ #include <fcntl.h>
+@@ -52,22 +52,22 @@
+ /* On *nix the invalid socket has a value of -1 */
+ #define ESCARGOT_INVALID_SOCKET (-1)
+ 
+-#endif /* WIN32 */
++#endif /* Windows */
+ 
+ static inline int tcpGetErrno(void)
+ {
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+     return WSAGetLastError();
+-#else /* !WIN32 */
++#else /* !Windows */
+     return errno;
+-#endif /* WIN32 */
++#endif /* Windows */
+ }
+ 
+ static void tcpLogError(int errorNumber)
+ {
+     ASSERT(errorNumber != 0);
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+     char* errorMessage = NULL;
+     FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                   NULL,
+@@ -78,9 +78,9 @@
+                   NULL);
+     ESCARGOT_LOG_ERROR("TCP Error: %s", errorMessage);
+     LocalFree(errorMessage);
+-#else /* !WIN32 */
++#else /* !Windows */
+     ESCARGOT_LOG_ERROR("TCP Error: %s", strerror(errorNumber));
+-#endif /* WIN32 */
++#endif /* Windows */
+ }
+ 
+ static bool tcpConfigureSocket(EscargotSocket socket, uint16_t port)
+@@ -93,7 +93,11 @@
+ 
+     int opt_value = 1;
+ 
++#if defined(WIN32) || defined(_WIN32)
++    if (setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt_value), sizeof(int)) != 0) {
++#else
+     if (setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &opt_value, sizeof(int)) != 0) {
++#endif
+         return false;
+     }
+ 
+@@ -106,11 +110,11 @@
+ 
+ static inline void tcpCloseSocket(EscargotSocket socket)
+ {
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+     closesocket(socket);
+-#else /* !WIN32 */
++#else /* !Windows */
+     close(socket);
+-#endif /* WIN32 */
++#endif /* Windows */
+ }
+ 
+ bool DebuggerTcp::tcpSend(EscargotSocket socket, const uint8_t* message, size_t messageLength)
+@@ -125,7 +129,11 @@
+         }
+ #endif /* OS_POSIX */
+ 
+-        ssize_t sentBytes = Escargot::send(socket, message, messageLength, 0);
++#if defined(WIN32) || defined(_WIN32)
++        ssize_t sentBytes = ::send(socket, reinterpret_cast<const char*>(message), static_cast<int>(messageLength), 0);
++#else
++        ssize_t sentBytes = Escargot::send(socket, message, messageLength, 0);
++#endif
+ 
+         if (sentBytes < 0) {
+             int errorNumber = tcpGetErrno();
+@@ -149,7 +157,11 @@
+ {
+     *receivedLength = 0;
+ 
++#if defined(WIN32) || defined(_WIN32)
++    ssize_t length = recv(socket, reinterpret_cast<char*>(message), static_cast<int>(maxLength), 0);
++#else
+     ssize_t length = recv(socket, message, maxLength, 0);
++#endif
+ 
+     if (length > 0) {
+         *receivedLength = (size_t)length;
+@@ -353,13 +365,13 @@
+         }
+     }
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+     WSADATA wsaData;
+     int wsa_init_status = WSAStartup(MAKEWORD(2, 2), &wsaData);
+     if (wsa_init_status != NO_ERROR) {
+         return nullptr;
+     }
+-#endif /* WIN32*/
++#endif /* Windows */
+ 
+     EscargotSocket serverSocket = socket(AF_INET, SOCK_STREAM, 0);
+     if (serverSocket == ESCARGOT_INVALID_SOCKET) {
+@@ -375,17 +387,26 @@
+ 
+     ESCARGOT_LOG_INFO("Waiting for client connection 0.0.0.0:%hd", port);
+ 
+-    struct pollfd fd[1];
+-    fd[0].fd = serverSocket;
+-    fd[0].events = POLLIN;
+     while (true) {
++#if defined(WIN32) || defined(_WIN32)
++        WSAPOLLFD fd[1];
++        fd[0].fd = serverSocket;
++        fd[0].events = POLLIN;
++        int rc = WSAPoll(fd, 1, 0);
++#else
++        struct pollfd fd[1];
++        fd[0].fd = serverSocket;
++        fd[0].events = POLLIN;
+         int rc = poll(fd, 1, 0);
+-
++#endif
+         if (rc != 0) {
+             break;
+         }
+-
++#if defined(WIN32) || defined(_WIN32)
++        Sleep(10); // 10ms
++#else
+         usleep(10 * 1000); // 10ms
++#endif
+         if (timeout == -1) {
+             continue;
+         }
+@@ -409,7 +430,7 @@
+             return nullptr;
+         }
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+         u_long nonblockingEnabled = 1;
+ 
+         /* Set non-blocking mode. */
+@@ -417,7 +438,7 @@
+             tcpCloseSocket(clientSocket);
+             return nullptr;
+         }
+-#else /* !WIN32 */
++#else /* !Windows */
+         int socketFlags = fcntl(clientSocket, F_GETFL, 0);
+ 
+         if (socketFlags < 0) {
+@@ -430,7 +451,7 @@
+             tcpCloseSocket(clientSocket);
+             return nullptr;
+         }
+-#endif /* WIN32 */
++#endif /* Windows */
+ 
+         ESCARGOT_LOG_INFO("Connected from: %s", inet_ntoa(addr.sin_addr));
+ 
+@@ -479,10 +500,17 @@
+         return true;
+     }
+ 
++#if defined(WIN32) || defined(_WIN32)
++    WSAPOLLFD fd[1];
++    fd[0].fd = m_socket;
++    fd[0].events = POLLIN;
++    int rc = WSAPoll(fd, 1, 0);
++#else
+     struct pollfd fd[1];
+     fd[0].fd = m_socket;
+     fd[0].events = POLLIN;
+     int rc = poll(fd, 1, 0);
++#endif
+ 
+     if (rc == 0) {
+         return false;
+diff --git a/src/debugger/DebuggerTcp.h b/src/debugger/DebuggerTcp.h
+--- a/src/debugger/DebuggerTcp.h
++++ b/src/debugger/DebuggerTcp.h
+@@ -25,12 +25,12 @@
+ #ifdef ESCARGOT_DEBUGGER
+ namespace Escargot {
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+ #include <winsock2.h>
+ typedef SOCKET EscargotSocket;
+-#else /* !WIN32 */
++#else /* !Windows */
+ typedef int EscargotSocket;
+-#endif /* WIN32 */
++#endif /* Windows */
+ #define ESCARGOT_DEBUGGER_MAX_MESSAGE_LENGTH 125
+ 
+ #define ESCARGOT_DEBUGGER_WEBSOCKET_FIN_BIT 0x80
+diff --git a/src/debugger/DebuggerHttpRouter.cpp b/src/debugger/DebuggerHttpRouter.cpp
+--- a/src/debugger/DebuggerHttpRouter.cpp
++++ b/src/debugger/DebuggerHttpRouter.cpp
+@@ -24,7 +24,7 @@
+ #ifdef ESCARGOT_DEBUGGER
+ namespace Escargot {
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+ #include <winsock2.h>
+ #include <ws2tcpip.h>
+ #else
+diff --git a/src/debugger/DebuggerHttpRouter.h b/src/debugger/DebuggerHttpRouter.h
+--- a/src/debugger/DebuggerHttpRouter.h
++++ b/src/debugger/DebuggerHttpRouter.h
+@@ -23,12 +23,12 @@
+ #ifdef ESCARGOT_DEBUGGER
+ namespace Escargot {
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+ #include <winsock2.h>
+ typedef SOCKET EscargotSocket;
+-#else /* !WIN32 */
++#else /* !Windows */
+ typedef int EscargotSocket;
+-#endif /* WIN32 */
++#endif /* Windows */
+ 
+ enum class DebuggerClient : uint8_t {
+     None,
+diff --git a/src/debugger/DebuggerDevtools.h b/src/debugger/DebuggerDevtools.h
+--- a/src/debugger/DebuggerDevtools.h
++++ b/src/debugger/DebuggerDevtools.h
+@@ -29,12 +29,12 @@
+ #ifdef ESCARGOT_DEBUGGER
+ namespace Escargot {
+ 
+-#ifdef WIN32
++#if defined(WIN32) || defined(_WIN32)
+ #include <winsock2.h>
+ typedef SOCKET EscargotSocket;
+-#else /* !WIN32 */
++#else /* !Windows */
+ typedef int EscargotSocket;
+-#endif /* WIN32 */
++#endif /* Windows */
+ 
+ struct ScriptInfo {
+     uint8_t scriptId;

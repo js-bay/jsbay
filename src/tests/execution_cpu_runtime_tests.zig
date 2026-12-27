@@ -7,7 +7,7 @@ const testing = std.testing;
 const backend = @import("../backend.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const execution_cpu = @import("../runtime/execution_cpu.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const js_scheduler = @import("../runtime/js_scheduler.zig");
@@ -218,134 +218,6 @@ test "execution CPU runtime: an enabled caller counts reentry below a disabled n
     try testing.expectEqual(@as(i64, 7_999_998_000_000), try helpers.evalInt(caller_id, "globalThis.__executionCpuReentered"));
     try testing.expectEqual(@as(u64, 0), total(nested));
     if (thread_cpu.isSupported()) try testing.expect(total(caller) - before > direct_delta / 4);
-}
-
-const YieldSuppressionProbe = struct {
-    const Failure = enum { none, enter_middle, release, reacquire, child };
-
-    owner_id: i32,
-    middle_id: i32,
-    child_id: i32,
-    burn_middle: bool = false,
-    valid: bool = true,
-    failure: Failure = .none,
-    setup_done: std.atomic.Value(bool) = .init(false),
-    setup_ok: std.atomic.Value(bool) = .init(false),
-
-    fn setupOnOwner(raw: ?*anyopaque) void {
-        const self: *YieldSuppressionProbe = @ptrCast(@alignCast(raw orelse return));
-        const created = engine.create(self.middle_id, .{}) and engine.create(self.child_id, .{});
-        if (!created) {
-            self.setup_done.store(true, .seq_cst);
-            return;
-        }
-        const child = ledgerFor(self.child_id) catch {
-            self.setup_done.store(true, .seq_cst);
-            return;
-        };
-        child.enable();
-        self.setup_ok.store(engine_thread.hostInstall(self.middle_id, "__executionCpuYieldThenChild", YieldSuppressionProbe.yieldThenChild, @ptrCast(self)), .seq_cst);
-        self.setup_done.store(true, .seq_cst);
-    }
-
-    fn enterMiddle(
-        _: c_int,
-        raw: ?*anyopaque,
-        _: u32,
-        _: ?[*]const host_value.HostValue,
-        out: *host_value.HostValue,
-    ) callconv(.c) c_int {
-        const self: *YieldSuppressionProbe = @ptrCast(@alignCast(raw orelse return 1));
-        const result = engine.evalScript(self.middle_id, "__executionCpuYieldThenChild()", "<execution-cpu-yield-middle>");
-        if (result.err != null) {
-            self.valid = false;
-            self.failure = .enter_middle;
-        }
-        helpers.freeEvalResult(result);
-        host_value.clear(out);
-        return 0;
-    }
-
-    fn yieldThenChild(
-        _: c_int,
-        raw: ?*anyopaque,
-        _: u32,
-        _: ?[*]const host_value.HostValue,
-        out: *host_value.HostValue,
-    ) callconv(.c) c_int {
-        const self: *YieldSuppressionProbe = @ptrCast(@alignCast(raw orelse return 1));
-        if (!engine_thread.releaseForExternalEval(self.owner_id)) {
-            self.valid = false;
-            self.failure = .release;
-        }
-        if (!engine_thread.reacquire(self.owner_id)) {
-            self.valid = false;
-            self.failure = .reacquire;
-        }
-        if (self.burn_middle) burnHostCpu();
-        const result = engine.evalScript(self.child_id, yielded_busy_script, "<execution-cpu-yield-child>");
-        if (result.err != null) {
-            self.valid = false;
-            self.failure = .child;
-        }
-        helpers.freeEvalResult(result);
-        host_value.clear(out);
-        return 0;
-    }
-};
-
-fn runOnOwnerThread(instance_id: i32, source: []const u8) !void {
-    var output: ?[]u8 = null;
-    var failure: ?[]u8 = null;
-    defer if (output) |value| std.heap.c_allocator.free(value);
-    defer if (failure) |value| std.heap.c_allocator.free(value);
-    try testing.expectEqual(engine_thread.status_ok, engine_thread.runScriptBytes(instance_id, source, "execution-cpu-owner.js", 10_000, &output, &failure));
-}
-
-test "execution CPU runtime: yielding inside a disabled nested engine keeps its caller suppressed" {
-    const owner_id = helpers.nextInstanceId();
-    const middle_id = helpers.nextInstanceId();
-    const child_id = helpers.nextInstanceId();
-    try testing.expect(engine.create(owner_id, .{}));
-    defer engine.destroy(owner_id);
-    const owner = try ledgerFor(owner_id);
-    owner.enable();
-    defer owner.disable();
-    var probe = YieldSuppressionProbe{ .owner_id = owner_id, .middle_id = middle_id, .child_id = child_id };
-    try testing.expect(engine_thread.hostInstall(owner_id, "__executionCpuYieldMiddle", YieldSuppressionProbe.enterMiddle, @ptrCast(&probe)));
-    try testing.expect(engine_thread.threadStart(owner_id));
-    defer engine_thread.threadStop(owner_id);
-    try testing.expect(engine_thread.postToEngineThread(owner_id, YieldSuppressionProbe.setupOnOwner, @ptrCast(&probe)));
-    const setup_deadline = io.monotonicMilliseconds() + 5_000;
-    while (!probe.setup_done.load(.seq_cst)) {
-        if (io.monotonicMilliseconds() >= setup_deadline) return error.OwnerSetupTimedOut;
-        io.sleepMs(1);
-    }
-    try testing.expect(probe.setup_ok.load(.seq_cst));
-    defer engine.destroy(middle_id);
-    defer engine.destroy(child_id);
-    const middle = try ledgerFor(middle_id);
-    const child = try ledgerFor(child_id);
-    defer child.disable();
-
-    const control_before = total(owner);
-    try runOnOwnerThread(owner_id, "__executionCpuYieldMiddle()");
-    const control_delta = total(owner) - control_before;
-    probe.burn_middle = true;
-    const before = total(owner);
-    try runOnOwnerThread(owner_id, "__executionCpuYieldMiddle()");
-    if (!probe.valid) {
-        return switch (probe.failure) {
-            .enter_middle => error.MiddleEvaluationFailed,
-            .release => error.ReleaseFailed,
-            .reacquire => error.ReacquireFailed,
-            .child => error.ChildEvaluationFailed,
-            .none => error.UnknownProbeFailure,
-        };
-    }
-    try testing.expectEqual(@as(u64, 0), total(middle));
-    if (thread_cpu.isSupported()) try testing.expect(total(owner) - before <= control_delta * 8 + 10 * std.time.ns_per_ms);
-    try testing.expect(total(child) > 0 or !thread_cpu.isSupported());
 }
 
 test "execution CPU runtime: promise, timer, and native dispatch execution increase the ledger" {

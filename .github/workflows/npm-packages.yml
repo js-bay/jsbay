@@ -267,7 +267,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          JSBAY_NODE_ADDON="$JSBAY_NODE_ADDON" node tests/node-sdk/native_consumer.cjs
+          JSBAY_NODE_ADDON="$JSBAY_NODE_ADDON" node --expose-gc tests/node-sdk/native_consumer.cjs
           JSBAY_NODE_ADDON="$JSBAY_NODE_ADDON" node tests/node-sdk/inspector_consumer.cjs
           JSBAY_NODE_ADDON="$JSBAY_NODE_ADDON" node --expose-gc tests/node-sdk/extended_contract_consumer.cjs
           JSBAY_NODE_ADDON="$JSBAY_NODE_ADDON" node --expose-gc tests/node-sdk/value_contract_consumer.cjs

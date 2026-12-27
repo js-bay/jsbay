@@ -46,12 +46,12 @@ typedef bool (*JsvmMapForEachFn)(JsvmContext *ctx, void *cb_ctx, JsvmValue key, 
 typedef bool (*JsvmSetForEachFn)(JsvmContext *ctx, void *cb_ctx, JsvmValue val);
 typedef void (*JsvmRejectionTrackerFn)(int32_t instance_id, bool handled, const uint8_t *reason, size_t len, void *user_data);
 
-JsvmRuntime *jsvm_runtime_new(uint64_t max_heap_bytes);
+JsvmRuntime *jsvm_runtime_new(uint64_t max_heap_bytes, int *out_init_failed);
 void jsvm_runtime_free(JsvmRuntime *rt);
 void jsvm_runtime_gc(JsvmRuntime *rt);
 void jsvm_runtime_heap_stats(JsvmRuntime *rt, uint64_t *out_used, uint64_t *out_total);
 
-JsvmContext *jsvm_context_new(JsvmRuntime *rt);
+JsvmContext *jsvm_context_new(JsvmRuntime *rt, int *out_oom);
 void jsvm_context_free(JsvmContext *ctx);
 void jsvm_context_set_opaque(JsvmContext *ctx, void *opaque_ptr);
 void *jsvm_context_get_opaque(JsvmContext *ctx);

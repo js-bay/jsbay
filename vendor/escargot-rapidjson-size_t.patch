@@ -1,0 +1,18 @@
+diff --git a/third_party/rapidjson/include/rapidjson/document.h b/third_party/rapidjson/include/rapidjson/document.h
+index f06a2eb5..3a03ffc3 100644
+--- a/third_party/rapidjson/include/rapidjson/document.h
++++ b/third_party/rapidjson/include/rapidjson/document.h
+@@ -589,6 +589,13 @@ public:
+             flags_ |= kIntFlag;
+     }
+ 
++#if defined(__APPLE__) && defined(__LP64__)
++    // On LP64 Darwin, size_t/ptrdiff_t are unsigned long / long while uint64_t/int64_t are long long.
++    // Without these overloads, RapidJSON PushBack/AddMember of size_t values is ambiguous.
++    explicit GenericValue(long i) RAPIDJSON_NOEXCEPT : GenericValue(static_cast<int64_t>(i)) {}
++    explicit GenericValue(unsigned long u) RAPIDJSON_NOEXCEPT : GenericValue(static_cast<uint64_t>(u)) {}
++#endif
++
+     //! Constructor for double value.
+     explicit GenericValue(double d) RAPIDJSON_NOEXCEPT : data_(), flags_(kNumberDoubleFlag) { data_.n.d = d; }
+ 

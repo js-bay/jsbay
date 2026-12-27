@@ -2,7 +2,7 @@ const std = @import("std");
 const thread_cpu = @import("../platform/thread_cpu.zig");
 
 pub const Ledger = struct {
-    allocator: std.mem.Allocator = std.heap.c_allocator,
+    allocator: std.mem.Allocator,
     refs: std.atomic.Value(usize) = .init(1),
     total_ns: std.atomic.Value(u64) = .init(0),
     closing: std.atomic.Value(bool) = .init(false),
@@ -71,6 +71,7 @@ pub const Ledger = struct {
 };
 
 const Frame = struct {
+    allocator: std.mem.Allocator,
     ledger: *Ledger,
     previous: ?*Frame,
     last_ns: u64,
@@ -190,7 +191,7 @@ pub const Scope = struct {
             if (!previous.suspended() and now != 0) previous.last_ns = now;
         }
         frame.ledger.release();
-        std.heap.c_allocator.destroy(frame);
+        frame.allocator.destroy(frame);
     }
 };
 
@@ -236,7 +237,7 @@ pub fn begin(ledger: *Ledger) Scope {
         }
         Scope.flush(current, now);
     }
-    const frame = std.heap.c_allocator.create(Frame) catch {
+    const frame = ledger.allocator.create(Frame) catch {
         invalidateActiveLedgers();
         ledger.measurable.store(false, .release);
         ledger.release();
@@ -245,7 +246,7 @@ pub fn begin(ledger: *Ledger) Scope {
     const id = next_frame_id;
     next_frame_id +%= 1;
     if (next_frame_id == 0) next_frame_id = 1;
-    frame.* = .{ .ledger = ledger, .previous = active, .last_ns = now, .id = id };
+    frame.* = .{ .allocator = ledger.allocator, .ledger = ledger, .previous = active, .last_ns = now, .id = id };
     active = frame;
     return .{ .frame = frame };
 }

@@ -40,8 +40,10 @@
 const std = @import("std");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
+const dispatch = @import("dispatch.zig");
 const engine = @import("../engine.zig");
 const instance_map = @import("instance_map.zig");
+const admission = @import("owner_admission.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -52,16 +54,21 @@ pub const TsfnHandle = extern struct {
 
 /// Single queued call targeted at a specific handle.
 const PendingCall = struct {
-    /// Owned, heap-allocated UTF-8 payload (c_allocator). Freed after the call is dispatched or when the handle is released.
+    /// Owned, heap-allocated UTF-8 payload (instance allocator). Freed after the call is dispatched or when the handle is released.
     payload: []u8,
     sequence: u64,
 };
 
 /// Per-handle state. Pinned value is touched only on the JS thread.
 const HandleEntry = struct {
+    allocator: std.mem.Allocator,
     id: u64,
     resources: *@import("resource_limits.zig").Budget = undefined,
-    instance_id: i32,
+    token: dispatch.InstanceToken,
+    next_teardown: ?*HandleEntry = null,
+    /// Protected by table_mutex. The detached table owner waits for all allocator users before releasing this entry.
+    active_calls: usize = 0,
+    calls_done: sync.Condition = .init,
     /// The pinned JS function. Duped/protected on `acquire`, freed on `release`. Must only be accessed from the instance's owning thread.
     pinned: ActiveEngine.Value,
     queue: std.ArrayList(PendingCall),
@@ -107,34 +114,23 @@ fn queueClear(entry: *HandleEntry, allocator: std.mem.Allocator) void {
     entry.queue_head = 0;
 }
 
-fn queueTakeAll(entry: *HandleEntry) std.ArrayList(PendingCall) {
-    if (entry.queue_head == 0) {
-        const pending = entry.queue;
-        entry.queue = .empty;
-        entry.queue_head = 0;
-        return pending;
-    }
-    var pending: std.ArrayList(PendingCall) = .empty;
-    const slice = entry.queue.items[entry.queue_head..];
-    pending.appendSlice(std.heap.c_allocator, slice) catch {
-        // Compact onto existing storage, then detach.
-        var write: usize = 0;
-        while (write < slice.len) : (write += 1) {
-            entry.queue.items[write] = entry.queue.items[entry.queue_head + write];
-        }
-        entry.queue.shrinkRetainingCapacity(slice.len);
-        entry.queue_head = 0;
-        pending = entry.queue;
-        entry.queue = .empty;
-        return pending;
-    };
-    entry.queue.clearRetainingCapacity();
+/// Unread calls detached from a handle. `queue.items[head..]` are the live entries; the earlier slots were already dispatched.
+const TakenQueue = struct {
+    queue: std.ArrayList(PendingCall),
+    head: usize,
+};
+
+/// Detach the whole queue buffer and its read cursor without allocating or copying, so teardown works under allocation failure.
+fn queueTakeAll(entry: *HandleEntry) TakenQueue {
+    const taken: TakenQueue = .{ .queue = entry.queue, .head = entry.queue_head };
+    entry.queue = .empty;
     entry.queue_head = 0;
-    return pending;
+    return taken;
 }
 
 // Global handle table — protected by `table_mutex`.
 var table_mutex: sync.Mutex = .{};
+// Process-global table uses a fixed lifetime allocator while each HandleEntry uses its instance allocator.
 var handles: std.AutoHashMap(u64, *HandleEntry) = std.AutoHashMap(u64, *HandleEntry).init(std.heap.c_allocator);
 var next_id: u64 = 1;
 var next_call_sequence: u64 = 1;
@@ -147,9 +143,10 @@ fn releaseRef(entry: *HandleEntry) void {
     const previous = entry.refs.fetchSub(1, .seq_cst);
     std.debug.assert(previous != 0);
     if (previous == 1) {
+        entry.calls_done.deinit();
         entry.queue_mutex.deinit();
         const resources = entry.resources;
-        std.heap.c_allocator.destroy(entry);
+        entry.allocator.destroy(entry);
         resources.release(.tsfn_handle, 0);
     }
 }
@@ -159,24 +156,27 @@ fn releaseRef(entry: *HandleEntry) void {
 /// Returns null if the instance is not live, the value is not callable, or allocation fails.
 pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
     // Retain the context for the entire pin operation. Destruction waits for this lease before freeing JS values, including if a foreign thread starts teardown immediately after we entered.
-    const lease = @import("engine_thread.zig").beginEval(instance_id);
+    const lease = admission.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return null;
     const ctx = engine.getContext(instance_id) orelse return null;
     if (!ActiveEngine.isFunction(ctx, js_function)) return null;
 
-    const entry = std.heap.c_allocator.create(HandleEntry) catch return null;
-    errdefer std.heap.c_allocator.destroy(entry);
+    const inst_for_alloc = instance_map.getInstance(instance_id) orelse return null;
+    const alloc = inst_for_alloc.allocator;
+    const entry = alloc.create(HandleEntry) catch return null;
+    errdefer alloc.destroy(entry);
 
     entry.* = .{
+        .allocator = alloc,
         .id = 0, // set below under the table lock
-        .instance_id = instance_id,
+        .token = undefined,
         .pinned = ActiveEngine.dupValue(ctx, js_function),
         .queue = .empty,
     };
     errdefer {
         ActiveEngine.freeValue(ctx, entry.pinned);
-        entry.queue.deinit(std.heap.c_allocator);
+        entry.queue.deinit(alloc);
     }
 
     // Serialize admission with teardown under the instance-map lock. No path takes table_mutex before this lock, so this cannot invert the table/VM ordering while still making close and insertion one decision.
@@ -194,6 +194,7 @@ pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
                 return false;
             };
             next_id += 1;
+            self.entry.token = .{ .instance_id = inst.instance_id, .generation = inst.generation };
             self.entry.resources = inst.resources;
             self.entry.id = id;
             return true;
@@ -201,9 +202,10 @@ pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
     }{ .entry = entry }) orelse false;
     if (!inserted) {
         ActiveEngine.freeValue(ctx, entry.pinned);
-        entry.queue.deinit(std.heap.c_allocator);
+        entry.queue.deinit(alloc);
+        entry.calls_done.deinit();
         entry.queue_mutex.deinit();
-        std.heap.c_allocator.destroy(entry);
+        alloc.destroy(entry);
         return null;
     }
 
@@ -220,73 +222,111 @@ pub fn call(handle: TsfnHandle, payload: []const u8) bool {
         table_mutex.unlock();
         return false;
     };
-    const inst_id = entry.instance_id;
-    retainRef(entry);
-    defer releaseRef(entry);
-    entry.queue_mutex.lock();
     if (entry.dead or next_call_sequence == std.math.maxInt(u64) or !entry.resources.reserve(.tsfn_call, payload.len)) {
-        entry.queue_mutex.unlock();
         table_mutex.unlock();
         return false;
     }
-    const copy = std.heap.c_allocator.dupe(u8, payload) catch {
-        entry.resources.release(.tsfn_call, payload.len);
-        entry.queue_mutex.unlock();
-        table_mutex.unlock();
-        return false;
-    };
-    const sequence = next_call_sequence;
-    entry.queue.append(std.heap.c_allocator, .{ .payload = copy, .sequence = sequence }) catch {
-        std.heap.c_allocator.free(copy);
-        entry.resources.release(.tsfn_call, payload.len);
-        entry.queue_mutex.unlock();
-        table_mutex.unlock();
-        return false;
-    };
-    next_call_sequence += 1;
-    entry.queue_mutex.unlock();
+    retainRef(entry);
+    entry.active_calls += 1;
+    const allocator = entry.allocator;
+    const token = entry.token;
     table_mutex.unlock();
-    signalInstance(inst_id);
+
+    {
+        defer finishCall(entry);
+        const copy = allocator.dupe(u8, payload) catch {
+            entry.resources.release(.tsfn_call, payload.len);
+            return false;
+        };
+        if (!commitCall(entry, copy)) {
+            allocator.free(copy);
+            entry.resources.release(.tsfn_call, payload.len);
+            return false;
+        }
+    }
+
+    // A host notification can re-enter release. Only the copied token may outlive the producer lease.
+    signalInstance(token);
     return true;
+}
+
+fn commitCall(entry: *HandleEntry, copy: []u8) bool {
+    table_mutex.lock();
+    defer table_mutex.unlock();
+    if (handles.get(entry.id) != entry or next_call_sequence == std.math.maxInt(u64)) return false;
+    entry.queue_mutex.lock();
+    defer entry.queue_mutex.unlock();
+    if (entry.dead) return false;
+
+    // Assign the sequence at publication so runOne sees commit order across handles.
+    entry.queue.append(entry.allocator, .{ .payload = copy, .sequence = next_call_sequence }) catch return false;
+    next_call_sequence += 1;
+    return true;
+}
+
+fn finishCall(entry: *HandleEntry) void {
+    table_mutex.lock();
+    defer table_mutex.unlock();
+    // The table or its detached owner still holds a reference until the last producer exits.
+    releaseRef(entry);
+    entry.active_calls -= 1;
+    if (entry.active_calls == 0) entry.calls_done.signal();
 }
 
 /// Release the handle. Must be called on the JS thread. Any pending calls that have not been drained yet are dropped (their payloads are freed).
 pub fn release(handle: TsfnHandle) void {
     if (handle.id == 0) return;
 
-    table_mutex.lock();
-    const kv = handles.fetchRemove(handle.id) orelse {
-        table_mutex.unlock();
-        return;
+    // Copy only the token before admission. Teardown can retire the entry while the table is unlocked.
+    const token = blk: {
+        table_mutex.lock();
+        defer table_mutex.unlock();
+        const entry = handles.get(handle.id) orelse return;
+        break :blk entry.token;
     };
-    table_mutex.unlock();
 
-    releaseEntry(kv.value);
+    const lease = admission.beginEvalForGeneration(token.instance_id, token.generation);
+    if (!lease.allowed) return;
+    defer engine.finishEvalEntry(token.instance_id, lease);
+    const instance = instance_map.getInstance(token.instance_id) orelse return;
+    if (instance.generation != lease.generation) return;
+    const ctx = instance.monoCtx() orelse return;
+
+    const entry = blk: {
+        table_mutex.lock();
+        defer table_mutex.unlock();
+        const current = handles.get(handle.id) orelse return;
+        if (current.token.instance_id != token.instance_id or current.token.generation != token.generation) return;
+        break :blk handles.fetchRemove(handle.id).?.value;
+    };
+    releaseEntry(ctx, entry);
 }
 
 /// Release a detached entry. The caller must have removed it from `handles`. JS values are released outside the table lock because freeing one can run a finalizer that re-enters host code.
-fn releaseEntry(entry: *HandleEntry) void {
+fn releaseEntry(ctx: ActiveEngine.Context, entry: *HandleEntry) void {
+    table_mutex.lock();
+    while (entry.active_calls != 0) {
+        if (@import("builtin").is_test) {
+            if (test_only.on_wait) |notify| notify(test_only.context);
+        }
+        entry.calls_done.wait(&table_mutex);
+    }
+    table_mutex.unlock();
 
-    // Mark dead + snapshot the queue under the per-handle mutex so any concurrent `call` that raced past the table lookup observes `dead` before appending, or appends into a queue we're about to drain.
     entry.queue_mutex.lock();
     entry.dead = true;
     var pending = queueTakeAll(entry);
     entry.queue_mutex.unlock();
 
     // Free dropped payloads.
-    for (pending.items) |pc| {
-        std.heap.c_allocator.free(pc.payload);
+    for (pending.queue.items[pending.head..]) |pc| {
+        entry.allocator.free(pc.payload);
         entry.resources.release(.tsfn_call, pc.payload.len);
     }
-    pending.deinit(std.heap.c_allocator);
+    pending.queue.deinit(entry.allocator);
 
-    // Free the pinned value on the JS thread (freeValue requires a live ctx).
-    if (engine.getContext(entry.instance_id)) |ctx| {
-        ActiveEngine.freeValue(ctx, entry.pinned);
-    }
-
-    entry.queue.deinit(std.heap.c_allocator);
-    // Removing the table owner does not invalidate concurrent foreign calls or a drain snapshot. The final such user frees the native entry.
+    ActiveEngine.freeValue(ctx, entry.pinned);
+    // A callback can release its own handle while runOne still holds a drain reference.
     releaseRef(entry);
 }
 
@@ -299,7 +339,7 @@ pub fn hasPending(instance_id: i32) bool {
     var it = handles.valueIterator();
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
-        if (entry.instance_id != instance_id) continue;
+        if (entry.token.instance_id != instance_id) continue;
         entry.queue_mutex.lock();
         const pending = !entry.dead and queuePendingLen(entry) != 0;
         entry.queue_mutex.unlock();
@@ -310,7 +350,7 @@ pub fn hasPending(instance_id: i32) bool {
 
 /// Run the oldest payload for this instance across all live handles. The caller owns the microtask checkpoint.
 pub fn runOne(instance_id: i32) bool {
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed or engine_thread.deferredDestroyRequested(lease)) return false;
@@ -323,7 +363,7 @@ pub fn runOne(instance_id: i32) bool {
     var it = handles.valueIterator();
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
-        if (entry.instance_id != instance_id) continue;
+        if (entry.token.instance_id != instance_id) continue;
         entry.queue_mutex.lock();
         if (!entry.dead) {
             if (queueFront(entry)) |front| {
@@ -352,29 +392,30 @@ pub fn runOne(instance_id: i32) bool {
     }
     const pending = queuePopFront(entry).?;
     if (queuePendingLen(entry) == 0) {
-        queueClear(entry, std.heap.c_allocator);
+        queueClear(entry, entry.allocator);
     }
     const callback = ActiveEngine.dupValue(ctx, entry.pinned);
     entry.queue_mutex.unlock();
     defer {
-        std.heap.c_allocator.free(pending.payload);
+        entry.allocator.free(pending.payload);
         entry.resources.release(.tsfn_call, pending.payload.len);
     }
     defer ActiveEngine.freeValue(ctx, callback);
 
-    const global = ActiveEngine.getGlobalObject(ctx);
-    defer ActiveEngine.freeValue(ctx, global);
-    const arg = ActiveEngine.newStringVal(ctx, pending.payload);
-    defer ActiveEngine.freeValue(ctx, arg);
-    const args = [_]ActiveEngine.Value{arg};
-    if (ActiveEngine.callFunction(ctx, callback, global, &args)) |result| ActiveEngine.freeValue(ctx, result);
+    if (dispatch.createArgument(ctx, .{ .string = pending.payload })) |arg| {
+        defer ActiveEngine.freeValue(ctx, arg);
+        const global = ActiveEngine.getGlobalObject(ctx);
+        defer ActiveEngine.freeValue(ctx, global);
+        const args = [_]ActiveEngine.Value{arg};
+        if (ActiveEngine.callFunction(ctx, callback, global, &args)) |result| ActiveEngine.freeValue(ctx, result);
+    }
     _ = queued.end();
     return true;
 }
 
 pub fn drainPending(instance_id: i32) usize {
     // The Driver may reach this path outside engine.evalScript. Keep the context admitted across callback and microtask execution.
-    const engine_thread = @import("engine_thread.zig");
+    const engine_thread = @import("owner_admission.zig");
     const lease = engine_thread.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return 0;
@@ -398,7 +439,7 @@ fn pendingCount(instance_id: i32) usize {
     var it = handles.valueIterator();
     while (it.next()) |entry_ptr| {
         const entry = entry_ptr.*;
-        if (entry.instance_id != instance_id) continue;
+        if (entry.token.instance_id != instance_id) continue;
         entry.queue_mutex.lock();
         if (!entry.dead) count += queuePendingLen(entry);
         entry.queue_mutex.unlock();
@@ -407,35 +448,52 @@ fn pendingCount(instance_id: i32) usize {
 }
 
 /// Wake the instance's event loop so it drains.
-fn signalInstance(instance_id: i32) void {
-    instance_map.withInstance(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) void {
-            inst.loop.wake();
-        }
-    }{});
-    @import("js_event_loop").host_wake.notify(instance_id);
+fn signalInstance(token: dispatch.InstanceToken) void {
+    if (@import("builtin").is_test) {
+        if (test_only.before_wake) |pause| pause(test_only.context);
+    }
+    dispatch.wakeInstanceWithToken(token);
 }
 
-// ---------------------------------------------------------------------------
-// Test-only helper — not exported publicly via root.zig. Used to cleanly tear down the global table between tests that exercise failure paths. Real consumers should rely on `release` + instance destruction.
-// ---------------------------------------------------------------------------
+pub const test_only = if (@import("builtin").is_test) struct {
+    pub var context: ?*anyopaque = null;
+    pub var on_wait: ?*const fn (?*anyopaque) void = null;
+    pub var before_wake: ?*const fn (?*anyopaque) void = null;
+} else struct {};
 
-/// Release every handle owned by `instance_id`. This performs no allocation:
-/// teardown must be able to invalidate all handles even under OOM.
+/// Release every handle owned by the instance without allocating, including under OOM.
 pub fn releaseAllForInstance(instance_id: i32) void {
-    while (true) {
-        table_mutex.lock();
-        var found_id: ?u64 = null;
-        var it = handles.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.*.instance_id == instance_id) {
-                found_id = kv.key_ptr.*;
-                break;
-            }
-        }
-        const entry = if (found_id) |id| handles.fetchRemove(id).?.value else null;
-        table_mutex.unlock();
-        const detached = entry orelse break;
-        releaseEntry(detached);
+    // Teardown owns the context after draining eval leases. An explicit bulk release must acquire its own lease.
+    const generation = instance_map.generationOf(instance_id) orelse return;
+    const tearing_down = admission.isTeardownOwnerThread(instance_id, generation);
+    const lease = if (tearing_down) null else admission.beginEvalForGeneration(instance_id, generation);
+    if (lease) |eval| {
+        if (!eval.allowed) return;
+    }
+    defer if (lease) |eval| engine.finishEvalEntry(instance_id, eval);
+    const instance = instance_map.getInstance(instance_id) orelse return;
+    if (instance.generation != generation) return;
+    const ctx = instance.monoCtx() orelse return;
+
+    var detached: ?*HandleEntry = null;
+    table_mutex.lock();
+    var it = handles.iterator();
+    while (it.next()) |kv| {
+        const entry = kv.value_ptr.*;
+        if (entry.token.instance_id != instance_id or entry.token.generation != generation) continue;
+        entry.next_teardown = detached;
+        detached = entry;
+
+        // Removal invalidates the iterator but leaves the remaining slots in place.
+        const next_index = it.index;
+        handles.removeByPtr(kv.key_ptr);
+        it = handles.iterator();
+        it.index = next_index;
+    }
+    table_mutex.unlock();
+
+    while (detached) |entry| {
+        detached = entry.next_teardown;
+        releaseEntry(ctx, entry);
     }
 }

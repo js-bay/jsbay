@@ -147,11 +147,7 @@ public sealed class ResourceGlobalUsage
 /// <summary>Any-thread ops view of one live instance. Lengths only; may tear across locks.</summary>
 public sealed class InstanceSnapshot
 {
-    public int InstanceId
-    {
-        get; init;
-    }
-    public ulong Generation
+    public ulong Engine
     {
         get; init;
     }

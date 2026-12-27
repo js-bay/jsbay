@@ -12,8 +12,8 @@ extern "C" {
 typedef void (*jsbay_node_destroy_callback_t)(void *user_data);
 typedef void (*jsbay_node_task_observer_t)(void *user_data, bool entering);
 
-/* Creates an Engine wrapper for a caller-owned instance id. The caller retains user_data until this function succeeds. The log handler follows the JsBay C ABI callback rules and runs only while the Engine is alive. After a successful return, destroy_callback receives user_data exactly once after the native engine is destroyed. It may release native and Node-API references, including during environment cleanup, but must not call JavaScript or create or use JsBay values. */
-napi_value jsbay_node_create(napi_env env, int instance_id, jsbay_log_handler_t log_handler, void *user_data, jsbay_node_destroy_callback_t destroy_callback);
+/* Creates an Engine wrapper around a new library-allocated engine. The caller retains user_data until this function succeeds. The log handler follows the JsBay C ABI callback rules and runs only while the Engine is alive. After a successful return, destroy_callback receives user_data exactly once after the native engine is destroyed. It may release native and Node-API references, including during environment cleanup, but must not call JavaScript or create or use JsBay values. */
+napi_value jsbay_node_create(napi_env env, jsbay_log_handler_t log_handler, void *user_data, jsbay_node_destroy_callback_t destroy_callback);
 
 /* Requests engine shutdown. It is safe to call repeatedly. */
 void jsbay_node_close(napi_env env, napi_value engine);

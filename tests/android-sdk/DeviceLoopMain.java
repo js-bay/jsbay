@@ -9,7 +9,7 @@ public final class DeviceLoopMain {
   public static void main(String[] args) {
     Looper.prepare();
     ConsumerMain.main(args);
-    try (Engine engine = new Engine(7130)) {
+    try (Engine engine = new Engine()) {
       boolean[] timerRan = {false};
       try (Value callback =
               engine.bind(

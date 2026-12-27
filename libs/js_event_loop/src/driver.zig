@@ -16,10 +16,12 @@ pub const Driver = struct {
     /// Orthogonal to `mode`: attached+suspended is the Hide/Show keep-alive shape.
     suspended: bool = false,
     attached: ?Attached = null,
-    scheduled: bool = false,
-    scheduled_delay: ?u64 = null,
-    /// Host.schedule / race soft-cancel pairs in flight. detach waits so Host may free context only after cancel returns.
-    host_ops_in_flight: usize = 0,
+    binding_epoch: u64 = 0,
+    /// The thread draining Host requests, including the final cancel during teardown.
+    host_reconciling: ?std.Thread.Id = null,
+    desired: Desired = .none,
+    /// Published before schedule so a callback can consume it even before schedule returns.
+    armed_at: ?u64 = null,
     host_ops_cv: zev.Condition = .init,
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_error: ?Error = null,
@@ -30,7 +32,14 @@ pub const Driver = struct {
     /// Absolute ms for an installed Loop virtual clock. Tests set via `testing.setNow` (strict), `testing.clampNow` / `testing.advance` (clamp); production leaves it null so `Loop` uses the system monotonic clock.
     loop_clock_ms: ?u64 = null,
 
-    const Mode = enum { idle, running, attached };
+    const Mode = enum { idle, running, attached, detaching };
+
+    const Desired = union(enum) {
+        none,
+        schedule_at: u64,
+        /// A resume can queue a deadline behind a required soft cancel.
+        cancel: ?u64,
+    };
 
     const Attached = struct {
         host: Host,
@@ -55,7 +64,7 @@ pub const Driver = struct {
     /// A platform event loop schedules `task` once after `delay_ms`. It replaces an earlier unexecuted task.
     /// `cancel` is soft: drop the pending task only; the Host must stay reusable for later `schedule` (suspend/resume). Hard teardown belongs to detach/destroy on the SDK side.
     /// Both `schedule` and `cancel` may run from any thread.
-    /// `detach` waits for in-flight `schedule` (+ race soft-cancel) before its own `cancel`, so Host may free `context` only after that final cancel returns.
+    /// The Host may free `context` after `detach` returns. Host callbacks must leave teardown to the platform owner outside the callback.
     pub const Host = struct {
         context: ?*anyopaque,
         schedule: *const fn (?*anyopaque, u64, *const fn (?*anyopaque) callconv(.c) void, ?*anyopaque) callconv(.c) bool,
@@ -245,12 +254,8 @@ pub const Driver = struct {
     pub fn suspendScheduling(self: *Driver) void {
         self.state_mutex.lock();
         self.suspended = true;
-        const attached = self.attached;
-        const was_scheduled = self.scheduled;
-        self.scheduled = false;
-        self.scheduled_delay = null;
-        self.state_mutex.unlock();
-        if (was_scheduled) if (attached) |entry| entry.host.cancel(entry.host.context);
+        self.clearSchedules(self.armed_at != null);
+        _ = self.reconcileHost(null);
         // Wake blocking `run`/`runFor` waiters so they observe the suspended gate instead of sleeping on a timer deadline.
         self.loop.wake();
     }
@@ -292,7 +297,7 @@ pub const Driver = struct {
         const mode: u8 = switch (self.mode) {
             .idle => 0,
             .running => 1,
-            .attached => 2,
+            .attached, .detaching => 2,
         };
         return .{ .mode = mode, .flags = flags };
     }
@@ -317,73 +322,80 @@ pub const Driver = struct {
             self.state_mutex.unlock();
             return error.AlreadyRunning;
         }
-        if (self.attached != null) {
+        if (self.mode != .idle) {
             self.state_mutex.unlock();
             return error.Attached;
         }
         self.last_error = null;
         self.failed.store(false, .release);
         self.stop_requested = false;
+        self.binding_epoch += 1;
         self.mode = .attached;
         self.attached = .{ .host = host, .drive = drive, .context = context };
-        self.state_mutex.unlock();
-
-        if (!self.scheduleAttachedUnlocked(0)) {
-            self.state_mutex.lock();
-            // Roll back only while this attach still owns the slot (detach may have raced).
-            const still_ours = self.attached != null;
-            if (still_ours) {
-                self.attached = null;
-                self.scheduled = false;
-                self.scheduled_delay = null;
-                self.mode = .idle;
-            }
-            self.state_mutex.unlock();
-            // Only cancel if we still owned the slot. If detach raced, it already drained host_ops and cancelled.
-            // Hosts that arm before returning false still need a soft cancel; race cancels already ran unlocked.
-            if (still_ours) host.cancel(host.context);
-            return error.ScheduleFailed;
-        }
+        if (!self.suspended) self.desired = .{ .schedule_at = 0 };
+        if (!self.reconcileHost(self.binding_epoch)) return error.ScheduleFailed;
     }
 
     /// Must run on the platform owner thread. It never blocks and schedules the next needed platform callback itself.
     pub fn runAttached(self: *Driver, hooks: Hooks) void {
         self.state_mutex.lock();
-        const usable = self.mode == .attached and self.attached != null and self.last_error == null and !self.suspended;
+        const usable = self.mode == .attached and self.last_error == null and !self.suspended;
+        const epoch = self.binding_epoch;
         self.state_mutex.unlock();
         if (!usable) return;
-        const next = self.runOnce(hooks);
-        if (self.isSuspended()) return;
-        if (next) |deadline| {
-            const current = self.now();
-            self.scheduleAttached(if (deadline == 0 or deadline <= current) 0 else deadline - current);
+        const next = self.runOnce(hooks) orelse return;
+        self.state_mutex.lock();
+        if (self.binding_epoch != epoch) {
+            self.state_mutex.unlock();
+            return;
         }
+        self.scheduleLocked(next);
     }
 
     /// Must be called by the platform owner after it has excluded further callbacks.
-    /// Waits for any in-flight Host.schedule / race soft-cancel pair so Host may free `context` only after this cancel returns.
+    /// A Host callback cannot detach its own binding because teardown must wait for that callback to return.
     pub fn detach(self: *Driver) void {
         self.state_mutex.lock();
-        const attached = self.attached;
-        self.attached = null;
-        self.scheduled = false;
-        self.scheduled_delay = null;
-        if (self.mode == .attached) {
-            self.mode = .idle;
-            self.stop_requested = false;
+        if (self.host_reconciling == std.Thread.getCurrentId()) {
+            @panic("Cannot detach a driver from its own Host callback");
         }
-        while (self.host_ops_in_flight != 0) {
-            self.host_ops_cv.wait(&self.state_mutex);
+        if (self.mode == .detaching) {
+            self.waitForDetach();
+        } else if (self.mode == .attached) {
+            self.closeBinding();
         }
         self.state_mutex.unlock();
-        if (attached) |entry| entry.host.cancel(entry.host.context);
+    }
+
+    fn waitForDetach(self: *Driver) void {
+        const epoch = self.binding_epoch;
+        while (self.mode == .detaching and self.binding_epoch == epoch) self.host_ops_cv.wait(&self.state_mutex);
+    }
+
+    /// Requires state_mutex and an attached binding. Keep the slot exclusive through the final cancel.
+    fn closeBinding(self: *Driver) void {
+        const host = self.attached.?.host;
+        self.binding_epoch += 1;
+        self.mode = .detaching;
+        self.attached = null;
+        self.stop_requested = false;
+        // A schedule still inside the Host needs its own soft cancel before final teardown.
+        self.clearSchedules(self.host_reconciling != null and self.armed_at != null);
+        while (self.host_reconciling != null) self.host_ops_cv.wait(&self.state_mutex);
+        self.host_reconciling = std.Thread.getCurrentId();
+        self.state_mutex.unlock();
+        host.cancel(host.context);
+        self.state_mutex.lock();
+        self.host_reconciling = null;
+        self.mode = .idle;
+        self.host_ops_cv.broadcast();
     }
 
     fn beginRun(self: *Driver) Error!void {
         self.state_mutex.lock();
         defer self.state_mutex.unlock();
         if (self.last_error != null) return error.ScheduleFailed;
-        if (self.mode == .attached) return error.Attached;
+        if (self.mode == .attached or self.mode == .detaching) return error.Attached;
         if (self.mode == .running) return error.AlreadyRunning;
         if (self.scheduler.isTurnActive() or !self.scheduler.allowsQueuedWork()) return error.AlreadyRunning;
         // Keep Loop.run_state aligned so owner wake-skip covers the whole blocking run,
@@ -425,72 +437,92 @@ pub const Driver = struct {
         if (native) |left| if (host) |right| return @min(left, right) else return left;
         return host;
     }
-    fn scheduleAttached(self: *Driver, delay_ms: u64) void {
-        _ = self.scheduleAttachedUnlocked(delay_ms);
-    }
-    /// Releases `state_mutex` before Host.schedule and before any race soft-cancel (R2/R3: Host must not run under Driver locks).
-    /// Increments `host_ops_in_flight` across schedule + optional race cancel so detach cannot free Host context underneath.
-    fn scheduleAttachedUnlocked(self: *Driver, delay_ms: u64) bool {
+    fn scheduleAttached(self: *Driver, deadline: u64) void {
         self.state_mutex.lock();
-        const attached = self.attached orelse {
+        self.scheduleLocked(deadline);
+    }
+
+    /// Requires state_mutex and releases it before returning. Zero is earlier than every timer deadline.
+    fn scheduleLocked(self: *Driver, deadline: u64) void {
+        if (self.mode != .attached or self.last_error != null or self.suspended or self.stop_requested) {
             self.state_mutex.unlock();
-            return true;
+            return;
+        }
+        if (self.armed_at) |armed| {
+            if (armed <= deadline) {
+                self.state_mutex.unlock();
+                return;
+            }
+        }
+        self.desired = switch (self.desired) {
+            .none => .{ .schedule_at = deadline },
+            .schedule_at => |pending| .{ .schedule_at = @min(pending, deadline) },
+            .cancel => |pending| .{ .cancel = @min(pending orelse deadline, deadline) },
         };
-        if (self.last_error != null) {
-            self.state_mutex.unlock();
-            return false;
-        }
-        if (self.suspended or self.stop_requested) {
-            self.state_mutex.unlock();
-            return true;
-        }
-        if (self.scheduled and (self.scheduled_delay orelse 0) == 0) {
-            self.state_mutex.unlock();
-            return true;
-        }
-        if (self.scheduled and delay_ms != 0) {
-            self.state_mutex.unlock();
-            return true;
-        }
-        const host = attached.host;
-        self.host_ops_in_flight += 1;
-        // A host callback can finish on its owner before schedule returns on the notifying thread. Publish the pending slot first so completion can clear it permanently.
-        self.scheduled = true;
-        self.scheduled_delay = delay_ms;
-        self.state_mutex.unlock();
-        const ok = host.schedule(host.context, delay_ms, attachedTrampoline, self);
-        self.state_mutex.lock();
-        // If detach/suspend raced, ignore a late schedule success and soft-cancel outside the lock.
-        if (self.attached == null or self.suspended or self.stop_requested or self.last_error != null) {
-            const failed = self.last_error != null;
-            self.state_mutex.unlock();
-            if (ok) host.cancel(host.context);
-            self.state_mutex.lock();
-            std.debug.assert(self.host_ops_in_flight != 0);
-            self.host_ops_in_flight -= 1;
-            self.host_ops_cv.broadcast();
-            self.state_mutex.unlock();
-            return !failed;
-        }
-        if (!ok) {
-            self.scheduled = false;
-            self.scheduled_delay = null;
-            self.last_error = error.ScheduleFailed;
-            self.failed.store(true, .release);
-        }
-        std.debug.assert(self.host_ops_in_flight != 0);
-        self.host_ops_in_flight -= 1;
-        self.host_ops_cv.broadcast();
-        self.state_mutex.unlock();
-        return ok;
+        _ = self.reconcileHost(null);
     }
+
+    /// A queued cancel must survive repeated suspends and callbacks that consume pending wakes.
+    fn clearSchedules(self: *Driver, cancel: bool) void {
+        self.armed_at = null;
+        self.desired = if (cancel or self.desired == .cancel) .{ .cancel = null } else .none;
+    }
+
+    /// Enter with state_mutex held and return unlocked. Producers only merge requests while another thread owns the Host.
+    fn reconcileHost(self: *Driver, attach_epoch: ?u64) bool {
+        defer self.state_mutex.unlock();
+        if (self.host_reconciling != null or self.desired == .none) return true;
+        const host = self.attached.?.host;
+        self.host_reconciling = std.Thread.getCurrentId();
+        var accepted = true;
+        while (self.desired != .none) {
+            const action = self.desired;
+            self.desired = .none;
+            switch (action) {
+                .none => unreachable,
+                .cancel => |next| {
+                    if (next) |deadline| self.desired = .{ .schedule_at = deadline };
+                    self.state_mutex.unlock();
+                    host.cancel(host.context);
+                    self.state_mutex.lock();
+                },
+                .schedule_at => |deadline| {
+                    if (self.stop_requested) continue;
+                    self.armed_at = deadline;
+                    self.state_mutex.unlock();
+                    const delay = if (deadline == 0) 0 else deadline -| self.now();
+                    const ok = host.schedule(host.context, delay, attachedTrampoline, self);
+                    self.state_mutex.lock();
+                    if (!ok) {
+                        accepted = false;
+                        self.armed_at = null;
+                        if (self.mode == .attached) {
+                            self.last_error = error.ScheduleFailed;
+                            self.failed.store(true, .release);
+                            self.desired = .none;
+                        }
+                    }
+                },
+            }
+        }
+        self.host_reconciling = null;
+        self.host_ops_cv.broadcast();
+        if (!accepted and attach_epoch != null) {
+            if (attach_epoch == self.binding_epoch) {
+                self.closeBinding();
+            } else {
+                self.waitForDetach();
+            }
+        }
+        return accepted;
+    }
+
     fn attachedTrampoline(context: ?*anyopaque) callconv(.c) void {
         const self: *Driver = @ptrCast(@alignCast(context.?));
         self.state_mutex.lock();
         const attached = self.attached;
         const suspended = self.suspended;
-        self.scheduled = false;
-        self.scheduled_delay = null;
+        self.clearSchedules(false);
         self.state_mutex.unlock();
         if (suspended) return;
         if (attached) |entry| entry.drive(entry.context);

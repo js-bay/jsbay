@@ -6,6 +6,7 @@ const backend = @import("../backend.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
 const instance_map = @import("../runtime/instance_map.zig");
+const io = @import("../platform/io.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -214,4 +215,107 @@ test "dispatch: deferred destroy runs after its owner callback leaves" {
     dispatch.leaveTaskOwnerFrame(&frame);
     try testing.expectEqual(@as(u64, 17), deferred_destroy_test_generation.load(.seq_cst));
     try testing.expect(!deferred_destroy_test_inside_owner.load(.seq_cst));
+}
+
+const WakeEntry = enum { wake_async, dispatch_task, post_task };
+
+const BlockingHost = struct {
+    armed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    task: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    task_context: ?*anyopaque = null,
+
+    fn schedule(context: ?*anyopaque, _: u64, task: *const fn (?*anyopaque) callconv(.c) void, task_context: ?*anyopaque) callconv(.c) bool {
+        const self: *BlockingHost = @ptrCast(@alignCast(context.?));
+        if (self.armed.load(.seq_cst)) {
+            self.entered.store(true, .seq_cst);
+            while (!self.release.load(.seq_cst)) std.Thread.yield() catch {};
+            return true;
+        }
+        self.task = task;
+        self.task_context = task_context;
+        return true;
+    }
+
+    fn cancel(_: ?*anyopaque) callconv(.c) void {}
+};
+
+const BlockedWaker = struct {
+    entry: WakeEntry,
+    instance_id: i32,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn run(self: *BlockedWaker) void {
+        switch (self.entry) {
+            .wake_async => engine.wakeAsync(self.instance_id),
+            .dispatch_task => _ = engine.dispatchTask(self.instance_id, "0;"),
+            .post_task => _ = dispatch.postTask(self.instance_id, .{ .ctx = null, .run = bumpTaskFlag }),
+        }
+        self.done.store(true, .seq_cst);
+    }
+};
+
+const OtherEngineProbe = struct {
+    blocked_id: i32,
+    other_id: i32,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn run(self: *OtherEngineProbe) void {
+        const blocked_generation = instance_map.generationOf(self.blocked_id);
+        const other_generation = instance_map.generationOf(self.other_id);
+        const posted = dispatch.postTask(self.other_id, .{ .ctx = null, .run = bumpTaskFlag });
+        self.ok.store(blocked_generation != null and other_generation != null and posted, .seq_cst);
+        self.done.store(true, .seq_cst);
+    }
+};
+
+fn waitForAtomicFlag(flag: *const std.atomic.Value(bool), timeout_ms: i64) bool {
+    const deadline = io.monotonicMilliseconds() + timeout_ms;
+    while (!flag.load(.seq_cst)) {
+        if (io.monotonicMilliseconds() >= deadline) return false;
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
+
+fn expectRegistryOpenWhileHostScheduleBlocks(entry: WakeEntry, blocked_id: i32, other_id: i32) !void {
+    task_flag.store(0, .seq_cst);
+    try testing.expect(engine.create(blocked_id, .{}));
+    defer engine.destroy(blocked_id);
+    try testing.expect(engine.create(other_id, .{}));
+    defer engine.destroy(other_id);
+    defer dispatch.releaseAllTasksForInstance(blocked_id);
+    defer dispatch.releaseAllTasksForInstance(other_id);
+
+    var host = BlockingHost{};
+    try engine.attachLoop(blocked_id, .{ .context = &host, .schedule = BlockingHost.schedule, .cancel = BlockingHost.cancel });
+    const initial_turn = host.task orelse return error.NoScheduledTurn;
+    initial_turn(host.task_context);
+    host.armed.store(true, .seq_cst);
+
+    var waker = BlockedWaker{ .entry = entry, .instance_id = blocked_id };
+    const waker_thread = try std.Thread.spawn(.{}, BlockedWaker.run, .{&waker});
+    defer {
+        host.release.store(true, .seq_cst);
+        waker_thread.join();
+    }
+    try testing.expect(waitForAtomicFlag(&host.entered, 5_000));
+
+    var probe = OtherEngineProbe{ .blocked_id = blocked_id, .other_id = other_id };
+    const probe_thread = try std.Thread.spawn(.{}, OtherEngineProbe.run, .{&probe});
+    defer {
+        host.release.store(true, .seq_cst);
+        probe_thread.join();
+    }
+    try testing.expect(waitForAtomicFlag(&probe.done, 5_000));
+    try testing.expect(probe.ok.load(.seq_cst));
+    try testing.expect(!waker.done.load(.seq_cst));
+}
+
+test "dispatch: a blocked host schedule during wake does not hold the instance registry" {
+    try expectRegistryOpenWhileHostScheduleBlocks(.wake_async, 5_560, 5_570);
+    try expectRegistryOpenWhileHostScheduleBlocks(.dispatch_task, 5_561, 5_571);
+    try expectRegistryOpenWhileHostScheduleBlocks(.post_task, 5_562, 5_572);
 }

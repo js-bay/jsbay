@@ -34,7 +34,7 @@ RunLoopDeliveryChild("--wrong-thread-post");
 RunLoopDeliveryChild("--derived-base-context");
 RunLoopDeliveryChild("--null-context");
 RunLoopStatusLockOrder();
-using (var engine = new Engine(41001))
+using (var engine = new Engine())
 {
     var sourceBytes = new byte[] { 255, 52, 48, 43, 50, 255 };
     using (var byteAnswer = engine.Evaluate(sourceBytes.AsSpan(1, 4)))
@@ -224,14 +224,14 @@ using (var engine = new Engine(41001))
     var old = engine.Evaluate("1", "old.js");
     engine.Close();
     Check.Equal(Status.StaleValue, Check.Throws<JsBayException>(() => old.Number(), "old value after engine close").Status, "destroyed engine makes old Value stale");
-    using var rebuilt = new Engine(41001);
+    using var rebuilt = new Engine();
     Check.Throws<JsBayException>(() => old.Number(), "old object never revives after ID reuse");
     old.Dispose();
     using var live = rebuilt.Evaluate("40 + 2", "new.js");
     Check.Equal(42d, live.Number(), "rebuilt engine");
 }
 
-using (var engine = new Engine(41006))
+using (var engine = new Engine())
 {
     var stopped = false;
     var callbackThreadId = 0;
@@ -248,7 +248,7 @@ using (var engine = new Engine(41006))
     Check.Equal(ownerThreadId, callbackThreadId, "timer callback runs on the SynchronizationContext owner");
 }
 
-using (var engine = new Engine(41007))
+using (var engine = new Engine())
 {
     var closedFromTimer = false;
     var laterCallbackRan = false;
@@ -269,13 +269,13 @@ using (var engine = new Engine(41007))
     Check.Equal(false, laterCallbackRan, "timer close cancels later callbacks");
 }
 
-using (var rebuilt = new Engine(41007))
+using (var rebuilt = new Engine())
 {
     using var value = rebuilt.Evaluate("40 + 2", "rebuilt-after-timer-close.js");
-    Check.Equal(42d, value.Number(), "timer close releases the instance ID");
+    Check.Equal(42d, value.Number(), "timer close releases the engine");
 }
 
-using (var submitted = new Engine(41010))
+using (var submitted = new Engine())
 {
     var outcomes = new List<SubmissionResult>();
     var postedBytes = System.Text.Encoding.UTF8.GetBytes("globalThis.__dotnetSubmission = 40 + 2");
@@ -307,7 +307,7 @@ using (var submitted = new Engine(41010))
     {
         Marshal.Copy(bytes, 0, errorData, bytes.Length);
         var complete = typeof(Engine).GetMethod("CompleteSubmission", BindingFlags.NonPublic | BindingFlags.Static)!;
-        complete.Invoke(null, new object?[] { 0, 0UL, (int)SubmissionStatus.Exception, errorData, (nuint)bytes.Length, GCHandle.ToIntPtr(handle) });
+        complete.Invoke(null, new object?[] { 0UL, (int)SubmissionStatus.Exception, errorData, (nuint)bytes.Length, GCHandle.ToIntPtr(handle) });
     }
     finally { Marshal.FreeHGlobal(errorData); }
     Check.Equal(1, outcomes.Count, "dotnet malformed diagnostic completes exactly once");
@@ -315,7 +315,7 @@ using (var submitted = new Engine(41010))
     Check.Contains("\uFFFD", outcomes[0].Error, "dotnet malformed diagnostic uses replacement text");
 }
 
-using (var malformedDiagnostic = new Engine(41012))
+using (var malformedDiagnostic = new Engine())
 {
     var outcomes = new List<SubmissionResult>();
     Check.Equal(true, malformedDiagnostic.PostScript("throw '\\uD800'", "submission-malformed-diagnostic.js", outcomes.Add), "dotnet malformed diagnostic submission admission");
@@ -325,7 +325,7 @@ using (var malformedDiagnostic = new Engine(41012))
     Check.Contains("\uFFFD", outcomes[0].Error, "dotnet malformed diagnostic uses replacement text");
 }
 
-using (var busySubmitted = new Engine(41011))
+using (var busySubmitted = new Engine())
 {
     var entered = new ManualResetEventSlim();
     var controllerFinished = new ManualResetEventSlim();
@@ -355,7 +355,7 @@ var ownerContext = SynchronizationContext.Current;
 try
 {
     SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
-    using var engine = new Engine(41008);
+    using var engine = new Engine();
     var stopped = false;
     var ownerThreadId = Environment.CurrentManagedThreadId;
     var callbackThreadId = 0;
@@ -375,9 +375,9 @@ finally
     SynchronizationContext.SetSynchronizationContext(ownerContext);
 }
 
-var closedStopEngine = new Engine(41009);
+var closedStopEngine = new Engine();
 closedStopEngine.Close();
-using (var replacement = new Engine(41009))
+using (var replacement = new Engine())
 {
     Check.Equal(false, closedStopEngine.StopLoop(), "closed Engine cannot stop a replacement loop");
     var replacementStopped = false;
@@ -391,7 +391,7 @@ using (var replacement = new Engine(41009))
     Check.Equal(true, replacementStopped, "replacement Engine can stop its own loop");
 }
 
-using (var engine = new Engine(41002))
+using (var engine = new Engine())
 {
     using var closing = engine.Bind("closeFromCallback", (_, _) =>
     {
@@ -403,7 +403,7 @@ using (var engine = new Engine(41002))
         "close from callback prevents publication");
 }
 
-using (var engine = new Engine(41003))
+using (var engine = new Engine())
 {
     using var ready = new ManualResetEventSlim(false);
     using var callback = engine.Bind("ready", (_, _) => { ready.Set(); return engine.Undefined(); });
@@ -424,7 +424,7 @@ using (var engine = new Engine(41003))
     interrupter.GetAwaiter().GetResult();
 }
 
-using (var engine = new Engine(41004))
+using (var engine = new Engine())
 {
     using var sync = engine.BindSync("nativeFetch", TimeSpan.FromSeconds(2), call =>
     {
@@ -445,7 +445,7 @@ using (var engine = new Engine(41004))
     Check.Equal(Status.StaleValue, late!.TryResolveString("1"), "late completion is stale");
 }
 
-using (var engine = new Engine(41005))
+using (var engine = new Engine())
 {
     using var entered = new ManualResetEventSlim(false);
     SyncCompletion? cancelled = null;
@@ -597,7 +597,7 @@ static void RunRejectedPostChild(int acceptedPosts)
     SynchronizationContext.SetSynchronizationContext(context);
     try
     {
-        using var engine = new Engine(41901 + acceptedPosts);
+        using var engine = new Engine();
 
         var callbackRan = false;
         Value? callback = null;
@@ -629,7 +629,7 @@ static void RunLaterRejectedPostChild()
     SynchronizationContext.SetSynchronizationContext(context);
     try
     {
-        using var engine = new Engine(41902);
+        using var engine = new Engine();
         if (!context.FirstAccepted.Wait(TimeSpan.FromSeconds(2)))
         {
             throw new TimeoutException("SynchronizationContext did not accept the initial loop delivery");
@@ -673,7 +673,7 @@ static void RunWrongThreadPostChild()
     SynchronizationContext.SetSynchronizationContext(context);
     try
     {
-        using var engine = new Engine(41903);
+        using var engine = new Engine();
         var callbackRan = false;
         using var callback = engine.Bind("deliveryMustNotRun", (_, _) =>
         {
@@ -706,7 +706,7 @@ static void RunLoopStatusLockOrder()
     Engine.TestLoopStatusBeforeNativeQuery = value => held = value;
     try
     {
-        using var engine = new Engine(41906);
+        using var engine = new Engine();
         _ = engine.ClearInterrupt();
         Check.Equal(false, held, "native loop status query does not hold the managed loop gate");
     }
@@ -723,7 +723,7 @@ static void RunDerivedBaseContextChild()
     SynchronizationContext.SetSynchronizationContext(new DerivedBaseSynchronizationContext());
     try
     {
-        using var engine = new Engine(41904);
+        using var engine = new Engine();
         var stopped = false;
         using var stop = engine.Bind("stopLoop", (_, _) =>
         {
@@ -746,7 +746,7 @@ static void RunNullContextChild()
     SynchronizationContext.SetSynchronizationContext(null);
     try
     {
-        using var engine = new Engine(41905);
+        using var engine = new Engine();
         var stopped = false;
         using var stop = engine.Bind("stopLoop", (_, _) =>
         {

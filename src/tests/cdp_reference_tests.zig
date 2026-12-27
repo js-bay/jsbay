@@ -9,7 +9,7 @@ const backend = @import("../backend.zig");
 const debugger_mod = @import("../inspector/debugger.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const engine = @import("../engine.zig");
-const engine_thread = @import("../runtime/engine_thread.zig");
+const engine_thread = @import("../runtime/owner_admission.zig");
 const inspector = @import("../inspector/root.zig");
 const inspector_state = @import("../inspector/root.zig").state;
 const host_value = @import("../abi/host_value.zig");
@@ -1202,7 +1202,7 @@ test "cdp: Runtime.evaluate can stop its inspector from a native host callback" 
     try testing.expect(closed);
 }
 
-fn runReentrantStopDestroy(start_engine_thread: bool, target_id: []const u8) !void {
+fn runReentrantStopDestroy(target_id: []const u8) !void {
     const alloc = testing.allocator;
     var session = try openSession(alloc, target_id);
     var host = ReentrantDestroyHost{ .handle = session.handle, .instance_id = session.id };
@@ -1220,17 +1220,10 @@ fn runReentrantStopDestroy(start_engine_thread: bool, target_id: []const u8) !vo
         ReentrantDestroyHost.call,
         @ptrCast(&host),
     ));
-    if (start_engine_thread) {
-        try testing.expect(engine_thread.threadStart(session.id));
-        var spins: usize = 0;
-        while (engine_thread.threadId(session.id) == 0 and spins < 1_000) : (spins += 1) io.sleepMs(1);
-        try testing.expect(engine_thread.threadId(session.id) != 0);
-    } else {
-        pump_thread = try std.Thread.spawn(.{}, PumpProbe.run, .{&pump});
-        var spins: usize = 0;
-        while (pump.thread_id.load(.seq_cst) == 0 and spins < 1_000) : (spins += 1) io.sleepMs(1);
-        try testing.expect(pump.thread_id.load(.seq_cst) != 0);
-    }
+    pump_thread = try std.Thread.spawn(.{}, PumpProbe.run, .{&pump});
+    var spins: usize = 0;
+    while (pump.thread_id.load(.seq_cst) == 0 and spins < 1_000) : (spins += 1) io.sleepMs(1);
+    try testing.expect(pump.thread_id.load(.seq_cst) != 0);
 
     const response_start = session.got.items.len;
     const request_id = try session.command(
@@ -1239,29 +1232,19 @@ fn runReentrantStopDestroy(start_engine_thread: bool, target_id: []const u8) !vo
     );
     try session.expect(try session.waitResponseId(response_start, request_id, 200));
     try testing.expect(host.called.load(.seq_cst));
-    var spins: usize = 0;
+    spins = 0;
     while (inspector_state.stateByInstance(session.id) != null and spins < 5_000) : (spins += 1) io.sleepMs(1);
     try testing.expect(inspector_state.stateByInstance(session.id) == null);
-    if (!start_engine_thread) {
-        pump.stop.store(true, .seq_cst);
-        if (pump_thread) |thread| thread.join();
-        pump_thread = null;
-        _ = dispatch.tickInstance(session.id);
-    } else {
-        spins = 0;
-        while (engine.getContext(session.id) != null and spins < 5_000) : (spins += 1) io.sleepMs(1);
-    }
+    pump.stop.store(true, .seq_cst);
+    if (pump_thread) |thread| thread.join();
+    pump_thread = null;
+    _ = dispatch.tickInstance(session.id);
     try testing.expect(engine.getContext(session.id) == null);
 }
 
 test "CDP Runtime.evaluate can stop and destroy from a host callback without a worker" {
     if (comptime !backend.supportsDebugger(backend.active_backend)) return;
-    try runReentrantStopDestroy(false, "cdp-reentrant-stop-destroy-main");
-}
-
-test "CDP Runtime.evaluate can stop and destroy from a host callback on the worker" {
-    if (comptime !backend.supportsDebugger(backend.active_backend)) return;
-    try runReentrantStopDestroy(true, "cdp-reentrant-stop-destroy-worker");
+    try runReentrantStopDestroy("cdp-reentrant-stop-destroy-main");
 }
 
 test "inspector.stop from a foreign thread retires JS values until the owner enters again" {
@@ -1296,23 +1279,6 @@ test "inspector.stop from a foreign thread retires JS values until the owner ent
     try testing.expect(result.err == null);
     try testing.expectEqual(@as(usize, 0), inspector_state.retiredStateCount(id));
     engine.destroy(id);
-}
-
-test "foreign stop automatically drains retired values on an idle engine owner" {
-    const id = helpers.nextInstanceId();
-    try testing.expect(engine.create(id, .{}));
-    defer engine.destroy(id);
-    const handle = try inspector.start(id, .{ .port = 0, .target_id = "idle-owner-stop-drain" });
-    try testing.expect(engine_thread.threadStart(id));
-    defer engine_thread.threadStop(id);
-    var spins: usize = 0;
-    while (engine_thread.threadId(id) == 0 and spins < 10_000) : (spins += 1) std.Thread.yield() catch {};
-    try testing.expect(engine_thread.threadId(id) != 0);
-
-    inspector.stop(handle);
-    spins = 0;
-    while (inspector_state.retiredStateCount(id) != 0 and spins < 10_000) : (spins += 1) std.Thread.yield() catch {};
-    try testing.expectEqual(@as(usize, 0), inspector_state.retiredStateCount(id));
 }
 
 test "engine destroy takes ownership of retired inspector values before freeing the context" {

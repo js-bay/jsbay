@@ -100,6 +100,7 @@ pub fn Module(comptime Host: type) type {
             UnsupportedPlatform,
             AlreadyStarted,
             EngineThreadViolation,
+            InstanceNotFound,
             OutOfMemory,
             TransportStartFailed,
         };
@@ -115,7 +116,12 @@ pub fn Module(comptime Host: type) type {
             var transport_started = false;
             errdefer if (!transport_started) transport.deinit();
             const entry_lease = engine_thread.beginEval(instance_id);
-            if (!entry_lease.allowed) return StartError.EngineThreadViolation;
+            if (!entry_lease.allowed) {
+                if (entry_lease.failure == .out_of_memory) return StartError.OutOfMemory;
+                // Admission closes when teardown starts or the instance is gone, which is distinct from a call on the wrong thread.
+                if (Host.instance_map.isTeardownPending(instance_id) or Host.instance_map.generationOf(instance_id) == null) return StartError.InstanceNotFound;
+                return StartError.EngineThreadViolation;
+            }
             defer engine.finishEvalEntry(instance_id, entry_lease);
             if (!state_mod.reserveStartForGeneration(instance_id, entry_lease.generation)) return StartError.AlreadyStarted;
             var reservation_active = true;
@@ -242,9 +248,7 @@ pub fn Module(comptime Host: type) type {
                 return;
             }
             state_mod.waitForTasks(state);
-            const running_owner = engine_thread.threadId(state.instance_id);
-            const owner_thread_id = if (running_owner != 0) running_owner else state.engine_thread_id.load(.seq_cst);
-            state.engine_thread_id.store(owner_thread_id, .seq_cst);
+            const owner_thread_id = state.engine_thread_id.load(.seq_cst);
             if (owner_thread_id == @as(u64, @intCast(std.Thread.getCurrentId()))) {
                 finalizeInspector(state);
                 return;
@@ -311,8 +315,6 @@ pub fn Module(comptime Host: type) type {
         }
 
         fn requeueRetiredFinalization(state: *InspectorState) void {
-            const running_owner = engine_thread.threadId(state.instance_id);
-            if (running_owner != 0) state.engine_thread_id.store(running_owner, .seq_cst);
             _ = state_mod.retireState(state);
             _ = dispatch.postTask(state.instance_id, .{
                 .ctx = @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(state.instance_id)))) + 1),

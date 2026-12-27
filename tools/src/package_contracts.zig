@@ -194,7 +194,7 @@ test "zev delegates to the published wake_loop package without importing the eng
         if (name.len == 0) continue;
         const text = Dir.cwd().readFileAlloc(io, name, allocator, .limited(16 * 1024 * 1024)) catch continue;
         const lowered = try std.ascii.allocLowerString(allocator, text);
-        const independent = if (std.mem.endsWith(u8, name, "/build.zig.zon")) try std.mem.replaceOwned(u8, allocator, lowered, "https://github.com/js-bay/wake_loop.git#", "") else lowered;
+        const independent = if (std.mem.eql(u8, std.fs.path.basename(name), "build.zig.zon")) try std.mem.replaceOwned(u8, allocator, lowered, "https://github.com/js-bay/wake_loop.git#", "") else lowered;
         for ([_][]const u8{ "jsbay", "js-bay", "jsbay" }) |engine_name| try expectNotContains(independent, engine_name);
     }
 }

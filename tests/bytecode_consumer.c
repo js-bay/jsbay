@@ -19,14 +19,14 @@ static jsbay_status_t read_num_in_turn(jsbay_scope_t scope, void *user_data) {
 }
 
 int main(void) {
-    const int instance_id = 3;
+    jsbay_engine_t instance_id = JSBAY_ENGINE_INVALID;
     jsbay_bytes_t bytecode = {NULL, 0};
     jsbay_value_t value = 0;
     jsbay_value_t exception = 0;
     struct read_num_ctx num_ctx = {0, 0, 0};
     int status = 1;
 
-    if (!jsbay_engine_create(instance_id, NULL, NULL)) return status;
+    if (jsbay_engine_create(NULL, &instance_id) != JSBAY_OK) return status;
     int compile = jsbay_engine_compile_bytecode(instance_id, TEXT("40 + 2"), TEXT("bytecode-consumer.js"),
                                                   &bytecode, &exception);
     if (compile == JSBAY_UNSUPPORTED) {

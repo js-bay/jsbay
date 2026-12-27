@@ -27,6 +27,7 @@ test {
         _ = @import("maven_artifact.zig");
         _ = abi_baseline;
         _ = @import("abi_baseline_tests.zig");
+        _ = @import("docs_gen.zig");
     }
 }
 

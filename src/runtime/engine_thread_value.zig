@@ -89,6 +89,7 @@ pub fn adoptEval(res: types.EvalResult) Adopted {
 }
 
 pub fn writeEval(
+    allocator: std.mem.Allocator,
     res: types.EvalResult,
     out_result: *?[*:0]u8,
     out_error: *?[*:0]u8,
@@ -96,13 +97,13 @@ pub fn writeEval(
     const adopted = adoptEval(res);
     if (adopted.status == status_exception) {
         if (adopted.err) |text| {
-            out_error.* = host_value.dupeCString(text);
+            out_error.* = host_value.dupeCString(allocator, text);
             std.heap.c_allocator.free(text);
         }
         return status_exception;
     }
     if (adopted.result) |text| {
-        out_result.* = host_value.dupeCString(text);
+        out_result.* = host_value.dupeCString(allocator, text);
         std.heap.c_allocator.free(text);
     }
     return status_ok;

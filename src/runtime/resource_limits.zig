@@ -83,7 +83,7 @@ pub const AdmissionClass = enum(u8) {
 };
 
 pub const Budget = struct {
-    allocator: std.mem.Allocator = std.heap.c_allocator,
+    allocator: std.mem.Allocator,
     limits: Limits,
     /// Affects future `reserve` only (see FG headroom). Default foreground preserves single-instance hosts.
     admission_class: AdmissionClass = .foreground,

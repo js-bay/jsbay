@@ -26,16 +26,27 @@
       "#meta": {
         "index": 1
       },
+      "action": "enqueue_macro",
+      "state": "idle",
+      "macro_q": 1,
+      "micro_q": 0,
+      "sync_depth": 0,
+      "saved_state": "idle"
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
       "action": "begin_sync_wait",
       "state": "in_sync_wait",
-      "macro_q": 0,
+      "macro_q": 1,
       "micro_q": 0,
       "sync_depth": 1,
       "saved_state": "idle"
     },
     {
       "#meta": {
-        "index": 2
+        "index": 3
       },
       "action": "begin_queued_task",
       "state": "in_task",

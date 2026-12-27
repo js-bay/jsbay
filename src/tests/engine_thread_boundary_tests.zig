@@ -5,7 +5,8 @@ const testing = std.testing;
 const c_api = @import("../c_api.zig");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
-const engine_thread_mod = @import("../runtime/engine_thread.zig");
+const host = @import("../runtime/host.zig");
+const engine_thread_mod = @import("../runtime/owner_admission.zig");
 const host_value = @import("../abi/host_value.zig");
 const helpers = @import("test_helpers.zig");
 const io = @import("../platform/io.zig");
@@ -49,7 +50,7 @@ const Live = struct {
 };
 
 fn createInstance(id: i32) !Live {
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
+    try testing.expect(engine.create(id, .{}));
     return .{ .id = id };
 }
 
@@ -117,6 +118,40 @@ const FinishEvalDestroyReuseProbe = struct {
     }
 };
 
+test "host: standalone global calls preserve arguments across the stack buffer boundary" {
+    try helpers.withBareContext(struct {
+        fn run(ctx: ActiveEngine.Context, _: ActiveEngine.Runtime) !void {
+            const setup = ActiveEngine.eval(ctx, "globalThis.count = (...args) => args.every((v, i) => v === i) ? args.length : -1", "<host-args>");
+            defer helpers.freeEvalResult(setup);
+            try testing.expect(setup.err == null);
+
+            var args: [32]host.Arg = undefined;
+            for (&args, 0..) |*arg, i| arg.* = .{ .int32 = @intCast(i) };
+            const handler = host.global(ctx, "count");
+            for ([_]usize{ 8, 9, 32 }) |len| {
+                const result = handler.call(args[0..len]) orelse return error.GlobalCallFailed;
+                defer ActiveEngine.freeValue(ctx, result);
+                try testing.expectEqual(@as(i32, @intCast(len)), ActiveEngine.toInt32(ctx, result) orelse return error.ExpectedInteger);
+                try testing.expect(handler.emit(args[0..len]));
+            }
+        }
+    }.run);
+}
+
+test "boundary: dispatch global call releases string arguments before callback destroy" {
+    try skipEscargotDestroyDefer();
+    const id = helpers.nextInstanceId();
+    var dying: DestroyFromHost = .{};
+    var live = try createInstance(id);
+    defer live.close();
+    try install(id, "hostDestroy", DestroyFromHost.cb, &dying);
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    const args = @as([9]host.Arg, @splat(.{ .string = "payload" }));
+    try testing.expect(host.global(ctx, "hostDestroy").call(&args) == null);
+    try testing.expect(dying.callback_returned.load(.seq_cst));
+    try testing.expect(engine.getContext(id) == null);
+}
+
 test "engine_thread: direct eval callback destroy defers runtime free until eval unwinds" {
     try skipEscargotDestroyDefer();
     const id = helpers.nextInstanceId();
@@ -147,7 +182,7 @@ test "engine_thread: direct eval deferred destroy preserves a same-id replacemen
 
     var old_snapshot: c_api.InstanceSnapshotC = undefined;
     old_snapshot.struct_size = @sizeOf(c_api.InstanceSnapshotC);
-    try testing.expect(c_api.jsbay_engine_snapshot(id, &old_snapshot));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot(helpers.handleForInstance(id), &old_snapshot));
 
     var dying = DestroyFromHost{};
     try install(id, "hostDestroy", DestroyFromHost.cb, &dying);
@@ -170,7 +205,8 @@ test "engine_thread: direct eval deferred destroy preserves a same-id replacemen
     joinOrExit(replace_thread, &probe.replacement_done, 3_000, "same-id replacement did not finish");
     try testing.expect(probe.replacement_created.load(.seq_cst));
     const replacement_generation = instance_map.captureGeneration(id) orelse return error.ReplacementMissing;
-    try testing.expect(replacement_generation != old_snapshot.generation);
+    const old_handle = @import("../abi/engine_handle.zig").decode(old_snapshot.engine) orelse return error.OldHandleInvalid;
+    try testing.expect(replacement_generation != old_handle.generation);
 
     probe.resume_hook.store(true, .seq_cst);
     joinOrExit(eval_thread, &direct.done, 3_000, "direct eval did not finish after deferred destroy resumed");

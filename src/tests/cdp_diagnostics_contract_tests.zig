@@ -375,7 +375,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "", 2);
         try pumpResponse(&session, 2);
-        const ran = engine.evalScript(session.id, "function profileSpin(){var n=0;while(n<12000000)n++;} profileSpin();", "diagnostics-profile.js");
+        const ran = engine.evalScript(session.id, "function profileSpin(){var end=Date.now()+150;while(Date.now()<end);} profileSpin();", "diagnostics-profile.js");
         if (ran.result) |v| std.heap.c_allocator.free(v);
         if (ran.err) |v| std.heap.c_allocator.free(v);
         try send(&session, "Profiler.stop", "", 3);
@@ -401,7 +401,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 1);
         try pumpResponse(&session, 1);
-        const first = engine.evalScript(session.id, "function oomOldProfile(){var i=0;while(i<12000000)i++;}oomOldProfile();", "oom-old-profile.js");
+        const first = engine.evalScript(session.id, "function oomOldProfile(){var end=Date.now()+150;while(Date.now()<end);}oomOldProfile();", "oom-old-profile.js");
         if (first.result) |v| std.heap.c_allocator.free(v);
         if (first.err) |v| std.heap.c_allocator.free(v);
         inspector.testFailAllocationOnce(session.id, .profiler_samples);
@@ -421,7 +421,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try send(&session, "Profiler.start", "{\"maxSamples\":4096}", 4);
         try pumpResponse(&session, 4);
         try testing.expect(std.mem.indexOf(u8, session.got.items, "\"id\":4,\"result\":{}") != null);
-        const retried = engine.evalScript(session.id, "function oomRetryClean(){var i=0;while(i<12000000)i++;}oomRetryClean();", "oom-retry-clean.js");
+        const retried = engine.evalScript(session.id, "function oomRetryClean(){var end=Date.now()+150;while(Date.now()<end);}oomRetryClean();", "oom-retry-clean.js");
         if (retried.result) |v| std.heap.c_allocator.free(v);
         if (retried.err) |v| std.heap.c_allocator.free(v);
         try send(&session, "Profiler.stop", "", 5);
@@ -440,7 +440,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 1);
         try pumpResponse(&session, 1);
-        const first = engine.evalScript(session.id, "function oomStringsOld(){var i=0;while(i<12000000)i++;}oomStringsOld();", "oom-strings-old.js");
+        const first = engine.evalScript(session.id, "function oomStringsOld(){var end=Date.now()+150;while(Date.now()<end);}oomStringsOld();", "oom-strings-old.js");
         if (first.result) |v| std.heap.c_allocator.free(v);
         if (first.err) |v| std.heap.c_allocator.free(v);
         inspector.testFailAllocationOnce(session.id, .profiler_strings);
@@ -458,7 +458,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try send(&session, "Profiler.start", "{\"maxSamples\":4096}", 4);
         try pumpResponse(&session, 4);
         try testing.expect(std.mem.indexOf(u8, session.got.items, "\"id\":4,\"result\":{}") != null);
-        const retried = engine.evalScript(session.id, "function oomStringsRetry(){var i=0;while(i<12000000)i++;}oomStringsRetry();", "oom-strings-retry.js");
+        const retried = engine.evalScript(session.id, "function oomStringsRetry(){var end=Date.now()+150;while(Date.now()<end);}oomStringsRetry();", "oom-strings-retry.js");
         if (retried.result) |v| std.heap.c_allocator.free(v);
         if (retried.err) |v| std.heap.c_allocator.free(v);
         try send(&session, "Profiler.stop", "", 5);
@@ -510,7 +510,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 2);
         try pumpResponse(&session, 2);
-        const ran = engine.evalScript(session.id, "function windowSpin(){var i=0;while(i<12000000)i++;}windowSpin();", "profile-window.js");
+        const ran = engine.evalScript(session.id, "function windowSpin(){var end=Date.now()+150;while(Date.now()<end);}windowSpin();", "profile-window.js");
         if (ran.result) |v| std.heap.c_allocator.free(v);
         if (ran.err) |v| std.heap.c_allocator.free(v);
         try send(&session, "Profiler.stop", "", 3);
@@ -551,7 +551,7 @@ const InspectorEnabledTests = if (build_options.inspector) struct {
         try configureFastProfilerSampling(&session);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 1);
         try pumpResponse(&session, 1);
-        const first = engine.evalScript(session.id, "function firstWindow(){var i=0;while(i<12000000)i++;}firstWindow();", "first-window.js");
+        const first = engine.evalScript(session.id, "function firstWindow(){var end=Date.now()+150;while(Date.now()<end);}firstWindow();", "first-window.js");
         if (first.result) |v| std.heap.c_allocator.free(v);
         if (first.err) |v| std.heap.c_allocator.free(v);
         try send(&session, "Profiler.start", "{\"maxSamples\":64}", 2);
@@ -573,11 +573,10 @@ comptime {
 // This is intentionally a public C ABI assertion: feature stripping must not delete the symbol, and a production build must not leave a listener running.
 const InspectorDisabledTests = if (!build_options.inspector) struct {
     test "c api diagnostics: inspector-disabled build retains ABI and refuses to listen" {
-        const id = helpers.nextInstanceId();
-        try testing.expect(c_api.jsbay_engine_create(id, null, null));
-        defer c_api.jsbay_engine_destroy(id);
+        const eng = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(eng);
         var port: u16 = 99;
-        try testing.expect(!c_api.jsbay_engine_inspector_start(id, 0, &port));
+        try testing.expect(c_api.jsbay_engine_inspector_start(eng, 0, &port) != 0);
         try testing.expectEqual(@as(u16, 99), port);
     }
 };

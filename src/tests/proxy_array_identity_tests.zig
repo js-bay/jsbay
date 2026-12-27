@@ -7,7 +7,7 @@ const api_ok: c_int = 0;
 const kind_object: c_int = 5;
 const kind_array: c_int = 6;
 
-fn evalKind(id: i32, source: []const u8) !c_int {
+fn evalKind(id: u64, source: []const u8) !c_int {
     const Ctx = struct {
         source: []const u8,
         kind: c_int = -1,
@@ -25,14 +25,13 @@ fn evalKind(id: i32, source: []const u8) !c_int {
     return ctx.kind;
 }
 
-fn expectKind(id: i32, source: []const u8, expected: c_int) !void {
+fn expectKind(id: u64, source: []const u8, expected: c_int) !void {
     try testing.expectEqual(expected, try evalKind(id, source));
 }
 
 test "value_type keeps array proxies and revoked proxies as objects" {
-    const id = @import("test_helpers.zig").nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const id = try @import("test_helpers.zig").createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
 
     try expectKind(id, "[]", kind_array);
     try expectKind(id, "new Proxy([], {})", kind_object);

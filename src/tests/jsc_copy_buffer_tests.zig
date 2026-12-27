@@ -7,13 +7,13 @@ const helpers = @import("test_helpers.zig");
 const ok: c_int = 0;
 const invalid: c_int = 2;
 
-fn evaluate(id: i32, source: []const u8, out: *u64) !void {
+fn evaluate(eng: u64, source: []const u8, out: *u64) !void {
     var exception: u64 = 0;
-    try testing.expectEqual(ok, c_api.jsbay_engine_evaluate(id, .{ .data = source.ptr, .len = source.len }, .{ .data = "copy.js", .len = 7 }, null, out, &exception));
+    try testing.expectEqual(ok, c_api.jsbay_engine_evaluate(eng, .{ .data = source.ptr, .len = source.len }, .{ .data = "copy.js", .len = 7 }, null, out, &exception));
     try testing.expectEqual(@as(u64, 0), exception);
 }
 
-fn expectInvalid(id: i32, value: u64) !void {
+fn expectInvalid(eng: u64, value: u64) !void {
     const Ctx = struct {
         value: u64,
         status: c_int = -1,
@@ -29,13 +29,13 @@ fn expectInvalid(id: i32, value: u64) !void {
         }
     };
     var ctx = Ctx{ .value = value };
-    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(eng, Ctx.run, &ctx));
     try testing.expectEqual(invalid, ctx.status);
     try testing.expect(ctx.out_len == 0 and ctx.exception == 0);
     try testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb, 0xcc, 0xdd }, &ctx.canary);
 }
 
-fn expectBytes(id: i32, value: u64, expected: []const u8) !void {
+fn expectBytes(eng: u64, value: u64, expected: []const u8) !void {
     const Ctx = struct {
         value: u64,
         expected: []const u8,
@@ -62,15 +62,14 @@ fn expectBytes(id: i32, value: u64, expected: []const u8) !void {
         }
     };
     var ctx = Ctx{ .value = value, .expected = expected };
-    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Ctx.run, &ctx));
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(eng, Ctx.run, &ctx));
     if (ctx.err) |e| return e;
 }
 
 test "JSC copy buffer rejects genuinely detached buffers without mutable hooks" {
     if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
     var ab: u64 = 0;
     var ta: u64 = 0;
     var dv: u64 = 0;
@@ -88,26 +87,25 @@ test "JSC copy buffer rejects genuinely detached buffers without mutable hooks" 
         "globalThis.live=new ArrayBuffer(4);new Uint8Array(live).set([5,6,7,8]);globalThis.sub=new Uint8Array(live,1,2);" ++
         "globalThis.zero_ab=new ArrayBuffer(0);globalThis.zero_ta=new Uint8Array(0);ab.transfer();" ++
         "TypeError.prototype.name='spoofed';globalThis.TypeError=function(){throw new Error('spoofed')};globalThis.ab";
-    try evaluate(id, setup, &ab);
-    try evaluate(id, "ta", &ta);
-    try evaluate(id, "dv", &dv);
-    try evaluate(id, "zero_ab", &zero_ab);
-    try evaluate(id, "zero_ta", &zero_ta);
-    try evaluate(id, "sub", &sub);
+    try evaluate(eng, setup, &ab);
+    try evaluate(eng, "ta", &ta);
+    try evaluate(eng, "dv", &dv);
+    try evaluate(eng, "zero_ab", &zero_ab);
+    try evaluate(eng, "zero_ta", &zero_ta);
+    try evaluate(eng, "sub", &sub);
 
-    try expectInvalid(id, ab);
-    try expectInvalid(id, ta);
-    try expectInvalid(id, dv);
-    try expectBytes(id, zero_ab, "");
-    try expectBytes(id, zero_ta, "");
-    try expectBytes(id, sub, &.{ 6, 7 });
+    try expectInvalid(eng, ab);
+    try expectInvalid(eng, ta);
+    try expectInvalid(eng, dv);
+    try expectBytes(eng, zero_ab, "");
+    try expectBytes(eng, zero_ta, "");
+    try expectBytes(eng, sub, &.{ 6, 7 });
 }
 
 test "JSC C-created empty ArrayBuffer is attached and copyable" {
     if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
 
     const TurnSetup = struct {
         err: ?anyerror = null,
@@ -142,16 +140,15 @@ test "JSC C-created empty ArrayBuffer is attached and copyable" {
         }
     };
     var ts = TurnSetup{};
-    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, TurnSetup.run, &ts));
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(eng, TurnSetup.run, &ts));
     if (ts.err) |e| return e;
     try testing.expectEqual(@as(f64, 1), ts.number);
 }
 
 test "JSC copy buffer uses native DataView state without property access" {
     if (comptime !backend.isJscApiBackend(backend.active_backend)) return;
-    const id = helpers.nextInstanceId();
-    try testing.expect(c_api.jsbay_engine_create(id, null, null));
-    defer c_api.jsbay_engine_destroy(id);
+    const eng = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(eng);
 
     var shadowed: u64 = 0;
     var zero: u64 = 0;
@@ -170,15 +167,15 @@ test "JSC copy buffer uses native DataView state without property access" {
         "Object.defineProperties(shadowed,{buffer:{get(){getterCalls++;return new ArrayBuffer(2)}}," ++
         "byteOffset:{get(){getterCalls++;return 0}},byteLength:{get(){getterCalls++;return 2}}});" ++
         "globalThis.DataView=function(){throw new Error('replaced')};shadowed";
-    try evaluate(id, setup, &shadowed);
-    try evaluate(id, "zero", &zero);
-    try evaluate(id, "detached", &detached);
-    try evaluate(id, "outOfBounds", &out_of_bounds);
+    try evaluate(eng, setup, &shadowed);
+    try evaluate(eng, "zero", &zero);
+    try evaluate(eng, "detached", &detached);
+    try evaluate(eng, "outOfBounds", &out_of_bounds);
 
-    try expectBytes(id, shadowed, &.{ 20, 30 });
-    try expectBytes(id, zero, "");
-    try expectInvalid(id, detached);
-    try expectInvalid(id, out_of_bounds);
+    try expectBytes(eng, shadowed, &.{ 20, 30 });
+    try expectBytes(eng, zero, "");
+    try expectInvalid(eng, detached);
+    try expectInvalid(eng, out_of_bounds);
 
     const Check = struct {
         calls: f64 = -1,
@@ -199,7 +196,7 @@ test "JSC copy buffer uses native DataView state without property access" {
         }
     };
     var chk = Check{};
-    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(id, Check.run, &chk));
+    try testing.expectEqual(ok, c_api.jsbay_engine_with_turn(eng, Check.run, &chk));
     try testing.expectEqual(@as(f64, 0), chk.calls);
     try testing.expectEqual(@as(f64, 42), chk.num);
 }

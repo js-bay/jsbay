@@ -2,7 +2,7 @@ import { Engine, Value } from '@js-bay/harmony';
 
 /* Device conformance case: the same native binding recursively calls itself. Each invocation must receive a distinct callback scope. */
 export function recursiveCallbackConformance(): boolean {
-  const engine = Engine.create(903);
+  const engine = Engine.create();
   try {
     const binding = engine.bind('recurse', (_this: Value, args: Value[]): Value => {
       const remaining = args[0].toNumber();

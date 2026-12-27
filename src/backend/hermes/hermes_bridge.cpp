@@ -6,12 +6,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <memory>
+#include <optional>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -21,11 +24,20 @@
 #include <functional>
 #include <fstream>
 #include <sstream>
+#include <errno.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#else
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <errno.h>
+#endif
 
 namespace jsi = facebook::jsi;
 using FbHermesRuntime = facebook::hermes::HermesRuntime;
@@ -33,6 +45,9 @@ using FbHermesRuntime = facebook::hermes::HermesRuntime;
 struct JsbayHermesRuntimeOpaque {
     std::unique_ptr<FbHermesRuntime> rt;
 };
+
+typedef void (*HermesErrorObserverFn)(int32_t instance_id, int32_t kind, HermesValue promise, HermesValue value, void *ud);
+static void hermes_notify_error_observer(JsbayHermesContextOpaque *ctx, int32_t kind, const jsi::Value &promise, const jsi::Value &value);
 
 struct HermesPendingTrackerRejection {
     uint64_t id;
@@ -73,6 +88,12 @@ struct JsbayHermesContextOpaque {
     std::unique_ptr<jsi::Function> pristine_object;
     // Pristine Reflect.deleteProperty for jsbay_value_delete (ignore page-replaced Reflect).
     std::unique_ptr<jsi::Function> pristine_reflect_delete_property;
+    // Pristine Reflect.get so primitive property reads keep the primitive as the getter receiver.
+    std::unique_ptr<jsi::Function> pristine_reflect_get;
+    // Pristine Reflect.set so primitive property writes invoke inherited setters with the primitive receiver.
+    std::unique_ptr<jsi::Function> pristine_reflect_set;
+    // Pristine TypeError constructor so host-generated TypeErrors keep their name when the page replaces globalThis.TypeError.
+    std::unique_ptr<jsi::Function> pristine_type_error;
     std::unique_ptr<jsi::Object> pristine_dataview_proto;
     // Pristine DataView.prototype getters (captured once; ignore mutated prototype accessors).
     std::unique_ptr<jsi::Function> pristine_dv_buffer_get;
@@ -117,8 +138,43 @@ struct JsbayHermesContextOpaque {
     uint64_t tracker_formatting_id = kTrackerFormattingIdle;
     bool tracker_formatting_handled = false;
     uint64_t rejection_registration_generation = 0;
+    uint64_t error_observer_registration_generation = 0;
     bool rejection_flush_in_progress = false;
     bool rejection_hook_installed = false;
+    // Typed asynchronous-error observer. Receives borrowed promise/value handles built by the Zig trampoline.
+    HermesErrorObserverFn error_observer_fn = nullptr;
+    void *error_observer_ud = nullptr;
+    int32_t error_observer_instance_id = 0;
+    static constexpr size_t kMaxPendingRejections = 1024;
+    static constexpr size_t kMaxObserverReportedRejections = 1024;
+    struct ObserverReportedEntry {
+        jsi::Value promise;
+        jsi::Value reason;
+        std::list<uint64_t>::iterator order_it;
+        // Legacy tracker registration that received the unhandled event. 0 means it did not.
+        uint64_t legacy_generation = 0;
+    };
+    std::list<uint64_t> observer_reported_order;
+    std::unordered_map<uint64_t, ObserverReportedEntry> observer_reported;
+    // Promises evicted from the bounded strong cache stay weakly reachable so a later handled event can still name the original promise and reason.
+    struct ObserverWeakEntry {
+        std::unique_ptr<jsi::WeakObject> promise;
+        std::unique_ptr<jsi::WeakObject> reason_weak;
+        std::unique_ptr<jsi::Value> reason_strong;
+        uint64_t legacy_generation = 0;
+        size_t sweep_index = 0;
+    };
+    std::unordered_map<uint64_t, ObserverWeakEntry> observer_reported_weak;
+    // Legacy tracker generation that received each reported unhandled rejection. Kept when the typed observer cache is replaced.
+    struct LegacyDeliveryEntry {
+        uint64_t generation = 0;
+        std::unique_ptr<jsi::WeakObject> promise;
+    };
+    std::unordered_map<uint64_t, LegacyDeliveryEntry> legacy_rejection_delivery;
+    std::vector<uint64_t> legacy_rejection_delivery_sweep;
+    size_t legacy_rejection_delivery_sweep_at = 0;
+    std::vector<uint64_t> observer_reported_weak_sweep;
+    size_t observer_reported_weak_sweep_at = 0;
     int32_t rejection_timer_next = 1;
     std::unordered_map<int32_t, std::shared_ptr<bool>> rejection_timer_cancelled;
     // Host macrotask pump for sync TLA waits (registered from Zig).
@@ -420,11 +476,23 @@ extern "C" JsbayHermesContext *hermes_context_new(JsbayHermesRuntime *rt) {
         c->pristine_object_define_property.reset();
     }
     try {
+        auto TE = c->rt->global().getPropertyAsFunction(*c->rt, "TypeError");
+        c->pristine_type_error = std::make_unique<jsi::Function>(std::move(TE));
+    } catch (...) {
+        c->pristine_type_error.reset();
+    }
+    try {
         auto Reflect = c->rt->global().getPropertyAsObject(*c->rt, "Reflect");
         auto del = Reflect.getPropertyAsFunction(*c->rt, "deleteProperty");
         c->pristine_reflect_delete_property = std::make_unique<jsi::Function>(std::move(del));
+        auto get = Reflect.getPropertyAsFunction(*c->rt, "get");
+        c->pristine_reflect_get = std::make_unique<jsi::Function>(std::move(get));
+        auto set = Reflect.getPropertyAsFunction(*c->rt, "set");
+        c->pristine_reflect_set = std::make_unique<jsi::Function>(std::move(set));
     } catch (...) {
         c->pristine_reflect_delete_property.reset();
+        c->pristine_reflect_get.reset();
+        c->pristine_reflect_set.reset();
     }
     try {
         auto proto = c->rt->global()
@@ -590,7 +658,18 @@ extern "C" void hermes_context_free(JsbayHermesContext *ctx) {
     if (!ctx) return;
     ctx->rejection_fn = nullptr;
     ctx->rejection_ud = nullptr;
+    ctx->error_observer_fn = nullptr;
+    ctx->error_observer_ud = nullptr;
+    ctx->observer_reported.clear();
+    ctx->observer_reported_order.clear();
+    ctx->observer_reported_weak.clear();
+    ctx->observer_reported_weak_sweep.clear();
+    ctx->observer_reported_weak_sweep_at = 0;
+    ctx->legacy_rejection_delivery.clear();
+    ctx->legacy_rejection_delivery_sweep.clear();
+    ctx->legacy_rejection_delivery_sweep_at = 0;
     ++ctx->rejection_registration_generation;
+    ++ctx->error_observer_registration_generation;
     ctx->pending_rejections.clear();
     ctx->tracker_pending_unhandled.clear();
     ctx->tracker_pending_unhandled_ids.clear();
@@ -722,15 +801,16 @@ extern "C" HermesValue hermes_null(void) {
 }
 extern "C" HermesValue hermes_new_bool(JsbayHermesContext *c, bool v) {
     if (!c) return nullptr;
-    return retainMove(c, jsi::Value(v));
+    // Allocation failure must return null across the C boundary so Zig maps it to out-of-memory.
+    try { return retainMove(c, jsi::Value(v)); } catch (...) { return nullptr; }
 }
 extern "C" HermesValue hermes_new_int32(JsbayHermesContext *c, int32_t v) {
     if (!c) return nullptr;
-    return retainMove(c, jsi::Value((double)v));
+    try { return retainMove(c, jsi::Value((double)v)); } catch (...) { return nullptr; }
 }
 extern "C" HermesValue hermes_new_float64(JsbayHermesContext *c, double v) {
     if (!c) return nullptr;
-    return retainMove(c, jsi::Value(v));
+    try { return retainMove(c, jsi::Value(v)); } catch (...) { return nullptr; }
 }
 
 extern "C" HermesValue hermes_new_string(JsbayHermesContext *c, const char *utf8, size_t len) {
@@ -756,7 +836,15 @@ extern "C" HermesValue hermes_new_object(JsbayHermesContext *c) {
 }
 extern "C" HermesValue hermes_new_array(JsbayHermesContext *c, uint32_t len) {
     if (!c || !c->rt) return nullptr;
-    try { return retainMove(c, jsi::Value(jsi::Array(*c->rt, len))); }
+    try {
+        // jsi::Array preallocates `len` elements, which fails for lengths above Hermes' storage capacity. Create an empty array and set length so large sparse lengths (up to 2^32-1) still work.
+        if (len > 0x7fffffffu) {
+            auto arr = jsi::Array(*c->rt, 0);
+            arr.setProperty(*c->rt, "length", (double)len);
+            return retainMove(c, jsi::Value(std::move(arr)));
+        }
+        return retainMove(c, jsi::Value(jsi::Array(*c->rt, len)));
+    }
     catch (...) { return nullptr; }
 }
 
@@ -2044,7 +2132,11 @@ extern "C" void hermes_throw(JsbayHermesContext *c, const char *message) {
 }
 
 extern "C" HermesAtom hermes_atom_new(JsbayHermesContext *, const char *utf8, size_t len) {
-    return new std::string(utf8 ? utf8 : "", len);
+    try {
+        return new std::string(utf8 ? utf8 : "", len);
+    } catch (...) {
+        return nullptr;
+    }
 }
 extern "C" void hermes_atom_free(HermesAtom atom) {
     delete static_cast<std::string *>(atom);
@@ -2114,6 +2206,9 @@ extern "C" HermesValue hermes_new_error(JsbayHermesContext *c, int kind, const c
         // Length-aware: preserve embedded NUL in the message bytes (C-string ctor would truncate).
         auto msg = jsi::String::createFromUtf8(
             *c->rt, reinterpret_cast<const uint8_t *>(message ? message : ""), message_len);
+        if (kind == 1 && c->pristine_type_error) {
+            return retainMove(c, c->pristine_type_error->callAsConstructor(*c->rt, msg));
+        }
         auto Ctor = c->rt->global().getPropertyAsFunction(*c->rt, ctor);
         if (kind == 8) {
             // AggregateError(errors, message)
@@ -2126,7 +2221,9 @@ extern "C" HermesValue hermes_new_error(JsbayHermesContext *c, int kind, const c
 
 // ---- construct / has / delete / keys / instanceof / promise / external / weak ----
 
-static jsi::Value makeTypeError(jsi::Runtime &rt, const char *msg);
+static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg);
+static std::optional<jsi::Object> hermesToObjectTarget(JsbayHermesContextOpaque *c, HermesValue obj);
+
 
 static HermesOpResult hopFail(JsbayHermesContextOpaque *c, jsi::Value &&exc) {
     HermesOpResult out{nullptr, nullptr};
@@ -2165,12 +2262,17 @@ extern "C" HermesOpResult hermes_value_to_string_result(JsbayHermesContext *c, H
         return out;
     }
 }
+static HermesBoolOpResult hboolOom() { return HermesBoolOpResult{false, nullptr, true}; }
 static HermesBoolOpResult hboolFail(JsbayHermesContextOpaque *c, jsi::Value &&exc) {
-    HermesBoolOpResult out{false, nullptr};
-    out.exception = retainMove(c, std::move(exc));
-    return out;
+    try {
+        HermesBoolOpResult out{false, nullptr, false};
+        out.exception = retainMove(c, std::move(exc));
+        return out;
+    } catch (...) {
+        return hboolOom();
+    }
 }
-static HermesBoolOpResult hboolOk(bool v) { return HermesBoolOpResult{v, nullptr}; }
+static HermesBoolOpResult hboolOk(bool v) { return HermesBoolOpResult{v, nullptr, false}; }
 
 extern "C" HermesOpResult hermes_get_property_result(JsbayHermesContext *c, HermesValue obj, const char *key) {
     HermesOpResult out{nullptr, nullptr};
@@ -2178,10 +2280,10 @@ extern "C" HermesOpResult hermes_get_property_result(JsbayHermesContext *c, Herm
     try {
         // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (GetV / ToObject).
         if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-            return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+            return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
         }
         if (!asVal(obj)->isObject() && !c->pristine_object) {
-            return hopFail(c, makeTypeError(*c->rt, "Object unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object unavailable"));
         }
         jsi::Object target = asVal(obj)->isObject()
             ? asVal(obj)->getObject(*c->rt)
@@ -2214,9 +2316,9 @@ extern "C" HermesOpResult hermes_json_parse_result(JsbayHermesContext *c, const 
 
 extern "C" HermesOpResult hermes_json_stringify_result(JsbayHermesContext *c, HermesValue v) {
     HermesOpResult out{nullptr, nullptr};
-    if (!c || !c->rt || !v || !c->pristine_json_stringify) return out;
+    if (!c || !c->rt || !c->pristine_json_stringify) return out;
     try {
-        return hopOk(c, c->pristine_json_stringify->call(*c->rt, *asVal(v)));
+        return hopOk(c, c->pristine_json_stringify->call(*c->rt, v ? jsi::Value(*c->rt, *asVal(v)) : jsi::Value::undefined()));
     } catch (const jsi::JSError &e) {
         return hopFail(c, jsi::Value(*c->rt, e.value()));
     } catch (...) {
@@ -2265,29 +2367,20 @@ extern "C" void hermes_promise_forget(JsbayHermesContext *c, HermesValue promise
     if (result) release(c, result);
 }
 
-static jsi::Value makeTypeError(jsi::Runtime &rt, const char *msg) {
-    // Prefer a real TypeError even if the page replaced globalThis.TypeError.
-    try {
-        auto Error = rt.global().getPropertyAsFunction(rt, "Error");
-        auto err = Error.callAsConstructor(rt, msg ? msg : "TypeError");
-        if (err.isObject()) {
-            err.getObject(rt).setProperty(rt, "name", "TypeError");
-        }
-        // If page TypeError is still a proper function with [[Construct]] and prototype, prefer it only when its name stays TypeError after construct — otherwise keep the Error+name path.
+// Thrown when the intrinsic TypeError cannot be constructed; bridge boundaries report it as an allocation failure.
+struct HermesTypeErrorUnavailable {};
+
+static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg);
+// Build a TypeError from the constructor captured at context creation, so a script that replaces globalThis.TypeError or Error cannot run guest code or change the error object. When that constructor is unavailable, throw instead of consulting replaceable globals.
+static jsi::Value makeContextTypeError(JsbayHermesContextOpaque *c, const char *msg) {
+    if (c->pristine_type_error) {
         try {
-            auto TE = rt.global().getPropertyAsFunction(rt, "TypeError");
-            auto te = TE.callAsConstructor(rt, msg ? msg : "TypeError");
-            if (te.isObject()) {
-                auto name = te.getObject(rt).getProperty(rt, "name");
-                if (name.isString() && name.getString(rt).utf8(rt) == "TypeError") {
-                    return te;
-                }
-            }
-        } catch (...) {}
-        return err;
-    } catch (...) {
-        return jsi::String::createFromUtf8(rt, msg ? msg : "TypeError");
+            auto text = jsi::String::createFromUtf8(*c->rt, msg ? msg : "TypeError");
+            return c->pristine_type_error->callAsConstructor(*c->rt, text);
+        } catch (...) {
+        }
     }
+    throw HermesTypeErrorUnavailable{};
 }
 
 extern "C" HermesOpResult hermes_call_result(JsbayHermesContext *c, HermesValue fn, HermesValue this_val,
@@ -2297,10 +2390,10 @@ extern "C" HermesOpResult hermes_call_result(JsbayHermesContext *c, HermesValue 
     try {
         // hermes_undefined() is nullptr; TypeError (not OOM) for the undefined/null non-callable sentinel.
         if (!fn || asVal(fn)->isUndefined() || asVal(fn)->isNull()) {
-            return hopFail(c, makeTypeError(*c->rt, "not a function"));
+            return hopFail(c, makeContextTypeError(c, "not a function"));
         }
         if (!asVal(fn)->isObject() || !asVal(fn)->getObject(*c->rt).isFunction(*c->rt)) {
-            return hopFail(c, makeTypeError(*c->rt, "not a function"));
+            return hopFail(c, makeContextTypeError(c, "not a function"));
         }
         auto f = asVal(fn)->getObject(*c->rt).asFunction(*c->rt);
         std::vector<jsi::Value> argv;
@@ -2322,13 +2415,13 @@ extern "C" HermesOpResult hermes_call_result(JsbayHermesContext *c, HermesValue 
         }
     } catch (const std::exception &e) {
         try {
-            return hopFail(c, makeTypeError(*c->rt, e.what()));
+            return hopFail(c, makeContextTypeError(c, e.what()));
         } catch (...) {
             return out;
         }
     } catch (...) {
         try {
-            return hopFail(c, makeTypeError(*c->rt, "call failed"));
+            return hopFail(c, makeContextTypeError(c, "call failed"));
         } catch (...) {
             return out;
         }
@@ -2340,13 +2433,24 @@ extern "C" HermesOpResult hermes_set_property_result(JsbayHermesContext *c, Herm
     if (!c || !c->rt || !key) return out;
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (SetV / ToObject), not empty OpResult/OOM.
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+        try {
+            return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        } catch (...) {
+            return out;
+        }
     }
     try {
-        if (!asVal(obj)->isObject()) {
-            return hopFail(c, makeTypeError(*c->rt, "cannot set property of non-object"));
-        }
         jsi::Value v = val ? jsi::Value(*c->rt, *asVal(val)) : jsi::Value::undefined();
+        if (!asVal(obj)->isObject()) {
+            auto target_opt = hermesToObjectTarget(c, obj);
+            if (!target_opt || !c->pristine_reflect_set) {
+                return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+            }
+            jsi::Object &target = *target_opt;
+            jsi::Value ok = c->pristine_reflect_set->call(*c->rt, target, jsi::String::createFromUtf8(*c->rt, reinterpret_cast<const uint8_t *>(key), std::strlen(key)), v, *asVal(obj));
+            if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());
+            return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+        }
         asVal(obj)->getObject(*c->rt).setProperty(*c->rt, key, v);
         return hopOk(c, jsi::Value::undefined());
     } catch (const jsi::JSError &e) {
@@ -2362,11 +2466,15 @@ extern "C" HermesOpResult hermes_construct(JsbayHermesContext *c, HermesValue ct
     if (!c || !c->rt) return out;
     // hermes_undefined() is nullptr; TypeError (not OOM) for the undefined/null non-constructor sentinel.
     if (!ctor || asVal(ctor)->isUndefined() || asVal(ctor)->isNull()) {
-        return hopFail(c, makeTypeError(*c->rt, "value is not a constructor"));
+        try {
+            return hopFail(c, makeContextTypeError(c, "value is not a constructor"));
+        } catch (...) {
+            return out;
+        }
     }
     try {
         if (!hermesIsConstructor(*c->rt, *asVal(ctor))) {
-            return hopFail(c, makeTypeError(*c->rt, "value is not a constructor"));
+            return hopFail(c, makeContextTypeError(c, "value is not a constructor"));
         }
         auto f = asVal(ctor)->getObject(*c->rt).asFunction(*c->rt);
         std::vector<jsi::Value> argv;
@@ -2387,18 +2495,22 @@ extern "C" HermesBoolOpResult hermes_has_in(JsbayHermesContext *c, HermesValue o
     if (!c || !c->rt || !key) return hboolOk(false);
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError ('in' requires Object), not silent false.
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
+        try {
+            return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
+        } catch (...) {
+            return hboolOom();
+        }
     }
     try {
         if (!asVal(obj)->isObject()) {
-            return hboolFail(c, makeTypeError(*c->rt, "cannot use 'in' operator to search for a key in a non-object"));
+            return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
         }
         bool found = asVal(obj)->getObject(*c->rt).hasProperty(*c->rt, key);
         return hboolOk(found);
     } catch (const jsi::JSError &e) {
         return hboolFail(c, jsi::Value(*c->rt, e.value()));
     } catch (...) {
-        return hboolOk(false);
+        return hboolOom();
     }
 }
 
@@ -2406,25 +2518,29 @@ extern "C" HermesBoolOpResult hermes_delete_property(JsbayHermesContext *c, Herm
     if (!c || !c->rt || !key) return hboolOk(false);
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (ToObject), not silent false.
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hboolFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+        try {
+            return hboolFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        } catch (...) {
+            return hboolOom();
+        }
     }
     try {
         if (!asVal(obj)->isObject() && !c->pristine_object) {
-            return hboolFail(c, makeTypeError(*c->rt, "Object unavailable"));
+            return hboolFail(c, makeContextTypeError(c, "Object unavailable"));
         }
         jsi::Object target = asVal(obj)->isObject()
             ? asVal(obj)->getObject(*c->rt)
             : c->pristine_object->call(*c->rt, *asVal(obj)).asObject(*c->rt);
         // Pristine Reflect.deleteProperty — non-strict boolean result; ignore page-replaced Reflect.
         if (!c->pristine_reflect_delete_property) {
-            return hboolFail(c, makeTypeError(*c->rt, "Reflect.deleteProperty unavailable"));
+            return hboolFail(c, makeContextTypeError(c, "Reflect.deleteProperty unavailable"));
         }
         jsi::Value ok = c->pristine_reflect_delete_property->call(*c->rt, target, key);
         return hboolOk(ok.isBool() && ok.getBool());
     } catch (const jsi::JSError &e) {
         return hboolFail(c, jsi::Value(*c->rt, e.value()));
     } catch (...) {
-        return hboolOk(false);
+        return hboolOom();
     }
 }
 
@@ -2433,19 +2549,23 @@ extern "C" HermesOpResult hermes_own_keys(JsbayHermesContext *c, HermesValue obj
     if (!c || !c->rt) return out;
     // hermes_undefined() is nullptr; null is a retained Null value. Both must TypeError (ToObject).
     if (!obj || asVal(obj)->isUndefined() || asVal(obj)->isNull()) {
-        return hopFail(c, makeTypeError(*c->rt, "Cannot convert undefined or null to object"));
+        try {
+            return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        } catch (...) {
+            return out;
+        }
     }
     try {
         auto &rt = *c->rt;
         if (!asVal(obj)->isObject() && !c->pristine_object) {
-            return hopFail(c, makeTypeError(rt, "Object unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object unavailable"));
         }
         jsi::Object target = asVal(obj)->isObject()
             ? asVal(obj)->getObject(rt)
             : c->pristine_object->call(rt, *asVal(obj)).asObject(rt);
 
         if (!c->pristine_object_keys || !c->pristine_object_define_property) {
-            return hopFail(c, makeTypeError(rt, "Object.keys/defineProperty unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object.keys/defineProperty unavailable"));
         }
 
         // Enumerate without mutating Array.prototype — Proxy ownKeys traps must observe unmodified global state, and trap mutations must not be overwritten by restore. Rebuild via captured pristine defineProperty so page-replaced Object.defineProperty cannot punch holes in the result.
@@ -2456,7 +2576,7 @@ extern "C" HermesOpResult hermes_own_keys(JsbayHermesContext *c, HermesValue obj
 
         // Rebuild via CreateDataProperty so the returned array never runs Array.prototype setters. Null-prototype descriptors keep Object.prototype accessors from intercepting value/writable/enumerable/configurable.
         if (!c->pristine_object_create) {
-            return hopFail(c, makeTypeError(rt, "Object.create unavailable"));
+            return hopFail(c, makeContextTypeError(c, "Object.create unavailable"));
         }
         jsi::Array result = jsi::Array(rt, 0);
         for (size_t i = 0; i < n; i++) {
@@ -3139,11 +3259,56 @@ struct HbcBuffer : public jsi::Buffer {
     const uint8_t *data() const override { return data_.data(); }
 };
 
+#ifdef _WIN32
+static std::wstring hermesUtf8ToWide(const std::string &s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n) <= 0) return std::wstring();
+    return out;
+}
+
+static std::string hermesWideToUtf8(const std::wstring &s) {
+    if (s.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr) <= 0) return std::string();
+    return out;
+}
+#endif
+
 static std::string findHermesc() {
+#ifdef _WIN32
+    {
+        wchar_t env[32768];
+        DWORD n = GetEnvironmentVariableW(L"JSBAY_HERMESC", env, 32768);
+        if (n > 0 && n < 32768) {
+            std::string value = hermesWideToUtf8(env);
+            if (!value.empty()) return value;
+        }
+    }
+#else
     if (const char *env = std::getenv("JSBAY_HERMESC")) {
         if (env[0]) return std::string(env);
     }
+#endif
     // Relative to repo root (cwd for `zig build test`). Override with JSBAY_HERMESC.
+#ifdef _WIN32
+    const char *candidates[] = {
+        "vendor/hermes-install/bin/hermesc.exe",
+        "vendor/hermes-install/bin/hermesc",
+        nullptr,
+    };
+    for (int i = 0; candidates[i]; ++i) {
+        DWORD attrs = GetFileAttributesW(hermesUtf8ToWide(candidates[i]).c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return candidates[i];
+        }
+    }
+    return "hermesc.exe";
+#else
     const char *candidates[] = {
         "vendor/hermes-install/bin/hermesc",
         nullptr,
@@ -3152,16 +3317,10 @@ static std::string findHermesc() {
         if (access(candidates[i], X_OK) == 0) return candidates[i];
     }
     return "hermesc";
+#endif
 }
 
-extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t src_len,
-                                                       const char *filename, size_t filename_len) {
-    HermesCompileResult out{nullptr, 0, nullptr};
-    if (!src) {
-        out.err = dupCString("null source");
-        return out;
-    }
-    // Prefer a temp path whose basename matches the caller's filename so -g1 debug info / stack traces carry "my-module.js" etc.
+static std::string hermesSanitizeBytecodeBasename(const char *filename, size_t filename_len) {
     std::string base = "script.js";
     if (filename && filename_len) {
         std::string f(filename, filename_len);
@@ -3178,24 +3337,308 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
                 clean.push_back(ch);
             }
         }
-        base = clean.empty() ? "script.js" : clean;
+#ifdef _WIN32
+        while (!clean.empty() && (clean.back() == '.' || clean.back() == ' ')) clean.pop_back();
+#endif
+        base = (clean.empty() || clean == "." || clean == "..") ? "script.js" : clean;
+#ifdef _WIN32
+        // Avoid Windows reserved device basenames (CON, PRN, AUX, NUL, COM1-9, LPT1-9) even with extensions.
+        auto dot = base.find('.');
+        std::string stem = (dot == std::string::npos) ? base : base.substr(0, dot);
+        std::string upper;
+        upper.reserve(stem.size());
+        for (unsigned char ch : stem) upper.push_back(static_cast<char>(std::toupper(ch)));
+        bool reserved = (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL");
+        if (!reserved && upper.size() == 4 &&
+            ((upper.compare(0, 3, "COM") == 0) || (upper.compare(0, 3, "LPT") == 0)) &&
+            upper[3] >= '1' && upper[3] <= '9') {
+            reserved = true;
+        }
+        if (reserved) base.insert(base.begin(), '_');
+#endif
     }
-    // Private mode-0700 directory avoids shared-/tmp TOCTOU on hermesc -out= (no pre-unlinked public name).
-    char dir_tmpl[] = "/tmp/jsbay-hbc-XXXXXX";
-    if (!mkdtemp(dir_tmpl)) {
+    return base;
+}
+
+#ifdef _WIN32
+static bool hermesMakeTempDir(std::string *out_dir, std::wstring *out_wide) {
+    wchar_t temp_root[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, temp_root);
+    if (n == 0 || n >= MAX_PATH) return false;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        wchar_t dir[MAX_PATH];
+        UINT unique = GetTempFileNameW(temp_root, L"hbc", 0, dir);
+        if (unique == 0) return false;
+        // GetTempFileName creates a file; replace it with a directory.
+        DeleteFileW(dir);
+        if (CreateDirectoryW(dir, nullptr)) {
+            try {
+                *out_wide = dir;
+                *out_dir = hermesWideToUtf8(dir);
+            } catch (...) {
+                RemoveDirectoryW(dir);
+                throw;
+            }
+            if (out_dir->empty()) {
+                RemoveDirectoryW(dir);
+                return false;
+            }
+            return true;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    }
+    return false;
+}
+
+static int hermesRunHermescWindows(const std::string &hermesc, const std::string &out_arg,
+                                   const std::string &js_path, const std::string &err_path) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE err_file = CreateFileW(hermesUtf8ToWide(err_path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (err_file == INVALID_HANDLE_VALUE) return -1;
+    struct ErrFileGuard {
+        HANDLE h;
+        ~ErrFileGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } err_guard{err_file};
+
+    HANDLE in_h = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE inherit_handles[3];
+    DWORD inherit_count = 0;
+    auto addInheritable = [&](HANDLE h) -> HANDLE {
+        if (!h || h == INVALID_HANDLE_VALUE) return nullptr;
+        DWORD flags = 0;
+        if (!GetHandleInformation(h, &flags) || (flags & HANDLE_FLAG_INHERIT) == 0) return nullptr;
+        for (DWORD i = 0; i < inherit_count; ++i) {
+            if (inherit_handles[i] == h) return h;
+        }
+        inherit_handles[inherit_count++] = h;
+        return h;
+    };
+    HANDLE child_in = addInheritable(in_h);
+    HANDLE child_out = addInheritable(out_h);
+    HANDLE child_err = addInheritable(err_file);
+
+    STARTUPINFOEXW siex{};
+    siex.StartupInfo.cb = sizeof(siex);
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    siex.StartupInfo.hStdInput = child_in;
+    siex.StartupInfo.hStdOutput = child_out;
+    siex.StartupInfo.hStdError = child_err;
+    PROCESS_INFORMATION pi{};
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<uint8_t> attr_buf(attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+        return -1;
+    }
+    struct AttrListGuard {
+        LPPROC_THREAD_ATTRIBUTE_LIST list;
+        ~AttrListGuard() { DeleteProcThreadAttributeList(list); }
+    } attr_guard{attr_list};
+    if (inherit_count > 0 &&
+        !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   inherit_handles, inherit_count * sizeof(HANDLE), nullptr, nullptr)) {
+        return -1;
+    }
+    siex.lpAttributeList = attr_list;
+
+    // Quote paths so spaces in WinLibs / user temp dirs do not break CreateProcess parsing.
+    auto quote = [](const std::wstring &s) {
+        std::wstring q = L"\"";
+        for (wchar_t ch : s) {
+            if (ch == L'"') q += L"\\\"";
+            else q.push_back(ch);
+        }
+        q.push_back(L'"');
+        return q;
+    };
+    std::wstring cmd = quote(hermesUtf8ToWide(hermesc)) + L" -O0 -g1 -emit-binary " + quote(hermesUtf8ToWide(out_arg)) + L" " + quote(hermesUtf8ToWide(js_path));
+    std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
+    cmdline.push_back(L'\0');
+
+    BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                             EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &siex.StartupInfo, &pi);
+    if (!ok) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+#endif
+
+extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t src_len,
+                                                       const char *filename, size_t filename_len) {
+    HermesCompileResult out{nullptr, 0, nullptr};
+    if (!src) {
+        out.err = dupCString("null source");
+        return out;
+    }
+    try {
+    // Prefer a temp path whose basename matches the caller's filename so -g1 debug info / stack traces carry "my-module.js" etc.
+    std::string base = hermesSanitizeBytecodeBasename(filename, filename_len);
+#ifdef _WIN32
+    std::string dir;
+    std::wstring dir_created_w;
+    if (!hermesMakeTempDir(&dir, &dir_created_w)) {
+        out.err = dupCString("temp directory failed");
+        return out;
+    }
+    std::string src_dir;
+    std::wstring src_dir_w;
+    struct WinEarlyDirGuard {
+        std::wstring &dir;
+        std::wstring &src_dir;
+        bool src_created = false;
+        bool active = true;
+        ~WinEarlyDirGuard() {
+            if (!active) return;
+            if (src_created) RemoveDirectoryW(src_dir.c_str());
+            RemoveDirectoryW(dir.c_str());
+        }
+    } win_early_guard{dir_created_w, src_dir_w};
+    src_dir = dir + "\\src";
+    src_dir_w = hermesUtf8ToWide(src_dir);
+    if (!CreateDirectoryW(src_dir_w.c_str(), nullptr)) {
+        out.err = dupCString("temp src directory failed");
+        return out;
+    }
+    win_early_guard.src_created = true;
+    std::string js_path = src_dir + "\\" + base;
+    std::string hbc_path = dir + "\\out.hbc";
+    std::string err_path = dir + "\\hermesc.err";
+    std::wstring js_path_w = hermesUtf8ToWide(js_path);
+    std::wstring hbc_path_w = hermesUtf8ToWide(hbc_path);
+    std::wstring err_path_w = hermesUtf8ToWide(err_path);
+    auto cleanupDir = [&]() {
+        DeleteFileW(js_path_w.c_str());
+        RemoveDirectoryW(src_dir_w.c_str());
+        DeleteFileW(hbc_path_w.c_str());
+        DeleteFileW(err_path_w.c_str());
+        RemoveDirectoryW(dir_created_w.c_str());
+    };
+    struct WinDirGuard {
+        decltype(cleanupDir) &fn;
+        bool active = true;
+        ~WinDirGuard() { if (active) fn(); }
+    } win_guard{cleanupDir};
+    win_early_guard.active = false;
+
+    {
+        std::ofstream js(hermesUtf8ToWide(js_path).c_str(), std::ios::binary | std::ios::trunc);
+        if (!js) {
+            cleanupDir();
+            out.err = dupCString("open js temp failed");
+            return out;
+        }
+        js.write(src, static_cast<std::streamsize>(src_len));
+        if (!js) {
+            cleanupDir();
+            out.err = dupCString("write source failed");
+            return out;
+        }
+    }
+
+    std::string hermesc = findHermesc();
+    // -g1 embeds location info (incl. source path basename) for stack traces. CreateProcess avoids shell metacharacter issues.
+    std::string out_arg = std::string("-out=") + hbc_path;
+    int rc = hermesRunHermescWindows(hermesc, out_arg, js_path, err_path);
+    if (rc != 0) {
+        std::string err = "hermesc failed";
+        {
+            std::ifstream ef(hermesUtf8ToWide(err_path).c_str());
+            if (ef) {
+                std::ostringstream ss;
+                ss << ef.rdbuf();
+                std::string body = ss.str();
+                if (!body.empty()) err = body;
+            }
+        }
+        cleanupDir();
+        out.err = dupCString(err);
+        return out;
+    }
+    std::vector<uint8_t> bytes;
+    {
+        std::ifstream hbc(hermesUtf8ToWide(hbc_path).c_str(), std::ios::binary);
+        if (!hbc) {
+            cleanupDir();
+            out.err = dupCString("failed to read hermesc output");
+            return out;
+        }
+        bytes.assign((std::istreambuf_iterator<char>(hbc)), std::istreambuf_iterator<char>());
+    }
+    cleanupDir();
+    if (bytes.empty()) {
+        out.err = dupCString("empty hermesc output");
+        return out;
+    }
+    out.bytes = static_cast<uint8_t *>(std::malloc(bytes.size()));
+    if (!out.bytes) {
+        out.err = dupCString("oom");
+        return out;
+    }
+    std::memcpy(out.bytes, bytes.data(), bytes.size());
+    out.len = bytes.size();
+    return out;
+#else
+    // Private mode-0700 directory avoids shared-temp TOCTOU on hermesc -out= (no pre-unlinked public name).
+    const char *env_tmp = std::getenv("TMPDIR");
+    std::string tmp_base = (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string("/tmp");
+    while (tmp_base.size() > 1 && tmp_base.back() == '/') tmp_base.pop_back();
+    std::string tmpl_str = tmp_base + "/jsbay-hbc-XXXXXX";
+    std::vector<char> dir_tmpl(tmpl_str.begin(), tmpl_str.end());
+    dir_tmpl.push_back('\0');
+    if (!mkdtemp(dir_tmpl.data())) {
         out.err = dupCString("mkdtemp failed");
         return out;
     }
-    std::string dir = dir_tmpl;
-    std::string js_path = dir + "/" + base;
+    std::string dir;
+    std::string src_dir;
+    try {
+        dir = dir_tmpl.data();
+    } catch (...) {
+        rmdir(dir_tmpl.data());
+        throw;
+    }
+    struct PosixEarlyDirGuard {
+        std::string &dir;
+        std::string &src_dir;
+        bool src_created = false;
+        bool active = true;
+        ~PosixEarlyDirGuard() {
+            if (!active) return;
+            if (src_created) rmdir(src_dir.c_str());
+            rmdir(dir.c_str());
+        }
+    } posix_early_guard{dir, src_dir};
+    src_dir = dir + "/src";
+    if (mkdir(src_dir.c_str(), 0700) != 0) {
+        out.err = dupCString("temp src directory failed");
+        return out;
+    }
+    posix_early_guard.src_created = true;
+    std::string js_path = src_dir + "/" + base;
     std::string hbc_path = dir + "/out.hbc";
     std::string err_path = dir + "/hermesc.err";
     auto cleanupDir = [&]() {
         unlink(js_path.c_str());
+        rmdir(src_dir.c_str());
         unlink(hbc_path.c_str());
         unlink(err_path.c_str());
         rmdir(dir.c_str());
     };
+    struct PosixDirGuard {
+        decltype(cleanupDir) &fn;
+        ~PosixDirGuard() { fn(); }
+    } posix_dir_guard{cleanupDir};
+    posix_early_guard.active = false;
 
     int js_fd = open(js_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (js_fd < 0) {
@@ -3262,10 +3705,13 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     // Prefer O_NOFOLLOW so a replaced symlink/FIFO inside the private dir cannot redirect the read.
     int hbc_fd = open(hbc_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (hbc_fd < 0) {
-        cleanupDir();
         out.err = dupCString("failed to read hermesc output");
         return out;
     }
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) close(fd); }
+    } hbc_guard{hbc_fd};
     std::vector<uint8_t> bytes;
     {
         uint8_t buf[8192];
@@ -3273,8 +3719,6 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
             ssize_t n = read(hbc_fd, buf, sizeof(buf));
             if (n < 0) {
                 if (errno == EINTR) continue;
-                close(hbc_fd);
-                cleanupDir();
                 out.err = dupCString("failed to read hermesc output");
                 return out;
             }
@@ -3282,8 +3726,6 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
             bytes.insert(bytes.end(), buf, buf + n);
         }
     }
-    close(hbc_fd);
-    cleanupDir();
     if (bytes.empty()) {
         out.err = dupCString("empty hermesc output");
         return out;
@@ -3296,6 +3738,11 @@ extern "C" HermesCompileResult hermes_compile_bytecode(const char *src, size_t s
     std::memcpy(out.bytes, bytes.data(), bytes.size());
     out.len = bytes.size();
     return out;
+#endif
+    } catch (...) {
+        out.err = dupCString("oom");
+        return out;
+    }
 }
 
 extern "C" void hermes_compile_result_free(HermesCompileResult r) {
@@ -3662,8 +4109,145 @@ static std::string hermes_rejection_message(jsi::Runtime &rt, const jsi::Value &
     }
     return message;
 }
+static void hermes_notify_error_observer(JsbayHermesContextOpaque *ctx, int32_t kind, const jsi::Value &promise, const jsi::Value &value) {
+    if (!ctx || !ctx->error_observer_fn) return;
+    HermesErrorObserverFn fn = ctx->error_observer_fn;
+    void *ud = ctx->error_observer_ud;
+    int32_t id = ctx->error_observer_instance_id;
+    HermesValue p = nullptr;
+    HermesValue v = nullptr;
+    try {
+        if (kind != 0) p = retainMove(ctx, jsi::Value(*ctx->rt, promise));
+        v = retainMove(ctx, jsi::Value(*ctx->rt, value));
+    } catch (...) {
+        if (p) release(ctx, asVal(p));
+        return;
+    }
+    try {
+        fn(id, kind, p, v, ud);
+    } catch (...) {
+    }
+    if (p) release(ctx, asVal(p));
+    if (v) release(ctx, asVal(v));
+}
+
+static void hermes_remember_legacy_delivery(JsbayHermesContextOpaque *ctx, uint64_t id, uint64_t generation, const jsi::Value *promise) {
+    try {
+        std::unique_ptr<jsi::WeakObject> weak;
+        if (promise && promise->isObject() && ctx->rt) {
+            weak = std::make_unique<jsi::WeakObject>(*ctx->rt, promise->getObject(*ctx->rt));
+        }
+        auto found = ctx->legacy_rejection_delivery.find(id);
+        if (found == ctx->legacy_rejection_delivery.end()) {
+            JsbayHermesContextOpaque::LegacyDeliveryEntry entry;
+            entry.generation = generation;
+            entry.promise = std::move(weak);
+            ctx->legacy_rejection_delivery.emplace(id, std::move(entry));
+            try {
+                ctx->legacy_rejection_delivery_sweep.push_back(id);
+            } catch (...) {
+                ctx->legacy_rejection_delivery.erase(id);
+                throw;
+            }
+        } else {
+            found->second.generation = generation;
+            if (weak) found->second.promise = std::move(weak);
+        }
+    } catch (...) {
+    }
+}
+
+static void hermes_preserve_legacy_deliveries(JsbayHermesContextOpaque *ctx) {
+    for (const auto &entry : ctx->observer_reported) {
+        hermes_remember_legacy_delivery(ctx, entry.first, entry.second.legacy_generation, &entry.second.promise);
+    }
+    for (auto &entry : ctx->observer_reported_weak) {
+        try {
+            if (!entry.second.promise || !ctx->rt) continue;
+            jsi::Value locked = entry.second.promise->lock(*ctx->rt);
+            if (!locked.isObject()) continue;
+            auto weak = std::make_unique<jsi::WeakObject>(*ctx->rt, locked.getObject(*ctx->rt));
+            auto found = ctx->legacy_rejection_delivery.find(entry.first);
+            if (found == ctx->legacy_rejection_delivery.end()) {
+                JsbayHermesContextOpaque::LegacyDeliveryEntry legacy;
+                legacy.generation = entry.second.legacy_generation;
+                legacy.promise = std::move(weak);
+                ctx->legacy_rejection_delivery.emplace(entry.first, std::move(legacy));
+                try {
+                    ctx->legacy_rejection_delivery_sweep.push_back(entry.first);
+                } catch (...) {
+                    ctx->legacy_rejection_delivery.erase(entry.first);
+                    throw;
+                }
+            } else {
+                found->second.generation = entry.second.legacy_generation;
+                found->second.promise = std::move(weak);
+            }
+        } catch (...) {
+        }
+    }
+}
+
+static void hermes_forget_legacy_delivery(JsbayHermesContextOpaque *ctx, uint64_t id) {
+    auto found = ctx->legacy_rejection_delivery.find(id);
+    if (found == ctx->legacy_rejection_delivery.end()) return;
+    ctx->legacy_rejection_delivery.erase(found);
+    auto &sweep = ctx->legacy_rejection_delivery_sweep;
+    for (size_t i = 0; i < sweep.size(); ++i) {
+        if (sweep[i] != id) continue;
+        sweep[i] = sweep.back();
+        sweep.pop_back();
+        if (ctx->legacy_rejection_delivery_sweep_at > sweep.size()) ctx->legacy_rejection_delivery_sweep_at = 0;
+        break;
+    }
+}
+
+static void hermes_sweep_legacy_deliveries(JsbayHermesContextOpaque *ctx) {
+    if (!ctx || !ctx->rt) return;
+    auto &sweep = ctx->legacy_rejection_delivery_sweep;
+    for (size_t swept = 0; swept < 8 && !sweep.empty(); ++swept) {
+        if (ctx->legacy_rejection_delivery_sweep_at >= sweep.size()) ctx->legacy_rejection_delivery_sweep_at = 0;
+        const uint64_t id = sweep[ctx->legacy_rejection_delivery_sweep_at];
+        auto found = ctx->legacy_rejection_delivery.find(id);
+        bool dead = found == ctx->legacy_rejection_delivery.end();
+        if (!dead && found->second.promise) {
+            try {
+                dead = found->second.promise->lock(*ctx->rt).isUndefined();
+            } catch (...) {
+                dead = false;
+            }
+        }
+        if (dead) {
+            if (found != ctx->legacy_rejection_delivery.end()) ctx->legacy_rejection_delivery.erase(found);
+            const size_t dead_at = ctx->legacy_rejection_delivery_sweep_at;
+            sweep[dead_at] = sweep.back();
+            sweep.pop_back();
+        } else {
+            ++ctx->legacy_rejection_delivery_sweep_at;
+        }
+    }
+}
+
+static void hermes_forget_weak_sweep_id(JsbayHermesContextOpaque *ctx, uint64_t id) {
+    auto &sweep = ctx->observer_reported_weak_sweep;
+    auto found = ctx->observer_reported_weak.find(id);
+    if (found == ctx->observer_reported_weak.end()) return;
+    const size_t i = found->second.sweep_index;
+    if (i >= sweep.size() || sweep[i] != id) return;
+    const uint64_t moved = sweep.back();
+    sweep[i] = moved;
+    sweep.pop_back();
+    if (moved != id) {
+        auto moved_entry = ctx->observer_reported_weak.find(moved);
+        if (moved_entry != ctx->observer_reported_weak.end()) moved_entry->second.sweep_index = i;
+    }
+    if (ctx->observer_reported_weak_sweep_at > sweep.size()) ctx->observer_reported_weak_sweep_at = 0;
+}
+
 static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
-    if (!c || !c->rejection_fn) return;
+    if (!c) return;
+    hermes_sweep_legacy_deliveries(c);
+    if (!c->rejection_fn && !c->error_observer_fn) return;
     auto pending = std::move(c->pending_rejections);
     c->pending_rejections.clear();
     const uint64_t pending_generation = c->rejection_registration_generation;
@@ -3672,13 +4256,14 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
     const int32_t pending_instance_id = c->rejection_instance_id;
     for (auto &p : pending) {
         if (pending_generation != c->rejection_registration_generation || c->rejection_fn != pending_callback) break;
+        if (!pending_callback) break;
         try {
             pending_callback(pending_instance_id, p.first, p.second.c_str(), p.second.size(), pending_userdata);
         } catch (...) {
         }
     }
 
-    if (c->rejection_flush_in_progress || !c->rejection_fn) return;
+    if (c->rejection_flush_in_progress || (!c->rejection_fn && !c->error_observer_fn)) return;
     struct FlushGuard {
         bool &flag;
         FlushGuard(bool &f) : flag(f) { flag = true; }
@@ -3686,9 +4271,13 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
     } guard(c->rejection_flush_in_progress);
 
     try {
-        const uint64_t generation = c->rejection_registration_generation;
+        const uint64_t tracker_generation = c->rejection_registration_generation;
+        const uint64_t observer_generation = c->error_observer_registration_generation;
+        bool observer_interrupted = false;
         while (!c->tracker_pending_unhandled.empty()) {
-            if (generation != c->rejection_registration_generation || !c->rejection_fn) break;
+            const bool observer_active = (observer_generation == c->error_observer_registration_generation && c->error_observer_fn != nullptr);
+            const bool tracker_active = (tracker_generation == c->rejection_registration_generation && c->rejection_fn != nullptr);
+            if (!observer_active && !tracker_active) break;
             if (shouldStopPendingJobDrain(c)) break;
 
             HermesPendingTrackerRejection item = std::move(c->tracker_pending_unhandled.front());
@@ -3699,53 +4288,181 @@ static void hermes_flush_pending_rejections(JsbayHermesContext *c) {
                 continue;
             }
 
+            if (observer_active && !shouldStopPendingJobDrain(c)) {
+                try {
+                    auto existing = c->observer_reported.find(item.id);
+                    if (existing != c->observer_reported.end()) {
+                        existing->second.promise = jsi::Value(*c->rt, item.promise);
+                        existing->second.reason = jsi::Value(*c->rt, item.reason);
+                        c->observer_reported_order.splice(c->observer_reported_order.end(),
+                                                          c->observer_reported_order,
+                                                          existing->second.order_it);
+                    } else {
+                        while (c->observer_reported.size() >= JsbayHermesContextOpaque::kMaxObserverReportedRejections &&
+                               !c->observer_reported_order.empty()) {
+                            const uint64_t evict_id = c->observer_reported_order.front();
+                            c->observer_reported_order.pop_front();
+                            auto evicted = c->observer_reported.find(evict_id);
+                            if (evicted != c->observer_reported.end() && evicted->second.promise.isObject()) {
+                                try {
+                                    // Bounded sweep: a full walk on every eviction is quadratic when evicted promises stay live.
+                                    if (c->observer_reported_weak.empty()) {
+                                        c->observer_reported_weak_sweep.clear();
+                                        c->observer_reported_weak_sweep_at = 0;
+                                    }
+                                    for (size_t swept = 0; swept < 8 && !c->observer_reported_weak.empty(); ++swept) {
+                                        if (c->observer_reported_weak_sweep_at >= c->observer_reported_weak_sweep.size()) c->observer_reported_weak_sweep_at = 0;
+                                        if (c->observer_reported_weak_sweep.empty()) break;
+                                        const uint64_t sweep_id = c->observer_reported_weak_sweep[c->observer_reported_weak_sweep_at];
+                                        auto sweep = c->observer_reported_weak.find(sweep_id);
+                                        const bool dead = sweep == c->observer_reported_weak.end() || !sweep->second.promise || sweep->second.promise->lock(*c->rt).isUndefined();
+                                        if (dead) {
+                                            const size_t dead_at = c->observer_reported_weak_sweep_at;
+                                            const uint64_t moved = c->observer_reported_weak_sweep.back();
+                                            c->observer_reported_weak_sweep[dead_at] = moved;
+                                            c->observer_reported_weak_sweep.pop_back();
+                                            if (sweep != c->observer_reported_weak.end()) c->observer_reported_weak.erase(sweep);
+                                            if (moved != sweep_id && dead_at < c->observer_reported_weak_sweep.size()) {
+                                                auto moved_entry = c->observer_reported_weak.find(moved);
+                                                if (moved_entry != c->observer_reported_weak.end()) moved_entry->second.sweep_index = dead_at;
+                                            }
+                                        } else {
+                                            ++c->observer_reported_weak_sweep_at;
+                                        }
+                                    }
+                                    JsbayHermesContextOpaque::ObserverWeakEntry weak_entry;
+                                    weak_entry.legacy_generation = evicted->second.legacy_generation;
+                                    weak_entry.promise = std::make_unique<jsi::WeakObject>(*c->rt, evicted->second.promise.getObject(*c->rt));
+                                    if (evicted->second.reason.isObject()) {
+                                        weak_entry.reason_weak = std::make_unique<jsi::WeakObject>(*c->rt, evicted->second.reason.getObject(*c->rt));
+                                    } else {
+                                        weak_entry.reason_strong = std::make_unique<jsi::Value>(*c->rt, evicted->second.reason);
+                                    }
+                                    c->observer_reported_weak[evict_id] = std::move(weak_entry);
+                                    try {
+                                        c->observer_reported_weak_sweep.push_back(evict_id);
+                                    } catch (...) {
+                                        c->observer_reported_weak.erase(evict_id);
+                                        throw;
+                                    }
+                                    c->observer_reported_weak[evict_id].sweep_index = c->observer_reported_weak_sweep.size() - 1;
+                                } catch (...) {}
+                            }
+                            c->observer_reported.erase(evict_id);
+                        }
+                        if (c->observer_reported_weak.find(item.id) != c->observer_reported_weak.end()) {
+                            hermes_forget_weak_sweep_id(c, item.id);
+                            c->observer_reported_weak.erase(item.id);
+                        }
+                        auto order_it = c->observer_reported_order.insert(c->observer_reported_order.end(), item.id);
+                        if (c->legacy_rejection_delivery.find(item.id) == c->legacy_rejection_delivery.end()) {
+                            hermes_remember_legacy_delivery(c, item.id, 0, &item.promise);
+                        }
+                        try {
+                            c->observer_reported.emplace(
+                                item.id,
+                                JsbayHermesContextOpaque::ObserverReportedEntry{
+                                    jsi::Value(*c->rt, item.promise),
+                                    jsi::Value(*c->rt, item.reason),
+                                    order_it,
+                                });
+                        } catch (...) {
+                            c->observer_reported_order.erase(order_it);
+                            throw;
+                        }
+                    }
+                } catch (...) {}
+                hermes_notify_error_observer(c, 1, item.promise, item.reason);
+                // An interrupt requested by the observer stops the batch; later candidates stay queued for the next checkpoint.
+                if (shouldStopPendingJobDrain(c)) observer_interrupted = true;
+            }
+
+            if (tracker_generation != c->rejection_registration_generation) {
+                if (observer_interrupted) break;
+                continue;
+            }
+
             HermesRejectionTrackerFn callback = c->rejection_fn;
             void *userdata = c->rejection_ud;
             int32_t instance_id = c->rejection_instance_id;
 
-            c->tracker_formatting_id = item.id;
-            c->tracker_formatting_handled = false;
+            // Format the reason string only when the legacy string rejection tracker is registered, so a typed-only error observer never triggers guest message/toString getters.
+            if (callback) {
+                c->tracker_formatting_id = item.id;
+                c->tracker_formatting_handled = false;
 
-            std::string reason;
-            bool reason_formatted = false;
-            try {
-                reason = hermes_rejection_message(*c->rt, item.reason);
-                reason_formatted = true;
-            } catch (...) {
-            }
+                std::string reason;
+                bool reason_formatted = false;
+                try {
+                    reason = hermes_rejection_message(*c->rt, item.reason);
+                    reason_formatted = true;
+                } catch (...) {
+                }
 
-            const bool reentrant_handled = c->tracker_formatting_handled;
-            c->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
-            c->tracker_formatting_handled = false;
+                const bool reentrant_handled = c->tracker_formatting_handled;
+                c->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
+                c->tracker_formatting_handled = false;
 
-            if (generation != c->rejection_registration_generation ||
-                c->rejection_fn != callback || c->rejection_ud != userdata) {
-                break;
-            }
+                if (tracker_generation != c->rejection_registration_generation ||
+                    c->rejection_fn != callback || c->rejection_ud != userdata) {
+                    if (observer_interrupted) break;
+                    continue;
+                }
 
-            constexpr char fallback_reason[] = "Promise rejected";
-            std::string reason_str = reason_formatted ? std::move(reason) : std::string(fallback_reason, sizeof(fallback_reason) - 1);
+                constexpr char fallback_reason[] = "Promise rejected";
+                std::string reason_str = reason_formatted ? std::move(reason) : std::string(fallback_reason, sizeof(fallback_reason) - 1);
 
-            if (reentrant_handled) {
-                c->tracker_pending_handled.push_back({item.id, reason_str});
-            } else {
-                if (item.promise.isObject()) {
+                if (reentrant_handled) {
+                    auto reported = c->observer_reported.find(item.id);
+                    if (reported != c->observer_reported.end()) {
+                        auto promise_val = std::move(reported->second.promise);
+                        auto reason_val = std::move(reported->second.reason);
+                        c->observer_reported_order.erase(reported->second.order_it);
+                        c->observer_reported.erase(reported);
+                        if (c->error_observer_fn && observer_generation == c->error_observer_registration_generation) {
+                            hermes_notify_error_observer(c, 2, promise_val, reason_val);
+                        }
+                    } else {
+                        auto weak = c->observer_reported_weak.find(item.id);
+                        if (weak != c->observer_reported_weak.end()) {
+                            jsi::Value promise_val = weak->second.promise ? weak->second.promise->lock(*c->rt) : jsi::Value::undefined();
+                            hermes_forget_weak_sweep_id(c, item.id);
+                            c->observer_reported_weak.erase(weak);
+                            if (!promise_val.isUndefined() && c->error_observer_fn && observer_generation == c->error_observer_registration_generation) {
+                                hermes_notify_error_observer(c, 2, promise_val, item.reason);
+                            }
+                        }
+                    }
+                    if (tracker_generation != c->rejection_registration_generation ||
+                        c->rejection_fn != callback || c->rejection_ud != userdata) {
+                        if (observer_interrupted) break;
+                        continue;
+                    }
+                    c->tracker_pending_handled.push_back({item.id, reason_str});
+                } else if (item.promise.isObject()) {
                     try {
                         auto obj = item.promise.getObject(*c->rt);
                         obj.setProperty(*c->rt, "_R", jsi::String::createFromUtf8(*c->rt, reason_str));
                     } catch (...) {
                     }
                 }
-            }
 
-            try {
-                callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
-            } catch (...) {
+                if (auto reported = c->observer_reported.find(item.id); reported != c->observer_reported.end()) {
+                    reported->second.legacy_generation = tracker_generation;
+                } else if (auto weak = c->observer_reported_weak.find(item.id); weak != c->observer_reported_weak.end()) {
+                    weak->second.legacy_generation = tracker_generation;
+                }
+                hermes_remember_legacy_delivery(c, item.id, tracker_generation, &item.promise);
+                try {
+                    callback(instance_id, false, reason_str.data(), reason_str.size(), userdata);
+                } catch (...) {
+                }
             }
+            if (observer_interrupted) break;
         }
 
         while (!c->tracker_pending_handled.empty()) {
-            if (generation != c->rejection_registration_generation || !c->rejection_fn) break;
+            if (tracker_generation != c->rejection_registration_generation || !c->rejection_fn) break;
             if (shouldStopPendingJobDrain(c)) break;
 
             auto item = std::move(c->tracker_pending_handled.back());
@@ -3812,6 +4529,63 @@ static void hermes_clear_rejection_registration(JsbayHermesContext *ctx) {
     ctx->tracker_formatting_handled = false;
 }
 
+static bool hermes_install_rejection_hook(JsbayHermesContext *ctx);
+
+extern "C" bool hermes_set_error_observer(JsbayHermesContext *ctx, int32_t instance_id,
+                                           HermesErrorObserverFn fn, void *ud) {
+    if (!ctx || !ctx->rt) return false;
+    if (!fn) {
+        ctx->error_observer_fn = nullptr;
+        ctx->error_observer_ud = nullptr;
+        hermes_preserve_legacy_deliveries(ctx);
+        ctx->observer_reported.clear();
+        ctx->observer_reported_order.clear();
+        ctx->observer_reported_weak.clear();
+        ctx->observer_reported_weak_sweep.clear();
+        ctx->observer_reported_weak_sweep_at = 0;
+        ++ctx->error_observer_registration_generation;
+        if (!ctx->rejection_fn) {
+            ctx->tracker_pending_unhandled.clear();
+            ctx->tracker_pending_unhandled_ids.clear();
+            ctx->tracker_pending_handled.clear();
+            ctx->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
+            ctx->tracker_formatting_handled = false;
+        }
+        return true;
+    }
+    if (!ctx->rejection_hook_installed && !hermes_install_rejection_hook(ctx)) return false;
+    hermes_preserve_legacy_deliveries(ctx);
+    ctx->observer_reported.clear();
+    ctx->observer_reported_order.clear();
+    ctx->observer_reported_weak.clear();
+    ctx->observer_reported_weak_sweep.clear();
+    ctx->observer_reported_weak_sweep_at = 0;
+    ctx->error_observer_fn = fn;
+    ctx->error_observer_ud = ud;
+    ctx->error_observer_instance_id = instance_id;
+    ++ctx->error_observer_registration_generation;
+    return true;
+}
+
+extern "C" void hermes_report_async_uncaught(JsbayHermesContext *ctx, HermesValue value) {
+    if (!ctx || !ctx->rt || !ctx->error_observer_fn) return;
+    if (shouldStopPendingJobDrain(ctx)) return;
+    try {
+        jsi::Value v = value ? jsi::Value(*ctx->rt, *asVal(value)) : jsi::Value::undefined();
+        hermes_notify_error_observer(ctx, 0, v, v);
+    } catch (...) {
+    }
+}
+
+extern "C" HermesValue hermes_call_exception(JsbayHermesContext *c, HermesValue fn_val, HermesValue this_val,
+                                              const HermesValue *args, size_t argc, char **out_err) {
+    if (out_err) *out_err = nullptr;
+    HermesOpResult r = hermes_call_result(c, fn_val, this_val, args, argc);
+    if (r.exception != nullptr) return r.exception;
+    if (r.value) hermes_free_value(c, r.value);
+    return nullptr;
+}
+
 extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t instance_id,
                                               HermesRejectionTrackerFn fn, void *ud) {
     if (!ctx || !ctx->rt) return false;
@@ -3821,13 +4595,20 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
     ++ctx->rejection_registration_generation;
     if (!fn) {
         ctx->pending_rejections.clear();
-        ctx->tracker_pending_unhandled.clear();
-        ctx->tracker_pending_unhandled_ids.clear();
         ctx->tracker_pending_handled.clear();
+        if (!ctx->error_observer_fn) {
+            ctx->tracker_pending_unhandled.clear();
+            ctx->tracker_pending_unhandled_ids.clear();
+        }
         ctx->tracker_formatting_id = JsbayHermesContextOpaque::kTrackerFormattingIdle;
         ctx->tracker_formatting_handled = false;
         return true;
     }
+    if (ctx->rejection_hook_installed) return true;
+    return hermes_install_rejection_hook(ctx);
+}
+
+static bool hermes_install_rejection_hook(JsbayHermesContext *ctx) {
     if (ctx->rejection_hook_installed) return true;
 
     try {
@@ -3853,8 +4634,21 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
                 uint64_t inserted_id = 0;
                 try {
                     uint64_t id = 0;
-                    if (!hermes_rejection_id(args, count, &id) || !ctx->rejection_fn) return jsi::Value(false);
+                    if (!hermes_rejection_id(args, count, &id) || (!ctx->rejection_fn && !ctx->error_observer_fn)) return jsi::Value(false);
                     if (ctx->tracker_pending_unhandled_ids.find(id) == ctx->tracker_pending_unhandled_ids.end()) {
+                        if (ctx->tracker_pending_unhandled.size() >= JsbayHermesContextOpaque::kMaxPendingRejections) {
+                            const size_t pending_count = ctx->tracker_pending_unhandled.size();
+                            for (size_t i = 0; i < pending_count; ++i) {
+                                HermesPendingTrackerRejection pending = std::move(ctx->tracker_pending_unhandled.front());
+                                ctx->tracker_pending_unhandled.pop_front();
+                                if (ctx->tracker_pending_unhandled_ids.find(pending.id) != ctx->tracker_pending_unhandled_ids.end()) {
+                                    ctx->tracker_pending_unhandled.push_back(std::move(pending));
+                                }
+                            }
+                        }
+                        if (ctx->tracker_pending_unhandled.size() >= JsbayHermesContextOpaque::kMaxPendingRejections) {
+                            return jsi::Value(false);
+                        }
                         ctx->tracker_pending_unhandled_ids.insert(id);
                         inserted = true;
                         inserted_id = id;
@@ -3883,6 +4677,41 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
                     } else if (ctx->tracker_pending_unhandled_ids.erase(id) > 0) {
                         // Handled before flush; unhandled record dropped on drain in O(1).
                     } else {
+                        bool observer_recorded = false;
+                        uint64_t legacy_generation = 0;
+                        auto legacy = ctx->legacy_rejection_delivery.find(id);
+                        if (legacy != ctx->legacy_rejection_delivery.end()) {
+                            observer_recorded = true;
+                            legacy_generation = legacy->second.generation;
+                            hermes_forget_legacy_delivery(ctx, id);
+                        }
+                        auto reported = ctx->observer_reported.find(id);
+                        if (reported != ctx->observer_reported.end()) {
+                            observer_recorded = true;
+                            legacy_generation = reported->second.legacy_generation;
+                            auto promise_val = std::move(reported->second.promise);
+                            auto reason_val = std::move(reported->second.reason);
+                            ctx->observer_reported_order.erase(reported->second.order_it);
+                            ctx->observer_reported.erase(reported);
+                            if (ctx->error_observer_fn) {
+                                hermes_notify_error_observer(ctx, 2, promise_val, reason_val);
+                            }
+                        } else {
+                            auto weak = ctx->observer_reported_weak.find(id);
+                            if (weak != ctx->observer_reported_weak.end()) {
+                                observer_recorded = true;
+                                legacy_generation = weak->second.legacy_generation;
+                                jsi::Value promise_val = weak->second.promise ? weak->second.promise->lock(rt0) : jsi::Value::undefined();
+                                jsi::Value reason_val = jsi::Value::undefined();
+                                if (weak->second.reason_weak) reason_val = weak->second.reason_weak->lock(rt0);
+                                else if (weak->second.reason_strong) reason_val = jsi::Value(rt0, *weak->second.reason_strong);
+                                hermes_forget_weak_sweep_id(ctx, id);
+                                ctx->observer_reported_weak.erase(weak);
+                                if (!promise_val.isUndefined() && ctx->error_observer_fn) {
+                                    hermes_notify_error_observer(ctx, 2, promise_val, reason_val);
+                                }
+                            }
+                        }
                         std::string reason_str;
                         if (count >= 2 && args[1].isString()) {
                             reason_str = args[1].getString(rt0).utf8(rt0);
@@ -3890,7 +4719,9 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
                             constexpr char fallback_reason[] = "Promise rejected";
                             reason_str.assign(fallback_reason, sizeof(fallback_reason) - 1);
                         }
-                        ctx->tracker_pending_handled.push_back({id, std::move(reason_str)});
+                        if (ctx->rejection_fn && (!observer_recorded || legacy_generation == ctx->rejection_registration_generation)) {
+                            ctx->tracker_pending_handled.push_back({id, std::move(reason_str)});
+                        }
                     }
                 } catch (...) {
                 }
@@ -3908,4 +4739,173 @@ extern "C" bool hermes_set_rejection_tracker(JsbayHermesContext *ctx, int32_t in
         return false;
     }
     return ctx->rejection_hook_installed;
+}
+
+// Length-aware property access for interned keys (jsbay_key_t). Keys may contain embedded NUL, so the C-string entry points cannot be reused.
+static jsi::PropNameID hermesAtomName(jsi::Runtime &rt, HermesAtom atom) {
+    auto &s = *static_cast<std::string *>(atom);
+    return jsi::PropNameID::forUtf8(rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
+}
+
+static std::optional<jsi::Object> hermesToObjectTarget(JsbayHermesContextOpaque *c, HermesValue obj) {
+    auto &rt = *c->rt;
+    if (asVal(obj)->isObject()) return asVal(obj)->getObject(rt);
+    if (!c->pristine_object) return std::nullopt;
+    return c->pristine_object->call(rt, *asVal(obj)).asObject(rt);
+}
+
+static bool hermesIsNullish(HermesValue v) {
+    return !v || asVal(v)->isUndefined() || asVal(v)->isNull();
+}
+
+extern "C" HermesOpResult hermes_get_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
+    HermesOpResult out{nullptr, nullptr};
+    if (!c || !c->rt || !atom) return out;
+    try {
+        if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        auto target_opt = hermesToObjectTarget(c, obj);
+        if (!target_opt) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
+        jsi::Object &target = *target_opt;
+        // GetV uses the original primitive as the getter receiver; getProperty on the box would pass the box instead.
+        if (!asVal(obj)->isObject() && c->pristine_reflect_get) {
+            auto &s = *static_cast<std::string *>(atom);
+            jsi::String key = jsi::String::createFromUtf8(*c->rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
+            return hopOk(c, c->pristine_reflect_get->call(*c->rt, target, key, *asVal(obj)));
+        }
+        return hopOk(c, target.getProperty(*c->rt, hermesAtomName(*c->rt, atom)));
+    } catch (const jsi::JSError &e) {
+        try { return hopFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return out; }
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" HermesOpResult hermes_set_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom, HermesValue val) {
+    HermesOpResult out{nullptr, nullptr};
+    if (!c || !c->rt || !atom) return out;
+    try {
+        if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        jsi::Value v = val ? jsi::Value(*c->rt, *asVal(val)) : jsi::Value::undefined();
+        if (!asVal(obj)->isObject()) {
+            auto target_opt = hermesToObjectTarget(c, obj);
+            if (!target_opt || !c->pristine_reflect_set) {
+                return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+            }
+            jsi::Object &target = *target_opt;
+            auto &s = *static_cast<std::string *>(atom);
+            jsi::String key = jsi::String::createFromUtf8(*c->rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
+            jsi::Value ok = c->pristine_reflect_set->call(*c->rt, target, key, v, *asVal(obj));
+            if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());
+            return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+        }
+        asVal(obj)->getObject(*c->rt).setProperty(*c->rt, hermesAtomName(*c->rt, atom), v);
+        return hopOk(c, jsi::Value::undefined());
+    } catch (const jsi::JSError &e) {
+        try { return hopFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return out; }
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" HermesBoolOpResult hermes_has_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
+    if (!c || !c->rt || !atom) return hboolOom();
+    try {
+        if (hermesIsNullish(obj)) return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
+        if (!asVal(obj)->isObject()) return hboolFail(c, makeContextTypeError(c, "cannot use 'in' operator to search for a key in a non-object"));
+        return hboolOk(asVal(obj)->getObject(*c->rt).hasProperty(*c->rt, hermesAtomName(*c->rt, atom)));
+    } catch (const jsi::JSError &e) {
+        try { return hboolFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return hboolOom(); }
+    } catch (...) {
+        return hboolOom();
+    }
+}
+
+extern "C" HermesBoolOpResult hermes_delete_atom_result(JsbayHermesContext *c, HermesValue obj, HermesAtom atom) {
+    if (!c || !c->rt || !atom) return hboolOom();
+    try {
+        if (hermesIsNullish(obj)) return hboolFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        auto &rt = *c->rt;
+        auto target_opt = hermesToObjectTarget(c, obj);
+        if (!target_opt) return hboolFail(c, makeContextTypeError(c, "Object unavailable"));
+        jsi::Object &target = *target_opt;
+        if (!c->pristine_reflect_delete_property) return hboolFail(c, makeContextTypeError(c, "Reflect.deleteProperty unavailable"));
+        auto &s = *static_cast<std::string *>(atom);
+        jsi::String key = jsi::String::createFromUtf8(rt, reinterpret_cast<const uint8_t *>(s.data()), s.size());
+        jsi::Value ok = c->pristine_reflect_delete_property->call(rt, target, key);
+        return hboolOk(ok.isBool() && ok.getBool());
+    } catch (const jsi::JSError &e) {
+        try { return hboolFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return hboolOom(); }
+    } catch (...) {
+        return hboolOom();
+    }
+}
+
+extern "C" HermesOpResult hermes_get_index_result(JsbayHermesContext *c, HermesValue obj, uint32_t index) {
+    HermesOpResult out{nullptr, nullptr};
+    if (!c || !c->rt) return out;
+    try {
+        if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        auto &rt = *c->rt;
+        auto target_opt = hermesToObjectTarget(c, obj);
+        if (!target_opt) return hopFail(c, makeContextTypeError(c, "Object unavailable"));
+        jsi::Object &target = *target_opt;
+        if (!asVal(obj)->isObject() && c->pristine_reflect_get) {
+            jsi::String key = jsi::String::createFromAscii(rt, std::to_string(index));
+            return hopOk(c, c->pristine_reflect_get->call(rt, target, key, *asVal(obj)));
+        }
+        if (target.isArray(rt)) {
+            auto arr = target.getArray(rt);
+            if (index < arr.size(rt)) return hopOk(c, arr.getValueAtIndex(rt, index));
+        }
+        return hopOk(c, target.getProperty(rt, std::to_string(index).c_str()));
+    } catch (const jsi::JSError &e) {
+        try { return hopFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return out; }
+    } catch (...) {
+        return out;
+    }
+}
+
+extern "C" HermesOpResult hermes_set_index_result(JsbayHermesContext *c, HermesValue obj, uint32_t index, HermesValue val) {
+    HermesOpResult out{nullptr, nullptr};
+    if (!c || !c->rt) return out;
+    try {
+        if (hermesIsNullish(obj)) return hopFail(c, makeContextTypeError(c, "Cannot convert undefined or null to object"));
+        auto &rt = *c->rt;
+        jsi::Value v = val ? jsi::Value(rt, *asVal(val)) : jsi::Value::undefined();
+        if (!asVal(obj)->isObject()) {
+            auto target_opt = hermesToObjectTarget(c, obj);
+            if (!target_opt || !c->pristine_reflect_set) {
+                return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+            }
+            jsi::Object &target = *target_opt;
+            jsi::String key = jsi::String::createFromAscii(rt, std::to_string(index));
+            jsi::Value ok = c->pristine_reflect_set->call(rt, target, key, v, *asVal(obj));
+            if (ok.isBool() && ok.getBool()) return hopOk(c, jsi::Value::undefined());
+            return hopFail(c, makeContextTypeError(c, "cannot set property of non-object"));
+        }
+        auto o = asVal(obj)->getObject(rt);
+        // jsi::Array::setValueAtIndex throws when index >= length; ordinary indexed assignment grows the array.
+        o.setProperty(rt, std::to_string(index).c_str(), v);
+        return hopOk(c, jsi::Value::undefined());
+    } catch (const jsi::JSError &e) {
+        try { return hopFail(c, jsi::Value(*c->rt, e.value())); } catch (...) { return out; }
+    } catch (...) {
+        return out;
+    }
+}
+
+// Copy the UTF-8 form of a string Value into dst. Returns 0 on success, 2 when dst is missing or too small (out_len still reports the length), 6 on allocation failure, -1 when v is not a string.
+extern "C" int hermes_string_copy_utf8_into(JsbayHermesContext *c, HermesValue v, uint8_t *dst, size_t capacity, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!c || !c->rt || !v) return -1;
+    try {
+        if (!asVal(v)->isString()) return -1;
+        std::string s = asVal(v)->getString(*c->rt).utf8(*c->rt);
+        if (out_len) *out_len = s.size();
+        if (!dst || capacity < s.size()) return 2;
+        if (!s.empty()) std::memcpy(dst, s.data(), s.size());
+        return 0;
+    } catch (...) {
+        return 6;
+    }
 }
