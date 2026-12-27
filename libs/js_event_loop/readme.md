@@ -4,18 +4,18 @@ JavaScript scheduling on `zev`. Depends on `zev` and the Zig stdlib; no JS engin
 
 ## Driver ↔ zev
 
-`Driver` owns the native `zev.Loop`, which supplies the clock, waits, timers, notifications, and native callback dispatch.
+`Driver` owns the native `zev.Loop` from the local `wake_loop` adapter. It supplies the clock, waits, timers, notifications and callback dispatch.
 
-- dispatch: `dispatchEventsLimited`; optional `dispatch_budget` / `dispatch_time_budget_ms` (`null` = unlimited)
-- `Driver.now` → `Loop.nowMs`
+- `Driver` calls `loop.dispatch(.{ .max_callbacks = dispatch_budget, .max_ms = dispatch_time_budget_ms })`. Each `null` budget leaves that limit unrestricted.
+- `Driver.now` reads `Loop.nowMs`.
 - test helpers (`Driver.testing`; there is no separate `test_now` clock):
   - `runOnce` runs one normal scheduler turn, including its checks. Use it in `state_tcas` exploration when an action must dispatch queued native callbacks.
   - `advance` moves the virtual clock forward to the supplied time, then runs one normal scheduler turn. If the supplied time is older than the current time, the clock stays where it is.
   - `setNow` sets or advances the virtual clock without running a turn. It accepts the first value, the current value, or a later value, but returns `error.ClockRewind` for an earlier value.
   - `clampNow` changes only the clock, setting it to the later of its current value and the supplied time. Use it for clock-only actions that may receive stale timestamps.
-  - `dispatchEventsUngated` moves the virtual clock to the later of its current value and the supplied time, then calls `Loop.dispatchEventsLimited` without checking whether scheduling is suspended, a `SyncWait` or earlier failure is active, `before_turn` declines the turn, the stop hook requests a stop, or another turn/task/checkpoint is still running. An older timestamp leaves the clock unchanged and does not return `ClockRewind`. Reserve this helper for tests that need to bypass these checks; do not use it as a `state_tcas` exploration action. `dispatchEvents` is a compile-time error; use `runOnce` or `advance` for normal turns, or choose `dispatchEventsUngated` only when intentionally bypassing those checks.
+  - `dispatchEventsUngated` advances the virtual clock with the same clamping rule as `advance` and calls `Loop.dispatch` directly. It bypasses suspension, `SyncWait`, prior failures, `before_turn`, stop requests and active turn, task or checkpoint guards. Reserve it for tests of those guards. Use `runOnce` or `advance` for `state_tcas` exploration. `Driver.testing.dispatchEvents` is a compile-time error.
 - Pending `Notifier` notifications are coalesced by `zev`, so several notifications can produce one callback. When `Notifier.notify()` accepts a notification, it also asks an attached host to schedule a drive callback. Starting a timer does the same. A successful `Timer.cancel()` calls `wake()`, which wakes a blocking driver and schedules an attached host callback unless scheduling is suspended.
-- `run` and `runFor` call `beginRun` / `endRun` so notifications made by the driving thread do not wake that same thread unnecessarily, matching `Loop.run`.
+- `run` and `runFor` use `Driver.beginRun` and `Driver.endRun` to bracket `Loop.enterDrive` and `Loop.leaveDrive`. This avoids unnecessary wakeups from the driving thread.
 - With a virtual clock, `run` and `runFor` wait for an external wake instead of sleeping for a virtual timer or timeout delay. After advancing the virtual clock, call `wake` so the driver checks timers and the `runFor` deadline again.
 
 `run` / `runFor` drive on a dedicated thread. `attach` drives on a platform-owned thread. Callers do not pump turns, sample clocks, or compute deadlines.
@@ -26,11 +26,11 @@ The platform supplies coalescing async `Host.schedule` and reusable `Host.cancel
 
 `suspendScheduling` / `resumeScheduling` pause turns and Host schedules without detaching or clearing timers/tasks (Hide/Show). Soft `Host.cancel` must stay reusable; hard teardown belongs to detach/destroy.
 
-`requestStop` ends the active blocking run; when none is active it applies to the next run and is consumed by the run that ends. `attach` discards a prior idle stop. While attached it freezes platform driving until `detach` + later `attach`.
+`requestStop` ends the active blocking run; when none is active it applies to the next run and is consumed by the run that ends. `attach` discards a prior idle stop. While attached, it stops platform driving until `detach` followed by `attach`, or until `resumeScheduling` resumes a suspended attached driver and clears the stop request.
 
 ## Handles
 
-`Timer` / `Notifier` are Driver wrappers. Init with a Driver; schedule absolute or relative times; notify from another thread. Do not touch `zev.Loop` directly.
+Initialize the wrappers with `Timer.init` and `Notifier.init` using a `Driver`. The notifier wrapper calls `zev.Notifier.open` internally. Schedule timers at absolute or relative times and call `notify` from another thread.
 
 ## Scheduler
 

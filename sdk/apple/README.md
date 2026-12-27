@@ -36,19 +36,28 @@ Preferred shape: start a dedicated thread, ensure it runs a `CFRunLoop`, constru
 
 ## CDP debugging
 
-Call `try engine.startInspector(port: 0)` on the Engine owner thread to start the bundled CDP HTTP/WebSocket listener. Call `try engine.stopInspector()` on that thread before closing the Engine. Both QuickJS-family packages expose Chrome DevTools breakpoints, stepping, and paused-frame evaluation. The JSC package keeps its Safari Web Inspector path for source debugging.
+Call `try engine.startInspector(port: 0)` on the Engine owner thread to start the bundled CDP HTTP/WebSocket listener. Call `try engine.stopInspector()` on that thread before closing the Engine. Both QuickJS-family packages expose Chrome DevTools breakpoints, stepping, and paused-frame evaluation. For JSC source debugging, use Safari Web Inspector on supported builds. See [JSC debugging limits](../../docs/inspector.md#backend-domain-matrix) for CDP support. On the iOS 26.5 Simulator, detaching an Inspector frontend can lead to a crash during JavaScriptCore teardown. See the [system JavaScriptCore limitation](../../docs/inspector.md#ios-265-system-javascriptcore-teardown-limitation).
 
 The listener is local to the app. An iOS Simulator listener is reachable at `127.0.0.1:<port>` on the development host; a physical device needs forwarding to its app-local port. Run `node tests/inspector/e2e.cjs --host <forwarded-host> --port <forwarded-port> --debugger-flow` against that endpoint. Keep the Engine owner run loop active while paused; debugger commands are control work and application work must wait for resume.
 
 For a reproducible Simulator C ABI check, set `JSBAY_IOS_SIM_UDID` to a booted simulator and run `bash tests/apple-sdk/run-inspector-sim.sh <ios-simulator-libjsbay.a>` with an archive for the host's simulator architecture. This compiles the public owner-thread example, runs the shared CDP flow, and requires `CLEAN_EXIT`; it leaves the caller's simulator running. Physical-device forwarding and Safari GUI attachment are not covered by this fixture.
 
 ```swift
-// On a dedicated owner thread (not the process main thread):
-let engine = try Engine()
-let answer = try engine.evaluate("({ answer: 42 })", filename: "boot.js")
-let number = try answer.get("answer").number()
-try answer.close()
-try engine.close()
+// Run on a dedicated owner thread.
+func readAnswer() throws -> Double {
+    let engine = try Engine()
+    defer { try? engine.close() }
+    do {
+        let answer = try engine.evaluate("({ answer: 42 })", filename: "boot.js")
+        defer { try? answer.close() }
+        let field = try answer.get("answer")
+        defer { try? field.close() }
+        return try field.number()
+    } catch let error as JsException {
+        let details = try error.detailsAndClose()
+        throw DedicatedEngineThreadError.javascript(details)
+    }
+}
 ```
 
 `Value` owns a persistent native handle. Call `close()` on the owning thread when it is no longer needed. `deinit` deliberately never calls into the engine, because ARC may run it on an arbitrary thread. Values passed to a `bind` callback are borrowed for that callback only; call `retain()` before retaining one beyond the callback. A callback may return any owned `Value`; the SDK gives the core a separate retained reference, so the returned Swift wrapper remains usable.
@@ -73,7 +82,7 @@ Objective-C callers create `JSBayEngine` with `initWithError:` and `JSBayCacheOp
 
 `SyncCompletion` is a thread-safe, data-only token. A sync starter can hand it to a background queue to `resolveString` / `resolveBytes` / `reject` later (typed UTF-8 string or opaque bytes; not JSON-only). The starter's borrowed `Value` arguments still expire when the block returns.
 
-Swift `postScript` / `postFence` and Objective-C `postScript:filename:completion:error:` / `postFenceSealingShutdown:completion:error:` submit directly to the core FIFO and report completed, exception, or cancelled after their checkpoint. `beginShutdown` followed by a sealing fence drains accepted work; `shutdownStatus` reports the core phase. Each wrapper holds its engine handle, which is never reused, so `cancel` cannot affect a later engine. `setExecutionBudget` bounds individual entries; execution-time and memory limits keep their existing instance-wide semantics.
+Swift and Objective-C allow `postScript`, `postFence`, and `postGc` from a background thread. Evaluation and value access stay on the owner thread. Script and fence submissions use the core FIFO. A rejected submission has no completion. Accepted work reports completion, exception, or cancellation. `beginShutdown` followed by an accepted sealing fence drains queued work. Use `shutdownStatus` to check progress. `cancel` applies only to the current engine. `setExecutionBudget` bounds individual entries. Execution-time and memory limits apply to the instance.
 
 From the repository root, run these checks before changing the Apple SDK:
 

@@ -31,7 +31,7 @@ Shared native format config is `sdk/.clang-format`; Kotlin and C# editor rules l
 | Apple | swift-format 6.3.0 from Xcode 26.5 | Swift language mode 5, ObjC compile diagnostics, Clang analyzer, warnings as errors; macOS 11 compile target |
 | Harmony | Huawei Code Linter 1.0.0, API 12 ETS 5.0.0.71 parser/fixer | Official Code Linter style and semantic rules, with per-file probes that verify actual scan coverage |
 | C# | dotnet format from .NET SDK 8.0.426 | Roslyn .NET 8 recommended rules; SDK and consumers enable the test branch; warnings as errors |
-| Node.js | Shared native formatter for `sdk/node/src` | C++ compilation, TypeScript declaration consumer when `TSC` is set, and Node.js runtime consumers |
+| Node.js | Shared native formatter for `sdk/node/src` | See [runtime consumers](#runtime-consumers) for compilation and declaration checks. |
 | C/C++/ObjC | clang-format 20.1.8 | Compiler diagnostics run via the matching platform build |
 
 Quality scripts use Bash. Downloads and report handling use `curl`, `unzip`, `shasum`, `jq`, and similar commands; they do not depend on Python. Kotlin/Java tools download into a user cache and verify a fixed SHA-256. clang-format uses a binary archive pinned by URL and SHA-256 in a lockfile, and `unzip` extracts only the executable; the lockfile is `scripts/quality/native-tools.lock.json`. Set `JSBAY_QUALITY_CACHE` to choose the cache directory. A `CLANG_FORMAT` path override must still pass the version check. CI pins pawl to 0.10.0.
@@ -48,15 +48,40 @@ Before shipping Harmony SDK changes, run the real dual-backend HAR gate on a mac
 
 C#: install the SDK named in the root `global.json`, or set `DOTNET` to its binary. Do not auto-roll to another SDK. `fix` keeps the existing `DllImport` ABI; public members named after JavaScript types such as `Object` and `String` use per-member suppressions instead of turning off whole-class naming rules.
 
-## Build, run, and tool self-tests
+## Runtime consumers
 
-Beyond source checks, the existing external consumers in CI must still pass: Android strict JNI, pre/post-R8 consumers and AAR; Apple Swift/ObjC dual-backend consumers. Android `tests/android-sdk/run-r8-host.sh <libjsbay.a>` actually runs the shrunk JVM classes and checks JNI-dependent names; that does not replace Android ART on-device runs.
+[CI](../.github/workflows/ci.yml) runs native, Android style, and .NET source checks on Linux, Apple style and lint on macOS, and Android Lint in `linux-android`. The runtime jobs build and execute consumers separately.
+
+Linux runs C, Zig, Node.js, and .NET consumers for both QuickJS backends and the Harmony N-API host tests for QuickJS-NG. macOS runs JSC consumers, including Swift and Objective-C. Apple changes also run QuickJS-NG C, Swift, and Objective-C consumers. Main pushes and `full-ci` pull requests add the QuickJS-NG Node.js consumer. Windows runs C, Zig, and .NET consumers with QuickJS-NG.
+
+Android host checks run Java and Kotlin consumers with strict JNI checks before and after R8 shrinking. `tests/android-sdk/run-r8-host.sh <libjsbay.a>` exercises the shrunk JVM classes and checks JNI-dependent names. [Extended tests](../.github/workflows/extended-tests.yml) run Android ART consumers on API 24 and 35 emulators.
 
 Node.js consumers run through `bash tests/node-sdk/run_native_consumer.sh`; they are separate from the `make check` dimensions. The helper builds an addon, exercises ordinary and asynchronous calls, runs independent lifecycle and fault-injection consumers, and checks declarations when `TSC` names a TypeScript compiler script. Shared `native-format` includes the Node.js C++ source. See the [SDK README](node/README.md) for archive and header configuration and [testing guide](../docs/testing.md#native-promise-and-nodejs-consumers) for coverage and production-build differences.
 
+## Harmony SDK builds
+
 Harmony `tests/harmony-sdk/build_har.sh` feeds conformance, recursive-callback, and Worker samples to a real ArkTS compiler, then cleans the test sources and rebuilds the shipping HAR. The default fixture keeps compatible API 12 and target API 20. The local dual-backend gate selects actual SDK 12 with `HARMONY_TARGET_SDK_VERSION='5.0.0(12)'` and changes only an out-of-tree temporary fixture. Tool resolution accepts `DEVECO_SDK_HOME` as a DevEco SDK root, `HOS_SDK_HOME` as a DevEco SDK root or `default/openharmony` SDK subtree, and `OHOS_BASE_SDK_HOME` as an OpenHarmony subtree; `DEVECO_HOME` can point to the IDE app bundle. Explicit `HVIGORW`, `OHPM`, and `AR` paths take precedence, then executable tools on `PATH` and known SDK or IDE bundle locations are checked. A matching OpenHarmony `JSBAY_LIBRARY` is still required. A higher SDK's compatibility mode is not proof that a lower SDK compiles cleanly.
 
-On pushes and pull requests, the SDK quality workflow runs the resolver and local-gate behavior checks. A manual dispatch can also build HARs on GitHub-hosted runners with `harmony_hosted`; those experimental jobs include an OHPM preflight. Setting `harmony` runs the SDK 12 HAR build on a provisioned self-hosted runner. Both options default to off. `.github/rulesets/harmony-required.json` and `scripts/audit-harmony-required-gate.sh` support review of a future remote required check; the audit reads GitHub settings without changing them.
+[SDK quality](../.github/workflows/sdk-quality.yml) checks Harmony toolchain resolution and local build scripts on pull requests and `main` pushes. Manual dispatch with `harmony_hosted` requests hosted HAR builds and an OHPM preflight. The `harmony` input selects the provisioned `jsbay-harmony-sdk12` runner for official formatting, lint, and both SDK 12 HAR builds. Both inputs default to off.
+
+## Release matrix
+
+[Release](../.github/workflows/release.yml) takes the version from the dispatch input and checks it against `build.zig.zon` before publication. A complete release includes the following checks.
+
+| Package | Platforms and backends | Consumer checks |
+| --- | --- | --- |
+| Desktop archives | Linux and macOS on x86_64 and ARM64 with both QuickJS backends, plus JSC on macOS | Link and run C consumers against extracted headers and libraries. |
+| Zig | Source archive with QuickJS and QuickJS-NG | Build and run the Zig consumer from the archive. |
+| Apple | QuickJS, QuickJS-NG, and JSC | Build XCFrameworks, run iOS Simulator smoke tests, and check Swift package consumers. |
+| Android | QuickJS and QuickJS-NG | Build AARs and test Maven consumers, including an emulator run. |
+| Harmony | QuickJS and QuickJS-NG | Install each HAR with OHPM and build a consumer HAP. |
+| Node.js | Both QuickJS backends on Linux and macOS, JSC on macOS, and QuickJS-NG on Windows x64 | Test native addons and npm packages using the [platform matrix](../scripts/ci/select-npm-matrix.mjs). |
+
+## Manual device checks
+
+Dispatch [device tests](../.github/workflows/device-tests.yml) with a QuickJS backend and a provisioned runner. Android runs plain and R8 consumers on hardware. iOS signs, installs, and runs a test app on a connected iPhone. The Harmony option builds and stages a HAR. To run Worker lifecycle checks on a Harmony device, use the [CrashIsolation HAP](../tests/harmony-sdk/hap-crash-isolation/README.md) separately.
+
+## Tool self-tests
 
 ```sh
 bash scripts/quality/native-style.sh self-test
@@ -67,5 +92,3 @@ bash tests/harmony-sdk/style-consumer.sh
 ```
 
 These self-tests inject real violations into temporary sources, require the check to reject, then pass after fix, and require a second fix to leave files unchanged. They do not modify SDK sources.
-
-`.github/workflows/ci.yml` runs portable SDK quality on the Linux job, Apple style and lint on the macOS job, and Android Lint on `linux-android`. The manual provisioned Harmony runner uses the `jsbay-harmony-sdk12` label. Run `scripts/audit-harmony-required-gate.sh` only when checking a future remote required-check setup; it reads GitHub settings and does not apply them.

@@ -191,15 +191,125 @@ fn checkMarkdownFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8,
     return checkMarkdownContent(allocator, io, path, content, header_idents);
 }
 
+fn isMigrationDoc(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "docs/migration-") and std.mem.endsWith(u8, path, ".md");
+}
+
+fn nextTablePipe(line: []const u8, start: usize) ?usize {
+    var i = start;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == '|') return i;
+        if (line[i] == '\\') i += 1;
+    }
+    return null;
+}
+
+fn leadingIndentCols(raw_line: []const u8) usize {
+    var cols: usize = 0;
+    for (raw_line) |ch| switch (ch) {
+        ' ' => cols += 1,
+        '\t' => cols += 4 - (cols % 4),
+        else => break,
+    };
+    return cols;
+}
+
+fn isTableDelimiterCell(raw_cell: []const u8) bool {
+    var cell = std.mem.trim(u8, raw_cell, " \t");
+    if (cell.len == 0) return false;
+    if (cell[0] == ':') cell = cell[1..];
+    if (cell.len > 0 and cell[cell.len - 1] == ':') cell = cell[0 .. cell.len - 1];
+    if (cell.len == 0) return false;
+    for (cell) |ch| {
+        if (ch != '-') return false;
+    }
+    return true;
+}
+
+fn isTableSeparatorRow(line: []const u8) bool {
+    if (line.len == 0 or line[0] != '|') return false;
+    var pos: usize = 1;
+    var cells: usize = 0;
+    while (pos <= line.len) {
+        const next = nextTablePipe(line, pos);
+        const end = next orelse line.len;
+        const cell = line[pos..end];
+        if (next == null and std.mem.trim(u8, cell, " \t").len == 0) break;
+        if (!isTableDelimiterCell(cell)) return false;
+        cells += 1;
+        if (next == null) break;
+        pos = end + 1;
+    }
+    return cells >= 2;
+}
+
+fn isLegacyHeaderRow(line: []const u8) bool {
+    if (line.len == 0 or line[0] != '|') return false;
+    const boundary = nextTablePipe(line, 1) orelse return false;
+    const end = nextTablePipe(line, boundary + 1) orelse line.len;
+    const first = std.mem.trim(u8, line[1..boundary], " \t");
+    const second = std.mem.trim(u8, line[boundary + 1 .. end], " \t");
+    return std.mem.eql(u8, first, "0.1.5") and std.mem.eql(u8, second, "0.2.0");
+}
+
+// Exempt old API names only in the first column of the migration table.
+fn maskMigrationLegacyColumn(allocator: std.mem.Allocator, content: []const u8) ![]u8 {
+    const out = try allocator.dupe(u8, content);
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var fence: []const u8 = "";
+    var pending_table_header = false;
+    var in_legacy_table = false;
+    while (lines.next()) |raw_line| {
+        const no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        const indent = leadingIndentCols(no_cr);
+        const line = std.mem.trim(u8, no_cr, " \t");
+        if (fence.len != 0) {
+            if (indent < 4 and std.mem.startsWith(u8, line, fence) and std.mem.trim(u8, line, fence[0..1]).len == 0) fence = "";
+            continue;
+        }
+        if (indent >= 4) {
+            pending_table_header = false;
+            in_legacy_table = false;
+            continue;
+        }
+        if (line.len == 0 or line[0] != '|') {
+            pending_table_header = false;
+            in_legacy_table = false;
+            if (line.len >= 3 and (line[0] == '`' or line[0] == '~')) {
+                const rest = std.mem.trimStart(u8, line, line[0..1]);
+                const marker = line[0 .. line.len - rest.len];
+                if (marker.len >= 3) fence = marker;
+            }
+            continue;
+        }
+        if (pending_table_header) {
+            pending_table_header = false;
+            if (isTableSeparatorRow(line)) {
+                in_legacy_table = true;
+                continue;
+            }
+        }
+        if (!in_legacy_table) {
+            pending_table_header = isLegacyHeaderRow(line);
+            continue;
+        }
+        const boundary = nextTablePipe(line, 1) orelse continue;
+        const offset = @intFromPtr(line.ptr) - @intFromPtr(content.ptr);
+        @memset(out[offset + 1 .. offset + boundary], ' ');
+    }
+    return out;
+}
+
 fn checkMarkdownContent(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-    content: []const u8,
+    raw_content: []const u8,
     header_idents: *const std.StringHashMap(void),
 ) !bool {
+    const content = if (isMigrationDoc(path)) try maskMigrationLegacyColumn(allocator, raw_content) else raw_content;
     var failed = false;
-    if (std.mem.indexOf(u8, content, "-Dbackends=") != null) {
+    if (std.mem.indexOf(u8, raw_content, "-Dbackends=") != null) {
         failed = true;
         try std.Io.File.stderr().writeStreamingAll(io, try std.fmt.allocPrint(allocator, "stale multi-pack flag -Dbackends= in {s}\n", .{path}));
     }
@@ -769,4 +879,38 @@ test "docs_gen: flags stale identifiers and removed -Dbackends= flag" {
     try std.testing.expect(!header_idents.contains("JSBAY_H"));
     try std.testing.expect(!header_idents.contains("jsbay_static_assert_f64_size_"));
     try std.testing.expect(header_idents.contains("jsbay_engine_create"));
+
+    try std.testing.expect(try checkMarkdownContent(allocator, std.testing.io, "docs/migration-0-2.md", "Call `jsbay_value_get` directly.\n", &idents));
+}
+
+test "docs_gen: migration exemptions apply only to legacy API cells" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var idents = std.StringHashMap(void).init(allocator);
+    try idents.put("jsbay_engine_create", {});
+
+    const header = "| 0.1.5 | 0.2.0 |\n| --- | --- |\n";
+    const legacy = "| `jsbay_engine_create_with_options` | `jsbay_engine_create` |\n";
+    const cases = [_]struct { markdown: []const u8, stale: bool }{
+        .{ .markdown = header ++ legacy, .stale = false },
+        .{ .markdown = "| 0.1.5 | 0.2.0 |\n| jsbay_old | jsbay_engine_create |\n", .stale = true },
+        .{ .markdown = "| 0.1.5 | 0.2.0 |\n| :---: | ---: |\n" ++ legacy, .stale = false },
+        .{ .markdown = "    | 0.1.5 | 0.2.0 |\n    | --- | --- |\n    | jsbay_old | jsbay_engine_create |\n", .stale = true },
+        .{ .markdown = "\t| 0.1.5 | 0.2.0 |\n\t| --- | --- |\n\t| jsbay_old | jsbay_engine_create |\n", .stale = true },
+        .{ .markdown = "- item\n\n  ```md\n  | 0.1.5 | 0.2.0 |\n  | --- | --- |\n  | jsbay_old | jsbay_engine_create |\n  ```\n", .stale = true },
+        .{ .markdown = "- item\n\n    ```md\n    | 0.1.5 | 0.2.0 |\n    | --- | --- |\n    | jsbay_old | jsbay_engine_create |\n    ```\n", .stale = true },
+        .{ .markdown = header ++ "| jsbay_old | jsbay_value_get |\n", .stale = true },
+        .{ .markdown = header ++ "| old \\| jsbay_old | jsbay_engine_create |\n", .stale = false },
+        .{ .markdown = header ++ "| -Dbackends=quickjs_ng | -Dbackend=quickjs_ng |\n", .stale = true },
+        .{ .markdown = header ++ legacy ++ "\n| Extension | Header |\n| --- | --- |\n" ++ legacy, .stale = true },
+        .{ .markdown = "```md\n" ++ header ++ legacy ++ "```\n", .stale = true },
+        .{ .markdown = "~~~\n" ++ header ++ legacy ++ "~~~\n", .stale = true },
+        .{ .markdown = "````\n```\n" ++ header ++ legacy ++ "````\n", .stale = true },
+        .{ .markdown = "~~~\nexample\n~~~\n" ++ header ++ legacy, .stale = false },
+    };
+    for (cases) |case| {
+        const stale = try checkMarkdownContent(allocator, std.testing.io, "docs/migration-0-2.md", case.markdown, &idents);
+        try std.testing.expectEqual(case.stale, stale);
+    }
 }

@@ -1,21 +1,16 @@
-# Upstream known issues (do not patch vendor/)
+# Upstream known issues
 
-If a defect comes from QuickJS or QuickJS-NG, record it here and leave `vendor/` unchanged. Link the upstream issue when one exists.
+Record QuickJS and QuickJS-NG defects here and link the upstream issue when available. Leave `vendor/` unchanged.
 
-## NG-1 — OOM path retains one extra atom (`malloc_count` +1)
+## QuickJS-NG retains an extra atom after an out-of-memory sweep
 
-| Field | Value |
-| --- | --- |
-| **Symptom** | After an OOM sweep that tightens the heap, exercises host APIs, lifts the limit, and runs GC, `JS_ComputeMemoryUsage` can report `malloc_count = settled + 1` and `atom_count = settled + 1` (with a small `malloc_size` delta) while **`obj_count` is unchanged**. |
-| **Backends** | **quickjs-ng only**. Classic `quickjs` keeps `malloc_count` at the pre-sweep baseline (atoms may still rise without a `malloc_count` change). |
-| **Repro** | `zig build test-engine -Dbackend=quickjs_ng -Dtest-filter='oom sweep: host APIs'`, or run the same sweep and diff `getMemoryUsage` before/after GC. |
-| **Rationale** | JS Bay only forwards `JS_SetMemoryLimit` / `JS_ComputeMemoryUsage` / `JS_RunGC`. There is no custom `JS_NewRuntime2` allocator. Because `obj_count` returns to baseline, this is allocator/atom-table retention inside quickjs-ng after OOM paths—not a host-API object leak in JS Bay. |
-| **JS Bay response** | Tests assert exact `obj_count` and allow `malloc_count` drift **only** when it matches `atom_count` growth. **Do not patch `vendor/quickjs-ng`.** |
-| **Upstream follow-up** | Track against quickjs-ng: an atom (or equivalent) retained after OOM failure paths that classic QuickJS does not keep in `malloc_count`. |
+The [host API sweep](../src/tests/oom_sweep_tests.zig) warms up the engine, runs garbage collection, and records a baseline. It then exercises host APIs with progressively tighter heap limits, lifts each limit, and checks that the engine still works. After the final collection, QuickJS-NG can report one extra allocation and one extra atom (`malloc_count` and `atom_count` each increase by one). The live object count stays at baseline. Classic QuickJS returns to the baseline allocation count even when its atom count rises.
 
-## Intentionally not upstream
+Run the same sweep on both backends.
 
-| Topic | Why it is JS Bay-owned |
-| --- | --- |
-| Debug stack recover with a fixed reserve | `stack_budget` left too little JS budget after a fixed reserve; Debug `JS_Eval` prologue alone can exceed that. Fixed in `src/platform/stack_budget.zig` (including stack-top sync before JS entry). |
-| Borrowed `retain` / `free_bytes` docs | Contract text versus implementation; docs and tests only. |
+```sh
+zig build test-engine -Dbackend=quickjs_ng -Dtest-filter='oom sweep: host APIs'
+zig build test-engine -Dbackend=quickjs -Dtest-filter='oom sweep: host APIs'
+```
+
+Compare the `settled` and `after` memory snapshots in the test to see the counts. The test requires an exact `obj_count` match. If `malloc_count` changes, the increase must equal the growth in `atom_count`. The observed one-atom difference passes this check.

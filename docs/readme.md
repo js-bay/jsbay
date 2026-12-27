@@ -4,12 +4,14 @@ Public declarations are in [the C header](../include/jsbay.h). These guides expl
 
 ## Integrate JS Bay
 
+- [Migration to 0.2.0](migration-0-2.md)
 - [Embedding](embedding.md): choose a backend and use Zig, C, or an SDK.
 - [Public API contract](api-contract.md): ownership, turns, local scopes, status codes, callbacks, and lifecycle.
 - [Public C ABI reference](c-abi-reference.md): generated catalog of opaque handle types, public enumerations, capability and call flags, structs, and exported C functions.
 - [Runtime limits](runtime-limits.md): memory, execution, and admission limits.
 - [Native asynchronous calls](native-async.md) and [synchronous native calls](native-sync.md).
-- [Node.js SDK](../sdk/node/README.md): build, value conversion, asynchronous evaluation, and host callbacks.
+- SDK guides for [Android](../sdk/android/README.md), [Apple](../sdk/apple/README.md), [.NET](../sdk/dotnet/README.md), [Harmony](../sdk/harmony/README.md) and [Node.js](../sdk/node/README.md).
+- [SDK quality requirements](../sdk/QUALITY.md)
 - [Inspector](inspector.md): CDP setup, compatibility, and Safari inspection.
 - [Host isolation](host-isolation.md): thread, process, and worker boundaries.
 
@@ -17,7 +19,6 @@ Public declarations are in [the C header](../include/jsbay.h). These guides expl
 
 - [Testing](testing.md): local checks, CI coverage, and test limitations.
 - [Architecture](architecture.md): package boundaries, runtime model, and source placement.
-- [Architecture findings](architecture-findings.md): design research and implementation constraints.
 - [Performance](performance.md): benchmark methodology and cache policy.
 - [QuickJS upgrades](quickjs-upgrade.md): update process for the supported upstreams.
 - [Release](release.md): release checks and packaging.
@@ -25,7 +26,7 @@ Public declarations are in [the C header](../include/jsbay.h). These guides expl
 
 ## Experimental and platform status
 
-- [Capability matrix](capability.md): Escargot, Hermes, JSVM, and V8 coverage compared with QuickJS and JSC.
-- [Production gaps](production-gaps.md) and [adversarial review](adversarial-review.md): known limitations of experimental and target-specific backends.
+- [Capability matrix](capability.md) for all seven backends.
+- [Production gaps](production-gaps.md) for Escargot and Hermes.
 - [Upstream known issues](upstream-known-issues.md): tracked upstream behavior.
-- [Android box status](android-box-status.md): experimental backend smoke-build notes.
+- [Android x86_64 builds](android-box-status.md) for experimental backends.

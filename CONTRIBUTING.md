@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for considering a patch. This document covers what you need to know to land code in `JS Bay`. If something is unclear, open an issue before doing significant work.
+Thanks for considering a patch. This document covers what you need to know to land code in JS Bay. If something is unclear, open an issue before doing significant work.
 
 Before you push, read [AGENTS.md](AGENTS.md) and run `zig build tool -- privacy`: the repository must not contain private product names, private network addresses or personal paths.
 
@@ -10,7 +10,7 @@ Comments explain current behavior, constraints, ownership, and reasons. Leave da
 
 ### Zig version
 
-`build.zig.zon` pins `minimum_zig_version` to **0.17.0**. CI installs that release with `mlugg/setup-zig@v2`.
+`build.zig.zon` pins `minimum_zig_version` to **0.17.0**. CI installs that release through the local [setup-zig action](.github/actions/setup-zig/action.yml) in `.github/actions/setup-zig`.
 
 Check yours:
 
@@ -20,7 +20,7 @@ zig version
 
 ### Event loop dependencies
 
-JS Bay's event loop and wake primitive are implemented in Zig; the reusable loop primitives are in the separate `libs/zev` package. `libs/js_event_loop` coordinates JS task execution, microtask checkpoints and synchronous native waits above `zev`; engine values and runtime admission stay in the root adapters. Persistent bytecode artifact naming and storage are in `libs/bytecode_cache`; engine compilation, execution and exception ownership stay in the root package. Both QuickJS backends are supported on Linux; JSC requires Apple frameworks.
+`libs/zev` is the local adapter over `wake_loop`. It exposes the loop, notifier, timers, and wait primitives used by `libs/js_event_loop`. That package schedules JavaScript tasks, runs microtask checkpoints, and coordinates synchronous native waits. The root package handles engine values and runtime admission. Persistent bytecode artifact naming and storage are in `libs/bytecode_cache`; engine compilation, execution and exception ownership stay in the root package. Both QuickJS backends are supported on Linux; JSC requires Apple frameworks.
 
 ### Build + test the backend you care about
 
@@ -41,7 +41,7 @@ Root-level `src/` files are public facades or build and test entry points. Other
 
 Use the responsibility and package boundaries in [architecture](docs/architecture.md). Keep engine-specific code in its backend directory and preserve the existing public export names.
 
-Tests for root engine modules go in `src/tests/<area>_tests.zig` and must be registered in `src/tests/all_tests.zig`. Package unit tests belong to that package and must be registered by its `src/tests.zig`; pure Inspector protocol, HTTP/WebSocket, and bytecode artifact-storage tests do not belong in the engine suite. Contracts that require a real Inspector host run through `src/tests/inspector_host_contract_tests.zig`; cache compile/run behavior and the disabled build switch remain root integration tests. Tests inside a generic factory are not collected automatically: expose test-only checks and call them from ordinary test declarations. Confirm a nonzero test count. The root test command runs the package suites too and forwards `-Dtest-filter` to them. Gate engine-specific integration tests by an explicit capability or backend tag.
+Engine tests go in `src/tests/<area>_tests.zig` and must be registered in `src/tests/all_tests.zig`. Register package unit tests in the package’s `src/tests.zig`. Keep Inspector protocol tests in `libs/inspector`, HTTP/WebSocket tests in `libs/inspector_transport`, and artifact storage tests in `libs/bytecode_cache`. Contracts that require a real Inspector host run through `src/tests/inspector_host_contract_tests.zig`; cache compile/run behavior and the disabled build switch remain root integration tests. Tests inside a generic factory are not collected automatically: expose test-only checks and call them from ordinary test declarations. Confirm a nonzero test count. The default root `test` target runs the engine and nine package suites and forwards `-Dtest-filter` to them. Use `test-engine` for engine tests or `test-packages` for the nine packages. Register standalone harnesses in `src/tests/state_tcas_harness.zig` and engine harnesses in `src/tests/all_tests.zig`. Gate engine-specific integration tests by an explicit capability or backend tag.
 
 ### Documentation filenames
 
@@ -53,7 +53,7 @@ This project develops in test-first order. It is enforced for both new features 
 
 - **New feature**: write the failing tests first, then implement until they pass. Do not commit implementation without the tests that justify it.
 - **Bug fix**: write a test that reproduces the bug and fails on `main`, then fix the code so the test passes.
-- **Tests should be authored by a different person/agent than the implementation.** Self-authored tests can miss the intended behavior. If you wrote both halves yourself, say so in the commit body so a reviewer can check that the tests constrain the requirement.
+- **The test author and the implementer should be different people.** Self-authored tests can miss the intended behavior. If you wrote both halves yourself, say so in the commit body so a reviewer can check that the tests constrain the requirement.
 - If you modify a test you wrote earlier while implementing, explain why in the commit body.
 - Tests must exercise behavior that matters. Reject tests that only restate the implementation, re-run mocks, or assert obvious identities. If you can't name the bug a test would catch, don't write it.
 
@@ -92,7 +92,7 @@ Use `feat`, `fix`, `refactor`, `test`, `docs`, `ci`, `chore`. The scope is usual
 
 ## 6. CI and acceptance
 
-CI tests QuickJS-NG and QuickJS on Linux, QuickJS-NG and JSC on macOS, and QuickJS-NG on Windows. Inspector-disabled coverage differs by backend and workflow. See [testing](docs/testing.md#ci) for the current jobs and review their results before a release.
+[CI](docs/testing.md#ci) routes pull requests by changed paths. Core changes run QuickJS and QuickJS-NG on Linux and JSC on macOS. The Windows job uses QuickJS-NG. Main pushes and `full-ci` pull requests also run QuickJS-NG on macOS and the extra Linux engine checks. The Linux package loop runs six suites directly. Run `zig build test-packages` locally to cover all nine.
 
 If you touched `vendor/*.patch`, also run `bash tests/qjs-regression/run.sh` (and `--engine quickjs`); see [QuickJS upstream regressions](docs/testing.md#quickjs-upstream-regressions).
 

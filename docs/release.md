@@ -2,24 +2,41 @@
 
 The release workflow is [`.github/workflows/release.yml`](../.github/workflows/release.yml). It is the authority for the asset set and build commands.
 
-Run the normal CI workflow on the source commit, then dispatch Release from that commit with its `build.zig.zon` version. Leave **Publish a complete release** disabled to build and inspect artifacts only. Enable it to publish; this requires both Apple and Android builds, `NPM_TOKEN`, and a version tag that does not already exist. CI creates the version tag only after every build and consumer check succeeds. The tag points to a generated commit containing the root Swift package manifest and wrapper sources; engine binaries remain release assets. The build commit SHA is recorded in artifacts and passed to npm publishing separately from the generated tag commit.
+## Pre-release checklist
 
-Inspect the uploaded artifacts before tagging:
+- The version in `build.zig.zon` must match the release version (0.2.0 for this release). The `release-version <version>` check rejects mismatches. Confirm the source commit passes CI, review the [C ABI migration guide](migration-0-2.md), and rebuild consumers against the matching headers.
+- Check that the version tag is unused. **Do not pre-tag `v0.2.0`.** Release creates the tag during publication.
+- Dispatch Release from the source commit with Apple and Android enabled. Leave **Publish a complete release** off for a build-only run. Inspect the artifacts below before enabling publication.
+- Confirm the `release` environment and `NPM_TOKEN` are ready. Dispatch publication from the same source commit and version.
+
+The build commit identifies the source used for binaries, artifact metadata, and npm publishing. Release stages a separate commit with the root Swift package manifest and wrapper sources. After the required builds, consumer checks, and package publication succeed, Release publishes the version tag at that generated commit. Engine binaries are release assets.
+
+Check the uploaded artifacts.
 
 - checksums cover every uploaded asset;
 - desktop archives contain headers, a static library, version, commit, backend, license, and notices;
 - Apple XCFramework archives pass the single-package Swift and Objective-C consumer probe; the generated manifest records each archive checksum;
 - Android archives contain the expected AAR or Maven repository contents;
 - both Harmony HARs pass OHPM prepublish, local installation, and consumer HAP builds;
-- the source archive passes `zig build tool -- privacy` and contains no Git metadata.
+- the source archive passes `zig build tool -- privacy` and contains no Git metadata;
 - the Zig package archive has `build.zig.zon` at its root and passes the external consumer probe for `quickjs` and `quickjs_ng`.
+
+## Zig package
 
 The release includes `jsbay-<version>-source.tar.gz` for source browsing and `jsbay-<version>-zig.tar.gz` for Zig package dependencies. The Zig archive keeps `build.zig.zon` at its root so Zig can load the package build script. Before release, create it with `bash tests/ci/pack-zig-source.sh <source-archive> <zig-package-archive>` and validate it with `bash tests/ci/release-zig-consumer.sh <zig-package-archive>`. That mode requires Zig 0.17.0, Node.js, and curl. After publication, CI runs the same consumer using the public release URL and an empty Zig package cache. Both modes use `zig fetch --save` and run independent consumers with QuickJS and QuickJS-NG.
 
-For a release tagged `v0.1.0`, a downstream project can install the package with `zig fetch --save=jsbay https://github.com/js-bay/jsbay/releases/download/v0.1.0/jsbay-0.1.0-zig.tar.gz`. Its `build.zig` can select a backend and link the package with the same helper used by the repository's consumer:
+Set `version` to the published version without the leading `v`. Run this in the downstream project.
+
+```sh
+zig fetch --save=jsbay "https://github.com/js-bay/jsbay/releases/download/v${version}/jsbay-${version}-zig.tar.gz"
+```
+
+Declare `Backend` at file scope in `build.zig` and use the following dependency setup inside `build` after defining `target`, `optimize`, and `exe`.
 
 ```zig
 const jsbay_build = @import("jsbay");
+const Backend = enum { quickjs_ng, quickjs, jsc };
+
 const backend = b.option(Backend, "backend", "JS Bay backend") orelse .quickjs_ng;
 const sysroot = b.option([]const u8, "apple-sysroot", "Apple SDK path for cross compilation");
 const jsbay = if (sysroot) |sdk| b.dependency("jsbay", .{
@@ -38,7 +55,7 @@ jsbay_build.linkConsumer(exe, jsbay);
 
 `linkConsumer` connects the public `jsbay` module and library and forwards framework paths, library paths, and the Zig standard-library directory needed by cross-compiled consumers. The release probe runs native host builds for `quickjs` and `quickjs_ng`; Apple and iOS cross-compilation are not covered by that probe.
 
-The release version must match `build.zig.zon`. Platform packages depend on their platform SDKs; use the workflow instead of recreating its commands locally. Build-only runs can omit Apple or Android; publication requires both tiers to succeed. The CI workflow never moves an existing tag. Version `0.1.0` already has tag `v0.1.0`, so that version cannot be published again.
+Build-only runs can omit Apple or Android. Publication requires both. The workflow never moves an existing tag.
 
 For publication, configure the `release` GitHub environment with approved deployment branches, required reviewers, and an environment-scoped `NPM_TOKEN` with permission to publish the `@jsbay` npm packages. Limit the token to that environment rather than repository or organization secrets. The workflow uses the repository's `GITHUB_TOKEN` with `contents: write` to stage the package commit in a run-specific branch, then creates a draft from the verified commit SHA and uploads the verified assets. After Android and npm publication succeed, CI checks the draft target and publishes the release and its version tag using that same SHA. The staging branch is retained so a retry can verify the same package commit. Retry the failed jobs in the same workflow run; an existing asset is reused only when its checksum matches. Android and npm publication upload multiple packages and cannot be atomic, so an interrupted deployment can leave a partial version; inspect the registry before retrying.
 

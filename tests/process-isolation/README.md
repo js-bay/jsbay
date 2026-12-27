@@ -1,8 +1,6 @@
 # Process isolation harness
 
-Proves that an intentional Zig/native fault in `libjsbay` kills **only** a child
-process when the engine is out-of-process. Same-process hosts are still not
-isolated (see `docs/host-isolation.md`).
+The harness runs `libjsbay` in a child process, triggers a native fault, and checks that the parent survives. A host running the engine in its own process shares the crash. See [host isolation](../../docs/host-isolation.md).
 
 ## Host (Linux / macOS)
 
@@ -12,9 +10,7 @@ bash tests/process-isolation/run.sh
 
 ## Android device (Zig abort ≠ parent death)
 
-Builds a **test-only** fault-injection `libjsbay.so` into a separate output dir
-(never publish `build-android/jniLibs`), links `harness.c`, pushes to the phone,
-runs parent/child via `/data/local/tmp`.
+The script builds a test-only ARM64 `libjsbay.so` in a separate output directory, links `harness.c`, and runs the parent and child on the device under `/data/local/tmp`. Keep the fault-injection library out of `build-android/jniLibs`.
 
 ```sh
 ADB=/path/to/adb ADB_SERVER_PORT=5037 ANDROID_HOME=/path/to/sdk \
@@ -22,8 +18,7 @@ ADB=/path/to/adb ADB_SERVER_PORT=5037 ANDROID_HOME=/path/to/sdk \
   bash tests/android-sdk/run-process-isolation-device.sh
 ```
 
-Optional: `SKIP_FAULT_BUILD=1` reuses an existing fault `.so` under
-`JSBAY_ANDROID_FAULT_OUT` (default `/tmp/jsbay-android-fault-injection/jniLibs`).
+Set `SKIP_FAULT_BUILD=1` to reuse a fault-injection library under `JSBAY_ANDROID_FAULT_OUT` when one exists. The default directory is `/tmp/jsbay-android-fault-injection/jniLibs`.
 
 ## iOS Simulator
 
@@ -32,7 +27,7 @@ JSBAY_IOS_SIM_UDID=<booted-simulator-udid> \
   bash tests/apple-sdk/run-process-isolation-sim.sh
 ```
 
-The simulator script omits `-Dapple-package`, which is incompatible with fault injection.
+The script targets an ARM64 iOS Simulator. It omits `-Dapple-package`, which is incompatible with fault injection.
 
 ## Harmony device
 
@@ -41,13 +36,11 @@ HDC=/path/to/hdc HDC_SERIAL=<device-serial> OHOS_SDK_NATIVE=/path/to/ohos-sdk/na
   bash tests/harmony-sdk/run-process-isolation-device.sh
 ```
 
-Builds/links/pushes an OHOS ELF. Shell exec may **SKIP** under SELinux without a HAP.
+The script builds and pushes an OpenHarmony ARM64 executable. SELinux may block execution from the shell. A `SKIP` result leaves process isolation unverified.
 
 ## Rules
 
-Requires `-Dfault-injection=true` for the child-linked archive/`.so`. That option is
-default OFF and must never be used by publish scripts (`build-android.sh`,
-`build-apple.sh` / `-Dapple-package`).
+Build only the child’s test archive or shared library with `-Dfault-injection=true`. Fault injection defaults to off. Never enable it in `build-android.sh`, `build-apple.sh`, or any published package. The build rejects its use with `-Dapple-package`.
 
 ## Extreme modes (test-only fault-injection)
 

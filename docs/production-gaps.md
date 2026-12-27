@@ -1,76 +1,48 @@
-# Escargot / Hermes — production gaps vs mainline backends
+# Escargot and Hermes production gaps
 
-The gaps below are ranked by their impact on embedding hosts. Escargot and Hermes remain experimental backends and are not production-ready; see the [capability matrix](capability.md) for current support across all backends (`quickjs`, `quickjs_ng`, `jsc`, `jsvm`, `v8`, `escargot`, and `hermes`).
+Escargot and Hermes are experimental. The [capability matrix](capability.md) describes available operations. These limits affect hosts that depend on cancellation, thread handoff, prompt resource release or portable builds.
 
-## Required before production use
+## Runtime limits
 
-| Gap | Impact | Location | Status |
-|-----|--------|----------|--------|
-| CommonJS loading (`require`) | Running a host script or bundle | `src/script/cjs.zig`, backend `evalValue` + `makeNativeFunction` | Escargot and Hermes load CommonJS text but do not support the QuickJS-format CommonJS bytecode cache |
-| Throwing errors from host callbacks | Catching an error from a native callback in JavaScript | `src/value/errors.zig`, `*Backend.throwError` → `*_throw` | Works through `pending_throw`; the error kind is not passed through the bridge |
-| Stable Hermes host errors | Errors from `NativeResult.err`, missing CommonJS modules, and value `.err` | `libhermes_bridge.so` + `throw jsi::JSError` | Works when the bridge and Hermes use the same `libstdc++` and `libgcc_s` libraries |
-| Native handles | Objects created by the host that JavaScript can call | `*/native_handle.zig` + ExtraData/NativeState; MethodBox `*_dup` on setMethod | Method `this` binding works; finalizers run during teardown |
-| C API behavior on an engine thread | Multiple instances and host callbacks from other threads | Smoke and full test suites | Hermes passes host install, deferred destroy, nested calls, filenames, and after-stop cases. Escargot skips host install and dispatch cases because its Context must stay on one thread. |
-| Heap limits and interrupts | Limiting memory and stopping scripts | `runtime_control` | Hermes can stop a running script during stop or destroy. User `requestInterrupt` cannot stop a running script on either backend. `setMemoryLimit` returns false for Escargot and Hermes. Hermes accepts a heap limit at creation through Zig or `jsbay_engine_create`; memory usage reports are approximate. |
+| Area | Escargot | Hermes |
+| --- | --- | --- |
+| Running scripts | No public mid-script interrupt hook. A stop request can take effect at a job or host boundary. | Stop and destroy can interrupt execution through `asyncTriggerTimeout`. A user interrupt cannot. |
+| Heap limits | No creation option or runtime setter. | Set `GCConfig.MaxHeapSize` at creation through `max_heap_size` or `-Dhermes-max-heap`. |
+| Memory reporting | Total and heap sizes are estimates. | Allocated bytes and heap size are estimates. |
+| Finalizers | Finalizes remaining external values, weak references and native handles at teardown. | Finalizes remaining external values, weak references and native handles at teardown. |
 
-## Useful improvements
+For both backends, Zig `setMemoryLimit` returns the Boolean `false`. C `jsbay_engine_set_memory_limit` returns the `jsbay_status_t` value `JSBAY_UNSUPPORTED`. Neither backend advertises `JSBAY_CAP_INTERRUPT_DEADLINE`.
 
-| Gap | Location |
-|-----|----------|
-| Track unhandled Promise rejections in Hermes | `HermesInternal.enablePromiseRejectionTracker` and flush after the job queue drains; report module errors with `hermes_report_unhandled_rejection` |
-| Complete Hermes module loading | Top-level `await` uses an async wrapper and `awaitThenable`; sticky failures and JSON import attributes have special handling; other shim limits remain |
-| Hermes object operations | The `object_ops` suite passes, including destroy-during-trap through `api_bind.spikeInstall` |
-| Buffer copying and transfer | C `copyBuffer` is imported and exotic getters pass; `ArrayBuffer.resize` remains unavailable because Hermes has no native `.resize` |
-| Inspector / CDP | Execution debugging works on non-JSC engines. Optional commands and parameters differ by backend; see [Inspector](inspector.md) and `/json/protocol`. |
+With a typed error observer registered, Zig `requestInterrupt` returns `true` and C `jsbay_engine_request_interrupt` returns `JSBAY_OK` to stop pending job drains and asynchronous error delivery. Hermes also requires non-cooperative execution. Otherwise the results are `false` and `JSBAY_UNSUPPORTED` for a live instance.
 
-## Longer-term work
+Hermes can retain a timeout after a lifecycle interrupt. The runtime drains that timeout or rearms the watchdog when a stop is pending. Host callback exit paths must preserve this handling so a later evaluation does not inherit the timeout.
 
-| Gap | Notes |
-|-----|-------|
-| Escargot on-disk bytecode | No public blob API |
-| Hermes async / async-gen fixtures | Stripped in this Hermes build |
-| Run weak and external finalizers during garbage collection | They currently run only during teardown |
-| Escargot interrupt (permanent) | `EscargotPublic` has no interrupt / ExecutionTimeLimit / async-break API; approximate only at job/host boundaries |
-| Runtime heap limits | Escargot and Hermes return false from `setMemoryLimit`. Escargot has no heap-cap API. Hermes has no runtime setter; use `EngineConfig.max_heap_size` or `-Dhermes-max-heap` to set `GCConfig.MaxHeapSize` at creation. |
-| Hermes create-time MaxHeapSize | `hermes_runtime_new(max)` + `EngineConfig` + `jsbay_engine_create`; `0` → `-Dhermes-max-heap` → 3GiB |
-| Stop-script behavior for `requestInterrupt` | Neither experimental backend supports mid-script user interruption (`supportsMidScriptUserInterrupt` is `false`; `requestInterrupt` returns `false` unless a typed error observer is registered to latch job-drain/async-error stopping on Escargot or non-cooperative Hermes). Hermes can still stop a running script during stop or destroy. |
-| Fresh-clone rebuild scripts | `scripts/rebuild-icu-prefix.sh`, `scripts/rebuild-hermes-install.sh`, and `scripts/rebuild-escargot-install.sh` |
-| Accurate memory readings | The fields do not match QuickJS's layout; `malloc_size` is an estimate of heap or allocated memory. `setMemoryLimit` remains unsupported. |
-| CI coverage and stable ABI | Needed before calling a backend production-ready |
+## Host integration
 
-## Current backend limitations
+- Keep Escargot context access and host installation on the creating thread. Moving the context to another thread can crash during string handling or garbage collection. Destroying an instance from a host callback during direct evaluation can abort in the garbage collector. Defer destruction until evaluation returns.
+- Both backends support native handle methods. Hosts that need prompt cleanup should release resources explicitly. Garbage collection does not guarantee prompt external, weak or native handle finalization.
+- The local binding path uses `spikeInstallEx` in `src/abi/api_bind.zig`. When a host callback throws a message through `escargot_throw` or `hermes_throw`, the bridge receives the message without a separate error kind. On Linux, Hermes host exceptions cross `libhermes_bridge.so` and require compatible `libstdc++` and `libgcc_s` runtimes in the bridge and Hermes VM.
+- Hermes implements `ArrayBuffer.transfer` by copying and detaching the source. Its reported `byteLength` can remain nonzero after detachment. `ArrayBuffer.resize` is unavailable.
+- Hermes transforms ES modules into CommonJS. Its async wrapper handles top-level `await`, but some import attributes are unsupported. Bytecode error stacks can omit the source filename. Both backends load CommonJS from source.
 
-- Escargot: no mid-script interrupt API; Context is thread-affine (host/dispatch engine-thread cases are skipped); no on-disk bytecode blob; `setMemoryLimit` always false; finalize/weak paths are teardown-forced; ET×host hard rejects remain.
-- Hermes: user `requestInterrupt` does not arm sticky mid-script stop; `setMemoryLimit` always false (use create-time `MaxHeapSize`); no native `ArrayBuffer.resize`; ESM is a host-side transform with remaining shim limits; async/async-generator fixtures are stripped in this build; finalize/weak paths are teardown-forced.
-- System JavaScriptCore: the iOS 26.5 Simulator runtime (23F77) can terminate during normal context or VM teardown after a remote Inspector frontend has connected and detached, even without debugger commands. See [the Inspector limitation](inspector.md#ios-265-system-javascriptcore-teardown-limitation); physical iOS compatibility is unverified.
-- Neither backend is in the mainline CI matrix; treat capability and gap docs as the contract until a production tag.
+## Build and distribution
 
-## Verify
+Initialize the pinned submodules recursively. A fresh checkout needs generated install prefixes. Rebuild the affected prefix after changing the source revision, bridge, debugger patches or build configuration. The rebuild scripts can patch the source trees in place.
 
-Rebuild install prefixes and bridges from a clean checkout when needed:
-
-```bash
+```sh
+git submodule update --init --recursive vendor/escargot vendor/hermes
 ./scripts/rebuild-icu-prefix.sh
 ./scripts/rebuild-escargot-install.sh
 ./scripts/rebuild-hermes-install.sh
 ```
 
-Then run the engine suite with backend-specific link flags (paths are local install prefixes under `vendor/`):
+Escargot needs threading enabled. The Linux rebuild uses pthread-key TLS and the GNU2 TLS dialect. The Zig link includes `escargot_bridge.o` from the Escargot prefix. Hermes needs ICU and a shared bridge. On Linux, set `JSBAY_LIBSTDCXX` to the compatible static archive and `JSBAY_ICU_LIB_DIR` to the ICU library directory.
 
-```bash
+```sh
 zig build test-engine -Dbackend=escargot -Dlibstdcxx="$JSBAY_LIBSTDCXX"
 zig build test-engine -Dbackend=hermes -Dlibstdcxx="$JSBAY_LIBSTDCXX" -Dicu-lib-dir="$JSBAY_ICU_LIB_DIR"
 ```
 
-`JSBAY_LIBSTDCXX` should point at a libstdc++ static archive compatible with the bridge; `JSBAY_ICU_LIB_DIR` defaults to `vendor/icu-prefix/lib` after the ICU rebuild script. Install prefixes live under `vendor/{escargot,hermes}-install`. Rebuild Escargot `escargot_bridge.o` after bridge edits; rebuild Hermes `libhermes_bridge.so` after bridge edits (do not link a Hermes bridge `.o` into Zig).
+Mainline CI omits these backend builds. Check the target configuration separately, including callback teardown and buffer transfer. Experimental backend pass counts exclude skipped tests, so inspect each skip and its reason before treating the counts as full ABI coverage. Examples include Escargot destroy cases and Hermes buffer resize cases. See [Android x86_64 builds](android-box-status.md) for NDK linking and [Inspector](inspector.md) for debugging. JSVM offers limited CDP inspection without execution debugging.
 
-### Escargot mid-script interrupt — permanent gap
-
-Pinned `vendor/escargot-install/include/EscargotPublic.h` and `vendor/escargot/src/api/*` expose no `interrupt` / `Interrupt` / `ExecutionTimeLimit` / `asyncBreak` / `shouldStop` symbols. Public surface covers `Memory::gc` / `heapSize` / `totalSize` / `setGCFrequency`, Evaluator, and VMInstance Promise hooks. Hermes has `IHermes::asyncTriggerTimeout` + `watchTimeLimit` + bytecode `AsyncBreakCheck`. Mid-script `requestInterrupt` is impossible without upstream Escargot changes; `skipSpikeNeedsNativeInterrupt` is permanent.
-
-### Categories of skipped tests
-
-| Class | Hermes | Escargot |
-|-------|--------|----------|
-| Permanent | `ArrayBuffer.resize`; CJS bytecode cache; spike-wide dataview/exception/engine/cjs cuts; transfer tight cap; ESM build cuts | EtHost (Context thread affinity); NativeInterrupt; DestroyDefer (bdwgc ABRT); no bytecode blob; same spike-wide cuts |
-| Needs upstream or large refactor | native `setMemoryLimit` / resize | DestroyDefer lifecycle; per-ET Context for EtHost; public interrupt API |
+Before distributing linked artifacts, verify the LGPL terms for the pinned Escargot revision and check the Hermes and ICU licenses. Include the required license texts and notices and account for the chosen link mode.

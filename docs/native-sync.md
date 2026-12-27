@@ -1,8 +1,10 @@
 # Synchronous native calls
 
-`jsbay_sync.h` is an optional extension for a native operation that starts on the JavaScript owner thread and must return a value synchronously after an external completion. Register it with `jsbay_engine_bind_sync`.
+Include `jsbay_sync.h` and register the operation with `jsbay_engine_bind_sync(engine, ...)`. The JavaScript owner waits for completion without pumping either event loop.
 
-The start callback runs on the owner thread. Its `this` value and arguments are borrowed and valid only during that callback. Copy ordinary input before starting external work. The external completion may run on another thread and may call only `jsbay_sync_complete`; it passes a request ID, an outcome, a payload kind, and copied bytes. It must not keep a JS value, call any other engine API, or require the blocked owner queue to execute first.
+The `jsbay_native_sync_start_t` callback receives the opaque `jsbay_engine_t engine`, a `uint64_t` request ID, and borrowed `jsbay_value_t` handles for `this_value` and `args`. Inspect the values only during the callback. Copy the input data, schedule independent work, and return immediately.
+
+Pass the request ID and copied input to the completion thread. Its only engine API is `jsbay_sync_complete(request_id, outcome, kind, data)`. It must finish without waiting for the blocked owner queue. The library copies the result bytes once before returning. The owner creates the JavaScript result. QuickJS backends can adopt a successful byte payload directly into an ArrayBuffer.
 
 The library copies completion bytes once into the request. Value creation remains on the owner thread. For `BYTES` + `OK`, QuickJS backends adopt that buffer into an ArrayBuffer (no second copy). `UTF8_STRING` builds a JS string without `JSON.parse`. `JSON` is an explicit opt-in that still parses on the owner.
 

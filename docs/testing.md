@@ -2,34 +2,40 @@
 
 ## CI
 
-CI has four layers. Device tests run only when their provisioned workflows are dispatched. Workflow files describe configured checks; inspect the completed run to determine whether they passed.
+[CI](../.github/workflows/ci.yml) uses the `scope` job to select checks by changed paths. The `full-ci` label enables all CI jobs available to pull requests. The [setup-zig action](../.github/actions/setup-zig/action.yml) restores Zig caches by job. Check the completed run for results.
 
-Pull-request CI uses a fast `scope` job to route checks by changed paths (or runs the full matrix on `main` pushes and pull requests labeled `full-ci`). It keeps `quickjs`, `quickjs_ng`, the five GC-stress contracts, `check-c-abi`, `check-c-allocator`, and macOS `jsc` checks on pull requests while deferring coverage shards, `linux-engine-extras`, Test262 subsets, and untouched platform SDK jobs to `main` pushes or matching path changes. [`setup-zig`](../.github/actions/setup-zig/action.yml) restores `.zig-cache` with a separate `cache-scope` for each job.
-
-| Layer | Entry | Coverage |
+| Trigger | Workflow | Coverage |
 | --- | --- | --- |
-| Pull requests and main | [`ci.yml`](../.github/workflows/ci.yml) | `scope` classifies changed paths (or enables `full_ci` on `main` pushes and `full-ci` PR labels). `linux` governance (`privacy`, `test-fmt`, `check-c-abi`, `check-c-allocator`, `check-docs`, `check-tooling`, plus tools/packages/state_tcas/portable SDK quality when not docs-only, and `actionlint` when workflow/script paths change). `linux-coverage-shard` and `linux-coverage` run on `main` pushes to collect and merge QuickJS and QuickJS-NG kcov reports for the coverage badge without blocking pull requests. `linux-engine` matrix (`quickjs_ng`, `quickjs`) runs on core changes (engine tests, public/Node/Harmony/.NET consumers, Inspector end-to-end, the 5 `quickjs_ng` GC-stress contracts, and classic QuickJS Test262 on `main` or `full-ci`), while `linux-engine-extras` runs on `main` pushes or `full-ci`. `linux-android` runs on `main` pushes or Android/ABI/build changes. `macos` runs on core or Apple changes (Darwin tool/package checks, Apple SDK quality, and `jsc` engine and consumer suites, deferring duplicate `quickjs_ng` and Test262 steps to `main` or `full-ci`). `macos-ios`, `windows`, and `node-npm-packages` run on `main` pushes or matching platform/ABI changes. CI jobs selectively initialize only `vendor/quickjs` and `vendor/quickjs-ng` submodules; `jsvm` compiles for `aarch64-linux-ohos`, `v8` validates against a system V8 install (via `-Dv8-install` or `JSBAY_V8_INSTALL`), and `escargot` / `hermes` remain isolated in-tree without gating mainline CI. |
-| Daily and manual extension | [`extended-tests.yml`](../.github/workflows/extended-tests.yml) | One job per runner image (`linux`, `linux-arm`, `macos`, `macos-intel`, `windows`, `windows-arm`): native backends/optimize variants, stress/GC/OOM, zev contention/TSan, Android ART API 24+35 and the Linux NDK release AAR (linux), classic QuickJS ReleaseSafe public consumer and inspector-disabled rebuild (linux), Darwin quickjs_ng transport-off / inspector-disabled / dispatch / Test262, the quickjs_ng three-slice XCFramework, plus diagnostic/benchmark contracts (macos) |
-| Release acceptance | [`release.yml`](../.github/workflows/release.yml) | L1 desktop libs one job per runner image; L2 Apple backends sequential on macos; L2 Android kept as its own skippable job; assemble + tag publish stay separate. Consumers, licenses, ABI, version, commit, backend and checksums checked |
-| Provisioned runners | [`device-tests.yml`](../.github/workflows/device-tests.yml) | Manually dispatched Android and iOS device tests, or Harmony SDK HAR validation without device execution; each uses a separate self-hosted runner. |
+| Pull request | [CI](../.github/workflows/ci.yml) | Linux checks privacy, documentation, and tooling policy. When `docs_only` is false, Linux also runs formatting, ABI and allocator checks, tools, packages, both `state_tcas` targets, and portable SDK checks. Changes under `.github/`, `scripts/ci/`, or `scripts/quality/` trigger `actionlint`. Core changes run both QuickJS backends on Linux and JSC on macOS. Android, Apple, Windows, and npm jobs follow their path filters. |
+| Push to `main` | [CI](../.github/workflows/ci.yml) | Runs the full CI job set, including `linux-engine-extras`, macOS QuickJS-NG, Test262 subsets, and the full npm matrix. Linux collects and merges QuickJS and QuickJS-NG coverage only on pushes. |
+| Daily or manual | [Extended tests](../.github/workflows/extended-tests.yml) | Linux, macOS, and Windows each have two architecture jobs. The jobs vary by backend and optimization mode. Linux and macOS include concurrency, GC, OOM, and ThreadSanitizer checks. Linux runs Android ART and AAR checks. macOS builds the QuickJS-NG XCFramework and runs diagnostic and benchmark contracts. |
+| Manual | [Mobile tests](../.github/workflows/mobile-tests.yml) and [SDK quality](../.github/workflows/sdk-quality.yml) | Select Android Emulator or iOS Simulator tests, or request Harmony SDK checks. |
+| Release | [Release](../.github/workflows/release.yml) | Manual `workflow_dispatch` builds and checks desktop archives, SDK packages, and consumers. Set `publish=true` to request publication. The default is `false`. |
+| Device | [Device tests](../.github/workflows/device-tests.yml) | Manual dispatch selects a self-hosted Android or iOS device runner, or a Harmony SDK runner that builds and stages a HAR. |
+
+The extended `linux` job (Ubuntu 24.04 x86_64) and `macos` job (macOS 26 ARM64) run the same three ThreadSanitizer targets. Both run `zig build test stress -Dtsan=true` in `libs/zev`, then `zig build test-packages -Dtsan=true` and `zig build test-engine -Dbackend=quickjs -Dstress-tests=true -Dtsan=true` from the root.
+
+The npm workflow limits pull requests to Windows even with `full-ci`. The full matrix runs on `main` pushes. The `scope` job sets `docs_only` for changes limited to Markdown, `LICENSE`, `.editorconfig`, `.gitignore`, and `.gitattributes` unless `full-ci` is active.
 
 The reusable [`mobile-tests.yml`](../.github/workflows/mobile-tests.yml) defines Android Emulator and iOS Simulator jobs for manual `workflow_dispatch`, including a full `build-apple.sh` XCFramework build. Extended `linux` runs Android ART and R8 consumers on API 24 and API 35 and builds the Linux NDK core and release AAR. Pull-request `linux-android` builds the native core, compiles and runs Java/Kotlin host JNI consumers with strict JNI checks, runs R8 consumers, builds the AAR, and runs Android Lint on Ubuntu. The `macos` job runs the Darwin HotSpot UBSan signal probe.
 
 Pull-request `macos-ios` boots an available iPhone simulator while compiling the JSC CDP bridge demo, then runs `JSBAY_APPLE_SMOKE=simulator`. That smoke builds only the host-architecture simulator slice. Daily extended `macos` builds the full QuickJS-NG XCFramework and runs simulator smoke. Android Emulator tests do not cover ARM64 hardware. Simulator tests do not run on a physical iPhone. Harmony host N-API tests do not run a device Worker against the HAR.
 
-[`sdk-quality.yml`](../.github/workflows/sdk-quality.yml) runs `Harmony local gate checks` on pull requests and main pushes. Its manually dispatched `harmony_hosted` job attempts a HAR build on a GitHub-hosted runner, and its `harmony` job runs the official formatter, linter, and HAR build on a provisioned self-hosted runner. The Harmony job in [`device-tests.yml`](../.github/workflows/device-tests.yml) builds the matching native core, compiles ArkTS fixtures, and stages a HAR; it does not run an HAP on a device. Portable and Apple SDK quality checks run in their platform CI jobs.
+[`sdk-quality.yml`](../.github/workflows/sdk-quality.yml) runs `Harmony local gate checks` on pull requests and main pushes. Its manually dispatched `harmony_hosted` job attempts a HAR build on a GitHub-hosted runner, and its `harmony` job runs the official formatter, linter, and HAR build on a provisioned self-hosted runner. The Harmony job in [`device-tests.yml`](../.github/workflows/device-tests.yml) builds the matching native core, compiles ArkTS fixtures, and stages a HAR. It does not run a HAP on a device. Portable and Apple SDK quality checks run in their platform CI jobs.
 
-Repository-tool and six independent package suites (`zev`, `js_event_loop`, `inspector`, `inspector_transport`, `bytecode_cache`, `commonjs`) run directly in the PR `linux` package loop, while `zig build test-packages` (and `zig build test`) runs all nine local package suites including `simd_utf`, `debug_gate`, and `paged_slab` plus `state_tcas`. Full `test-tools` also runs on daily extended `linux`, and the six-package loop also runs on daily extended `linux-arm`. PR `macos` runs `-Dtool-tests=darwin` plus `zev`, `js_event_loop`, and `inspector_transport`, while pure-portable packages (`inspector`, `bytecode_cache`, `commonjs`) and cross-platform tool contract negatives stay covered on PR `linux` (leaving `check-c-abi` host header checks on PR `macos`). Backend steps use `test-engine`, which excludes those package suites. Harmony host facade tests already execute the native host consumer, so CI invokes the facade entry once.
+When `docs_only` is false, the Linux CI job runs `test-tools` and loops directly over six packages in `libs/` (`zev`, `js_event_loop`, `inspector`, `inspector_transport`, `bytecode_cache`, and `commonjs`). Extended `linux-arm` repeats the six-package loop. The macOS CI job runs `test-tools -Dtool-tests=darwin` and tests `zev`, `js_event_loop`, and `inspector_transport` directly.
 
-Local path-routed fast verification uses `make fast` (`scripts/quality/fast-check.sh`), which runs `test-fmt`, `privacy`, `check-docs`/`check-tooling` when applicable, plus `check-c-abi`, `check-c-allocator`, `quickjs_ng` engine and GC-stress probes (and Darwin `jsc` probes) when core sources change. The governance and coverage helper scripts (`scripts/quality/pawl-ratchet.sh`, `scripts/check-comment-prose.mjs`) remain available for manual checks and `main`-push coverage reporting.
+The root `zig build test-packages` target runs all nine local suites, adding `simd_utf`, `debug_gate`, and `paged_slab`. The default root `zig build test` also runs these suites. Use `test-state-tcas` for the standalone harnesses and `test-engine` for the engine suite. The Harmony host facade tests invoke the native host consumer.
+
+Local path-routed fast verification uses `make fast` (`scripts/quality/fast-check.sh`), which runs `test-fmt`, `privacy`, `check-docs`/`check-tooling` when applicable, plus `check-c-abi`, `check-c-allocator`, `quickjs_ng` engine and GC-stress probes (and Darwin `jsc` probes) when core sources change. Use `scripts/check-comment-prose.mjs` for a local prose check.
 
 The Linux coverage shards build and run the QuickJS and QuickJS-NG engine test binaries with LLVM debug information and kcov 43 or 44 in parallel, and `linux-coverage` merges their shard outputs. The `quickjs-ng-engine-coverage` artifact preserves its existing `coverage.cobertura.xml`, `coverage-tests.json`, and `pawl.coverage.yaml` files. The `quickjs-engines-compiled-zig-coverage` artifact contains each backend's raw report and test summary, plus their merged compiled Zig source line report. The merge counts each source path and line once, combines hits across backends, and removes AST-recognized inline `test` declaration lines. It validates each backend report and fails if a test declaration shares a source line with other syntax, because line coverage cannot separate them. Pawl and the README badge use this same two-engine report. The JSC engine tests remain in the macOS job; JSC coverage is not included.
 
 Desktop runners have explicit OS and architecture labels. Windows disables the optional POSIX HTTP/WebSocket transport while retaining engine, timer, thread and self-driven loop tests. Its public consumers include C, Zig and .NET. Apple Swift/Objective-C consumers run on ARM64 macOS; Intel macOS extension jobs cover the engine and desktop consumers. Inspector E2E, idle wake and signal shutdown use Node.js 24 on Linux/macOS, including its global WebSocket implementation.
 
-The Test262 manifest pins a fixed, digest-verified regression subset; it does not cover the full Test262 suite. Separate daily jobs cover broader GC/OOM and concurrency cases. Shared-runner benchmark timings are observational; use fixed hardware before making performance regressions a release gate.
+The Test262 manifest pins a fixed, digest-verified regression subset; it does not cover the full Test262 suite. Separate daily jobs cover broader GC/OOM and concurrency cases. Maintainers compare benchmark timings manually on fixed hardware. See [performance checks](performance.md#regression-prevention-layers).
 
-The Test262 runner contract's quickjs_ng cases, including the digest-mismatch failure, run on the Linux pull-request job when code changes and reuse one host build. The JSC host capability probe and pinned Test262 subset stay on `main` pushes and `full-ci` pull requests (`macos`), while normal pull requests keep `jsc` engine tests, ReleaseFast consumers, and Darwin Zig/Node/`.NET` consumers. Likewise, `linux-engine` runs the 5 `quickjs_ng` GC-stress contracts and `quickjs` / `quickjs_ng` engine and consumer suites on core pull requests while deferring `linux-engine-extras` and classic QuickJS Test262 to `main` pushes or `full-ci` pull requests. Daily extended macOS covers `quickjs_ng` transport-off/inspector-disabled/dispatch/Test262 and `macos-intel` covers `quickjs_ng` Zig/`.NET` consumers. Daily macOS also runs diagnostic, benchmark provenance, operation metadata, Objective-C failure and host SDK benchmark contracts. The benchmark contract defaults to all supported host and ArkTS checks; `--host-only` is for hosted runners and `--arkts-only` is for the provisioned Harmony runner after it builds the matching native archive.
+The Linux job runs the QuickJS-NG Test262 runner contract when `docs_only` is false. Its cases share one host build and include a digest mismatch. The macOS job runs JSC engine tests and consumers. Apple changes also run QuickJS-NG C, Swift, and Objective-C consumers. The JSC host capability probe and pinned Test262 subset run on `main` pushes and `full-ci` pull requests. Likewise, `linux-engine` runs the 5 `quickjs_ng` GC-stress contracts and `quickjs` / `quickjs_ng` engine and consumer suites on core pull requests while deferring `linux-engine-extras` and classic QuickJS Test262 to `main` pushes or `full-ci` pull requests. Daily extended macOS covers `quickjs_ng` transport-off/inspector-disabled/dispatch/Test262 and `macos-intel` covers `quickjs_ng` Zig/`.NET` consumers. Daily macOS also runs diagnostic, benchmark provenance, operation metadata, Objective-C failure and host SDK benchmark contracts. The benchmark contract defaults to all supported host and ArkTS checks; `--host-only` is for hosted runners and `--arkts-only` is for the provisioned Harmony runner after it builds the matching native archive.
 
 Pull-request [`ci.yml`](../.github/workflows/ci.yml) and daily [`extended-tests.yml`](../.github/workflows/extended-tests.yml) jobs that run .NET set `MSBUILDDISABLENODEREUSE` and `UseSharedCompilation=false`, then run `dotnet build-server shutdown` before the job ends, so a leftover compiler process does not hold the runner after the steps finish. `linux` keeps a full git history for the pull-request commit privacy check. Engine jobs use the default shallow checkout. [`setup-zig`](../.github/actions/setup-zig/action.yml) also restores Zig's global cache under each job's `cache-scope`, because the first `zig build` in a job compiles the build runner there rather than under `.zig-cache`.
 
@@ -41,7 +47,7 @@ Self-hosted jobs are opt-in and never gate a PR while waiting for unavailable ha
 - `jsbay-ios-device` with macOS/ARM64: Xcode and a connected provisioned iPhone; `JSBAY_IOS_DEVICE_ID`, `JSBAY_IOS_SIGNING_IDENTITY`, `JSBAY_IOS_PROVISIONING_PROFILE`, `JSBAY_IOS_ENTITLEMENTS` and `JSBAY_IOS_BUNDLE_ID`. The job builds consumers from the checkout, signs them with runner-owned credentials, installs and runs the app, checks success markers, then removes its test app. Signing files and device identifiers must remain outside the source tree.
 - `jsbay-harmony-sdk12`: official Code Linter/ETS and native SDK, `DEVECO_SDK_HOME`, `HVIGORW`, `OHPM`, and the formatter environment described in [SDK quality](../sdk/QUALITY.md). The job builds the matching OpenHarmony core, compiles ArkTS fixtures, removes fixture exports, and stages a HAR. It does not run the HAP on a device.
 
-Manual release validation does not publish a GitHub Release. Only a version-tag push reaches the write-enabled publish job. Device and Harmony jobs require their provisioning; absent credentials or runners are unmeasured, not passing tests.
+Start the Release workflow through `workflow_dispatch`. Pushing a tag does not start it. For a new release, supply a version matching `build.zig.zon`, set `publish=true`, and enable both Apple and Android builds. The workflow checks that the tag is unused before publishing. With `publish=false`, a normal build produces artifacts for inspection. The `verify_only` option checks an existing release.
 
 Runner choices are based on the [GitHub-hosted runner list](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), the [macOS ARM64 image inventory](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md), and the [Android Emulator action](https://github.com/ReactiveCircus/android-emulator-runner).
 
@@ -50,6 +56,7 @@ Runner choices are based on the [GitHub-hosted runner list](https://docs.github.
 ```sh
 zig build test -Dbackend=quickjs_ng --summary all
 zig build test-packages --summary all
+zig build test-state-tcas -Dbackend=quickjs_ng --summary all
 zig build test-tools --summary all
 zig build tool -- check-docs
 zig build tool -- check-tooling
@@ -62,6 +69,10 @@ bash tests/process-isolation/run.sh
 #   bash tests/harmony-sdk/run-process-isolation-device.sh
 ```
 
+### Optional standalone builds
+
+For JSVM, select `-Dbackend=jsvm` with an OpenHarmony target such as `-Dtarget=aarch64-linux-ohos` and pass the native sysroot with `-Dohos-sysroot`. For V8, select `-Dbackend=v8` and supply the installation prefix through `-Dv8-install` or `JSBAY_V8_INSTALL`. These builds are outside the ordinary CI matrix.
+
 ## Machine-enforced source constraints
 
 | Rule | Command | Automated scope |
@@ -72,7 +83,7 @@ Run the command with the pull request base revision locally if checking comment 
 
 `tests/process-isolation/run.sh` builds a fault-injection archive (test-only `-Dfault-injection=true`) and proves a Zig/native abort kills only the child process. Android hardware and iOS Simulator runners do the same on-device / in-sim; Harmony may SKIP exec under SELinux without a HAP. Default product builds must leave that option off.
 
-The root test command includes independent package suites, and `zig build test-packages --summary all` runs all nine local packages (including `paged_slab`) plus `state_tcas`. Use a package directory (for example `libs/paged_slab`) with `zig build test` to run one package alone. The `tests/` directory lists consumer, SDK, and command-driver entry points; `tests/run-value-consumers.sh` compiles and executes the public C consumers including `tests/local_scope_consumer.c` (covering `jsbay_engine_with_local_scope`, `jsbay_local_*`, `jsbay_key_*`, `jsbay_engine_bind_local`, and inline `JSBAY_LOCAL_*` primitives).
+Run `zig build test` in a package directory such as `libs/paged_slab` to test one package. See the [test entry points](../tests/README.md) for consumer, SDK, and command-line tests. `tests/run-value-consumers.sh` compiles and executes public C consumers including `tests/local_scope_consumer.c` (covering `jsbay_engine_with_local_scope`, `jsbay_local_*`, `jsbay_key_*`, `jsbay_engine_bind_local`, and inline `JSBAY_LOCAL_*` primitives).
 
 ## Native Promise and Node.js consumers
 
@@ -84,7 +95,7 @@ zig build test-engine -Dbackend=quickjs -Dtest-filter='async promise:' --summary
 zig build test-engine -Dbackend=jsc -Dtest-filter='async promise:' --summary all
 ```
 
-The Promise tests exercise cross-thread completion, original rejection values, binary and JSON payloads, duplicate calls, admission failures and retry, generation cancellation, shutdown deadlines, reentrant destruction, and stale-handle rejection after destruction. The boundary tests verify invalid output pointers and stale-handle rejection. `tests/run-value-consumers.sh` also compiles and runs `tests/async_promise_consumer.c` against a real archive.
+The Promise tests exercise cross-thread completion, original rejection values, binary and JSON payloads, duplicate calls, admission failures and retry, generation cancellation, shutdown deadlines, reentrant destruction, and stale-handle rejection after destruction. The boundary tests check invalid output pointers. `tests/run-value-consumers.sh` also compiles and runs `tests/async_promise_consumer.c` against a real archive.
 
 Run the Node.js SDK consumers with a compatible host archive:
 
@@ -96,7 +107,7 @@ The helper builds both its fault-injection addon and the production CMake addon.
 
 The [SDK build guide](../sdk/node/README.md) shows how to create the archive and set `NODE_INCLUDE`. Without `JSBAY_LIBRARY`, the helper builds QuickJS-NG itself. Without `TSC`, it runs the native consumers but does not check TypeScript declarations. The helper runs the basic consumer, a lifecycle and value-conversion consumer, and a fault-injection consumer. These cover actual timer callbacks, idle exit, garbage collection, Worker shutdown, late host completions, hostile thenables, failed callback registration, wrapper allocation, and guest-catchable host exceptions.
 
-The helper compiles `JSBAY_NODE_TESTING` to expose fault controls and native resource counts. Normal CMake builds omit those controls: run the basic and independent consumers against production artifacts, and run the fault consumer against the test build. Injected failures check cleanup at selected boundaries; they do not cover every system-memory-exhaustion path. Linux engine CI checks Node.js consumers and their TypeScript declarations for both QuickJS backends. The macOS job checks Node SDK consumers for QuickJS-NG and JSC without setting `TSC`, so it does not check TypeScript declarations. Workflow configuration describes the checks; use the completed run to confirm their results.
+The helper compiles `JSBAY_NODE_TESTING` to expose fault controls and native resource counts. Normal CMake builds omit those controls: run the basic and independent consumers against production artifacts, and run the fault consumer against the test build. Injected failures check cleanup at selected boundaries; they do not cover every system-memory-exhaustion path. Linux engine CI checks Node.js consumers and their TypeScript declarations for both QuickJS backends. The macOS CI job runs the JSC Node.js consumers and adds QuickJS-NG on `main` pushes and `full-ci` pull requests. It leaves `TSC` unset. Workflow configuration describes the checks; use the completed run to confirm their results.
 
 ## Test262 subset
 
@@ -125,18 +136,14 @@ The runner fails when no case runs, or when a case fails or times out. Its [mani
 
 ## state_tcas harness diagrams
 
-Fixed `exhaust.play` stories record `Observation`s and lock Mermaid state + sequence diagrams under `docs/state-tcas-*.md`. Index and regenerate commands: [state_tcas sequence diagrams](state-tcas-sequences.md).
+The [sequence diagram guide](state-tcas-sequences.md) lists the three locked diagrams and explains how to verify or regenerate them.
 
 ```sh
 zig build test-state-tcas -Dbackend=quickjs_ng --summary all
 zig build test-state-tcas-engine -Dbackend=quickjs_ng --summary all
-
-# Explore-gate check: native Zig via state_tcas (`zig build check-state-tcas-explore-gates`; also pulled into test-state-tcas / test).
-# rewrite goldens (cwd = package root; build.zig setCwd for these steps):
-#   touch .state_tcas-update-pictures && zig build test-state-tcas ... && rm .state_tcas-update-pictures
 ```
 
-CI runs `zig build test-state-tcas` on the Linux governance job (Scheduler/Driver suite + explore gates). Engine harnesses ride `test-engine` via `all_tests.zig`.
+Linux CI runs both targets when `docs_only` is false. macOS runs both on `main` pushes and `full-ci` pull requests. Windows runs `test-state-tcas` with Inspector transport disabled. The standalone target includes Scheduler and Driver stories and `check-state-tcas-explore-gates`. The engine target selects ActiveEngine tests from `src/tests/all_tests.zig`, which also registers them for `test-engine`.
 
 The Scheduler exploration drives the implementation; the concurrent GC submission exploration uses a separate model. Both explore bounded actions and states, so they do not establish safety for every possible execution. The [TLA+ scheduler specification and trace replay](state-tcas-tla.md) describe the formal model.
 

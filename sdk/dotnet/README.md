@@ -1,6 +1,8 @@
-# js-bay .NET SDK
+# JS Bay .NET SDK
 
 `JsBay.Engine` is a thin .NET binding for the C API in `include/jsbay.h`. It uses the core submission queue and the host's owner-thread dispatcher. Create it on the thread that will run JavaScript, then call `Dispose` on that same thread.
+
+Build `JsBay.Net` and load the platform-specific `jsbay` shared library from the same source revision. The [release workflow](../../docs/release.md) has no NuGet publication step. Deploy the managed assembly and matching native binary together, using the normal .NET native library search path.
 
 ```csharp
 using JsBay;
@@ -37,7 +39,7 @@ Owner-thread observability: `GetMemoryUsage()`, `RunGc()`, and `SetEventHandler`
 
 `Engine.RequestInterrupt()`, `Engine.StopLoop()`, `Engine.BeginShutdown()`, `Engine.GetShutdownStatus()`, and `Engine.Cancel()` are safe from a non-owner thread. `Dispose`, evaluation, conversion, binding, values, and inspector calls are owner-thread operations. Construction attaches the event loop only to a custom current `SynchronizationContext` whose `Post` implementation always dispatches asynchronously to the creating thread and remains available until `Dispose`; a rejected dispatch or a callback on another thread puts the loop into `LoopFailed`, which the creating thread observes on its next engine operation. A context that only inherits the base `SynchronizationContext.Post` implementation has no fixed owner thread, so use `RunLoop()` on the creating thread instead. The SDK does not declare finalizers because finalizer threads cannot satisfy that rule; use `using` or call `Dispose` explicitly.
 
-The application supplies the platform-specific `jsbay` native library through the normal .NET native library search path. This package does not ship a Node/Electron adapter and does not select a runtime backend.
+Choose the backend when building the native library.
 
 The repository consumer test is `tests/dotnet-sdk/run.sh quickjs_ng` or `tests/dotnet-sdk/run.sh jsc`. Set `DOTNET` when the SDK executable is outside `PATH`, and `JSBAY_DOTNET_ARTIFACTS` to choose the build-artifact directory. It builds the selected shared library and uses the platform native-library search path for that one process.
 
@@ -45,7 +47,7 @@ The managed quality checks use .NET SDK 8.0.426, pinned by the root `global.json
 
 ## UTF-8 script sources
 
-`Evaluate` and `PostScript` accept `string` or `ReadOnlySpan<byte>`. Only the selected span is used; the span is pinned for the native call. Bytes are passed directly without decoding to a host string. Empty sources are valid; malformed or truncated UTF-8 is rejected. Embedded NUL does not terminate the source. `postScript` copies source bytes before returning, so the caller may reuse the buffer immediately. String and byte sources with identical UTF-8 contents share cache entries when caching is supported.
+`Evaluate` and `PostScript` accept `string` or `ReadOnlySpan<byte>`. Only the selected span is used; the span is pinned for the native call. Bytes are passed directly without decoding to a host string. Empty sources are valid; malformed or truncated UTF-8 is rejected. Embedded NUL does not terminate the source. `PostScript` copies source bytes before returning, so the caller may reuse the buffer immediately. String and byte sources with identical UTF-8 contents share cache entries when caching is supported.
 
 ```csharp
 ReadOnlySpan<byte> source = new byte[] { 52, 48, 43, 50 };

@@ -4,7 +4,7 @@
 
 The optional CDP integration uses the independent `libs/inspector` package. `src/inspector/` supplies engine operations; `libs/inspector_transport` can provide the bundled HTTP/WebSocket server. Their standalone transport and package contracts are documented with those packages.
 
-Build the demo and open its advertised target in Chrome DevTools:
+Build the demo and open its advertised target in Chrome DevTools.
 
 ```sh
 zig build -Dbackend=quickjs_ng
@@ -24,7 +24,7 @@ JS Bay implements a subset of CDP for an embedded JavaScript engine. It has no D
 - Runtime evaluation, function calls, console events, and object inspection support limited parameters. CDP object handles retain engine values until released or the session closes; property behavior differs by backend.
 - QuickJS and QuickJS-NG can wait for Promises while the host keeps driving its event loop. Closing Inspector cancels its waits, not application Promises. JSC does not advertise this capability.
 - Exception events cover observable evaluation and asynchronous boundaries, not a complete engine-wide trace. Locations and stacks can be incomplete.
-- Non-JSC backends other than OpenHarmony JSVM expose CDP execution debugging through native location hooks (`quickjs`, `quickjs_ng`, `escargot`) or a native protocol agent (`v8` via `v8_inspector`, `hermes`). OpenHarmony JSVM has no source debugger, and JSC uses Safari Web Inspector. See [Backend domain matrix](#backend-domain-matrix) for the supported domains. Raw bytecode without source identity cannot provide reliable attribution.
+- QuickJS, QuickJS-NG and Escargot use native source location hooks for CDP execution debugging. V8 and Hermes use native protocol agents. Raw bytecode without source identity can lack reliable attribution.
 - QuickJS-family CPU profiles are interrupt samples from a bounded window. Heap snapshots are a custom bounded graph—see [HeapProfiler](#quickjs-family-heapprofiler) below; do not treat them as Chrome Memory.
 - `Performance.getMetrics` is pull-only. `Timestamp` is monotonic seconds and QuickJS-family heap accounting is not process RSS. After `Performance.enable`, builds with supported thread CPU accounting also report `JSBayExecutionCPUTime`, which measures JavaScript execution attributed to that engine instance; do not treat it as process CPU time. Configuration changes are acknowledged after an ordinary owner turn applies them, so changes requested during a debugger pause wait for execution to resume. Session closure stops measurement at the next owner execution boundary.
 
@@ -50,11 +50,11 @@ Building with `-Dheap-snapshot=false` keeps the public symbols but `takeHeapSnap
 
 ## Backend domain matrix
 
-Authority for what a running build advertises is `Schema.getDomains` and the support manifest [`libs/inspector/src/protocol-support.json`](../libs/inspector/src/protocol-support.json). Advertised commands can still support only a subset of optional parameters.
+The matrix covers the in-process Inspector. Check `Schema.getDomains` and `/json/protocol` for the running build. JSC and JSVM share the same CDP domain list. JSVM exposes `Runtime`, `Performance`, `HeapProfiler.collectGarbage` and `Schema` without execution debugging. JSC uses Safari Web Inspector for native debugging. The [external bridge](#jsc-cdp-bridge) translates Web Inspector traffic to CDP in a separate process.
 
 | Area | `quickjs` | `quickjs_ng` | `jsc` | `jsvm` | `v8` | `escargot` | `hermes` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| CDP `Debugger` | Partial execution support: source breakpoints, pause/resume, stepping, and frame evaluation | Same | Safari Web Inspector; CDP on Simulator through the [host bridge](#jsc-cdp-bridge) | Not supported | Native V8 Inspector; source breakpoints, pause/resume, stepping, and frame evaluation | Native location hooks; frame evaluation and stepping | Native CDP agent; frame evaluation and stepping |
+| CDP `Debugger` | Partial execution support: source breakpoints, pause/resume, stepping, and frame evaluation | Same | Not supported | Not supported | Native V8 Inspector; source breakpoints, pause/resume, stepping, and frame evaluation | Native location hooks; frame evaluation and stepping | Native CDP agent; frame evaluation and stepping |
 | CDP `Runtime` / `Profiler` / `Performance` | Partial | Partial | Runtime + Performance | Runtime + Performance | Native Runtime + Profiler; shared Performance | Runtime + Performance | Native Runtime + Profiler; shared Performance |
 | CDP `HeapProfiler` | Collection and bounded snapshots | Collection and bounded snapshots | Collection | Collection | Native heap profiler commands + collection | Collection | Native heap commands in the manifest |
 | Safari Web Inspector | No | No | Supported JSC builds only | No | No | No | No |
@@ -69,7 +69,7 @@ QuickJS-family paused-frame evaluation uses snapshots of local and closure bindi
 
 Hermes journals source entries by native script id while debugging is enabled. Each entry is limited to 64 KiB, and the journal retains at most 128 entries and 4 MiB of source. `Debugger.getScriptSource` returns an explicit error for entries that exceed these bounds, unavailable bytecode sources, and dynamic scripts without an unambiguous source entry. Recompiling the same URL preserves each retained script id's own source.
 
-Run `zig build test-cdp -Dbackend=<backend>` to exercise discovery, a source breakpoint, paused-frame evaluation, stepping, resume, and reconnect against a real Inspector process. V8, Escargot, and Hermes builds also require their native headers/libraries and C++ dependencies. JSC source debugging follows the Safari path.
+For QuickJS, QuickJS-NG, V8, Escargot or Hermes, run `zig build test-cdp -Dbackend=<backend>` to exercise discovery, a source breakpoint, paused-frame evaluation, stepping, resume, and reconnect against a real Inspector process. V8, Escargot, and Hermes builds also require their native headers/libraries and C++ dependencies. JSVM lacks the `Debugger` domain required by this flow.
 
 Rebuild native prefixes with `scripts/rebuild-escargot-install.sh` or `scripts/rebuild-hermes-install.sh` after changing their bridge sources, debugger patches, or build configuration. The scripts write a source digest into the install prefix; Zig rejects a missing or stale digest before linking. The scripts patch `ESCARGOT_SRC` or `HERMES_SRC` in place, so use a separate source copy when the pinned submodule must remain untouched.
 
@@ -99,17 +99,17 @@ This path depends on platform JavaScriptCore symbols. It does not turn JSC into 
 
 `devtools/jsc-inspector-bridge` exposes a JSC target as a CDP endpoint for hosts that need the same client tooling as the other backends. The bridge runs as a separate host process, attaches to the WebKit Inspector Relay, and serves `/json` discovery plus a CDP WebSocket on loopback. The target keeps its Safari Web Inspector support and needs no extra code or build flags.
 
-The bridge covers `Runtime` and `Debugger`: evaluation, property inspection, source breakpoints, paused-frame evaluation, stepping, resume, and script sources. It adds the CDP fields and state the relay omits, including `debuggerId`, call-frame URLs, CDP scope types, `exceptionDetails` for thrown evaluation results, a `debugger`-statement switch, and one synthetic execution context. Its [README](../devtools/jsc-inspector-bridge/README.md) lists the exact command and parameter mapping.
+The bridge covers `Runtime` and `Debugger` operations including evaluation, property inspection, source breakpoints, paused-frame evaluation, stepping, resume and script sources. It adds the CDP fields and state the relay omits, including `debuggerId`, call-frame URLs, CDP scope types, `exceptionDetails` for thrown evaluation results, a `debugger`-statement switch, and one synthetic execution context. Its [README](../devtools/jsc-inspector-bridge/README.md) lists the exact command and parameter mapping.
 
-Supported path: iOS Simulator, using the relay socket reported by `RWI_LISTEN_SOCKET`. macOS is not supported by this transport: the macOS relay has no socket, and both Web Inspector mach services interrupt third-party XPC clients that lack Apple's private Web Inspector entitlements. An iOS device is supported through a forwarder that carries the relay's lockdown service to a loopback TCP port; the [bridge README](../devtools/jsc-inspector-bridge/README.md) describes that flow and its foreground and unlock requirement.
+On the iOS Simulator, use the relay socket reported by `RWI_LISTEN_SOCKET`. The macOS relay has no socket, and its Web Inspector Mach services require Apple entitlements for XPC access. An iOS device is supported through a forwarder that carries the relay's lockdown service to a loopback TCP port; the [bridge README](../devtools/jsc-inspector-bridge/README.md) describes that flow and its foreground and unlock requirement.
 
-Known target gaps on the Simulator: a step out of a JavaScript callback that a native frame called resumes instead of pausing in the caller, console API calls stay with the host console client and never reach the relay, block bindings appear in a separate scope, and breakpoints are statement granular, so two breakpoints that resolve to the same statement cannot coexist. The CDP debugger flow of `tests/inspector/e2e.cjs` passes against the bridge except the steps that assert those behaviors. Exception pauses work, including a pause inside `Runtime.evaluate` and frame evaluation while the application exception is in flight.
+On the iOS Simulator, stepping out of a JavaScript callback called by native code resumes execution. Console calls stay with the host console client. Block bindings appear in a separate scope. Only one breakpoint can resolve to a given statement. Exception pauses work, including a pause inside `Runtime.evaluate` and frame evaluation while the application exception is in flight.
 
 ### iOS 26.5 system JavaScriptCore teardown limitation
 
-The iOS 26.5 Simulator runtime (23F77) has a known system JavaScriptCore limitation: after an Inspector frontend connects and detaches, normal context or VM teardown can terminate with `SIGTRAP` in `Inspector::JSGlobalObjectInspectorController`. The failure does not require Runtime or Debugger commands.
+On the iOS 26.5 Simulator runtime (23F77), system JavaScriptCore can terminate with `SIGTRAP` in `Inspector::JSGlobalObjectInspectorController` during context or VM teardown after an Inspector frontend connects and detaches. The failure does not require Runtime or Debugger commands.
 
-This runtime does not satisfy the normal-teardown requirement for Inspector compatibility. JS Bay uses the system JavaScriptCore framework and provides no workaround for this limitation. Physical iOS 26.5 compatibility is unverified.
+JS Bay uses the system JavaScriptCore framework and has no workaround for this teardown failure. Physical iOS 26.5 compatibility is unverified.
 
 ## Lifetime
 
@@ -117,7 +117,7 @@ Inspector retains non-primitive values exposed as CDP `objectId`s so DevTools ca
 
 ## Protocol maintenance
 
-The support manifest pins the upstream protocol commit and input hashes. Generate discovery JSON from those inputs:
+The support manifest pins the upstream protocol commit and input hashes. Generate discovery JSON from those inputs with the following commands.
 
 ```sh
 node scripts/generate-cdp-protocol.mjs --source-root PROTOCOL_JSON_DIRECTORY

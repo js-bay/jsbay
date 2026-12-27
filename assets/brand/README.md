@@ -1,7 +1,6 @@
-# JSBay brand assets
+# JS Bay brand assets
 
-Concept A — nested / offset power modules (abstract engine bay).
-Geometry: modules 40×40 rx=10; path glyphs; S–B ink gap preserved.
+The mark uses two offset, nested modules to suggest an engine bay. Each module measures 40 × 40 with a corner radius of 10. The wordmark uses outlined glyphs and preserves the space between the S and B.
 
 ## SVG
 
@@ -19,4 +18,4 @@ Geometry: modules 40×40 rx=10; path glyphs; S–B ink gap preserved.
 | `jsbay-avatar-1024.png` | Square org / profile avatar (1024×1024, dark field) |
 | `jsbay-avatar-512.png` | Same mark at 512×512 |
 
-Wordmark casing: **JSBay**. Icon / favicon assets deferred.
+The wordmark reads **JSBay**. Use **JS Bay** in prose.

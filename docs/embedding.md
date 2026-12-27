@@ -1,5 +1,15 @@
 # Embedding
 
+## Installation and linking
+
+For C, download a [release archive](https://github.com/js-bay/jsbay/releases) matching your target and backend, or build a static library with `zig build -Dlibrary-only=true -Dbackend=quickjs_ng`. Use the headers from the same build. For a Linux QuickJS-NG archive, run this from its extracted root. For a source build, use `zig-out/lib/libjsbay.a` in place of `lib/libjsbay.a`.
+
+```sh
+cc -std=c11 -Iinclude app.c lib/libjsbay.a -lm -pthread -o app
+```
+
+On macOS, add `-framework Foundation -framework JavaScriptCore -lobjc -fsanitize=undefined` as in the [desktop consumer check](../tests/ci/release-desktop-consumer.sh). For Zig, see [package installation and linking](release.md#zig-package). For SDKs, see the [platform guides](../README.md#sdks-and-integration). Existing C consumers should follow the [0.2.0 migration guide](migration-0-2.md).
+
 ## Backend selection
 
 Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dbackend=jsvm` (OpenHarmony targets), or `-Dbackend=v8` (local V8 prefix). All backends support engine lifecycle, ordinary evaluation, values, host objects, timers, references, finalizers, explicit GC, and the common C ABI.
@@ -8,7 +18,7 @@ Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dback
 
 | Capability | JSC | QuickJS | QuickJS-NG | JSVM | V8 |
 | --- | --- | --- | --- | --- | --- |
-| Configurable JavaScript stack and heap limit | No public heap or stack limit | Yes | Yes | No runtime setter | Create-time `max_heap_size` only |
+| Configurable JavaScript stack and heap limit | No public heap or stack limit | Yes | Yes | Create-time old generation only | Create-time `max_heap_size` only |
 | Heap usage snapshot | No supported engine snapshot | Yes | Yes | Yes | Yes |
 | Interrupt and execution deadline | Platform-dependent integration | Yes | Yes | No mid-script interrupt | Yes |
 | ES modules with `ModuleLoader` | Private bridge on supported Apple platforms | Resolve and load callbacks | Resolve and load callbacks | No | Resolve and load callbacks |
@@ -17,7 +27,7 @@ Build with `-Dbackend=quickjs_ng`, `-Dbackend=quickjs`, `-Dbackend=jsc`, `-Dback
 | CDP Runtime and Performance | Partial | Partial | Partial | Runtime + Performance | Native Runtime + Profiler; shared Performance |
 | Safari Web Inspector | JSC only | No | No | No | No |
 
-`setMemoryLimit(engine, 0)` means unlimited through the common API. QuickJS needs an adapter because its native zero means a zero-byte limit; QuickJS-NG already treats zero as unlimited. JSVM returns `false` from `setMemoryLimit`; V8 returns `false` from `setMemoryLimit` and accepts create-time `EngineConfig.max_heap_size` (`jsbay_engine_create`). Engine limits are not process-memory limits. [Runtime limits](runtime-limits.md) explains the admission and isolation boundaries; [Inspector](inspector.md) describes its optional build switches and protocol limits.
+For QuickJS and QuickJS-NG, `setMemoryLimit(engine, 0)` removes the runtime heap cap. V8 and JSVM accept `max_heap_size` at creation. JSVM maps a positive value to `JSVM_CreateVMOptions.maxOldGenerationSize`, which limits the old generation only. Zero keeps the backend default. See [runtime limits](runtime-limits.md) for memory and admission rules and [Inspector](inspector.md) for debugging support.
 
 ## JavaScriptCore polling on macOS arm64
 
@@ -29,7 +39,7 @@ Before JS Bay creates its first JavaScriptCore context group, `jsbay_library_cap
 
 ## Zig
 
-Import `jsbay`, choose a backend with `-Dbackend=quickjs_ng`, `quickjs`, `jsc`, `jsvm` (with `-Dtarget=…-ohos` and `-Dohos-sysroot=…`), or `v8` (with `-Dv8-install=…`), then use the typed `jsbay.c_api` namespace. The library allocates an opaque `jsbay_engine_t` handle for each engine; pass that handle to every later call.
+Import `jsbay` and use its typed `jsbay.c_api` namespace. The library allocates an opaque engine handle for subsequent calls.
 
 ```zig
 const js = @import("jsbay");
@@ -39,15 +49,7 @@ if (js.c_api.jsbay_engine_create(null, &engine) != 0) return error.EngineCreateF
 defer _ = js.c_api.jsbay_engine_destroy(engine);
 ```
 
-The public Zig API mirrors the typed C ABI. Owner-thread observability includes `jsbay_engine_get_memory_usage`, `jsbay_engine_run_gc`, and `jsbay_engine_set_event_handler` (see [host-isolation.md](host-isolation.md)). Use `js.c_api.jsbay_engine_evaluate` for top-level evaluation, `js.c_api.jsbay_engine_with_turn` or `js.c_api.jsbay_engine_with_local_scope` for scoped local operations (`jsbay_local_*`), `js.c_api.jsbay_key_create` / `js.c_api.jsbay_key_release` for pre-interned property keys, and `js.c_api.jsbay_value_release` to release every persistent `jsbay_value_t`. The header and [api-contract.md](api-contract.md) define output ownership and exceptions.
-
-## Thread and lifetime rules
-
-Create, evaluate, run the loop, access values, and release values on the owner thread. Prefer destroying there too; `jsbay_engine_destroy` also supports a joining control-thread call as described in the [API contract](api-contract.md#instances-and-threads). Do not send value handles to another thread. Cross-thread controls and queued submissions are listed in the contract. For native Promise completion, send only the request ID and copied result data through `jsbay_async_complete`; the synchronous-native extension has its separate completion API.
-
-`destroy` closes the instance to new public work. If it is called from JavaScript or a native callback, cleanup may wait until the callback unwinds. A destroyed value or engine handle is never valid again; a stale handle is rejected rather than reaching a later engine.
-
-The advanced `reference` helpers are available to Zig consumers that need retained backend values. Release or deinitialize those references on the owner thread.
+For thread rules, ownership, callbacks, and errors, see the [API contract](api-contract.md). Zig consumers using the advanced `reference` helpers must release or deinitialize their references on the owner thread.
 
 ## Event-loop progress
 
@@ -67,21 +69,17 @@ Do not run a second scheduler for the same instance.
 
 ## C and SDKs
 
-The stable C declarations are in `include/jsbay.h`, with optional native-call extensions in `include/jsbay_async.h` and `include/jsbay_sync.h`. Android, Apple, .NET, Harmony, and [Node.js](../sdk/node/README.md) wrap that ABI; their READMEs provide installation and linker settings. Handle-based bindings require explicit release of persistent owned `Value` handles and `PropertyKey` handles. The Node.js SDK copies supported values into the receiving runtime instead of exposing `jsbay_value_t` handles.
+Include `jsbay.h` for the core API. The optional headers `jsbay_async.h`, `jsbay_sync.h`, and `jsbay_bytecode.h` cover native Promises, synchronous native calls, and trusted bytecode. In Node.js, create an engine with `Engine.create()` and close it in `finally`.
 
-Use `jsbay_engine_with_turn` when running a batch of `jsbay_local_*` calls on an instance: it shares one VM entry, execution budget, and outermost microtask checkpoint, amortizing JavaScriptCore locking across the batch. Use `jsbay_engine_with_local_scope` when performing 1-2 standalone local calls on JavaScriptCore without needing an outer VM trampoline (microtasks drain per local call unless already inside an active turn). Use `jsbay_scope_mark` and `jsbay_scope_rewind` inside loops to reclaim temporary heap-backed locals, `jsbay_scope_escape` to promote a local to a parent scope, and `jsbay_local_retain` / `jsbay_local_import` to bridge between `jsbay_local_t` and persistent `jsbay_value_t` handles.
+Use `jsbay_engine_with_turn` to batch local operations under one execution budget and microtask checkpoint. For isolated local operations, `jsbay_engine_with_local_scope` opens a scope without an outer VM entry. See [value ownership](api-contract.md#value-ownership) for local handles, persistent values, keys, and borrowing.
 
-Create an engine on its owner thread, use it there, release every owned `jsbay_value_t` and `jsbay_key_t`, then destroy it there. Garbage-collector finalizers must schedule owner-thread cleanup rather than directly calling destroy or value-release APIs. In Node.js, use `Engine.create()` and close the engine in `finally`; the SDK attaches the engine loop to Node.js and handles fallback disposal during garbage collection or environment shutdown.
-
-All C text input is length-delimited UTF-8. `data == NULL && len == 0` is an empty string; a null pointer with a nonzero length is invalid. Extract strings, JSON, and buffer bytes into caller storage with `jsbay_local_to_utf8_into`, `jsbay_local_to_json_into`, and `jsbay_local_copy_buffer_into` without heap allocation; `jsbay_local_copy_buffer_into` keeps source `ArrayBuffer` instances transferable on JavaScriptCore. Use `jsbay_local_with_buffer_bytes` for zero-copy read borrowing only when the callback will not re-enter the engine, allocate JS objects, run GC, rewind scope, or destroy the instance, keeping in mind that borrowing permanently pins the underlying `ArrayBuffer` on JavaScriptCore (making later `ArrayBuffer.prototype.transfer` calls copy rather than detach). Library-allocated `jsbay_utf16_buffer_t` or `jsbay_bytes_t` outputs must be freed once via `jsbay_free_utf16` or `jsbay_free_bytes`. Check every `jsbay_status_t`; a JavaScript exception is an owned value, not necessarily a string.
+`jsbay_local_to_utf8_into`, `jsbay_local_to_json_into`, and `jsbay_local_copy_buffer_into` write into caller storage. This avoids allocating a return buffer. Type conversion and VM transcoding may still allocate. On JavaScriptCore, copying buffer bytes preserves transferability. Borrowing the backing pointer with `jsbay_local_with_buffer_bytes` pins the buffer.
 
 ## Modules and native functions
 
-The stable C ABI has no general module-loader registration. Use its normal evaluation entry point and configure any application-specific loading outside the runtime. Local callbacks bound with `jsbay_engine_bind_local` receive scoped `jsbay_local_t` arguments valid for that callback frame; copy ordinary data before starting asynchronous work, or promote a local handle with `jsbay_local_retain` (or `jsbay_value_retain` on an existing persistent handle) when it must outlive the callback.
+The stable C ABI has no general module-loader registration. Configure application-specific loading outside the runtime. For `jsbay_engine_bind_local` callbacks, copy inputs before starting asynchronous work. See the [callback lifetime rules](api-contract.md#value-ownership) for retaining values on the owner thread.
 
 Choose [native asynchronous calls](native-async.md) when JavaScript should receive a Promise and continue running. Choose [synchronous native calls](native-sync.md) when JavaScript must wait for a native result before returning. The synchronous API blocks its owner without pumping either runtime, so its completion must not depend on that same owner queue. Node.js `bindAsync` uses the Promise interface and accepts host values, Promises, or thenables.
-
-The C and SDK contract, including ownership and status semantics, is in [api-contract.md](api-contract.md).
 
 ## Experimental Escargot / Hermes (spike)
 
