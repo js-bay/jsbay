@@ -108,30 +108,18 @@ fn queueClear(entry: *HandleEntry, allocator: std.mem.Allocator) void {
     entry.queue_head = 0;
 }
 
-fn queueTakeAll(entry: *HandleEntry) std.ArrayList(PendingCall) {
-    if (entry.queue_head == 0) {
-        const pending = entry.queue;
-        entry.queue = .empty;
-        entry.queue_head = 0;
-        return pending;
-    }
-    var pending: std.ArrayList(PendingCall) = .empty;
-    const slice = entry.queue.items[entry.queue_head..];
-    pending.appendSlice(entry.allocator, slice) catch {
-        // Compact onto existing storage, then detach.
-        var write: usize = 0;
-        while (write < slice.len) : (write += 1) {
-            entry.queue.items[write] = entry.queue.items[entry.queue_head + write];
-        }
-        entry.queue.shrinkRetainingCapacity(slice.len);
-        entry.queue_head = 0;
-        pending = entry.queue;
-        entry.queue = .empty;
-        return pending;
-    };
-    entry.queue.clearRetainingCapacity();
+/// Unread calls detached from a handle. `queue.items[head..]` are the live entries; the earlier slots were already dispatched.
+const TakenQueue = struct {
+    queue: std.ArrayList(PendingCall),
+    head: usize,
+};
+
+/// Detach the whole queue buffer and its read cursor without allocating or copying, so teardown works under allocation failure.
+fn queueTakeAll(entry: *HandleEntry) TakenQueue {
+    const taken: TakenQueue = .{ .queue = entry.queue, .head = entry.queue_head };
+    entry.queue = .empty;
     entry.queue_head = 0;
-    return pending;
+    return taken;
 }
 
 // Global handle table — protected by `table_mutex`.
@@ -279,11 +267,11 @@ fn releaseEntry(entry: *HandleEntry) void {
     entry.queue_mutex.unlock();
 
     // Free dropped payloads.
-    for (pending.items) |pc| {
+    for (pending.queue.items[pending.head..]) |pc| {
         entry.allocator.free(pc.payload);
         entry.resources.release(.tsfn_call, pc.payload.len);
     }
-    pending.deinit(entry.allocator);
+    pending.queue.deinit(entry.allocator);
 
     // Free the pinned value on the JS thread (freeValue requires a live ctx).
     if (engine.getContext(entry.instance_id)) |ctx| {
@@ -413,12 +401,7 @@ fn pendingCount(instance_id: i32) usize {
 
 /// Wake the instance's event loop so it drains.
 fn signalInstance(instance_id: i32) void {
-    instance_map.withInstance(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) void {
-            inst.loop.wake();
-        }
-    }{});
-    @import("js_event_loop").host_wake.notify(instance_id);
+    @import("dispatch.zig").wakeInstance(instance_id);
 }
 
 // ---------------------------------------------------------------------------

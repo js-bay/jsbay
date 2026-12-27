@@ -61,7 +61,7 @@ pub const EngineInstance = struct {
     }
 
     pub fn handle(self: *const EngineInstance) u64 {
-        return @import("../abi/engine_handle.zig").encode(self.instance_id, self.generation);
+        return @import("../abi/engine_handle_codec.zig").encode(self.instance_id, self.generation);
     }
 
     pub fn monoCtx(self: *const EngineInstance) ?ActiveEngine.Context {
@@ -96,6 +96,8 @@ pub const EngineInstance = struct {
     native_task_queue: @import("dispatch.zig").NativeTaskQueue = .{},
     /// Blocks new work before destruction can detach engine-thread state.
     teardown_pending: bool = false,
+    /// True while the C API creation path still owns initialization. Public enumeration skips the instance until `markPublished` runs.
+    publication_pending: bool = false,
     destroy_called: bool = false,
     control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
     value_shard: ?*anyopaque = null,
@@ -144,12 +146,37 @@ pub fn insert(instance: *EngineInstance) InsertError!void {
     }{});
 }
 
+/// Per-thread request that the next `insertWith` on this thread registers the instance as unpublished, so the flag is set under the same registry lock that makes the instance visible.
+threadlocal var unpublished_create_requested: bool = false;
+
+/// Ask that the next instance inserted on this thread stays hidden from public enumeration until `markPublished`. Callers must pair this with `endUnpublishedCreate`.
+pub fn beginUnpublishedCreate() void {
+    unpublished_create_requested = true;
+}
+
+/// Drop an unused request, for example when creation failed before insertion.
+pub fn endUnpublishedCreate() void {
+    unpublished_create_requested = false;
+}
+
+/// Make an instance created under `beginUnpublishedCreate` visible to public enumeration. Returns false if the registered lifetime no longer matches.
+pub fn markPublished(instance_id: i32, generation: u64) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    if (inst.generation != generation or inst.teardown_pending) return false;
+    inst.publication_pending = false;
+    return true;
+}
+
 /// Publish an instance and finish its non-reentrant initialization while readers and teardown are excluded by the registry mutex. The callback must not look up instances or run JS callbacks.
 pub const InsertError = error{ InstanceAlreadyExists, GenerationExhausted, OutOfMemory, InsertRejected };
 
 pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) InsertError!void {
     mutex.lock();
     defer mutex.unlock();
+    instance.publication_pending = unpublished_create_requested;
+    unpublished_create_requested = false;
     if (instances.contains(instance.instance_id)) return error.InstanceAlreadyExists;
     if (next_generation == 0) next_generation = 1;
     if (next_generation > std.math.maxInt(u32)) return error.GenerationExhausted;
@@ -462,7 +489,7 @@ pub fn listIds(out_ids: ?[*]i32, cap: usize) usize {
     var written: usize = 0;
     var it = instances.iterator();
     while (it.next()) |entry| {
-        if (entry.value_ptr.*.teardown_pending) continue;
+        if (entry.value_ptr.*.teardown_pending or entry.value_ptr.*.publication_pending) continue;
         total += 1;
         if (out_ids) |buf| {
             if (written < cap) {
@@ -481,7 +508,7 @@ pub fn listHandles(out_handles: ?[*]u64, cap: usize) usize {
     var written: usize = 0;
     var it = instances.iterator();
     while (it.next()) |entry| {
-        if (entry.value_ptr.*.teardown_pending) continue;
+        if (entry.value_ptr.*.teardown_pending or entry.value_ptr.*.publication_pending) continue;
         total += 1;
         if (out_handles) |buf| {
             if (written < cap) {

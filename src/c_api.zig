@@ -181,6 +181,8 @@ pub export fn jsbay_engine_create(
     config.max_heap_size = max_heap_size;
     config.execution_policy = exec_policy;
 
+    instance_registry.beginUnpublishedCreate();
+    defer instance_registry.endUnpublishedCreate();
     const created_gen = engine.createWithError(id, config) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.ResourceInitFailed, error.ExecutionCpuInitFailed => API_OUT_OF_MEMORY,
@@ -188,11 +190,6 @@ pub export fn jsbay_engine_create(
             error.ContextInitFailed => API_INVALID_ARGUMENT,
         };
     };
-    if (!runtime_control.init(id)) {
-        const oom = runtime_control.lastInitOom();
-        engine.destroyGeneration(id, created_gen);
-        return if (oom) API_OUT_OF_MEMORY else API_INVALID_ARGUMENT;
-    }
     ensureValueRegistry();
     api_value.noteCreatedForGenerationTyped(id, created_gen) catch |err| {
         engine.destroyGeneration(id, created_gen);
@@ -201,6 +198,10 @@ pub export fn jsbay_engine_create(
             error.Failed => API_INVALID_ARGUMENT,
         };
     };
+    if (!instance_registry.markPublished(id, created_gen)) {
+        engine.destroyGeneration(id, created_gen);
+        return API_INVALID_ARGUMENT;
+    }
     const handle = engine_handle.encode(id, created_gen);
     out_engine.* = handle;
     if (log_handler) |lh| lh(handle, .info, "jsbay create ok", log_user_data);

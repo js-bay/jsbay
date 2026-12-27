@@ -333,14 +333,26 @@ fn runPostCheckedHookForTesting() void {
     if (hook) |callback| callback(ctx);
 }
 
-/// Wake the instance's event loop so a blocked owner thread drains the task.
-fn wakeInstance(instance_id: i32) void {
-    instance_map.withInstance(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) void {
-            if (!inst.task_admission_closed) inst.loop.wake();
-        }
-    }{});
+/// Wake the instance's event loop so a blocked owner thread drains the task, then notify the foreign host. Neither step runs under a registry or queue lock because both can re-enter host code.
+pub fn wakeInstance(instance_id: i32) void {
+    wakeLoopPinned(instance_id);
     @import("js_event_loop").host_wake.notify(instance_id);
+}
+
+/// Pin the Driver with a control-plane count while admission is open, then wake it after the registry lock is released. Teardown closes admission under the registry lock and waits for these counts before detaching and destroying the Driver.
+fn wakeLoopPinned(instance_id: i32) void {
+    const Pin = struct {
+        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?*instance_map.EngineInstance {
+            if (inst.task_admission_closed) return null;
+            inst.dispatch_mutex.lock();
+            inst.active_control_ops += 1;
+            inst.dispatch_mutex.unlock();
+            return inst;
+        }
+    };
+    const inst = instance_map.withInstanceReturn(instance_id, Pin{}) orelse return;
+    defer instance_map.endControlPlane(inst);
+    inst.loop.wake();
 }
 
 /// Enqueue a native closure to run on the owning JS thread. Safe to call from any thread. The Driver drains tasks in FIFO order.
@@ -420,7 +432,6 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
             inst.native_task_queue.push(inst.allocator, admitted_task) catch return false;
             self.reservation.resources = null;
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
-            inst.loop.wake();
             return true;
         }
     };
@@ -470,7 +481,6 @@ fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: Na
                 return .rejected;
             };
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
-            inst.loop.wake();
             return .ok;
         }
     };

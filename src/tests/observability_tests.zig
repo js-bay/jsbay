@@ -220,3 +220,31 @@ test "observability: teardown-pending omitted from list and snapshot" {
     _ = c_api.jsbay_engine_destroy(id);
     try testing.expect(c_api.jsbay_engine_snapshot(id, &snap) != 0);
 }
+
+test "observability: unpublished create stays out of list until marked published" {
+    const engine = @import("../engine.zig");
+    const id = helpers.nextInstanceId();
+    var baseline: usize = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(null, 0, &baseline));
+
+    instance_map.beginUnpublishedCreate();
+    defer instance_map.endUnpublishedCreate();
+    const generation = try engine.createWithError(id, .{});
+    defer engine.destroyGeneration(id, generation);
+
+    var hidden: usize = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(null, 0, &hidden));
+    try testing.expectEqual(baseline, hidden);
+    try testing.expect(!instance_map.markPublished(id, generation +% 1));
+
+    try testing.expect(instance_map.markPublished(id, generation));
+    var visible: usize = 0;
+    var handles: [64]u64 = undefined;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(&handles, handles.len, &visible));
+    try testing.expectEqual(baseline + 1, visible);
+    var found = false;
+    for (handles[0..@min(visible, handles.len)]) |listed| {
+        if (listed == c_api.engine_handle.encode(id, generation)) found = true;
+    }
+    try testing.expect(found);
+}

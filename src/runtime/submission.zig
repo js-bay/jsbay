@@ -16,7 +16,7 @@ pub const Status = enum(c_int) {
     cancelled = 2,
 };
 
-const engine_handle = @import("../abi/engine_handle.zig");
+const engine_handle = @import("../abi/engine_handle_codec.zig");
 pub const Callback = *const fn (u64, Status, ?[*]const u8, usize, ?*anyopaque) callconv(.c) void;
 
 pub const Submission = struct {

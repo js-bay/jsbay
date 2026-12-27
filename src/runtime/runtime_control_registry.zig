@@ -141,7 +141,7 @@ pub fn lastInitOom() bool {
     return last_init_oom;
 }
 
-/// Arm interrupt + time-limit support for the given instance. Must be called after `engine.create` and before any other runtime_control operation on this instance. Idempotent for the same instance generation and backend.
+/// Arm interrupt + time-limit support for the given instance. `engine.create` already installs this state while publishing the instance, so calling it afterwards is an idempotent re-check for the same instance generation and backend; it must still precede any other runtime_control operation on an instance that was not created through `engine.create`.
 ///
 /// Returns false if the instance does not exist.
 pub fn init(instance_id: i32) bool {

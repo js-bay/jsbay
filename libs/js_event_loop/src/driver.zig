@@ -20,6 +20,9 @@ pub const Driver = struct {
     scheduled_delay: ?u64 = null,
     /// Host.schedule / race soft-cancel pairs in flight. detach waits so Host may free context only after cancel returns.
     host_ops_in_flight: usize = 0,
+    /// Subset of `host_ops_in_flight` that is a soft `Host.cancel`. While non-zero, `scheduleAttachedUnlocked` does not call `Host.schedule`; it records `reschedule_after_cancel` and the last cancel to finish re-issues the schedule, so a stale cancel can never tear down a newer schedule.
+    host_cancels_in_flight: usize = 0,
+    reschedule_after_cancel: bool = false,
     host_ops_cv: zev.Condition = .init,
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_error: ?Error = null,
@@ -246,11 +249,15 @@ pub const Driver = struct {
         self.state_mutex.lock();
         self.suspended = true;
         const attached = self.attached;
-        const was_scheduled = self.scheduled;
+        const cancel_host: ?Host = if (self.scheduled) if (attached) |entry| entry.host else null else null;
         self.scheduled = false;
         self.scheduled_delay = null;
+        if (cancel_host != null) self.beginHostCancel();
         self.state_mutex.unlock();
-        if (was_scheduled) if (attached) |entry| entry.host.cancel(entry.host.context);
+        if (cancel_host) |host| {
+            host.cancel(host.context);
+            self.endHostOp(true);
+        }
         // Wake blocking `run`/`runFor` waiters so they observe the suspended gate instead of sleeping on a timer deadline.
         self.loop.wake();
     }
@@ -324,6 +331,7 @@ pub const Driver = struct {
         self.last_error = null;
         self.failed.store(false, .release);
         self.stop_requested = false;
+        self.reschedule_after_cancel = false;
         self.mode = .attached;
         self.attached = .{ .host = host, .drive = drive, .context = context };
         self.state_mutex.unlock();
@@ -337,11 +345,15 @@ pub const Driver = struct {
                 self.scheduled = false;
                 self.scheduled_delay = null;
                 self.mode = .idle;
+                self.beginHostCancel();
             }
             self.state_mutex.unlock();
             // Only cancel if we still owned the slot. If detach raced, it already drained host_ops and cancelled.
             // Hosts that arm before returning false still need a soft cancel; race cancels already ran unlocked.
-            if (still_ours) host.cancel(host.context);
+            if (still_ours) {
+                host.cancel(host.context);
+                self.endHostOp(true);
+            }
             return error.ScheduleFailed;
         }
     }
@@ -368,6 +380,7 @@ pub const Driver = struct {
         self.attached = null;
         self.scheduled = false;
         self.scheduled_delay = null;
+        self.reschedule_after_cancel = false;
         if (self.mode == .attached) {
             self.mode = .idle;
             self.stop_requested = false;
@@ -431,29 +444,44 @@ pub const Driver = struct {
     /// Releases `state_mutex` before Host.schedule and before any race soft-cancel (R2/R3: Host must not run under Driver locks).
     /// Increments `host_ops_in_flight` across schedule + optional race cancel so detach cannot free Host context underneath.
     fn scheduleAttachedUnlocked(self: *Driver, delay_ms: u64) bool {
+        return self.scheduleAttachedImpl(delay_ms, false);
+    }
+    /// `slot_held` means the caller already counted one `host_ops_in_flight` slot (deferred reschedule after a cancel); every exit path consumes it so detach keeps waiting until this call is done with the Host.
+    fn scheduleAttachedImpl(self: *Driver, delay_ms: u64, slot_held: bool) bool {
         self.state_mutex.lock();
         const attached = self.attached orelse {
+            self.dropHeldSlot(slot_held);
             self.state_mutex.unlock();
             return true;
         };
         if (self.last_error != null) {
+            self.dropHeldSlot(slot_held);
             self.state_mutex.unlock();
             return false;
         }
         if (self.suspended or self.stop_requested) {
+            self.dropHeldSlot(slot_held);
+            self.state_mutex.unlock();
+            return true;
+        }
+        if (self.host_cancels_in_flight != 0) {
+            self.reschedule_after_cancel = true;
+            self.dropHeldSlot(slot_held);
             self.state_mutex.unlock();
             return true;
         }
         if (self.scheduled and (self.scheduled_delay orelse 0) == 0) {
+            self.dropHeldSlot(slot_held);
             self.state_mutex.unlock();
             return true;
         }
         if (self.scheduled and delay_ms != 0) {
+            self.dropHeldSlot(slot_held);
             self.state_mutex.unlock();
             return true;
         }
         const host = attached.host;
-        self.host_ops_in_flight += 1;
+        if (!slot_held) self.host_ops_in_flight += 1;
         // A host callback can finish on its owner before schedule returns on the notifying thread. Publish the pending slot first so completion can clear it permanently.
         self.scheduled = true;
         self.scheduled_delay = delay_ms;
@@ -463,13 +491,10 @@ pub const Driver = struct {
         // If detach/suspend raced, ignore a late schedule success and soft-cancel outside the lock.
         if (self.attached == null or self.suspended or self.stop_requested or self.last_error != null) {
             const failed = self.last_error != null;
+            if (ok) self.beginHostCancelHeld();
             self.state_mutex.unlock();
             if (ok) host.cancel(host.context);
-            self.state_mutex.lock();
-            std.debug.assert(self.host_ops_in_flight != 0);
-            self.host_ops_in_flight -= 1;
-            self.host_ops_cv.broadcast();
-            self.state_mutex.unlock();
+            self.endHostOp(ok);
             return !failed;
         }
         if (!ok) {
@@ -483,6 +508,42 @@ pub const Driver = struct {
         self.host_ops_cv.broadcast();
         self.state_mutex.unlock();
         return ok;
+    }
+    /// Registers a soft cancel that the caller is about to issue outside `state_mutex`. Requires `state_mutex` held; this also adds the matching `host_ops_in_flight` slot.
+    fn beginHostCancel(self: *Driver) void {
+        self.host_ops_in_flight += 1;
+        self.host_cancels_in_flight += 1;
+    }
+    /// Registers the cancel half of an already counted schedule op. Requires `state_mutex` held.
+    fn beginHostCancelHeld(self: *Driver) void {
+        self.host_cancels_in_flight += 1;
+    }
+    /// Releases a pre-counted `host_ops_in_flight` slot on an early exit. Requires `state_mutex` held.
+    fn dropHeldSlot(self: *Driver, held: bool) void {
+        if (!held) return;
+        std.debug.assert(self.host_ops_in_flight != 0);
+        self.host_ops_in_flight -= 1;
+        self.host_ops_cv.broadcast();
+    }
+    /// Completes one counted host op (and its cancel when `was_cancel`). The last cancel to finish re-issues a schedule that was deferred while it ran, keeping its `host_ops_in_flight` slot until that schedule is done so detach cannot return underneath it. Requires `state_mutex` NOT held.
+    fn endHostOp(self: *Driver, was_cancel: bool) void {
+        self.state_mutex.lock();
+        std.debug.assert(self.host_ops_in_flight != 0);
+        var reschedule = false;
+        if (was_cancel) {
+            std.debug.assert(self.host_cancels_in_flight != 0);
+            self.host_cancels_in_flight -= 1;
+            if (self.host_cancels_in_flight == 0 and self.reschedule_after_cancel) {
+                self.reschedule_after_cancel = false;
+                reschedule = true;
+            }
+        }
+        if (!reschedule) {
+            self.host_ops_in_flight -= 1;
+            self.host_ops_cv.broadcast();
+        }
+        self.state_mutex.unlock();
+        if (reschedule) _ = self.scheduleAttachedImpl(0, true);
     }
     fn attachedTrampoline(context: ?*anyopaque) callconv(.c) void {
         const self: *Driver = @ptrCast(@alignCast(context.?));

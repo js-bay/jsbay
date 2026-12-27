@@ -44,11 +44,13 @@ var before_teardown_claim_hook_for_testing: ?*const fn (i32, ?u64, ?*anyopaque) 
 var before_teardown_claim_context_for_testing: ?*anyopaque = null;
 
 pub fn setCreateBeforeDebuggerAttachHookForTesting(hook: ?*const fn (i32, ?*anyopaque) void, ctx: ?*anyopaque) void {
+    if (!builtin.is_test) return;
     create_before_debugger_attach_hook_for_testing = hook;
     create_hook_context_for_testing = ctx;
 }
 
 pub fn setCreateAfterInsertHookForTesting(hook: ?*const fn (i32, ?*anyopaque) void, ctx: ?*anyopaque) void {
+    if (!builtin.is_test) return;
     create_after_insert_hook_for_testing = hook;
     create_after_insert_context_for_testing = ctx;
 }
@@ -220,7 +222,9 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
 
         if (!@import("builtin").is_test) instance.timers.clock_now = loop.now();
 
-        if (create_before_debugger_attach_hook_for_testing) |hook| hook(instance_id, create_hook_context_for_testing);
+        if (builtin.is_test) {
+            if (create_before_debugger_attach_hook_for_testing) |hook| hook(instance_id, create_hook_context_for_testing);
+        }
 
         var assigned_generation: u64 = 0;
         var init_oom = false;
@@ -233,7 +237,9 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
                     self.init_oom_out.* = rc.lastInitOom();
                     return false;
                 }
-                if (create_after_insert_hook_for_testing) |hook| hook(registered.instance_id, create_after_insert_context_for_testing);
+                if (builtin.is_test) {
+                    if (create_after_insert_hook_for_testing) |hook| hook(registered.instance_id, create_after_insert_context_for_testing);
+                }
                 self.gen_out.* = registered.generation;
                 return true;
             }
@@ -710,12 +716,7 @@ pub fn loopAlive(instance_id: i32) bool {
 
 /// Wake a thread blocked in this instance's event loop. Safe from any thread.
 pub fn wakeAsync(instance_id: i32) void {
-    instance_map.withInstance(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) void {
-            inst.loop.wake();
-        }
-    }{});
-    @import("js_event_loop").host_wake.notify(instance_id);
+    dispatch.wakeInstance(instance_id);
 }
 
 /// Force a synchronous garbage collection cycle. Exposed primarily for tests that need deterministic collection of weakly-referenced objects.
@@ -759,11 +760,10 @@ pub fn dispatchTask(instance_id: i32, script: [*:0]const u8) bool {
                 inst.resources.release(.script_task, self.script.len);
                 return false;
             };
-            inst.loop.wake();
             return true;
         }
     }{ .script = std.mem.span(script) }) orelse false;
-    if (dispatched) @import("js_event_loop").host_wake.notify(instance_id);
+    if (dispatched) dispatch.wakeInstance(instance_id);
     return dispatched;
 }
 

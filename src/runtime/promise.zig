@@ -33,6 +33,7 @@ const engine = @import("../engine.zig");
 const engine_thread = @import("owner_admission.zig");
 const instance_map = @import("instance_map.zig");
 const reference = @import("../value/reference.zig");
+const engine_handle_codec = @import("../abi/engine_handle_codec.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -323,7 +324,7 @@ fn escargotObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.
     var event = types.ErrorEvent{
         .struct_size = @sizeOf(types.ErrorEvent),
         .kind = @fromBackingInt(@intCast(kind)),
-        .engine = @import("../abi/engine_handle.zig").handleForInstance(instance_id),
+        .engine = if (instance_map.generationOf(instance_id)) |gen| engine_handle_codec.encode(instance_id, gen) else 0,
         .promise = promise_handle,
         .value = value_handle,
     };
@@ -730,7 +731,7 @@ fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.Ac
     var event = types.ErrorEvent{
         .struct_size = @sizeOf(types.ErrorEvent),
         .kind = @fromBackingInt(@intCast(kind)),
-        .engine = @import("../abi/engine_handle.zig").handleForInstance(instance_id),
+        .engine = if (instance_map.generationOf(instance_id)) |gen| engine_handle_codec.encode(instance_id, gen) else 0,
         .promise = promise_handle,
         .value = value_handle,
     };

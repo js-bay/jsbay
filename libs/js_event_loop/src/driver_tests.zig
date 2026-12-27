@@ -900,6 +900,148 @@ test "detach waits for in-flight Host.schedule before cancel" {
     try std.testing.expect(!fixture.context_alive.load(.seq_cst));
 }
 
+/// Host whose first `cancel` after `block_next_cancel` is armed parks until released, so tests can hold a suspend-side cancel in flight.
+const BlockingCancelHost = struct {
+    driver: *js_event_loop.Driver,
+    block_next_cancel: std.atomic.Value(bool) = .init(false),
+    entered_cancel: std.atomic.Value(bool) = .init(false),
+    allow_cancel_return: std.atomic.Value(bool) = .init(false),
+    cancel_active: std.atomic.Value(bool) = .init(false),
+    cancel_finished: std.atomic.Value(bool) = .init(false),
+    context_alive: std.atomic.Value(bool) = .init(true),
+    schedule_during_cancel: std.atomic.Value(bool) = .init(false),
+    schedules: std.atomic.Value(usize) = .init(0),
+    pending: std.atomic.Value(bool) = .init(false),
+    task: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    task_context: ?*anyopaque = null,
+
+    fn schedule(context: ?*anyopaque, _: u64, task: *const fn (?*anyopaque) callconv(.c) void, task_context: ?*anyopaque) callconv(.c) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (!self.context_alive.load(.seq_cst)) @panic("Host.schedule after context freed");
+        if (self.cancel_active.load(.seq_cst)) self.schedule_during_cancel.store(true, .seq_cst);
+        _ = self.schedules.fetchAdd(1, .seq_cst);
+        self.task = task;
+        self.task_context = task_context;
+        self.pending.store(true, .seq_cst);
+        return true;
+    }
+    fn cancel(context: ?*anyopaque) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (!self.context_alive.load(.seq_cst)) @panic("Host.cancel after context freed");
+        if (self.block_next_cancel.swap(false, .seq_cst)) {
+            self.cancel_active.store(true, .seq_cst);
+            self.entered_cancel.store(true, .seq_cst);
+            while (!self.allow_cancel_return.load(.seq_cst)) std.Thread.yield() catch {};
+            if (!self.context_alive.load(.seq_cst)) @panic("Host.cancel resumed after context freed");
+            self.pending.store(false, .seq_cst);
+            self.cancel_active.store(false, .seq_cst);
+            self.cancel_finished.store(true, .seq_cst);
+            return;
+        }
+        self.pending.store(false, .seq_cst);
+    }
+    fn runTask(_: ?*anyopaque, _: js_event_loop.Scheduler.TaskSource, _: u64) bool {
+        return false;
+    }
+    fn checkpoint(_: ?*anyopaque) void {}
+    fn nextDeadline(_: ?*anyopaque) ?u64 {
+        return null;
+    }
+    fn drive(context: ?*anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        self.driver.runAttached(.{
+            .context = self,
+            .run_one_task = runTask,
+            .checkpoint = checkpoint,
+            .next_task_deadline = nextDeadline,
+        });
+    }
+    fn host(self: *@This()) js_event_loop.Driver.Host {
+        return .{ .context = self, .schedule = schedule, .cancel = cancel };
+    }
+    /// Attaches, drains the initial callback, then wakes so a Host schedule is pending.
+    fn attachPending(self: *@This()) !void {
+        try self.driver.attach(self.host(), drive, self);
+        const task = self.task.?;
+        const ctx = self.task_context;
+        self.task = null;
+        self.pending.store(false, .seq_cst);
+        task(ctx);
+        self.driver.wake();
+        try std.testing.expect(self.pending.load(.seq_cst));
+    }
+    fn waitEnteredCancel(self: *@This()) void {
+        while (!self.entered_cancel.load(.seq_cst)) std.Thread.yield() catch {};
+    }
+};
+
+test "detach waits for an in-flight suspend soft-cancel before Host may free context" {
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var host = BlockingCancelHost{ .driver = driver };
+    try host.attachPending();
+    host.block_next_cancel.store(true, .seq_cst);
+
+    const Suspender = struct {
+        fn run(h: *BlockingCancelHost) void {
+            h.driver.suspendScheduling();
+        }
+    };
+    const Detacher = struct {
+        detach_returned: std.atomic.Value(bool) = .init(false),
+        cancel_finished_at_return: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), h: *BlockingCancelHost) void {
+            h.driver.detach();
+            self.cancel_finished_at_return.store(h.cancel_finished.load(.seq_cst), .seq_cst);
+            // The Host frees its context as soon as detach returns.
+            h.context_alive.store(false, .seq_cst);
+            self.detach_returned.store(true, .seq_cst);
+        }
+    };
+    var detacher = Detacher{};
+    const t_suspend = try std.Thread.spawn(.{}, Suspender.run, .{&host});
+    host.waitEnteredCancel();
+    const t_detach = try std.Thread.spawn(.{}, Detacher.run, .{ &detacher, &host });
+    // detach clears the attachment before it waits; once visible it is either parked on the in-flight cancel or already returned.
+    while (driver.isAttached()) std.Thread.yield() catch {};
+    var spins: usize = 0;
+    while (spins < 20000) : (spins += 1) std.Thread.yield() catch {};
+    try std.testing.expect(!detacher.detach_returned.load(.seq_cst));
+    host.allow_cancel_return.store(true, .seq_cst);
+    t_suspend.join();
+    t_detach.join();
+    try std.testing.expect(detacher.cancel_finished_at_return.load(.seq_cst));
+    try std.testing.expect(driver.isSuspended());
+}
+
+test "suspend soft-cancel does not tear down a schedule issued by a concurrent resume" {
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var host = BlockingCancelHost{ .driver = driver };
+    try host.attachPending();
+    host.block_next_cancel.store(true, .seq_cst);
+    const schedules_before = host.schedules.load(.seq_cst);
+
+    const Suspender = struct {
+        fn run(h: *BlockingCancelHost) void {
+            h.driver.suspendScheduling();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Suspender.run, .{&host});
+    host.waitEnteredCancel();
+    // Resume while the suspend-side cancel is still inside the Host: the reschedule must wait until that cancel returns.
+    driver.resumeScheduling();
+    try std.testing.expect(!driver.isSuspended());
+    try std.testing.expectEqual(schedules_before, host.schedules.load(.seq_cst));
+    host.allow_cancel_return.store(true, .seq_cst);
+    thread.join();
+
+    try std.testing.expect(!host.schedule_during_cancel.load(.seq_cst));
+    try std.testing.expectEqual(schedules_before + 1, host.schedules.load(.seq_cst));
+    try std.testing.expect(host.pending.load(.seq_cst));
+    driver.detach();
+}
+
 const CountingProbe = struct {
     turns: usize = 0,
     fn prepare(context: ?*anyopaque, _: u64) bool {

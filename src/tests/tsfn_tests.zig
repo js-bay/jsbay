@@ -542,3 +542,37 @@ test "TSFN: a callback microtask can release itself with more queued calls" {
         }
     }.run);
 }
+
+// ---------------------------------------------------------------------------
+// Releasing a handle with a partially consumed queue performs no allocation.
+// ---------------------------------------------------------------------------
+
+test "TSFN: release with partially consumed queue allocates nothing" {
+    var counting = std.testing.FailingAllocator.init(std.heap.c_allocator, .{ .fail_index = std.math.maxInt(usize) });
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = counting.allocator() }));
+    defer engine.destroy(id);
+
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    const cb = try installAccumulator(id, "__tsfn_oom_cb__", "__tsfn_oom_log__");
+    defer ActiveEngine.freeValue(ctx, cb);
+
+    const h = tsfn.acquire(id, cb) orelse return error.AcquireFailed;
+    try testing.expect(tsfn.call(h, "one"));
+    try testing.expect(tsfn.call(h, "two"));
+    try testing.expect(tsfn.call(h, "three"));
+    try testing.expect(tsfn.runOne(id));
+    try testing.expectEqual(@as(i64, 1), try accumulatorLen(id, "__tsfn_oom_log__"));
+
+    const allocations_before = counting.alloc_index;
+    tsfn.release(h);
+    try testing.expectEqual(allocations_before, counting.alloc_index);
+    try testing.expect(!tsfn.call(h, "late"));
+    try testing.expectEqual(@as(usize, 0), tsfn.drainPending(id));
+    try testing.expectEqual(@as(i64, 1), try accumulatorLen(id, "__tsfn_oom_log__"));
+
+    try helpers.evalOk(id,
+        \\delete globalThis.__tsfn_oom_cb__;
+        \\delete globalThis.__tsfn_oom_log__;
+    );
+}
