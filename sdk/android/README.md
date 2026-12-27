@@ -65,7 +65,7 @@ Run `make check CHECKS=native-format,android-style,android-lint` from the reposi
 
 `tests/android-sdk/run-r8-host.sh <libjsbay.a>` compiles external Java and Kotlin consumers, runs them with strict JNI checking, then shrinks them with Android build-tools 35.0.0 R8 and runs the resulting JVM classes again. Set `JAVA_HOME`, `ANDROID_SDK_ROOT`, and `KOTLIN_GRADLE_LIB` when using custom installations. This checks the JNI names preserved by the packaged consumer rules; Android device execution remains covered by `run-device.sh` and `run-r8-device.sh`.
 
-Run these commands from the repository root to stage the `quickjs_ng` release in a local Maven repository. Set `version` to the release version and `repository` to the absolute path of the staging directory. Gradle reads the `backend` file next to `jniLibs` to select the Maven coordinate and checks it against `jsbayBackend`.
+Run these commands from the repository root to stage the `quickjs_ng` release in a local Maven repository. Set `version` to the release version and `repository` to the absolute path of the staging directory. Gradle selects the Maven coordinate from `-PjsbayBackend` when provided, otherwise falls back to the `backend` file next to `jniLibs` (or `quickjs`), and verifies that the marker file matches the selected backend when bundling the release AAR.
 
 ```sh
 QUICKJS_BACKEND=quickjs_ng ./build-android.sh

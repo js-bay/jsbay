@@ -204,19 +204,76 @@ fn nextTablePipe(line: []const u8, start: usize) ?usize {
     return null;
 }
 
+fn leadingIndentCols(raw_line: []const u8) usize {
+    var cols: usize = 0;
+    for (raw_line) |ch| switch (ch) {
+        ' ' => cols += 1,
+        '\t' => cols += 4 - (cols % 4),
+        else => break,
+    };
+    return cols;
+}
+
+fn isTableDelimiterCell(raw_cell: []const u8) bool {
+    var cell = std.mem.trim(u8, raw_cell, " \t");
+    if (cell.len == 0) return false;
+    if (cell[0] == ':') cell = cell[1..];
+    if (cell.len > 0 and cell[cell.len - 1] == ':') cell = cell[0 .. cell.len - 1];
+    if (cell.len == 0) return false;
+    for (cell) |ch| {
+        if (ch != '-') return false;
+    }
+    return true;
+}
+
+fn isTableSeparatorRow(line: []const u8) bool {
+    if (line.len == 0 or line[0] != '|') return false;
+    var pos: usize = 1;
+    var cells: usize = 0;
+    while (pos <= line.len) {
+        const next = nextTablePipe(line, pos);
+        const end = next orelse line.len;
+        const cell = line[pos..end];
+        if (next == null and std.mem.trim(u8, cell, " \t").len == 0) break;
+        if (!isTableDelimiterCell(cell)) return false;
+        cells += 1;
+        if (next == null) break;
+        pos = end + 1;
+    }
+    return cells >= 2;
+}
+
+fn isLegacyHeaderRow(line: []const u8) bool {
+    if (line.len == 0 or line[0] != '|') return false;
+    const boundary = nextTablePipe(line, 1) orelse return false;
+    const end = nextTablePipe(line, boundary + 1) orelse line.len;
+    const first = std.mem.trim(u8, line[1..boundary], " \t");
+    const second = std.mem.trim(u8, line[boundary + 1 .. end], " \t");
+    return std.mem.eql(u8, first, "0.1.5") and std.mem.eql(u8, second, "0.2.0");
+}
+
 // Exempt old API names only in the first column of the migration table.
 fn maskMigrationLegacyColumn(allocator: std.mem.Allocator, content: []const u8) ![]u8 {
     const out = try allocator.dupe(u8, content);
     var lines = std.mem.splitScalar(u8, content, '\n');
     var fence: []const u8 = "";
+    var pending_table_header = false;
     var in_legacy_table = false;
     while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
+        const no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        const indent = leadingIndentCols(no_cr);
+        const line = std.mem.trim(u8, no_cr, " \t");
         if (fence.len != 0) {
-            if (std.mem.startsWith(u8, line, fence) and std.mem.trim(u8, line, fence[0..1]).len == 0) fence = "";
+            if (indent < 4 and std.mem.startsWith(u8, line, fence) and std.mem.trim(u8, line, fence[0..1]).len == 0) fence = "";
+            continue;
+        }
+        if (indent >= 4) {
+            pending_table_header = false;
+            in_legacy_table = false;
             continue;
         }
         if (line.len == 0 or line[0] != '|') {
+            pending_table_header = false;
             in_legacy_table = false;
             if (line.len >= 3 and (line[0] == '`' or line[0] == '~')) {
                 const rest = std.mem.trimStart(u8, line, line[0..1]);
@@ -225,14 +282,18 @@ fn maskMigrationLegacyColumn(allocator: std.mem.Allocator, content: []const u8) 
             }
             continue;
         }
-        const boundary = nextTablePipe(line, 1) orelse continue;
-        const end = nextTablePipe(line, boundary + 1) orelse line.len;
+        if (pending_table_header) {
+            pending_table_header = false;
+            if (isTableSeparatorRow(line)) {
+                in_legacy_table = true;
+                continue;
+            }
+        }
         if (!in_legacy_table) {
-            const first = std.mem.trim(u8, line[1..boundary], " \t");
-            const second = std.mem.trim(u8, line[boundary + 1 .. end], " \t");
-            in_legacy_table = std.mem.eql(u8, first, "0.1.5") and std.mem.eql(u8, second, "0.2.0");
+            pending_table_header = isLegacyHeaderRow(line);
             continue;
         }
+        const boundary = nextTablePipe(line, 1) orelse continue;
         const offset = @intFromPtr(line.ptr) - @intFromPtr(content.ptr);
         @memset(out[offset + 1 .. offset + boundary], ' ');
     }
@@ -833,6 +894,12 @@ test "docs_gen: migration exemptions apply only to legacy API cells" {
     const legacy = "| `jsbay_engine_create_with_options` | `jsbay_engine_create` |\n";
     const cases = [_]struct { markdown: []const u8, stale: bool }{
         .{ .markdown = header ++ legacy, .stale = false },
+        .{ .markdown = "| 0.1.5 | 0.2.0 |\n| jsbay_old | jsbay_engine_create |\n", .stale = true },
+        .{ .markdown = "| 0.1.5 | 0.2.0 |\n| :---: | ---: |\n" ++ legacy, .stale = false },
+        .{ .markdown = "    | 0.1.5 | 0.2.0 |\n    | --- | --- |\n    | jsbay_old | jsbay_engine_create |\n", .stale = true },
+        .{ .markdown = "\t| 0.1.5 | 0.2.0 |\n\t| --- | --- |\n\t| jsbay_old | jsbay_engine_create |\n", .stale = true },
+        .{ .markdown = "- item\n\n  ```md\n  | 0.1.5 | 0.2.0 |\n  | --- | --- |\n  | jsbay_old | jsbay_engine_create |\n  ```\n", .stale = true },
+        .{ .markdown = "- item\n\n    ```md\n    | 0.1.5 | 0.2.0 |\n    | --- | --- |\n    | jsbay_old | jsbay_engine_create |\n    ```\n", .stale = true },
         .{ .markdown = header ++ "| jsbay_old | jsbay_value_get |\n", .stale = true },
         .{ .markdown = header ++ "| old \\| jsbay_old | jsbay_engine_create |\n", .stale = false },
         .{ .markdown = header ++ "| -Dbackends=quickjs_ng | -Dbackend=quickjs_ng |\n", .stale = true },
