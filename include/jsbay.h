@@ -64,7 +64,7 @@ static inline double JSBAY_LOCAL_AS_F64(jsbay_local_t v) {
     memcpy(&d, &bits, sizeof(d));
     return d;
 }
-static inline bool jsbay_local_utf8_valid_(const uint8_t *s, size_t n) {
+static inline bool JSBAY_LOCAL_UTF8_VALID_(const uint8_t *s, size_t n) {
     size_t i = 0;
     while (i < n) {
         uint8_t c = s[i];
@@ -93,14 +93,14 @@ static inline bool JSBAY_LOCAL_IS_SSO(jsbay_local_t v) {
     memcpy(raw, &v, sizeof(raw));
     const uint16_t endian_probe = 1;
     const bool little = *(const uint8_t *)&endian_probe == 1;
-    if (v >= 0xFFFF000000000000ULL) return jsbay_local_utf8_valid_(little ? raw : raw + 2, 6);
+    if (v >= 0xFFFF000000000000ULL) return JSBAY_LOCAL_UTF8_VALID_(little ? raw : raw + 2, 6);
     const uint64_t len = (v >> 40) & 0xFFULL;
     if (len > 5ULL) return false;
     const uint8_t *chars = little ? raw : raw + 3;
     for (size_t i = (size_t)len; i < 5; i++) {
         if (chars[i] != 0) return false;
     }
-    return jsbay_local_utf8_valid_(chars, (size_t)len);
+    return JSBAY_LOCAL_UTF8_VALID_(chars, (size_t)len);
 }
 typedef struct { const uint8_t *data; size_t len; } jsbay_utf8_t;
 typedef struct { uint8_t *data; size_t len; } jsbay_bytes_t;
