@@ -4,6 +4,52 @@ const engine = @import("../engine.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const submission = @import("../runtime/submission.zig");
 const helpers = @import("test_helpers.zig");
+const EvalResult = @import("../types.zig").EvalResult;
+
+test "submission: eval cleanup releases the result independently of error ownership" {
+    const allocator = std.testing.allocator;
+    const result = EvalResult{
+        .result = try allocator.dupe(u8, "value"),
+        .err = "static error",
+        .err_is_heap = false,
+    };
+    result.deinit(allocator);
+}
+
+test "submission: eval cleanup releases heap errors and accepts empty strings" {
+    const allocator = std.testing.allocator;
+    const failure = EvalResult{ .err = try allocator.dupe(u8, "exception") };
+    failure.deinit(allocator);
+
+    const empty = EvalResult{ .result = "", .err = "" };
+    empty.deinit(allocator);
+}
+
+test "submission: exception copy OOM preserves exception status without a message" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    const token = dispatch.captureInstanceToken(helpers.internalId(id)) orelse return error.MissingToken;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
+    var probe = struct {
+        calls: usize = 0,
+        status: submission.Status = .completed,
+        empty: bool = false,
+
+        fn record(_: u64, status: submission.Status, bytes: ?[*]const u8, len: usize, user_data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(user_data orelse unreachable));
+            self.calls += 1;
+            self.status = status;
+            self.empty = bytes == null and len == 0;
+        }
+    }{};
+
+    try submission.postScriptCheckedWithAllocator(failing.allocator(), helpers.internalId(id), token.generation, "throw 'failure'", "submission.js", @TypeOf(probe).record, &probe);
+    try std.testing.expect(dispatch.tickInstance(helpers.internalId(id)) >= 1);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(submission.Status.exception, probe.status);
+    try std.testing.expect(probe.empty);
+}
 
 test "submission: cancelled work does not invoke its host side effect" {
     const id = try helpers.createHandle();

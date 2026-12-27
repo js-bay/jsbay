@@ -276,12 +276,30 @@ fn ensureRouteLocked(id: i32, generation: u64) ?u16 {
     return route_id;
 }
 
-/// Bind and return the dense fast-turn route identifier for a newly created instance generation.
-pub fn ensureRouteForInstance(id: i32, generation: u64) ?u16 {
+pub const RouteReservation = struct {
+    id: u16,
+    created: bool,
+};
+
+/// Track ownership so failed shard creation preserves any route already in use by an admitted turn.
+pub fn reserveRouteForInstance(id: i32, generation: u64) ?RouteReservation {
     if (generation == 0) return null;
     pub_mu.lock();
     defer pub_mu.unlock();
-    return ensureRouteLocked(id, generation);
+    const existing = lookupRouteLocked(id);
+    const created = if (existing) |route| slots[route].generation != generation else true;
+    return .{ .id = ensureRouteLocked(id, generation) orelse return null, .created = created };
+}
+
+/// A live instance can acquire an exclusive turn or publish fast metadata while shard allocation is in progress.
+pub fn discardUnusedRoute(id: i32, generation: u64) void {
+    pub_mu.lock();
+    defer pub_mu.unlock();
+    const route_id = lookupRouteLocked(id) orelse return;
+    const slot = &slots[route_id];
+    if (slot.generation != generation or slot.inst != null or slot.exclusive_depth != 0) return;
+    if ((slot.gate.load(.acquire) & (REFS_MASK | BIT_FAST_READY | BIT_EXCLUSIVE)) != 0) return;
+    clearRouteLocked(id, route_id);
 }
 
 inline fn releaseSlotRaw(slot: *Slot) void {
@@ -473,6 +491,11 @@ pub fn waitAndClearOnDestroy(id: i32, generation: u64) void {
     waitRefsZeroLocked(slot, generation);
     if (slot.generation != generation) return;
 
+    clearRouteLocked(id, route_id);
+}
+
+fn clearRouteLocked(id: i32, route_id: u16) void {
+    const slot = &slots[route_id];
     slot.instance_id = 0;
     slot.inst = null;
     slot.state = null;
@@ -556,11 +579,7 @@ pub fn leaveExclusive(id: i32, generation: u64) void {
             continue;
         }
         if (!can_restore and slot.inst == null and (next & REFS_MASK) == 0) {
-            slot.instance_id = 0;
-            slot.generation = 0;
-            const next_epoch = (next +% EPOCH_UNIT) & EPOCH_MASK;
-            slot.gate.store(next_epoch, .release);
-            releaseRouteIdLocked(id, route_id);
+            clearRouteLocked(id, route_id);
         }
         return;
     }

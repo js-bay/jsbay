@@ -185,42 +185,51 @@ pub fn noteCreatedForGenerationTyped(instance_id: i32, expected_generation: u64)
 }
 
 fn noteCreatedImpl(instance_id: i32, expected_generation: ?u64) NoteCreatedError!void {
-    const lease = instance_map.beginControlPlane(instance_id);
-    defer if (lease) |l| l.end();
-    const maybe_inst: ?*instance_map.EngineInstance = if (lease) |l| blk: {
-        if (expected_generation) |gen| {
-            if (l.inst.generation != gen) return error.Failed;
-        }
-        break :blk l.inst;
-    } else blk: {
-        if (expected_generation != null or !builtin.is_test) return error.Failed;
-        if (instance_map.registeredGeneration(instance_id) != null) return error.Failed;
-        break :blk null;
-    };
-    const eng_gen: u64 = if (maybe_inst) |inst| inst.generation else 0;
-    const owner_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const lease = instance_map.beginControlPlane(instance_id) orelse return error.Failed;
+    defer lease.end();
+    if (expected_generation) |gen| {
+        if (lease.inst.generation != gen) return error.Failed;
+    }
+    return createShardForInstance(lease.inst);
+}
 
+pub const Publication = struct {
+    pub fn init(inst: *instance_map.EngineInstance) instance_map.InsertError!void {
+        createShardForInstance(inst) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Failed => error.InsertRejected,
+        };
+    }
+
+    pub fn rollback(inst: *instance_map.EngineInstance) void {
+        const shard = shardForInst(inst) orelse unreachable;
+        @atomicStore(?*anyopaque, &inst.value_shard, null, .release);
+        const detached = Dir.detachShard(inst.instance_id, shard);
+        Dir.retireDetachedShard(detached, shard.route_id, inst.engine_handles.ctx, destroySlotPayload);
+        @import("../runtime/turn_directory.zig").discardUnusedRoute(inst.instance_id, inst.generation);
+    }
+};
+
+/// The caller owns the instance lifetime through publication or a control-plane lease.
+fn createShardForInstance(inst: *instance_map.EngineInstance) NoteCreatedError!void {
+    const instance_id = inst.instance_id;
+    const owner_tid: u64 = @intCast(std.Thread.getCurrentId());
     create_mu.lock();
     defer create_mu.unlock();
 
-    const alloc = if (maybe_inst) |inst| inst.allocator else return error.Failed;
     const turn_directory = @import("../runtime/turn_directory.zig");
-    const turn_route_id = if (maybe_inst) |inst|
-        turn_directory.ensureRouteForInstance(instance_id, inst.generation) orelse turn_directory.NO_ROUTE
-    else
-        turn_directory.NO_ROUTE;
-    const shard = Dir.createShardTyped(alloc, instance_id, .{
+    const route = turn_directory.reserveRouteForInstance(instance_id, inst.generation) orelse return error.OutOfMemory;
+    errdefer if (route.created) turn_directory.discardUnusedRoute(instance_id, inst.generation);
+    const shard = Dir.createShardTyped(inst.allocator, instance_id, .{
         .instance_id = instance_id,
-        .turn_route_id = turn_route_id,
-        .engine_generation = eng_gen,
+        .turn_route_id = route.id,
+        .engine_generation = inst.generation,
         .owner_thread_id = owner_tid,
-    }) catch |err| {
-        return switch (err) {
-            error.OutOfMemory, error.HandleExhausted => error.OutOfMemory,
-            error.NotInitialized, error.DuplicateKey => error.Failed,
-        };
+    }) catch |err| return switch (err) {
+        error.OutOfMemory, error.HandleExhausted => error.OutOfMemory,
+        error.NotInitialized, error.DuplicateKey => error.Failed,
     };
-    if (maybe_inst) |inst| @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);
+    @atomicStore(?*anyopaque, &inst.value_shard, shard, .release);
 }
 
 fn destroySlotPayload(ctx_opt: ?ActiveEngine.Context, sv: SlotValue, tag: bool) void {

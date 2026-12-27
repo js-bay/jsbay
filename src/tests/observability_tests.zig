@@ -221,23 +221,98 @@ test "observability: teardown-pending omitted from list and snapshot" {
     try testing.expect(c_api.jsbay_engine_snapshot(id, &snap) != 0);
 }
 
-test "observability: unpublished create stays out of list until marked published" {
+test "observability: create rolls back the turn route on shard allocation failure" {
+    const engine = @import("../engine.zig");
+    const api_value = @import("../abi/api_value.zig");
+    const turn_directory = @import("../runtime/turn_directory.zig");
+    const id = helpers.nextInstanceId();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const generation = try engine.createWithError(id, .{ .allocator = failing.allocator() });
+    defer engine.destroyGeneration(id, generation);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, api_value.noteCreatedForGenerationTyped(id, generation));
+    try testing.expectEqual(@as(u64, 0), turn_directory.inspectStateForTesting(id).generation);
+
+    const route = turn_directory.reserveRouteForInstance(id, generation) orelse return error.MissingRoute;
+    try testing.expect(route.created);
+    try testing.expectError(error.OutOfMemory, api_value.noteCreatedForGenerationTyped(id, generation));
+    try testing.expectEqual(generation, turn_directory.inspectStateForTesting(id).generation);
+}
+
+test "observability: create releases the turn route on destroy" {
+    const turn_directory = @import("../runtime/turn_directory.zig");
+    const handle = try helpers.createHandle();
+    const id = helpers.internalId(handle);
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_destroy(handle));
+    try testing.expectEqual(@as(u64, 0), turn_directory.inspectStateForTesting(id).generation);
+}
+
+fn checkCreateAllocation(allocator: std.mem.Allocator) !void {
+    const engine = @import("../engine.zig");
+    const api_value = @import("../abi/api_value.zig");
+    const id = helpers.nextInstanceId();
+    const result = engine.createWithInitialization(id, .{ .allocator = allocator }, api_value.Publication);
+    if (result) |generation| engine.destroyGeneration(id, generation) else |_| {}
+    try testing.expect(instance_map.getInstance(id) == null);
+    try testing.expect(api_value.shardForInstance(id) == null);
+    const controls = @import("../runtime/runtime_control_registry.zig");
+    controls.registry_mutex.lock();
+    const has_handler = controls.registry.contains(id);
+    controls.registry_mutex.unlock();
+    try testing.expect(!has_handler);
+    try testing.expectEqual(@as(u64, 0), @import("../runtime/turn_directory.zig").inspectStateForTesting(id).generation);
+    _ = result catch |err| switch (err) {
+        error.ResourceInitFailed, error.ExecutionCpuInitFailed => return error.OutOfMemory,
+        else => return err,
+    };
+}
+
+test "observability: create unwinds every failed allocation before publication" {
+    c_api.ensureValueRegistry();
+    try testing.checkAllAllocationFailures(testing.allocator, checkCreateAllocation, .{});
+}
+
+test "observability: create publishes only after initialization succeeds" {
     const engine = @import("../engine.zig");
     const id = helpers.nextInstanceId();
     var baseline: usize = 0;
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(null, 0, &baseline));
 
-    instance_map.beginUnpublishedCreate();
-    defer instance_map.endUnpublishedCreate();
-    const generation = try engine.createWithError(id, .{});
-    defer engine.destroyGeneration(id, generation);
+    const api_value = @import("../abi/api_value.zig");
+    const Reject = struct {
+        var attempted_handle: u64 = 0;
+        var visible_during_init: bool = false;
 
+        pub fn init(inst: *instance_map.EngineInstance) instance_map.InsertError!void {
+            try api_value.Publication.init(inst);
+            errdefer api_value.Publication.rollback(inst);
+            attempted_handle = inst.handle();
+            visible_during_init = instance_map.instances.contains(inst.instance_id);
+            return error.InsertRejected;
+        }
+
+        pub const rollback = api_value.Publication.rollback;
+    };
+    c_api.ensureValueRegistry();
+    try testing.expectError(error.InstanceInsertFailed, engine.createWithInitialization(id, .{}, Reject));
+    try testing.expect(!Reject.visible_during_init);
+    try testing.expect(Reject.attempted_handle != 0);
+    try testing.expect(c_api.engine_handle.resolve(Reject.attempted_handle) == null);
+    try testing.expect(instance_map.getInstance(id) == null);
+    try testing.expect(instance_map.captureGeneration(id) == null);
+    try testing.expect(instance_map.captureEvalGeneration(id) == null);
+    try testing.expect(instance_map.beginControlPlane(id) == null);
+    try testing.expect(api_value.shardForInstance(id) == null);
+    try testing.expectEqual(baseline, instance_map.listIds(null, 0));
     var hidden: usize = 0;
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(null, 0, &hidden));
     try testing.expectEqual(baseline, hidden);
-    try testing.expect(!instance_map.markPublished(id, generation +% 1));
 
-    try testing.expect(instance_map.markPublished(id, generation));
+    const generation = try engine.createWithInitialization(id, .{}, api_value.Publication);
+    defer engine.destroyGeneration(id, generation);
+    try testing.expect(c_api.engine_handle.resolve(Reject.attempted_handle) == null);
+    try testing.expect(api_value.isOwner(id));
+    try testing.expectEqual(generation, @import("../runtime/turn_directory.zig").inspectStateForTesting(id).generation);
     var visible: usize = 0;
     var handles: [64]u64 = undefined;
     try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_list(&handles, handles.len, &visible));

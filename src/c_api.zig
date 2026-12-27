@@ -181,27 +181,14 @@ pub export fn jsbay_engine_create(
     config.max_heap_size = max_heap_size;
     config.execution_policy = exec_policy;
 
-    instance_registry.beginUnpublishedCreate();
-    defer instance_registry.endUnpublishedCreate();
-    const created_gen = engine.createWithError(id, config) catch |err| {
+    ensureValueRegistry();
+    const created_gen = engine.createWithInitialization(id, config, api_value.Publication) catch |err| {
         return switch (err) {
             error.OutOfMemory, error.ResourceInitFailed, error.ExecutionCpuInitFailed => API_OUT_OF_MEMORY,
             error.InstanceAlreadyExists, error.RuntimeInitFailed, error.InstanceInsertFailed, error.TeardownWorkerStartFailed => API_INVALID_ARGUMENT,
             error.ContextInitFailed => API_INVALID_ARGUMENT,
         };
     };
-    ensureValueRegistry();
-    api_value.noteCreatedForGenerationTyped(id, created_gen) catch |err| {
-        engine.destroyGeneration(id, created_gen);
-        return switch (err) {
-            error.OutOfMemory => API_OUT_OF_MEMORY,
-            error.Failed => API_INVALID_ARGUMENT,
-        };
-    };
-    if (!instance_registry.markPublished(id, created_gen)) {
-        engine.destroyGeneration(id, created_gen);
-        return API_INVALID_ARGUMENT;
-    }
     const handle = engine_handle.encode(id, created_gen);
     out_engine.* = handle;
     if (log_handler) |lh| lh(handle, .info, "jsbay create ok", log_user_data);
@@ -505,20 +492,14 @@ pub export fn jsbay_engine_destroy(engine_raw: u64) c_int {
             signals.end();
         }
 
-        // Preserve destroy-then-terminate behavior while keeping detach and wake removal bound to the selected generation.
-        const owner = api_value.isOwner(id);
-        const has_owner = api_value.hasOwner(id);
-        const has_context = engine.getContext(id) != null;
-        if (owner) {
-            engine.detachLoop(id);
+        // Deferred destroy must detach the owner's loop and silence host notifications before returning to the callback.
+        if (api_value.isOwner(id)) {
+            signals.ptrs.loop.detach();
             notifyDestroyStageHookForTesting(id, .after_detach);
         }
-        if (owner or has_owner or has_context) {
-            host_wake.drop(id);
-            notifyDestroyStageHookForTesting(id, .after_wake_drop);
-            // A native callback may be asleep on a condition while teardown waits for it to unwind.
-            native_sync.cancelForInstance(id);
-        }
+        host_wake.drop(id);
+        notifyDestroyStageHookForTesting(id, .after_wake_drop);
+        native_sync.cancelForInstance(id);
     }
     engine.destroyForGeneration(id, generation);
     return API_OK;

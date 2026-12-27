@@ -3,7 +3,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const backend = @import("../backend.zig");
+const EvalResult = @import("../types.zig").EvalResult;
 const ActiveEngine = backend.ActiveEngine;
+
+/// Copy any backend exception into caller-owned storage without taking ownership of `result`. A null exception message signals allocation failure.
+pub fn consumeEvalResult(allocator: std.mem.Allocator, result: EvalResult) union(enum) {
+    completed,
+    exception: ?[]u8,
+} {
+    const message = result.err orelse return .completed;
+    const detail = if (message.len == 0) "script exception" else message;
+    return .{ .exception = allocator.dupe(u8, detail) catch null };
+}
 
 pub const Result = union(enum) {
     ok: ActiveEngine.Value,

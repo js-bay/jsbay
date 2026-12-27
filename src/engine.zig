@@ -101,6 +101,10 @@ pub fn createGeneration(instance_id: i32, config: types.EngineConfig) ?u64 {
 
 /// Create an instance on the active backend returning the assigned generation or a structured error.
 pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError!u64 {
+    return createWithInitialization(instance_id, config, null);
+}
+
+pub fn createWithInitialization(instance_id: i32, config: types.EngineConfig, comptime initializer: ?type) CreateError!u64 {
     try dispatch.ensureTeardownWorkerStarted();
     @import("runtime/scheduler_gate.zig").set(.{ .enter = @import("runtime/js_scheduler.zig").backendDrainAllowed, .leave = @import("runtime/js_scheduler.zig").backendDrainFinished });
     if (instance_map.getPtrs(instance_id) != null) return error.InstanceAlreadyExists;
@@ -222,26 +226,26 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
         }
 
         var assigned_generation: u64 = 0;
-        var init_oom = false;
         instance_map.insertWith(instance, struct {
             gen_out: *u64,
-            init_oom_out: *bool,
-            pub fn call(self: @This(), registered: *instance_map.EngineInstance) bool {
+
+            pub fn call(self: @This(), inst: *instance_map.EngineInstance) instance_map.InsertError!void {
+                if (initializer) |extra| try extra.init(inst);
+                errdefer if (initializer) |extra| extra.rollback(inst);
+
                 const rc = @import("runtime/runtime_control.zig");
-                if (!rc.initForInstance(registered.instance_id, registered)) {
-                    self.init_oom_out.* = rc.lastInitOom();
-                    return false;
+                if (!rc.initForInstance(inst.instance_id, inst)) {
+                    return if (rc.lastInitOom()) error.OutOfMemory else error.InsertRejected;
                 }
                 if (builtin.is_test) {
-                    if (create_after_insert_hook_for_testing) |hook| hook(registered.instance_id, create_after_insert_context_for_testing);
+                    if (create_after_insert_hook_for_testing) |hook| hook(inst.instance_id, create_after_insert_context_for_testing);
                 }
-                self.gen_out.* = registered.generation;
-                return true;
+                self.gen_out.* = inst.generation;
             }
-        }{ .gen_out = &assigned_generation, .init_oom_out = &init_oom }) catch |err| switch (err) {
+        }{ .gen_out = &assigned_generation }) catch |err| switch (err) {
             error.OutOfMemory, error.GenerationExhausted => return error.OutOfMemory,
             error.InstanceAlreadyExists => return error.InstanceAlreadyExists,
-            error.InsertRejected => return if (init_oom) error.OutOfMemory else error.InstanceInsertFailed,
+            error.InsertRejected => return error.InstanceInsertFailed,
         };
         return assigned_generation;
     }
@@ -794,7 +798,7 @@ pub fn destroyGeneration(instance_id: i32, generation: u64) void {
     var owner_lease: engine_thread.TeardownOwnerLease = undefined;
     engine_thread.enterTeardownOwner(&owner_lease, instance_id, generation);
     defer engine_thread.leaveTeardownOwner(&owner_lease);
-    if (prepareDestroy(instance_id, generation)) return;
+    signalDestroy(instance_id, generation);
     engine_thread.beforeDestroyClaimed(instance_id, generation);
 }
 
@@ -802,25 +806,15 @@ pub fn destroyForGeneration(instance_id: i32, generation: u64) void {
     destroyGeneration(instance_id, generation);
 }
 
-fn prepareDestroy(instance_id: i32, generation: u64) bool {
-    if (instance_map.generationOf(instance_id) != generation) return true;
-    if (instance_map.beginTeardownSignals(instance_id, generation)) |signals| {
-        signals.ptrs.loop.requestStop();
-        signals.ptrs.loop.wake();
-        @import("js_event_loop").native_sync.cancelForInstance(instance_id);
-        debugger_mod.abandon(instance_id);
-        signals.end();
-    }
-    detachLoop(instance_id);
-    @import("js_event_loop").host_wake.drop(instance_id);
-    @import("js_event_loop").native_sync.cancelForInstance(instance_id);
+fn signalDestroy(instance_id: i32, generation: u64) void {
+    const signals = instance_map.beginTeardownSignals(instance_id, generation) orelse return;
+    defer signals.end();
+    signals.ptrs.loop.requestStop();
+    const native_sync = @import("js_event_loop").native_sync;
+    native_sync.cancelForInstance(instance_id);
     debugger_mod.abandon(instance_id);
-    if (instance_map.generationOf(instance_id) != generation) return true;
-    if (@import("runtime/owner_admission.zig").isEvalActiveOnCurrentThread(instance_id)) {
-        _ = @import("runtime/owner_admission.zig").requestDeferredEvalDestroy(instance_id);
-        return true;
-    }
-    return false;
+    // An admitted callback can register a wait while the debugger is being released.
+    native_sync.cancelForInstance(instance_id);
 }
 
 /// Start generation-scoped teardown through the same owner path used by the public destroy operation.

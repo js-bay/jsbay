@@ -32,8 +32,6 @@ pub const status_out_of_memory = thread_value.status_out_of_memory;
 const writeEval = thread_value.writeEval;
 const waitBrief = thread_wait.waitBrief;
 
-const DestroyOwner = enum(u8) { none, external };
-
 pub const DestroyGateLease = teardown_gate.DestroyGateLease;
 pub const TeardownOwnerLease = teardown_gate.TeardownOwnerLease;
 pub const enterTeardownOwner = teardown_gate.enterTeardownOwner;
@@ -55,8 +53,6 @@ const State = struct {
     refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// A direct eval callback requested destruction of this instance. The owning eval entry consumes this after the outermost JS stack unwinds.
     deferred_eval_destroy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Exactly one teardown path owns this State and its runtime. This claim uses no allocation, so OOM cannot strand destroy waiters.
-    destroy_owner: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(DestroyOwner.none)),
     release_hook_for_testing: ?*const fn (?*anyopaque) void = null,
     release_hook_data_for_testing: ?*anyopaque = null,
     refs_drain_hook_for_testing: ?*const fn (?*anyopaque) void = null,
@@ -80,15 +76,6 @@ var g_wake: sync.Condition = .init;
 // Process-global map uses a fixed lifetime allocator while each State owns its caller-provided allocator.
 var g_states: std.AutoHashMap(i32, *State) = std.AutoHashMap(i32, *State).init(std.heap.c_allocator);
 
-fn claimDestroyOwner(state: *State, owner: DestroyOwner) bool {
-    return state.destroy_owner.cmpxchgStrong(
-        @backingInt(DestroyOwner.none),
-        @backingInt(owner),
-        .seq_cst,
-        .seq_cst,
-    ) == null;
-}
-
 threadlocal var tl_current_tid: u64 = 0;
 
 pub inline fn currentThreadIdFast() u64 {
@@ -110,17 +97,13 @@ pub fn leaseStatePtr(lease: EvalLease) ?*State {
 }
 
 pub fn canUseFastFrame(state: *const State) bool {
-    return !state.exclusive_eval.load(.acquire) and !teardownClaimed(state);
+    return !state.exclusive_eval.load(.acquire) and !state.stopping.load(.seq_cst);
 }
 
 pub fn threadStateForFastPath(instance_id: i32) ?*State {
     g_mu.lock();
     defer g_mu.unlock();
     return g_states.get(instance_id);
-}
-
-fn teardownClaimed(state: *const State) bool {
-    return state.destroy_owner.load(.seq_cst) != @backingInt(DestroyOwner.none);
 }
 
 fn retain(instance_id: i32) ?*State {
@@ -454,7 +437,7 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
         }
     }
 
-    if (instance_map.isTeardownPending(instance_id) or teardownClaimed(state)) {
+    if (instance_map.isTeardownPending(instance_id) or state.stopping.load(.seq_cst)) {
         release(state);
         return .{ .allowed = false };
     }
@@ -478,7 +461,7 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
             turn_exclusive = turn_directory.enterExclusiveWait(instance_id, state.generation, thread_id);
             state.external_eval_mu.lock();
             if (state.exclusive_eval.load(.seq_cst) or
-                teardownClaimed(state) or
+                state.stopping.load(.seq_cst) or
                 instance_map.isTeardownPending(instance_id))
             {
                 state.external_eval_mu.unlock();
@@ -606,7 +589,7 @@ pub fn beginTypedEval(instance_id: i32, script: []const u8, filename: []const u8
 /// Acquire exclusive access before teardown touches JS-owned values.
 pub fn beginExclusiveTeardown(instance_id: i32) EvalLease {
     const state = retainOrEnsureState(instance_id) catch return .{};
-    if (teardownClaimed(state)) {
+    if (state.stopping.load(.seq_cst)) {
         release(state);
         return .{ .allowed = false };
     }
@@ -690,71 +673,38 @@ pub fn waitGenerationGone(instance_id: i32, generation: u64) void {
 
 /// Wake blocked waiters and drop instance admission state before the event-loop waiter or JS runtime is torn down.
 pub fn beforeDestroyGeneration(instance_id: i32, generation: u64) void {
-    var gate_lease: DestroyGateLease = undefined;
-    if (!lockDestroyGateForGeneration(instance_id, generation, &gate_lease)) return;
-    const claim = instance_map.claimTeardownForGeneration(instance_id, generation);
-    unlockGenerationDestroyGate(&gate_lease);
-    switch (claim) {
-        .stale => return,
-        .already_claimed => {
-            if (!isTeardownOwnerThread(instance_id, generation))
-                waitGenerationGone(instance_id, generation);
-            return;
-        },
-        .claimed => beforeDestroyClaimed(instance_id, generation),
-    }
+    engine.destroyGeneration(instance_id, generation);
 }
 
-/// Finish teardown after the instance map has assigned this generation's unique teardown owner.
+/// Drain the thread state and release the runtime under the generation's unique teardown owner.
 pub fn beforeDestroyClaimed(instance_id: i32, generation: u64) void {
     if (instance_map.generationOf(instance_id) != generation) return;
-    const state = retain(instance_id) orelse {
-        var owner_lease: TeardownOwnerLease = undefined;
-        enterTeardownOwner(&owner_lease, instance_id, generation);
-        defer leaveTeardownOwner(&owner_lease);
-        instance_map.waitForControlOps(instance_id);
-        turn_directory.waitAndClearOnDestroy(instance_id, generation);
-        releaseHostBindings(instance_id);
-        freeRuntimeArmedForGeneration(instance_id, generation);
-        return;
-    };
-    if (state.generation != generation) {
-        release(state);
-        return;
-    }
-    finishBeforeDestroyClaimed(instance_id, generation, state);
-}
-
-fn finishBeforeDestroyClaimed(instance_id: i32, generation: u64, state: *State) void {
-    var owner_lease: TeardownOwnerLease = undefined;
-    enterTeardownOwner(&owner_lease, instance_id, generation);
-    defer leaveTeardownOwner(&owner_lease);
     instance_map.waitForControlOps(instance_id);
-    _ = @import("runtime_control.zig").requestTeardownInterrupt(instance_id, generation);
-    if (!claimDestroyOwner(state, .external)) {
-        release(state);
-        waitGenerationGone(instance_id, generation);
-        return;
-    }
-    state.stopping.store(true, .seq_cst);
-    engine.wakeAsync(state.instance_id);
-    notify(state);
-    closeLoopScopesAndWait(state);
+    const retained = retain(instance_id);
+    if (retained) |state| {
+        if (state.generation != generation) {
+            release(state);
+            return;
+        }
+        _ = @import("runtime_control.zig").requestTeardownInterrupt(instance_id, generation);
+        state.stopping.store(true, .seq_cst);
+        engine.wakeAsync(state.instance_id);
+        notify(state);
+        closeLoopScopesAndWait(state);
 
-    const detached = detach(instance_id);
-    release(state);
-    const owned = detached orelse {
-        waitGenerationGone(instance_id, generation);
-        return;
-    };
-    if (owned != state) {
-        waitGenerationGone(instance_id, generation);
-        return;
+        const detached = detach(instance_id);
+        release(state);
+        if (detached != state) {
+            waitGenerationGone(instance_id, generation);
+            return;
+        }
     }
     turn_directory.waitAndClearOnDestroy(instance_id, generation);
-    thread_wait.waitRefsDrain(owned, builtin.is_test);
-    deinitStateSynchronization(owned);
-    owned.allocator.destroy(owned);
+    if (retained) |owned| {
+        thread_wait.waitRefsDrain(owned, builtin.is_test);
+        deinitStateSynchronization(owned);
+        owned.allocator.destroy(owned);
+    }
     releaseHostBindings(instance_id);
     freeRuntimeArmedForGeneration(instance_id, generation);
     notifyGlobal();

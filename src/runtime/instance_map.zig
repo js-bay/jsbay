@@ -43,6 +43,8 @@ pub const EngineHandles = struct {
 
 pub const GcSubmissionState = @import("gc_submission_state.zig").GcSubmissionState;
 
+pub const Lifecycle = enum { initializing, live, closing, draining, releasing };
+
 pub const EngineInstance = struct {
     /// Called after registry removal and all admitted users have drained.
     pub fn deinitSynchronization(self: *EngineInstance) void {
@@ -92,17 +94,14 @@ pub const EngineInstance = struct {
     task_mutex: sync.Mutex = .{},
     task_admission_closed: bool = false,
     native_task_queue: @import("dispatch.zig").NativeTaskQueue = .{},
-    /// Blocks new work before destruction can detach engine-thread state.
+    /// The registry mutex serializes lifecycle transitions and the first C destroy request.
+    lifecycle: Lifecycle = .initializing,
+    c_destroy_started: bool = false,
+    /// Mirror admission closure for fast paths that cannot take the registry mutex.
     teardown_pending: bool = false,
-    /// True while the C API creation path still owns initialization. Public enumeration skips the instance until `markPublished` runs.
-    publication_pending: bool = false,
-    destroy_called: bool = false,
     control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
     value_shard: ?*anyopaque = null,
     property_keys: ?*anyopaque = null,
-    teardown_generation: u64 = 0,
-    teardown_owner_claimed: bool = false,
-    teardown_claimed: bool = false,
     dispatch_mutex: sync.Mutex = .{},
     dispatch_wake: sync.Condition = .init,
     active_dispatch_tasks: usize = 0,
@@ -138,53 +137,25 @@ pub const noteRefBookkeepingDrainedForTesting = ref_admission.noteRefBookkeeping
 
 pub fn insert(instance: *EngineInstance) InsertError!void {
     return insertWith(instance, struct {
-        fn call(_: @This(), _: *EngineInstance) bool {
-            return true;
-        }
+        pub fn call(_: @This(), _: *EngineInstance) InsertError!void {}
     }{});
 }
 
-/// Per-thread request that the next `insertWith` on this thread registers the instance as unpublished, so the flag is set under the same registry lock that makes the instance visible.
-threadlocal var unpublished_create_requested: bool = false;
-
-/// Ask that the next instance inserted on this thread stays hidden from public enumeration until `markPublished`. Callers must pair this with `endUnpublishedCreate`.
-pub fn beginUnpublishedCreate() void {
-    unpublished_create_requested = true;
-}
-
-/// Drop an unused request, for example when creation failed before insertion.
-pub fn endUnpublishedCreate() void {
-    unpublished_create_requested = false;
-}
-
-/// Make an instance created under `beginUnpublishedCreate` visible to public enumeration. Returns false if the registered lifetime no longer matches.
-pub fn markPublished(instance_id: i32, generation: u64) bool {
-    mutex.lock();
-    defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return false;
-    if (inst.generation != generation or inst.teardown_pending) return false;
-    inst.publication_pending = false;
-    return true;
-}
-
-/// Publish an instance and finish its non-reentrant initialization while readers and teardown are excluded by the registry mutex. The callback must not look up instances or run JS callbacks.
 pub const InsertError = error{ InstanceAlreadyExists, GenerationExhausted, OutOfMemory, InsertRejected };
 
-pub fn insertWith(instance: *EngineInstance, on_inserted: anytype) InsertError!void {
+/// Reserve capacity before initialization so publication cannot fail after the callback succeeds. The callback runs under the registry mutex and must not look up instances or invoke JS.
+pub fn insertWith(instance: *EngineInstance, initializer: anytype) InsertError!void {
     mutex.lock();
     defer mutex.unlock();
-    instance.publication_pending = unpublished_create_requested;
-    unpublished_create_requested = false;
     if (instances.contains(instance.instance_id)) return error.InstanceAlreadyExists;
     if (next_generation == 0) next_generation = 1;
     if (next_generation > std.math.maxInt(u32)) return error.GenerationExhausted;
+    instances.ensureUnusedCapacity(1) catch return error.OutOfMemory;
     instance.generation = next_generation;
     next_generation += 1;
-    instances.put(instance.instance_id, instance) catch return error.OutOfMemory;
-    if (!on_inserted.call(instance)) {
-        _ = instances.fetchRemove(instance.instance_id);
-        return error.InsertRejected;
-    }
+    try initializer.call(instance);
+    instance.lifecycle = .live;
+    instances.putAssumeCapacityNoClobber(instance.instance_id, instance);
 }
 
 /// Read the current generation while the registry still admits work. This is intentionally one operation so callers cannot accidentally capture a token from an instance that teardown has already closed.
@@ -192,7 +163,7 @@ pub fn captureGeneration(instance_id: i32) ?u64 {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.task_admission_closed or inst.teardown_pending) return null;
+    if (inst.task_admission_closed or inst.lifecycle != .live) return null;
     return inst.generation;
 }
 
@@ -209,7 +180,7 @@ pub fn captureEvalGeneration(instance_id: i32) ?u64 {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.teardown_pending) return null;
+    if (inst.lifecycle != .live) return null;
     return inst.generation;
 }
 
@@ -224,8 +195,6 @@ pub fn markTeardownPendingForGeneration(instance_id: i32, generation: u64) bool 
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return false;
     if (inst.generation != generation) return false;
-    if (inst.teardown_generation != 0 and inst.teardown_generation != generation) return false;
-    inst.teardown_generation = generation;
     closeInstanceAdmission(inst);
     return true;
 }
@@ -238,11 +207,9 @@ pub fn claimTeardownForGeneration(instance_id: i32, generation: u64) TeardownCla
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return .stale;
     if (inst.generation != generation) return .stale;
-    if (inst.teardown_generation != 0 and inst.teardown_generation != generation) return .stale;
-    inst.teardown_generation = generation;
     closeInstanceAdmission(inst);
-    if (inst.teardown_owner_claimed) return .already_claimed;
-    inst.teardown_owner_claimed = true;
+    if (inst.lifecycle != .closing) return .already_claimed;
+    inst.lifecycle = .draining;
     return .claimed;
 }
 
@@ -300,7 +267,7 @@ pub fn beginControlPlane(instance_id: i32) ?ControlLease {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.teardown_pending) return null;
+    if (inst.lifecycle != .live) return null;
     inst.dispatch_mutex.lock();
     inst.active_control_ops += 1;
     inst.dispatch_mutex.unlock();
@@ -315,7 +282,7 @@ pub fn beginTeardownSignals(instance_id: i32, generation: u64) ?ControlLease {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.generation != generation or !inst.teardown_pending or inst.teardown_claimed) return null;
+    if (inst.generation != generation or (inst.lifecycle != .closing and inst.lifecycle != .draining)) return null;
     inst.dispatch_mutex.lock();
     inst.active_control_ops += 1;
     inst.dispatch_mutex.unlock();
@@ -375,22 +342,11 @@ pub fn closeAdmissionForGeneration(instance_id: i32, expected_generation: u64) C
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return .not_found;
     if (inst.generation != expected_generation) return .not_found;
-    if (inst.destroy_called) return .already_closing;
-    inst.destroy_called = true;
+    // A prior admission close can precede the first C destroy, which still owes the host its early signals.
+    if (inst.c_destroy_started) return .already_closing;
+    inst.c_destroy_started = true;
     closeInstanceAdmission(inst);
     return .closed_now;
-}
-
-/// Claim the final runtime teardown for one published instance generation.
-pub fn claimTeardown(instance_id: i32, expected_generation: ?u64) ?*EngineInstance {
-    mutex.lock();
-    defer mutex.unlock();
-    const inst = instances.get(instance_id) orelse return null;
-    if (expected_generation) |generation| if (inst.generation != generation) return null;
-    if (inst.teardown_owner_claimed or inst.teardown_claimed) return null;
-    inst.teardown_claimed = true;
-    closeInstanceAdmission(inst);
-    return inst;
 }
 
 /// Claim runtime release after the generation-scoped teardown owner has stopped admitted work.
@@ -398,13 +354,14 @@ pub fn claimRuntimeTeardownForGeneration(instance_id: i32, generation: u64) ?*En
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
-    if (inst.generation != generation or !inst.teardown_pending) return null;
-    if (inst.teardown_generation != generation or !inst.teardown_owner_claimed or inst.teardown_claimed) return null;
-    inst.teardown_claimed = true;
+    if (inst.generation != generation or inst.lifecycle != .draining) return null;
+    inst.lifecycle = .releasing;
     return inst;
 }
 
 fn closeInstanceAdmission(inst: *EngineInstance) void {
+    if (inst.lifecycle != .live) return;
+    inst.lifecycle = .closing;
     @atomicStore(bool, &inst.teardown_pending, true, .release);
     _ = inst.op_flags.fetchOr(EngineInstance.OP_FLAG_TEARDOWN, .release);
     @import("turn_directory.zig").setClosing(inst.instance_id, inst.generation);
@@ -419,7 +376,7 @@ pub fn isTeardownPending(instance_id: i32) bool {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return true;
-    return inst.teardown_pending;
+    return inst.lifecycle != .live;
 }
 
 /// Access an instance with a short operation. Lock is held only for the call. IMPORTANT: Do NOT call JS execution or anything that may trigger JS callbacks inside — that would deadlock.
@@ -483,7 +440,7 @@ pub fn listIds(out_ids: ?[*]i32, cap: usize) usize {
     var written: usize = 0;
     var it = instances.iterator();
     while (it.next()) |entry| {
-        if (entry.value_ptr.*.teardown_pending or entry.value_ptr.*.publication_pending) continue;
+        if (entry.value_ptr.*.lifecycle != .live) continue;
         total += 1;
         if (out_ids) |buf| {
             if (written < cap) {
@@ -502,7 +459,7 @@ pub fn listHandles(out_handles: ?[*]u64, cap: usize) usize {
     var written: usize = 0;
     var it = instances.iterator();
     while (it.next()) |entry| {
-        if (entry.value_ptr.*.teardown_pending or entry.value_ptr.*.publication_pending) continue;
+        if (entry.value_ptr.*.lifecycle != .live) continue;
         total += 1;
         if (out_handles) |buf| {
             if (written < cap) {
@@ -522,7 +479,7 @@ pub fn findByContextAddr(ctx_addr: usize) ?i32 {
     var it = instances.iterator();
     while (it.next()) |entry| {
         const inst = entry.value_ptr.*;
-        if (inst.teardown_pending) continue;
+        if (inst.lifecycle != .live) continue;
         if (@intFromPtr(inst.engine_handles.ctx) == ctx_addr) return entry.key_ptr.*;
     }
     return null;

@@ -7,6 +7,7 @@ const engine_thread = @import("owner_admission.zig");
 const instance_map = @import("instance_map.zig");
 const runtime_control = @import("runtime_control.zig");
 const host_value = @import("../abi/host_value.zig");
+const api_backend = @import("../abi/api_backend.zig");
 const backend = @import("../backend.zig");
 const c_api = @import("../c_api.zig");
 
@@ -95,13 +96,13 @@ pub fn runScript(ctx: ?*anyopaque) void {
         }
     }
     const result = engine.evalScriptWithOptions(submission.instance_id, submission.source, submission.filename, .{ .stringify_result = false });
-    // Backend eval allocates owned result and heap error buffers via the C heap allocator.
-    defer if (result.result) |value| std.heap.c_allocator.free(@constCast(value));
-    defer if (result.err_is_heap) if (result.err) |message| std.heap.c_allocator.free(@constCast(message));
-    if (result.err) |message| {
-        submission.status = .exception;
-        const detail = if (message.len == 0) "script exception" else message;
-        submission.error_message = submission.allocator.dupe(u8, detail) catch null;
+    defer result.deinit(std.heap.c_allocator);
+    switch (api_backend.consumeEvalResult(submission.allocator, result)) {
+        .completed => {},
+        .exception => |message| {
+            submission.status = .exception;
+            submission.error_message = message;
+        },
     }
 }
 
@@ -383,7 +384,7 @@ test "submission: discards successful object results without invoking toJSON" {
     try testing.expectEqual(Status.completed, probe.status);
 
     const state = engine.evalScript(instance_id, "__submission_json_count + ':' + __submission_checkpoint", "<submission-result-check>");
-    defer @import("../tests/test_helpers.zig").freeEvalResult(state);
+    defer state.deinit(std.heap.c_allocator);
     try testing.expect(state.err == null);
     try testing.expectEqualStrings("0:1", state.result.?);
 }

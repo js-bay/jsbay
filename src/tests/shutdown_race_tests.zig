@@ -298,6 +298,25 @@ test "shutdown race: deferred callback destroy; foreign C destroy waits until go
     _ = c_api.jsbay_engine_destroy(id_again);
 }
 
+test "shutdown race: destroy cancels a native wait registered after the first signal" {
+    const Probe = struct {
+        started: ?c_api.native_sync.Started = null,
+
+        fn register(id: i32, _: ?u64, context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.started = c_api.native_sync.start(id);
+        }
+    };
+    const handle = try helpers.createHandle();
+    var probe: Probe = .{};
+    engine.setBeforeTeardownClaimHookForTesting(Probe.register, &probe);
+    defer engine.setBeforeTeardownClaimHookForTesting(null, null);
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_destroy(handle));
+    const started = probe.started orelse return error.MissingNativeWait;
+    defer c_api.native_sync.finish(started.id, started.request);
+    try testing.expectEqual(c_api.native_sync.Outcome.cancelled, started.request.outcome.?);
+}
+
 test "shutdown race: destroy on a never-created id is a finite no-op" {
     const missing: u64 = 0xdead_beef;
     try testing.expectEqual(@as(c_int, 4), c_api.jsbay_engine_destroy(missing));
