@@ -324,23 +324,21 @@ fn removeFailedRegistration(allocator: std.mem.Allocator, instance_id: i32, stat
 }
 
 fn installInterruptHandler(inst: *instance_map.EngineInstance, state: *InterruptState) bool {
-    switch (inst.engine_handles) {
-        .mono => |m| switch (backend.active_backend) {
-            .quickjs, .quickjs_ng => {
-                const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                // Safe: the two extern structs have identical layout.
-                const qjs_state: *qjs_mod.QjsInterruptState = @ptrCast(state);
-                qjs_mod.qjsInstallInterruptHandler(m.runtime, qjs_state);
-            },
-            .jsc => if (!state.cooperative) {
-                const jsc_mod = @import("../backend/jsc.zig");
-                const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(state);
-                // 50ms watchdog period — keeps requestInterrupt latency low without incurring meaningful overhead on normal scripts.
-                const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
-                jsc_mod.jscInstallInterruptHandler(group, jsc_state);
-            },
-            .escargot, .hermes, .jsvm, .v8 => {},
+    switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => {
+            const qjs_mod = @import("../backend.zig").ActiveEngineModule;
+            // Safe: the two extern structs have identical layout.
+            const qjs_state: *qjs_mod.QjsInterruptState = @ptrCast(state);
+            qjs_mod.qjsInstallInterruptHandler(inst.engine_handles.runtime, qjs_state);
         },
+        .jsc => if (!state.cooperative) {
+            const jsc_mod = @import("../backend/jsc.zig");
+            const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(state);
+            // 50ms watchdog period — keeps requestInterrupt latency low without incurring meaningful overhead on normal scripts.
+            const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(inst.engine_handles.ctx));
+            jsc_mod.jscInstallInterruptHandler(group, jsc_state);
+        },
+        .escargot, .hermes, .jsvm, .v8 => {},
     }
 
     return true;
@@ -397,19 +395,17 @@ pub fn deinitForInstanceWithWaitObserver(
 
     // Uninstall from the backend BEFORE freeing the state — otherwise the JS thread could read freed memory if it fires a check between takeState and here.
     {
-        switch (inst.engine_handles) {
-            .mono => |m| switch (backend.active_backend) {
-                .quickjs, .quickjs_ng => {
-                    const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                    qjs_mod.qjsUninstallInterruptHandler(m.runtime);
-                },
-                .jsc => if (!state.cooperative) {
-                    const jsc_mod = @import("../backend/jsc.zig");
-                    const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
-                    jsc_mod.jscUninstallInterruptHandler(group);
-                },
-                .escargot, .hermes, .jsvm, .v8 => {},
+        switch (backend.active_backend) {
+            .quickjs, .quickjs_ng => {
+                const qjs_mod = @import("../backend.zig").ActiveEngineModule;
+                qjs_mod.qjsUninstallInterruptHandler(inst.engine_handles.runtime);
             },
+            .jsc => if (!state.cooperative) {
+                const jsc_mod = @import("../backend/jsc.zig");
+                const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(inst.engine_handles.ctx));
+                jsc_mod.jscUninstallInterruptHandler(group);
+            },
+            .escargot, .hermes, .jsvm, .v8 => {},
         }
     }
 

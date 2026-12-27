@@ -50,7 +50,6 @@ pub const TimerData = struct {
     timer: event_loop.Timer = .{},
     allocator: std.mem.Allocator,
     resources: *@import("resource_limits.zig").Budget,
-    backend_tag: backend.BackendType,
     ctx_addr: usize,
     callback_storage: [value_storage_size]u8 = undefined,
     callback_len: u8,
@@ -200,7 +199,7 @@ fn ctxToAddr(ctx: ActiveEngine.Context) usize {
     }
 }
 
-/// Type-erased schedule for primary and packed-alt timer bridges. `callback_bytes` must match `valueByteSize(instance.backendTag())`.
+/// Schedule a timer with a type-erased callback. `callback_bytes` must contain exactly `@sizeOf(ActiveEngine.Value)` bytes.
 pub fn scheduleOpaque(
     instance_id: i32,
     ctx_addr: usize,
@@ -216,7 +215,6 @@ pub fn scheduleOpaque(
         is_interval: bool,
         async_trace: ?async_stack.Trace,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?i32 {
-            const tag = inst.backendTag();
             const expected = @sizeOf(ActiveEngine.Value);
             if (expected == 0 or self.callback_bytes.len != expected) return null;
             if (inst.teardown_pending or !inst.resources.reserve(.timer, 0)) return null;
@@ -228,7 +226,6 @@ pub fn scheduleOpaque(
             data.* = .{
                 .resources = inst.resources,
                 .allocator = inst.timers.allocator,
-                .backend_tag = tag,
                 .ctx_addr = self.ctx_addr,
                 .callback_len = 0,
                 .timer_id = id,

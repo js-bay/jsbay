@@ -864,7 +864,8 @@ public final class Engine {
         }
         return
       }
-      return try finishClose(binding: pending, detachStatus: JSBAY_OK, detached: true, retryDetach: pending != nil)
+      return try finishClose(
+        binding: pending, detachStatus: JSBAY_OK, detached: true, retryDetach: pending != nil)
     }
     isOpen = false
     Engine.live.removeValue(forKey: id)
@@ -877,11 +878,13 @@ public final class Engine {
       detachStatus = jsbay_engine_detach_loop(id)
     }
     let detached = binding == nil || detachStatus.rawValue == JSBAY_OK.rawValue
-    try finishClose(binding: binding, detachStatus: detachStatus, detached: detached, retryDetach: false)
+    try finishClose(
+      binding: binding, detachStatus: detachStatus, detached: detached, retryDetach: false)
   }
 
   private func finishClose(
-    binding: UnsafeMutableRawPointer?, detachStatus: jsbay_status_t, detached: Bool, retryDetach: Bool
+    binding: UnsafeMutableRawPointer?, detachStatus: jsbay_status_t, detached: Bool,
+    retryDetach: Bool
   ) throws {
     var detachStatus = detachStatus
     var detached = detached

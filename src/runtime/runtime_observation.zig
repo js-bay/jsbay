@@ -21,36 +21,34 @@ pub const MemoryUsage = extern struct {
 /// Force a GC pass on the runtime. Must be called on the engine's owning thread. Returns false if the instance was never created.
 pub fn runGc(instance_id: i32) bool {
     const inst = instance_map.getInstance(instance_id) orelse return false;
-    switch (inst.engine_handles) {
-        .mono => |m| switch (backend.active_backend) {
-            .quickjs, .quickjs_ng => {
-                const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                qjs_mod.qjsRunGc(m.runtime);
-            },
-            .jsc => {
-                const jsc_mod = @import("../backend/jsc.zig");
-                jsc_mod.jscRunGc(@ptrCast(m.ctx));
-            },
-            .escargot => {
-                if (comptime backend.isEscargotBackend(backend.active_backend)) {
-                    @import("../backend/escargot.zig").EscargotBackend.runGc(m.runtime);
-                }
-            },
-            .hermes => {
-                if (comptime backend.isHermesBackend(backend.active_backend)) {
-                    @import("../backend/hermes.zig").HermesBackend.runGc(m.runtime);
-                }
-            },
-            .jsvm => {
-                if (comptime backend.isJsvmBackend(backend.active_backend)) {
-                    @import("../backend/jsvm.zig").JsvmBackend.runGc(m.runtime);
-                }
-            },
-            .v8 => {
-                if (comptime backend.isV8Backend(backend.active_backend)) {
-                    @import("../backend/v8.zig").V8Backend.runGc(m.runtime);
-                }
-            },
+    switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => {
+            const qjs_mod = @import("../backend.zig").ActiveEngineModule;
+            qjs_mod.qjsRunGc(inst.engine_handles.runtime);
+        },
+        .jsc => {
+            const jsc_mod = @import("../backend/jsc.zig");
+            jsc_mod.jscRunGc(@ptrCast(inst.engine_handles.ctx));
+        },
+        .escargot => {
+            if (comptime backend.isEscargotBackend(backend.active_backend)) {
+                @import("../backend/escargot.zig").EscargotBackend.runGc(inst.engine_handles.runtime);
+            }
+        },
+        .hermes => {
+            if (comptime backend.isHermesBackend(backend.active_backend)) {
+                @import("../backend/hermes.zig").HermesBackend.runGc(inst.engine_handles.runtime);
+            }
+        },
+        .jsvm => {
+            if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                @import("../backend/jsvm.zig").JsvmBackend.runGc(inst.engine_handles.runtime);
+            }
+        },
+        .v8 => {
+            if (comptime backend.isV8Backend(backend.active_backend)) {
+                @import("../backend/v8.zig").V8Backend.runGc(inst.engine_handles.runtime);
+            }
         },
     }
     return true;
@@ -59,17 +57,15 @@ pub fn runGc(instance_id: i32) bool {
 /// Cap the QuickJS-managed heap of this runtime at `bytes` (0 = unlimited). This does not cap allocations outside QuickJS, so it is not a process-RSS limit. Must be called on the engine's owning thread before the script it should bound runs. QuickJS: enforced via `JS_SetMemoryLimit` (GC is triggered on the next allocation past the cap). JSC: no public C API exists, so this operation is unsupported and returns false. Returns false when the instance was never created.
 pub fn setMemoryLimit(instance_id: i32, bytes: u64) bool {
     const inst = instance_map.getInstance(instance_id) orelse return false;
-    switch (inst.engine_handles) {
-        // Comptime switch: do not call ActiveEngineModule.qjs* when primary is JSC (Zig still typechecks the dead runtime `if`).
-        .mono => |m| switch (backend.active_backend) {
-            .quickjs, .quickjs_ng => {
-                const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                const capped: usize = std.math.cast(usize, bytes) orelse std.math.maxInt(usize);
-                qjs_mod.qjsSetMemoryLimit(m.runtime, capped);
-                return true;
-            },
-            .jsc, .escargot, .hermes, .jsvm, .v8 => return false,
+    // The comptime switch keeps QuickJS calls out of JSC builds.
+    switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => {
+            const qjs_mod = @import("../backend.zig").ActiveEngineModule;
+            const capped: usize = std.math.cast(usize, bytes) orelse std.math.maxInt(usize);
+            qjs_mod.qjsSetMemoryLimit(inst.engine_handles.runtime, capped);
+            return true;
         },
+        .jsc, .escargot, .hermes, .jsvm, .v8 => return false,
     }
 }
 
@@ -119,36 +115,34 @@ pub fn noteIdle(instance_id: i32) bool {
 
     // Resolve the runtime again after the lock. A destroy that won the race must not be followed by a GC on a freed runtime.
     const live = instance_map.getInstance(instance_id) orelse return false;
-    switch (live.engine_handles) {
-        .mono => |m| switch (backend.active_backend) {
-            .quickjs, .quickjs_ng => {
-                const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                qjs_mod.qjsRunGc(m.runtime);
-            },
-            .jsc => {
-                const jsc_mod = @import("../backend/jsc.zig");
-                jsc_mod.jscRunGc(@ptrCast(m.ctx));
-            },
-            .escargot => {
-                if (comptime backend.isEscargotBackend(backend.active_backend)) {
-                    @import("../backend/escargot.zig").EscargotBackend.runGc(m.runtime);
-                }
-            },
-            .hermes => {
-                if (comptime backend.isHermesBackend(backend.active_backend)) {
-                    @import("../backend/hermes.zig").HermesBackend.runGc(m.runtime);
-                }
-            },
-            .jsvm => {
-                if (comptime backend.isJsvmBackend(backend.active_backend)) {
-                    @import("../backend/jsvm.zig").JsvmBackend.runGc(m.runtime);
-                }
-            },
-            .v8 => {
-                if (comptime backend.isV8Backend(backend.active_backend)) {
-                    @import("../backend/v8.zig").V8Backend.runGc(m.runtime);
-                }
-            },
+    switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => {
+            const qjs_mod = @import("../backend.zig").ActiveEngineModule;
+            qjs_mod.qjsRunGc(live.engine_handles.runtime);
+        },
+        .jsc => {
+            const jsc_mod = @import("../backend/jsc.zig");
+            jsc_mod.jscRunGc(@ptrCast(live.engine_handles.ctx));
+        },
+        .escargot => {
+            if (comptime backend.isEscargotBackend(backend.active_backend)) {
+                @import("../backend/escargot.zig").EscargotBackend.runGc(live.engine_handles.runtime);
+            }
+        },
+        .hermes => {
+            if (comptime backend.isHermesBackend(backend.active_backend)) {
+                @import("../backend/hermes.zig").HermesBackend.runGc(live.engine_handles.runtime);
+            }
+        },
+        .jsvm => {
+            if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                @import("../backend/jsvm.zig").JsvmBackend.runGc(live.engine_handles.runtime);
+            }
+        },
+        .v8 => {
+            if (comptime backend.isV8Backend(backend.active_backend)) {
+                @import("../backend/v8.zig").V8Backend.runGc(live.engine_handles.runtime);
+            }
         },
     }
     return true;
@@ -196,72 +190,70 @@ fn idleSlot(instance_id: i32) ?*IdleSlot {
 /// Snapshot memory usage. Returns null if the instance was never created. Backends that don't expose memory stats populate zeros.
 pub fn getMemoryUsage(instance_id: i32) ?MemoryUsage {
     const inst = instance_map.getInstance(instance_id) orelse return null;
-    switch (inst.engine_handles) {
-        .mono => |m| switch (backend.active_backend) {
-            .quickjs, .quickjs_ng => {
-                const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-                const snap = qjs_mod.qjsMemoryUsage(m.runtime);
+    switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => {
+            const qjs_mod = @import("../backend.zig").ActiveEngineModule;
+            const snap = qjs_mod.qjsMemoryUsage(inst.engine_handles.runtime);
+            return .{
+                .malloc_count = snap.malloc_count,
+                .malloc_size = snap.malloc_size,
+                .malloc_limit = snap.malloc_limit,
+                .memory_used_count = snap.memory_used_count,
+                .memory_used_size = snap.memory_used_size,
+                .atom_count = snap.atom_count,
+                .atom_size = snap.atom_size,
+                .obj_count = snap.obj_count,
+                .obj_size = snap.obj_size,
+                .shape_count = snap.shape_count,
+            };
+        },
+        .jsc => return .{},
+        .escargot => {
+            if (comptime backend.isEscargotBackend(backend.active_backend)) {
+                const esc = @import("../backend/escargot/c_api.zig");
+                const heap: u64 = esc.escargot_runtime_heap_size(inst.engine_handles.runtime);
+                const total: u64 = esc.escargot_runtime_total_size(inst.engine_handles.runtime);
                 return .{
-                    .malloc_count = snap.malloc_count,
-                    .malloc_size = snap.malloc_size,
-                    .malloc_limit = snap.malloc_limit,
-                    .memory_used_count = snap.memory_used_count,
-                    .memory_used_size = snap.memory_used_size,
-                    .atom_count = snap.atom_count,
-                    .atom_size = snap.atom_size,
-                    .obj_count = snap.obj_count,
-                    .obj_size = snap.obj_size,
-                    .shape_count = snap.shape_count,
+                    .malloc_size = total,
+                    .memory_used_size = heap,
                 };
-            },
-            .jsc => return .{},
-            .escargot => {
-                if (comptime backend.isEscargotBackend(backend.active_backend)) {
-                    const esc = @import("../backend/escargot/c_api.zig");
-                    const heap: u64 = esc.escargot_runtime_heap_size(m.runtime);
-                    const total: u64 = esc.escargot_runtime_total_size(m.runtime);
+            }
+            return .{};
+        },
+        .hermes => {
+            if (comptime backend.isHermesBackend(backend.active_backend)) {
+                const hermes = @import("../backend/hermes/c_api.zig");
+                return .{
+                    .malloc_size = hermes.hermes_runtime_allocated_bytes(inst.engine_handles.runtime),
+                    .memory_used_size = hermes.hermes_runtime_heap_size(inst.engine_handles.runtime),
+                };
+            }
+            return .{};
+        },
+        .jsvm => {
+            if (comptime backend.isJsvmBackend(backend.active_backend)) {
+                if (@import("../backend/jsvm.zig").JsvmBackend.heapStats(inst.engine_handles.runtime)) |st| {
                     return .{
-                        .malloc_size = total,
-                        .memory_used_size = heap,
+                        .malloc_size = st.total,
+                        .memory_used_size = st.used,
                     };
                 }
-                return .{};
-            },
-            .hermes => {
-                if (comptime backend.isHermesBackend(backend.active_backend)) {
-                    const hermes = @import("../backend/hermes/c_api.zig");
-                    return .{
-                        .malloc_size = hermes.hermes_runtime_allocated_bytes(m.runtime),
-                        .memory_used_size = hermes.hermes_runtime_heap_size(m.runtime),
-                    };
-                }
-                return .{};
-            },
-            .jsvm => {
-                if (comptime backend.isJsvmBackend(backend.active_backend)) {
-                    if (@import("../backend/jsvm.zig").JsvmBackend.heapStats(m.runtime)) |st| {
-                        return .{
-                            .malloc_size = st.total,
-                            .memory_used_size = st.used,
-                        };
-                    }
-                }
-                return .{};
-            },
-            .v8 => {
-                if (comptime backend.isV8Backend(backend.active_backend)) {
-                    const v8c = @import("../backend/v8/c_api.zig");
-                    var allocated: u64 = 0;
-                    var heap_size: u64 = 0;
-                    var malloc_bytes: u64 = 0;
-                    v8c.v8_runtime_memory_usage(m.runtime, &allocated, &heap_size, &malloc_bytes);
-                    return .{
-                        .malloc_size = heap_size + malloc_bytes,
-                        .memory_used_size = allocated,
-                    };
-                }
-                return .{};
-            },
+            }
+            return .{};
+        },
+        .v8 => {
+            if (comptime backend.isV8Backend(backend.active_backend)) {
+                const v8c = @import("../backend/v8/c_api.zig");
+                var allocated: u64 = 0;
+                var heap_size: u64 = 0;
+                var malloc_bytes: u64 = 0;
+                v8c.v8_runtime_memory_usage(inst.engine_handles.runtime, &allocated, &heap_size, &malloc_bytes);
+                return .{
+                    .malloc_size = heap_size + malloc_bytes,
+                    .memory_used_size = allocated,
+                };
+            }
+            return .{};
         },
     }
 }

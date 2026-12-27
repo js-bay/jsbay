@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const sync = @import("zev");
-const host_value = @import("../../abi/host_value.zig");
+const host_value = @import("../../host_value.zig");
 const common = @import("common.zig");
 
 const jsc = common.jsc;

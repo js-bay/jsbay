@@ -267,7 +267,13 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
     switch (backend.active_backend) {
         .quickjs, .quickjs_ng => {
             const ctx = ctxFor(instance_id) orelse return .unsupported;
-            return if (backend.ActiveEngineModule.exception.setErrorObserver(ctx, instance_id, observer, userdata)) .applied else .out_of_memory;
+            const exception = backend.ActiveEngineModule.exception;
+            const target: ?exception.ErrorObserver = if (observer) |func| .{
+                .dispatch = quickjsObserverTrampoline,
+                .observer = func,
+                .userdata = userdata,
+            } else null;
+            return if (exception.setErrorObserver(ctx, instance_id, target)) .applied else .out_of_memory;
         },
         .escargot => {
             const ctx = ctxFor(instance_id) orelse return .unsupported;
@@ -301,6 +307,29 @@ pub fn setErrorObserver(instance_id: i32, observer: ?ErrorObserver, userdata: ?*
         },
         .jsc, .jsvm, .v8 => return .unsupported,
     }
+}
+
+fn quickjsObserverTrampoline(
+    target: backend.ActiveEngineModule.exception.ErrorObserver,
+    instance_id: i32,
+    kind: @import("../types.zig").ErrorKind,
+    promise_val: ?ActiveEngine.Value,
+    value_val: ActiveEngine.Value,
+) void {
+    const api_value = @import("../abi/api_value.zig");
+    const types = @import("../types.zig");
+    const promise_handle = if (promise_val) |value| api_value.putBorrowed(instance_id, value) orelse return else 0;
+    defer if (promise_handle != 0) api_value.revokeBorrowed(promise_handle);
+    const value_handle = api_value.putBorrowed(instance_id, value_val) orelse return;
+    defer api_value.revokeBorrowed(value_handle);
+    const event = types.ErrorEvent{
+        .struct_size = @sizeOf(types.ErrorEvent),
+        .kind = kind,
+        .engine = if (instance_map.generationOf(instance_id)) |gen| engine_handle_codec.encode(instance_id, gen) else 0,
+        .promise = promise_handle,
+        .value = value_handle,
+    };
+    target.observer(&event, target.userdata);
 }
 
 // Escargot typed observers are kept on the engine instance; the bridge calls back with borrowed Escargot values and the instance id.

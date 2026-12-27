@@ -7,6 +7,73 @@ const engine = @import("../engine.zig");
 const engine_thread = @import("../runtime/owner_admission.zig");
 const c_api = @import("../c_api.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
+const host_value = @import("../abi/host_value.zig");
+
+const HostArguments = struct {
+    expected: []const []const u8 = &.{},
+    calls: usize = 0,
+
+    fn check(_: i32, data: ?*anyopaque, argc: u32, argv: ?[*]const host_value.HostValue, _: *host_value.HostValue) callconv(.c) c_int {
+        const self: *HostArguments = @ptrCast(@alignCast(data.?));
+        self.calls += 1;
+        if (argc != self.expected.len) return 1;
+        const args = argv orelse return 1;
+        for (self.expected, 0..) |expected, i| {
+            const arg = args[i];
+            if (arg.tag != host_value.tag_string or arg.len != expected.len) return 1;
+            if (arg.len == 0) continue;
+            const bytes = arg.ptr orelse return 1;
+            if (!std.mem.eql(u8, expected, bytes[0..arg.len])) return 1;
+        }
+        return 0;
+    }
+};
+
+test "spike host arguments preserve string bytes across the inline limit" {
+    var allocator = testing.FailingAllocator.init(testing.allocator, .{});
+    var host: HostArguments = .{};
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = allocator.allocator() }));
+    defer engine.destroy(id);
+    try testing.expect(engine_thread.hostInstall(id, "checkArgs", HostArguments.check, &host));
+
+    const expected = [_][]const u8{ "a\x00b", "", "c", "d", "e", "f", "g", "h", "i" };
+    host.expected = expected[0..1];
+    try helpers.evalOk(id, "checkArgs('a\\x00b')");
+    host.expected = expected[0..8];
+    try helpers.evalOk(id, "checkArgs('a\\x00b', '', 'c', 'd', 'e', 'f', 'g', 'h')");
+    host.expected = &expected;
+    try helpers.evalOk(id, "checkArgs('a\\x00b', '', 'c', 'd', 'e', 'f', 'g', 'h', 'i')");
+    try testing.expectEqual(@as(usize, 3), host.calls);
+}
+
+test "spike host arguments release partial conversions and skip the callback on OOM" {
+    var allocator = testing.FailingAllocator.init(testing.allocator, .{});
+    var host: HostArguments = .{};
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .allocator = allocator.allocator() }));
+    defer engine.destroy(id);
+    try testing.expect(engine_thread.hostInstall(id, "checkArgs", HostArguments.check, &host));
+
+    // Use the backend directly to isolate argument allocations from debugger and exception reporting.
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    const cases = [_]struct { script: []const u8, array_allocations: usize }{
+        .{ .script = "checkArgs('first', 'second')", .array_allocations = 0 },
+        .{ .script = "checkArgs('first', 'second', 3, 4, 5, 6, 7, 8, 9)", .array_allocations = 2 },
+    };
+    for (cases) |case| {
+        const live_bytes = allocator.allocated_bytes - allocator.freed_bytes;
+        allocator.has_induced_failure = false;
+        allocator.fail_index = allocator.alloc_index + case.array_allocations + 1;
+        const result = backend.ActiveEngine.eval(ctx, case.script, "<test>");
+        defer helpers.freeEvalResult(result);
+        allocator.fail_index = std.math.maxInt(usize);
+        try testing.expect(allocator.has_induced_failure);
+        try testing.expectEqual(@as(usize, 0), host.calls);
+        try testing.expectEqual(live_bytes, allocator.allocated_bytes - allocator.freed_bytes);
+        try testing.expect(std.mem.indexOf(u8, result.err orelse return error.ExpectedException, "out of memory") != null);
+    }
+}
 
 test "spike smoke: Global survives unrelated eval" {
     if (comptime !backend.isSpikeBackend(backend.active_backend)) return error.SkipZigTest;

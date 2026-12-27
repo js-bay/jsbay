@@ -201,7 +201,7 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `JSBAY_LOCAL_FALSE` | `include/jsbay.h` | `((jsbay_local_t)0xFFF9000000000000ULL)` |
 | `JSBAY_LOCAL_TRUE` | `include/jsbay.h` | `((jsbay_local_t)0xFFF9000000000001ULL)` |
 
-## Inline local-value helpers (13)
+## Inline local-value helpers (14)
 
 | Helper | Header | Signature |
 | --- | --- | --- |
@@ -217,6 +217,7 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `JSBAY_LOCAL_IS_DOUBLE` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_DOUBLE(jsbay_local_t v)` |
 | `JSBAY_LOCAL_IS_NUMBER` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_NUMBER(jsbay_local_t v)` |
 | `JSBAY_LOCAL_AS_F64` | `include/jsbay.h` | `static inline double JSBAY_LOCAL_AS_F64(jsbay_local_t v)` |
+| `JSBAY_LOCAL_UTF8_VALID_` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_UTF8_VALID_(const uint8_t *s, size_t n)` |
 | `JSBAY_LOCAL_IS_SSO` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_SSO(jsbay_local_t v)` |
 
 ## Exported functions (105 total)

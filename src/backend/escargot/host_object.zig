@@ -1,7 +1,7 @@
 //! Escargot host object — Zig trampolines into createExposableObject bridge.
 
 const std = @import("std");
-const host_value = @import("../../abi/host_value.zig");
+const host_value = @import("../../host_value.zig");
 const c_api = @import("c_api.zig");
 const value_mod = @import("value.zig");
 

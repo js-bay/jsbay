@@ -782,6 +782,7 @@ test "late schedule race soft-cancel runs outside state_mutex" {
         fn run(f: *Fixture) void {
             while (!f.entered_schedule.load(.seq_cst)) std.Thread.yield() catch {};
             f.driver.suspendScheduling();
+            f.driver.suspendScheduling();
             f.allow_schedule_return.store(true, .seq_cst);
         }
     };
@@ -903,6 +904,12 @@ test "detach waits for in-flight Host.schedule before cancel" {
 /// Host whose first `cancel` after `block_next_cancel` is armed parks until released, so tests can hold a suspend-side cancel in flight.
 const BlockingCancelHost = struct {
     driver: *js_event_loop.Driver,
+    block_delay: bool = false,
+    block_initial: bool = false,
+    entered_delay: std.atomic.Value(bool) = .init(false),
+    release_delay: std.atomic.Value(bool) = .init(false),
+    delay: u64 = 0,
+    reject: bool = false,
     block_next_cancel: std.atomic.Value(bool) = .init(false),
     entered_cancel: std.atomic.Value(bool) = .init(false),
     allow_cancel_return: std.atomic.Value(bool) = .init(false),
@@ -915,15 +922,20 @@ const BlockingCancelHost = struct {
     task: ?*const fn (?*anyopaque) callconv(.c) void = null,
     task_context: ?*anyopaque = null,
 
-    fn schedule(context: ?*anyopaque, _: u64, task: *const fn (?*anyopaque) callconv(.c) void, task_context: ?*anyopaque) callconv(.c) bool {
+    fn schedule(context: ?*anyopaque, delay_ms: u64, task: *const fn (?*anyopaque) callconv(.c) void, task_context: ?*anyopaque) callconv(.c) bool {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         if (!self.context_alive.load(.seq_cst)) @panic("Host.schedule after context freed");
         if (self.cancel_active.load(.seq_cst)) self.schedule_during_cancel.store(true, .seq_cst);
         _ = self.schedules.fetchAdd(1, .seq_cst);
+        if (self.block_initial or (self.block_delay and delay_ms > 0)) {
+            self.entered_delay.store(true, .seq_cst);
+            while (!self.release_delay.load(.seq_cst)) std.Thread.yield() catch {};
+        }
+        self.delay = delay_ms;
         self.task = task;
         self.task_context = task_context;
         self.pending.store(true, .seq_cst);
-        return true;
+        return !self.reject;
     }
     fn cancel(context: ?*anyopaque) callconv(.c) void {
         const self: *@This() = @ptrCast(@alignCast(context.?));
@@ -974,6 +986,152 @@ const BlockingCancelHost = struct {
         while (!self.entered_cancel.load(.seq_cst)) std.Thread.yield() catch {};
     }
 };
+
+test "an immediate wake cannot be overwritten by a blocked delayed schedule" {
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var host = BlockingCancelHost{ .driver = driver, .block_delay = true };
+    try host.attachPending();
+    var timer: js_event_loop.Timer = .{};
+    timer.init(driver, null, struct {
+        fn fire(_: ?*anyopaque, _: *js_event_loop.Timer) void {}
+    }.fire);
+    defer timer.close();
+    try js_event_loop.Driver.testing.setNow(driver, 100);
+    try timer.startAt(150);
+    const before = host.schedules.load(.seq_cst);
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn wake(h: *BlockingCancelHost) void {
+            while (!h.entered_delay.load(.seq_cst)) std.Thread.yield() catch {};
+            h.driver.wake();
+            h.driver.wake();
+            h.release_delay.store(true, .seq_cst);
+        }
+    }.wake, .{&host});
+    host.task.?(host.task_context);
+    worker.join();
+    try std.testing.expectEqual(before + 2, host.schedules.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 0), host.delay);
+    driver.detach();
+}
+
+test "a turn during cancel keeps the earliest positive deadline as time advances" {
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var host = BlockingCancelHost{ .driver = driver };
+    try host.attachPending();
+    try js_event_loop.Driver.testing.setNow(driver, 100);
+    host.block_next_cancel.store(true, .seq_cst);
+    const worker = try std.Thread.spawn(.{}, js_event_loop.Driver.suspendScheduling, .{driver});
+    host.waitEnteredCancel();
+    const before = host.schedules.load(.seq_cst);
+    driver.resumeScheduling();
+    // A callback already admitted by the Host can finish while cancel is parked.
+    host.task.?(host.task_context);
+    const Deadline = struct {
+        fn read(context: ?*anyopaque) ?u64 {
+            const deadline: *u64 = @ptrCast(@alignCast(context.?));
+            return deadline.*;
+        }
+    };
+    var deadline: u64 = 170;
+    const hooks = js_event_loop.Driver.Hooks{ .context = &deadline, .run_one_task = BlockingCancelHost.runTask, .checkpoint = BlockingCancelHost.checkpoint, .next_task_deadline = Deadline.read };
+    driver.runAttached(hooks);
+    deadline = 150;
+    driver.runAttached(hooks);
+    deadline = 190;
+    driver.runAttached(hooks);
+    js_event_loop.Driver.testing.clampNow(driver, 120);
+    host.allow_cancel_return.store(true, .seq_cst);
+    worker.join();
+    try std.testing.expectEqual(before + 1, host.schedules.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 30), host.delay);
+    driver.detach();
+}
+
+test "detach rejects a new binding and ignores wakes through final cancel" {
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var host = BlockingCancelHost{ .driver = driver };
+    try host.attachPending();
+    host.block_next_cancel.store(true, .seq_cst);
+    const worker = try std.Thread.spawn(.{}, js_event_loop.Driver.detach, .{driver});
+    host.waitEnteredCancel();
+    const before = host.schedules.load(.seq_cst);
+    var next = BlockingCancelHost{ .driver = driver };
+    const result = driver.attach(next.host(), BlockingCancelHost.drive, &next);
+    driver.wake();
+    host.allow_cancel_return.store(true, .seq_cst);
+    worker.join();
+    try std.testing.expectError(error.Attached, result);
+    try std.testing.expectEqual(before, host.schedules.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), next.schedules.load(.seq_cst));
+    try next.attachPending();
+    driver.detach();
+}
+
+test "a rejected attach drains its armed task before a replacement binding can start" {
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var host = BlockingCancelHost{ .driver = driver, .reject = true };
+    host.block_next_cancel.store(true, .seq_cst);
+    const Attempt = struct {
+        result: js_event_loop.Driver.Error!void = {},
+        fn run(self: *@This(), h: *BlockingCancelHost) void {
+            self.result = h.driver.attach(h.host(), BlockingCancelHost.drive, h);
+        }
+    };
+    var attempt: Attempt = .{};
+    const worker = try std.Thread.spawn(.{}, Attempt.run, .{ &attempt, &host });
+    host.waitEnteredCancel();
+    var next = BlockingCancelHost{ .driver = driver };
+    const result = driver.attach(next.host(), BlockingCancelHost.drive, &next);
+    host.allow_cancel_return.store(true, .seq_cst);
+    worker.join();
+    try std.testing.expectError(error.ScheduleFailed, attempt.result);
+    try std.testing.expectError(error.Attached, result);
+    try std.testing.expect(!host.pending.load(.seq_cst));
+    try next.attachPending();
+    try std.testing.expect(driver.isAttached());
+    try std.testing.expect(driver.lastError() == null);
+    driver.detach();
+}
+
+test "a rejected schedule racing detach leaves the replacement binding intact" {
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var host = BlockingCancelHost{ .driver = driver, .reject = true, .block_initial = true };
+    host.block_next_cancel.store(true, .seq_cst);
+    const Attempt = struct {
+        result: js_event_loop.Driver.Error!void = {},
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), h: *BlockingCancelHost) void {
+            self.result = h.driver.attach(h.host(), BlockingCancelHost.drive, h);
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var attempt: Attempt = .{};
+    const attaching = try std.Thread.spawn(.{}, Attempt.run, .{ &attempt, &host });
+    while (!host.entered_delay.load(.seq_cst)) std.Thread.yield() catch {};
+    const detaching = try std.Thread.spawn(.{}, js_event_loop.Driver.detach, .{driver});
+    while (driver.isAttached()) std.Thread.yield() catch {};
+    host.release_delay.store(true, .seq_cst);
+    host.waitEnteredCancel();
+    const returned_early = attempt.returned.load(.seq_cst);
+    host.allow_cancel_return.store(true, .seq_cst);
+    detaching.join();
+    var next = BlockingCancelHost{ .driver = driver };
+    const result = driver.attach(next.host(), BlockingCancelHost.drive, &next);
+    attaching.join();
+    try result;
+    try std.testing.expect(!returned_early);
+    try std.testing.expectError(error.ScheduleFailed, attempt.result);
+    try std.testing.expect(!host.pending.load(.seq_cst));
+    try std.testing.expect(driver.isAttached());
+    try std.testing.expect(driver.lastError() == null);
+    try std.testing.expect(next.pending.load(.seq_cst));
+    driver.detach();
+}
 
 test "detach waits for an in-flight suspend soft-cancel before Host may free context" {
     const driver = try js_event_loop.Driver.create(std.testing.allocator);
@@ -1377,6 +1535,38 @@ test "a host callback completed before schedule returns does not suppress the ne
     try std.testing.expectEqual(@as(usize, 1), fixture.turns);
     driver.wake();
     try std.testing.expectEqual(@as(usize, 2), fixture.turns);
+}
+
+test "a synchronous callback can wake repeatedly without nesting Host schedules" {
+    const Fixture = struct {
+        driver: *js_event_loop.Driver,
+        turns: usize = 0,
+        scheduling: bool = false,
+        nested: bool = false,
+
+        fn schedule(context: ?*anyopaque, _: u64, task: *const fn (?*anyopaque) callconv(.c) void, data: ?*anyopaque) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.scheduling) self.nested = true;
+            self.scheduling = true;
+            task(data);
+            self.scheduling = false;
+            return true;
+        }
+        fn cancel(_: ?*anyopaque) callconv(.c) void {}
+        fn drive(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.turns += 1;
+            if (self.turns < 32) self.driver.wake();
+        }
+    };
+    const driver = try js_event_loop.Driver.create(std.testing.allocator);
+    defer driver.destroy();
+    var fixture = Fixture{ .driver = driver };
+    try driver.attach(.{ .context = &fixture, .schedule = Fixture.schedule, .cancel = Fixture.cancel }, Fixture.drive, &fixture);
+    driver.wake();
+    try std.testing.expectEqual(@as(usize, 33), fixture.turns);
+    try std.testing.expect(!fixture.nested);
+    driver.detach();
 }
 
 test "testing.advance installs Loop virtual clock for now and timers" {

@@ -96,13 +96,14 @@ pub fn checkpointAfterExecution(execution: *Execution, ctx: ActiveEngine.Context
     execution.endBudget();
 }
 
-/// Packed variant of checkpointAfterExecution.
+/// Look up the instance after leaving the scheduler scope and drain pending work before releasing the budget.
 pub fn checkpointInstanceAfterExecution(execution: *Execution) void {
     execution.endScheduler();
     const instance = instance_map.getInstance(execution.instance_id);
-    if (instance) |inst| switch (inst.engine_handles) {
-        .mono => |m| if (ActiveEngine.hasPendingCheckpointWork(m.ctx)) checkpoint(execution.instance_id, m.ctx),
-    };
+    if (instance) |inst| {
+        const ctx = inst.engine_handles.ctx;
+        if (ActiveEngine.hasPendingCheckpointWork(ctx)) checkpoint(execution.instance_id, ctx);
+    }
     execution.endBudget();
 }
 
@@ -200,18 +201,15 @@ pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
     }
 }
 
-/// Drain microtasks for mono or packed-alt instances (packed-alt must not use ActiveEngine.Context).
+/// Drain microtasks for the instance.
 pub fn checkpointInstance(instance_id: i32) void {
     const instance = instance_map.getInstance(instance_id) orelse return;
     var cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else execution_cpu.Scope{};
     defer cpu_scope.end();
-    switch (instance.engine_handles) {
-        .mono => |m| checkpoint(instance_id, m.ctx),
-    }
+    checkpoint(instance_id, instance.engine_handles.ctx);
 }
 
 pub fn backendDrainAllowed(raw_ctx: ?*anyopaque) bool {
-    // Resolve by stored context address so packed-alt (non-primary) contexts are not passed through the primary ActiveEngine.instanceIdFromCtx.
     const id = instance_map.findByContextAddr(@intFromPtr(raw_ctx orelse return true)) orelse return true;
     const instance = instance_map.getInstance(id) orelse return true;
     return instance.loop.scheduler.consumeBackendDrain();

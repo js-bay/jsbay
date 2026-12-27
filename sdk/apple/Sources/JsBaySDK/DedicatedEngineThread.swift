@@ -61,8 +61,7 @@ public final class DedicatedEngineThread: @unchecked Sendable {
   }
 
   /// Starts an engine on a private dedicated thread.
-  public static func start(limits: ResourceLimits? = nil) throws -> DedicatedEngineThread
-  {
+  public static func start(limits: ResourceLimits? = nil) throws -> DedicatedEngineThread {
     try DedicatedEngineThread(limits: limits)
   }
 

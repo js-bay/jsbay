@@ -1,6 +1,6 @@
 //! V8 host object via NamedPropertyHandlerConfiguration bridge.
 const std = @import("std");
-const host_value = @import("../../abi/host_value.zig");
+const host_value = @import("../../host_value.zig");
 const instance_map = @import("../../runtime/instance_map.zig");
 const c_api = @import("c_api.zig");
 const value_mod = @import("value.zig");

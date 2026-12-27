@@ -146,7 +146,7 @@ pub fn requestInterruptStatus(instance_id: i32) ControlRequestResult {
     return .ok;
 }
 
-test "instance interrupt support follows the selected packed backend" {
+test "instance interrupt support follows the selected backend" {
     try std.testing.expect(supportsMidScriptUserInterruptForBackend(.quickjs_ng, false));
     try std.testing.expect(supportsMidScriptUserInterruptForBackend(.quickjs, false));
     try std.testing.expect(!supportsMidScriptUserInterruptForBackend(.jsc, false));
@@ -776,12 +776,10 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
     }
 
     const period_sec = @as(f64, @floatFromInt(millis)) / 1000.0;
-    switch (inst.engine_handles) {
-        .mono => |m| if (comptime backend.active_traits.supports_jsc_interrupt) {
-            const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(interrupt_state);
-            const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(m.ctx));
-            jsc_mod.jscArmWatchdogPeriod(group, jsc_state, period_sec);
-        },
+    if (comptime backend.active_traits.supports_jsc_interrupt) {
+        const jsc_state: *jsc_mod.JscInterruptState = @ptrCast(interrupt_state);
+        const group = jsc_mod.jsc.JSContextGetGroup(@ptrCast(inst.engine_handles.ctx));
+        jsc_mod.jscArmWatchdogPeriod(group, jsc_state, period_sec);
     }
 }
 

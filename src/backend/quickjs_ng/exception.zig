@@ -3,7 +3,6 @@
 const c = @import("c_api.zig");
 const backend_mod = @import("../../backend.zig");
 const runtime_control = @import("../../runtime/runtime_control.zig");
-const api_value = @import("../../abi/api_value.zig");
 const types = @import("../../types.zig");
 const inspector_exceptions = @import("../../inspector/root.zig").exceptions;
 
@@ -11,7 +10,6 @@ const shared = @import("../quickjs_common/exception.zig").create(
     c,
     backend_mod,
     runtime_control,
-    api_value,
     types,
     inspector_exceptions,
     true,
@@ -24,6 +22,7 @@ pub const jsonStringify = shared.jsonStringify;
 pub const valueToStringAlloc = shared.valueToStringAlloc;
 pub const valueToString = shared.valueToString;
 pub const RejectionTracker = shared.RejectionTracker;
+pub const ErrorObserver = shared.ErrorObserver;
 pub const reportAsyncUncaught = shared.reportAsyncUncaught;
 pub const setRejectionTracker = shared.setRejectionTracker;
 pub const setErrorObserver = shared.setErrorObserver;

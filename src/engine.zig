@@ -15,14 +15,9 @@ const ActiveEngine = backend.ActiveEngine;
 
 pub const EvalResult = types.EvalResult;
 pub const instance_not_found_err = "Instance not found";
-const unsupported_module_entry_err = "ES module operations are not supported for packed secondary instances";
 
 fn missingInstanceResult() EvalResult {
     return .{ .result = null, .err = instance_not_found_err, .err_is_heap = false };
-}
-
-fn unsupportedModuleEntryResult() EvalResult {
-    return .{ .result = null, .err = unsupported_module_entry_err, .err_is_heap = false };
 }
 
 /// A transport close can leave Inspector cleanup pending when its owner task could not be posted. Check again at the concrete evaluator boundary: the context is now admitted and any direct host evaluation must not execute with the former session's debugger hook still armed.
@@ -212,7 +207,7 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
             .execution_cpu = execution_cpu,
             .instance_id = instance_id,
             .execution_policy = config.execution_policy,
-            .engine_handles = .{ .mono = .{ .runtime = runtime, .ctx = ctx } },
+            .engine_handles = .{ .runtime = runtime, .ctx = ctx },
             .loop = loop,
             .timers = timers.TimerRegistry.initWithAllocator(alloc),
             .log_handler = config.log_handler,
@@ -290,12 +285,9 @@ pub fn evalScriptWithOptions(instance_id: i32, script: []const u8, filename: []c
     debugger_mod.noteScript(instance_id, filename, script);
     debugger_mod.clearExceptionHold(instance_id);
     const result = if (options.stringify_result)
-        switch (inst.engine_handles) {
-            .mono => |m| ActiveEngine.eval(m.ctx, script, filename),
-        }
-    else switch (inst.engine_handles) {
-        .mono => |m| ActiveEngine.evalDiscardingResult(m.ctx, script, filename),
-    };
+        ActiveEngine.eval(inst.engine_handles.ctx, script, filename)
+    else
+        ActiveEngine.evalDiscardingResult(inst.engine_handles.ctx, script, filename);
     @import("runtime/js_scheduler.zig").checkpointInstanceAfterExecution(&execution);
     _ = ptrs;
     if (options.report_uncaught) {
@@ -313,7 +305,7 @@ pub fn evalScriptTyped(instance_id: i32, script: []const u8, filename: []const u
 
 /// Evaluate JavaScript as an ES module. Top-level `import` statements are resolved via `EngineConfig.module_loader` if configured; otherwise module imports raise a ReferenceError at evaluation time.
 ///
-/// JSC backend: returns an error `EvalResult` ("JSC backend does not support ES modules (use QuickJS)"). Packed secondary instances return an unsupported error because module evaluation requires a primary-backend context.
+/// The JSC backend returns an error `EvalResult` because it does not support ES modules.
 pub fn evalModule(instance_id: i32, source: []const u8, filename: []const u8) EvalResult {
     if (instance_map.getPtrs(instance_id) == null) return missingInstanceResult();
     const engine_thread = @import("runtime/owner_admission.zig");
@@ -363,7 +355,7 @@ pub fn evalModule(instance_id: i32, source: []const u8, filename: []const u8) Ev
     return result;
 }
 
-/// Resolve + load the entry specifier via the configured module loader and evaluate the result as an ES module. Returns an error `EvalResult` when no loader is configured, when the loader returns false, when the JSC backend is active, or for packed secondary instances.
+/// Resolve + load the entry specifier via the configured module loader and evaluate the result as an ES module. Returns an error `EvalResult` when no loader is configured, when the loader returns false, or when the JSC backend is active.
 pub fn importModule(instance_id: i32, entry_specifier: []const u8) EvalResult {
     if (instance_map.getPtrs(instance_id) == null) return missingInstanceResult();
     const engine_thread = @import("runtime/owner_admission.zig");
@@ -729,16 +721,14 @@ pub fn runGc(instance_id: i32) void {
     defer finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return;
     const inst = instance_map.getInstance(instance_id) orelse return;
-    switch (inst.engine_handles) {
-        .mono => |m| switch (backend.active_backend) {
-            .quickjs, .quickjs_ng => ActiveEngine.runGc(m.runtime),
-            .jsc => {
-                const jsc_mod = @import("backend/jsc.zig");
-                jsc_mod.JSSynchronousEdenCollectForDebugging(@ptrCast(m.ctx));
-                jsc_mod.JSSynchronousGarbageCollectForDebugging(@ptrCast(m.ctx));
-            },
-            .escargot, .hermes, .jsvm, .v8 => ActiveEngine.runGc(m.runtime),
+    switch (backend.active_backend) {
+        .quickjs, .quickjs_ng => ActiveEngine.runGc(inst.engine_handles.runtime),
+        .jsc => {
+            const jsc_mod = @import("backend/jsc.zig");
+            jsc_mod.JSSynchronousEdenCollectForDebugging(@ptrCast(inst.engine_handles.ctx));
+            jsc_mod.JSSynchronousGarbageCollectForDebugging(@ptrCast(inst.engine_handles.ctx));
         },
+        .escargot, .hermes, .jsvm, .v8 => ActiveEngine.runGc(inst.engine_handles.runtime),
     }
 }
 
@@ -899,15 +889,12 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
 
 fn freeInstanceRuntime(instance_id: i32, instance: *instance_map.EngineInstance) void {
     debugger_mod.detach(instance_id);
-    switch (instance.engine_handles) {
-        .mono => |m| {
-            if (m.ctx != null and m.runtime != null) {
-                ActiveEngine.runGc(m.runtime);
-                ActiveEngine.freeContext(m.ctx);
-                ActiveEngine.runGc(m.runtime);
-                ActiveEngine.freeRuntime(m.runtime);
-            }
-        },
+    const handles = instance.engine_handles;
+    if (handles.ctx != null and handles.runtime != null) {
+        ActiveEngine.runGc(handles.runtime);
+        ActiveEngine.freeContext(handles.ctx);
+        ActiveEngine.runGc(handles.runtime);
+        ActiveEngine.freeRuntime(handles.runtime);
     }
     @import("inspector/async_stack.zig").deinitInstance(instance_id);
 }

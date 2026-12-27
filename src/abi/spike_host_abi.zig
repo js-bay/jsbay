@@ -267,16 +267,16 @@ fn trampoline(
                 };
             }
         } else if (backend.ActiveEngine.isString(ctx, val)) {
-            if (backend.ActiveEngine.valueToStringVal(ctx, val)) |bytes| {
-                strs[i] = @constCast(bytes);
-                hv[i] = .{
-                    .tag = host_value.tag_string,
-                    .reserved = 0,
-                    .number = 0,
-                    .ptr = bytes.ptr,
-                    .len = bytes.len,
-                };
-            }
+            const bytes = backend.ActiveEngine.valueToStringAlloc(call_alloc, ctx, val) orelse
+                return throwMsg(ctx, "out of memory");
+            strs[i] = bytes;
+            hv[i] = .{
+                .tag = host_value.tag_string,
+                .reserved = 0,
+                .number = 0,
+                .ptr = bytes.ptr,
+                .len = bytes.len,
+            };
         }
     }
 
