@@ -142,10 +142,12 @@ pub const EngineOptionsC = extern struct {
     execution_policy: c_int = 0,
 };
 
+pub const abi_allocator: std.mem.Allocator = std.heap.c_allocator;
+
 pub fn ensureValueRegistry() void {
-    _ = api_value.ensureInitialized(std.heap.c_allocator);
-    _ = property_keys.ensureInitialized(std.heap.c_allocator);
-    api_bind.ensureInitialized(std.heap.c_allocator);
+    _ = api_value.ensureInitialized(abi_allocator);
+    _ = property_keys.ensureInitialized(abi_allocator);
+    api_bind.ensureInitialized(abi_allocator);
 }
 
 pub export fn jsbay_engine_create(
@@ -1061,7 +1063,7 @@ pub const SyncBinding = struct {
 pub fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
     const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return));
     if (binding.finalize) |finalize| finalize(binding.user_data);
-    @import("runtime/process_allocator.zig").allocator.destroy(binding);
+    abi_allocator.destroy(binding);
 }
 
 fn syncError(instance_id: i32, message: []const u8, out_exception: *u64) c_int {
@@ -1273,6 +1275,7 @@ fn testThreadEvalCString(
     out_error: *?[*:0]u8,
 ) c_int {
     return engine_thread.evalBytes(
+        abi_allocator,
         @intCast(instance_id),
         bytesOf(src, src_len),
         bytesOf(filename, filename_len),

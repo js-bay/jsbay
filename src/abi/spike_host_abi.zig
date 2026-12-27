@@ -3,13 +3,13 @@
 //! Escargot: Context is thread-affine (Shell creates VM per worker thread). Creating Context on the calling thread then evaluating host globals on the engine thread SEGV's in AtomicString/GC. hostInstall is same-thread only on Escargot: refuse when the engine thread is already running; threadStart refuses if hosts are already installed. Full "create Context on ET" would be a large lifecycle refactor — diminishing returns.
 
 const std = @import("std");
-const process_allocator = @import("../runtime/process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const host_value = @import("host_value.zig");
 
 const Binding = struct {
+    allocator: std.mem.Allocator,
     instance_id: i32,
     func: host_value.HostFn,
     user_data: ?*anyopaque,
@@ -49,6 +49,8 @@ fn unpackToken(token: usize) DecodedToken {
 }
 
 var mutex: sync.Mutex = .{};
+// Process-global slot table uses a fixed lifetime allocator while each Binding uses its instance allocator.
+const slots_allocator: std.mem.Allocator = std.heap.c_allocator;
 var slots: std.ArrayList(SlotEntry) = .empty;
 var free_head: ?usize = null;
 
@@ -70,17 +72,20 @@ pub fn install(
     user_data: ?*anyopaque,
 ) bool {
     if (comptime !backend.isSpikeBackend(backend.active_backend) and !backend.isJsvmBackend(backend.active_backend)) return false;
+    const inst = instance_map.getInstance(instance_id) orelse return false;
+    const alloc = inst.allocator;
     const ptrs = instance_map.getPtrs(instance_id) orelse return false;
     const ctx = ptrs.ctx;
 
-    const name_z = process_allocator.allocator.allocSentinel(u8, name.len, 0) catch return false;
+    const name_z = alloc.allocSentinel(u8, name.len, 0) catch return false;
     @memcpy(name_z, name);
 
-    const binding = process_allocator.allocator.create(Binding) catch {
-        process_allocator.allocator.free(name_z);
+    const binding = alloc.create(Binding) catch {
+        alloc.free(name_z);
         return false;
     };
     binding.* = .{
+        .allocator = alloc,
         .instance_id = instance_id,
         .func = func,
         .user_data = user_data,
@@ -99,14 +104,14 @@ pub fn install(
         const idx = slots.items.len;
         if (idx > slot_mask) {
             mutex.unlock();
-            process_allocator.allocator.free(name_z);
-            process_allocator.allocator.destroy(binding);
+            alloc.free(name_z);
+            alloc.destroy(binding);
             return false;
         }
-        slots.append(process_allocator.allocator, .{ .binding = binding, .generation = 1, .next_free = null }) catch {
+        slots.append(slots_allocator, .{ .binding = binding, .generation = 1, .next_free = null }) catch {
             mutex.unlock();
-            process_allocator.allocator.free(name_z);
-            process_allocator.allocator.destroy(binding);
+            alloc.free(name_z);
+            alloc.destroy(binding);
             return false;
         };
         break :blk .{ .slot = idx, .generation = 1 };
@@ -132,8 +137,8 @@ pub fn install(
 
 fn retireSlotLocked(slot: usize, entry: *SlotEntry, binding: *Binding) void {
     binding.alive = false;
-    process_allocator.allocator.free(binding.name);
-    process_allocator.allocator.destroy(binding);
+    binding.allocator.free(binding.name);
+    binding.allocator.destroy(binding);
     entry.binding = null;
     if (entry.generation < max_gen) {
         entry.generation += 1;
@@ -215,31 +220,32 @@ fn trampoline(
     const decoded = unpackToken(token);
     const call = lookup(decoded.slot, decoded.generation) orelse return throwMsg(ctx, "host binding is gone");
 
+    const call_alloc = if (instance_map.getInstance(call.instance_id)) |inst| inst.allocator else return throwMsg(ctx, "host binding is gone");
     var small: [8]host_value.HostValue = undefined;
     var owned_strings: [8]?[]u8 = @splat(null);
     var heap_args: ?[]host_value.HostValue = null;
     var heap_strs: ?[]?[]u8 = null;
     defer {
         if (heap_strs) |hs| {
-            for (hs) |s| if (s) |b| process_allocator.allocator.free(b);
-            process_allocator.allocator.free(hs);
+            for (hs) |s| if (s) |b| call_alloc.free(b);
+            call_alloc.free(hs);
         } else {
-            for (owned_strings) |s| if (s) |b| process_allocator.allocator.free(b);
+            for (owned_strings) |s| if (s) |b| call_alloc.free(b);
         }
-        if (heap_args) |ha| process_allocator.allocator.free(ha);
+        if (heap_args) |ha| call_alloc.free(ha);
     }
 
     const hv: []host_value.HostValue = if (argc <= small.len)
         small[0..argc]
     else blk: {
-        heap_args = process_allocator.allocator.alloc(host_value.HostValue, argc) catch
+        heap_args = call_alloc.alloc(host_value.HostValue, argc) catch
             return throwMsg(ctx, "out of memory");
         break :blk heap_args.?;
     };
     const strs: []?[]u8 = if (argc <= owned_strings.len)
         owned_strings[0..argc]
     else blk: {
-        heap_strs = process_allocator.allocator.alloc(?[]u8, argc) catch
+        heap_strs = call_alloc.alloc(?[]u8, argc) catch
             return throwMsg(ctx, "out of memory");
         @memset(heap_strs.?, null);
         break :blk heap_strs.?;
@@ -304,9 +310,18 @@ test "spike_host_abi: stale killSlot generation cannot retire reused slot" {
             return 0;
         }
     };
-    const alloc = process_allocator.allocator;
+    const alloc = std.testing.allocator;
+    const saved_slots = slots;
+    const saved_free_head = free_head;
+    slots = .empty;
+    free_head = null;
+    defer {
+        slots.deinit(alloc);
+        slots = saved_slots;
+        free_head = saved_free_head;
+    }
     const b1 = try alloc.create(Binding);
-    b1.* = .{ .instance_id = 9001, .name = try alloc.dupeZ(u8, "f1"), .func = Dummy.call, .user_data = null, .alive = true };
+    b1.* = .{ .allocator = alloc, .instance_id = 9001, .name = try alloc.dupeSentinel(u8, "f1", 0), .func = Dummy.call, .user_data = null, .alive = true };
     mutex.lock();
     const slot_idx = slots.items.len;
     try slots.append(alloc, .{ .binding = b1, .generation = 1, .next_free = null });
@@ -315,7 +330,7 @@ test "spike_host_abi: stale killSlot generation cannot retire reused slot" {
     releaseInstance(9001);
 
     const b2 = try alloc.create(Binding);
-    b2.* = .{ .instance_id = 9002, .name = try alloc.dupeZ(u8, "f2"), .func = Dummy.call, .user_data = null, .alive = true };
+    b2.* = .{ .allocator = alloc, .instance_id = 9002, .name = try alloc.dupeSentinel(u8, "f2", 0), .func = Dummy.call, .user_data = null, .alive = true };
     mutex.lock();
     const reused_slot = free_head.?;
     free_head = slots.items[reused_slot].next_free;

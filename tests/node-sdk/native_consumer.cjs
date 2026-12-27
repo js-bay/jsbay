@@ -153,6 +153,7 @@ async function main() {
     second.close()
   }
   const syncEngine = addon.Engine.create({ mode: 'synchronous' })
+  let pendingSyncRejection
   try {
     assert.equal(typeof syncEngine.id, 'bigint')
     assert.equal(syncEngine.evaluate('40 + 2'), 42)
@@ -160,26 +161,25 @@ async function main() {
     assert.equal(syncEngine.evaluate('addTwo(20, 22)'), 42)
     assert.throws(() => syncEngine.evaluate('throw new TypeError("sync boom")'), /sync boom/)
     assert.equal(await syncEngine.evaluateAsync('Promise.resolve(99)'), 99)
+    pendingSyncRejection = assert.rejects(syncEngine.evaluateAsync('new Promise(() => {})'), /JsBay engine closed/)
   } finally {
     await syncEngine.closeAsync()
   }
+  await pendingSyncRejection
   assert.ok(!addon.Engine.listEngines().includes(syncEngine.id), 'synchronous closeAsync destroys native engine')
   assert.equal(typeof global.gc, 'function', 'native_consumer.cjs must run with --expose-gc')
   const createUnclosedSync = () => {
     const unclosed = addon.Engine.create({ mode: 'synchronous' })
     assert.equal(unclosed.evaluate('1 + 1'), 2)
-    const pending = unclosed.evaluateAsync('new Promise(() => {})')
     assert.ok(addon.Engine.listEngines().includes(unclosed.id), 'synchronous engine is live before GC')
-    return { id: unclosed.id, pending }
+    return unclosed.id
   }
-  const leaked = createUnclosedSync()
-  const leakedRejection = assert.rejects(leaked.pending, /JsBay engine closed/)
-  for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leaked.id); attempt++) {
+  const leakedId = createUnclosedSync()
+  for (let attempt = 0; attempt < 10 && addon.Engine.listEngines().includes(leakedId); attempt++) {
     global.gc()
     await new Promise(resolve => setImmediate(resolve))
   }
-  assert.ok(!addon.Engine.listEngines().includes(leaked.id), 'unclosed synchronous engine is destroyed on GC')
-  await leakedRejection
+  assert.ok(!addon.Engine.listEngines().includes(leakedId), 'unclosed synchronous engine is destroyed on GC')
   console.log('node SDK consumer passed')
 }
 

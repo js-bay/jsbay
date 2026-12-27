@@ -1,6 +1,5 @@
 //! Host function binding, scope entry, synchronous bridge, and async Promise C ABI exports.
 const std = @import("std");
-const process_allocator = @import("runtime/process_allocator.zig");
 const c_api = @import("c_api.zig");
 const types = c_api.types;
 const api_bind = c_api.api_bind;
@@ -155,10 +154,10 @@ pub export fn jsbay_engine_bind_sync(engine_raw: u64, name_arg: Utf8, start: ?Na
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name) or timeout_ms == 0) return API_INVALID_ARGUMENT;
     const start_fn = start orelse return API_INVALID_ARGUMENT;
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const binding = process_allocator.allocator.create(SyncBinding) catch return API_OUT_OF_MEMORY;
+    const binding = c_api.abi_allocator.create(SyncBinding) catch return API_OUT_OF_MEMORY;
     binding.* = .{ .start = start_fn, .user_data = user_data, .finalize = finalize, .timeout_ms = timeout_ms };
     const status = engineBindInternalForGeneration(@intCast(decoded.id), decoded.generation, name_arg, &syncTrampoline, binding, &syncBindingFinalize, out_function, out_exception);
-    if (status != API_OK) process_allocator.allocator.destroy(binding);
+    if (status != API_OK) c_api.abi_allocator.destroy(binding);
     return status;
 }
 

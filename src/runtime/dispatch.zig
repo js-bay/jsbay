@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const process_allocator = @import("process_allocator.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
 const tsfn = @import("tsfn.zig");
@@ -418,7 +417,7 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
             if (inst.native_task_queue.closed) return false;
             var admitted_task = self.task;
             admitted_task.resources = self.reservation.resources;
-            inst.native_task_queue.push(process_allocator.allocator, admitted_task) catch return false;
+            inst.native_task_queue.push(inst.allocator, admitted_task) catch return false;
             self.reservation.resources = null;
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
             inst.loop.wake();
@@ -466,7 +465,7 @@ fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: Na
             if (!inst.resources.reserve(self.task.resource_kind, self.task.resource_bytes)) return .rejected;
             var admitted_task = self.task;
             admitted_task.resources = inst.resources;
-            inst.native_task_queue.push(process_allocator.allocator, admitted_task) catch {
+            inst.native_task_queue.push(inst.allocator, admitted_task) catch {
                 inst.resources.release(self.task.resource_kind, self.task.resource_bytes);
                 return .rejected;
             };
@@ -484,16 +483,17 @@ fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: Na
 
 /// Drop any pending tasks for this instance. Called during engine teardown (and by tests that want a clean slate). Safe to call with no queue allocated.
 pub fn releaseAllTasksForInstance(instance_id: i32) void {
-    var pending = instance_map.withInstanceReturn(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?std.ArrayList(NativeTask) {
+    const Taken = struct { pending: std.ArrayList(NativeTask), allocator: std.mem.Allocator };
+    var taken = instance_map.withInstanceReturn(instance_id, struct {
+        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?Taken {
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
             const pending = inst.native_task_queue.takeAll();
-            return pending;
+            return .{ .pending = pending, .allocator = inst.allocator };
         }
     }{}) orelse return;
-    defer pending.deinit(process_allocator.allocator);
-    for (pending.items) |task| {
+    defer taken.pending.deinit(taken.allocator);
+    for (taken.pending.items) |task| {
         defer if (task.resources) |resources| resources.release(task.resource_kind, task.resource_bytes);
         if (task.cancel) |cancel| cancel(task.ctx);
         if (task.complete) |complete| complete(task.completion_ctx);
@@ -503,18 +503,21 @@ pub fn releaseAllTasksForInstance(instance_id: i32) void {
 /// Atomically stop task admission and remove queued work before an engine context is torn down. `postTask` checks admission while holding the instance registry lock, so it cannot add work after this returns.
 pub fn closeInstanceTasks(instance_id: i32) bool {
     var pending: std.ArrayList(NativeTask) = .empty;
+    var alloc: ?std.mem.Allocator = null;
     const Close = struct {
         pending: *std.ArrayList(NativeTask),
+        alloc: *?std.mem.Allocator,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
             inst.task_admission_closed = true;
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
             inst.native_task_queue.closed = true;
             self.pending.* = inst.native_task_queue.takeAll();
+            self.alloc.* = inst.allocator;
             return true;
         }
     };
-    const found = instance_map.withInstanceReturn(instance_id, Close{ .pending = &pending }) orelse false;
+    const found = instance_map.withInstanceReturn(instance_id, Close{ .pending = &pending, .alloc = &alloc }) orelse false;
     if (!found) {
         return true;
     }
@@ -524,7 +527,7 @@ pub fn closeInstanceTasks(instance_id: i32) bool {
         if (task.complete) |complete| complete(task.completion_ctx);
     }
     var to_free = pending;
-    to_free.deinit(process_allocator.allocator);
+    if (alloc) |a| to_free.deinit(a);
     return true;
 }
 
@@ -678,9 +681,18 @@ pub fn callGlobalRetainedArgs(
     name: [*:0]const u8,
     args: []const DispatchArg,
 ) ?ActiveEngine.Value {
-    const allocator = process_allocator.allocator;
-    const js_args = allocator.alloc(ActiveEngine.Value, args.len) catch return null;
-    defer allocator.free(js_args);
+    var stack_args: [8]ActiveEngine.Value = undefined;
+    var heap_args: ?[]ActiveEngine.Value = null;
+    var heap_alloc: ?std.mem.Allocator = null;
+    defer if (heap_args) |ha| heap_alloc.?.free(ha);
+    const js_args = if (args.len <= stack_args.len)
+        stack_args[0..args.len]
+    else blk: {
+        const inst = instance_map.getInstance(ActiveEngine.instanceIdFromCtx(ctx)) orelse return null;
+        heap_alloc = inst.allocator;
+        heap_args = inst.allocator.alloc(ActiveEngine.Value, args.len) catch return null;
+        break :blk heap_args.?;
+    };
 
     for (args, 0..) |arg, i| {
         js_args[i] = switch (arg) {

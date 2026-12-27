@@ -1,6 +1,5 @@
 //! Local-scope and turn-scoped C ABI exports (jsbay_scope_*, jsbay_local_*).
 const std = @import("std");
-const process_allocator = @import("runtime/process_allocator.zig");
 const c_api = @import("c_api.zig");
 const local_scope = @import("abi/local_scope.zig");
 const engine_handle = @import("abi/engine_handle.zig");
@@ -112,7 +111,7 @@ pub export fn jsbay_local_to_utf8_into(scope: u64, value: u64, dst: ?[*]u8, capa
 }
 
 pub export fn jsbay_local_to_utf16(scope: u64, value: u64, out_text: *Utf16Buffer, out_exception: *u64) c_int {
-    local_scope.localToUtf16(process_allocator.allocator, scope, value, &out_text.data, &out_text.len, out_exception) catch |err| return mapScopeError(err);
+    local_scope.localToUtf16(c_api.abi_allocator, scope, value, &out_text.data, &out_text.len, out_exception) catch |err| return mapScopeError(err);
     return API_OK;
 }
 
@@ -128,7 +127,7 @@ pub export fn jsbay_key_create(engine_raw: u64, name_arg: Utf8, out_key: *u64) c
     };
     defer op.deinit();
     const inst = op.inst orelse return API_INSTANCE_NOT_FOUND;
-    _ = property_keys.ensureInitialized(process_allocator.allocator);
+    _ = property_keys.ensureInitialized(c_api.abi_allocator);
     const table = property_keys.ensureTableForInstance(inst) orelse return API_OUT_OF_MEMORY;
     out_key.* = property_keys.createKey(table, op.ctx, name) catch |err| switch (err) {
         error.Unsupported => return API_UNSUPPORTED,

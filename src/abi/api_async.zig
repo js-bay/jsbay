@@ -1,7 +1,6 @@
 //! Thread-safe completion records for the public Promise C ABI.
 
 const std = @import("std");
-const process_allocator = @import("../runtime/process_allocator.zig");
 const builtin = @import("builtin");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
@@ -23,6 +22,7 @@ const types = @import("../types.zig");
 const Action = enum { complete, cancel };
 
 const Request = struct {
+    allocator: std.mem.Allocator,
     id: u64,
     instance_id: types.InstanceId,
     token: dispatch.InstanceToken,
@@ -43,7 +43,8 @@ const Delivery = struct {
 };
 
 var mutex: sync.Mutex = .{};
-var requests = std.AutoHashMap(u64, *Request).init(process_allocator.allocator);
+// Process-global table uses a fixed lifetime allocator while each Request and Delivery uses its instance allocator.
+var requests = std.AutoHashMap(u64, *Request).init(std.heap.c_allocator);
 var next_id: u64 = 1;
 
 var after_claim_hook: ?*const fn (u64, ?*anyopaque) void = null;
@@ -98,13 +99,13 @@ pub fn create(instance_id: types.InstanceId) CreateResult {
     defer if (!committed) {
         _ = api_value.release(public_handle);
     };
-    const request = process_allocator.allocator.create(Request) catch return .{ .status = 6 };
-    defer if (!committed) process_allocator.allocator.destroy(request);
+    const request = instance.allocator.create(Request) catch return .{ .status = 6 };
+    defer if (!committed) instance.allocator.destroy(request);
     mutex.lock();
     defer mutex.unlock();
     if (next_id == 0 or next_id == std.math.maxInt(u64)) return .{ .status = 6 };
     const id = next_id;
-    request.* = .{ .id = id, .instance_id = instance_id, .token = token, .deferred = deferred, .failure = failure, .budget = instance.resources };
+    request.* = .{ .allocator = instance.allocator, .id = id, .instance_id = instance_id, .token = token, .deferred = deferred, .failure = failure, .budget = instance.resources };
     requests.put(id, request) catch return .{ .status = 6 };
     next_id += 1;
     committed = true;
@@ -151,21 +152,21 @@ pub fn complete(request_id: u64, outcome: Outcome, kind: PayloadKind, bytes: []c
         unclaim(request);
         return if (stale) 5 else 6;
     };
-    const data = process_allocator.allocator.dupe(u8, bytes) catch {
+    const data = request.allocator.dupe(u8, bytes) catch {
         reservation.deinit();
         unclaim(request);
         return 6;
     };
-    const delivery = process_allocator.allocator.create(Delivery) catch {
-        process_allocator.allocator.free(data);
+    const delivery = request.allocator.create(Delivery) catch {
+        request.allocator.free(data);
         reservation.deinit();
         unclaim(request);
         return 6;
     };
     delivery.* = .{ .request = request, .action = .complete, .outcome = outcome, .kind = kind, .data = data };
     if (!dispatch.postReservedTaskWithToken(request.token, &reservation, .{ .ctx = delivery, .owner = request, .run = runDelivery, .cancel = cancelDelivery, .on_admitted = deliveryAdmitted, .resource_bytes = data.len })) {
-        process_allocator.allocator.free(delivery.data);
-        process_allocator.allocator.destroy(delivery);
+        request.allocator.free(delivery.data);
+        request.allocator.destroy(delivery);
         const stale = expiredGeneration(request.token);
         reservation.deinit();
         unclaim(request);
@@ -180,13 +181,13 @@ pub fn cancel(request_id: u64) c_int {
         .status => |status| return status,
     };
     notifyAfterClaim(request);
-    const delivery = process_allocator.allocator.create(Delivery) catch {
+    const delivery = request.allocator.create(Delivery) catch {
         unclaim(request);
         return 6;
     };
     delivery.* = .{ .request = request, .action = .cancel };
     if (!dispatch.postTaskWithToken(request.token, .{ .ctx = delivery, .owner = request, .run = runDelivery, .cancel = cancelDelivery, .on_admitted = deliveryAdmitted })) {
-        process_allocator.allocator.destroy(delivery);
+        request.allocator.destroy(delivery);
         const stale = expiredGeneration(request.token);
         unclaim(request);
         return if (stale) 5 else 6;
@@ -263,24 +264,26 @@ fn dropForOwner(request: *Request) void {
 }
 
 fn release(request: *Request) void {
-    if (request.refs.fetchSub(1, .seq_cst) == 1) process_allocator.allocator.destroy(request);
+    if (request.refs.fetchSub(1, .seq_cst) == 1) request.allocator.destroy(request);
 }
 
 fn cancelDelivery(context: ?*anyopaque) void {
     const delivery: *Delivery = @ptrCast(@alignCast(context orelse return));
-    if (delivery.data.len != 0) process_allocator.allocator.free(delivery.data);
+    const alloc = delivery.request.allocator;
+    if (delivery.data.len != 0) alloc.free(delivery.data);
     if (take(delivery.request) != .missing) {
         dropForOwner(delivery.request);
         release(delivery.request); // map reference
     }
     release(delivery.request); // delivery reference
-    process_allocator.allocator.destroy(delivery);
+    alloc.destroy(delivery);
 }
 
 fn runDelivery(context: ?*anyopaque) void {
     const delivery: *Delivery = @ptrCast(@alignCast(context orelse return));
-    defer process_allocator.allocator.destroy(delivery);
-    defer if (delivery.data.len != 0) process_allocator.allocator.free(delivery.data);
+    const alloc = delivery.request.allocator;
+    defer alloc.destroy(delivery);
+    defer if (delivery.data.len != 0) alloc.free(delivery.data);
     const taken = take(delivery.request);
     if (taken == .missing) {
         release(delivery.request); // delivery reference

@@ -1,6 +1,5 @@
 //! Owner-thread eval admission, reentrant lease tracking, loop scopes, and teardown coordination.
 const std = @import("std");
-const process_allocator = @import("process_allocator.zig");
 const builtin = @import("builtin");
 const buffer_borrow = @import("buffer_borrow.zig");
 const deferred_drain_mod = @import("deferred_drain.zig");
@@ -48,6 +47,7 @@ pub const isDestroyingGeneration = teardown_gate.isDestroyingGeneration;
 pub const setStateAdmissionHookForTesting = state_admission_hook.setForTesting;
 
 const State = struct {
+    allocator: std.mem.Allocator,
     instance_id: i32,
     generation: u64,
     queue_mu: sync.Mutex = .{},
@@ -77,7 +77,8 @@ const State = struct {
 
 var g_mu: sync.Mutex = .{};
 var g_wake: sync.Condition = .init;
-var g_states: std.AutoHashMap(i32, *State) = std.AutoHashMap(i32, *State).init(process_allocator.allocator);
+// Process-global map uses a fixed lifetime allocator while each State owns its caller-provided allocator.
+var g_states: std.AutoHashMap(i32, *State) = std.AutoHashMap(i32, *State).init(std.heap.c_allocator);
 
 fn claimDestroyOwner(state: *State, owner: DestroyOwner) bool {
     return state.destroy_owner.cmpxchgStrong(
@@ -149,7 +150,7 @@ pub fn failNextStateAllocationForTesting() void {
     if (builtin.is_test) fail_next_state_allocation_for_testing = true;
 }
 
-fn ensureState(instance_id: i32, generation: u64) StateError!*State {
+fn ensureState(allocator: std.mem.Allocator, instance_id: i32, generation: u64) StateError!*State {
     g_mu.lock();
     if (g_states.get(instance_id)) |existing| {
         if (existing.generation == generation) {
@@ -161,26 +162,27 @@ fn ensureState(instance_id: i32, generation: u64) StateError!*State {
         g_mu.unlock();
         thread_wait.waitRefsDrain(existing, builtin.is_test);
         deinitStateSynchronization(existing);
-        process_allocator.allocator.destroy(existing);
-        return ensureState(instance_id, generation);
+        existing.allocator.destroy(existing);
+        return ensureState(allocator, instance_id, generation);
     }
     if (builtin.is_test and fail_next_state_allocation_for_testing) {
         fail_next_state_allocation_for_testing = false;
         g_mu.unlock();
         return error.OutOfMemory;
     }
-    const state = process_allocator.allocator.create(State) catch {
+    const state = allocator.create(State) catch {
         g_mu.unlock();
         return error.OutOfMemory;
     };
     state.* = .{
+        .allocator = allocator,
         .instance_id = instance_id,
         .generation = generation,
     };
     g_states.put(instance_id, state) catch {
         g_mu.unlock();
         deinitStateSynchronization(state);
-        process_allocator.allocator.destroy(state);
+        state.allocator.destroy(state);
         return error.OutOfMemory;
     };
     _ = state.refs.fetchAdd(1, .seq_cst);
@@ -199,7 +201,7 @@ fn retainOrEnsureState(instance_id: i32) StateError!*State {
     var gate_lease: DestroyGateLease = undefined;
     lockDestroyGate(gate, &gate_lease);
     defer unlockDestroyGate(&gate_lease);
-    return ensureState(instance_id, control.inst.generation);
+    return ensureState(control.inst.allocator, instance_id, control.inst.generation);
 }
 
 fn detach(instance_id: i32) ?*State {
@@ -642,6 +644,7 @@ pub fn freeRuntimeArmedForGeneration(instance_id: i32, generation: u64) void {
 }
 
 pub fn evalBytes(
+    allocator: std.mem.Allocator,
     instance_id: i32,
     src: []const u8,
     filename: []const u8,
@@ -652,7 +655,7 @@ pub fn evalBytes(
     out_error.* = null;
     if (instance_map.getPtrs(instance_id) == null) return status_invalid;
     const result = engine.evalScript(instance_id, src, filename);
-    return writeEval(result, out_result, out_error);
+    return writeEval(allocator, result, out_result, out_error);
 }
 
 pub fn hostInstall(
@@ -751,7 +754,7 @@ fn finishBeforeDestroyClaimed(instance_id: i32, generation: u64, state: *State) 
     turn_directory.waitAndClearOnDestroy(instance_id, generation);
     thread_wait.waitRefsDrain(owned, builtin.is_test);
     deinitStateSynchronization(owned);
-    process_allocator.allocator.destroy(owned);
+    owned.allocator.destroy(owned);
     releaseHostBindings(instance_id);
     freeRuntimeArmedForGeneration(instance_id, generation);
     notifyGlobal();
@@ -837,6 +840,7 @@ test "last state release holds the drain mutex through notification" {
     };
 
     var state = State{
+        .allocator = std.testing.allocator,
         .instance_id = -1,
         .generation = 0,
     };

@@ -1,5 +1,4 @@
 const std = @import("std");
-const process_allocator = @import("process_allocator.zig");
 const io = @import("../platform/io.zig");
 const sync = @import("zev");
 const backend = @import("../backend.zig");
@@ -178,7 +177,8 @@ fn adoptSlot(slot: *IdleSlot, owner: usize) void {
     if (slot.owner != owner) slot.* = .{ .owner = owner };
 }
 
-var idle_map: std.AutoHashMap(i32, IdleSlot) = std.AutoHashMap(i32, IdleSlot).init(process_allocator.allocator);
+// Process-global table uses a fixed lifetime allocator to avoid mismatched alloc/free across instances.
+var idle_map: std.AutoHashMap(i32, IdleSlot) = std.AutoHashMap(i32, IdleSlot).init(std.heap.c_allocator);
 var idle_mutex: sync.Mutex = .{};
 
 fn monotonicMs() u64 {

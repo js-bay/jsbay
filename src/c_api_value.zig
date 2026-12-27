@@ -8,7 +8,6 @@ const jsbay_engine_inspector_stop = c_api.jsbay_engine_inspector_stop;
 const jsbay_local_import = c_api.jsbay_local_import;
 const jsbay_local_to_number = c_api.jsbay_local_to_number;
 const jsbay_engine_with_turn = c_api.jsbay_engine_with_turn;
-const process_allocator = @import("runtime/process_allocator.zig");
 const builtin = c_api.builtin;
 const engine = c_api.engine;
 const value_mod = c_api.value_mod;
@@ -50,7 +49,7 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
         out_value.* = value;
         return API_OK;
     }
-    _ = api_value.ensureInitialized(process_allocator.allocator);
+    _ = api_value.ensureInitialized(c_api.abi_allocator);
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
     const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
     if (!value_operation.hasAdmissionTestHooks()) {
@@ -85,7 +84,7 @@ pub export fn jsbay_value_release(value: u64) c_int {
     const val = value_mod.HyperValue{ .raw = value };
     if (val.isEmpty()) return API_STALE_VALUE;
     if (val.isPrimitive()) return API_OK;
-    _ = api_value.ensureInitialized(process_allocator.allocator);
+    _ = api_value.ensureInitialized(c_api.abi_allocator);
     if (!val.isHandle()) return API_STALE_VALUE;
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
     const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
@@ -385,8 +384,8 @@ pub fn valueNewErrorInternal(instance_id_raw: c_int, message_arg: Utf8, out_valu
     };
 }
 pub export fn jsbay_free_utf16(text: Utf16Buffer) void {
-    if (text.data) |data| process_allocator.allocator.free(data[0..text.len]);
+    if (text.data) |data| c_api.abi_allocator.free(data[0..text.len]);
 }
 pub export fn jsbay_free_bytes(bytes: Bytes) void {
-    if (bytes.data) |data| process_allocator.allocator.free(data[0..bytes.len]);
+    if (bytes.data) |data| c_api.abi_allocator.free(data[0..bytes.len]);
 }

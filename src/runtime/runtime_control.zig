@@ -189,6 +189,14 @@ test "interrupt request observes a replacement state under the registry lock" {
     var probe = Probe{ .instance_id = id };
 
     registry_mutex.lock();
+    const saved_registry = registry.*;
+    registry.* = std.AutoHashMap(i32, *InterruptState).init(std.testing.allocator);
+    defer {
+        registry_mutex.lock();
+        registry.deinit();
+        registry.* = saved_registry;
+        registry_mutex.unlock();
+    }
     registry.put(id, old_state) catch {
         registry_mutex.unlock();
         return error.OutOfMemory;
@@ -221,7 +229,8 @@ test "interrupt request observes a replacement state under the registry lock" {
 
 test "instance control registration rejects stale state and serializes first registration" {
     const id = std.math.maxInt(i32) - 13;
-    try std.testing.expect(engine.create(id, .{ .allocator = std.testing.allocator }));
+    // Use the default allocator because spawned worker threads allocate via inst.allocator.
+    try std.testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
 
     const inst = instance_map.getInstance(id) orelse return error.MissingInstance;
@@ -284,7 +293,8 @@ test "instance control registration rejects stale state and serializes first reg
 
 test "public deinit lease serializes with engine destruction and id reuse" {
     const id = std.math.maxInt(i32) - 14;
-    try std.testing.expect(engine.create(id, .{ .allocator = std.testing.allocator }));
+    // Use the default allocator because spawned worker threads destroy via inst.allocator.
+    try std.testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
 
     const Probe = struct {
@@ -315,13 +325,13 @@ test "public deinit lease serializes with engine destruction and id reuse" {
     destroy_thread.join();
 
     try std.testing.expect(instance_map.getInstance(id) == null);
-    try std.testing.expect(engine.create(id, .{ .allocator = std.testing.allocator }));
+    try std.testing.expect(engine.create(id, .{}));
     try std.testing.expect(deinit(id));
 }
 
 test "failed registration cleanup owns state while deinit waits for init waiters" {
     const id = std.math.maxInt(i32) - 15;
-    try std.testing.expect(engine.create(id, .{ .allocator = std.testing.allocator }));
+    try std.testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
     try std.testing.expect(deinit(id));
 
