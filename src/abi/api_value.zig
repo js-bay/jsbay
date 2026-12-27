@@ -337,11 +337,8 @@ fn entryFromSlotValue(instance_id: i32, sv: SlotValue) ?ActiveEngine.Value {
 
 pub fn get(value: u64) ?Entry {
     const d = Codec.decode(value) orelse return null;
-    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    if (meta.owner_thread_id != cur_tid) return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
-    if (found.meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return null;
     return .{
         .instance_id = found.meta.instance_id,
         .value = entryFromSlotValue(found.meta.instance_id, found.page.payloads[found.offset]) orelse return null,
@@ -461,11 +458,8 @@ pub fn revokeBorrowedOnShard(shard: *ValueShard, value: u64) void {
 pub fn revokeBorrowed(value: u64) void {
     const d = Codec.decode(value) orelse return;
     if (!d.tag) return;
-    const meta = Dir.metaForLiveRef(d.ref) orelse return;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    if (meta.owner_thread_id != cur_tid) return;
-    const found = Dir.shardForRef(d.ref) orelse return;
-    if (found.meta.owner_thread_id != cur_tid) return;
+    const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return;
     revokeBorrowedOnShard(found.shard, value);
 }
 
@@ -517,37 +511,39 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
 pub fn takeOwned(value: u64) ?Entry {
     const h = Codec.decode(value) orelse return null;
     if (h.tag) return null;
-    const meta = Dir.metaForLiveRef(h.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    if (meta.owner_thread_id != cur_tid) return null;
-    const found = Dir.shardForRef(h.ref) orelse return null;
-    if (found.meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRefIfOwner(h.ref, cur_tid) orelse return null;
     return takeOwnedFromLocation(found.shard, h.ref, null);
 }
 
 fn synthesizePrimitive(instance_id: i32, val: HyperValue) ?Entry {
-    if (val.isUndefined()) return .{ .instance_id = instance_id, .value = ActiveEngine.undefinedValue() };
-    if (val.isNull()) return .{ .instance_id = instance_id, .value = ActiveEngine.nullValue() };
-    const ptrs = instance_map.getPtrs(instance_id) orelse return null;
-    if (val.isBool()) {
-        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newBoolVal(ptrs.ctx, val.asBool())) orelse return null;
-        return .{ .instance_id = instance_id, .value = v };
+    switch (val.view()) {
+        .undefined => return .{ .instance_id = instance_id, .value = ActiveEngine.undefinedValue() },
+        .null_value => return .{ .instance_id = instance_id, .value = ActiveEngine.nullValue() },
+        .boolean => |b| {
+            const ptrs = instance_map.getPtrs(instance_id) orelse return null;
+            const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newBoolVal(ptrs.ctx, b)) orelse return null;
+            return .{ .instance_id = instance_id, .value = v };
+        },
+        .int32 => |i| {
+            const ptrs = instance_map.getPtrs(instance_id) orelse return null;
+            const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newInt32Val(ptrs.ctx, i)) orelse return null;
+            return .{ .instance_id = instance_id, .value = v };
+        },
+        .double => |d| {
+            const ptrs = instance_map.getPtrs(instance_id) orelse return null;
+            const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newFloat64Val(ptrs.ctx, d)) orelse return null;
+            return .{ .instance_id = instance_id, .value = v };
+        },
+        .sso => {
+            const ptrs = instance_map.getPtrs(instance_id) orelse return null;
+            var sso_buf: [6]u8 = undefined;
+            const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return null;
+            const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newStringVal(ptrs.ctx, slice)) orelse return null;
+            return .{ .instance_id = instance_id, .value = v };
+        },
+        .empty, .handle, .packed_handle, .malformed => return null,
     }
-    if (val.isInt32()) {
-        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newInt32Val(ptrs.ctx, val.asInt32())) orelse return null;
-        return .{ .instance_id = instance_id, .value = v };
-    }
-    if (val.isDouble()) {
-        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newFloat64Val(ptrs.ctx, val.asFloat())) orelse return null;
-        return .{ .instance_id = instance_id, .value = v };
-    }
-    if (val.isSso()) {
-        var sso_buf: [6]u8 = undefined;
-        const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return null;
-        const v = validateCreatedValue(ptrs.ctx, ActiveEngine.newStringVal(ptrs.ctx, slice)) orelse return null;
-        return .{ .instance_id = instance_id, .value = v };
-    }
-    return null;
 }
 
 /// Validate handle ownership against expected_instance_id BEFORE mutating any slot, preventing callbacks from consuming foreign handles.
@@ -556,14 +552,15 @@ pub fn takeOwnedForCallback(expected_instance_id: i32, expected_ctx: ActiveEngin
     if (val.isEmpty()) return .invalid;
     if (val.isHandle()) {
         const h = Codec.decode(value) orelse return .invalid;
-        const meta = Dir.metaForLiveRef(h.ref) orelse return .invalid;
-        if (meta.instance_id != expected_instance_id) return .foreign;
-        if (h.tag) return .invalid;
         const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-        if (meta.owner_thread_id != cur_tid) return .invalid;
-        const found = Dir.shardForRef(h.ref) orelse return .invalid;
+        const found = Dir.shardForRefIfOwner(h.ref, cur_tid) orelse {
+            if (Dir.metaForLiveRef(h.ref)) |meta| {
+                if (meta.instance_id != expected_instance_id) return .foreign;
+            }
+            return .invalid;
+        };
         if (found.key != expected_instance_id) return .foreign;
-        if (found.meta.owner_thread_id != cur_tid) return .invalid;
+        if (h.tag) return .invalid;
         return if (takeOwnedFromLocation(found.shard, h.ref, expected_ctx)) |entry|
             .{ .ok = entry }
         else
@@ -622,11 +619,8 @@ pub fn retain(value: u64) ?u64 {
     const val = HyperValue{ .raw = value };
     if (val.isPrimitive()) return value;
     const d = Codec.decode(value) orelse return null;
-    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    if (meta.owner_thread_id != cur_tid) return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
-    if (found.meta.owner_thread_id != cur_tid) return null;
+    const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return null;
     const sv = found.page.payloads[found.offset];
     if (sv != .backend) return putScalarOnShard(found.shard, sv);
     const ctx = (instance_map.getPtrs(found.meta.instance_id) orelse return null).ctx;
@@ -694,11 +688,8 @@ pub fn release(value: u64) bool {
     if (val.isPrimitive()) return true;
     const d = Codec.decode(value) orelse return false;
     if (d.tag) return false;
-    const meta = Dir.metaForLiveRef(d.ref) orelse return false;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    if (meta.owner_thread_id != cur_tid) return false;
-    const found = Dir.shardForRef(d.ref) orelse return false;
-    if (found.meta.owner_thread_id != cur_tid) return false;
+    const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return false;
     if (found.page.payloads[d.offset] != .backend) {
         return switch (found.shard.beginRevoke(d.ref)) {
             .not_found => false,
@@ -735,10 +726,7 @@ pub fn setSlotGenerationForTesting(handle: u64, generation: u25) ?u64 {
     if (!builtin.is_test) return null;
     const d = Codec.decode(handle) orelse return null;
     const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
-    const meta = Dir.metaForLiveRef(d.ref) orelse return null;
-    if (meta.owner_thread_id != cur_tid) return null;
-    const found = Dir.shardForRef(d.ref) orelse return null;
-    if (found.meta.owner_thread_id != cur_tid) return null;
+    if (Dir.shardForRefIfOwner(d.ref, cur_tid) == null) return null;
     const updated = Dir.setSlotGenerationForTesting(d.ref, generation) orelse return null;
     return Codec.encode(updated);
 }

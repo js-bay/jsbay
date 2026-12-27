@@ -638,74 +638,78 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         pub fn pinValue(op: ApiOp, handle: u64) union(enum) { ok: PinnedValue, status: c_int } {
             const val = HyperValue{ .raw = handle };
-            if (val.isHandle()) {
-                const shard = op.shard orelse api_value.shardForInstance(op.id) orelse return .{ .status = API_STALE_VALUE };
-                const pin = api_value.pinInShard(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
-                return .{ .ok = .{ .value = pin.value, .slot_pin = pin } };
+            switch (val.view()) {
+                .handle => {
+                    const shard = op.shard orelse api_value.shardForInstance(op.id) orelse return .{ .status = API_STALE_VALUE };
+                    const pin = api_value.pinInShard(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
+                    return .{ .ok = .{ .value = pin.value, .slot_pin = pin } };
+                },
+                .undefined => return .{ .ok = .{ .value = ActiveEngine.undefinedValue(), .owns_backend = true } },
+                .null_value => return .{ .ok = .{ .value = ActiveEngine.nullValue(), .owns_backend = true } },
+                .boolean => |b| {
+                    const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newBoolVal(op.ctx, b)) orelse return .{ .status = API_OUT_OF_MEMORY };
+                    return .{ .ok = .{ .value = v, .owns_backend = true } };
+                },
+                .int32 => |i| {
+                    const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newInt32Val(op.ctx, i)) orelse return .{ .status = API_OUT_OF_MEMORY };
+                    return .{ .ok = .{ .value = v, .owns_backend = true } };
+                },
+                .double => |d| {
+                    const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newFloat64Val(op.ctx, d)) orelse return .{ .status = API_OUT_OF_MEMORY };
+                    return .{ .ok = .{ .value = v, .owns_backend = true } };
+                },
+                .sso => {
+                    var sso_buf: [6]u8 = undefined;
+                    const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return .{ .status = API_STALE_VALUE };
+                    return switch (api_backend.newString(op.ctx, slice)) {
+                        .ok => |str_val| .{ .ok = .{ .value = str_val, .owns_backend = true } },
+                        .exception => |exc| blk: {
+                            ActiveEngine.freeValue(op.ctx, exc);
+                            break :blk .{ .status = API_OUT_OF_MEMORY };
+                        },
+                        .out_of_memory => .{ .status = API_OUT_OF_MEMORY },
+                    };
+                },
+                .empty, .packed_handle, .malformed => return .{ .status = API_STALE_VALUE },
             }
-            if (val.isUndefined()) return .{ .ok = .{ .value = ActiveEngine.undefinedValue(), .owns_backend = true } };
-            if (val.isNull()) return .{ .ok = .{ .value = ActiveEngine.nullValue(), .owns_backend = true } };
-            if (val.isBool()) {
-                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newBoolVal(op.ctx, val.asBool())) orelse return .{ .status = API_OUT_OF_MEMORY };
-                return .{ .ok = .{ .value = v, .owns_backend = true } };
-            }
-            if (val.isInt32()) {
-                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newInt32Val(op.ctx, val.asInt32())) orelse return .{ .status = API_OUT_OF_MEMORY };
-                return .{ .ok = .{ .value = v, .owns_backend = true } };
-            }
-            if (val.isDouble()) {
-                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newFloat64Val(op.ctx, val.asFloat())) orelse return .{ .status = API_OUT_OF_MEMORY };
-                return .{ .ok = .{ .value = v, .owns_backend = true } };
-            }
-            if (val.isSso()) {
-                var sso_buf: [6]u8 = undefined;
-                const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return .{ .status = API_STALE_VALUE };
-                return switch (api_backend.newString(op.ctx, slice)) {
-                    .ok => |str_val| .{ .ok = .{ .value = str_val, .owns_backend = true } },
-                    .exception => |exc| blk: {
-                        ActiveEngine.freeValue(op.ctx, exc);
-                        break :blk .{ .status = API_OUT_OF_MEMORY };
-                    },
-                    .out_of_memory => .{ .status = API_OUT_OF_MEMORY },
-                };
-            }
-            return .{ .status = API_STALE_VALUE };
         }
 
         pub fn duplicateForConsume(op: ApiOp, handle: u64) union(enum) { ok: ActiveEngine.Value, status: c_int } {
             const val = HyperValue{ .raw = handle };
-            if (val.isHandle()) {
-                const shard = op.shard orelse api_value.shardForInstance(op.id) orelse return .{ .status = API_STALE_VALUE };
-                const dup = api_value.getLiveValue(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
-                return .{ .ok = dup };
+            switch (val.view()) {
+                .handle => {
+                    const shard = op.shard orelse api_value.shardForInstance(op.id) orelse return .{ .status = API_STALE_VALUE };
+                    const dup = api_value.getLiveValue(shard, op.ctx, handle) orelse return .{ .status = API_STALE_VALUE };
+                    return .{ .ok = dup };
+                },
+                .undefined => return .{ .ok = ActiveEngine.undefinedValue() },
+                .null_value => return .{ .ok = ActiveEngine.nullValue() },
+                .boolean => |b| {
+                    const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newBoolVal(op.ctx, b)) orelse return .{ .status = API_OUT_OF_MEMORY };
+                    return .{ .ok = v };
+                },
+                .int32 => |i| {
+                    const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newInt32Val(op.ctx, i)) orelse return .{ .status = API_OUT_OF_MEMORY };
+                    return .{ .ok = v };
+                },
+                .double => |d| {
+                    const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newFloat64Val(op.ctx, d)) orelse return .{ .status = API_OUT_OF_MEMORY };
+                    return .{ .ok = v };
+                },
+                .sso => {
+                    var sso_buf: [6]u8 = undefined;
+                    const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return .{ .status = API_STALE_VALUE };
+                    return switch (api_backend.newString(op.ctx, slice)) {
+                        .ok => |str_val| .{ .ok = str_val },
+                        .exception => |exc| blk: {
+                            ActiveEngine.freeValue(op.ctx, exc);
+                            break :blk .{ .status = API_OUT_OF_MEMORY };
+                        },
+                        .out_of_memory => .{ .status = API_OUT_OF_MEMORY },
+                    };
+                },
+                .empty, .packed_handle, .malformed => return .{ .status = API_STALE_VALUE },
             }
-            if (val.isUndefined()) return .{ .ok = ActiveEngine.undefinedValue() };
-            if (val.isNull()) return .{ .ok = ActiveEngine.nullValue() };
-            if (val.isBool()) {
-                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newBoolVal(op.ctx, val.asBool())) orelse return .{ .status = API_OUT_OF_MEMORY };
-                return .{ .ok = v };
-            }
-            if (val.isInt32()) {
-                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newInt32Val(op.ctx, val.asInt32())) orelse return .{ .status = API_OUT_OF_MEMORY };
-                return .{ .ok = v };
-            }
-            if (val.isDouble()) {
-                const v = api_value.validateCreatedValue(op.ctx, ActiveEngine.newFloat64Val(op.ctx, val.asFloat())) orelse return .{ .status = API_OUT_OF_MEMORY };
-                return .{ .ok = v };
-            }
-            if (val.isSso()) {
-                var sso_buf: [6]u8 = undefined;
-                const slice = sso_api.copyValidatedSso(val, &sso_buf) orelse return .{ .status = API_STALE_VALUE };
-                return switch (api_backend.newString(op.ctx, slice)) {
-                    .ok => |str_val| .{ .ok = str_val },
-                    .exception => |exc| blk: {
-                        ActiveEngine.freeValue(op.ctx, exc);
-                        break :blk .{ .status = API_OUT_OF_MEMORY };
-                    },
-                    .out_of_memory => .{ .status = API_OUT_OF_MEMORY },
-                };
-            }
-            return .{ .status = API_STALE_VALUE };
         }
 
         pub fn apiStoreScalarOp(op: *const ApiOp, scalar: api_value.SlotValue, out: *u64) c_int {

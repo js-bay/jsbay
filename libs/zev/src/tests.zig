@@ -79,20 +79,52 @@ test "condition signal wakes a waiting thread" {
     defer mutex.deinit();
     var changed: waiter.Condition = .init;
     defer changed.deinit();
+    var entered: waiter.Waiter = .init;
+    defer entered.deinit();
     var ready = std.atomic.Value(bool).init(false);
+    var waiting = std.atomic.Value(bool).init(false);
+    var timed_out = std.atomic.Value(bool).init(false);
     const Worker = struct {
-        fn run(lock: *waiter.Mutex, condition: *waiter.Condition, flag: *std.atomic.Value(bool)) void {
+        fn run(lock: *waiter.Mutex, condition: *waiter.Condition, started: *waiter.Waiter, wait_flag: *std.atomic.Value(bool), flag: *std.atomic.Value(bool), expired: *std.atomic.Value(bool)) void {
+            const deadline = waiter.monotonicMilliseconds() + lost_wake_timeout_ms;
             lock.lock();
-            while (!flag.load(.acquire)) condition.wait(lock);
-            lock.unlock();
+            defer lock.unlock();
+            wait_flag.store(true, .release);
+            started.signal();
+            while (!flag.load(.acquire)) {
+                const now = waiter.monotonicMilliseconds();
+                if (now >= deadline) {
+                    expired.store(true, .release);
+                    return;
+                }
+                if (condition.waitTimeout(lock, deadline - now) == .timed_out) {
+                    expired.store(true, .release);
+                    return;
+                }
+            }
         }
     };
-    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &mutex, &changed, &ready });
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &mutex, &changed, &entered, &waiting, &ready, &timed_out });
+    const handoff_deadline = waiter.monotonicMilliseconds() + lost_wake_timeout_ms;
+    var wait_started = waiting.load(.acquire);
+    while (!wait_started) {
+        const now = waiter.monotonicMilliseconds();
+        if (now >= handoff_deadline) break;
+        const gen = entered.generation();
+        if (waiting.load(.acquire)) {
+            wait_started = true;
+            break;
+        }
+        _ = entered.waitUntilChange(gen, handoff_deadline - now);
+        wait_started = waiting.load(.acquire);
+    }
     mutex.lock();
     ready.store(true, .release);
     changed.signal();
     mutex.unlock();
     thread.join();
+    try std.testing.expect(wait_started);
+    try std.testing.expect(!timed_out.load(.acquire));
 }
 const producer_count = 4;
 const signals_per_producer = 25_000;
@@ -100,6 +132,8 @@ const signals_per_producer = 25_000;
 const lost_wake_timeout_ms = 10_000;
 const lost_wake_limit_ms = 2_000;
 const jittered_items_per_producer = 5_000;
+// Upper bound for the whole jittered run; each wait is bounded separately by `lost_wake_limit_ms`.
+const jittered_overall_limit_ms = 60_000;
 const ping_pong_rounds = 50_000;
 
 fn jitter(random: std.Random) void {
@@ -111,9 +145,12 @@ fn jitter(random: std.Random) void {
 }
 
 fn awaitTurn(subject: *waiter.Waiter, turn: *std.atomic.Value(u32), wanted: u32) bool {
+    // Wakes that keep arriving without ever producing the awaited turn must not spin forever.
+    const deadline = waiter.monotonicMilliseconds() + lost_wake_timeout_ms;
     while (true) {
         const observed = subject.generation();
         if (turn.load(.acquire) == wanted) return true;
+        if (waiter.monotonicMilliseconds() >= deadline) return false;
         if (!waitPromptly(subject, observed)) return false;
     }
 }
@@ -199,10 +236,20 @@ test "broadcast wakes every waiter" {
         }
     };
     var threads: [producer_count]std.Thread = undefined;
-    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &subject, generation, &started, &woke });
-    while (started.load(.acquire) != producer_count) std.Thread.yield() catch {};
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |thread| thread.join();
+    for (&threads) |*thread| {
+        thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &subject, generation, &started, &woke });
+        spawned += 1;
+    }
+    const start_deadline = waiter.monotonicMilliseconds() + lost_wake_timeout_ms;
+    while (started.load(.acquire) != producer_count) {
+        if (waiter.monotonicMilliseconds() >= start_deadline) return error.WorkersDidNotStart;
+        std.Thread.yield() catch {};
+    }
     subject.broadcast();
-    for (threads) |thread| thread.join();
+    for (threads[0..spawned]) |thread| thread.join();
+    spawned = 0;
     try std.testing.expectEqual(@as(u32, producer_count), woke.load(.acquire));
 }
 test "concurrent signalers preserve every generation" {
@@ -217,9 +264,19 @@ test "concurrent signalers preserve every generation" {
         }
     };
     var threads: [producer_count]std.Thread = undefined;
-    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Producer.run, .{ &subject, &start });
+    var spawned: usize = 0;
+    // Producers spin until released, so a failed spawn must still release and join the ones already running.
+    errdefer {
+        start.store(true, .release);
+        for (threads[0..spawned]) |thread| thread.join();
+    }
+    for (&threads) |*thread| {
+        thread.* = try std.Thread.spawn(.{}, Producer.run, .{ &subject, &start });
+        spawned += 1;
+    }
     start.store(true, .release);
-    for (threads) |thread| thread.join();
+    for (threads[0..spawned]) |thread| thread.join();
+    spawned = 0;
     try std.testing.expectEqual(@backingInt(initial) +% producer_count * signals_per_producer, @backingInt(subject.generation()));
 }
 test "clocks expose monotonic and realtime timestamps" {
@@ -284,7 +341,9 @@ test "jittered producers never leave the consumer asleep" {
     var consumed: u32 = 0;
     const total: u32 = producer_count * jittered_items_per_producer;
     var prng = std.Random.DefaultPrng.init(0xc0ffee);
+    const deadline = waiter.monotonicMilliseconds() + jittered_overall_limit_ms;
     while (consumed < total) {
+        if (waiter.monotonicMilliseconds() >= deadline) return error.ConsumerTimedOut;
         const observed = subject.generation();
         const taken = pending.swap(0, .acq_rel);
         if (taken != 0) {

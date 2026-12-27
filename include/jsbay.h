@@ -64,8 +64,43 @@ static inline double JSBAY_LOCAL_AS_F64(jsbay_local_t v) {
     memcpy(&d, &bits, sizeof(d));
     return d;
 }
+static inline bool JSBAY_LOCAL_UTF8_VALID_(const uint8_t *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t c = s[i];
+        size_t need;
+        uint32_t cp, min;
+        if (c < 0x80) { i++; continue; }
+        if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1FU; min = 0x80U; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0FU; min = 0x800U; }
+        else if (c >= 0xF0 && c <= 0xF4) { need = 3; cp = c & 0x07U; min = 0x10000U; }
+        else return false;
+        if (n - i - 1 < need) return false;
+        for (size_t k = 1; k <= need; k++) {
+            uint8_t cc = s[i + k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (uint32_t)(cc & 0x3F);
+        }
+        if (cp < min || cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) return false;
+        i += need + 1;
+    }
+    return true;
+}
+/* True only for a well-formed inline string: valid UTF-8, length 0..6, and zero padding when shorter than 6 bytes. */
 static inline bool JSBAY_LOCAL_IS_SSO(jsbay_local_t v) {
-    return v >= 0xFFFF000000000000ULL || (v >= 0xFFFE000000000000ULL && ((v >> 40) & 0xFFULL) <= 5ULL);
+    if (v < 0xFFFE000000000000ULL) return false;
+    uint8_t raw[8];
+    memcpy(raw, &v, sizeof(raw));
+    const uint16_t endian_probe = 1;
+    const bool little = *(const uint8_t *)&endian_probe == 1;
+    if (v >= 0xFFFF000000000000ULL) return JSBAY_LOCAL_UTF8_VALID_(little ? raw : raw + 2, 6);
+    const uint64_t len = (v >> 40) & 0xFFULL;
+    if (len > 5ULL) return false;
+    const uint8_t *chars = little ? raw : raw + 3;
+    for (size_t i = (size_t)len; i < 5; i++) {
+        if (chars[i] != 0) return false;
+    }
+    return JSBAY_LOCAL_UTF8_VALID_(chars, (size_t)len);
 }
 typedef struct { const uint8_t *data; size_t len; } jsbay_utf8_t;
 typedef struct { uint8_t *data; size_t len; } jsbay_bytes_t;

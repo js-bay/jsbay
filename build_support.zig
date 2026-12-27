@@ -73,13 +73,15 @@ pub fn addSimplePackageTest(
     optimize: std.builtin.OptimizeMode,
     link_libc: bool,
     test_filter: ?[]const u8,
+    sanitize_thread: ?bool,
 ) *std.Build.Step.Compile {
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = dep.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
-            .link_libc = link_libc,
+            .link_libc = if (link_libc) true else null,
+            .sanitize_thread = sanitize_thread,
             .imports = &.{.{ .name = mod_name, .module = mod }},
         }),
         .filters = if (test_filter) |filter| &.{filter} else &.{},

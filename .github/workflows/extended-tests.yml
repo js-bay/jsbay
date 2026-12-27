@@ -118,6 +118,12 @@ jobs:
         working-directory: libs/zev
         run: zig build test stress -Dtsan=true --summary all
 
+      - name: Package suites — ThreadSanitizer
+        run: zig build test-packages -Dtsan=true --summary all
+
+      - name: Stress — concurrency and lifecycle, ThreadSanitizer (quickjs)
+        run: zig build test-engine -Dbackend=quickjs -Dstress-tests=true -Dtsan=true --summary all
+
       - name: Install Android build and emulator dependencies (API 24 + 35)
         run: |
           set -euo pipefail
@@ -320,6 +326,12 @@ jobs:
       - name: zev ThreadSanitizer
         working-directory: libs/zev
         run: zig build test stress -Dtsan=true --summary all
+
+      - name: Package suites — ThreadSanitizer
+        run: zig build test-packages -Dtsan=true --summary all
+
+      - name: Stress — concurrency and lifecycle, ThreadSanitizer (quickjs)
+        run: zig build test-engine -Dbackend=quickjs -Dstress-tests=true -Dtsan=true --summary all
 
       - name: Install Gradle Kotlin compiler and TypeScript
         run: |
