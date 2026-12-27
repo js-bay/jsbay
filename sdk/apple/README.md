@@ -47,11 +47,16 @@ For a reproducible Simulator C ABI check, set `JSBAY_IOS_SIM_UDID` to a booted s
 func readAnswer() throws -> Double {
     let engine = try Engine()
     defer { try? engine.close() }
-    let answer = try engine.evaluate("({ answer: 42 })", filename: "boot.js")
-    defer { try? answer.close() }
-    let field = try answer.get("answer")
-    defer { try? field.close() }
-    return try field.number()
+    do {
+        let answer = try engine.evaluate("({ answer: 42 })", filename: "boot.js")
+        defer { try? answer.close() }
+        let field = try answer.get("answer")
+        defer { try? field.close() }
+        return try field.number()
+    } catch let error as JsException {
+        let details = try error.detailsAndClose()
+        throw DedicatedEngineThreadError.javascript(details)
+    }
 }
 ```
 

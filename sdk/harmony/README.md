@@ -36,35 +36,53 @@ Create `entry/src/main/ets/workers/JsBayWorker.ets`, replacing the import with t
 
 ```ts
 import { MessageEvents, ThreadWorkerGlobalScope, worker } from '@kit.ArkTS';
-import { Engine } from '@jsbay/quickjs';
+import { Engine, JsException } from '@jsbay/quickjs';
 
 const port: ThreadWorkerGlobalScope = worker.workerPort;
 port.onmessage = (message: MessageEvents): void => {
   if (message.data !== 'start') return;
   const engine = Engine.create();
-  let number: number;
+  let response: number | string;
   try {
     const result = engine.evaluate('40 + 2', 'example.js');
     try {
-      number = result.toNumber();
+      response = result.toNumber();
     } finally {
       result.close();
+    }
+  } catch (cause) {
+    if (cause instanceof JsException) {
+      response = cause.detailsAndClose().message;
+    } else {
+      response = cause instanceof Error ? cause.message : String(cause);
     }
   } finally {
     engine.close();
   }
-  port.postMessage(number);
+  port.postMessage(response);
 };
 ```
 
-Start the Worker from the entry module. The result arrives after both the value and engine have closed, so the main thread can safely terminate the Worker.
+Start the Worker from the entry module. After closing the engine, the Worker sends a number on success or a copied error message on failure. The main thread terminates the Worker after either reply or a Worker error.
 
 ```ts
-import { MessageEvents, worker } from '@kit.ArkTS';
+import { ErrorEvent, MessageEvents, worker } from '@kit.ArkTS';
 
 const jsWorker = new worker.ThreadWorker('entry/ets/workers/JsBayWorker.ets');
 jsWorker.onmessage = (message: MessageEvents): void => {
-  console.info(`Result: ${message.data}`);
+  if (typeof message.data === 'number') {
+    console.info(`Result: ${message.data}`);
+  } else {
+    console.error(`Evaluation failed: ${message.data}`);
+  }
+  jsWorker.terminate();
+};
+jsWorker.onerror = (error: ErrorEvent): void => {
+  console.error(error.message);
+  jsWorker.terminate();
+};
+jsWorker.onmessageerror = (_message: MessageEvents): void => {
+  console.error('Could not read the Worker response');
   jsWorker.terminate();
 };
 jsWorker.postMessage('start');

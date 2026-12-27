@@ -45,7 +45,12 @@ Prefer the factory that starts a dedicated owner thread:
 ```kotlin
 DedicatedEngineThread.start().use { dedicated ->
   dedicated.runOnOwner { engine ->
-    engine.evaluate("1 + 2", "boot.js").use { println(it.number()) }
+    try {
+      engine.evaluate("1 + 2", "boot.js").use { println(it.number()) }
+    } catch (error: JsBayException) {
+      val details = error.detailsAndClose()
+      throw IllegalStateException(details.message)
+    }
   }
 }
 ```
@@ -60,11 +65,14 @@ Run `make check CHECKS=native-format,android-style,android-lint` from the reposi
 
 `tests/android-sdk/run-r8-host.sh <libjsbay.a>` compiles external Java and Kotlin consumers, runs them with strict JNI checking, then shrinks them with Android build-tools 35.0.0 R8 and runs the resulting JVM classes again. Set `JAVA_HOME`, `ANDROID_SDK_ROOT`, and `KOTLIN_GRADLE_LIB` when using custom installations. This checks the JNI names preserved by the packaged consumer rules; Android device execution remains covered by `run-device.sh` and `run-r8-device.sh`.
 
-For release staging, build the native libraries with `./build-android.sh`, then publish the `release` variant to a local Maven repository. Gradle uses the `backend` file next to `jniLibs` to select the Maven coordinate. Set `jsbayBackend` to require a specific engine and reject any mismatch. Set `version` to the version you are staging and `jniLibs` and `repository` to the input and output directories.
+Run these commands from the repository root to stage the `quickjs_ng` release in a local Maven repository. Set `version` to the release version and `repository` to the absolute path of the staging directory. Gradle reads the `backend` file next to `jniLibs` to select the Maven coordinate and checks it against `jsbayBackend`.
 
 ```sh
-gradle -PjsbayVersion="$version" -PjsbayBackend=quickjs_ng \
-  -PjsbayJniLibs="$jniLibs" -PjsbayMavenRepo="$repository" \
+QUICKJS_BACKEND=quickjs_ng ./build-android.sh
+gradle -p sdk/android -PjsbayVersion="$version" \
+  -PjsbayBackend=quickjs_ng \
+  -PjsbayJniLibs="$PWD/build-android/jniLibs" \
+  -PjsbayMavenRepo="$repository" \
   :jsbay:publishReleasePublicationToStagingRepository
 ```
 

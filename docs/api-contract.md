@@ -96,7 +96,7 @@ The JavaScript event loop owns its monotonic clock, timers, waiting, and wakeups
 
 `jsbay_engine_suspend` / `jsbay_engine_resume` / `jsbay_engine_is_suspended` are thread-safe keep-alive controls. Suspend is orthogonal to attach: it keeps the VM and Host binding, cancels only a pending platform schedule, and blocks new turns until resume. It is not `stop_loop` (exit a blocking run), not `detach_loop` (drop the Host), and not `destroy`. Resume must not drop registered timers or queued tasks; overdue work catches up on real monotonic time after Show.
 
-`jsbay_engine_list` and `jsbay_engine_snapshot` are thread-safe. The list omits engines pending teardown. A snapshot requires `struct_size = sizeof(jsbay_instance_snapshot_t)` and returns `JSBAY_INSTANCE_NOT_FOUND` for a missing engine or one pending teardown. Flag bit 2 is reserved.
+`jsbay_engine_list` and `jsbay_engine_snapshot` are thread-safe. The list omits engines pending teardown. A snapshot requires `struct_size >= sizeof(jsbay_instance_snapshot_t)`. Initialize `struct_size` to the current structure size. The call returns `JSBAY_INSTANCE_NOT_FOUND` for a missing engine or one pending teardown. Flag bit 2 is reserved.
 
 `jsbay_engine_is_destroyed(engine, &destroyed)` is a thread-safe query. With a valid output pointer it returns `JSBAY_OK` and writes `true` for an absent or replaced engine, including an invalid handle. It writes `false` while teardown is pending.
 

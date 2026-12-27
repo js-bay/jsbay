@@ -1,6 +1,6 @@
 # Architecture
 
-JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaScriptCore, OpenHarmony JSVM, V8, and experimental Escargot/Hermes backends. Build options select one statically linked backend (`-Dbackend=`) in `src/backend.zig` at build time rather than loading runtime plug-ins. `src/root.zig` is the public Zig entry point, and `src/engine.zig` owns instance creation, evaluation, event-loop progress, and destruction.
+JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaScriptCore, OpenHarmony JSVM, V8, and experimental Escargot/Hermes backends. Each build selects one backend at compile time. `src/root.zig` is the public Zig entry point, and `src/engine.zig` owns instance creation, evaluation, event-loop progress, and destruction.
 
 ## Package boundaries
 

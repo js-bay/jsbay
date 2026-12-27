@@ -2,7 +2,7 @@
 
 **Recompile and relink every C consumer and binding.** Functions that kept their names changed parameter counts, widths, or return types. For example, `jsbay_engine_create` now takes two arguments and returns `jsbay_status_t`. Replacing the library alone leaves callers using the old ABI.
 
-Use the [0.2.0 header](../include/jsbay.h) and rebuild any foreign function declarations, callback types, and structure layouts from it.
+The upcoming 0.2.0 release uses the [C header in this tree](../include/jsbay.h). Rebuild foreign function declarations, callback types, and structure layouts from it. The version in `build.zig.zon` remains 0.1.5 until the release commit bumps it to 0.2.0 before publication.
 
 | 0.1.5 | 0.2.0 |
 | --- | --- |
@@ -11,7 +11,7 @@ Use the [0.2.0 header](../include/jsbay.h) and rebuild any foreign function decl
 | Manual `(id, generation)` pairs and generation-specific controls | Pass `engine` alone to submission, shutdown, interrupt, and destroy calls. Submission callbacks also receive a single handle. |
 | `bool` success or `void` destroy | Check `status == JSBAY_OK` for calls that now return `jsbay_status_t`. Success is zero. Preserve distinct failure statuses. |
 | `jsbay_available_backends` and create-time backend selection | Link one backend selected at build time with `-Dbackend=`. Query it with `jsbay_library_backend()`. The capabilities structure now contains `struct_size` and `flags`. |
-| `jsbay_engine_list` returned a count. `jsbay_engine_is_destroyed` and `jsbay_engine_is_suspended` returned booleans. | Check status, then read the output. Use `jsbay_engine_list(handles, cap, &count)`, `jsbay_engine_is_destroyed(engine, &destroyed)`, and `jsbay_engine_is_suspended(engine, &suspended)`. Initialize `struct_size` for version, capability, and snapshot queries. |
+| `jsbay_engine_list` returned a count. `jsbay_engine_is_destroyed` and `jsbay_engine_is_suspended` returned booleans. | Check status before reading outputs. On success, `jsbay_engine_list(handles, cap, &count)` writes the total live engine count to `count`, which may exceed `cap`. Read only the first `min(count, cap)` handles. Use `jsbay_engine_list(NULL, 0, &count)` to query the total alone. Use `jsbay_engine_is_destroyed(engine, &destroyed)` and `jsbay_engine_is_suspended(engine, &suspended)` for the boolean results. Initialize `struct_size` for version, capability, and snapshot queries. |
 | `jsbay_engine_with_value_scope` and `jsbay_engine_with_generation_scope` | Use `jsbay_engine_with_access` for pinned owner-thread access. Use `jsbay_engine_with_turn` for a batch of local operations or `jsbay_engine_with_local_scope` for a local frame without an outer VM entry. Both local callbacks receive `jsbay_scope_t` and return a status. |
 | `jsbay_value_new_*`, `jsbay_value_get`, `jsbay_value_call` | Use scoped `jsbay_local_*` operations such as `jsbay_local_new_object`, `jsbay_local_get`, and `jsbay_local_call`. Pass `scope` first. Use `JSBAY_LOCAL_BOOL`, `JSBAY_LOCAL_I32`, and `JSBAY_LOCAL_F64` for inline primitives. |
 | `jsbay_engine_bind` | Register `jsbay_engine_bind_local`. The callback receives local arguments and writes a local result or exception. For JavaScript `undefined`, write `JSBAY_LOCAL_UNDEFINED` to `*out_value` and return `JSBAY_OK`. |

@@ -43,6 +43,6 @@ zig build test-engine -Dbackend=escargot -Dlibstdcxx="$JSBAY_LIBSTDCXX"
 zig build test-engine -Dbackend=hermes -Dlibstdcxx="$JSBAY_LIBSTDCXX" -Dicu-lib-dir="$JSBAY_ICU_LIB_DIR"
 ```
 
-Mainline CI omits these backend builds. Check the target configuration separately, including callback teardown and buffer transfer. See [Android x86_64 builds](android-box-status.md) for NDK linking and [Inspector](inspector.md) for debugging. JSVM offers limited CDP inspection without execution debugging.
+Mainline CI omits these backend builds. Check the target configuration separately, including callback teardown and buffer transfer. Experimental backend pass counts exclude skipped tests, so inspect each skip and its reason before treating the counts as full ABI coverage. Examples include Escargot destroy cases and Hermes buffer resize cases. See [Android x86_64 builds](android-box-status.md) for NDK linking and [Inspector](inspector.md) for debugging. JSVM offers limited CDP inspection without execution debugging.
 
 Before distributing linked artifacts, verify the LGPL terms for the pinned Escargot revision and check the Hermes and ICU licenses. Include the required license texts and notices and account for the chosen link mode.
