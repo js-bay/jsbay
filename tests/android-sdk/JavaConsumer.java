@@ -579,7 +579,8 @@ public final class JavaConsumer {
     closed.close();
     try (Engine replacement = new Engine();
         Value result = replacement.evaluate("40+2", "java-replacement.js")) {
-      require(!closed.requestInterrupt(), "Java closed Engine requestInterrupt rejects stale handle");
+      require(
+          !closed.requestInterrupt(), "Java closed Engine requestInterrupt rejects stale handle");
       require(result.number() == 42, "Java replacement Engine remains runnable");
       try (io.jsbay.PropertyKey key = replacement.createKey("total");
           Value localFn =
