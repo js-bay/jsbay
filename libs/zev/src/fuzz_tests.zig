@@ -349,13 +349,20 @@ fn fuzzZevLoopProperties(_: void, smith: *std.testing.Smith) !void {
     try h.checkInvariants();
 }
 
+fn seed(comptime body: []const u8) []const u8 {
+    const Storage = struct {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, body.len))) ++ body[0..body.len].*;
+    };
+    return &Storage.bytes;
+}
+
 test "fuzz zev: Timer and Notifier preserve deadline, coalescing, and lifecycle invariants" {
     try std.testing.fuzz({}, fuzzZevLoopProperties, .{
         .corpus = &.{
-            "\x00\x01\x05\x00\x02\x03\x07\x0a\x08\x00\x00",
-            "\x02\x00\x00\x00\x00\x00\x09\x01\x00\x03\x00\x00\x08\x00\x00",
-            "\x05\x20\x03\x09\x00\x00\x05\x00\x02\x08\x00\x00\x06\x00\x00",
-            "\x01\x01\x01\x00\x02\x00\x07\x0c\x08\x00\x00\x04\x01\x00",
+            seed("\x00\x01\x05\x00\x02\x03\x07\x0a\x08\x00\x00"),
+            seed("\x02\x00\x00\x00\x00\x00\x09\x01\x00\x03\x00\x00\x08\x00\x00"),
+            seed("\x05\x20\x03\x09\x00\x00\x05\x00\x02\x08\x00\x00\x06\x00\x00"),
+            seed("\x01\x01\x01\x00\x02\x00\x07\x0c\x08\x00\x00\x04\x01\x00"),
         },
     });
 }

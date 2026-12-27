@@ -84,6 +84,8 @@ pub fn build(b: *std.Build) void {
     // Test-only: exports jsbay_test_trigger_native_fault. NEVER enable for publish / library-only ReleaseFast product builds.
     const fault_injection = b.option(bool, "fault-injection", "Export test-only native fault probe (jsbay_test_trigger_native_fault); default OFF") orelse false;
     const asan = b.option(bool, "asan", "Compile QuickJS/NG C sources with -fsanitize=address for harsh ASan consumers") orelse false;
+    const tsan = b.option(bool, "tsan", "Build the engine and package tests, including their C sources, with ThreadSanitizer") orelse false;
+    const sanitize_thread: ?bool = if (tsan) true else null;
     const apple_package = b.option(bool, "apple-package", "Build a stripped Apple XCFramework library without Zig error tracing") orelse false;
     const test_filter = b.option([]const u8, "test-filter", "Run tests whose names contain this text");
     const android_sysroot = b.option([]const u8, "android-sysroot", "NDK sysroot whose usr/include provides Bionic headers");
@@ -347,6 +349,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .sanitize_thread = sanitize_thread,
     });
     wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     // Engine inspector suites drive loopback sockets through the portable layer used by inspector_transport.
@@ -414,6 +417,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
+                .sanitize_thread = sanitize_thread,
                 .imports = &.{.{ .name = "zev", .module = zev }},
             }),
             .filters = if (test_filter) |filter| &.{filter} else &.{},
@@ -426,6 +430,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .sanitize_thread = sanitize_thread,
             .imports = &.{
                 .{ .name = "js_event_loop", .module = js_event_loop },
                 .{ .name = "zev", .module = zev },
@@ -434,13 +439,14 @@ pub fn build(b: *std.Build) void {
         const run_js_event_loop_package = b.addRunArtifact(js_event_loop_tests);
         test_step.dependOn(&run_js_event_loop_package.step);
         package_test_step.dependOn(&run_js_event_loop_package.step);
-        const inspector_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, inspector_dep, "inspector", inspector, target, optimize, true, test_filter);
+        const inspector_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, inspector_dep, "inspector", inspector, target, optimize, true, test_filter, sanitize_thread);
         const transport_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = inspector_transport_dep.path("src/tests.zig"),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
+                .sanitize_thread = sanitize_thread,
                 .imports = &.{
                     .{ .name = "inspector_transport", .module = inspector_transport },
                     .{ .name = "test_client", .module = inspector_transport_dep.module("portable_test_client") },
@@ -453,18 +459,19 @@ pub fn build(b: *std.Build) void {
         const run_transport_package = b.addRunArtifact(transport_tests);
         test_step.dependOn(&run_transport_package.step);
         package_test_step.dependOn(&run_transport_package.step);
-        const bytecode_cache_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, bytecode_cache_dep, "bytecode_cache", bytecode_cache, target, optimize, true, test_filter);
-        const commonjs_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = commonjs_dep.path("src/tests.zig"), .target = target, .optimize = optimize }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+        const bytecode_cache_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, bytecode_cache_dep, "bytecode_cache", bytecode_cache, target, optimize, true, test_filter, sanitize_thread);
+        const commonjs_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = commonjs_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .sanitize_thread = sanitize_thread }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_commonjs_package = b.addRunArtifact(commonjs_tests);
         test_step.dependOn(&run_commonjs_package.step);
         package_test_step.dependOn(&run_commonjs_package.step);
-        const simd_utf_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, simd_utf_dep, "simd_utf", simd_utf, target, optimize, false, test_filter);
-        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, debug_gate_dep, "debug_gate", debug_gate, target, optimize, false, test_filter);
+        const simd_utf_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, simd_utf_dep, "simd_utf", simd_utf, target, optimize, false, test_filter, sanitize_thread);
+        _ = build_support.addSimplePackageTest(b, test_step, package_test_step, debug_gate_dep, "debug_gate", debug_gate, target, optimize, false, test_filter, sanitize_thread);
         const paged_slab_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = paged_slab_dep.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .sanitize_thread = sanitize_thread,
             .imports = &.{
                 .{ .name = "paged_slab", .module = paged_slab },
                 .{ .name = "zev", .module = zev },
@@ -529,6 +536,7 @@ pub fn build(b: *std.Build) void {
                     .target = target,
                     .optimize = optimize,
                     .link_libc = true,
+                    .sanitize_thread = sanitize_thread,
                     .imports = &.{
                         .{ .name = "state_tcas", .module = state_tcas_mod },
                         .{ .name = "js_event_loop", .module = js_event_loop },

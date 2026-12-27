@@ -146,6 +146,12 @@ pub fn Module(comptime Host: type) type {
             fn grantConsoleLeaseLocked(self: *ObjectTable, session_id: u64, object_ids: []const u64) !void {
                 var gop = try self.console_leases.getOrPut(session_id);
                 if (!gop.found_existing) gop.value_ptr.* = .{ .ids = std.AutoHashMap(u64, void).init(self.allocator) };
+                errdefer if (!gop.found_existing) {
+                    if (self.console_leases.fetchRemove(session_id)) |removed| {
+                        var set = removed.value;
+                        set.ids.deinit();
+                    }
+                };
                 if (gop.value_ptr.closed) return error.SessionClosed;
                 var additional: usize = 0;
                 for (object_ids) |id| {
@@ -279,6 +285,12 @@ pub fn Module(comptime Host: type) type {
                     if (self.groups.fetchRemove(id)) |g_kv| {
                         self.allocator.free(@constCast(g_kv.value.name));
                     }
+                    if (owner == .console) {
+                        _ = self.console_objects.remove(id);
+                        _ = self.console_cache.remove(id);
+                        var sessions = self.console_leases.valueIterator();
+                        while (sessions.next()) |leases| _ = leases.ids.remove(id);
+                    }
                     released += 1;
                 }
                 return released;
@@ -325,6 +337,7 @@ pub fn Module(comptime Host: type) type {
                 defer table.deinit(ctx);
                 const public_id = table.retain(ctx, value, "same-name").?;
                 const console_id = table.retainConsole(ctx, value, "same-name").?;
+                try table.grantConsoleLease(77, &.{console_id});
                 try testing.expectEqual(@as(usize, 1), table.releaseGroup(ctx, "same-name"));
                 try testing.expect(table.get(public_id) == null);
                 try testing.expect(table.get(console_id) != null);
@@ -332,6 +345,9 @@ pub fn Module(comptime Host: type) type {
                 table.allocator = failing.allocator();
                 try testing.expectEqual(@as(usize, 1), table.releaseConsoleGroup(ctx, "same-name"));
                 try testing.expect(table.get(console_id) == null);
+                try testing.expect(!table.isConsole(console_id));
+                try testing.expect(!table.console_cache.contains(console_id));
+                try testing.expect(!table.console_leases.get(77).?.ids.contains(console_id));
                 table.allocator = testing.allocator;
                 const retained_public_id = table.retain(ctx, value, "same-name").?;
                 _ = table.retainConsole(ctx, value, "same-name").?;

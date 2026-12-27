@@ -3,9 +3,151 @@
 //! Each route key owns an isolated Shard backed by stable 64-slot SoA pages. Static page and route tables store atomic slot stamps, route states, epochs, and caller-defined RouteMeta words so concurrent readers validate coordinates and route metadata without dereferencing freed shard or page memory.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sync = @import("zev");
 
 pub const SLOTS_PER_PAGE: usize = 64;
+
+/// Machine word of the route key/meta mirror. `usize` keeps every atomic lock-free on 32-bit targets, where 64-bit atomics are rejected.
+pub const Word = usize;
+
+/// Number of `Word`s needed to mirror one `T`.
+pub fn wordCount(comptime T: type) usize {
+    return if (@sizeOf(T) == 0) 0 else (@sizeOf(T) + @sizeOf(Word) - 1) / @sizeOf(Word);
+}
+
+/// Reject types whose layout could read uninitialized padding, drop a sentinel, or hold non-byte-sized representations.
+fn validateWordType(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .void, .bool, .pointer, .int => {},
+        .float => |info| {
+            if (info.bits != 16 and info.bits != 32 and info.bits != 64 and info.bits != 128) {
+                @compileError("paged_slab route words do not support " ++ @typeName(T));
+            }
+        },
+        .@"enum" => |info| {
+            if (@typeInfo(info.tag_type).int.bits != @sizeOf(T) * 8) {
+                @compileError("paged_slab route words need a byte-sized enum tag: " ++ @typeName(T));
+            }
+        },
+        .optional => |info| {
+            const child = @typeInfo(info.child);
+            if (child != .pointer or child.pointer.size == .slice or child.pointer.attrs.@"allowzero" or @sizeOf(T) != @sizeOf(info.child)) {
+                @compileError("paged_slab route words only support non-allowzero optional single-item pointers: " ++ @typeName(T));
+            }
+        },
+        .@"struct" => |info| {
+            if (info.layout == .@"packed") {
+                if (@bitSizeOf(T) != @sizeOf(T) * 8) {
+                    @compileError("paged_slab route words need a byte-sized packed struct: " ++ @typeName(T));
+                }
+            } else {
+                inline for (info.field_types, info.field_attrs) |FieldT, attrs| {
+                    if (attrs.@"comptime") continue;
+                    validateWordType(FieldT);
+                }
+            }
+        },
+        .array => |info| {
+            if (info.sentinel_ptr != null) {
+                @compileError("paged_slab route words do not support sentinel arrays: " ++ @typeName(T));
+            }
+            validateWordType(info.child);
+        },
+        else => @compileError("paged_slab route words do not support " ++ @typeName(T)),
+    }
+}
+
+/// Copy `val` field by field into `bytes` at each field's offset. Padding bytes are never read, so the destination keeps whatever it held there (zero for a fresh word array).
+fn encodeInto(comptime T: type, bytes: []u8, val: *const T) void {
+    comptime validateWordType(T);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool, .pointer, .float, .@"enum", .optional => @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val)),
+        .int => |info| {
+            if (info.bits == @sizeOf(T) * 8) {
+                @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val));
+            } else {
+                const Wide = @Int(info.signedness, @sizeOf(T) * 8);
+                const wide: Wide = val.*;
+                @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(&wide));
+            }
+        },
+        .@"struct" => |info| {
+            if (info.layout == .@"packed") {
+                @memcpy(bytes[0..@sizeOf(T)], std.mem.asBytes(val));
+            } else {
+                inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldT, attrs| {
+                    if (attrs.@"comptime") continue;
+                    const field_val: FieldT = @field(val.*, name);
+                    encodeInto(FieldT, bytes[@offsetOf(T, name)..], &field_val);
+                }
+            }
+        },
+        .array => |info| {
+            inline for (0..info.len) |i| {
+                encodeInto(info.child, bytes[i * @sizeOf(info.child) ..], &val[i]);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Inverse of `encodeInto`. Only call after validating the snapshot epoch so torn multi-word reads never materialize invalid typed values.
+fn decodeFrom(comptime T: type, bytes: []const u8, out: *T) void {
+    comptime validateWordType(T);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool, .pointer, .float, .@"enum", .optional => @memcpy(std.mem.asBytes(out), bytes[0..@sizeOf(T)]),
+        .int => |info| {
+            if (info.bits == @sizeOf(T) * 8) {
+                @memcpy(std.mem.asBytes(out), bytes[0..@sizeOf(T)]);
+            } else {
+                const Wide = @Int(info.signedness, @sizeOf(T) * 8);
+                var wide: Wide = undefined;
+                @memcpy(std.mem.asBytes(&wide), bytes[0..@sizeOf(T)]);
+                out.* = @truncate(wide);
+            }
+        },
+        .@"struct" => |info| {
+            if (info.layout == .@"packed") {
+                @memcpy(std.mem.asBytes(out), bytes[0..@sizeOf(T)]);
+            } else {
+                inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldT, attrs| {
+                    if (attrs.@"comptime") continue;
+                    var field_val: FieldT = undefined;
+                    @memset(std.mem.asBytes(&field_val), 0);
+                    decodeFrom(FieldT, bytes[@offsetOf(T, name)..], &field_val);
+                    @field(out.*, name) = field_val;
+                }
+            }
+        },
+        .array => |info| {
+            inline for (0..info.len) |i| {
+                decodeFrom(info.child, bytes[i * @sizeOf(info.child) ..], &out[i]);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Mirror `val` into words. Padding bytes are always zero.
+pub fn encodeWords(comptime T: type, val: T) [wordCount(T)]Word {
+    comptime validateWordType(T);
+    var words: [wordCount(T)]Word = @splat(0);
+    if (comptime words.len != 0) encodeInto(T, std.mem.sliceAsBytes(words[0..]), &val);
+    return words;
+}
+
+/// Rebuild a `T` from words produced by `encodeWords`.
+pub fn decodeWords(comptime T: type, words: [wordCount(T)]Word) T {
+    comptime validateWordType(T);
+    if (comptime words.len == 0) return std.mem.zeroes(T);
+    var out: T = undefined;
+    @memset(std.mem.asBytes(&out), 0);
+    decodeFrom(T, std.mem.sliceAsBytes(words[0..]), &out);
+    return out;
+}
 
 pub const DirectoryConfig = struct {
     Key: type = i32,
@@ -54,6 +196,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         if (@sizeOf(RouteMeta) > 64) {
             @compileError("paged_slab RouteMeta must fit within 64 bytes");
         }
+        validateWordType(Config.Key);
+        validateWordType(RouteMeta);
     }
 
     const GEN_BITS: comptime_int = Config.gen_bits;
@@ -61,8 +205,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
     const MAX_GENERATION: GenType = std.math.maxInt(GenType);
     const GEN_MASK: u32 = (@as(u32, 1) << GEN_BITS) - 1;
     const SENTINEL_FREE: u32 = std.math.maxInt(u32);
-    const KEY_WORDS: usize = if (@sizeOf(Config.Key) == 0) 0 else (@sizeOf(Config.Key) + @sizeOf(u64) - 1) / @sizeOf(u64);
-    const META_WORDS: usize = if (@sizeOf(RouteMeta) == 0) 0 else (@sizeOf(RouteMeta) + @sizeOf(u64) - 1) / @sizeOf(u64);
+    const KEY_WORDS: usize = wordCount(Config.Key);
+    const META_WORDS: usize = wordCount(RouteMeta);
 
     if (@sizeOf(Config.Key) > 64) {
         @compileError("paged_slab Config.Key must fit within 64 bytes");
@@ -175,10 +319,11 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         /// Lock-free per-route ownership and epoch metadata in static storage; never freed.
         pub const RouteSlot = struct {
             state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(RouteState.free)),
-            epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+            /// Odd while the route is being rewritten; wraps around, which preserves parity.
+            epoch: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
             shard_ptr: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-            key_words: [KEY_WORDS]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
-            meta_words: [META_WORDS]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
+            key_words: [KEY_WORDS]std.atomic.Value(Word) = @splat(std.atomic.Value(Word).init(0)),
+            meta_words: [META_WORDS]std.atomic.Value(Word) = @splat(std.atomic.Value(Word).init(0)),
         };
 
         var initialized: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
@@ -223,44 +368,37 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             };
         }
 
-        fn storeAtomicWords(comptime ValueType: type, comptime WORDS: usize, slots: *[WORDS]std.atomic.Value(u64), val: ValueType) void {
+        fn storeAtomicWords(comptime ValueType: type, comptime WORDS: usize, slots: *[WORDS]std.atomic.Value(Word), val: ValueType) void {
             if (comptime WORDS == 0) return;
-            var raw_words: [WORDS]u64 = @splat(0);
-            const dst_bytes: [*]u8 = @ptrCast(&raw_words);
-            const src_bytes: [*]const u8 = @ptrCast(&val);
-            @memcpy(dst_bytes[0..@sizeOf(ValueType)], src_bytes[0..@sizeOf(ValueType)]);
+            const raw_words = encodeWords(ValueType, val);
             for (slots, raw_words) |*slot, word| {
                 slot.store(word, .release);
             }
         }
 
-        fn loadAtomicWords(comptime ValueType: type, comptime WORDS: usize, slots: *const [WORDS]std.atomic.Value(u64)) ValueType {
-            if (comptime WORDS == 0) return std.mem.zeroes(ValueType);
-            var raw_words: [WORDS]u64 = undefined;
+        fn loadRawWords(comptime WORDS: usize, slots: *const [WORDS]std.atomic.Value(Word)) [WORDS]Word {
+            var raw_words: [WORDS]Word = undefined;
+            if (comptime WORDS == 0) return raw_words;
             for (&raw_words, slots) |*dst, *slot| {
                 dst.* = slot.load(.acquire);
             }
-            var out: ValueType = undefined;
-            const dst_bytes: [*]u8 = @ptrCast(&out);
-            const src_bytes: [*]const u8 = @ptrCast(&raw_words);
-            @memcpy(dst_bytes[0..@sizeOf(ValueType)], src_bytes[0..@sizeOf(ValueType)]);
-            return out;
+            return raw_words;
         }
 
         inline fn storeRouteKey(rm: *RouteSlot, key: Key) void {
             storeAtomicWords(Key, KEY_WORDS, &rm.key_words, key);
         }
 
-        inline fn loadRouteKey(rm: *const RouteSlot) Key {
-            return loadAtomicWords(Key, KEY_WORDS, &rm.key_words);
+        inline fn loadRawRouteKey(rm: *const RouteSlot) [KEY_WORDS]Word {
+            return loadRawWords(KEY_WORDS, &rm.key_words);
         }
 
         inline fn storeMeta(rm: *RouteSlot, meta: RouteMeta) void {
             storeAtomicWords(RouteMeta, META_WORDS, &rm.meta_words, meta);
         }
 
-        inline fn loadMeta(rm: *const RouteSlot) RouteMeta {
-            return loadAtomicWords(RouteMeta, META_WORDS, &rm.meta_words);
+        inline fn loadRawMeta(rm: *const RouteSlot) [META_WORDS]Word {
+            return loadRawWords(META_WORDS, &rm.meta_words);
         }
 
         fn keyIsDirect(key: Key) ?usize {
@@ -717,12 +855,12 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
 
             const rm = &route_metas[route_id];
             const epoch = rm.epoch.load(.monotonic);
-            rm.epoch.store(epoch + 1, .seq_cst);
+            rm.epoch.store(epoch +% 1, .seq_cst);
             storeRouteKey(rm, key);
             storeMeta(rm, meta);
             rm.shard_ptr.store(@intFromPtr(shard), .release);
             rm.state.store(@backingInt(RouteState.open), .release);
-            rm.epoch.store(epoch + 2, .seq_cst);
+            rm.epoch.store(epoch +% 2, .seq_cst);
             return shard;
         }
 
@@ -771,11 +909,26 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (prev_state != @backingInt(RouteState.open)) return explicit_shard;
             const addr = rm.shard_ptr.load(.monotonic);
             const epoch = rm.epoch.load(.monotonic);
-            rm.epoch.store(epoch + 1, .seq_cst);
+            rm.epoch.store(epoch +% 1, .seq_cst);
             rm.state.store(@backingInt(RouteState.closing), .seq_cst);
             rm.shard_ptr.store(0, .seq_cst);
             if (addr != 0) return @ptrFromInt(addr);
             return explicit_shard;
+        }
+
+        fn finishRouteRetireLocked(route_id: u16) void {
+            const rm = &route_metas[route_id];
+            const epoch = rm.epoch.load(.monotonic);
+            if (comptime @sizeOf(Word) <= 4) {
+                // On 32-bit targets, permanently retire a route slot before epoch can wrap back and cause ABA against a paused reader.
+                if (epoch >= std.math.maxInt(Word) - 4) {
+                    rm.state.store(@backingInt(RouteState.closing), .seq_cst);
+                    return;
+                }
+            }
+            rm.state.store(@backingInt(RouteState.free), .seq_cst);
+            rm.epoch.store(if ((epoch & 1) != 0) epoch +% 1 else epoch +% 2, .seq_cst);
+            releaseRouteIdLocked(route_id);
         }
 
         pub fn retireDetachedShard(
@@ -789,10 +942,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     dir_mutex.lock();
                     const rm = &route_metas[route_id];
                     if (rm.state.load(.monotonic) != @backingInt(RouteState.free)) {
-                        rm.state.store(@backingInt(RouteState.free), .seq_cst);
-                        const epoch = rm.epoch.load(.monotonic);
-                        rm.epoch.store(if ((epoch & 1) != 0) epoch + 1 else epoch + 2, .seq_cst);
-                        releaseRouteIdLocked(route_id);
+                        finishRouteRetireLocked(route_id);
                     }
                     dir_mutex.unlock();
                 }
@@ -845,11 +995,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 if (has_usable) releasePageIdLocked(page.page_id);
                 cur_page = page.next_in_shard;
             }
-            const rm = &route_metas[route_id];
-            rm.state.store(@backingInt(RouteState.free), .seq_cst);
-            const epoch = rm.epoch.load(.monotonic);
-            rm.epoch.store(if ((epoch & 1) != 0) epoch + 1 else epoch + 2, .seq_cst);
-            releaseRouteIdLocked(route_id);
+            finishRouteRetireLocked(route_id);
             dir_mutex.unlock();
 
             var free_page = s.pages_head;
@@ -885,8 +1031,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             const epoch_before = rm.epoch.load(.acquire);
             if ((epoch_before & 1) != 0) return null;
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            const key = if (want_key) loadRouteKey(rm) else {};
-            const meta = if (want_meta) loadMeta(rm) else {};
+            const raw_key = if (want_key) loadRawRouteKey(rm) else undefined;
+            const raw_meta = if (want_meta) loadRawMeta(rm) else undefined;
 
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
             if (rm.epoch.load(.acquire) != epoch_before) return null;
@@ -894,8 +1040,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
 
             return .{
-                .key = key,
-                .meta = meta,
+                .key = if (want_key) decodeWords(Key, raw_key) else {},
+                .meta = if (want_meta) decodeWords(RouteMeta, raw_meta) else {},
                 .route_id = route_id,
             };
         }
@@ -944,11 +1090,12 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             const epoch_before = rm.epoch.load(.acquire);
             if ((epoch_before & 1) != 0) return null;
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            if (!std.meta.eql(loadRouteKey(rm), key)) return null;
-            const meta = loadMeta(rm);
+            const raw_key = loadRawRouteKey(rm);
+            const raw_meta = loadRawMeta(rm);
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
             if (rm.epoch.load(.acquire) != epoch_before) return null;
-            return meta;
+            if (!std.meta.eql(decodeWords(Key, raw_key), key)) return null;
+            return decodeWords(RouteMeta, raw_meta);
         }
 
         pub fn shardForKey(key: Key) ?*Shard {
@@ -961,10 +1108,11 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     const epoch_before = rm.epoch.load(.acquire);
                     if ((epoch_before & 1) != 0) return null;
                     if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-                    if (!std.meta.eql(loadRouteKey(rm), key)) return null;
+                    const raw_key = loadRawRouteKey(rm);
                     const addr = rm.shard_ptr.load(.acquire);
                     if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
                     if (rm.epoch.load(.acquire) != epoch_before) return null;
+                    if (!std.meta.eql(decodeWords(Key, raw_key), key)) return null;
                     return if (addr == 0) null else @ptrFromInt(addr);
                 }
             }
@@ -981,6 +1129,20 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         /// Resolve a slot ref and its owning shard, page, and route metadata.
         /// Caller must ensure external lifetime protection (e.g. verify owner thread via `metaForLiveRef` first) so the underlying Page/Shard cannot be freed concurrently.
         pub fn shardForRef(ref: SlotRef) ?FoundSlot {
+            return shardForRefImpl(ref, false, 0);
+        }
+
+        /// Like `shardForRef`, but returns null unless the route's `owner_thread_id` equals `owner_thread_id`. The owner is compared inside the same epoch-validated snapshot and before any page memory is touched, so a caller that is the owner thread cannot race the teardown that frees that page.
+        pub fn shardForRefIfOwner(ref: SlotRef, owner_thread_id: u64) ?FoundSlot {
+            comptime {
+                if (!@hasField(RouteMeta, "owner_thread_id")) {
+                    @compileError("paged_slab shardForRefIfOwner requires an `owner_thread_id` RouteMeta field");
+                }
+            }
+            return shardForRefImpl(ref, true, owner_thread_id);
+        }
+
+        inline fn shardForRefImpl(ref: SlotRef, comptime check_owner: bool, owner_thread_id: u64) ?FoundSlot {
             if (!initialized.load(.acquire)) return null;
             if (ref.page_id >= Config.max_pages) return null;
 
@@ -994,8 +1156,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             const epoch_before = rm.epoch.load(.acquire);
             if ((epoch_before & 1) != 0) return null;
             if (rm.state.load(.acquire) != @backingInt(RouteState.open)) return null;
-            const key = loadRouteKey(rm);
-            const meta = loadMeta(rm);
+            const raw_key = loadRawRouteKey(rm);
+            const raw_meta = loadRawMeta(rm);
             const addr = rm.shard_ptr.load(.acquire);
             if (addr == 0) return null;
 
@@ -1003,6 +1165,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             if (rm.epoch.load(.acquire) != epoch_before) return null;
             if (pm.route_plus_one.load(.acquire) != route_raw) return null;
             if (pm.stamps[ref.offset].load(.acquire) != wanted) return null;
+            const meta = decodeWords(RouteMeta, raw_meta);
+            if (check_owner and @as(u64, meta.owner_thread_id) != owner_thread_id) return null;
 
             const page = page_ptrs[ref.page_id].load(.acquire) orelse return null;
             if (page.states[ref.offset] != .live or page.hasTag(ref.offset) != ref.tag or page.generations[ref.offset] != ref.generation) {
@@ -1013,7 +1177,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 .page = page,
                 .page_id = ref.page_id,
                 .offset = ref.offset,
-                .key = key,
+                .key = decodeWords(Key, raw_key),
                 .meta = meta,
             };
         }
@@ -1085,12 +1249,18 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             return page_ptrs[page_id].load(.acquire);
         }
 
+        fn requireTestBuild(comptime name: []const u8) void {
+            if (!builtin.is_test) @compileError("paged_slab " ++ name ++ " is available only in test builds");
+        }
+
         pub fn markRevokedAndStamp(page: *Page, offset: u6, gen: Gen, tag: bool) void {
+            comptime requireTestBuild("markRevokedAndStamp");
             page.states[offset] = .revoked;
             page_metas[page.page_id].stamps[offset].store(packStamp(.revoked, tag, gen), .release);
         }
 
         pub fn restoreLiveAndDecrementPinForTesting(page: *Page, offset: u6) void {
+            comptime requireTestBuild("restoreLiveAndDecrementPinForTesting");
             page.states[offset] = .live;
             if (page.pins[offset] > 0) page.pins[offset] -= 1;
             page_metas[page.page_id].stamps[offset].store(
@@ -1100,6 +1270,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         }
 
         pub fn setSlotGenerationForTesting(ref: SlotRef, new_gen: Gen) ?SlotRef {
+            comptime requireTestBuild("setSlotGenerationForTesting");
             const found = shardForRef(ref) orelse return null;
             found.page.generations[found.offset] = new_gen;
             page_metas[ref.page_id].stamps[found.offset].store(

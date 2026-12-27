@@ -33,15 +33,22 @@ fn fuzzHandleMessage(_: void, smith: *std.testing.Smith) !void {
     proto.handleMessage(std.testing.allocator, services, NullSink.sink(), buf[0..len]);
 }
 
+fn seed(comptime body: []const u8) []const u8 {
+    const Storage = struct {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, body.len))) ++ body[0..body.len].*;
+    };
+    return &Storage.bytes;
+}
+
 test "fuzz inspector protocol: handleMessage handles arbitrary payloads without traps or leaks" {
     try std.testing.fuzz({}, fuzzHandleMessage, .{
         .corpus = &.{
-            "",
-            "{}",
-            "{\"id\":1,\"method\":\"Runtime.enable\"}",
-            "{\"id\":1e30,\"method\":\"Runtime.enable\"}",
-            "{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1+1\"}}",
-            "{\"id\":3,\"method\":\"Unknown.method\",\"params\":[]}",
+            seed(""),
+            seed("{}"),
+            seed("{\"id\":1,\"method\":\"Runtime.enable\"}"),
+            seed("{\"id\":1e30,\"method\":\"Runtime.enable\"}"),
+            seed("{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"1+1\"}}"),
+            seed("{\"id\":3,\"method\":\"Unknown.method\",\"params\":[]}"),
         },
     });
 }

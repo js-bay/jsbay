@@ -10,6 +10,7 @@ comptime {
     _ = @import("governance_contract_tests.zig");
     _ = @import("writer_shutdown_tests.zig");
     _ = @import("fuzz_tests.zig");
+    _ = @import("oom_tests.zig");
 }
 
 const Stream = test_client.Stream;

@@ -12,7 +12,13 @@ fn root(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
 fn makeTemp(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
     var random: [12]u8 = undefined;
     io.random(&random);
-    const directory = try std.fmt.allocPrint(allocator, "/tmp/{s}-{s}", .{ prefix, std.fmt.bytesToHex(random, .lower) });
+    const base = testing.environ.getAlloc(allocator, "TMPDIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => try allocator.dupe(u8, "/tmp"),
+        else => return err,
+    };
+    defer allocator.free(base);
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    const directory = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}", .{ if (trimmed.len == 0) "/tmp" else trimmed, prefix, std.fmt.bytesToHex(random, .lower) });
     try Dir.cwd().createDir(io, directory, .default_dir);
     return directory;
 }
@@ -140,13 +146,10 @@ test "zev delegates to the published wake_loop package without importing the eng
     try expectContains(manifest, "\"readme.md\"");
     const build = try read(allocator, io, cwd, &.{ "libs", "zev", "build.zig" });
     const support = try read(allocator, io, cwd, &.{ "libs", "zev", "build_support.zig" });
-    const native = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "native.zig" });
     const root_source = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "root.zig" });
-    try expectContains(native, "const uses_futex = builtin.os.tag == .linux;");
-    try expectContains(native, "const PthreadState = struct");
-    try expectContains(native, "@import(\"ohos_pthread\")");
-    try expectContains(native, "pthread_mutex_t");
-    try expectNotContains(native, "extern fn jsbay_");
+    for ([_][]const u8{ "loop.zig", "native.zig", "sync.zig" }) |removed| {
+        try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev", "src", removed }));
+    }
     try expectContains(build, ".@\"ohos-sysroot\" = if (ohos) ohos_sysroot else null");
     try expectContains(manifest, ".wake_loop = .{");
     try expectContains(manifest, ".url = \"git+https://github.com/js-bay/wake_loop.git#");
@@ -175,9 +178,6 @@ test "zev delegates to the published wake_loop package without importing the eng
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.c" }));
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.h" }));
 
-    const loop = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "loop.zig" });
-    for ([_][]const u8{ "Task", "RunOnceHooks", "RunOnceResult", "postTask", "takeTasks", "takeTaskForOwner", "releaseAllTasks", "closeTasks", "task_mutex", "tasks_closed", "std.ArrayList(Task)" }) |needle| try expectNotContains(loop, needle);
-
     const zig_sources = try sources(allocator, io, cwd, try path(allocator, package, &.{"src"}));
     var source_lines = std.mem.splitScalar(u8, zig_sources, '\n');
     while (source_lines.next()) |name| {
@@ -196,6 +196,148 @@ test "zev delegates to the published wake_loop package without importing the eng
         const lowered = try std.ascii.allocLowerString(allocator, text);
         const independent = if (std.mem.eql(u8, std.fs.path.basename(name), "build.zig.zon")) try std.mem.replaceOwned(u8, allocator, lowered, "https://github.com/js-bay/wake_loop.git#", "") else lowered;
         for ([_][]const u8{ "jsbay", "js-bay", "jsbay" }) |engine_name| try expectNotContains(independent, engine_name);
+    }
+}
+
+fn extractBuildPaths(allocator: std.mem.Allocator, source: [:0]const u8, package: []const u8, roots: *std.ArrayList([]const u8)) !void {
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var tokens: std.ArrayList(std.zig.Token) = .empty;
+    defer tokens.deinit(allocator);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        try tokens.append(allocator, tok);
+    }
+    var i: usize = 0;
+    while (i + 7 < tokens.items.len) : (i += 1) {
+        const t = tokens.items;
+        if (t[i].tag == .period and
+            t[i + 1].tag == .identifier and std.mem.eql(u8, source[t[i + 1].loc.start..t[i + 1].loc.end], "root_source_file") and
+            t[i + 2].tag == .equal and
+            t[i + 3].tag == .identifier and std.mem.eql(u8, source[t[i + 3].loc.start..t[i + 3].loc.end], "b") and
+            t[i + 4].tag == .period and
+            t[i + 5].tag == .identifier and std.mem.eql(u8, source[t[i + 5].loc.start..t[i + 5].loc.end], "path") and
+            t[i + 6].tag == .l_paren and
+            t[i + 7].tag == .string_literal)
+        {
+            const literal = source[t[i + 7].loc.start..t[i + 7].loc.end];
+            const candidate = try std.zig.string_literal.parseAlloc(allocator, literal);
+            if (std.mem.startsWith(u8, candidate, "src/") and std.mem.endsWith(u8, candidate, ".zig")) {
+                try roots.append(allocator, try path(allocator, package, &.{candidate}));
+            }
+        }
+    }
+}
+
+fn extractRelativeImports(allocator: std.mem.Allocator, source: [:0]const u8, file: []const u8, queue: *std.ArrayList([]const u8)) !void {
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var tokens: std.ArrayList(std.zig.Token) = .empty;
+    defer tokens.deinit(allocator);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        try tokens.append(allocator, tok);
+    }
+    const base_dir = std.fs.path.dirname(file) orelse return error.InvalidPath;
+    var i: usize = 0;
+    while (i + 2 < tokens.items.len) : (i += 1) {
+        const t = tokens.items;
+        if (t[i].tag == .builtin and std.mem.eql(u8, source[t[i].loc.start..t[i].loc.end], "@import") and
+            t[i + 1].tag == .l_paren and
+            t[i + 2].tag == .string_literal)
+        {
+            const literal = source[t[i + 2].loc.start..t[i + 2].loc.end];
+            const imported = try std.zig.string_literal.parseAlloc(allocator, literal);
+            if (std.mem.endsWith(u8, imported, ".zig")) {
+                try queue.append(allocator, try std.fs.path.resolve(allocator, &.{ base_dir, imported }));
+            }
+        }
+    }
+}
+
+fn dupeZ(allocator: std.mem.Allocator, bytes: []const u8) ![:0]u8 {
+    const out = try allocator.allocSentinel(u8, bytes.len, 0);
+    @memcpy(out, bytes);
+    return out;
+}
+
+fn collectRoots(allocator: std.mem.Allocator, io: std.Io, package: []const u8, roots: *std.ArrayList([]const u8)) !void {
+    const raw = try Dir.cwd().readFileAlloc(io, try path(allocator, package, &.{"build.zig"}), allocator, .limited(1024 * 1024));
+    const source = try dupeZ(allocator, raw);
+    try extractBuildPaths(allocator, source, package, roots);
+}
+
+test "reachability scanner ignores trailing comments and string literals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const build_src: [:0]const u8 =
+        \\const m = .{ .root_source_file = b.path("src/root.zig") }; // .root_source_file = b.path("src/commented.zig")
+        \\const fmt_only = b.path("src/non_root.zig");
+        \\const s = ".root_source_file = b.path(\"src/in_string.zig\")";
+    ;
+    var roots: std.ArrayList([]const u8) = .empty;
+    try extractBuildPaths(allocator, build_src, "libs/demo", &roots);
+    try testing.expectEqual(@as(usize, 1), roots.items.len);
+    try testing.expectEqualStrings("libs/demo/src/root.zig", roots.items[0]);
+
+    const file_src: [:0]const u8 =
+        \\const ok = @import("real.zig"); // @import("trailing_comment.zig")
+        \\const esc = @import("escaped\x2ezig");
+        \\const txt = "@import(\"in_string.zig\")";
+        \\// @import("line_comment.zig")
+    ;
+    var queue: std.ArrayList([]const u8) = .empty;
+    try extractRelativeImports(allocator, file_src, "libs/demo/src/root.zig", &queue);
+    try testing.expectEqual(@as(usize, 2), queue.items.len);
+    try testing.expectEqualStrings("libs/demo/src/real.zig", queue.items[0]);
+    try testing.expectEqualStrings("libs/demo/src/escaped.zig", queue.items[1]);
+}
+
+test "every package source file is reachable from a build root" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = testing.io;
+    const cwd = try root(allocator, io);
+
+    for ([_][]const u8{
+        "bytecode_cache",
+        "commonjs",
+        "debug_gate",
+        "inspector",
+        "inspector_transport",
+        "js_event_loop",
+        "paged_slab",
+        "simd_utf",
+        "zev",
+    }) |name| {
+        const package = try path(allocator, cwd, &.{ "libs", name });
+        var queue: std.ArrayList([]const u8) = .empty;
+        try collectRoots(allocator, io, package, &queue);
+        try testing.expect(queue.items.len != 0);
+
+        var reached: std.StringHashMapUnmanaged(void) = .empty;
+        while (queue.pop()) |file| {
+            if ((try reached.getOrPut(allocator, file)).found_existing) continue;
+            const raw = Dir.cwd().readFileAlloc(io, file, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            const source = try dupeZ(allocator, raw);
+            try extractRelativeImports(allocator, source, file, &queue);
+        }
+
+        const listing = try sources(allocator, io, cwd, try path(allocator, package, &.{"src"}));
+        var lines = std.mem.splitScalar(u8, listing, '\n');
+        while (lines.next()) |file| {
+            if (file.len == 0) continue;
+            if (!reached.contains(file)) {
+                std.debug.print("unreachable package source: {s}\n", .{file});
+                return error.UnreachablePackageSource;
+            }
+        }
     }
 }
 

@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     const wake_loop_dep = b.dependency("wake_loop", .{
         .target = target,
         .optimize = optimize,
+        .tsan = thread_sanitizer,
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
     const wake_loop_mod = wake_loop_dep.module("wake_loop");

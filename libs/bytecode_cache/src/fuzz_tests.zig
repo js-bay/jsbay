@@ -39,15 +39,22 @@ fn fuzzComponentAndPath(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
+fn seed(comptime body: []const u8) []const u8 {
+    const Storage = struct {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, body.len))) ++ body[0..body.len].*;
+    };
+    return &Storage.bytes;
+}
+
 test "fuzz bytecode_cache: path component validation and artifactPath invariants" {
     try std.testing.fuzz({}, fuzzComponentAndPath, .{
         .corpus = &.{
-            "",
-            ".",
-            "..",
-            "../etc/passwd",
-            "v1.2.3-rc1_0",
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            seed(""),
+            seed("."),
+            seed(".."),
+            seed("../etc/passwd"),
+            seed("v1.2.3-rc1_0"),
+            seed("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
         },
     });
 }

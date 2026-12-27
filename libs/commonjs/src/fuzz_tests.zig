@@ -211,13 +211,20 @@ fn fuzzRegistrySequence(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@as(usize, 0), registry.in_flight);
 }
 
+fn seed(comptime body: []const u8) []const u8 {
+    const Storage = struct {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, body.len))) ++ body[0..body.len].*;
+    };
+    return &Storage.bytes;
+}
+
 test "fuzz commonjs registry: reentrant require, clear, and OOM sequences preserve refcounts" {
     try std.testing.fuzz({}, fuzzRegistrySequence, .{
         .corpus = &.{
-            "",
-            "\x00\x00\x00\x01\x02\x00\x03\x00",
-            "\x00\x40\x01\x48\x02\x00\x00\x20",
-            "\x00\x10\x00\x18\x00\x28\x02\x00",
+            seed(""),
+            seed("\x00\x00\x00\x01\x02\x00\x03\x00"),
+            seed("\x00\x40\x01\x48\x02\x00\x00\x20"),
+            seed("\x00\x10\x00\x18\x00\x28\x02\x00"),
         },
     });
 }
