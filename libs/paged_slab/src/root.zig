@@ -79,7 +79,8 @@ fn encodeInto(comptime T: type, bytes: []u8, val: *const T) void {
             } else {
                 inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldT, attrs| {
                     if (attrs.@"comptime") continue;
-                    encodeInto(FieldT, bytes[@offsetOf(T, name)..], &@field(val.*, name));
+                    const field_val: FieldT = @field(val.*, name);
+                    encodeInto(FieldT, bytes[@offsetOf(T, name)..], &field_val);
                 }
             }
         },
@@ -114,7 +115,10 @@ fn decodeFrom(comptime T: type, bytes: []const u8, out: *T) void {
             } else {
                 inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldT, attrs| {
                     if (attrs.@"comptime") continue;
-                    decodeFrom(FieldT, bytes[@offsetOf(T, name)..], &@field(out.*, name));
+                    var field_val: FieldT = undefined;
+                    @memset(std.mem.asBytes(&field_val), 0);
+                    decodeFrom(FieldT, bytes[@offsetOf(T, name)..], &field_val);
+                    @field(out.*, name) = field_val;
                 }
             }
         },
@@ -129,6 +133,7 @@ fn decodeFrom(comptime T: type, bytes: []const u8, out: *T) void {
 
 /// Mirror `val` into words. Padding bytes are always zero.
 pub fn encodeWords(comptime T: type, val: T) [wordCount(T)]Word {
+    comptime validateWordType(T);
     var words: [wordCount(T)]Word = @splat(0);
     if (comptime words.len != 0) encodeInto(T, std.mem.sliceAsBytes(words[0..]), &val);
     return words;
@@ -136,6 +141,7 @@ pub fn encodeWords(comptime T: type, val: T) [wordCount(T)]Word {
 
 /// Rebuild a `T` from words produced by `encodeWords`.
 pub fn decodeWords(comptime T: type, words: [wordCount(T)]Word) T {
+    comptime validateWordType(T);
     if (comptime words.len == 0) return std.mem.zeroes(T);
     var out: T = undefined;
     @memset(std.mem.asBytes(&out), 0);
@@ -190,6 +196,8 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
         if (@sizeOf(RouteMeta) > 64) {
             @compileError("paged_slab RouteMeta must fit within 64 bytes");
         }
+        validateWordType(Config.Key);
+        validateWordType(RouteMeta);
     }
 
     const GEN_BITS: comptime_int = Config.gen_bits;
@@ -901,6 +909,21 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             return explicit_shard;
         }
 
+        fn finishRouteRetireLocked(route_id: u16) void {
+            const rm = &route_metas[route_id];
+            const epoch = rm.epoch.load(.monotonic);
+            if (comptime @sizeOf(Word) <= 4) {
+                // On 32-bit targets, permanently retire a route slot before epoch can wrap back and cause ABA against a paused reader.
+                if (epoch >= std.math.maxInt(Word) - 4) {
+                    rm.state.store(@backingInt(RouteState.closing), .seq_cst);
+                    return;
+                }
+            }
+            rm.state.store(@backingInt(RouteState.free), .seq_cst);
+            rm.epoch.store(if ((epoch & 1) != 0) epoch +% 1 else epoch +% 2, .seq_cst);
+            releaseRouteIdLocked(route_id);
+        }
+
         pub fn retireDetachedShard(
             shard: ?*Shard,
             route_only_id: ?u16,
@@ -912,10 +935,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                     dir_mutex.lock();
                     const rm = &route_metas[route_id];
                     if (rm.state.load(.monotonic) != @backingInt(RouteState.free)) {
-                        rm.state.store(@backingInt(RouteState.free), .seq_cst);
-                        const epoch = rm.epoch.load(.monotonic);
-                        rm.epoch.store(if ((epoch & 1) != 0) epoch +% 1 else epoch +% 2, .seq_cst);
-                        releaseRouteIdLocked(route_id);
+                        finishRouteRetireLocked(route_id);
                     }
                     dir_mutex.unlock();
                 }
@@ -968,11 +988,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 if (has_usable) releasePageIdLocked(page.page_id);
                 cur_page = page.next_in_shard;
             }
-            const rm = &route_metas[route_id];
-            rm.state.store(@backingInt(RouteState.free), .seq_cst);
-            const epoch = rm.epoch.load(.monotonic);
-            rm.epoch.store(if ((epoch & 1) != 0) epoch +% 1 else epoch +% 2, .seq_cst);
-            releaseRouteIdLocked(route_id);
+            finishRouteRetireLocked(route_id);
             dir_mutex.unlock();
 
             var free_page = s.pages_head;

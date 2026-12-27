@@ -58,6 +58,7 @@ const Probe = struct {
     duplicate_status: std.atomic.Value(c_int) = .init(-1),
     after_close: bool = false,
     destroy_done: std.atomic.Value(bool) = .init(false),
+    wait_timed_out: std.atomic.Value(bool) = .init(false),
     thread_ready: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     thread2: ?std.Thread = null,
@@ -65,7 +66,10 @@ const Probe = struct {
 
 fn completeLater(probe: *Probe) void {
     if (probe.after_close) {
-        _ = waitForFlag(&probe.destroy_done, 5_000);
+        if (!waitForFlag(&probe.destroy_done, 5_000)) {
+            probe.wait_timed_out.store(true, .release);
+            return;
+        }
     } else {
         io.sleepMs(2);
     }
@@ -170,6 +174,7 @@ test "native sync: close inside start rejects late completion and old IDs cannot
         thread.join();
         probe.thread = null;
     }
+    try testing.expect(!probe.wait_timed_out.load(.acquire));
     try testing.expectEqual(@as(c_int, 5), probe.completion_status.load(.seq_cst));
     try testing.expectEqual(@as(c_int, 5), c_api.jsbay_sync_complete(old_request, 0, kind_string, .{ .data = "41".ptr, .len = 2 }));
 

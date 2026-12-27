@@ -79,29 +79,52 @@ test "condition signal wakes a waiting thread" {
     defer mutex.deinit();
     var changed: waiter.Condition = .init;
     defer changed.deinit();
+    var entered: waiter.Waiter = .init;
+    defer entered.deinit();
     var ready = std.atomic.Value(bool).init(false);
+    var waiting = std.atomic.Value(bool).init(false);
     var timed_out = std.atomic.Value(bool).init(false);
     const Worker = struct {
-        fn run(lock: *waiter.Mutex, condition: *waiter.Condition, flag: *std.atomic.Value(bool), expired: *std.atomic.Value(bool)) void {
+        fn run(lock: *waiter.Mutex, condition: *waiter.Condition, started: *waiter.Waiter, wait_flag: *std.atomic.Value(bool), flag: *std.atomic.Value(bool), expired: *std.atomic.Value(bool)) void {
             const deadline = waiter.monotonicMilliseconds() + lost_wake_timeout_ms;
             lock.lock();
             defer lock.unlock();
+            wait_flag.store(true, .release);
+            started.signal();
             while (!flag.load(.acquire)) {
                 const now = waiter.monotonicMilliseconds();
                 if (now >= deadline) {
                     expired.store(true, .release);
                     return;
                 }
-                _ = condition.waitTimeout(lock, deadline - now);
+                if (condition.waitTimeout(lock, deadline - now) == .timed_out) {
+                    expired.store(true, .release);
+                    return;
+                }
             }
         }
     };
-    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &mutex, &changed, &ready, &timed_out });
+    const seen = entered.generation();
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &mutex, &changed, &entered, &waiting, &ready, &timed_out });
+    const handoff_deadline = waiter.monotonicMilliseconds() + lost_wake_timeout_ms;
+    var wait_started = waiting.load(.acquire);
+    while (!wait_started) {
+        const now = waiter.monotonicMilliseconds();
+        if (now >= handoff_deadline) break;
+        const gen = entered.generation();
+        if (waiting.load(.acquire)) {
+            wait_started = true;
+            break;
+        }
+        _ = entered.waitUntilChange(if (gen == seen) seen else gen, handoff_deadline - now);
+        wait_started = waiting.load(.acquire);
+    }
     mutex.lock();
     ready.store(true, .release);
     changed.signal();
     mutex.unlock();
     thread.join();
+    try std.testing.expect(wait_started);
     try std.testing.expect(!timed_out.load(.acquire));
 }
 const producer_count = 4;

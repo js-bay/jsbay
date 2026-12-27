@@ -80,7 +80,7 @@ pub fn addSimplePackageTest(
             .root_source_file = dep.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
-            .link_libc = link_libc,
+            .link_libc = if (link_libc) true else null,
             .sanitize_thread = sanitize_thread,
             .imports = &.{.{ .name = mod_name, .module = mod }},
         }),

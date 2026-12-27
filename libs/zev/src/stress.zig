@@ -172,7 +172,10 @@ fn runNativeMutexChecks() !void {
                     state.timed_out = true;
                     return;
                 }
-                _ = state.condition.waitTimeout(&state.mutex, deadline - now);
+                if (state.condition.waitTimeout(&state.mutex, deadline - now) == .timed_out) {
+                    state.timed_out = true;
+                    return;
+                }
             }
             _ = state.completed.fetchAdd(1, .release);
         }

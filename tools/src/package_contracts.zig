@@ -199,33 +199,98 @@ test "zev delegates to the published wake_loop package without importing the eng
     }
 }
 
-fn stripLineComments(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        if (!std.mem.startsWith(u8, trimmed, "//")) {
-            try out.appendSlice(allocator, line);
-        }
-        try out.append(allocator, '\n');
+fn extractBuildPaths(allocator: std.mem.Allocator, source: [:0]const u8, package: []const u8, roots: *std.ArrayList([]const u8)) !void {
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var tokens: std.ArrayList(std.zig.Token) = .empty;
+    defer tokens.deinit(allocator);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        try tokens.append(allocator, tok);
     }
-    return out.toOwnedSlice(allocator);
+    var i: usize = 0;
+    while (i + 4 < tokens.items.len) : (i += 1) {
+        const t = tokens.items;
+        if (t[i].tag == .identifier and std.mem.eql(u8, source[t[i].loc.start..t[i].loc.end], "b") and
+            t[i + 1].tag == .period and
+            t[i + 2].tag == .identifier and std.mem.eql(u8, source[t[i + 2].loc.start..t[i + 2].loc.end], "path") and
+            t[i + 3].tag == .l_paren and
+            t[i + 4].tag == .string_literal)
+        {
+            const literal = source[t[i + 4].loc.start..t[i + 4].loc.end];
+            if (literal.len >= 2 and literal[0] == '"' and literal[literal.len - 1] == '"') {
+                const candidate = literal[1 .. literal.len - 1];
+                if (std.mem.startsWith(u8, candidate, "src/") and std.mem.endsWith(u8, candidate, ".zig")) {
+                    try roots.append(allocator, try path(allocator, package, &.{candidate}));
+                }
+            }
+        }
+    }
+}
+
+fn extractRelativeImports(allocator: std.mem.Allocator, source: [:0]const u8, file: []const u8, queue: *std.ArrayList([]const u8)) !void {
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var tokens: std.ArrayList(std.zig.Token) = .empty;
+    defer tokens.deinit(allocator);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        try tokens.append(allocator, tok);
+    }
+    const base_dir = std.fs.path.dirname(file) orelse return error.InvalidPath;
+    var i: usize = 0;
+    while (i + 2 < tokens.items.len) : (i += 1) {
+        const t = tokens.items;
+        if (t[i].tag == .builtin and std.mem.eql(u8, source[t[i].loc.start..t[i].loc.end], "@import") and
+            t[i + 1].tag == .l_paren and
+            t[i + 2].tag == .string_literal)
+        {
+            const literal = source[t[i + 2].loc.start..t[i + 2].loc.end];
+            if (literal.len >= 2 and literal[0] == '"' and literal[literal.len - 1] == '"') {
+                const imported = literal[1 .. literal.len - 1];
+                if (std.mem.endsWith(u8, imported, ".zig")) {
+                    try queue.append(allocator, try std.fs.path.resolve(allocator, &.{ base_dir, imported }));
+                }
+            }
+        }
+    }
+}
+
+fn dupeZ(allocator: std.mem.Allocator, bytes: []const u8) ![:0]u8 {
+    const out = try allocator.allocSentinel(u8, bytes.len, 0);
+    @memcpy(out, bytes);
+    return out;
 }
 
 fn collectRoots(allocator: std.mem.Allocator, io: std.Io, package: []const u8, roots: *std.ArrayList([]const u8)) !void {
     const raw = try Dir.cwd().readFileAlloc(io, try path(allocator, package, &.{"build.zig"}), allocator, .limited(1024 * 1024));
-    const build = try stripLineComments(allocator, raw);
-    const marker = "b.path(\"";
-    var rest = build;
-    while (std.mem.indexOf(u8, rest, marker)) |start| {
-        rest = rest[start + marker.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
-        const candidate = rest[0..end];
-        if (std.mem.startsWith(u8, candidate, "src/") and std.mem.endsWith(u8, candidate, ".zig")) {
-            try roots.append(allocator, try path(allocator, package, &.{candidate}));
-        }
-        rest = rest[end + 1 ..];
-    }
+    const source = try dupeZ(allocator, raw);
+    try extractBuildPaths(allocator, source, package, roots);
+}
+
+test "reachability scanner ignores trailing comments and string literals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const build_src: [:0]const u8 =
+        \\const a = b.path("src/root.zig"); // b.path("src/commented.zig")
+        \\const s = "b.path(\"src/in_string.zig\")";
+    ;
+    var roots: std.ArrayList([]const u8) = .empty;
+    try extractBuildPaths(allocator, build_src, "libs/demo", &roots);
+    try testing.expectEqual(@as(usize, 1), roots.items.len);
+    try testing.expectEqualStrings("libs/demo/src/root.zig", roots.items[0]);
+
+    const file_src: [:0]const u8 =
+        \\const ok = @import("real.zig"); // @import("trailing_comment.zig")
+        \\const txt = "@import(\"in_string.zig\")";
+        \\// @import("line_comment.zig")
+    ;
+    var queue: std.ArrayList([]const u8) = .empty;
+    try extractRelativeImports(allocator, file_src, "libs/demo/src/root.zig", &queue);
+    try testing.expectEqual(@as(usize, 1), queue.items.len);
+    try testing.expectEqualStrings("libs/demo/src/real.zig", queue.items[0]);
 }
 
 test "every package source file is reachable from a build root" {
@@ -258,17 +323,8 @@ test "every package source file is reachable from a build root" {
                 error.FileNotFound => continue,
                 else => return err,
             };
-            const text = try stripLineComments(allocator, raw);
-            var remaining = text;
-            while (std.mem.indexOf(u8, remaining, "@import(\"")) |start| {
-                remaining = remaining[start + "@import(\"".len ..];
-                const end = std.mem.indexOfScalar(u8, remaining, '"') orelse break;
-                const imported = remaining[0..end];
-                if (std.mem.endsWith(u8, imported, ".zig")) {
-                    try queue.append(allocator, try std.fs.path.resolve(allocator, &.{ std.fs.path.dirname(file) orelse return error.InvalidPath, imported }));
-                }
-                remaining = remaining[end + 1 ..];
-            }
+            const source = try dupeZ(allocator, raw);
+            try extractRelativeImports(allocator, source, file, &queue);
         }
 
         const listing = try sources(allocator, io, cwd, try path(allocator, package, &.{"src"}));

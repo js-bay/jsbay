@@ -68,36 +68,69 @@ fn expectConsistent(table: *ObjectTable, engine: *const Engine) !void {
     while (cache.next()) |id| try testing.expect(table.console_objects.contains(id.*));
 }
 
-fn failedAt(table: *ObjectTable, engine: *const Engine, hits: *Hits, op: Op) anyerror {
+const Snapshot = struct {
+    entries: usize,
+    groups: usize,
+    console_objects: usize,
+    console_cache: usize,
+    live_refs: isize,
+
+    fn take(table: *const ObjectTable, engine: *const Engine) Snapshot {
+        return .{
+            .entries = table.entries.count(),
+            .groups = table.groups.count(),
+            .console_objects = table.console_objects.count(),
+            .console_cache = table.console_cache.count(),
+            .live_refs = engine.live_references,
+        };
+    }
+
+    fn expectEqual(before: Snapshot, table: *const ObjectTable, engine: *const Engine) !void {
+        try testing.expectEqual(before.entries, table.entries.count());
+        try testing.expectEqual(before.groups, table.groups.count());
+        try testing.expectEqual(before.console_objects, table.console_objects.count());
+        try testing.expectEqual(before.console_cache, table.console_cache.count());
+        try testing.expectEqual(before.live_refs, engine.live_references);
+    }
+};
+
+fn failedAt(table: *ObjectTable, engine: *const Engine, before: Snapshot, hits: *Hits, op: Op) anyerror {
     hits.failed[@backingInt(op)] += 1;
+    before.expectEqual(table, engine) catch |err| return err;
     expectConsistent(table, engine) catch |err| return err;
     return error.OutOfMemory;
 }
 
 fn scenario(table: *ObjectTable, engine: *Engine, hits: *Hits) !void {
     // The first retain on each map allocates its storage, so the order below makes every entry point fail at least once.
-    const plain = table.retain(engine, 12, null) orelse return failedAt(table, engine, hits, .retain_plain);
+    var before = Snapshot.take(table, engine);
+    const plain = table.retain(engine, 12, null) orelse return failedAt(table, engine, before, hits, .retain_plain);
     try expectConsistent(table, engine);
-    const grouped = table.retain(engine, 11, "group") orelse return failedAt(table, engine, hits, .retain_grouped);
+    before = Snapshot.take(table, engine);
+    const grouped = table.retain(engine, 11, "group") orelse return failedAt(table, engine, before, hits, .retain_grouped);
     try expectConsistent(table, engine);
     // More objects than one small hash map holds, so later retains and the lease grant must grow their maps.
     var console_ids: [8]u64 = undefined;
     for (&console_ids, 0..) |*id, i| {
-        id.* = table.retainConsole(engine, 20 + i, if (i == 0) "console-group" else null) orelse return failedAt(table, engine, hits, .retain_console);
+        before = Snapshot.take(table, engine);
+        id.* = table.retainConsole(engine, 20 + i, if (i == 0) "console-group" else null) orelse return failedAt(table, engine, before, hits, .retain_console);
         try expectConsistent(table, engine);
     }
-    const child_a = table.retainConsoleChild(engine, 7, 15) orelse return failedAt(table, engine, hits, .retain_console_child);
+    before = Snapshot.take(table, engine);
+    const child_a = table.retainConsoleChild(engine, 7, 15) orelse return failedAt(table, engine, before, hits, .retain_console_child);
     try expectConsistent(table, engine);
-    const child_b = table.retainConsoleChild(engine, 8, 16) orelse return failedAt(table, engine, hits, .retain_console_child);
+    before = Snapshot.take(table, engine);
+    const child_b = table.retainConsoleChild(engine, 8, 16) orelse return failedAt(table, engine, before, hits, .retain_console_child);
     try expectConsistent(table, engine);
 
+    before = Snapshot.take(table, engine);
     table.grantConsoleLease(7, &console_ids) catch |err| {
         if (err != error.OutOfMemory) return err;
         // A failed grant reserves capacity before inserting anything, so the session keeps exactly the lease it already held.
         const held = table.console_leases.getPtr(7) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(usize, 1), held.ids.count());
         try testing.expect(held.ids.contains(child_a));
-        return failedAt(table, engine, hits, .grant_lease);
+        return failedAt(table, engine, before, hits, .grant_lease);
     };
     try expectConsistent(table, engine);
     for (console_ids) |id| try testing.expect(table.getForSession(7, id) != null);

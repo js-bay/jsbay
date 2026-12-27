@@ -557,3 +557,15 @@ test "paged_slab: reused route slot keeps metadata resolvable on every cycle" {
         OwnerDir.retireDetachedShard(detached, null, &dc, DestroyCounter.destroy);
     }
 }
+
+test "paged_slab: encodeWords and decodeWords handle under-aligned extern struct fields" {
+    const UnderAligned = extern struct {
+        tag: u8,
+        value: u32 align(1),
+    };
+    const input = UnderAligned{ .tag = 0x5A, .value = 0x1234_5678 };
+    const words = paged_slab.encodeWords(UnderAligned, input);
+    const decoded = paged_slab.decodeWords(UnderAligned, words);
+    try std.testing.expectEqual(input.tag, decoded.tag);
+    try std.testing.expectEqual(input.value, decoded.value);
+}

@@ -17,14 +17,16 @@ fn seed(comptime body: []const u8) []const u8 {
     return &Storage.bytes;
 }
 
-/// Branch counters shared by the corpus-driven runs; the tests assert each branch ran so a corpus that stops reaching it fails instead of passing silently.
+/// Branch counters for deterministic corpus replay tests.
 const LifecycleHits = struct {
     evaluated: usize = 0,
+    sso_evaluated: usize = 0,
     no_copy_buffers: usize = 0,
     retained: usize = 0,
     stale_retains: usize = 0,
     released: usize = 0,
-    text_reads: usize = 0,
+    utf8_reads: usize = 0,
+    utf16_reads: usize = 0,
     gc_runs: usize = 0,
     bounded_evals: usize = 0,
 };
@@ -85,11 +87,7 @@ const PersistentEngine = struct {
     }
 };
 
-fn fuzzIdentityCacheEnvelope(hits: *IdentityHits, smith: *testing.Smith) !void {
-    var buf: [512]u8 = undefined;
-    const len = smith.slice(&buf);
-    const input = buf[0..len];
-
+fn runIdentityCacheInput(hits: *IdentityHits, input: []const u8) !void {
     if (identity_cache.decode(input)) |entry| {
         hits.decoded += 1;
         try testing.expect(entry.effective_url.len > 0);
@@ -101,7 +99,7 @@ fn fuzzIdentityCacheEnvelope(hits: *IdentityHits, smith: *testing.Smith) !void {
         try testing.expectEqualSlices(u8, input, encoded);
     }
 
-    const split = if (len == 0) 0 else input[0] % (len + 1);
+    const split = if (input.len == 0) 0 else input[0] % (input.len + 1);
     const url = input[0..split];
     const code = input[split..];
     if (identity_cache.encode(testing.allocator, url, code)) |encoded| {
@@ -113,21 +111,28 @@ fn fuzzIdentityCacheEnvelope(hits: *IdentityHits, smith: *testing.Smith) !void {
     }
 }
 
-fn fuzzBoundedEval(state: *PersistentEngine, smith: *testing.Smith) !void {
+fn fuzzIdentityCacheEnvelope(hits: *IdentityHits, smith: *testing.Smith) !void {
     var buf: [512]u8 = undefined;
     const len = smith.slice(&buf);
+    try runIdentityCacheInput(hits, buf[0..len]);
+}
+
+fn runBoundedEvalInput(state: *PersistentEngine, input: []const u8) !void {
     const id = try state.ensure();
     if (!state.has_execution_budget) return;
 
-    const res = engine.evalScript(id, buf[0..len], "<fuzz>");
+    const res = engine.evalScript(id, input, "<fuzz>");
     helpers.freeEvalResult(res);
     state.hits.bounded_evals += 1;
 }
 
-fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
-    var ops: [64]u8 = undefined;
-    const len = smith.slice(&ops);
-    const steps = ops[0..len];
+fn fuzzBoundedEval(state: *PersistentEngine, smith: *testing.Smith) !void {
+    var buf: [512]u8 = undefined;
+    const len = smith.slice(&buf);
+    try runBoundedEvalInput(state, buf[0..len]);
+}
+
+fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
     const id = try state.ensure();
 
     var handles: [8]u64 = @splat(0);
@@ -153,6 +158,7 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                     handles[slot] = val;
                     live[slot] = true;
                     state.hits.evaluated += 1;
+                    if (steps[i + 1] % scripts.len == 1) state.hits.sso_evaluated += 1;
                 }
             },
             1 => {
@@ -210,6 +216,7 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                 const TextCtx = struct {
                     handle: u64,
                     utf16: bool,
+                    succeeded: bool = false,
                     fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
                         const ctx: *@This() = @ptrCast(@alignCast(raw orelse return 2));
                         var loc: u64 = 0;
@@ -217,21 +224,27 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
                         var lex: u64 = 0;
                         if (ctx.utf16) {
                             var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
-                            if (c_api.jsbay_local_to_utf16(scope, loc, &u16_buf, &lex) == 0) c_api.jsbay_free_utf16(u16_buf);
+                            if (c_api.jsbay_local_to_utf16(scope, loc, &u16_buf, &lex) == 0) {
+                                ctx.succeeded = true;
+                                c_api.jsbay_free_utf16(u16_buf);
+                            }
                         } else {
                             var u8_buf: [64]u8 = undefined;
                             var u8_len: usize = 0;
-                            _ = c_api.jsbay_local_to_utf8_into(scope, loc, &u8_buf, u8_buf.len, &u8_len, &lex);
+                            if (c_api.jsbay_local_to_utf8_into(scope, loc, &u8_buf, u8_buf.len, &u8_len, &lex) == 0) {
+                                ctx.succeeded = true;
+                            }
                         }
                         return 0;
                     }
                 };
                 var tctx = TextCtx{ .handle = handles[slot], .utf16 = (op == 5) };
-                if (c_api.jsbay_engine_with_turn(id, TextCtx.run, &tctx) == 0) state.hits.text_reads += 1;
+                if (c_api.jsbay_engine_with_turn(id, TextCtx.run, &tctx) == 0 and tctx.succeeded) {
+                    if (op == 5) state.hits.utf16_reads += 1 else state.hits.utf8_reads += 1;
+                }
             },
             6 => {
-                _ = c_api.jsbay_engine_run_gc(id);
-                state.hits.gc_runs += 1;
+                if (c_api.jsbay_engine_run_gc(id)) state.hits.gc_runs += 1;
             },
             else => unreachable,
         }
@@ -247,17 +260,58 @@ fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
     }
 }
 
+fn fuzzCApiLifecycle(state: *PersistentEngine, smith: *testing.Smith) !void {
+    var ops: [64]u8 = undefined;
+    const len = smith.slice(&ops);
+    try runLifecycleSteps(state, ops[0..len]);
+}
+
+const identity_corpus_raw = [_][]const u8{
+    "",
+    "JBSURL01\x03\x00\x00\x00urlbytecode",
+    "JBSURL01\x00\x00\x00\x00bytecode",
+    "JBSURL01\xff\xff\xff\xffurl",
+    "JBSURL01\x03\x00\x00\x00a\x00bbytecode",
+};
+
+const bounded_eval_corpus_raw = [_][]const u8{
+    "",
+    "1 + 2",
+    "throw new Error('x')",
+    "JSON.parse('{\"a\":[1,2,3]}')",
+    "while (true) {}",
+    "function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; } f(10000);",
+    "\xff\xfe\x00",
+};
+
+const lifecycle_corpus_raw = [_][]const u8{
+    "",
+    // Each pair is (operation, slot): evaluate, no-copy buffer, retain into another slot, UTF-8 and UTF-16 reads, GC, release both.
+    "\x00\x00\x01\x01\x02\x08\x04\x00\x05\x00\x06\x00\x03\x01\x03\x00",
+    // Evaluate slot 1 ("'hello!'", 6-byte SSO), read as UTF-8 and UTF-16, then release.
+    "\x00\x01\x04\x01\x05\x01\x03\x01",
+    "\x01\x00\x01\x00\x06\x00",
+    "\x00\x02\x04\x02\x05\x02\x03\x02\x03\x02",
+    // Retaining a released handle must be refused.
+    "\x00\x00\x03\x00\x02\x00",
+};
+
 test "fuzz source_identity_cache: decode and encode roundtrip" {
     var hits = IdentityHits{};
     try testing.fuzz(&hits, fuzzIdentityCacheEnvelope, .{
         .corpus = &.{
-            seed(""),
-            seed("JBSURL01\x03\x00\x00\x00urlbytecode"),
-            seed("JBSURL01\x00\x00\x00\x00bytecode"),
-            seed("JBSURL01\xff\xff\xff\xffurl"),
-            seed("JBSURL01\x03\x00\x00\x00a\x00bbytecode"),
+            seed(identity_corpus_raw[0]),
+            seed(identity_corpus_raw[1]),
+            seed(identity_corpus_raw[2]),
+            seed(identity_corpus_raw[3]),
+            seed(identity_corpus_raw[4]),
         },
     });
+}
+
+test "corpus coverage: source_identity_cache hits decode and encode" {
+    var hits = IdentityHits{};
+    for (identity_corpus_raw) |raw| try runIdentityCacheInput(&hits, raw);
     try testing.expect(hits.decoded > 0);
     try testing.expect(hits.encoded > 0);
 }
@@ -269,16 +323,24 @@ test "fuzz jsbay engine: evalScript handles arbitrary inputs within limits" {
     if (!state.has_execution_budget) return error.SkipZigTest;
     try testing.fuzz(&state, fuzzBoundedEval, .{
         .corpus = &.{
-            seed(""),
-            seed("1 + 2"),
-            seed("throw new Error('x')"),
-            seed("JSON.parse('{\"a\":[1,2,3]}')"),
-            seed("while (true) {}"),
-            seed("function f(n) { return n <= 0 ? 0 : f(n - 1) + 1; } f(10000);"),
-            seed("\xff\xfe\x00"),
+            seed(bounded_eval_corpus_raw[0]),
+            seed(bounded_eval_corpus_raw[1]),
+            seed(bounded_eval_corpus_raw[2]),
+            seed(bounded_eval_corpus_raw[3]),
+            seed(bounded_eval_corpus_raw[4]),
+            seed(bounded_eval_corpus_raw[5]),
+            seed(bounded_eval_corpus_raw[6]),
         },
     });
-    try testing.expect(state.hits.bounded_evals >= 7);
+}
+
+test "corpus coverage: jsbay engine bounded eval hits all seeds" {
+    var state = PersistentEngine{};
+    defer state.deinit();
+    _ = try state.ensure();
+    if (!state.has_execution_budget) return error.SkipZigTest;
+    for (bounded_eval_corpus_raw) |raw| try runBoundedEvalInput(&state, raw);
+    try testing.expect(state.hits.bounded_evals >= bounded_eval_corpus_raw.len);
 }
 
 test "fuzz jsbay c_api: stateful handle, SSO, and no-copy buffer lifecycle" {
@@ -286,23 +348,31 @@ test "fuzz jsbay c_api: stateful handle, SSO, and no-copy buffer lifecycle" {
     defer state.deinit();
     try testing.fuzz(&state, fuzzCApiLifecycle, .{
         .corpus = &.{
-            seed(""),
-            // Each pair is (operation, slot): evaluate, no-copy buffer, retain into another slot, UTF-8 and UTF-16 reads, GC, release both.
-            seed("\x00\x00\x01\x01\x02\x08\x04\x00\x05\x00\x06\x00\x03\x01\x03\x00"),
-            seed("\x01\x00\x01\x00\x06\x00"),
-            seed("\x00\x02\x04\x02\x05\x02\x03\x02\x03\x02"),
-            // Retaining a released handle must be refused.
-            seed("\x00\x00\x03\x00\x02\x00"),
+            seed(lifecycle_corpus_raw[0]),
+            seed(lifecycle_corpus_raw[1]),
+            seed(lifecycle_corpus_raw[2]),
+            seed(lifecycle_corpus_raw[3]),
+            seed(lifecycle_corpus_raw[4]),
+            seed(lifecycle_corpus_raw[5]),
         },
     });
     state.deinit();
     try testing.expectEqual(state.tracker.allocated, state.tracker.freed);
-    // Every lifecycle branch has to be reached by the corpus alone.
+}
+
+test "corpus coverage: jsbay c_api lifecycle hits SSO, text reads, GC, and stale retain" {
+    var state = PersistentEngine{};
+    defer state.deinit();
+    for (lifecycle_corpus_raw) |raw| try runLifecycleSteps(&state, raw);
+    state.deinit();
+    try testing.expectEqual(state.tracker.allocated, state.tracker.freed);
     try testing.expect(state.hits.evaluated > 0);
+    try testing.expect(state.hits.sso_evaluated > 0);
     try testing.expect(state.hits.no_copy_buffers > 0);
     try testing.expect(state.hits.retained > 0);
     try testing.expect(state.hits.stale_retains > 0);
     try testing.expect(state.hits.released > 0);
-    try testing.expect(state.hits.text_reads > 0);
+    try testing.expect(state.hits.utf8_reads > 0);
+    try testing.expect(state.hits.utf16_reads > 0);
     try testing.expect(state.hits.gc_runs > 0);
 }
