@@ -1,6 +1,6 @@
 # zev
 
-`libs/zev` is the local JS Bay adapter over [wake_loop v0.1.0](https://github.com/js-bay/wake_loop/tree/v0.1.0). The dependency provides waiting, wakeups, timers and callback dispatch. The [JavaScript scheduler](../js_event_loop/readme.md) decides which JavaScript task runs next.
+`libs/zev` is a local adapter over `wake_loop` v0.1.0, pinned in [build.zig.zon](build.zig.zon). The dependency provides waiting, wakeups, timers and callback dispatch. The [JavaScript scheduler](../js_event_loop/readme.md) decides which JavaScript task runs next.
 
 ## Integration
 
