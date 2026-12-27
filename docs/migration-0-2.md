@@ -2,7 +2,7 @@
 
 **Recompile and relink every C consumer and binding.** Functions that kept their names changed parameter counts, widths, or return types. For example, `jsbay_engine_create` now takes two arguments and returns `jsbay_status_t`. Replacing the library alone leaves callers using the old ABI.
 
-The upcoming 0.2.0 release uses the [C header in this tree](../include/jsbay.h). Rebuild foreign function declarations, callback types, and structure layouts from it. The version in `build.zig.zon` remains 0.1.5 until the release commit bumps it to 0.2.0 before publication.
+The 0.2.0 release uses the [C header in this tree](../include/jsbay.h). Rebuild foreign function declarations, callback types, and structure layouts from it.
 
 | 0.1.5 | 0.2.0 |
 | --- | --- |

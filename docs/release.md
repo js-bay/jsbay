@@ -4,7 +4,7 @@ The release workflow is [`.github/workflows/release.yml`](../.github/workflows/r
 
 ## Pre-release checklist
 
-- For the upcoming 0.2.0 release, bump `build.zig.zon` from its current version, 0.1.5, to 0.2.0 in the release commit before publishing. The `release-version 0.2.0` check rejects a manifest version other than 0.2.0. Confirm the source commit passes CI, review the [C ABI migration guide](migration-0-2.md), and rebuild consumers against the matching headers.
+- The version in `build.zig.zon` must match the release version (0.2.0 for this release). The `release-version <version>` check rejects mismatches. Confirm the source commit passes CI, review the [C ABI migration guide](migration-0-2.md), and rebuild consumers against the matching headers.
 - Check that the version tag is unused. **Do not pre-tag `v0.2.0`.** Release creates the tag during publication.
 - Dispatch Release from the source commit with Apple and Android enabled. Leave **Publish a complete release** off for a build-only run. Inspect the artifacts below before enabling publication.
 - Confirm the `release` environment and `NPM_TOKEN` are ready. Dispatch publication from the same source commit and version.
