@@ -298,6 +298,63 @@ test "shutdown race: deferred callback destroy; foreign C destroy waits until go
     _ = c_api.jsbay_engine_destroy(id_again);
 }
 
+test "shutdown race: admitted C detach finishes host cancellation after admission closes" {
+    const hooks = @import("../c_api_loop.zig").test_only;
+    const Probe = struct {
+        handle: u64,
+        admitted: std.atomic.Value(bool) = .init(false),
+        closed: std.atomic.Value(bool) = .init(false),
+        returned: std.atomic.Value(bool) = .init(false),
+        cancelled: std.atomic.Value(bool) = .init(false),
+        destroy_status: c_int = -1,
+
+        fn schedule(_: ?*anyopaque, _: u64, _: *const fn (?*anyopaque) callconv(.c) void, _: ?*anyopaque) callconv(.c) bool {
+            return true;
+        }
+
+        fn cancel(raw: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.cancelled.store(true, .release);
+        }
+
+        fn pause(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.admitted.store(true, .release);
+            if (!spinUntil(&self.closed, 5_000)) @panic("destroy did not close admission");
+        }
+
+        fn close(_: i32, raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.closed.store(true, .release);
+            if (!spinUntil(&self.returned, 5_000)) @panic("detach did not return");
+        }
+
+        fn destroy(self: *@This()) void {
+            if (!spinUntil(&self.admitted, 5_000)) @panic("detach did not acquire its lease");
+            self.destroy_status = c_api.jsbay_engine_destroy(self.handle);
+        }
+    };
+    var probe = Probe{ .handle = try helpers.createHandle() };
+    errdefer _ = c_api.jsbay_engine_destroy(probe.handle);
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_attach_loop(probe.handle, Probe.schedule, Probe.cancel, &probe));
+    hooks.context = &probe;
+    hooks.after_detach_admission = Probe.pause;
+    defer {
+        hooks.after_detach_admission = null;
+        hooks.context = null;
+    }
+    c_api.test_only.setDestroyAdmissionHook(Probe.close, &probe);
+    defer c_api.test_only.setDestroyAdmissionHook(null, null);
+    const destroyer = try std.Thread.spawn(.{}, Probe.destroy, .{&probe});
+    const status = c_api.jsbay_engine_detach_loop(probe.handle);
+    const cancelled_on_return = probe.cancelled.load(.acquire);
+    probe.returned.store(true, .release);
+    destroyer.join();
+    try testing.expectEqual(API_OK, probe.destroy_status);
+    try testing.expectEqual(API_OK, status);
+    try testing.expect(cancelled_on_return);
+}
+
 test "shutdown race: destroy cancels a native wait registered after the first signal" {
     const Probe = struct {
         started: ?c_api.native_sync.Started = null,

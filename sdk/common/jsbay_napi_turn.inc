@@ -1406,4 +1406,3 @@ static napi_value ensureTurnScopeObject(Engine *engine) {
     engine->turn_scope_handle = handle;
     return obj;
 }
-

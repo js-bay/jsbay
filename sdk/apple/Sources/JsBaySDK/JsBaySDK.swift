@@ -694,6 +694,11 @@ public final class Engine {
     init(_ completion: @escaping (SubmissionResult) -> Void) { self.completion = completion }
   }
   fileprivate final class LoopBinding {
+    private struct TaskInvocation {
+      let task: @convention(c) (UnsafeMutableRawPointer?) -> Void
+      let data: UnsafeMutableRawPointer?
+    }
+
     private let lock = NSLock()
     private let runLoop: CFRunLoop
     private var attached = true
@@ -734,7 +739,18 @@ public final class Engine {
           self.timer = nil
           self.lock.unlock()
           if run {
-            task(data)
+            var invocation = TaskInvocation(task: task, data: data)
+            guard
+              jsbay_engine_with_access(
+                self.id,
+                { userData in
+                  guard let userData else { return }
+                  let invocation = userData.assumingMemoryBound(to: TaskInvocation.self).pointee
+                  invocation.task(invocation.data)
+                },
+                &invocation
+              ) == JSBAY_OK
+            else { return }
             _ = jsbay_engine_loop_status(self.id)
           }
         }

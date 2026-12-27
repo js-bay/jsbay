@@ -126,6 +126,11 @@ static NSError *JSBayStatusError(jsbay_status_t status);
 @implementation JSBayLoopTicket
 @end
 
+static void JSBayInvokeLoopTask(void *userData) {
+    JSBayLoopTicket *ticket = (__bridge JSBayLoopTicket *)userData;
+    ticket.task(ticket.taskData);
+}
+
 @interface JSBayLoopBinding : NSObject
 @property(nonatomic) CFRunLoopRef runLoop;
 @property(nonatomic) NSLock *lock;
@@ -192,8 +197,8 @@ static NSError *JSBayStatusError(jsbay_status_t status);
                     binding->_timer = NULL;
                 }
                 [binding.lock unlock];
-                if (run) {
-                    ticket.task(ticket.taskData);
+                if (run && jsbay_engine_with_access(binding.identifier, JSBayInvokeLoopTask,
+                                                    (__bridge void *)ticket) == JSBAY_OK) {
                     (void)jsbay_engine_loop_status(binding.identifier);
                 }
             });
@@ -2013,7 +2018,11 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
         if (self.teardownPending) {
             void *pending = _loopUserData;
             _loopUserData = NULL;
-            return [self finishClose:pending detachStatus:JSBAY_OK detached:pending == NULL retryDetach:pending != NULL error:error];
+            return [self finishClose:pending
+                        detachStatus:JSBAY_OK
+                            detached:pending == NULL
+                         retryDetach:pending != NULL
+                               error:error];
         }
         void *pending = _loopUserData;
         if (pending) {
@@ -2045,7 +2054,11 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
 
     jsbay_status_t status = loopUser ? jsbay_engine_detach_loop(_identifier) : JSBAY_OK;
     BOOL detached = loopUser == NULL || status == JSBAY_OK;
-    return [self finishClose:loopUser detachStatus:status detached:detached retryDetach:NO error:error];
+    return [self finishClose:loopUser
+                detachStatus:status
+                    detached:detached
+                 retryDetach:NO
+                       error:error];
 }
 
 - (BOOL)finishClose:(void *)loopUser

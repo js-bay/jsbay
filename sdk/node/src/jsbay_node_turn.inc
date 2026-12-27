@@ -296,4 +296,3 @@ static napi_value bindLocalMethod(napi_env env, napi_callback_info info) {
     }
     return undefined(env);
 }
-

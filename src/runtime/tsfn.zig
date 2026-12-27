@@ -43,6 +43,7 @@ const backend = @import("../backend.zig");
 const dispatch = @import("dispatch.zig");
 const engine = @import("../engine.zig");
 const instance_map = @import("instance_map.zig");
+const admission = @import("owner_admission.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -155,7 +156,7 @@ fn releaseRef(entry: *HandleEntry) void {
 /// Returns null if the instance is not live, the value is not callable, or allocation fails.
 pub fn acquire(instance_id: i32, js_function: ActiveEngine.Value) ?TsfnHandle {
     // Retain the context for the entire pin operation. Destruction waits for this lease before freeing JS values, including if a foreign thread starts teardown immediately after we entered.
-    const lease = @import("owner_admission.zig").beginEval(instance_id);
+    const lease = admission.beginEval(instance_id);
     defer engine.finishEvalEntry(instance_id, lease);
     if (!lease.allowed) return null;
     const ctx = engine.getContext(instance_id) orelse return null;
@@ -276,18 +277,33 @@ fn finishCall(entry: *HandleEntry) void {
 pub fn release(handle: TsfnHandle) void {
     if (handle.id == 0) return;
 
-    table_mutex.lock();
-    const kv = handles.fetchRemove(handle.id) orelse {
-        table_mutex.unlock();
-        return;
+    // Copy only the token before admission. Teardown can retire the entry while the table is unlocked.
+    const token = blk: {
+        table_mutex.lock();
+        defer table_mutex.unlock();
+        const entry = handles.get(handle.id) orelse return;
+        break :blk entry.token;
     };
-    table_mutex.unlock();
 
-    releaseEntry(kv.value);
+    const lease = admission.beginEvalForGeneration(token.instance_id, token.generation);
+    if (!lease.allowed) return;
+    defer engine.finishEvalEntry(token.instance_id, lease);
+    const instance = instance_map.getInstance(token.instance_id) orelse return;
+    if (instance.generation != lease.generation) return;
+    const ctx = instance.monoCtx() orelse return;
+
+    const entry = blk: {
+        table_mutex.lock();
+        defer table_mutex.unlock();
+        const current = handles.get(handle.id) orelse return;
+        if (current.token.instance_id != token.instance_id or current.token.generation != token.generation) return;
+        break :blk handles.fetchRemove(handle.id).?.value;
+    };
+    releaseEntry(ctx, entry);
 }
 
 /// Release a detached entry. The caller must have removed it from `handles`. JS values are released outside the table lock because freeing one can run a finalizer that re-enters host code.
-fn releaseEntry(entry: *HandleEntry) void {
+fn releaseEntry(ctx: ActiveEngine.Context, entry: *HandleEntry) void {
     table_mutex.lock();
     while (entry.active_calls != 0) {
         if (@import("builtin").is_test) {
@@ -309,12 +325,7 @@ fn releaseEntry(entry: *HandleEntry) void {
     }
     pending.queue.deinit(entry.allocator);
 
-    // Free the pinned value on the JS thread (freeValue requires a live ctx).
-    if (engine.getContext(entry.token.instance_id)) |ctx| {
-        ActiveEngine.freeValue(ctx, entry.pinned);
-    }
-
-    entry.queue.deinit(entry.allocator);
+    ActiveEngine.freeValue(ctx, entry.pinned);
     // A callback can release its own handle while runOne still holds a drain reference.
     releaseRef(entry);
 }
@@ -391,12 +402,13 @@ pub fn runOne(instance_id: i32) bool {
     }
     defer ActiveEngine.freeValue(ctx, callback);
 
-    const global = ActiveEngine.getGlobalObject(ctx);
-    defer ActiveEngine.freeValue(ctx, global);
-    const arg = ActiveEngine.newStringVal(ctx, pending.payload);
-    defer ActiveEngine.freeValue(ctx, arg);
-    const args = [_]ActiveEngine.Value{arg};
-    if (ActiveEngine.callFunction(ctx, callback, global, &args)) |result| ActiveEngine.freeValue(ctx, result);
+    if (dispatch.createArgument(ctx, .{ .string = pending.payload })) |arg| {
+        defer ActiveEngine.freeValue(ctx, arg);
+        const global = ActiveEngine.getGlobalObject(ctx);
+        defer ActiveEngine.freeValue(ctx, global);
+        const args = [_]ActiveEngine.Value{arg};
+        if (ActiveEngine.callFunction(ctx, callback, global, &args)) |result| ActiveEngine.freeValue(ctx, result);
+    }
     _ = queued.end();
     return true;
 }
@@ -451,12 +463,24 @@ pub const test_only = if (@import("builtin").is_test) struct {
 
 /// Release every handle owned by the instance without allocating, including under OOM.
 pub fn releaseAllForInstance(instance_id: i32) void {
+    // Teardown owns the context after draining eval leases. An explicit bulk release must acquire its own lease.
+    const generation = instance_map.generationOf(instance_id) orelse return;
+    const tearing_down = admission.isTeardownOwnerThread(instance_id, generation);
+    const lease = if (tearing_down) null else admission.beginEvalForGeneration(instance_id, generation);
+    if (lease) |eval| {
+        if (!eval.allowed) return;
+    }
+    defer if (lease) |eval| engine.finishEvalEntry(instance_id, eval);
+    const instance = instance_map.getInstance(instance_id) orelse return;
+    if (instance.generation != generation) return;
+    const ctx = instance.monoCtx() orelse return;
+
     var detached: ?*HandleEntry = null;
     table_mutex.lock();
     var it = handles.iterator();
     while (it.next()) |kv| {
         const entry = kv.value_ptr.*;
-        if (entry.token.instance_id != instance_id) continue;
+        if (entry.token.instance_id != instance_id or entry.token.generation != generation) continue;
         entry.next_teardown = detached;
         detached = entry;
 
@@ -470,6 +494,6 @@ pub fn releaseAllForInstance(instance_id: i32) void {
 
     while (detached) |entry| {
         detached = entry.next_teardown;
-        releaseEntry(entry);
+        releaseEntry(ctx, entry);
     }
 }

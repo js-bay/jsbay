@@ -947,16 +947,19 @@ public sealed class Engine : IDisposable
     public bool SetEventHandler(EngineEventCallback? handler, IntPtr userData = default)
     {
         RequireOpen();
-        var previousNative = eventHandlerNative;
-        var nextNative = handler == null ? null : new Native.EngineEventHandler(handler);
-        var ok = Native.SetEventHandler(Id, nextNative, userData) == Status.Ok;
-        if (ok)
+        lock (lifetime)
         {
-            eventHandlerKeepAlive = handler;
-            eventHandlerNative = nextNative;
+            var previousNative = eventHandlerNative;
+            var nextNative = handler == null ? null : new Native.EngineEventHandler(handler);
+            var ok = Native.SetEventHandler(Id, nextNative, userData) == Status.Ok;
+            if (ok)
+            {
+                eventHandlerKeepAlive = handler;
+                eventHandlerNative = nextNative;
+            }
+            GC.KeepAlive(previousNative);
+            return ok;
         }
-        GC.KeepAlive(previousNative);
-        return ok;
     }
 
     /// <summary>

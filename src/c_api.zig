@@ -1134,7 +1134,8 @@ pub fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc
 
     // The host start callback receives borrowed JS handles only while it is running. It may complete inline, but must otherwise hand only the ID to its system completion path.
     const shutdown_cancelled = if (runtime_control.shutdownStatus(instance_id)) |shutdown| shutdown.phase == .cancelled else true;
-    if (shutdown_cancelled or runtime_control.isInterruptRequested(instance_id) or runtime_control.isStopRequested(instance_id)) {
+    // Destroy closes admission before scanning requests. A registration that missed the scan must cancel itself.
+    if (instance_registry.isTeardownPending(instance_id) or shutdown_cancelled or runtime_control.isInterruptRequested(instance_id) or runtime_control.isStopRequested(instance_id)) {
         native_sync.cancel(started.id);
     } else {
         binding.start(engine_handle.handleForInstance(instance_id), binding.user_data, started.id, this_value, argc, args);

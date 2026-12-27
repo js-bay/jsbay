@@ -722,6 +722,7 @@ typedef struct {
     pthread_mutex_t lock;
     bool active;
     uint64_t generation;
+    jsbay_engine_t engine;
     jsbay_loop_task_t task;
     void *task_data;
 } loop_binding;
@@ -845,6 +846,7 @@ static jlong attach_loop(JNIEnv *env, jclass c, jlong id) {
         return 0;
     }
     binding->vm = vm;
+    binding->engine = (jsbay_engine_t)id;
     binding->active = true;
     pthread_mutex_init(&binding->lock, NULL);
     jclass cls = (*env)->FindClass(env, "io/jsbay/LoopDriver");
@@ -936,6 +938,16 @@ static jint get_admission_class(JNIEnv *env, jclass c, jlong id) {
         return -1;
     return (jint)cls;
 }
+typedef struct {
+    jsbay_loop_task_t task;
+    void *data;
+} loop_task_invocation;
+
+static void invoke_loop_task(void *opaque) {
+    loop_task_invocation *invocation = opaque;
+    invocation->task(invocation->data);
+}
+
 static void run_loop_task(JNIEnv *env, jclass c, jlong raw, jlong expected) {
     (void)env;
     (void)c;
@@ -947,14 +959,14 @@ static void run_loop_task(JNIEnv *env, jclass c, jlong raw, jlong expected) {
         pthread_mutex_unlock(&binding->lock);
         return;
     }
-    jsbay_loop_task_t task = binding->task;
-    void *task_data = binding->task_data;
+    jsbay_engine_t engine = binding->engine;
+    loop_task_invocation invocation = {binding->task, binding->task_data};
     binding->task = NULL;
     binding->task_data = NULL;
     pthread_mutex_unlock(&binding->lock);
     JNIEnv *prev_env = g_tls_env;
     g_tls_env = env;
-    task(task_data);
+    (void)jsbay_engine_with_access(engine, invoke_loop_task, &invocation);
     g_tls_env = prev_env;
 }
 static jlongArray eval(JNIEnv *e, jclass c, jlong id, jbyteArray src, jstring name, jstring dir,

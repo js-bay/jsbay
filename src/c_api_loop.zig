@@ -61,6 +61,11 @@ pub export fn jsbay_engine_attach_loop(engine_raw: u64, schedule: ?LoopSchedule,
     return API_OK;
 }
 
+pub const test_only = if (@import("builtin").is_test) struct {
+    pub var after_detach_admission: ?*const fn (?*anyopaque) void = null;
+    pub var context: ?*anyopaque = null;
+} else struct {};
+
 pub export fn jsbay_engine_detach_loop(engine_raw: u64) c_int {
     const decoded = engine_handle.resolve(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
@@ -73,7 +78,12 @@ pub export fn jsbay_engine_detach_loop(engine_raw: u64) c_int {
         return if (instance_registry.generationOf(id) != decoded.generation or instance_registry.isTeardownPending(id)) API_INSTANCE_NOT_FOUND else API_WRONG_THREAD;
     }
     defer engine.finishEvalEntry(id, lease);
-    engine.detachLoop(id);
+    if (@import("builtin").is_test) {
+        if (test_only.after_detach_admission) |hook| hook(test_only.context);
+    }
+    // The generation-scoped eval lease keeps the driver alive even if destroy has closed control admission.
+    const ptrs = instance_registry.getPtrs(id) orelse return API_INSTANCE_NOT_FOUND;
+    ptrs.loop.detach();
     return API_OK;
 }
 

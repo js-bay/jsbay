@@ -37,6 +37,10 @@ var finish_eval_destroy_hook_for_testing: ?*const fn (i32, ?*anyopaque) void = n
 var finish_eval_destroy_context_for_testing: ?*anyopaque = null;
 var before_teardown_claim_hook_for_testing: ?*const fn (i32, ?u64, ?*anyopaque) void = null;
 var before_teardown_claim_context_for_testing: ?*anyopaque = null;
+pub const test_only = if (builtin.is_test) struct {
+    pub var after_destroy_signals: ?*const fn (?*anyopaque) void = null;
+    pub var context: ?*anyopaque = null;
+} else struct {};
 
 pub fn setCreateBeforeDebuggerAttachHookForTesting(hook: ?*const fn (i32, ?*anyopaque) void, ctx: ?*anyopaque) void {
     if (!builtin.is_test) return;
@@ -806,6 +810,9 @@ pub fn destroyGeneration(instance_id: i32, generation: u64) void {
     engine_thread.enterTeardownOwner(&owner_lease, instance_id, generation);
     defer engine_thread.leaveTeardownOwner(&owner_lease);
     signalDestroy(instance_id, generation);
+    if (builtin.is_test) {
+        if (test_only.after_destroy_signals) |hook| hook(test_only.context);
+    }
     engine_thread.beforeDestroyClaimed(instance_id, generation);
 }
 
@@ -820,7 +827,7 @@ fn signalDestroy(instance_id: i32, generation: u64) void {
     const native_sync = @import("js_event_loop").native_sync;
     native_sync.cancelForInstance(instance_id);
     debugger_mod.abandon(instance_id);
-    // An admitted callback can register a wait while the debugger is being released.
+    // Cancel waits registered during debugger release. Later registrations check teardown before starting host work.
     native_sync.cancelForInstance(instance_id);
 }
 

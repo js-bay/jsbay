@@ -1176,14 +1176,13 @@ pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
+        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(frame.ctx)) orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
-        const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
-            @ptrCast(@constCast(obj_op.val))
-        else
-            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
         const js_str: m.jsc.JSStringRef = @ptrFromInt(key_pin.backend_key.jsc_str);
-        m.jsc.JSObjectSetProperty(ctx_ref, target, js_str, val_op.val, 0, &exc);
+        const key_val = m.jsc.JSValueMakeString(ctx_ref, js_str);
+        const call_args = [_]m.jsc.JSValueRef{ obj_op.val, key_val, val_op.val };
+        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, intrinsics.set_strict, null, call_args.len, &call_args, &exc);
         if (exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
@@ -1883,17 +1882,16 @@ pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64
         if (api_backend.consumeKeyFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
+        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(frame.ctx)) orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         const js_str = common.jsStringFromSlice(key) orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(js_str);
         var op_exec = try OpExecution.begin(frame, out_exception);
         defer op_exec.abortEarly();
         var exc: m.jsc.JSValueRef = null;
-        const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
-            @ptrCast(@constCast(obj_op.val))
-        else
-            try jscCoerceObject(frame, &op_exec, obj_op.val, out_exception);
-        m.jsc.JSObjectSetProperty(ctx_ref, target, js_str, val_op.val, 0, &exc);
+        const key_val = m.jsc.JSValueMakeString(ctx_ref, js_str);
+        const call_args = [_]m.jsc.JSValueRef{ obj_op.val, key_val, val_op.val };
+        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, intrinsics.set_strict, null, call_args.len, &call_args, &exc);
         if (exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {

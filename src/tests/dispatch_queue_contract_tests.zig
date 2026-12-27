@@ -8,6 +8,31 @@ const instance_map = @import("../runtime/instance_map.zig");
 const js_scheduler = @import("../runtime/js_scheduler.zig");
 const helpers = @import("test_helpers.zig");
 
+test "dispatch aborts a mixed argument call on string conversion failure" {
+    const backend = @import("../backend.zig");
+    if (comptime backend.active_backend != .quickjs_ng and backend.active_backend != .jsc) return error.SkipZigTest;
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    try helpers.expectEvalEquals(id, "globalThis.calls = 0; globalThis.record = () => ++calls; calls", "0");
+    const args = [_]dispatch.DispatchArg{ .{ .int32 = 1 }, .{ .string = "discard" }, .{ .bool = true } };
+    if (comptime backend.active_backend == .quickjs_ng) {
+        const qjs = backend.ActiveEngineModule.qjs;
+        const rt = engine.getRuntime(id) orelse return error.NoRuntime;
+        qjs.JS_SetMemoryLimit(rt, 1);
+        defer qjs.JS_SetMemoryLimit(rt, std.math.maxInt(usize));
+        try testing.expect(!dispatch.emitGlobal(ctx, "record", &args));
+        try testing.expect(!qjs.JS_HasException(ctx));
+    } else {
+        @import("../backend/jsc/common.zig").failNextTypedStringForTesting();
+        try testing.expect(!dispatch.emitGlobal(ctx, "record", &args));
+    }
+    try helpers.expectEvalEquals(id, "calls", "0");
+    try testing.expect(dispatch.emitGlobal(ctx, "record", &args));
+    try helpers.expectEvalEquals(id, "calls", "1");
+}
+
 test "dispatch rejects ordinary tasks as soon as admission closes" {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));

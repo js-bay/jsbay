@@ -154,6 +154,74 @@ test "native sync: shutdown cancellation before or after registration skips host
     }
 }
 
+test "native sync: registration after the final destroy scan skips host start" {
+    const Race = struct {
+        id: u64,
+        registering: std.atomic.Value(bool) = .init(false),
+        scanned: std.atomic.Value(bool) = .init(false),
+        resume_destroy: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        registered: std.atomic.Value(bool) = .init(false),
+        resume_registration: std.atomic.Value(bool) = .init(false),
+        destroy_status: c_int = -1,
+
+        fn beforeRegister(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.registering.store(true, .release);
+            if (!waitForFlag(&self.scanned, 5_000)) @panic("destroy did not finish cancellation");
+        }
+
+        fn afterRegister(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.registered.store(true, .release);
+            if (!waitForFlag(&self.resume_registration, 5_000)) @panic("registration did not resume");
+        }
+
+        fn afterSignals(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.scanned.store(true, .release);
+            if (!waitForFlag(&self.registered, 5_000)) @panic("native request was not registered");
+            self.resume_registration.store(true, .release);
+            if (!waitForFlag(&self.resume_destroy, 5_000)) @panic("native wait did not return");
+        }
+
+        fn destroy(self: *@This()) void {
+            if (!waitForFlag(&self.registering, 5_000)) @panic("native callback did not enter");
+            self.destroy_status = c_api.jsbay_engine_destroy(self.id);
+            self.done.store(true, .release);
+        }
+    };
+    const id = try helpers.createHandle();
+    errdefer _ = c_api.jsbay_engine_destroy(id);
+    var probe = Probe{ .id = id, .mode = .never };
+    var function: u64 = 0;
+    var exception: u64 = 0;
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_bind_sync(id, .{ .data = "syncLate".ptr, .len = 8 }, start, &probe, null, 3_000, &function, &exception));
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_value_release(function));
+    var race = Race{ .id = id };
+    c_api.test_only.setSyncStartObservers(Race.beforeRegister, Race.afterRegister, &race);
+    defer c_api.test_only.setSyncStartObservers(null, null, null);
+    engine.test_only.context = &race;
+    engine.test_only.after_destroy_signals = Race.afterSignals;
+    defer {
+        engine.test_only.after_destroy_signals = null;
+        engine.test_only.context = null;
+    }
+    const destroyer = try std.Thread.spawn(.{}, Race.destroy, .{&race});
+    const begin = io.monotonicMilliseconds();
+    var value: u64 = 0;
+    const status = c_api.jsbay_engine_evaluate(id, .{ .data = "syncLate()".ptr, .len = 10 }, .{ .data = "native-sync.js".ptr, .len = 14 }, null, &value, &exception);
+    race.resume_destroy.store(true, .release);
+    const prompt = waitForFlag(&race.done, 1_000) and io.monotonicMilliseconds() - begin < 2_000;
+    destroyer.join();
+    try testing.expect(race.registered.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), probe.request_id.load(.acquire));
+    try testing.expect(prompt);
+    try testing.expectEqual(@as(c_int, 0), race.destroy_status);
+    try testing.expectEqual(@as(usize, 0), native_sync.test_only.activeRequestCount());
+    try testing.expectEqual(c_api.API_INSTANCE_NOT_FOUND, status);
+}
+
 test "native sync: close inside start rejects late completion and old IDs cannot affect recreated engine" {
     const id = try helpers.createHandle();
     var probe = Probe{ .id = id, .mode = .close_late, .after_close = true };

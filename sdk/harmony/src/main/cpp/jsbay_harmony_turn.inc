@@ -290,4 +290,3 @@ static napi_value bindLocal(napi_env env, napi_callback_info info) {
     }
     return takeResult(env, e, s, fn, x);
 }
-

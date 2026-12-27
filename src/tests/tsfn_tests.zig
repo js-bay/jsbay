@@ -739,6 +739,92 @@ test "TSFN: destroy waits for a paused producer before retiring the instance all
     try checkReleaseDuringCopy(true);
 }
 
+const ReleaseDestroyRace = struct {
+    const admission = @import("../runtime/owner_admission.zig");
+    id: i32,
+    state: *admission.InstanceThreadState,
+    copy: CopyBarrier = .{},
+    start_destroy: CopyBarrier = .{},
+    release_done: CopyBarrier = .{},
+    destroy_waited: bool = false,
+    copy_freed_at_destroy: bool = false,
+
+    fn destroy(self: *ReleaseDestroyRace) void {
+        CopyBarrier.pause(&self.start_destroy);
+        engine.destroy(self.id);
+        self.copy_freed_at_destroy = self.copy.copy_address.load(.acquire) == 0;
+    }
+
+    fn beforeDrain(raw: ?*anyopaque) void {
+        const self: *ReleaseDestroyRace = @ptrCast(@alignCast(raw.?));
+        self.destroy_waited = self.state.refs.load(.seq_cst) != 0;
+        CopyBarrier.allow(&self.copy);
+        // Keep the allocator alive even when the regression leaves teardown without a lease to wait for.
+        if (!self.destroy_waited) CopyBarrier.pause(&self.release_done);
+    }
+};
+
+test "TSFN: foreign destroy waits for owner release and a paused producer" {
+    const admission = ReleaseDestroyRace.admission;
+    const id = helpers.nextInstanceId();
+    var race: ReleaseDestroyRace = .{ .id = id, .state = undefined };
+    defer race.copy.deinit();
+    defer race.start_destroy.deinit();
+    defer race.release_done.deinit();
+    try testing.expect(engine.create(id, .{ .allocator = race.copy.allocator() }));
+    defer engine.destroy(id);
+    const handle = try acquireAccumulator(id);
+    race.state = admission.threadStateForFastPath(id) orelse return error.MissingState;
+    try testing.expect(admission.setRefsDrainHookForTesting(id, ReleaseDestroyRace.beforeDrain, &race));
+    tsfn.test_only.context = &race.start_destroy;
+    tsfn.test_only.on_wait = CopyBarrier.allow;
+    defer {
+        tsfn.test_only.on_wait = null;
+        tsfn.test_only.context = null;
+    }
+
+    var producer: Producer = .{ .handle = handle };
+    {
+        const caller = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+        defer caller.join();
+        defer CopyBarrier.allow(&race.copy);
+        try race.copy.waitForPause();
+        const destroyer = try std.Thread.spawn(.{}, ReleaseDestroyRace.destroy, .{&race});
+        defer destroyer.join();
+        defer CopyBarrier.allow(&race.start_destroy);
+        tsfn.release(handle);
+        CopyBarrier.allow(&race.release_done);
+    }
+    try testing.expect(!race.copy.timed_out and !race.start_destroy.timed_out and !race.release_done.timed_out);
+    try testing.expect(race.destroy_waited);
+    try testing.expect(race.copy_freed_at_destroy);
+    try testing.expect(!producer.accepted);
+    try testing.expect(engine.getContext(id) == null);
+}
+
+test "TSFN: failed string conversion drops the payload and permits the next call" {
+    if (comptime backend.active_backend != .quickjs_ng and backend.active_backend != .jsc) return error.SkipZigTest;
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{ .resource_limits = .{ .max_pending_calls = 1 } }));
+    defer engine.destroy(id);
+    const handle = try acquireAccumulator(id);
+    try testing.expect(tsfn.call(handle, "discard"));
+    if (comptime backend.active_backend == .quickjs_ng) {
+        const qjs = backend.ActiveEngineModule.qjs;
+        const rt = engine.getRuntime(id) orelse return error.NoRuntime;
+        qjs.JS_SetMemoryLimit(rt, 1);
+        defer qjs.JS_SetMemoryLimit(rt, std.math.maxInt(usize));
+        try testing.expect(tsfn.runOne(id));
+        try testing.expect(!qjs.JS_HasException(engine.getContext(id).?));
+    } else {
+        @import("../backend/jsc/common.zig").failNextTypedStringForTesting();
+        try testing.expect(tsfn.runOne(id));
+    }
+    try testing.expect(tsfn.call(handle, "next"));
+    try testing.expectEqual(@as(usize, 1), tsfn.drainPending(id));
+    try helpers.expectEvalEquals(id, "__tsfn_copy_log__.join(',')", "next");
+}
+
 test "TSFN: a delayed wake cannot notify a replacement instance" {
     const host_wake = @import("js_event_loop").host_wake;
     const Counter = struct {

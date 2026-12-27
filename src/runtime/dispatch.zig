@@ -668,6 +668,22 @@ pub const DispatchArg = union(enum) {
     bool: bool,
 };
 
+/// Return only owned arguments. A failed QuickJS conversion also leaves an exception in the context.
+pub fn createArgument(ctx: ActiveEngine.Context, arg: DispatchArg) ?ActiveEngine.Value {
+    const value = switch (arg) {
+        .string => |s| ActiveEngine.newStringVal(ctx, s),
+        .int32 => |v| ActiveEngine.newInt32Val(ctx, v),
+        .bool => |v| ActiveEngine.newBoolVal(ctx, v),
+    };
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (ActiveEngine.jsIsException(value)) {
+            backend.ActiveEngineModule.exception.clearPendingException(ctx);
+            return null;
+        }
+    } else if (value == null) return null;
+    return value;
+}
+
 pub fn callGlobalRetained(
     ctx: ActiveEngine.Context,
     name: [*:0]const u8,
@@ -726,16 +742,14 @@ fn callGlobalArgsInExecution(
         stack_args[0..args.len];
     defer if (needs_heap) execution.scratchAllocator().free(js_args);
 
-    for (args, 0..) |arg, i| {
-        js_args[i] = switch (arg) {
-            .string => |s| ActiveEngine.newStringVal(ctx, s),
-            .int32 => |v| ActiveEngine.newInt32Val(ctx, v),
-            .bool => |v| ActiveEngine.newBoolVal(ctx, v),
-        };
-    }
-    defer for (js_args) |arg| {
+    var initialized: usize = 0;
+    defer for (js_args[0..initialized]) |arg| {
         ActiveEngine.freeValue(ctx, arg);
     };
+    for (args) |arg| {
+        js_args[initialized] = createArgument(ctx, arg) orelse return null;
+        initialized += 1;
+    }
 
     return callGlobalInExecution(execution, name, js_args);
 }

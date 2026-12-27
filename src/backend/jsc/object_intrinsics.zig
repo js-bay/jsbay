@@ -15,6 +15,7 @@ pub const Intrinsics = struct {
     delete: jsc.JSObjectRef,
     keys: jsc.JSObjectRef,
     instance_of: jsc.JSObjectRef,
+    set_strict: jsc.JSObjectRef,
 };
 
 const field_count = @typeInfo(Intrinsics).@"struct".field_names.len;
@@ -36,7 +37,8 @@ const source =
     "[function(o,k){return k in o;}," ++
     "function(o,k){return delete o[k];}," ++
     "Object.keys," ++
-    "function(v,c){return v instanceof c;}]";
+    "function(v,c){return v instanceof c;}," ++
+    "function(o,k,v){'use strict';o[k]=v;}]";
 
 pub fn capture(ctx: Context) bool {
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
@@ -72,6 +74,7 @@ pub fn capture(ctx: Context) bool {
         .delete = functions[1],
         .keys = functions[2],
         .instance_of = functions[3],
+        .set_strict = functions[4],
     }) catch {
         unprotectAll(ctx_ref, &functions);
         return false;
@@ -91,7 +94,7 @@ pub fn release(ctx: Context) void {
     mutex.unlock();
     const removed = entry orelse return;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
-    unprotectAll(ctx_ref, &.{ removed.value.has, removed.value.delete, removed.value.keys, removed.value.instance_of });
+    unprotectAll(ctx_ref, &.{ removed.value.has, removed.value.delete, removed.value.keys, removed.value.instance_of, removed.value.set_strict });
 }
 
 pub fn get(ctx: Context) ?Intrinsics {
