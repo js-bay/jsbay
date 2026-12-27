@@ -8,6 +8,49 @@ const instance_map = @import("../runtime/instance_map.zig");
 const js_scheduler = @import("../runtime/js_scheduler.zig");
 const helpers = @import("test_helpers.zig");
 
+test "dispatch rejects ordinary tasks as soon as admission closes" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const token = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
+    try testing.expect(instance_map.markTeardownPendingForGeneration(id, token.generation));
+    const task = dispatch.NativeTask{ .ctx = null, .run = struct {
+        fn run(_: ?*anyopaque) void {}
+    }.run };
+    try testing.expect(!dispatch.postTask(id, task));
+    try testing.expectEqual(dispatch.PostTaskResult.closed, dispatch.postTaskWithTokenDetailed(token, task));
+}
+
+test "dispatch stale wake token cannot notify a replacement driver or host" {
+    const host_wake = @import("js_event_loop").host_wake;
+    const Counter = struct {
+        fn wake(_: c_int, ctx: ?*anyopaque) callconv(.c) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+        }
+    };
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    const stale = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
+    engine.destroy(id);
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const current = dispatch.captureInstanceToken(id) orelse return error.MissingToken;
+    try testing.expect(stale.generation != current.generation);
+    const driver = (instance_map.getPtrs(id) orelse return error.MissingDriver).loop;
+    var notifications: usize = 0;
+    try host_wake.set(id, Counter.wake, &notifications);
+    defer host_wake.drop(id);
+    const before = driver.loop.wakeGeneration();
+    const initial = notifications;
+    dispatch.wakeInstanceWithToken(stale);
+    try testing.expectEqual(before, driver.loop.wakeGeneration());
+    try testing.expectEqual(initial, notifications);
+    dispatch.wakeInstanceWithToken(current);
+    try testing.expect(driver.loop.wakeGeneration() != before);
+    try testing.expectEqual(initial + 1, notifications);
+}
+
 test "debugger pause drains only explicit control tasks" {
     const State = struct {
         const Self = @This();

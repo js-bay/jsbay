@@ -5,6 +5,7 @@ const testing = std.testing;
 const c_api = @import("../c_api.zig");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
+const host = @import("../runtime/host.zig");
 const engine_thread_mod = @import("../runtime/owner_admission.zig");
 const host_value = @import("../abi/host_value.zig");
 const helpers = @import("test_helpers.zig");
@@ -116,6 +117,40 @@ const FinishEvalDestroyReuseProbe = struct {
         self.replacement_done.store(true, .seq_cst);
     }
 };
+
+test "host: standalone global calls preserve arguments across the stack buffer boundary" {
+    try helpers.withBareContext(struct {
+        fn run(ctx: ActiveEngine.Context, _: ActiveEngine.Runtime) !void {
+            const setup = ActiveEngine.eval(ctx, "globalThis.count = (...args) => args.every((v, i) => v === i) ? args.length : -1", "<host-args>");
+            defer helpers.freeEvalResult(setup);
+            try testing.expect(setup.err == null);
+
+            var args: [32]host.Arg = undefined;
+            for (&args, 0..) |*arg, i| arg.* = .{ .int32 = @intCast(i) };
+            const handler = host.global(ctx, "count");
+            for ([_]usize{ 8, 9, 32 }) |len| {
+                const result = handler.call(args[0..len]) orelse return error.GlobalCallFailed;
+                defer ActiveEngine.freeValue(ctx, result);
+                try testing.expectEqual(@as(i32, @intCast(len)), ActiveEngine.toInt32(ctx, result) orelse return error.ExpectedInteger);
+                try testing.expect(handler.emit(args[0..len]));
+            }
+        }
+    }.run);
+}
+
+test "boundary: dispatch global call releases string arguments before callback destroy" {
+    try skipEscargotDestroyDefer();
+    const id = helpers.nextInstanceId();
+    var dying: DestroyFromHost = .{};
+    var live = try createInstance(id);
+    defer live.close();
+    try install(id, "hostDestroy", DestroyFromHost.cb, &dying);
+    const ctx = engine.getContext(id) orelse return error.MissingContext;
+    const args = @as([9]host.Arg, @splat(.{ .string = "payload" }));
+    try testing.expect(host.global(ctx, "hostDestroy").call(&args) == null);
+    try testing.expect(dying.callback_returned.load(.seq_cst));
+    try testing.expect(engine.getContext(id) == null);
+}
 
 test "engine_thread: direct eval callback destroy defers runtime free until eval unwinds" {
     try skipEscargotDestroyDefer();

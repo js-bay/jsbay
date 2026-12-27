@@ -651,13 +651,16 @@ fn attachedLoopTurn(context: ?*anyopaque) void {
 }
 
 pub fn attachLoop(instance_id: i32, host: event_loop.Driver.Host) !void {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return error.InstanceNotFound;
-    try ptrs.loop.attach(host, attachedLoopTurn, @ptrFromInt(@as(usize, @as(u32, @bitCast(instance_id)))));
+    const lease = instance_map.beginControlPlane(instance_id) orelse return error.InstanceNotFound;
+    defer lease.end();
+    try lease.ptrs.loop.attach(host, attachedLoopTurn, @ptrFromInt(@as(usize, @as(u32, @bitCast(instance_id)))));
 }
 
+/// The platform owner must exclude further callbacks before detaching the Host.
 pub fn detachLoop(instance_id: i32) void {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return;
-    ptrs.loop.detach();
+    const lease = instance_map.beginControlPlane(instance_id) orelse return;
+    defer lease.end();
+    lease.ptrs.loop.detach();
 }
 
 /// Drain JS jobs produced while the loop was running, on the engine thread.
@@ -683,26 +686,30 @@ pub fn settleAfterLoopForGeneration(instance_id: i32, generation: u64) void {
 }
 
 pub fn stopEventLoop(instance_id: i32) void {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return;
-    ptrs.loop.requestStop();
+    const lease = instance_map.beginControlPlane(instance_id) orelse return;
+    defer lease.end();
+    lease.ptrs.loop.requestStop();
 }
 
 /// Pause JS scheduling for Hide/Show keep-alive. Safe from any thread.
 /// Keeps the VM, binds, timers, and task queues; does not detach the platform Host.
 pub fn suspendEventLoop(instance_id: i32) void {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return;
-    ptrs.loop.suspendScheduling();
+    const lease = instance_map.beginControlPlane(instance_id) orelse return;
+    defer lease.end();
+    lease.ptrs.loop.suspendScheduling();
 }
 
 /// Resume after `suspendEventLoop`. Safe from any thread. Does not recreate state.
 pub fn resumeEventLoop(instance_id: i32) void {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return;
-    ptrs.loop.resumeScheduling();
+    const lease = instance_map.beginControlPlane(instance_id) orelse return;
+    defer lease.end();
+    lease.ptrs.loop.resumeScheduling();
 }
 
 pub fn isEventLoopSuspended(instance_id: i32) bool {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return false;
-    return ptrs.loop.isSuspended();
+    const lease = instance_map.beginControlPlane(instance_id) orelse return false;
+    defer lease.end();
+    return lease.ptrs.loop.isSuspended();
 }
 
 /// The owned wait primitive remains alive for the lifetime of the instance.

@@ -8,6 +8,7 @@ const sync = @import("zev");
 const backend = @import("../backend.zig");
 const tsfn = @import("tsfn.zig");
 const instance_map = @import("instance_map.zig");
+const js_scheduler = @import("js_scheduler.zig");
 const resource_limits = @import("resource_limits.zig");
 
 const ActiveEngine = backend.ActiveEngine;
@@ -335,31 +336,33 @@ fn runPostCheckedHookForTesting() void {
 
 /// Wake the instance's event loop so a blocked owner thread drains the task, then notify the foreign host. Neither step runs under a registry or queue lock because both can re-enter host code.
 pub fn wakeInstance(instance_id: i32) void {
-    wakeLoopPinned(instance_id);
-    @import("js_event_loop").host_wake.notify(instance_id);
+    const token = captureInstanceToken(instance_id) orelse return;
+    wakeInstanceWithToken(token);
 }
 
-/// Pin the Driver with a control-plane count while admission is open, then wake it after the registry lock is released. Teardown closes admission under the registry lock and waits for these counts before detaching and destroying the Driver.
-fn wakeLoopPinned(instance_id: i32) void {
+/// Pin the admitted generation across both notifications so teardown cannot recycle the id between them.
+pub fn wakeInstanceWithToken(token: InstanceToken) void {
     const Pin = struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?*instance_map.EngineInstance {
-            if (inst.task_admission_closed) return null;
+        generation: u64,
+        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?*instance_map.EngineInstance {
+            if (inst.generation != self.generation or inst.lifecycle != .live or inst.task_admission_closed) return null;
             inst.dispatch_mutex.lock();
             inst.active_control_ops += 1;
             inst.dispatch_mutex.unlock();
             return inst;
         }
     };
-    const inst = instance_map.withInstanceReturn(instance_id, Pin{}) orelse return;
+    const inst = instance_map.withInstanceReturn(token.instance_id, Pin{ .generation = token.generation }) orelse return;
     defer instance_map.endControlPlane(inst);
     inst.loop.wake();
+    @import("js_event_loop").host_wake.notify(token.instance_id);
 }
 
 /// Enqueue a native closure to run on the owning JS thread. Safe to call from any thread. The Driver drains tasks in FIFO order.
 ///
-/// Returns `false` when the instance does not exist (engine destroyed) or when allocation fails. On success the owning thread is woken via the platform wait primitive so a consumer blocked in the event loop returns promptly.
+/// New work requires live admission even without a generation token. Only previously admitted tasks may drain after closure.
 pub fn postTask(instance_id: i32, task: NativeTask) bool {
-    return postTaskChecked(instance_id, null, task);
+    return postTaskCheckedDetailed(instance_id, null, task) == .ok;
 }
 
 pub fn captureInstanceToken(instance_id: i32) ?InstanceToken {
@@ -444,23 +447,20 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
     if (accepted) {
         lease.end();
         reservation.lease = null;
-        wakeInstance(token.instance_id);
+        wakeInstanceWithToken(token);
     }
     return accepted;
-}
-
-fn postTaskChecked(instance_id: i32, expected_generation: ?u64, task: NativeTask) bool {
-    return postTaskCheckedDetailed(instance_id, expected_generation, task) == .ok;
 }
 
 fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: NativeTask) PostTaskResult {
     const Post = struct {
         task: NativeTask,
         expected_generation: ?u64,
+        admitted_token: *InstanceToken,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?PostTaskResult {
-            if (inst.task_admission_closed) return .closed;
+            if (inst.lifecycle != .live or inst.task_admission_closed) return .closed;
             if (self.expected_generation) |generation| {
-                if (inst.teardown_pending or inst.generation != generation) return .closed;
+                if (inst.generation != generation) return .closed;
             }
             if (self.task.admission_check) |check| {
                 if (!check(self.task.ctx)) return .closed;
@@ -481,13 +481,19 @@ fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: Na
                 return .rejected;
             };
             if (admitted_task.on_admitted) |on_admitted| on_admitted(admitted_task.ctx);
+            self.admitted_token.* = .{ .instance_id = inst.instance_id, .generation = inst.generation };
             return .ok;
         }
     };
-    const result = instance_map.withInstanceReturn(instance_id, Post{ .task = task, .expected_generation = expected_generation }) orelse return .closed;
+    var token: InstanceToken = undefined;
+    const result = instance_map.withInstanceReturn(instance_id, Post{
+        .task = task,
+        .expected_generation = expected_generation,
+        .admitted_token = &token,
+    }) orelse return .closed;
     if (result != .ok) return result;
 
-    wakeInstance(instance_id);
+    wakeInstanceWithToken(token);
     return .ok;
 }
 
@@ -667,9 +673,18 @@ pub fn callGlobalRetained(
     name: [*:0]const u8,
     args: []const ActiveEngine.Value,
 ) ?ActiveEngine.Value {
-    var execution = @import("js_scheduler.zig").beginContextExecution(ctx);
+    var execution = js_scheduler.beginContextExecution(ctx);
     if (!execution.admitted) return null;
     defer execution.end();
+    return callGlobalInExecution(&execution, name, args);
+}
+
+fn callGlobalInExecution(
+    execution: *const js_scheduler.ContextExecution,
+    name: [*:0]const u8,
+    args: []const ActiveEngine.Value,
+) ?ActiveEngine.Value {
+    const ctx = execution.ctx;
     const global = ActiveEngine.getGlobalObject(ctx);
     defer ActiveEngine.freeValue(ctx, global);
 
@@ -691,18 +706,25 @@ pub fn callGlobalRetainedArgs(
     name: [*:0]const u8,
     args: []const DispatchArg,
 ) ?ActiveEngine.Value {
+    var execution = js_scheduler.beginContextExecution(ctx);
+    if (!execution.admitted) return null;
+    defer execution.end();
+    return callGlobalArgsInExecution(&execution, name, args);
+}
+
+fn callGlobalArgsInExecution(
+    execution: *const js_scheduler.ContextExecution,
+    name: [*:0]const u8,
+    args: []const DispatchArg,
+) ?ActiveEngine.Value {
+    const ctx = execution.ctx;
     var stack_args: [8]ActiveEngine.Value = undefined;
-    var heap_args: ?[]ActiveEngine.Value = null;
-    var heap_alloc: ?std.mem.Allocator = null;
-    defer if (heap_args) |ha| heap_alloc.?.free(ha);
-    const js_args = if (args.len <= stack_args.len)
-        stack_args[0..args.len]
-    else blk: {
-        const inst = instance_map.getInstance(ActiveEngine.instanceIdFromCtx(ctx)) orelse return null;
-        heap_alloc = inst.allocator;
-        heap_args = inst.allocator.alloc(ActiveEngine.Value, args.len) catch return null;
-        break :blk heap_args.?;
-    };
+    const needs_heap = args.len > stack_args.len;
+    const js_args = if (needs_heap)
+        execution.scratchAllocator().alloc(ActiveEngine.Value, args.len) catch return null
+    else
+        stack_args[0..args.len];
+    defer if (needs_heap) execution.scratchAllocator().free(js_args);
 
     for (args, 0..) |arg, i| {
         js_args[i] = switch (arg) {
@@ -715,7 +737,7 @@ pub fn callGlobalRetainedArgs(
         ActiveEngine.freeValue(ctx, arg);
     };
 
-    return callGlobalRetained(ctx, name, js_args);
+    return callGlobalInExecution(execution, name, js_args);
 }
 
 pub fn emitGlobal(
@@ -723,10 +745,10 @@ pub fn emitGlobal(
     name: [*:0]const u8,
     args: []const DispatchArg,
 ) bool {
-    var execution = @import("js_scheduler.zig").beginContextExecution(ctx);
+    var execution = js_scheduler.beginContextExecution(ctx);
     if (!execution.admitted) return false;
     defer execution.end();
-    const result = callGlobalRetainedArgs(ctx, name, args) orelse return false;
+    const result = callGlobalArgsInExecution(&execution, name, args) orelse return false;
     ActiveEngine.freeValue(ctx, result);
     execution.checkpoint();
     return !execution.isClosing();

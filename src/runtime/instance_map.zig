@@ -45,6 +45,12 @@ pub const GcSubmissionState = @import("gc_submission_state.zig").GcSubmissionSta
 
 pub const Lifecycle = enum { initializing, live, closing, draining, releasing };
 
+const IdleSlot = struct {
+    pending: bool = false,
+    cooldown_until_ms: u64 = 0,
+    collections: u64 = 0,
+};
+
 pub const EngineInstance = struct {
     /// Called after registry removal and all admitted users have drained.
     pub fn deinitSynchronization(self: *EngineInstance) void {
@@ -107,6 +113,8 @@ pub const EngineInstance = struct {
     active_dispatch_tasks: usize = 0,
     /// In-flight cross-thread control-plane ops (suspend/resume/stop/is_suspended). Destroy waits before freeing the Driver.
     active_control_ops: usize = 0,
+    /// Protected by dispatch_mutex. Each new instance starts with an empty slot.
+    idle_gc: IdleSlot = .{},
     /// Coalesces concurrent cross-thread post_gc requests before the scheduled run executes.
     gc_state: std.atomic.Value(GcSubmissionState) = std.atomic.Value(GcSubmissionState).init(.idle),
     // Extension points for host apps

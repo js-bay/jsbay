@@ -391,6 +391,79 @@ test "engine: stopEventLoop before run and before destroy is safe" {
     engine.destroy(id);
 }
 
+test "engine: direct loop attachment and detachment require live control admission" {
+    const Host = struct {
+        fn schedule(_: ?*anyopaque, _: u64, _: *const fn (?*anyopaque) callconv(.c) void, _: ?*anyopaque) callconv(.c) bool {
+            return true;
+        }
+
+        fn cancel(_: ?*anyopaque) callconv(.c) void {}
+    };
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const host = @import("js_event_loop").Driver.Host{ .context = null, .schedule = Host.schedule, .cancel = Host.cancel };
+    try engine.attachLoop(id, host);
+    engine.detachLoop(id);
+    try engine.attachLoop(id, host);
+    const control = instance_map.beginControlPlane(id).?;
+    defer control.end();
+    instance_map.markTeardownPending(id);
+    engine.detachLoop(id);
+    try testing.expect(control.ptrs.loop.isAttached());
+    try testing.expectError(error.InstanceNotFound, engine.attachLoop(id, host));
+}
+
+test "engine: closing rejects public loop controls but deferred destroy stops the active loop" {
+    const admission = @import("../runtime/owner_admission.zig");
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const lease = admission.beginEval(id);
+    defer engine.finishEvalEntry(id, lease);
+    try testing.expect(lease.allowed);
+    const scope = admission.beginLoopScope(lease);
+    defer admission.endLoopScope(scope);
+    try testing.expect(scope.allowed);
+    const loop = instance_map.getPtrs(id).?.loop;
+    engine.suspendEventLoop(id);
+    try testing.expect(engine.isEventLoopSuspended(id));
+    engine.resumeEventLoop(id);
+    try testing.expect(!engine.isEventLoopSuspended(id));
+    engine.suspendEventLoop(id);
+    instance_map.markTeardownPending(id);
+    try testing.expect(!engine.isEventLoopSuspended(id));
+    engine.resumeEventLoop(id);
+    try testing.expect(loop.isSuspended());
+    engine.stopEventLoop(id);
+    try testing.expect(!loop.stop_requested);
+    engine.destroy(id);
+    try testing.expect(loop.stop_requested);
+}
+
+test "engine: draining loop owner handles the shutdown wake" {
+    const admission = @import("../runtime/owner_admission.zig");
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    const generation = instance_map.generationOf(id).?;
+    var owner: admission.TeardownOwnerLease = undefined;
+    admission.enterTeardownOwner(&owner, id, generation);
+    defer admission.leaveTeardownOwner(&owner);
+    defer admission.beforeDestroyClaimed(id, generation);
+    const lease = admission.beginEval(id);
+    defer engine.finishEvalEntry(id, lease);
+    try testing.expect(lease.allowed);
+    const scope = admission.beginLoopScope(lease);
+    defer admission.endLoopScope(scope);
+    try testing.expect(scope.allowed);
+    const loop = instance_map.getPtrs(id).?.loop;
+    try testing.expectEqual(.claimed, instance_map.claimTeardownForGeneration(id, generation));
+    try testing.expect(instance_map.beginControlPlane(id) == null);
+    admission.leaseStatePtr(lease).?.stopping.store(true, .seq_cst);
+    admission.onLoopAsync(id);
+    try testing.expect(loop.stop_requested);
+}
+
 test "engine: runEventLoopOnce drains Promise microtasks" {
     // Hermes: hermes_process_pending_jobs drains via jsi::Runtime::drainMicrotasks.
     const id = helpers.nextInstanceId();

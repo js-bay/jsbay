@@ -349,6 +349,13 @@ pub fn forEachEvalActiveOnCurrentThread(cb: *const fn (i32) void) void {
     }
 }
 
+/// The loop owner must still be able to stop its generation after public control admission closes.
+fn stopLoopForTeardown(state: *const State) void {
+    const signals = instance_map.beginTeardownSignals(state.instance_id, state.generation) orelse return;
+    defer signals.end();
+    signals.ptrs.loop.requestStop();
+}
+
 /// Mark teardown requested by a native callback inside this thread's eval. The per-instance bit survives nested evals for other instances and is consumed only when the owning outermost lease exits.
 pub fn requestDeferredEvalDestroy(instance_id: i32) bool {
     const state = retain(instance_id) orelse return false;
@@ -359,7 +366,7 @@ pub fn requestDeferredEvalDestroy(instance_id: i32) bool {
     state.loop_scope_mu.unlock();
     if (loop_owner) |owner| {
         if (owner == currentThreadId()) {
-            engine.stopEventLoop(instance_id);
+            stopLoopForTeardown(state);
         } else {
             engine.wakeAsync(instance_id);
         }
@@ -744,7 +751,7 @@ pub fn onLoopAsync(instance_id: i32) void {
     const deferred_destroy = state.deferred_eval_destroy.load(.seq_cst);
     const shutdown_requested = state.stopping.load(.seq_cst);
     if (deferred_destroy or shutdown_requested) {
-        engine.stopEventLoop(instance_id);
+        stopLoopForTeardown(state);
     }
 }
 
