@@ -53,7 +53,7 @@ make benchmark-interop RUNNER=jvm_kotlin BACKEND=quickjs_ng
 make benchmark-interop RUNNER=harmony_arkts_check BACKEND=quickjs_ng
 ```
 
-Measured runners are `c_abi`, `csharp`, `jvm_kotlin`, `jvm_java`, `swift`, `objc`, and `harmony_host_napi`. `harmony_arkts_check` and `harmony_typescript_check` compile entry points without timing them. `bench/interop/run.sh` defines toolchain requirements and runner selection.
+The ordinary interop benchmarks time `c_abi`, `csharp`, `jvm_kotlin`, `jvm_java`, `swift`, `objc`, and `harmony_host_napi`. `harmony_arkts_check` and `harmony_typescript_check` compile entry points without timing them. `bench/interop/run.sh` defines toolchain requirements and runner selection.
 
 Each measured runner evaluates code, calls a host callback, converts JSON text, copies a 4 KiB buffer, and creates/evaluates/destroys an engine. A failed operation, invalid result, or unavailable required tool fails the command instead of emitting a partial record. JVM output is not an Android measurement, and the Node-hosted Harmony runner is not an ArkTS device measurement.
 
@@ -63,7 +63,7 @@ Set `SAMPLES` (default `1`) to collect multiple interop runs and take the per-op
 SAMPLES=3 make benchmark-interop RUNNER=c_abi BACKEND=quickjs_ng
 ```
 
-To measure per-row scaling across unfused and fused `TurnScope` paths (`turn_loop`, `record_call_loop`, `record_call_many`, and `call_many`) on the C ABI and host SDK bindings, run the standalone batch runner:
+The batch runner measures per-row scaling across unfused and fused `TurnScope` paths (`turn_loop`, `record_call_loop`, `record_call_many`, and `call_many`) on the C ABI and host SDK bindings. It supports `c_abi`, `jvm_kotlin`, `node_napi`, and `harmony_napi`, plus `swift` and `objc` on macOS. The `all` selection runs the applicable set. The .NET runner `csharp` is available only for ordinary interop benchmarks.
 
 ```sh
 BACKEND=quickjs_ng bash bench/interop/run-batch.sh all
@@ -72,7 +72,7 @@ BACKEND=jsc bash bench/interop/run-batch.sh swift
 
 ## Same-host A/B benchmark regression check
 
-To compare internal engine workloads (`zig build bench -- --json`) between a base revision and the current working tree on the same machine, run `make bench-diff` or `scripts/bench-diff.sh`:
+To compare paired engine and C ABI workloads (`zig build bench -- --json`) between a base revision and the current working tree on the same machine, run `make bench-diff` or `scripts/bench-diff.sh`:
 
 ```sh
 make bench-diff BASE=main BACKEND=quickjs_ng SAMPLES=3 THRESHOLD=15
@@ -118,9 +118,9 @@ All baseline tables below were measured on `Darwin arm64` (`Apple M4`, `ReleaseF
 | `json_parse_small` | 841.9ns | 808.0ns | 305.8ns |
 | `eval_compute_loop` | 6370.2ns | 6418.1ns | 1731.1ns |
 
-### Cross-SDK batch scaling (`quickjs_ng`, N = 1024, ns/row)
+### C ABI and SDK batch scaling (`quickjs_ng`, N = 1024, ns/row)
 
-| SDK Runner | `turn_loop` | `record_call_loop` | `record_call_many` | `call_many` | Speedup (`turn_loop` / `call_many`) |
+| Runner | `turn_loop` | `record_call_loop` | `record_call_many` | `call_many` | Speedup (`turn_loop` / `call_many`) |
 |---|---:|---:|---:|---:|---:|
 | `c_abi` | 117.1ns | 95.3ns | 62.8ns | 20.3ns | 5.8x |
 | `swift` | 402.2ns | 196.8ns | 63.3ns | 15.8ns | 25.4x |
@@ -135,12 +135,12 @@ Keep comparisons against external language wrappers or alternative embedders in 
 
 ## Regression prevention layers
 
-1. **Pull request CI structural gates**: `.github/workflows/ci.yml` compiles `zig build bench-compile` and runs `tests/benchmark_suite_contract.sh`, covering `zig build test-bench`, `--quick --json` schema v2 output validation across categories, `bench/compare.mjs` injected regression and mismatch failure checks, and `tests/bench_diff_contract.mjs` schema v1/v2 comparator tests.
+1. **CI contracts**. The macOS CI job runs `tests/benchmark_suite_contract.sh` to check benchmark output and comparator behavior. On `main` pushes and `full-ci` pull requests it also runs `zig build bench-compile`. Extended macOS runs the host interop contract. The provisioned Harmony SDK job runs the ArkTS checks.
 2. **Noise-guarded cross-backend comparison**: `bash bench/run.sh --backends=quickjs_ng,quickjs,jsc --samples=15 --baseline=bench/baselines/apple-m4-releasefast.jsonl --threshold-pct=15` gates both raw `jsbay` latency and paired `ABI - Native` delta with an `IQR` noise band (`deltaPct > 15% && deltaNs > max(5ns, base_iqr + cand_iqr)`).
 3. **Same-host A/B revision diff (`make bench-diff`)**: `scripts/bench-diff.sh` runs repeated `ReleaseFast` rounds on `BASE` and `HEAD` in an isolated worktree and automatically checks any hardware-fingerprinted baseline under `bench/baselines/*.json` (`cpu_model`, `backend`, `optimize`).
-4. **Release hardware discipline**: Shared hosted CI runners validate build, schema, and comparator contracts without hard-failing on multi-tenant VM timing jitter; release gates run `make bench-diff` and `bench/run.sh --baseline=...` on pinned dedicated hardware before tagging a release and refresh `bench/baselines/` in the same commit only when verified architectural changes justify a new baseline.
+4. **Manual release check**. Before publishing, maintainers run `make bench-diff` and `bench/run.sh --baseline=...` on dedicated hardware. The Release workflow does not run these comparisons. Update `bench/baselines/` only when measurements on matching hardware justify a new baseline.
 
-For engine-internal investigation, use `zig build bench -Dbackend=quickjs_ng -Doptimize=ReleaseFast`. It does not include C ABI or SDK conversion costs. To compare inspector build configurations, use `bash bench/measure-diagnostics.sh OUTPUT_DIRECTORY quickjs_ng`; it preserves commands, artifacts, and exit codes in `OUTPUT_DIRECTORY`.
+Use `zig build bench -Dbackend=quickjs_ng -Doptimize=ReleaseFast` to compare direct engine calls with the C ABI. Use the interop runners to include SDK conversion costs. To compare inspector build configurations, use `bash bench/measure-diagnostics.sh OUTPUT_DIRECTORY quickjs_ng`; it preserves commands, artifacts, and exit codes in `OUTPUT_DIRECTORY`.
 
 To measure debugger execution states with the QuickJS-NG backend, use `bash bench/measure-debugger.sh NEW_OUTPUT_DIRECTORY quickjs_ng` on a POSIX host with Node.js 24 or newer, Zig, and a C compiler. The output directory must not exist. The contract test also requires `jq`. The command takes five samples per state, starts the same inspector listener, and compiles the same script for every state. `cold` has no CDP client, `enabled` sends `Debugger.enable`, `unmatched` installs one resolved but unexecuted breakpoint, and `conditional` installs an executed breakpoint whose condition increments a global counter then returns `false`. `report.json` contains raw samples, medians, source and artifact fingerprints, compiler metadata, and condition-hit evidence; command logs are stored in `work/*.log`. It measures a precompiled function call on the engine owner thread; it does not time `Runtime.evaluate`.
 

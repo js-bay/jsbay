@@ -4,7 +4,7 @@ The `state_tcas.tla` integration checks that generated scheduler declarations ma
 
 ## Overview
 
-The `state_tcas` v0.3.0 integration checks the scheduler in two ways:
+The scheduler harness uses [`state_tcas` v0.3.1](../build.zig.zon) for two checks.
 1. **Specification lock (`state_tcas.tla.lock`)**: Checks that action names, state names, and configuration limits generated from Zig types match the checked-in TLA+ model (`src/tests/tla/scheduler_model.tla`).
 2. **Trace replay (`state_tcas.tla.replayJsonTrace` / `replayJsonTraceWithOptions`)**: Replays traces written in Apalache's Informal Trace Format (ITF) against the `js_event_loop.Scheduler` harness (`SchedulerTlaContext`). Replay reports whether an action is allowed (`error.ActionNotEnabled`) and whether the resulting values match the trace (`error.TraceDiverged`).
 
@@ -22,7 +22,7 @@ The `state_tcas` v0.3.0 integration checks the scheduler in two ways:
 
 ## Regenerating Golden Specifications
 
-If vocabulary or configuration constants intentionally change, update the locked specification from the jsbay package root:
+If vocabulary or configuration constants intentionally change, update the locked specification from the repository root.
 
 ```sh
 touch .state_tcas-update-tla
@@ -32,10 +32,11 @@ rm -f .state_tcas-update-tla
 
 ## Running Verification
 
-To run all `state_tcas` harnesses including TLA+ specification locks, trace replay, and explore gate checks:
+Run the standalone harnesses for the TLA+ lock, trace replay, and explore checks. Run the engine harnesses separately for host dispatch and JavaScript queues.
 
 ```sh
 zig build test-state-tcas
+zig build test-state-tcas-engine
 ```
 
 To run exclusively the TLA+ harness:
@@ -46,9 +47,9 @@ zig build test-state-tcas -Dtest-filter="state_tcas tla:"
 
 ## CI Scope and Known Gaps
 
-CI runs `zig build check-state-tcas-explore-gates`, `zig build test-state-tcas`, and `zig build test-state-tcas-engine`. **TLC and Apalache are not run in CI.** The `state_tcas` suite validates `scheduler_model.tla` declaration locks, `scheduler_spec.tla` syntax/extends checks, static ITF trace replay, and bounded DFS state-space exploration in Zig (including the opaque-handle generation/admission/teardown lifecycle model in `src/tests/state_tcas_handle_lifecycle_harness.zig`).
+Linux CI runs `check-state-tcas-explore-gates`, `test-state-tcas`, and `test-state-tcas-engine` when `docs_only` is false. macOS runs all three on `main` pushes and `full-ci` pull requests. **TLC and Apalache are not run in CI.** The `state_tcas` suite validates `scheduler_model.tla` declaration locks, `scheduler_spec.tla` syntax/extends checks, static ITF trace replay, and bounded DFS state-space exploration in Zig (including the opaque-handle generation/admission/teardown lifecycle model in `src/tests/state_tcas_handle_lifecycle_harness.zig`).
 
-Remaining formal verification gaps:
-- External TLC / Apalache model checking of `scheduler_spec.tla` / `scheduler.cfg` is manual and not enforced by CI.
+Run TLC or Apalache manually to check the model.
+
 - Scheduler configuration bounds in `scheduler_model.tla` (`max_microtasks`, `max_queued_tasks`, `max_sync_depth`) are harness-local constants rather than imported from production scheduler limits.
 - No formal models yet exist for `Ref`/`WeakRef`/`Rooted` ownership, async/sync native-call cancellation, or Inspector attach/pause/drain transitions.

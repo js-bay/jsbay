@@ -191,13 +191,39 @@ fn checkMarkdownFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8,
     return checkMarkdownContent(allocator, io, path, content, header_idents);
 }
 
+fn isMigrationDoc(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "docs/migration-") and std.mem.endsWith(u8, path, ".md");
+}
+
+// Blank the legacy first column of pipe-table rows in migration guides so old API names stay readable while replacement columns, prose, and examples remain checked.
+fn maskMigrationLegacyColumn(allocator: std.mem.Allocator, content: []const u8) ![]u8 {
+    var out = try allocator.dupe(u8, content);
+    var line_start: usize = 0;
+    while (line_start < out.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, out, line_start, '\n') orelse out.len;
+        const line = out[line_start..line_end];
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (trimmed.len > 0 and trimmed[0] == '|') {
+            const first_pipe_rel = @intFromPtr(trimmed.ptr) - @intFromPtr(line.ptr);
+            if (std.mem.indexOfScalarPos(u8, line, first_pipe_rel + 1, '|')) |second_pipe_rel| {
+                if (std.mem.indexOfScalarPos(u8, line, second_pipe_rel + 1, '|') != null) {
+                    @memset(out[line_start + first_pipe_rel + 1 .. line_start + second_pipe_rel], ' ');
+                }
+            }
+        }
+        line_start = if (line_end < out.len) line_end + 1 else out.len;
+    }
+    return out;
+}
+
 fn checkMarkdownContent(
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-    content: []const u8,
+    raw_content: []const u8,
     header_idents: *const std.StringHashMap(void),
 ) !bool {
+    const content = if (isMigrationDoc(path)) try maskMigrationLegacyColumn(allocator, raw_content) else raw_content;
     var failed = false;
     if (std.mem.indexOf(u8, content, "-Dbackends=") != null) {
         failed = true;
@@ -769,4 +795,8 @@ test "docs_gen: flags stale identifiers and removed -Dbackends= flag" {
     try std.testing.expect(!header_idents.contains("JSBAY_H"));
     try std.testing.expect(!header_idents.contains("jsbay_static_assert_f64_size_"));
     try std.testing.expect(header_idents.contains("jsbay_engine_create"));
+
+    try std.testing.expect(!(try checkMarkdownContent(allocator, std.testing.io, "docs/migration-0-2.md", "| `jsbay_engine_create_with_options` | `jsbay_engine_create` |\n", &idents)));
+    try std.testing.expect(try checkMarkdownContent(allocator, std.testing.io, "docs/migration-0-2.md", "| `jsbay_engine_create_with_options` | `jsbay_value_get` |\n", &idents));
+    try std.testing.expect(try checkMarkdownContent(allocator, std.testing.io, "docs/migration-0-2.md", "Call `jsbay_value_get` directly.\n", &idents));
 }

@@ -1,31 +1,22 @@
-# JsBay Android SDK
+# JS Bay Android SDK
 
 `Engine`, `PropertyKey`, and `Value` are owner-thread objects. Close each owned `Value`, `PropertyKey`, and the engine on the thread that created the engine. Callback arguments in `bind` are borrowed; call `retain()` before keeping one after the callback returns. `requestInterrupt()`, `stopLoop()`, `beginShutdown()`, `shutdownStatus()`, and `cancel()` are the cross-thread control-plane operations.
 
 For batched operations or zero-boxing host callbacks, use `engine.withTurn { scope -> ... }`, `engine.createKey(name)`, and `engine.bindLocal(name, LocalCallback { scope, thisValue, args -> ... })`. Inside `TurnScope`, `Long` local handles encode inline primitives (`TurnScope.UNDEFINED`, `NULL`, `FALSE`, `TRUE`, `boolean(...)`, `int32(...)`, `number(...)`, `asNumber(...)`) or frame-scoped values valid until `rewind(mark)` or scope exit. Use `mark()` and `rewind(mark)` to reclaim temporary handles inside loops, `importValue(value)` to bring a persistent `Value` into the scope, `retain(local)` to promote a local handle to an owned `Value`, and pre-interned `PropertyKey` handles (`AutoCloseable`) for repeated `getKey`, `setKey`, `hasKey`, and `deleteKey` property accesses. `TurnScope` also supports `global()`, `evaluate`, `newObject`, `newArray`, `string`, `json`, `error`, `arrayBuffer`, `type`, `booleanValue`, `numberValue`, `stringValue`, `jsonString`, `copyBuffer`, `get`/`set`/`has`/`delete` (by `String` or `PropertyKey`), `getIndex`/`setIndex`, `keys`, `instanceOf`, `call`, and `construct`.
 
-Do **not** create an `Engine` on the UI/main `Looper` in production: synchronous
-`evaluate` will ANR. Prefer `Engine.createOnBackground { engine -> ... }`,
-which starts a `HandlerThread` named `jsbay-background` and runs `ready` on that owner
-thread. Quit the returned thread after `engine.close()` on the owner thread.
+Synchronous `evaluate` blocks the owner thread. A long evaluation on the main `Looper` can freeze the UI and trigger an ANR. Use `Engine.createOnBackground { engine -> ... }` to start a `HandlerThread` named `jsbay-background`. The `ready` callback runs there. Close the engine on that thread before quitting it.
 
-Same-process native crashes still kill the host process; time/memory limits and
-wrong-thread checks are soft failures only. Use a separate `android:process` when
-the app must survive an engine fault. See `docs/host-isolation.md`.
+Native crashes can terminate the host process. Use a separate `android:process` for crash isolation. See [host isolation](../../docs/host-isolation.md).
 
-Observability: optional `LogHandler` / `EventHandler` on create (or
-`setEventHandler` later), plus owner-thread `getMemoryUsage()` and `runGc()` for
-reporting pipelines.
+Register `LogHandler` and `EventHandler` at creation or change the event handler with `setEventHandler`. Call `getMemoryUsage()` and `runGc()` on the owner thread.
 
-`postScript` and `postFence` submit work to the core FIFO; they do not add an Android queue. Capture completion outcomes after their checkpoint, including script exceptions and cancellation. `beginShutdown(graceMillis)` and a sealing `postFence` provide graceful drain; `shutdownStatus()` reports the core phase. `cancel()` is scoped to the engine handle captured when this `Engine` was created, so a stale handle cannot cancel a later engine. `setExecutionBudget` sets the per-entry bound; `setExecutionTimeLimit` and `setMemoryLimit` retain their existing instance-wide meanings.
+Call `postScript` and `postFence` on the owner thread. A wrong-thread call throws. Both submit directly to the core FIFO. A rejected submission returns `false` without invoking its completion. A return of `true` means the queue accepted the work. The completion reports success, a script exception, or cancellation.
+
+Call `beginShutdown(graceMillis)`, stop producers, then submit a sealing `postFence` and check that it was accepted. Use `shutdownStatus()` to monitor progress. `cancel()` applies only to this engine. `setExecutionBudget` bounds each entry. `setExecutionTimeLimit` and `setMemoryLimit` apply to the instance.
 
 ## Minimum supported versions
 
-The Android SDK requires **API 24 (Android 7.0)** and newer. That floor is set in
-[`jsbay/build.gradle.kts`](jsbay/build.gradle.kts) (`minSdk = 24`) and in the
-repository-root [`build-android.sh`](../../build-android.sh)
-(`ANDROID_API_LEVEL=24`). The Zig/NDK shared library is built against the same
-API level so newer Bionic symbols stay out of `libjsbay.so`.
+The Android SDK requires **API 24 (Android 7.0)** or later. [Gradle](jsbay/build.gradle.kts) sets `minSdk = 24` and [the native build](../../build-android.sh) sets `ANDROID_API_LEVEL=24` for `libjsbay.so`.
 
 Repository `./build-android.sh` defaults `QUICKJS_BACKEND` to classic `quickjs`. Set `QUICKJS_BACKEND=quickjs_ng` for the NG variant. The script resolves the repository from its own location; pass an explicit source root only when needed, and never hardcode a developer machine path.
 
@@ -69,15 +60,15 @@ Run `make check CHECKS=native-format,android-style,android-lint` from the reposi
 
 `tests/android-sdk/run-r8-host.sh <libjsbay.a>` compiles external Java and Kotlin consumers, runs them with strict JNI checking, then shrinks them with Android build-tools 35.0.0 R8 and runs the resulting JVM classes again. Set `JAVA_HOME`, `ANDROID_SDK_ROOT`, and `KOTLIN_GRADLE_LIB` when using custom installations. This checks the JNI names preserved by the packaged consumer rules; Android device execution remains covered by `run-device.sh` and `run-r8-device.sh`.
 
-For release staging, build the native libraries with `./build-android.sh`, then publish the `release` variant to a local Maven repository. Gradle uses the `backend` file next to `jniLibs` to select the Maven coordinate. Set `jsbayBackend` to require a specific engine and reject any mismatch.
+For release staging, build the native libraries with `./build-android.sh`, then publish the `release` variant to a local Maven repository. Gradle uses the `backend` file next to `jniLibs` to select the Maven coordinate. Set `jsbayBackend` to require a specific engine and reject any mismatch. Set `version` to the version you are staging and `jniLibs` and `repository` to the input and output directories.
 
 ```sh
-gradle -PjsbayVersion=0.1.0 -PjsbayBackend=quickjs_ng \
-  -PjsbayJniLibs=/absolute/path/to/jniLibs -PjsbayMavenRepo=/absolute/path/to/repository \
+gradle -PjsbayVersion="$version" -PjsbayBackend=quickjs_ng \
+  -PjsbayJniLibs="$jniLibs" -PjsbayMavenRepo="$repository" \
   :jsbay:publishReleasePublicationToStagingRepository
 ```
 
-The `quickjs` engine produces `io.jsbay:jsbay-quickjs:0.1.0`; `quickjs_ng` produces `io.jsbay:jsbay-quickjs-ng:0.1.0`. Each package includes the AAR, POM, Gradle module metadata, and an engine marker in the AAR. The marker is checked against the backend recorded by `build-android.sh`, so a package cannot silently claim the other engine's coordinate. The POM declares Kotlin stdlib 1.9.22 for Java-only consumers. The repository generated by this command is a local staging repository.
+The `quickjs` engine produces `io.jsbay:jsbay-quickjs:<version>`; `quickjs_ng` produces `io.jsbay:jsbay-quickjs-ng:<version>`. Each package includes the AAR, POM, Gradle module metadata, and an engine marker in the AAR. The marker is checked against the backend recorded by `build-android.sh`, so a package cannot silently claim the other engine's coordinate. The POM declares Kotlin stdlib 1.9.22 for Java-only consumers. The repository generated by this command is a local staging repository.
 
 Add the matching artifact as an implementation dependency in the app's `build.gradle.kts`. Replace `<version>` with a published release version and select one engine per application, since both packages provide the same SDK classes and native library names.
 
@@ -106,7 +97,7 @@ maven {
 
 GitHub Packages requires authentication even for public Maven packages. For a local build, set `githubPackagesUser` and `githubPackagesToken` in your user Gradle properties with a GitHub username and a classic personal access token with `read:packages`. A GitHub Actions workflow with read access to the package can use its `GITHUB_TOKEN` as `GITHUB_PACKAGES_TOKEN`.
 
-For a build without GitHub Packages credentials, download the engine's Maven ZIP from the public GitHub Release, extract it to a directory, and use `maven { url = uri("/absolute/path/to/extracted/maven-repository") }` instead. Use the same dependency coordinate with either repository.
+For a build without GitHub Packages credentials, download the engine's Maven ZIP from the public GitHub Release, extract it to a directory, and use `maven { url = uri("<extracted-maven-repository>") }` instead. Use the same dependency coordinate with either repository.
 
 The release workflow deploys the checked AAR, POM, Gradle module metadata, and sources jar from the Maven ZIP with `scripts/publish-android-maven.sh` and the repository's `GITHUB_TOKEN`. A retry reuses the version when all four files are identical and stops if the version is incomplete or has different contents. `tests/android-sdk/run-maven-deploy-file-consumer.sh <maven.zip> <version> <backend> <mvn> <gradle> [--run-on-device]` deploys to a local file repository, builds an independent consumer, and optionally runs the installed app on an attached Android device.
 

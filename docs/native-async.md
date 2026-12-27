@@ -19,7 +19,7 @@ Malformed JSON rejects with its parse error on the owner thread. JSON is an expl
 
 ## C example
 
-Save this program as `native-async-example.c`. It queues a completed host result before starting the owner loop. A real host operation can invoke `complete_read` on its completion thread instead; only the request ID crosses that boundary.
+Save this program as `native-async-example.c`. It queues a completed host result before starting the owner loop. A real host operation can invoke `complete_read` on its completion thread instead; the completion thread needs the request ID and result data.
 
 ```c
 #include "jsbay_async.h"
@@ -32,9 +32,9 @@ static bool received = false;
 static jsbay_status_t finished(jsbay_scope_t scope, void *data, jsbay_local_t receiver,
                                size_t argc, const jsbay_local_t *args,
                                jsbay_local_t *out, jsbay_local_t *exception) {
-    jsbay_engine_t id = *(jsbay_engine_t *)data;
+    jsbay_engine_t engine = *(jsbay_engine_t *)data;
     (void)receiver;
-    jsbay_engine_stop_loop(id);
+    jsbay_engine_stop_loop(engine);
     if (argc != 1) return JSBAY_INVALID_ARGUMENT;
     uint8_t buf[16] = {0};
     size_t len = 0;
@@ -68,21 +68,21 @@ static jsbay_status_t complete_read(uint64_t request) {
 }
 
 int main(void) {
-    jsbay_engine_t id = JSBAY_ENGINE_INVALID;
+    jsbay_engine_t engine = JSBAY_ENGINE_INVALID;
     uint64_t request = 0;
     jsbay_value_t promise = 0, function = 0, value = 0, exception = 0;
     struct setup_ctx setup = {0, 0};
     int result = 1;
-    if (jsbay_engine_create(NULL, &id) != JSBAY_OK) return result;
-    if (jsbay_engine_bind_local(id, TEXT("finished"), finished, &id, NULL,
+    if (jsbay_engine_create(NULL, &engine) != JSBAY_OK) return result;
+    if (jsbay_engine_bind_local(engine, TEXT("finished"), finished, &engine, NULL,
                                 &function, &exception) != JSBAY_OK) goto done;
-    if (jsbay_promise_create(id, &request, &promise, &exception) != JSBAY_OK) goto done;
+    if (jsbay_promise_create(engine, &request, &promise, &exception) != JSBAY_OK) goto done;
     setup.promise = promise;
-    if (jsbay_engine_with_turn(id, publish_promise, &setup) != JSBAY_OK || !setup.ok) goto done;
-    if (jsbay_engine_evaluate(id, TEXT("nativeResult.then(finished); void 0"),
+    if (jsbay_engine_with_turn(engine, publish_promise, &setup) != JSBAY_OK || !setup.ok) goto done;
+    if (jsbay_engine_evaluate(engine, TEXT("nativeResult.then(finished); void 0"),
                               TEXT("app.js"), NULL, &value, &exception) != JSBAY_OK) goto done;
     if (complete_read(request) != JSBAY_OK) goto done;
-    if (jsbay_engine_run_loop(id) != JSBAY_OK || !received) goto done;
+    if (jsbay_engine_run_loop(engine) != JSBAY_OK || !received) goto done;
     puts("ready");
     result = 0;
 done:
@@ -90,7 +90,7 @@ done:
     if (exception) jsbay_value_release(exception);
     if (function) jsbay_value_release(function);
     if (promise) jsbay_value_release(promise);
-    jsbay_engine_destroy(id);
+    jsbay_engine_destroy(engine);
     return result;
 }
 ```
@@ -102,16 +102,16 @@ cc -std=c11 -Iinclude native-async-example.c zig-out/lib/libjsbay.a -lm -pthread
 ./native-async-example
 ```
 
-On macOS, add `-framework Foundation -framework JavaScriptCore` to the compiler command. Expected output is `ready`.
+On macOS, add `-framework Foundation -framework JavaScriptCore -lobjc -fsanitize=undefined` to the compiler command. Expected output is `ready`.
 
 ## Completion and shutdown
 
 Successful completion means one task was accepted, not that its Promise has already settled. Keep the owner loop running, or attach a platform loop through `jsbay_engine_attach_loop`. The Node.js SDK attaches its loop automatically.
 
-The first accepted completion, owner-thread settlement, or cancellation wins. Later attempts return `JSBAY_STALE_VALUE`. A failed admission can be retried while the request and engine generation remain live. A competing call during admission also returns retryable `JSBAY_OUT_OF_MEMORY`; it does not falsely report that the request has already ended. Creation reserves a pending-call slot; completion reserves a native-task slot and payload bytes before copying. Limits and allocation failures can return `JSBAY_OUT_OF_MEMORY`.
+The first accepted completion, owner-thread settlement, or cancellation wins. Retry `JSBAY_OUT_OF_MEMORY` while the request and engine remain live. It can indicate a full queue, an allocation failure, or another completion still reserving capacity. Correct invalid input before retrying. Once a completion or cancellation is accepted, later attempts return `JSBAY_STALE_VALUE`. Creation reserves a pending-call slot. Completion reserves a native-task slot and payload bytes before copying.
 
 If the owner cannot allocate a result or cancellation reason after admission, it rejects with an Error retained when the request was created. This fallback does not require allocating a new reason while handling the failure. Terminal cancellation and destruction can still discard delivery as described below.
 
-`jsbay_async_cancel` queues rejection with an Error. It does not interrupt the host's I/O or cancel an external host Promise. The host must stop that work or safely ignore its late completion. Engine destruction and terminal generation cancellation can discard accepted tasks without running JavaScript. A cancelled generation cannot be resumed, and its host must destroy the engine to finish releasing requests that have no queued delivery.
+`jsbay_async_cancel` queues rejection of one request with an Error. The host still owns its I/O and must stop it or ignore late results. `jsbay_engine_cancel(engine)` cancels the entire engine permanently. Cancellation or destruction can discard accepted tasks before JavaScript runs. After engine cancellation, the host must still call `jsbay_engine_destroy(engine)` to release retained requests and other resources.
 
 QuickJS, QuickJS-NG, and JSC instances use native Promise support. See the [API contract](api-contract.md#native-promise-extension) for ownership and status rules, [testing](testing.md#native-promise-and-nodejs-consumers) for regression commands, and the [Node.js SDK](../sdk/node/README.md) for language-level asynchronous bindings.

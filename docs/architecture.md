@@ -4,11 +4,11 @@ JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaS
 
 ## Package boundaries
 
-The root package uses nine repository-local packages: `libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/simd_utf`, `libs/debug_gate`, and `libs/paged_slab`, plus the external `hyper_value` package. The public Zig module exposes the `simd_utf` utility. The `test-packages` build target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency. `inspector_transport` depends on `inspector`, and `bytecode_cache` and `commonjs` have no JavaScript-engine dependency. Package READMEs describe generic APIs and standalone usage where available.
+The root package uses nine local packages (`libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/simd_utf`, `libs/debug_gate` and `libs/paged_slab`). [`libs/zev`](../libs/zev/readme.md) adapts `wake_loop` v0.1.0. The public Zig module exposes `simd_utf`. The `test-packages` target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency.
 
 `libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `libs/inspector_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
 
-`libs/commonjs` manages canonical IDs, loading transactions, cyclic partial exports, instance caching, and cache-reference release through loader, execution, and reference callbacks. `src/script/cjs/` handles VM wrapper execution, per-module `require` closures, native registration, bytecode policy, admission, and teardown timing. The package has no engine-wide Host, backend, or instance map. See the [standalone contract](../libs/commonjs/README.md). It is maintained in this repository and is not published separately.
+`libs/commonjs` manages canonical IDs, loading transactions, cyclic partial exports, instance caching, and cache-reference release through loader, execution, and reference callbacks. `src/script/cjs/` handles VM wrapper execution, per-module `require` closures, native registration, bytecode policy, admission, and teardown timing. The package only depends on its callbacks for engine operations. See the [standalone contract](../libs/commonjs/readme.md). It is maintained in this repository and is not published separately.
 
 `libs/paged_slab` provides a generic 64-slot structure-of-arrays (`SoA`) generational slab directory (`Directory(T, RouteMeta, Config)`) with lock-free cross-thread metadata stamps and epoch-fenced route slots in static storage. It backs persistent C ABI value handles in `src/abi/api_value.zig` and per-instance pre-interned property keys in `src/abi/property_keys.zig`. See [paged_slab](../libs/paged_slab/README.md).
 
@@ -16,13 +16,15 @@ The root package uses nine repository-local packages: `libs/zev`, `libs/js_event
 
 An instance has one owner thread. Evaluation and value access run there. Cross-thread work uses dispatch and callback mechanisms and must not retain backend values across the boundary. Destruction closes new public work before active callbacks unwind.
 
-Zev owns OS waiting, wakeups, timer deadlines, and snapshots of ready notifier and timer callbacks. The JavaScript event-loop scheduler owns task priority, checkpoints, execution budgets, and host ticks; it decides which JavaScript work runs in each turn. Each turn starts at most one queued JavaScript task and drains its microtasks. Timers, native tasks, and thread-safe function calls share that boundary.
+`libs/zev` re-exports `wake_loop` types for waiting, notifications and timers. The [JavaScript event loop](../libs/js_event_loop/readme.md) uses them to drive task selection and microtask checkpoints. Each turn starts at most one queued JavaScript task and drains its microtasks. The scheduler rotates among host scripts, native dispatch, thread-safe function calls and timers.
+
+The owner loop runs submitted scripts through `jsbay_engine_run_loop` or `jsbay_engine_attach_loop`. Successful submissions discard the result without string conversion or prototype lookups. Nested VM entries and the turn's microtask checkpoint share one execution budget. The next queued task starts a fresh budget. See the [submission contract](api-contract.md#queued-submissions-and-shutdown) and [execution limits](embedding.md#host-execution-windows-and-per-entry-budgets).
 
 `EngineConfig.module_loader` is the ES module-loader contract. QuickJS backends use resolve and load callbacks; supported Apple targets use a private Objective-C bridge. Source storage returned by `load` must remain valid after the callback returns. See [the API contract](api-contract.md) for opaque-value ownership and [runtime limits](runtime-limits.md) for resource controls.
 
 ## Source layout
 
-Root-level `src/` files are public facades or build/test entry points, including:
+Root-level `src/` files include public facades and build and test entry points.
 
 ```text
 root.zig  engine.zig  backend.zig  types.zig  c_api.zig
@@ -30,7 +32,7 @@ c_api_bind_async.zig  c_api_bytecode.zig  c_api_local.zig  c_api_loop.zig  c_api
 internal_tools.zig  test262_host.zig  test_api.zig  cjs_component_tests.zig  utf16_backend.zig
 ```
 
-All new implementation files belong to one of these directories.
+Place implementation files in the directory that owns their dependencies and avoid root-level forwarding files.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -45,15 +47,15 @@ All new implementation files belong to one of these directories.
 
 Supported single-backend build targets are `quickjs_ng`, `quickjs`, `jsc`, `jsvm`, `v8`, `escargot`, and `hermes`. A backend facade at `src/backend/<name>.zig` selects and exports the implementation below `src/backend/<name>/`. Shared QuickJS-family C and Zig support belongs in `src/backend/quickjs_common/`; it must not acquire a JSC dependency.
 
-Do not add root-level forwarding files or move engine implementation into a standalone package merely to shorten imports. Directory placement follows ownership and dependency boundaries, not file size.
+The C ABI uses the following modules to manage local scopes, handles and instance lifetimes.
 
-Within `src/abi/` and `src/runtime/`, the Turn and LocalScope C ABI path separates handle encoding, stack-scoped locals, pre-interned property keys, and generation-fenced fast-path admission:
-
-- `src/abi/js_value.zig` binds the external `hyper_value` NaN-boxing core to the JS Bay 8-tag ABI (`0xFFF8..0xFFFF`), `undefined`/`null` sentinels, and up to 6-byte UTF-8 SSO strings.
+- `src/abi/js_value.zig` adapts `hyper_value` v0.3.0 to the JS Bay 64-bit NaN-boxed ABI. The eight prefixes span `0xFFF8` through `0xFFFF`. `0xFFFD` is reserved and unassigned. The encoding includes `undefined`, `null` and inline UTF-8 strings of up to six bytes.
 - `src/abi/handle_codec.zig` defines `HandleCodec`, packing `paged_slab.SlotRef` page, offset, generation, and tag bits into 64-bit `TAG_HANDLE` words.
-- `src/abi/local_scope.zig` implements `jsbay_engine_with_local_scope`, `jsbay_engine_with_turn`, stack-scoped `LocalFrame` storage (128 inline slots plus 128-slot overflow chunks), inline `js_value` primitives and up to 6-byte UTF-8 SSO strings, mark/rewind/escape operations, `jsbay_local_*` calls, and zero-boxing `jsbay_engine_bind_local` callbacks.
+- `src/abi/local_scope.zig` exposes scoped value operations, including mark, rewind, escape and local callbacks. `local_frame.zig` manages active frames with 128 inline slots and 128-slot overflow chunks. `local_encoding.zig` allocates scope IDs and packs slot indices with tokens. `local_turn.zig` manages turn entry, nested scopes and operation completion. `local_call_ops.zig` handles calls, construction, indexed access, JSON and buffers.
 - `src/abi/property_keys.zig` interns instance-bound property keys (`JSAtom` on QuickJS backends and protected `JSStringRef`/`JSValueRef` on JavaScriptCore) inside a per-instance `paged_slab` directory.
-- `src/runtime/turn_directory.zig` maintains a static `.bss` generation-fenced gate so owner-thread `jsbay_engine_with_turn`, `jsbay_value_retain`, and `jsbay_value_release` fast paths pin and enter an admitted instance without touching global registry locks.
+- `src/abi/engine_handle_codec.zig` packs a nonzero generation into the upper 32 bits of `jsbay_engine_t` and the instance ID into the lower 32 bits. Zero is invalid.
+- `src/runtime/instance_map.zig` publishes each instance atomically with respect to registry readers. `insertWith` assigns a generation and finishes initialization under the registry mutex before marking the instance live and inserting it. Failed initialization leaves no visible entry.
+- Teardown closes admission for that generation before releasing runtime state. The registry rejects new work, publishes `teardown_pending` with release ordering and closes the matching gate in `src/runtime/turn_directory.zig`. Existing leases can finish. The gate lets owner-thread turns and value retain and release operations pin a live instance without taking the registry mutex.
 
 ## QuickJS-family sharing
 
