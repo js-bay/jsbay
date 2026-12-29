@@ -4,9 +4,9 @@ JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaS
 
 ## Package boundaries
 
-The root package uses eight local packages (`libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/simd_utf`, `libs/debug_gate` and `libs/paged_slab`). Event-loop waiting, notifications and timers come directly from the external `wake_loop` v0.1.0 dependency. The public Zig module exposes `simd_utf`. The `test-packages` target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency.
+The root package uses seven local packages (`libs/js_event_loop`, `libs/inspector`, `libs/bytecode_cache`, `libs/commonjs`, `libs/simd_utf`, `libs/debug_gate` and `libs/paged_slab`). Event-loop waiting, notifications and timers come directly from the external `wake_loop` v0.1.0 dependency. The public Zig module exposes `simd_utf`. The `test-packages` target runs the local package suites and the external `cdp_transport` suite. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency.
 
-`libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `libs/inspector_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
+`libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `cdp_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
 
 `libs/commonjs` manages canonical IDs, loading transactions, cyclic partial exports, instance caching, and cache-reference release through loader, execution, and reference callbacks. `src/script/cjs/` handles VM wrapper execution, per-module `require` closures, native registration, bytecode policy, admission, and teardown timing. The package only depends on its callbacks for engine operations. See the [standalone contract](../libs/commonjs/readme.md). It is maintained in this repository and is not published separately.
 

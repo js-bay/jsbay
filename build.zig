@@ -142,14 +142,14 @@ pub fn build(b: *std.Build) void {
     const wake_loop = js_event_loop.import_table.get("wake_loop") orelse @panic("js_event_loop must import wake_loop");
     const inspector_dep = b.dependency("inspector", .{ .target = target, .optimize = optimize });
     const inspector = inspector_dep.module("inspector");
-    const inspector_transport_dep = b.dependency("inspector_transport", .{
+    const cdp_transport_dep = b.dependency("cdp_transport", .{
         .target = target,
         .optimize = optimize,
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
-    const inspector_transport = inspector_transport_dep.module("inspector_transport");
-    if ((inspector_transport.import_table.get("wake_loop") orelse @panic("inspector_transport must import wake_loop")) != wake_loop) {
-        @panic("inspector_transport and js_event_loop must share the same wake_loop module instance");
+    const cdp_transport = cdp_transport_dep.module("cdp_transport");
+    if ((cdp_transport.import_table.get("wake_loop") orelse @panic("cdp_transport must import wake_loop")) != wake_loop) {
+        @panic("cdp_transport and js_event_loop must share the same wake_loop module instance");
     }
     const bytecode_cache_dep = b.dependency("bytecode_cache", .{ .target = target, .optimize = optimize });
     const bytecode_cache = bytecode_cache_dep.module("bytecode_cache");
@@ -176,6 +176,16 @@ pub fn build(b: *std.Build) void {
     if ((paged_slab.import_table.get("wake_loop") orelse @panic("paged_slab must import wake_loop")) != wake_loop) {
         @panic("paged_slab and js_event_loop must share the same wake_loop module instance");
     }
+    const bridge_step = b.step("webkit-to-cdp", "Install the WebKit Inspector Relay bridge");
+    if (b.option(bool, "webkit-to-cdp", "Enable the WebKit Inspector Relay bridge") orelse false) {
+        if (b.lazyDependency("webkit_to_cdp", .{ .target = target, .optimize = optimize })) |dep| {
+            const install = b.addInstallArtifact(dep.artifact("webkit-to-cdp"), .{});
+            bridge_step.dependOn(&install.step);
+        }
+    } else {
+        bridge_step.dependOn(&b.addFail("Pass -Dwebkit-to-cdp=true to build the bridge").step);
+    }
+
     const state_tcas_dep = if (enable_state_tcas) b.lazyDependency("state_tcas", .{ .target = target, .optimize = optimize }) else null;
     const state_tcas = if (state_tcas_dep) |dep| dep.module("state_tcas") else null;
 
@@ -249,7 +259,7 @@ pub fn build(b: *std.Build) void {
         .strip = if (apple_package) true else null,
         .error_tracing = if (apple_package) false else null,
     });
-    wireImports(lib_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(lib_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (target.result.abi.isAndroid()) {
         if (android_sysroot) |sysroot| {
             const api = target.result.os.version_range.linux.android;
@@ -310,7 +320,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    wireImports(mod, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(mod, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| mod.addIncludePath(root);
 
     // Demos and benchmarks use this repository-private implementation module. It stays out of the public `jsbay` module so product consumers use the typed C ABI or the documented Zig expert modules instead.
@@ -320,7 +330,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(internal_tools_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(internal_tools_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| internal_tools_module.addIncludePath(root);
 
     // Out-of-tree whitebox suites import this module directly with backend C sources attached so they share a single instance of global runtime state instead of linking `libjsbay` twice.
@@ -330,7 +340,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(test_api_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(test_api_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| test_api_module.addIncludePath(root);
     if (ohos) {
         if (ohos_sysroot) |sysroot| {
@@ -352,9 +362,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = sanitize_thread,
     });
-    wireImports(test_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
-    // Engine inspector suites drive loopback sockets through the portable layer used by inspector_transport.
-    test_module.addImport("portable_socket", inspector_transport_dep.module("portable_socket"));
+    wireImports(test_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    // Engine inspector suites drive loopback sockets through the portable layer used by cdp_transport.
+    test_module.addImport("portable_socket", cdp_transport_dep.module("portable_socket"));
     if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
 
     if (ohos) {
@@ -411,7 +421,7 @@ pub fn build(b: *std.Build) void {
     }
 
     if (!stress_tests) {
-        const package_test_step = b.step("test-packages", "Run local package suites and the state_tcas harness");
+        const package_test_step = b.step("test-packages", "Run local package suites and cdp_transport tests");
         const js_event_loop_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = js_event_loop_dep.path("src/tests.zig"),
             .target = target,
@@ -429,15 +439,15 @@ pub fn build(b: *std.Build) void {
         const inspector_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, inspector_dep, "inspector", inspector, target, optimize, true, test_filter, sanitize_thread);
         const transport_tests = b.addTest(.{
             .root_module = b.createModule(.{
-                .root_source_file = inspector_transport_dep.path("src/tests.zig"),
+                .root_source_file = cdp_transport_dep.path("src/tests.zig"),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
                 .sanitize_thread = sanitize_thread,
                 .imports = &.{
-                    .{ .name = "inspector_transport", .module = inspector_transport },
-                    .{ .name = "test_client", .module = inspector_transport_dep.module("portable_test_client") },
-                    .{ .name = "portable_socket", .module = inspector_transport_dep.module("portable_socket") },
+                    .{ .name = "cdp_transport", .module = cdp_transport },
+                    .{ .name = "test_client", .module = cdp_transport_dep.module("portable_test_client") },
+                    .{ .name = "portable_socket", .module = cdp_transport_dep.module("portable_socket") },
                     .{ .name = "wake_loop", .module = wake_loop },
                 },
             }),
@@ -473,9 +483,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
-        wireImports(fuzz_engine_mod, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
-        // Engine inspector suites drive loopback sockets through the portable layer used by inspector_transport.
-        fuzz_engine_mod.addImport("portable_socket", inspector_transport_dep.module("portable_socket"));
+        wireImports(fuzz_engine_mod, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+        // Engine inspector suites drive loopback sockets through the portable layer used by cdp_transport.
+        fuzz_engine_mod.addImport("portable_socket", cdp_transport_dep.module("portable_socket"));
         if (state_tcas) |state_tcas_mod| fuzz_engine_mod.addImport("state_tcas", state_tcas_mod);
         build_support.applyAppleSysroot(b, fuzz_engine_mod, apple_sysroot);
         fuzz_engine_mod.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
@@ -582,7 +592,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .pic = true,
         });
-        wireImports(contract_module, contract_build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+        wireImports(contract_module, contract_build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
         addPlatformCompatSources(b, contract_module);
         addBackendSources(b, contract_module, backend, false, os, qjs_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
         contract_module.linkSystemLibrary("m", .{});
@@ -610,7 +620,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(conformance_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(conformance_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     addPlatformCompatSources(b, conformance_module);
     addBackendSources(b, conformance_module, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
     const conformance_library = b.addLibrary(.{
@@ -793,7 +803,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     demo_module.addImport("jsbay_tools", internal_tools_module);
-    wireImports(demo_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(demo_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
 
     addPlatformCompatSources(b, demo_module);
     addBackendSources(b, demo_module, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
@@ -892,7 +902,7 @@ pub fn build(b: *std.Build) void {
         });
         build_support.applyAppleSysroot(b, safari_module, apple_sysroot);
         safari_module.addImport("jsbay_tools", internal_tools_module);
-        wireImports(safari_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, null);
+        wireImports(safari_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, null);
         addBackendSources(b, safari_module, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
         safari_module.linkFramework("JavaScriptCore", .{});
         safari_module.linkFramework("Foundation", .{});
@@ -1425,7 +1435,7 @@ fn wireImports(module: *std.Build.Module, options: *std.Build.Step.Options, wake
     module.addImport("wake_loop", wake_loop);
     module.addImport("js_event_loop", event_loop);
     module.addImport("inspector", inspector);
-    module.addImport("inspector_transport", transport);
+    module.addImport("cdp_transport", transport);
     module.addImport("bytecode_cache", bytecode_cache);
     module.addImport("commonjs", commonjs);
     module.addImport("hyper_value", hyper_value);

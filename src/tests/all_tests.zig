@@ -186,6 +186,7 @@ comptime {
             _ = @import("cdp_heap_async_tests.zig");
             _ = @import("async_job_oom_tests.zig");
             _ = @import("cdp_alignment_tests.zig");
+            _ = @import("cdp_transport_adapter_tests.zig");
             _ = @import("cdp_discovery_tests.zig");
             _ = @import("debugger_race_tests.zig");
             _ = @import("debugger_lifecycle_tests.zig");

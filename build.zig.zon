@@ -6,7 +6,15 @@
     .dependencies = .{
         .js_event_loop = .{ .path = "libs/js_event_loop" },
         .inspector = .{ .path = "libs/inspector" },
-        .inspector_transport = .{ .path = "libs/inspector_transport" },
+        .cdp_transport = .{
+            .url = "git+https://github.com/js-bay/cdp_transport.git#v0.1.1",
+            .hash = "cdp_transport-0.1.1-HhXM2wdxBACnT_10x5GbYeAbcXEcI3Z4s94k7ieANQy4",
+        },
+        .webkit_to_cdp = .{
+            .url = "git+https://github.com/js-bay/webkit_to_cdp.git#v0.1.1",
+            .hash = "webkit_to_cdp-0.1.1-jt9CjSwBDQAr54W8ytacrTZ9EwuIazxDykmYGJFXM_Ah",
+            .lazy = true,
+        },
         .bytecode_cache = .{ .path = "libs/bytecode_cache" },
         .commonjs = .{ .path = "libs/commonjs" },
         .hyper_value = .{
@@ -41,7 +49,6 @@
         "examples",
         "libs/js_event_loop",
         "libs/inspector",
-        "libs/inspector_transport",
         "libs/bytecode_cache",
         "libs/commonjs",
         "libs/simd_utf",

@@ -127,6 +127,28 @@ fn verifyRefs(value: std.json.Value, current_domain: []const u8, types: *const s
     }
 }
 
+test "cdp discovery: version identifies js-bay" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+    const handle = try inspector.start(id, .{ .port = 0 });
+    defer inspector.stop(handle);
+    const stream = try wire.connect(inspector.boundPort(handle));
+    defer stream.close();
+    try writeAll(stream, "GET /json/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const response = try readHttp(testing.allocator, stream);
+    defer testing.allocator.free(response);
+    const body = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, response[body + 4 ..], .{});
+    defer parsed.deinit();
+    const fields = parsed.value.object;
+    try testing.expectEqualStrings("js-bay/0.1", fields.get("Browser").?.string);
+    try testing.expectEqualStrings("1.3", fields.get("Protocol-Version").?.string);
+    try testing.expectEqualStrings("0", fields.get("V8-Version").?.string);
+    try testing.expectEqualStrings("0", fields.get("WebKit-Version").?.string);
+    try testing.expectEqualStrings("js-bay", fields.get("User-Agent").?.string);
+}
+
 test "cdp discovery: HTTP protocol describes only implemented domains with resolvable refs" {
     const alloc = testing.allocator;
     const id = helpers.nextInstanceId();

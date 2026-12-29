@@ -9,6 +9,8 @@ pub fn build(b: *std.Build) void {
     const wake_loop = b.dependency("wake_loop", .{
         .target = target,
         .optimize = optimize,
+        // Match the transport dependency options so Zig shares one wake_loop module.
+        .tsan = false,
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     }).module("wake_loop");
 

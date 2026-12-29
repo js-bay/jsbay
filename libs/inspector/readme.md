@@ -21,7 +21,7 @@ defer Core.stop(handle);
 
 Incoming `Event.payload` is borrowed for the handler call. Outgoing text is borrowed for the send callback: consume it or make an owned copy before returning. Report session closure so Inspector can cancel pending work and release session state. Transport callbacks may run on different threads; engine evaluation is posted to the engine's owner thread.
 
-The root engine exposes `startWithTransport` for this path. Its existing port-based `start` composes this package with `inspector_transport`. Engine-specific build options and CDP compatibility live in the root [Inspector guide](../../docs/inspector.md).
+The root engine exposes `startWithTransport` for this path. Its existing port-based `start` composes this package with `cdp_transport`. Engine-specific build options and CDP compatibility live in the root [Inspector guide](../../docs/inspector.md).
 
 ## Tests and protocol files
 
