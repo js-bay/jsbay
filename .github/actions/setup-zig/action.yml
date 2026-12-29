@@ -180,7 +180,6 @@ runs:
           .zig-global-cache
           libs/js_event_loop/.zig-cache
           libs/inspector/.zig-cache
-          libs/bytecode_cache/.zig-cache
           libs/commonjs/.zig-cache
           tools/.zig-cache
           tests/zig-consumer/.zig-cache

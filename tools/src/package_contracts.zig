@@ -293,7 +293,6 @@ test "every package source file is reachable from a build root" {
     const cwd = try root(allocator, io);
 
     for ([_][]const u8{
-        "bytecode_cache",
         "commonjs",
         "inspector",
         "js_event_loop",
