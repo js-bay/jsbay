@@ -132,8 +132,8 @@ pub fn jsStringFromSliceWithAllocator(allocator: std.mem.Allocator, s: []const u
         return jsc.JSStringCreateWithCharacters(&dummy, 0);
     }
     if (isAsciiNoNul(s)) return asciiNoNulJsStringWithAllocator(allocator, s);
-    if (s.len <= 1024) {
-        var stack_buf: [1024]jsc.JSChar = undefined;
+    if (s.len <= 4096) {
+        var stack_buf: [4096]jsc.JSChar = undefined;
         const count = fastUtf8ToUtf16(&stack_buf, s) catch return null;
         return jsc.JSStringCreateWithCharacters(&stack_buf, count);
     }
@@ -141,6 +141,49 @@ pub fn jsStringFromSliceWithAllocator(allocator: std.mem.Allocator, s: []const u
     defer allocator.free(utf16);
     const count = fastUtf8ToUtf16(utf16, s) catch return null;
     return jsc.JSStringCreateWithCharacters(utf16.ptr, count);
+}
+
+pub const JscUtf8StringResult = union(enum) {
+    ok: jsc.JSStringRef,
+    invalid_argument,
+    out_of_memory,
+};
+
+/// Single-pass UTF-8 validation and JSC string construction.
+/// Preserves InvalidArgument precedence over OutOfMemory when allocation fails.
+pub fn jsStringFromUtf8CheckedWithAllocator(allocator: std.mem.Allocator, s: []const u8) JscUtf8StringResult {
+    if (comptime builtin.is_test) {
+        if (fail_next_typed_string_for_testing.load(.acquire)) {
+            if (!simd_utf.validateUtf8(s)) return .invalid_argument;
+            if (fail_next_typed_string_for_testing.swap(false, .acq_rel)) return .out_of_memory;
+        }
+    }
+    if (s.len == 0) {
+        const dummy = [_]jsc.JSChar{0};
+        const ref = jsc.JSStringCreateWithCharacters(&dummy, 0) orelse return .out_of_memory;
+        return .{ .ok = ref };
+    }
+    if (isAsciiNoNul(s)) {
+        const ref = asciiNoNulJsStringWithAllocator(allocator, s) orelse return .out_of_memory;
+        return .{ .ok = ref };
+    }
+    if (s.len <= 4096) {
+        var stack_buf: [4096]jsc.JSChar = undefined;
+        const count = fastUtf8ToUtf16(&stack_buf, s) catch return .invalid_argument;
+        const ref = jsc.JSStringCreateWithCharacters(&stack_buf, count) orelse return .out_of_memory;
+        return .{ .ok = ref };
+    }
+    const utf16 = allocator.alloc(jsc.JSChar, s.len) catch {
+        return if (!simd_utf.validateUtf8(s)) .invalid_argument else .out_of_memory;
+    };
+    defer allocator.free(utf16);
+    const count = fastUtf8ToUtf16(utf16, s) catch return .invalid_argument;
+    const ref = jsc.JSStringCreateWithCharacters(utf16.ptr, count) orelse return .out_of_memory;
+    return .{ .ok = ref };
+}
+
+pub fn jsStringFromUtf8Checked(s: []const u8) JscUtf8StringResult {
+    return jsStringFromUtf8CheckedWithAllocator(jscTempAllocator(), s);
 }
 
 pub fn jsStringFromSlice(s: []const u8) jsc.JSStringRef {
@@ -151,34 +194,65 @@ pub fn jsStringFromUtf16(s: []const u16) jsc.JSStringRef {
     return jsc.JSStringCreateWithCharacters(s.ptr, s.len);
 }
 
+/// Exact UTF-8 byte length of a UTF-16 slice (unpaired surrogates counted as U+FFFD = 3 bytes).
+/// Uses branchless SIMD lane sums: len + count(u >= 0x80) + count(u >= 0x800) - 2 * count(valid surrogate pairs).
 pub fn utf16EncodedUtf8Len(units: []const u16) usize {
-    var total: usize = 0;
+    var extra: usize = 0;
+    var pair_count: usize = 0;
     var i: usize = 0;
     const VEC_U16: usize = 16;
-    const ascii_mask: @Vector(VEC_U16, u16) = @splat(0x80);
+    const c_80: @Vector(VEC_U16, u16) = @splat(0x80);
+    const c_800: @Vector(VEC_U16, u16) = @splat(0x800);
+    const c_mask: @Vector(VEC_U16, u16) = @splat(0xFC00);
+    const c_hi: @Vector(VEC_U16, u16) = @splat(0xD800);
+    const c_lo: @Vector(VEC_U16, u16) = @splat(0xDC00);
+    const ones: @Vector(VEC_U16, u16) = @splat(1);
+    const zeros: @Vector(VEC_U16, u16) = @splat(0);
+
+    // Flush u16 accumulators every 128 chunks (max +2 per lane per iter, well within u16).
     while (i + VEC_U16 <= units.len) {
-        const chunk: @Vector(VEC_U16, u16) = units[i..][0..VEC_U16].*;
-        if (@reduce(.And, chunk < ascii_mask)) {
-            total += VEC_U16;
-            i += VEC_U16;
-            continue;
+        const block_end = @min(units.len, i + 128 * VEC_U16);
+        var acc_extra: @Vector(VEC_U16, u16) = zeros;
+        var acc_pairs: @Vector(VEC_U16, u16) = zeros;
+        while (i + VEC_U16 <= block_end) : (i += VEC_U16) {
+            const v: @Vector(VEC_U16, u16) = units[i..][0..VEC_U16].*;
+            if (@reduce(.Or, v) < 0x80) continue;
+            acc_extra += @select(u16, v >= c_80, ones, zeros);
+            acc_extra += @select(u16, v >= c_800, ones, zeros);
+            const is_hi = (v & c_mask) == c_hi;
+            if (@reduce(.Or, @as(@Vector(VEC_U16, u16), @intFromBool(is_hi))) != 0) {
+                if (i + VEC_U16 < units.len) {
+                    const next_v: @Vector(VEC_U16, u16) = units[i + 1 ..][0..VEC_U16].*;
+                    const is_pair = is_hi & ((next_v & c_mask) == c_lo);
+                    acc_pairs += @select(u16, is_pair, ones, zeros);
+                } else {
+                    // Last full vector: check pairs within lanes 0..14 explicitly.
+                    var k: usize = 0;
+                    while (k + 1 < VEC_U16) : (k += 1) {
+                        if ((units[i + k] & 0xFC00) == 0xD800 and (units[i + k + 1] & 0xFC00) == 0xDC00) {
+                            pair_count += 1;
+                        }
+                    }
+                }
+            }
         }
-        break;
+        extra += @reduce(.Add, acc_extra);
+        pair_count += @reduce(.Add, acc_pairs);
     }
     while (i < units.len) : (i += 1) {
         const u = units[i];
-        if (u < 0x80) {
-            total += 1;
-        } else if (u < 0x800) {
-            total += 2;
-        } else if (u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
-            total += 4;
-            i += 1;
-        } else {
-            total += 3;
+        if (u >= 0x80) {
+            extra += 1;
+            if (u >= 0x800) {
+                extra += 1;
+                if ((u & 0xFC00) == 0xD800 and i + 1 < units.len and (units[i + 1] & 0xFC00) == 0xDC00) {
+                    pair_count += 1;
+                }
+            }
         }
     }
-    return total;
+    // Every valid surrogate pair adds +4 to `extra` (both units >= 0x800), so `extra >= pair_count * 2`.
+    return units.len + (extra - pair_count * 2);
 }
 
 inline fn copyAsciiUtf16ToUtf8(dst: [*]u8, units: []const u16) void {
@@ -412,4 +486,66 @@ test "jsStringFromSlice stack fast-path and embedded null roundtrip" {
     // Invalid UTF-8 should safely return null
     const invalid_utf8 = [_]u8{ 0xFF, 0xFE, 0xFD };
     try std.testing.expect(jsStringFromSlice(&invalid_utf8) == null);
+}
+
+test "utf16EncodedUtf8Len matches scalar oracle across SIMD and surrogate boundaries" {
+    const oracle = struct {
+        fn len(units: []const u16) usize {
+            var total: usize = 0;
+            var i: usize = 0;
+            while (i < units.len) : (i += 1) {
+                const u = units[i];
+                if (u < 0x80) {
+                    total += 1;
+                } else if (u < 0x800) {
+                    total += 2;
+                } else if (u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
+                    total += 4;
+                    i += 1;
+                } else {
+                    total += 3;
+                }
+            }
+            return total;
+        }
+    }.len;
+
+    const a15: [15]u16 = @splat('a');
+    const a16: [16]u16 = @splat('a');
+    const a17: [17]u16 = @splat('a');
+    const b14: [14]u16 = @splat('b');
+    const l14: [14]u16 = @splat(0x07FF);
+    const c15: [15]u16 = @splat(0x4E2D);
+    const cases = [_][]const u16{
+        &.{},
+        &a15,
+        &a16,
+        &a17,
+        &[_]u16{ 'a', 0x00E9, 0x4E2D, 0xD83D, 0xDE80, 0xD800, 'x', 0xDC00 },
+        &(a15 ++ [_]u16{ 0xD83D, 0xDE80 } ++ b14),
+        &(a15 ++ [_]u16{ 0xD83D, 0xDE80 }),
+        &(a15 ++ [_]u16{ 0xD800, 'z', 0xDC00 } ++ l14),
+        &(a16 ++ [_]u16{ 0xD83D, 0xDE80 } ++ c15),
+    };
+    for (cases) |units| {
+        try std.testing.expectEqual(oracle(units), utf16EncodedUtf8Len(units));
+    }
+
+    var big: [2065]u16 = undefined;
+    for (&big, 0..) |*slot, idx| {
+        slot.* = switch (idx % 11) {
+            0 => 'A',
+            1 => 0x00E9,
+            2 => 0x4E2D,
+            3 => 0xD83D,
+            4 => 0xDE80,
+            5 => 0xD800,
+            6 => 0xDC00,
+            else => 'x',
+        };
+    }
+    // Force a valid surrogate pair directly across the 128 * 16 = 2048 accumulator block boundary.
+    big[2047] = 0xD83D;
+    big[2048] = 0xDE80;
+    try std.testing.expectEqual(oracle(&big), utf16EncodedUtf8Len(&big));
 }

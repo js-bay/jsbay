@@ -125,7 +125,7 @@ pub const Value = packed struct(u64) {
         return .{ .raw = Word.fromI32(.int32, i).raw };
     }
 
-    pub fn fromFloat(f: f64) Value {
+    pub inline fn fromFloat(f: f64) Value {
         return .{ .raw = Word.fromF64(f).raw };
     }
 

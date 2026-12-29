@@ -62,55 +62,58 @@ var binding_epoch = std.atomic.Value(u64).init(1);
 const INLINE_HANDLES_CAP: usize = 8;
 const TL_CACHE_SIZE: usize = 64;
 
-threadlocal var tl_jsc_epoch: u64 = 0;
-threadlocal var tl_jsc_keys: [TL_CACHE_SIZE]usize = std.mem.zeroes([TL_CACHE_SIZE]usize);
-threadlocal var tl_jsc_bindings: [TL_CACHE_SIZE]*const Binding = undefined;
+const BindingCache = struct {
+    epoch: u64 = 0,
+    tags: [TL_CACHE_SIZE]usize = std.mem.zeroes([TL_CACHE_SIZE]usize),
+    bindings: [TL_CACHE_SIZE]*const Binding = undefined,
+};
 
-threadlocal var tl_qjs_epoch: u64 = 0;
-threadlocal var tl_qjs_slots: [TL_CACHE_SIZE]usize = std.mem.zeroes([TL_CACHE_SIZE]usize);
-threadlocal var tl_qjs_bindings: [TL_CACHE_SIZE]*const Binding = undefined;
+threadlocal var tl_jsc: BindingCache = .{};
+threadlocal var tl_qjs: BindingCache = .{};
 
 fn lookupJscBinding(key: usize) ?*const Binding {
     const epoch = binding_epoch.load(.acquire);
-    if (tl_jsc_epoch != epoch) {
-        @memset(&tl_jsc_keys, 0);
-        tl_jsc_epoch = epoch;
+    const cache = &tl_jsc;
+    if (cache.epoch != epoch) {
+        @memset(&cache.tags, 0);
+        cache.epoch = epoch;
     }
     const idx = (key >> 4) & (TL_CACHE_SIZE - 1);
-    if (tl_jsc_keys[idx] == key) {
-        const cached = tl_jsc_bindings[idx];
+    if (cache.tags[idx] == key) {
+        const cached = cache.bindings[idx];
         if (cached.alive) return cached;
     }
     mutex.lock();
     defer mutex.unlock();
     const item = jsc_bindings.get(key) orelse return null;
     if (!item.alive) return null;
-    if (binding_epoch.load(.acquire) == tl_jsc_epoch) {
-        tl_jsc_keys[idx] = key;
-        tl_jsc_bindings[idx] = item;
+    if (binding_epoch.load(.acquire) == cache.epoch) {
+        cache.tags[idx] = key;
+        cache.bindings[idx] = item;
     }
     return item;
 }
 
 inline fn lookupQjsBindingPtr(slot: usize) ?*const Binding {
     const epoch = binding_epoch.load(.acquire);
-    if (tl_qjs_epoch != epoch) {
-        @memset(&tl_qjs_slots, 0);
-        tl_qjs_epoch = epoch;
+    const cache = &tl_qjs;
+    if (cache.epoch != epoch) {
+        @memset(&cache.tags, 0);
+        cache.epoch = epoch;
     }
     const tag = slot +% 1;
     const idx = slot & (TL_CACHE_SIZE - 1);
-    if (tag != 0 and tl_qjs_slots[idx] == tag) {
-        const cached = tl_qjs_bindings[idx];
+    if (tag != 0 and cache.tags[idx] == tag) {
+        const cached = cache.bindings[idx];
         if (cached.alive) return cached;
     }
     mutex.lock();
     defer mutex.unlock();
     const item = (if (slot < bindings.items.len) bindings.items[slot] else null) orelse return null;
     if (!item.alive) return null;
-    if (tag != 0 and binding_epoch.load(.acquire) == tl_qjs_epoch) {
-        tl_qjs_slots[idx] = tag;
-        tl_qjs_bindings[idx] = item;
+    if (tag != 0 and binding_epoch.load(.acquire) == cache.epoch) {
+        cache.tags[idx] = tag;
+        cache.bindings[idx] = item;
     }
     return item;
 }
@@ -188,7 +191,9 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
     mutex.unlock();
 
     // QuickJS stores the magic parameter in int16_t; fall back to closure func_data above INT16_MAX.
-    const function = if ((local_callback != null or f64_callback != null) and slot <= std.math.maxInt(i16))
+    const function = if (f64_callback != null and slot <= std.math.maxInt(i16))
+        m.c_api.jsbay_qjs_JS_NewCFunctionMagic(ctx, &localF64MagicTrampoline, name_z.ptr, 0, m.qjs.JS_CFUNC_generic_magic, @intCast(slot))
+    else if (local_callback != null and slot <= std.math.maxInt(i16))
         m.c_api.jsbay_qjs_JS_NewCFunctionMagic(ctx, &localMagicTrampoline, name_z.ptr, 0, m.qjs.JS_CFUNC_generic_magic, @intCast(slot))
     else blk: {
         const data = m.c_api.jsbay_qjs_JS_NewInt32(ctx, @intCast(slot));
@@ -837,11 +842,26 @@ inline fn dispatchQjsLocal(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: 
     };
 }
 
+fn localF64MagicTrampoline(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, magic: c_int) callconv(.c) qjs.JSValue {
+    if (magic < 0) return statusException(ctx, "invalid native binding slot");
+    const binding = lookupQjsBindingPtr(@intCast(magic)) orelse return statusException(ctx, "native binding is gone");
+    if (binding.vm_ctx != ctx) return statusException(ctx, "native binding is gone");
+    return dispatchQjsF64(ctx, argc, argv, binding);
+}
+
 fn localMagicTrampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, magic: c_int) callconv(.c) qjs.JSValue {
     if (magic < 0) return statusException(ctx, "invalid native binding slot");
     const binding = lookupQjsBindingPtr(@intCast(magic)) orelse return statusException(ctx, "native binding is gone");
     if (binding.vm_ctx != ctx) return statusException(ctx, "native binding is gone");
-    return dispatchQjsLocal(ctx, this_value, argc, argv, binding);
+    const m = backend.ActiveEngineModule;
+    const local_cb = binding.local_callback orelse return statusException(ctx, "native binding is gone");
+    const count: usize = if (argc > 0) @intCast(argc) else 0;
+    const arg_slice: []const backend.ActiveEngine.Value = if (count == 0 or argv == null) &[_]backend.ActiveEngine.Value{} else argv[0..count];
+    return switch (local_scope.runLocalCallbackBound(ctx, binding.instance_id, binding.allocator, binding.shard, binding.inst, binding.thread_state, local_cb, binding.user_data, this_value, arg_slice)) {
+        .ok => |val| val,
+        .exception => |exc| m.qjs.JS_Throw(ctx, exc),
+        .error_message => |msg| statusException(ctx, msg),
+    };
 }
 
 fn trampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue, _: c_int, func_data: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {

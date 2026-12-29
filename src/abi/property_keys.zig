@@ -61,11 +61,22 @@ pub const KeyPin = struct {
     inner: Dir.Pin,
     backend_key: BackendKey,
 
-    pub inline fn unpin(self: KeyPin, ctx: ActiveEngine.Context) void {
-        if (Dir.Shard.unpinShouldReclaim(self.inner)) |item| {
-            freeBackendKey(self.inner.shard.allocator, ctx, item.value);
-            self.inner.shard.finishReclaim(self.inner.page_id, self.inner.offset);
+    noinline fn unpinReclaimSlow(pin: Dir.Pin, ctx: ActiveEngine.Context) void {
+        if (Dir.Shard.unpinShouldReclaim(pin)) |item| {
+            freeBackendKey(pin.shard.allocator, ctx, item.value);
+            pin.shard.finishReclaim(pin.page_id, pin.offset);
         }
+    }
+
+    pub inline fn unpin(self: KeyPin, ctx: ActiveEngine.Context) void {
+        const page = self.inner.page;
+        const off = self.inner.offset;
+        std.debug.assert(page.pins[off] > 0);
+        if (page.pins[off] == 1 and page.states[off] == .revoked) {
+            unpinReclaimSlow(self.inner, ctx);
+            return;
+        }
+        page.pins[off] -= 1;
     }
 };
 

@@ -892,8 +892,10 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
         if (![_engine requireSame:arg error:error])
             return nil;
     NSUInteger count = arguments.count;
-    jsbay_local_t *handles = count ? calloc(count, sizeof(jsbay_local_t)) : NULL;
-    if (count && !handles) {
+    jsbay_local_t stackHandles[8];
+    jsbay_local_t *handles =
+        count <= 8 ? stackHandles : (count ? calloc(count, sizeof(jsbay_local_t)) : NULL);
+    if (count > 8 && !handles) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
         return nil;
@@ -920,7 +922,8 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
         result = JSBayTurnRetainValue(_engine, scope, s, val, ex, outError);
         return result != nil;
     });
-    free(handles);
+    if (count > 8)
+        free(handles);
     return result;
 }
 - (nullable JSBayValue *)constructWithArguments:(NSArray<JSBayValue *> *)arguments
@@ -931,8 +934,10 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
         if (![_engine requireSame:arg error:error])
             return nil;
     NSUInteger count = arguments.count;
-    jsbay_local_t *handles = count ? calloc(count, sizeof(jsbay_local_t)) : NULL;
-    if (count && !handles) {
+    jsbay_local_t stackHandles[8];
+    jsbay_local_t *handles =
+        count <= 8 ? stackHandles : (count ? calloc(count, sizeof(jsbay_local_t)) : NULL);
+    if (count > 8 && !handles) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
         return nil;
@@ -953,7 +958,8 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
         result = JSBayTurnRetainValue(_engine, scope, s, val, ex, outError);
         return result != nil;
     });
-    free(handles);
+    if (count > 8)
+        free(handles);
     return result;
 }
 - (BOOL)hasKey:(NSString *)key result:(BOOL *)result error:(NSError **)error {
@@ -1051,7 +1057,11 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
 }
 @end
 
-@interface JSBayPropertyKey ()
+@interface JSBayPropertyKey () {
+  @package
+    jsbay_engine_t _engineID;
+    jsbay_key_t _rawKey;
+}
 @property(nonatomic, weak) JSBayEngine *engine;
 @property(nonatomic) jsbay_key_t rawKey;
 - (instancetype)initWithEngine:(JSBayEngine *)engine rawKey:(jsbay_key_t)rawKey;
@@ -1064,6 +1074,7 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
 - (instancetype)initWithEngine:(JSBayEngine *)engine rawKey:(jsbay_key_t)rawKey {
     if ((self = [super init])) {
         _engine = engine;
+        _engineID = engine.identifier;
         _rawKey = rawKey;
     }
     return self;
@@ -1088,8 +1099,11 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
 }
 @end
 
-@interface JSBayTurnScope ()
-@property(nonatomic, weak) JSBayEngine *engine;
+@interface JSBayTurnScope () {
+  @package
+    __unsafe_unretained JSBayEngine *_engine;
+    jsbay_engine_t _engineID;
+}
 @property(nonatomic) jsbay_scope_t rawScope;
 - (instancetype)initWithEngine:(JSBayEngine *)engine rawScope:(jsbay_scope_t)rawScope;
 - (void)invalidate;
@@ -1099,12 +1113,15 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
 - (instancetype)initWithEngine:(JSBayEngine *)engine rawScope:(jsbay_scope_t)rawScope {
     if ((self = [super init])) {
         _engine = engine;
+        _engineID = engine.identifier;
         _rawScope = rawScope;
     }
     return self;
 }
 - (void)invalidate {
     _rawScope = 0;
+    _engine = nil;
+    _engineID = 0;
 }
 - (BOOL)requireActive:(NSError **)error {
     if (!_rawScope) {
@@ -1297,13 +1314,13 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
 - (uint64_t)getKey:(JSBayPropertyKey *)key onObject:(uint64_t)object error:(NSError **)error {
     if (![self requireActive:error])
         return 0;
-    if (!key || !key.rawKey || key.engine != _engine) {
+    if (!key || !key->_rawKey || key->_engineID != _engineID) {
         if (error)
             *error = JSBayStatusError(JSBAY_STALE_VALUE);
         return 0;
     }
     jsbay_local_t out = 0, ex = 0;
-    jsbay_status_t s = jsbay_local_get_key(_rawScope, object, key.rawKey, &out, &ex);
+    jsbay_status_t s = jsbay_local_get_key(_rawScope, object, key->_rawKey, &out, &ex);
     return JSBayTurnCheck(_engine, _rawScope, s, ex, error) ? out : 0;
 }
 - (uint64_t)getIndex:(uint32_t)index onObject:(uint64_t)object error:(NSError **)error {
@@ -1334,13 +1351,13 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
            error:(NSError **)error {
     if (![self requireActive:error])
         return NO;
-    if (!key || !key.rawKey || key.engine != _engine) {
+    if (!key || !key->_rawKey || key->_engineID != _engineID) {
         if (error)
             *error = JSBayStatusError(JSBAY_STALE_VALUE);
         return NO;
     }
     jsbay_local_t ex = 0;
-    jsbay_status_t s = jsbay_local_set_key(_rawScope, object, key.rawKey, value, &ex);
+    jsbay_status_t s = jsbay_local_set_key(_rawScope, object, key->_rawKey, value, &ex);
     return JSBayTurnCheck(_engine, _rawScope, s, ex, error);
 }
 - (BOOL)setValue:(uint64_t)value
@@ -1378,14 +1395,14 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
          error:(NSError **)error {
     if (!result || ![self requireActive:error])
         return NO;
-    if (!key || !key.rawKey || key.engine != _engine) {
+    if (!key || !key->_rawKey || key->_engineID != _engineID) {
         if (error)
             *error = JSBayStatusError(JSBAY_STALE_VALUE);
         return NO;
     }
     bool out = false;
     jsbay_local_t ex = 0;
-    jsbay_status_t s = jsbay_local_has_key(_rawScope, object, key.rawKey, &out, &ex);
+    jsbay_status_t s = jsbay_local_has_key(_rawScope, object, key->_rawKey, &out, &ex);
     if (!JSBayTurnCheck(_engine, _rawScope, s, ex, error))
         return NO;
     *result = out ? YES : NO;
@@ -1416,14 +1433,14 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
             error:(NSError **)error {
     if (!result || ![self requireActive:error])
         return NO;
-    if (!key || !key.rawKey || key.engine != _engine) {
+    if (!key || !key->_rawKey || key->_engineID != _engineID) {
         if (error)
             *error = JSBayStatusError(JSBAY_STALE_VALUE);
         return NO;
     }
     bool out = false;
     jsbay_local_t ex = 0;
-    jsbay_status_t s = jsbay_local_delete_key(_rawScope, object, key.rawKey, &out, &ex);
+    jsbay_status_t s = jsbay_local_delete_key(_rawScope, object, key->_rawKey, &out, &ex);
     if (!JSBayTurnCheck(_engine, _rawScope, s, ex, error))
         return NO;
     *result = out ? YES : NO;
@@ -1514,12 +1531,12 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
     uint64_t keyHandles[16];
     for (size_t i = 0; i < count; ++i) {
         JSBayPropertyKey *k = keys[i];
-        if (!k || !k.rawKey || k.engine != _engine) {
+        if (!k || !k->_rawKey || k->_engineID != _engineID) {
             if (error)
                 *error = JSBayStatusError(JSBAY_STALE_VALUE);
             return NO;
         }
-        keyHandles[i] = k.rawKey;
+        keyHandles[i] = k->_rawKey;
     }
     jsbay_local_t ex = 0;
     uint32_t flags = sloppyThis ? JSBAY_CALL_FLAG_SLOPPY_THIS : 0u;
@@ -1565,12 +1582,12 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
     uint64_t keyHandles[16];
     for (size_t i = 0; i < count; ++i) {
         JSBayPropertyKey *k = keys[i];
-        if (!k || !k.rawKey || k.engine != _engine) {
+        if (!k || !k->_rawKey || k->_engineID != _engineID) {
             if (error)
                 *error = JSBayStatusError(JSBAY_STALE_VALUE);
             return NO;
         }
-        keyHandles[i] = k.rawKey;
+        keyHandles[i] = k->_rawKey;
     }
     double localOut = 0.0;
     jsbay_local_t ex = 0;

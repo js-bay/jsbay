@@ -45,10 +45,14 @@ pub const LocalCallback = *const fn (u64, ?*anyopaque, u64, usize, ?[*]const u64
 var next_token_block = std.atomic.Value(u64).init(1);
 var next_scope_block = std.atomic.Value(u64).init(0x1000);
 
-threadlocal var tl_token_cur: u64 = 0;
-threadlocal var tl_token_end: u64 = 0;
-threadlocal var tl_scope_cur: u64 = 0;
-threadlocal var tl_scope_end: u64 = 0;
+const CounterState = struct {
+    token_cur: u64 = 0,
+    token_end: u64 = 0,
+    scope_cur: u64 = 0,
+    scope_end: u64 = 0,
+};
+
+threadlocal var tl: CounterState = .{};
 
 pub fn allocLocalTokenFromCounter(counter: *std.atomic.Value(u64), cur_ref: *u64, end_ref: *u64) ?LocalToken {
     if (cur_ref.* >= end_ref.*) {
@@ -71,17 +75,22 @@ pub fn allocLocalTokenFromCounter(counter: *std.atomic.Value(u64), cur_ref: *u64
 }
 
 pub fn allocLocalToken() ?LocalToken {
-    return allocLocalTokenFromCounter(&next_token_block, &tl_token_cur, &tl_token_end);
+    const c = &tl;
+    return allocLocalTokenFromCounter(&next_token_block, &c.token_cur, &c.token_end);
 }
 
-pub fn allocScopeId() u64 {
-    if (tl_scope_cur >= tl_scope_end) {
-        const start = next_scope_block.fetchAdd(TOKEN_BLOCK_SIZE, .monotonic);
-        tl_scope_cur = start;
-        tl_scope_end = start + TOKEN_BLOCK_SIZE;
-    }
-    const id = tl_scope_cur;
-    tl_scope_cur += 1;
+noinline fn refillScopeBlock(c: *CounterState) u64 {
+    const start = next_scope_block.fetchAdd(TOKEN_BLOCK_SIZE, .monotonic);
+    c.scope_cur = start + 1;
+    c.scope_end = start + TOKEN_BLOCK_SIZE;
+    return start;
+}
+
+pub inline fn allocScopeId() u64 {
+    const c = &tl;
+    if (c.scope_cur >= c.scope_end) return refillScopeBlock(c);
+    const id = c.scope_cur;
+    c.scope_cur = id + 1;
     return id;
 }
 
@@ -112,3 +121,4 @@ pub const FLAG_OWNED: u8 = 1 << 0;
 pub const FLAG_IS_OBJ: u8 = 1 << 1;
 pub const FLAG_IS_STR: u8 = 1 << 2;
 pub const FLAG_JSC_STRING_REF: u8 = 1 << 3;
+pub const FLAG_IS_ARRAY_BUFFER: u8 = 1 << 4;

@@ -49,7 +49,6 @@ pub export fn jsbay_value_retain(value: u64, out_value: *u64) c_int {
         out_value.* = value;
         return API_OK;
     }
-    _ = api_value.ensureInitialized(c_api.abi_allocator);
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
     const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;
     if (!value_operation.hasAdmissionTestHooks()) {
@@ -84,7 +83,6 @@ pub export fn jsbay_value_release(value: u64) c_int {
     const val = value_mod.HyperValue{ .raw = value };
     if (val.isEmpty()) return API_STALE_VALUE;
     if (val.isPrimitive()) return API_OK;
-    _ = api_value.ensureInitialized(c_api.abi_allocator);
     if (!val.isHandle()) return API_STALE_VALUE;
     const h = api_value.decodeHandleRef(value) orelse return API_STALE_VALUE;
     const route = api_value.fastRouteForRef(h.ref) orelse return API_STALE_VALUE;

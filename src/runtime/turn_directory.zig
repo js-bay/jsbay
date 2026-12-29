@@ -31,18 +31,27 @@ const EPOCH_MASK: u64 = ~((@as(u64, 1) << EPOCH_SHIFT) - 1);
 
 const FAST_ELIGIBLE_MASK: u64 = BIT_FAST_READY | BIT_CLOSING | BIT_EXCLUSIVE;
 
+const SlotFlags = packed struct(u32) {
+    exclusive_depth: u24 = 0,
+    restore_fast_on_leave: bool = false,
+    _pad: u7 = 0,
+};
+
 const Slot = struct {
-    gate: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    instance_id: i32 = 0,
+    gate: std.atomic.Value(u64) align(64) = std.atomic.Value(u64).init(0),
     inst: ?*instance_map.EngineInstance = null,
     state: ?*engine_thread.InstanceThreadState = null,
     ctx: ActiveEngine.Context = undefined,
     qjs_exec_state: ?*anyopaque = null,
     generation: u64 = 0,
     owner_tid: u64 = 0,
-    exclusive_depth: u32 = 0,
-    restore_fast_on_leave: bool = false,
+    instance_id: i32 = 0,
+    flags: SlotFlags = .{},
 };
+
+comptime {
+    if (@sizeOf(Slot) != 64) @compileError("turn_directory.Slot must fit in one 64-byte cache line");
+}
 
 pub const FastTurnLease = struct {
     slot: *Slot,
@@ -242,7 +251,7 @@ fn ensureRouteLocked(id: i32, generation: u64) ?u16 {
         const slot = &slots[existing];
         if (slot.generation == generation) return existing;
         const g = slot.gate.load(.acquire);
-        const idle_stale = (g & (REFS_MASK | BIT_FAST_READY | BIT_EXCLUSIVE)) == 0 and slot.exclusive_depth == 0;
+        const idle_stale = (g & (REFS_MASK | BIT_FAST_READY | BIT_EXCLUSIVE)) == 0 and slot.flags.exclusive_depth == 0;
         if (slot.generation == 0 or idle_stale) {
             const next_epoch = (g +% EPOCH_UNIT) & EPOCH_MASK;
             slot.instance_id = id;
@@ -251,7 +260,7 @@ fn ensureRouteLocked(id: i32, generation: u64) ?u16 {
             slot.ctx = undefined;
             slot.qjs_exec_state = null;
             slot.owner_tid = 0;
-            slot.restore_fast_on_leave = false;
+            slot.flags.restore_fast_on_leave = false;
             slot.generation = generation;
             slot.gate.store(next_epoch, .release);
             return existing;
@@ -269,8 +278,7 @@ fn ensureRouteLocked(id: i32, generation: u64) ?u16 {
     slot.qjs_exec_state = null;
     slot.generation = generation;
     slot.owner_tid = 0;
-    slot.exclusive_depth = 0;
-    slot.restore_fast_on_leave = false;
+    slot.flags = .{};
     slot.gate.store(next_epoch, .release);
     hashInsertLocked(id, route_id);
     return route_id;
@@ -297,7 +305,7 @@ pub fn discardUnusedRoute(id: i32, generation: u64) void {
     defer pub_mu.unlock();
     const route_id = lookupRouteLocked(id) orelse return;
     const slot = &slots[route_id];
-    if (slot.generation != generation or slot.inst != null or slot.exclusive_depth != 0) return;
+    if (slot.generation != generation or slot.inst != null or slot.flags.exclusive_depth != 0) return;
     if ((slot.gate.load(.acquire) & (REFS_MASK | BIT_FAST_READY | BIT_EXCLUSIVE)) != 0) return;
     clearRouteLocked(id, route_id);
 }
@@ -381,7 +389,7 @@ pub fn noteFastReady(
         slot.ctx = ctx;
         slot.qjs_exec_state = qjs_exec_state;
         slot.owner_tid = owner_tid;
-        slot.restore_fast_on_leave = true;
+        slot.flags.restore_fast_on_leave = true;
         return;
     }
 
@@ -392,7 +400,7 @@ pub fn noteFastReady(
     slot.qjs_exec_state = qjs_exec_state;
     slot.generation = generation;
     slot.owner_tid = owner_tid;
-    slot.restore_fast_on_leave = false;
+    slot.flags.restore_fast_on_leave = false;
 
     const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
     slot.gate.store(next_epoch | BIT_FAST_READY, .release);
@@ -457,7 +465,7 @@ pub fn setClosing(id: i32, generation: u64) void {
     const route_id = lookupRouteLocked(id) orelse return;
     const slot = &slots[route_id];
     if (slot.generation != generation) return;
-    slot.restore_fast_on_leave = false;
+    slot.flags.restore_fast_on_leave = false;
     var g = slot.gate.load(.acquire);
     while (true) {
         const next = (g & ~BIT_FAST_READY) | BIT_CLOSING;
@@ -476,7 +484,7 @@ pub fn waitAndClearOnDestroy(id: i32, generation: u64) void {
     const route_id = lookupRouteLocked(id) orelse return;
     const slot = &slots[route_id];
     if (slot.generation != generation) return;
-    slot.restore_fast_on_leave = false;
+    slot.flags.restore_fast_on_leave = false;
 
     var g = slot.gate.load(.acquire);
     while (true) {
@@ -503,8 +511,7 @@ fn clearRouteLocked(id: i32, route_id: u16) void {
     slot.qjs_exec_state = null;
     slot.generation = 0;
     slot.owner_tid = 0;
-    slot.exclusive_depth = 0;
-    slot.restore_fast_on_leave = false;
+    slot.flags = .{};
     const cur = slot.gate.load(.acquire);
     const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
     slot.gate.store(next_epoch, .release);
@@ -528,8 +535,7 @@ pub fn enterExclusiveWait(id: i32, generation: u64, same_thread_allowed_tid: ?u6
         slot.ctx = undefined;
         slot.qjs_exec_state = null;
         slot.owner_tid = 0;
-        slot.restore_fast_on_leave = false;
-        slot.exclusive_depth = 1;
+        slot.flags = .{ .exclusive_depth = 1, .restore_fast_on_leave = false };
         slot.generation = generation;
         slot.gate.store(next_epoch | BIT_EXCLUSIVE, .release);
         return true;
@@ -539,10 +545,11 @@ pub fn enterExclusiveWait(id: i32, generation: u64, same_thread_allowed_tid: ?u6
     }
 
     var g = slot.gate.load(.acquire);
-    if (slot.exclusive_depth == 0) {
-        slot.restore_fast_on_leave = (g & BIT_FAST_READY) != 0;
+    if (slot.flags.exclusive_depth == std.math.maxInt(u24)) return false;
+    if (slot.flags.exclusive_depth == 0) {
+        slot.flags.restore_fast_on_leave = (g & BIT_FAST_READY) != 0;
     }
-    slot.exclusive_depth += 1;
+    slot.flags.exclusive_depth += 1;
     while (true) {
         const next = (g & ~BIT_FAST_READY) | BIT_EXCLUSIVE;
         if (slot.gate.cmpxchgWeak(g, next, .acq_rel, .monotonic)) |cur| {
@@ -562,11 +569,11 @@ pub fn leaveExclusive(id: i32, generation: u64) void {
     const route_id = lookupRouteLocked(id) orelse return;
     const slot = &slots[route_id];
     if (slot.generation != generation) return;
-    if (slot.exclusive_depth > 0) slot.exclusive_depth -= 1;
-    if (slot.exclusive_depth != 0) return;
+    if (slot.flags.exclusive_depth > 0) slot.flags.exclusive_depth -= 1;
+    if (slot.flags.exclusive_depth != 0) return;
 
-    const want_restore = slot.restore_fast_on_leave;
-    slot.restore_fast_on_leave = false;
+    const want_restore = slot.flags.restore_fast_on_leave;
+    slot.flags.restore_fast_on_leave = false;
     var g = slot.gate.load(.acquire);
     const can_restore = want_restore and
         (g & BIT_CLOSING) == 0 and
@@ -593,7 +600,7 @@ pub fn inspectStateForTesting(id: i32) struct { gate: u64, generation: u64, excl
     return .{
         .gate = slot.gate.load(.acquire),
         .generation = slot.generation,
-        .exclusive_depth = slot.exclusive_depth,
-        .restore_fast_on_leave = slot.restore_fast_on_leave,
+        .exclusive_depth = slot.flags.exclusive_depth,
+        .restore_fast_on_leave = slot.flags.restore_fast_on_leave,
     };
 }

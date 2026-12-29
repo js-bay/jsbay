@@ -646,7 +646,16 @@ static napi_value throwStatus(napi_env env, jsbay_status_t status) {
     return throwStatusWithMessage(env, status, message.c_str());
 }
 static bool string(napi_env env, napi_value input, std::string *out) {
-    size_t size = 0, copied = 0;
+    char stack[512];
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, input, stack, sizeof(stack), &copied) != napi_ok)
+        return false;
+    // Guard against up to 4-byte UTF-8 truncation at buffer boundary before trusting stack length.
+    if (copied + 4 < sizeof(stack)) {
+        out->assign(stack, copied);
+        return true;
+    }
+    size_t size = 0;
     if (napi_get_value_string_utf8(env, input, nullptr, 0, &size) != napi_ok)
         return false;
     out->resize(size);
@@ -654,7 +663,17 @@ static bool string(napi_env env, napi_value input, std::string *out) {
 }
 static bool boundedString(napi_env env, napi_value input, ConversionBudget *budget,
                           std::string *out) {
-    size_t size = 0, copied = 0;
+    char stack[512];
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, input, stack, sizeof(stack), &copied) != napi_ok)
+        return false;
+    if (copied + 4 < sizeof(stack)) {
+        if (!budget->addBytes(copied))
+            return false;
+        out->assign(stack, copied);
+        return true;
+    }
+    size_t size = 0;
     if (napi_get_value_string_utf8(env, input, nullptr, 0, &size) != napi_ok ||
         !budget->addBytes(size))
         return false;

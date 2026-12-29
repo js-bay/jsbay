@@ -55,7 +55,21 @@ pub fn create(
 
         pub inline fn freeValue(ctx: Context, val: Value) void {
             if (!hasRefCount(val)) return;
-            if (tryFreeNonFinal(val)) return;
+            if (refCountPtr(val)) |rc_ptr| {
+                if (rc_ptr.* > 1) {
+                    rc_ptr.* -= 1;
+                    return;
+                }
+                if (comptime @hasDecl(qjs, "__JS_FreeValue")) {
+                    rc_ptr.* -= 1;
+                    qjs.__JS_FreeValue(ctx, val);
+                    return;
+                }
+                if (comptime @hasDecl(qjs, "JS_FreeValue")) {
+                    qjs.JS_FreeValue(ctx, val);
+                    return;
+                }
+            }
             c.jsbay_qjs_JS_FreeValue(ctx, val);
         }
 

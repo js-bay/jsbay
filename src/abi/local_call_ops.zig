@@ -934,7 +934,6 @@ pub inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
     out_len.* = 0;
     out_exception.* = 0;
     if (local_val == hyper_value.VAL_UNDEFINED.raw) return error.InvalidArgument;
-
     const val_op = switch (resolveLocalOperandImpl(frame, local_val, false, false)) {
         .ok => |v| v,
         .stale => return error.StaleValue,
@@ -1002,11 +1001,11 @@ pub fn localNewArrayBuffer(scope: u64, data: ?[*]const u8, len: usize, out_value
     try checkScopeOperational(frame);
     if (comptime backend.active_traits.uses_jsc_c_api) {
         const val = @import("../backend/jsc/value.zig").newArrayBufferUnprotectedVal(frame.ctx, bytes) orelse return error.OutOfMemory;
-        out_value.* = frame.pushBackendWithFlags(val, FLAG_IS_OBJ) orelse return error.OutOfMemory;
+        out_value.* = frame.pushBackendWithFlags(val, FLAG_IS_OBJ | ls.FLAG_IS_ARRAY_BUFFER) orelse return error.OutOfMemory;
         return;
     }
     switch (api_backend.newArrayBuffer(frame.ctx, bytes)) {
-        .ok => |v| out_value.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ) orelse return error.OutOfMemory,
+        .ok => |v| out_value.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_OBJ | ls.FLAG_IS_ARRAY_BUFFER) orelse return error.OutOfMemory,
         .exception => |e| {
             ActiveEngine.freeValue(frame.ctx, e);
             return error.OutOfMemory;
@@ -1050,7 +1049,7 @@ pub fn localNewArrayBufferNoCopy(
     const byte_ptr: [*]u8 = @ptrCast(bytes.?);
     const fin: ?value_buffers.BufferFinalizer = if (deallocator) |d| @ptrCast(d) else null;
     if (value_buffers.newArrayBufferFromBytesInContext(frame.ctx, byte_ptr, len, fin, user_data)) |val| {
-        out_value.* = frame.commitReservedSlot(reserved, val, FLAG_OWNED | FLAG_IS_OBJ);
+        out_value.* = frame.commitReservedSlot(reserved, val, FLAG_OWNED | FLAG_IS_OBJ | ls.FLAG_IS_ARRAY_BUFFER);
         return;
     }
     frame.cancelReservedSlot(reserved);
@@ -1068,6 +1067,30 @@ pub fn localCopyBufferInto(scope: u64, local_val: u64, dst: ?[*]u8, capacity: us
 pub inline fn localCopyBufferIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
     out_len.* = 0;
     out_exception.* = 0;
+    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (ls.decodeLocalSlot(local_val)) |decoded| {
+            const hint: usize = decoded.hint;
+            if (hint < ls.INLINE_SLOTS_CAP and hint < frame.cursor and frame.inline_tokens[hint] == decoded.token) {
+                const flags = frame.inline_flags[hint];
+                if ((flags & FLAG_IS_OBJ) != 0) {
+                    const known_ab = (flags & ls.FLAG_IS_ARRAY_BUFFER) != 0;
+                    switch (api_backend.copyBufferIntoWithHints(frame.ctx, frame.inline_vals[hint], true, known_ab, dst, capacity, out_len)) {
+                        .ok => return,
+                        .buffer_too_small, .invalid_argument => return error.InvalidArgument,
+                        .out_of_memory => return error.OutOfMemory,
+                        .exception => |e| {
+                            if (frame.inst.isTeardownPendingAtomic()) {
+                                ActiveEngine.freeValue(frame.ctx, e);
+                                return error.InstanceNotFound;
+                            }
+                            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+                            return error.Exception;
+                        },
+                    }
+                }
+            }
+        }
+    }
     const val_op = switch (resolveLocalOperandImpl(frame, local_val, false, false)) {
         .ok => |v| v,
         .stale => return error.StaleValue,
@@ -1095,6 +1118,64 @@ pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBor
     const cb = callback orelse return error.InvalidArgument;
     const frame = findActiveScope(scope) orelse return error.StaleValue;
     try checkScopeOperational(frame);
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        if (ls.decodeLocalSlot(local_val)) |decoded| {
+            const hint: usize = decoded.hint;
+            if (hint < ls.INLINE_SLOTS_CAP and hint < frame.cursor and frame.inline_tokens[hint] == decoded.token) {
+                const m = backend.ActiveEngineModule;
+                var ptr: ?[*]u8 = null;
+                var size: usize = 0;
+                if (m.c_api.jsbay_qjs_buffer_window(frame.inline_vals[hint], &ptr, &size) != m.c_api.QJS_BUF_LIVE) {
+                    return error.InvalidArgument;
+                }
+                const out_ptr: [*]const u8 = if (size == 0) @ptrFromInt(@alignOf(u8)) else (ptr orelse return error.InvalidArgument);
+                var borrow_guard = engine_thread.BufferBorrowGuard{ .instance_id = frame.instance_id };
+                borrow_guard.enter();
+                defer borrow_guard.exit();
+                const rc = cb(out_ptr, size, user_data);
+                if (rc == 1) return error.InvalidArgument;
+                return rc;
+            }
+        }
+    }
+    if (comptime backend.isJscApiBackend(backend.active_backend)) {
+        if (ls.decodeLocalSlot(local_val)) |decoded| {
+            const hint: usize = decoded.hint;
+            if (hint < ls.INLINE_SLOTS_CAP and hint < frame.cursor and frame.inline_tokens[hint] == decoded.token) {
+                const m = @import("../backend/jsc.zig");
+                const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
+                const val = frame.inline_vals[hint];
+                var flags = frame.inline_flags[hint];
+                var known_ab = (flags & ls.FLAG_IS_ARRAY_BUFFER) != 0;
+                if (!known_ab and (flags & FLAG_IS_OBJ) != 0) {
+                    var type_exc: m.jsc.JSValueRef = null;
+                    const kind = m.jsc.JSValueGetTypedArrayType(ctx_ref, val, &type_exc);
+                    if (type_exc == null and kind == m.jsc.kJSTypedArrayTypeArrayBuffer) {
+                        flags |= ls.FLAG_IS_ARRAY_BUFFER;
+                        frame.inline_flags[hint] = flags;
+                        known_ab = true;
+                    }
+                }
+                if (known_ab) {
+                    const buffer: m.jsc.JSObjectRef = @constCast(val);
+                    var exception: m.jsc.JSValueRef = null;
+                    const ab_len = m.jsc.JSObjectGetArrayBufferByteLength(ctx_ref, buffer, &exception);
+                    if (exception == null and ab_len > 0) {
+                        const ptr = m.jsc.JSObjectGetArrayBufferBytesPtr(ctx_ref, buffer, &exception);
+                        if (exception == null) {
+                            const raw = ptr orelse return error.OutOfMemory;
+                            var borrow_guard = engine_thread.BufferBorrowGuard{ .instance_id = frame.instance_id };
+                            borrow_guard.enter();
+                            defer borrow_guard.exit();
+                            const rc = cb(@as([*]const u8, @ptrCast(raw)), ab_len, user_data);
+                            if (rc == 1) return error.InvalidArgument;
+                            return rc;
+                        }
+                    }
+                }
+            }
+        }
+    }
     const val_op = switch (resolveLocalOperandImpl(frame, local_val, false, false)) {
         .ok => |v| v,
         .stale => return error.StaleValue,

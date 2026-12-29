@@ -1014,6 +1014,47 @@ test "typed constructors clear outputs and leave the engine usable after allocat
 
             v = 99;
             api_backend.failNextConstructorForTesting();
+            const bad_utf8 = [_]u8{ 'b', 'a', 'd', '-', 'u', 't', 'f', 0xFF };
+            testing.expectEqual(@as(c_int, 2), c_api.jsbay_local_new_string(scope, .{ .data = &bad_utf8, .len = bad_utf8.len }, &v)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(u64, 0), v) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            // The invalid UTF-8 call above must not consume the armed constructor fault.
+            v = 99;
+            testing.expectEqual(@as(c_int, 6), c_api.jsbay_local_new_string(scope, .{ .data = "long-constructor", .len = 16 }, &v)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqual(@as(u64, 0), v) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            // Verify Latin-1 prefix followed by BMP/astral wide characters roundtrips cleanly.
+            const mixed = "abc\xC3\xA9\xE2\x82\xAC\xF0\x9F\x9A\x80xyz";
+            v = 0;
+            testing.expectEqual(@as(c_int, 0), c_api.jsbay_local_new_string(scope, .{ .data = mixed.ptr, .len = mixed.len }, &v)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            var out_buf: [64]u8 = undefined;
+            var out_len: usize = 0;
+            var str_exc: u64 = 0;
+            testing.expectEqual(@as(c_int, 0), c_api.jsbay_local_to_utf8_into(scope, v, &out_buf, out_buf.len, &out_len, &str_exc)) catch |e| {
+                self.err = e;
+                return 0;
+            };
+            testing.expectEqualStrings(mixed, out_buf[0..out_len]) catch |e| {
+                self.err = e;
+                return 0;
+            };
+
+            v = 99;
+            api_backend.failNextConstructorForTesting();
             testing.expectEqual(@as(c_int, 6), c_api.jsbay_local_new_object(scope, &v)) catch |e| {
                 self.err = e;
                 return 0;

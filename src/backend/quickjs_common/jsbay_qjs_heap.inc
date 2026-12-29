@@ -198,43 +198,490 @@ JSValue jsbay_qjs_new_ascii_string(JSContext *ctx, const char *ptr, size_t len)
     return js_new_string8_len(ctx, ptr, (int)len);
 }
 
-/* Copy a contiguous 7-bit ASCII JSString directly without allocating a temporary JSString or JS_ToCStringLen buffer. Returns 0 on copy, 2 when buffer is too small (with *out_len set), or -1 to delegate non-ASCII, wide, or non-string values. */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+static inline size_t jsbay_qjs_ascii_prefix_len(const uint8_t *src, size_t len)
+{
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    while (i + 16 <= len) {
+        if (vmaxvq_u8(vld1q_u8(src + i)) >= 0x80U)
+            break;
+        i += 16;
+    }
+#else
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, src + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0)
+            break;
+        i += 8;
+    }
+#endif
+    while (i < len && src[i] < 0x80U)
+        i++;
+    return i;
+}
+
+static inline void jsbay_qjs_widen_u8_to_u16(uint16_t *dst, const uint8_t *src, size_t len)
+{
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    while (i + 16 <= len) {
+        uint8x16_t v = vld1q_u8(src + i);
+        vst1q_u16(dst + i, vmovl_u8(vget_low_u8(v)));
+        vst1q_u16(dst + i + 8, vmovl_high_u8(v));
+        i += 16;
+    }
+#endif
+    while (i < len) {
+        dst[i] = src[i];
+        i++;
+    }
+}
+
+static inline JSString *jsbay_qjs_shrink_string(JSRuntime *rt, JSString *str, size_t len, int is_wide)
+{
+    JSString *shrunk;
+#if defined(DUMP_LEAKS) || defined(ENABLE_DUMPS)
+    list_del(&str->link);
+#endif
+    shrunk = js_realloc_rt(rt, str, sizeof(JSString) + (len << is_wide) + 1 - is_wide);
+    if (!shrunk)
+        shrunk = str;
+#if defined(DUMP_LEAKS) || defined(ENABLE_DUMPS)
+    list_add_tail(&shrunk->link, &rt->string_list);
+#endif
+    return shrunk;
+}
+
+/* Strictly validate UTF-8 and decode into dst[0..len] UTF-16 code units (caller guarantees dst holds at least len units). Returns 0 on success with *out_len set, or -1 on invalid UTF-8. */
+static int jsbay_qjs_decode_utf8_to_u16(const uint8_t *src, size_t len, size_t ascii_prefix, uint16_t *dst, size_t *out_len)
+{
+    size_t i = ascii_prefix;
+    size_t w = ascii_prefix;
+    if (ascii_prefix > 0)
+        jsbay_qjs_widen_u8_to_u16(dst, src, ascii_prefix);
+    while (i < len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80U) {
+            dst[w++] = b0;
+            i++;
+            continue;
+        }
+        if (b0 < 0xE0U) {
+            if (b0 < 0xC2U || i + 2 > len)
+                return -1;
+            uint8_t b1 = src[i + 1];
+            if ((b1 & 0xC0U) != 0x80U)
+                return -1;
+            dst[w++] = (uint16_t)(((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(b1 & 0x3FU));
+            i += 2;
+        } else if (b0 < 0xF0U) {
+            if (i + 3 > len)
+                return -1;
+            uint8_t b1 = src[i + 1];
+            uint8_t b2 = src[i + 2];
+            if (((b1 & 0xC0U) != 0x80U) || ((b2 & 0xC0U) != 0x80U))
+                return -1;
+            if ((b0 == 0xE0U && b1 < 0xA0U) || (b0 == 0xEDU && b1 >= 0xA0U))
+                return -1;
+            dst[w++] = (uint16_t)(((uint32_t)(b0 & 0x0FU) << 12) |
+                                  ((uint32_t)(b1 & 0x3FU) << 6) |
+                                  (uint32_t)(b2 & 0x3FU));
+            i += 3;
+        } else if (b0 <= 0xF4U) {
+            if (i + 4 > len)
+                return -1;
+            uint8_t b1 = src[i + 1];
+            uint8_t b2 = src[i + 2];
+            uint8_t b3 = src[i + 3];
+            if (((b1 & 0xC0U) != 0x80U) || ((b2 & 0xC0U) != 0x80U) || ((b3 & 0xC0U) != 0x80U))
+                return -1;
+            if ((b0 == 0xF0U && b1 < 0x90U) || (b0 == 0xF4U && b1 >= 0x90U))
+                return -1;
+            uint32_t cp = (((uint32_t)(b0 & 0x07U) << 18) |
+                           ((uint32_t)(b1 & 0x3FU) << 12) |
+                           ((uint32_t)(b2 & 0x3FU) << 6) |
+                           (uint32_t)(b3 & 0x3FU)) - 0x10000U;
+            dst[w++] = (uint16_t)(0xD800U | (cp >> 10));
+            dst[w++] = (uint16_t)(0xDC00U | (cp & 0x3FFU));
+            i += 4;
+        } else {
+            return -1;
+        }
+    }
+    *out_len = w;
+    return 0;
+}
+
+/* Strictly validate and decode ASCII+Latin-1 UTF-8 into 8-bit dst. Returns 0 when done, 1 when a code point >= 0x100 is encountered (with *out_len and *out_i set), or -1 on invalid UTF-8. */
+static int jsbay_qjs_decode_utf8_to_u8(const uint8_t *src, size_t len, size_t ascii_prefix, uint8_t *dst, size_t *out_len, size_t *out_i)
+{
+    size_t i = ascii_prefix;
+    size_t w = ascii_prefix;
+    if (ascii_prefix > 0)
+        memcpy(dst, src, ascii_prefix);
+    while (i < len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80U) {
+            dst[w++] = b0;
+            i++;
+            continue;
+        }
+        if (b0 == 0xC2U || b0 == 0xC3U) {
+            if (i + 2 > len)
+                return -1;
+            uint8_t b1 = src[i + 1];
+            if ((b1 & 0xC0U) != 0x80U)
+                return -1;
+            dst[w++] = (uint8_t)(((b0 & 0x1FU) << 6) | (b1 & 0x3FU));
+            i += 2;
+        } else if (b0 >= 0xC4U && b0 <= 0xF4U) {
+            *out_len = w;
+            *out_i = i;
+            return 1;
+        } else {
+            return -1;
+        }
+    }
+    *out_len = w;
+    *out_i = i;
+    return 0;
+}
+
+/* Strictly validate UTF-8 and construct a JSString in a single pass without redundant validation or widening reallocations. Sets *out_invalid=1 (returning JS_UNDEFINED, no pending exception) on invalid UTF-8, or returns JS_EXCEPTION on OOM/length overflow (caller validates UTF-8 on OOM to preserve InvalidArgument precedence). */
+JSValue jsbay_qjs_new_utf8_string(JSContext *ctx, const char *ptr, size_t len, int *out_invalid)
+{
+    const uint8_t *src = (const uint8_t *)ptr;
+    size_t ascii_prefix, w = 0, resume_i = 0;
+    uint8_t first;
+    *out_invalid = 0;
+    if (len > JS_STRING_LEN_MAX)
+        return JS_EXCEPTION;
+    ascii_prefix = (len == 0) ? 0 : jsbay_qjs_ascii_prefix_len(src, len);
+    if (len == 0 || ascii_prefix == len) {
+        JSString *s8 = js_alloc_string_rt(ctx->rt, (int)len, 0);
+        uint8_t *d8;
+        if (!s8)
+            return JS_EXCEPTION;
+#ifdef JS_EXTERN
+        d8 = str8(s8);
+#else
+        d8 = s8->u.str8;
+#endif
+        if (len > 0)
+            memcpy(d8, ptr, len);
+        d8[len] = '\0';
+        return JS_MKPTR(JS_TAG_STRING, s8);
+    }
+    first = src[ascii_prefix];
+    if (first < 0xC2U || first > 0xF4U) {
+        *out_invalid = 1;
+        return JS_UNDEFINED;
+    }
+    if (first == 0xC2U || first == 0xC3U) {
+        JSString *s8 = js_alloc_string_rt(ctx->rt, (int)len, 0);
+        uint8_t *d8;
+        int rc;
+        if (!s8)
+            return JS_EXCEPTION;
+#ifdef JS_EXTERN
+        d8 = str8(s8);
+#else
+        d8 = s8->u.str8;
+#endif
+        rc = jsbay_qjs_decode_utf8_to_u8(src, len, ascii_prefix, d8, &w, &resume_i);
+        if (rc < 0) {
+            js_free_string(ctx->rt, s8);
+            *out_invalid = 1;
+            return JS_UNDEFINED;
+        }
+        if (rc == 0) {
+            d8[w] = '\0';
+            if (w < len) {
+                s8 = jsbay_qjs_shrink_string(ctx->rt, s8, w, 0);
+#ifdef JS_EXTERN
+                d8 = str8(s8);
+#else
+                d8 = s8->u.str8;
+#endif
+                d8[w] = '\0';
+            }
+            s8->len = (int)w;
+            return JS_MKPTR(JS_TAG_STRING, s8);
+        }
+        {
+            size_t cap16 = w + (len - resume_i);
+            JSString *s16;
+            uint16_t *d16;
+            size_t total_w = 0;
+            /* Release s8 before allocating s16 to avoid holding both buffers during wide conversion. */
+            js_free_string(ctx->rt, s8);
+            s16 = js_alloc_string_rt(ctx->rt, (int)cap16, 1);
+            if (!s16)
+                return JS_EXCEPTION;
+#ifdef JS_EXTERN
+            d16 = str16(s16);
+#else
+            d16 = s16->u.str16;
+#endif
+            if (jsbay_qjs_decode_utf8_to_u16(src, len, ascii_prefix, d16, &total_w) < 0) {
+                js_free_string(ctx->rt, s16);
+                *out_invalid = 1;
+                return JS_UNDEFINED;
+            }
+            if (total_w < cap16)
+                s16 = jsbay_qjs_shrink_string(ctx->rt, s16, total_w, 1);
+            s16->len = (int)total_w;
+            return JS_MKPTR(JS_TAG_STRING, s16);
+        }
+    }
+    {
+        JSString *s16 = js_alloc_string_rt(ctx->rt, (int)len, 1);
+        uint16_t *d16;
+        if (!s16)
+            return JS_EXCEPTION;
+#ifdef JS_EXTERN
+        d16 = str16(s16);
+#else
+        d16 = s16->u.str16;
+#endif
+        if (jsbay_qjs_decode_utf8_to_u16(src, len, ascii_prefix, d16, &w) < 0) {
+            js_free_string(ctx->rt, s16);
+            *out_invalid = 1;
+            return JS_UNDEFINED;
+        }
+        if (w < len)
+            s16 = jsbay_qjs_shrink_string(ctx->rt, s16, w, 1);
+        s16->len = (int)w;
+        return JS_MKPTR(JS_TAG_STRING, s16);
+    }
+}
+
+static int jsbay_qjs_is_ascii(const uint8_t *src, size_t len)
+{
+    size_t i = 0;
+    size_t limit;
+    uint64_t word = 0;
+    uint64_t acc = 0;
+    uint8_t tail = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (len == 16)
+        return vmaxvq_u8(vld1q_u8(src)) < 0x80U;
+    if (len > 16) {
+        uint8x16_t a0 = vld1q_u8(src);
+        uint8x16_t a1 = vdupq_n_u8(0);
+        uint8x16_t a2 = a1;
+        uint8x16_t a3 = a1;
+        if (vmaxvq_u8(a0) >= 0x80U)
+            return 0;
+        i = 16;
+        while (i + 64 <= len) {
+            limit = i + 1024;
+            if (limit > len) limit = len;
+            while (i + 64 <= limit) {
+                a0 = vorrq_u8(a0, vld1q_u8(src + i));
+                a1 = vorrq_u8(a1, vld1q_u8(src + i + 16));
+                a2 = vorrq_u8(a2, vld1q_u8(src + i + 32));
+                a3 = vorrq_u8(a3, vld1q_u8(src + i + 48));
+                i += 64;
+            }
+            a0 = vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3));
+            if (vmaxvq_u8(a0) >= 0x80U)
+                return 0;
+            a1 = vdupq_n_u8(0);
+            a2 = a1;
+            a3 = a1;
+        }
+        while (i + 16 <= len) {
+            a0 = vorrq_u8(a0, vld1q_u8(src + i));
+            i += 16;
+        }
+        while (i < len) tail |= src[i++];
+        return (vmaxvq_u8(a0) | tail) < 0x80U;
+    }
+#else
+    if (len >= 8) {
+        memcpy(&word, src, 8);
+        if ((word & 0x8080808080808080ULL) != 0)
+            return 0;
+        i = 8;
+        while (i + 32 <= len) {
+            uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            uint64_t w0, w1, w2, w3;
+            limit = i + 1024;
+            if (limit > len) limit = len;
+            while (i + 32 <= limit) {
+                memcpy(&w0, src + i, 8);
+                memcpy(&w1, src + i + 8, 8);
+                memcpy(&w2, src + i + 16, 8);
+                memcpy(&w3, src + i + 24, 8);
+                a0 |= w0;
+                a1 |= w1;
+                a2 |= w2;
+                a3 |= w3;
+                i += 32;
+            }
+            acc = (a0 | a1) | (a2 | a3);
+            if ((acc & 0x8080808080808080ULL) != 0)
+                return 0;
+        }
+    }
+#endif
+    while (i + 8 <= len) {
+        memcpy(&word, src + i, 8);
+        acc |= word;
+        i += 8;
+    }
+    while (i < len) tail |= src[i++];
+    return ((acc & 0x8080808080808080ULL) == 0) && (tail < 0x80U);
+}
+
+static inline void jsbay_qjs_encode_latin1_to_utf8(const uint8_t *src, size_t len, uint8_t *dst, size_t *out_len)
+{
+    uint8_t *q = dst;
+    size_t i;
+    for (i = 0; i < len; i++) {
+        uint8_t c = src[i];
+        if (c < 0x80U) {
+            *q++ = c;
+        } else {
+            *q++ = (uint8_t)(0xC0U | (c >> 6));
+            *q++ = (uint8_t)(0x80U | (c & 0x3FU));
+        }
+    }
+    *out_len = (size_t)(q - dst);
+}
+
+static inline size_t jsbay_qjs_utf16_utf8_len(const uint16_t *src, size_t len)
+{
+    size_t i = 0;
+    size_t n = 0;
+    while (i < len) {
+        uint16_t c = src[i++];
+        if (c < 0x80U) {
+            n += 1;
+        } else if (c < 0x800U) {
+            n += 2;
+        } else if (c >= 0xD800U && c <= 0xDBFFU && i < len &&
+                   src[i] >= 0xDC00U && src[i] <= 0xDFFFU) {
+            i++;
+            n += 4;
+        } else {
+            /* BMP 0x800..0xFFFF and unpaired surrogates (U+FFFD) both encode to 3 bytes. */
+            n += 3;
+        }
+    }
+    return n;
+}
+
+static inline void jsbay_qjs_encode_utf16_to_utf8(const uint16_t *src, size_t len, uint8_t *dst, size_t *out_len)
+{
+    size_t i = 0;
+    uint8_t *q = dst;
+    while (i < len) {
+        uint16_t c = src[i++];
+        if (c < 0x80U) {
+            *q++ = (uint8_t)c;
+        } else if (c < 0x800U) {
+            *q++ = (uint8_t)(0xC0U | (c >> 6));
+            *q++ = (uint8_t)(0x80U | (c & 0x3FU));
+        } else if (c >= 0xD800U && c <= 0xDBFFU) {
+            if (i < len && src[i] >= 0xDC00U && src[i] <= 0xDFFFU) {
+                uint32_t lo = src[i++];
+                uint32_t cp = 0x10000U + (((uint32_t)(c - 0xD800U) << 10) | (lo - 0xDC00U));
+                *q++ = (uint8_t)(0xF0U | (cp >> 18));
+                *q++ = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
+                *q++ = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+                *q++ = (uint8_t)(0x80U | (cp & 0x3FU));
+            } else {
+                *q++ = 0xEFU;
+                *q++ = 0xBFU;
+                *q++ = 0xBDU;
+            }
+        } else if (c >= 0xDC00U && c <= 0xDFFFU) {
+            *q++ = 0xEFU;
+            *q++ = 0xBFU;
+            *q++ = 0xBDU;
+        } else {
+            *q++ = (uint8_t)(0xE0U | (c >> 12));
+            *q++ = (uint8_t)(0x80U | ((c >> 6) & 0x3FU));
+            *q++ = (uint8_t)(0x80U | (c & 0x3FU));
+        }
+    }
+    *out_len = (size_t)(q - dst);
+}
+
+/* Copy a contiguous JSString (ASCII, Latin-1, or UTF-16) directly as valid UTF-8 (replacing unpaired surrogates with U+FFFD) without allocating a temporary JSString or JS_ToCStringLen buffer. Returns 0 on copy, 2 when buffer is too small (with *out_len set and dst untouched), or -1 to delegate non-string values. */
 int jsbay_qjs_copy_utf8_into(JSValueConst val, uint8_t *dst, size_t cap, size_t *out_len)
 {
     JSString *s;
-    const uint8_t *src;
-    size_t len, i = 0;
-    uint64_t high_mask = 0x8080808080808080ULL;
-    uint64_t word;
+    size_t len;
 
     if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
         return -1;
     s = (JSString *)JS_VALUE_GET_PTR(val);
-    if (!s || s->is_wide_char)
+    if (!s)
         return -1;
-#ifdef JS_EXTERN
-    src = str8(s);
-#else
-    src = s->u.str8;
-#endif
     len = (size_t)s->len;
-    while (i + 8 <= len) {
-        memcpy(&word, src + i, 8);
-        if ((word & high_mask) != 0)
+    if (!s->is_wide_char) {
+        const uint8_t *src;
+#ifdef JS_EXTERN
+        src = str8(s);
+#else
+        src = s->u.str8;
+#endif
+        if (jsbay_qjs_is_ascii(src, len)) {
+            *out_len = len;
+            if (!dst || cap < len)
+                return 2;
+            if (len > 0)
+                memcpy(dst, src, len);
+            return 0;
+        }
+        if (len > SIZE_MAX / 2)
             return -1;
-        i += 8;
+        if (dst && cap >= len * 2) {
+            jsbay_qjs_encode_latin1_to_utf8(src, len, dst, out_len);
+            return 0;
+        }
+        {
+            size_t i, non_ascii = 0, needed;
+            for (i = 0; i < len; i++)
+                non_ascii += (size_t)(src[i] >> 7);
+            needed = len + non_ascii;
+            *out_len = needed;
+            if (!dst || cap < needed)
+                return 2;
+            jsbay_qjs_encode_latin1_to_utf8(src, len, dst, out_len);
+            return 0;
+        }
     }
-    while (i < len) {
-        if ((src[i] & 0x80U) != 0)
+    {
+        const uint16_t *src;
+#ifdef JS_EXTERN
+        src = str16(s);
+#else
+        src = s->u.str16;
+#endif
+        if (len > SIZE_MAX / 3)
             return -1;
-        i++;
+        if (dst && cap >= len * 3) {
+            jsbay_qjs_encode_utf16_to_utf8(src, len, dst, out_len);
+            return 0;
+        }
+        {
+            size_t needed = jsbay_qjs_utf16_utf8_len(src, len);
+            *out_len = needed;
+            if (!dst || cap < needed)
+                return 2;
+            jsbay_qjs_encode_utf16_to_utf8(src, len, dst, out_len);
+            return 0;
+        }
     }
-    *out_len = len;
-    if (!dst || cap < len)
-        return 2;
-    if (len > 0)
-        memcpy(dst, src, len);
-    return 0;
 }
 
 _Static_assert(offsetof(JSMallocBlockHeader, user_data) - offsetof(JSMallocBlockHeader, ref_count) == sizeof(int), "JSMallocBlockHeader.ref_count must immediately precede user_data");

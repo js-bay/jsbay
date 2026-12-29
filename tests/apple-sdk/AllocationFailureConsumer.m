@@ -29,14 +29,18 @@ int main(void) {
                                           error:&error];
         JSBayValue *argument = [engine numberValue:41 error:&error];
         Check(function != nil && argument != nil, error.localizedDescription);
+        // Calls with <= 8 arguments use a stack buffer; pass 9 to exercise the heap fallback.
+        NSArray<JSBayValue *> *manyArgs =
+            @[ argument, argument, argument, argument, argument, argument, argument, argument,
+               argument ];
         failNextAllocation = YES;
-        JSBayValue *failed = [function callWithThis:nil arguments:@[ argument ] error:&error];
+        JSBayValue *failed = [function callWithThis:nil arguments:manyArgs error:&error];
         Check(!failNextAllocation, @"call did not exercise the SDK argument allocation");
         Check(failed == nil && [error.domain isEqualToString:JSBayErrorDomain] &&
                   error.code == JSBayErrorOutOfMemory,
               @"argument allocation failure must return an out-of-memory NSError");
         error = nil;
-        JSBayValue *recovered = [function callWithThis:nil arguments:@[ argument ] error:&error];
+        JSBayValue *recovered = [function callWithThis:nil arguments:manyArgs error:&error];
         double number = 0;
         Check(recovered != nil && [recovered numberValue:&number error:&error] && number == 42,
               @"engine must remain usable after argument allocation failure");

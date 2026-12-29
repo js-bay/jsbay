@@ -79,6 +79,22 @@ inline fn isAsciiOnly(bytes: []const u8) bool {
     var i: usize = 0;
     if (bytes.len >= 16) {
         const Vec = @Vector(16, u8);
+        if (@reduce(.Or, @as(Vec, bytes[0..16].*)) >= 0x80) return false;
+        i = 16;
+        while (i + 64 <= bytes.len) {
+            const limit = @min(i + 1024, bytes.len);
+            var a0: Vec = @splat(0);
+            var a1: Vec = @splat(0);
+            var a2: Vec = @splat(0);
+            var a3: Vec = @splat(0);
+            while (i + 64 <= limit) : (i += 64) {
+                a0 |= bytes[i..][0..16].*;
+                a1 |= bytes[i + 16 ..][0..16].*;
+                a2 |= bytes[i + 32 ..][0..16].*;
+                a3 |= bytes[i + 48 ..][0..16].*;
+            }
+            if (@reduce(.Or, (a0 | a1) | (a2 | a3)) >= 0x80) return false;
+        }
         var acc: Vec = @splat(0);
         while (i + 16 <= bytes.len) : (i += 16) {
             acc |= bytes[i..][0..16].*;
@@ -465,6 +481,10 @@ pub fn failNextConstructorForTesting() void {
     if (builtin.is_test) fail_next_constructor_for_testing = true;
 }
 
+pub fn peekConstructorFaultForTesting() bool {
+    return builtin.is_test and fail_next_constructor_for_testing;
+}
+
 pub fn consumeConstructorFault() bool {
     if (!builtin.is_test or !fail_next_constructor_for_testing) return false;
     fail_next_constructor_for_testing = false;
@@ -562,6 +582,29 @@ pub fn newAsciiString(ctx: ActiveEngine.Context, input: []const u8) Result {
     return newString(ctx, input);
 }
 
+pub fn newValidatedUtf8StringQjs(ctx: ActiveEngine.Context, input: []const u8) union(enum) {
+    ok: ActiveEngine.Value,
+    invalid_argument,
+    out_of_memory,
+} {
+    if (comptime builtin.is_test) {
+        if (fail_next_constructor_for_testing) {
+            if (!std.unicode.utf8ValidateSlice(input)) return .invalid_argument;
+            fail_next_constructor_for_testing = false;
+            return .out_of_memory;
+        }
+    }
+    const c = backend.ActiveEngineModule.c_api;
+    var invalid: c_int = 0;
+    const v = c.jsbay_qjs_new_utf8_string(ctx, input.ptr, input.len, &invalid);
+    if (invalid != 0) return .invalid_argument;
+    if (c.jsIsException(v)) {
+        // jsbay_qjs_new_utf8_string leaves no pending exception; preserve InvalidArgument precedence over OOM.
+        return if (!std.unicode.utf8ValidateSlice(input)) .invalid_argument else .out_of_memory;
+    }
+    return .{ .ok = v };
+}
+
 pub fn acquireBorrowedBuffer(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool) BorrowedBufferResult {
     if (comptime backend.isJscApiBackend(backend.active_backend)) return jscAcquireBorrowedBuffer(ctx, value, known_obj);
     return switch (qjsBufferSlice(ctx, value)) {
@@ -587,8 +630,12 @@ pub fn copyBufferInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, dst:
 }
 
 pub fn copyBufferIntoWithKnownObj(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
+    return copyBufferIntoWithHints(ctx, value, known_obj, false, dst, capacity, out_len);
+}
+
+pub fn copyBufferIntoWithHints(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool, known_ab: bool, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
     out_len.* = 0;
-    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscCopyBufferInto(ctx, value, known_obj, dst, capacity, out_len);
+    if (comptime backend.isJscApiBackend(backend.active_backend)) return jscCopyBufferInto(ctx, value, known_obj, known_ab, dst, capacity, out_len);
     return switch (qjsBufferSlice(ctx, value)) {
         .ok => |source| blk: {
             out_len.* = source.len;
@@ -798,14 +845,14 @@ fn jscCopyBufferAlloc(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, v
     return .{ .ok = out };
 }
 
-fn jscCopyBufferInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
+fn jscCopyBufferInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool, known_ab: bool, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
     const m = @import("../backend/jsc.zig");
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
-    const effective = if (known_obj) value else @import("../backend/jsc/common.zig").liftValue(ctx_ref, value);
-    if (!known_obj and !m.jsc.JSValueIsObject(ctx_ref, effective)) return .invalid_argument;
+    const effective = if (known_obj or known_ab) value else @import("../backend/jsc/common.zig").liftValue(ctx_ref, value);
+    if (!known_obj and !known_ab and !m.jsc.JSValueIsObject(ctx_ref, effective)) return .invalid_argument;
 
     var exception: m.jsc.JSValueRef = null;
-    const kind = m.jsc.JSValueGetTypedArrayType(ctx_ref, effective, &exception);
+    const kind = if (known_ab) @as(c_uint, @intCast(m.jsc.kJSTypedArrayTypeArrayBuffer)) else m.jsc.JSValueGetTypedArrayType(ctx_ref, effective, &exception);
     if (exception != null) {
         return switch (jscBufferExceptionWindow(ctx, exception)) {
             .ok => unreachable,
