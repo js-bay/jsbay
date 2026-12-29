@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const simd_utf = @import("simd_utf");
 
 pub const jsc = @import("jsc_c.zig");

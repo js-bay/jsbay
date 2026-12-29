@@ -38,12 +38,12 @@ fn configureFastProfilerSampling(session: *Session) !void {
 /// Run named busy-work until the active profile has more than 64 samples so a maxSamples=64 ring is full and has overwritten entries.
 fn fillProfileRing(session: *Session, comptime function_name: []const u8) !void {
     const src = "function " ++ function_name ++ "(){var i=0;while(i<4000000)i++;}" ++ function_name ++ "();";
-    const started = @import("zev").monotonicMilliseconds();
+    const started = @import("wake_loop").monotonicMs();
     while (inspector.profiler.TestCases.recordedSampleCount(session.id) <= 64) {
         const ran = engine.evalScript(session.id, src, function_name ++ ".js");
         if (ran.result) |v| std.heap.c_allocator.free(v);
         if (ran.err) |v| std.heap.c_allocator.free(v);
-        if (@import("zev").monotonicMilliseconds() - started > 15_000) return error.ProfilerSampleTimeout;
+        if (@import("wake_loop").monotonicMs() - started > 15_000) return error.ProfilerSampleTimeout;
     }
 }
 

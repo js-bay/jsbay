@@ -259,7 +259,7 @@ pub fn getBufferView(instance_id: i32, value: ActiveEngine.Value) ?BufferView {
 const PinKey = struct { instance_id: i32, object_key: usize };
 
 var pin_counts: std.AutoHashMap(PinKey, u32) = std.AutoHashMap(PinKey, u32).init(std.heap.c_allocator);
-var pin_mutex: @import("zev").Mutex = .{};
+var pin_mutex: @import("wake_loop").Mutex = .{};
 
 fn bufferObjectKey(ctx: ActiveEngine.Context, value: ActiveEngine.Value) ?usize {
     switch (backend.active_backend) {

@@ -13,7 +13,7 @@
 //!   - log handler integration
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const testing = std.testing;
 
 const helpers = @import("test_helpers.zig");

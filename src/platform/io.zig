@@ -2,13 +2,21 @@
 //!
 //! This library is a synchronous C-ABI wrapper with call sites that cannot accept an `Io` parameter, so it holds one process-wide capability value:
 //!
-//! - By default it is `std.Io.Threaded.global_single_threaded.io()`. This library uses its filesystem and networking operations without creating asynchronous tasks. Event-loop waiting and clocks use `zev`.
+//! - By default it is `std.Io.Threaded.global_single_threaded.io()`. This library uses its filesystem and networking operations without creating asynchronous tasks. Event-loop waiting and clocks use `wake_loop`.
 //! - `set()` lets an embedder override it (e.g. hand in a `Threaded` instance it owns and controls the lifetime of).
 //!
 //! We deliberately never call `std.Io.Threaded.init` ourselves: it installs process-wide SIGIO/SIGPIPE handlers, which is a surprising side effect for a library to impose on its host process.
 
 const std = @import("std");
-const zev = @import("zev");
+const builtin = @import("builtin");
+const wake_loop = @import("wake_loop");
+
+const is_windows = builtin.os.tag == .windows;
+const is_linux = builtin.os.tag == .linux;
+const windows_to_unix_epoch_ms: i128 = 11_644_473_600_000;
+const FileTime = extern struct { low: u32, high: u32 };
+extern "kernel32" fn GetSystemTimeAsFileTime(result: *FileTime) callconv(.winapi) void;
+extern "c" fn clock_gettime(clock: c_int, now: *std.c.timespec) c_int;
 
 var override: ?std.Io = null;
 
@@ -22,17 +30,65 @@ pub fn set(io: std.Io) void {
     override = io;
 }
 
+/// Converts a Windows FILETIME (100-nanosecond intervals since 1601-01-01 UTC) to milliseconds since the Unix epoch, clamped to `[0, maxInt(i64)]`.
+pub fn filetimeToUnixMs(raw_100ns: u64) i64 {
+    const ms: i128 = @as(i128, raw_100ns / 10_000) - windows_to_unix_epoch_ms;
+    return @intCast(std.math.clamp(ms, 0, std.math.maxInt(i64)));
+}
+
+/// Converts a POSIX `(sec, nsec)` realtime timestamp to milliseconds since the Unix epoch, clamped to `[0, maxInt(i64)]`.
+pub fn timespecToUnixMs(sec: i128, nsec: i128) i64 {
+    const ms: i128 = (sec *| 1_000) +| @divFloor(nsec, 1_000_000);
+    return @intCast(std.math.clamp(ms, 0, std.math.maxInt(i64)));
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn milliTimestamp() i64 {
-    return @intCast(@min(zev.realtimeMilliseconds(), @as(u64, std.math.maxInt(i64))));
+    if (comptime is_windows) {
+        var filetime: FileTime = undefined;
+        GetSystemTimeAsFileTime(&filetime);
+        return filetimeToUnixMs((@as(u64, filetime.high) << 32) | filetime.low);
+    }
+    if (comptime is_linux) {
+        var now: std.os.linux.timespec = undefined;
+        if (std.os.linux.clock_gettime(.REALTIME, &now) != 0) @panic("realtime clock unavailable");
+        return timespecToUnixMs(now.sec, now.nsec);
+    }
+    var now: std.c.timespec = undefined;
+    if (clock_gettime(@backingInt(std.c.CLOCK.REALTIME), &now) != 0) @panic("realtime clock unavailable");
+    return timespecToUnixMs(now.sec, now.nsec);
 }
 
 /// Monotonic milliseconds for deadlines and elapsed-time decisions. Unlike `milliTimestamp`, this value is unaffected by wall-clock/NTP changes.
 pub fn monotonicMilliseconds() i64 {
-    return @intCast(@min(zev.monotonicMilliseconds(), @as(u64, std.math.maxInt(i64))));
+    return @intCast(@min(wake_loop.monotonicMs(), @as(u64, std.math.maxInt(i64))));
 }
 
 /// Blocks the calling thread for `ms` milliseconds.
 pub fn sleepMs(ms: i64) void {
-    if (ms > 0) zev.sleepMilliseconds(@intCast(ms));
+    if (ms > 0) wake_loop.sleepMs(@intCast(ms));
+}
+
+test "filetimeToUnixMs handles pre-1970, epoch, and normal values" {
+    const testing = std.testing;
+    const epoch_100ns: u64 = 11_644_473_600_000 * 10_000;
+    try testing.expectEqual(@as(i64, 0), filetimeToUnixMs(0));
+    try testing.expectEqual(@as(i64, 0), filetimeToUnixMs(epoch_100ns - 1));
+    try testing.expectEqual(@as(i64, 0), filetimeToUnixMs(epoch_100ns));
+    try testing.expectEqual(@as(i64, 1_234), filetimeToUnixMs(epoch_100ns + 1_234 * 10_000));
+    try testing.expectEqual(@as(i64, 1_833_029_933_770_955), filetimeToUnixMs(std.math.maxInt(u64)));
+}
+
+test "timespecToUnixMs handles negative values, extreme bounds, and nsec carry" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(i64, 0), timespecToUnixMs(0, 0));
+    try testing.expectEqual(@as(i64, 0), timespecToUnixMs(-1, 0));
+    try testing.expectEqual(@as(i64, 0), timespecToUnixMs(0, -1));
+    try testing.expectEqual(@as(i64, 500), timespecToUnixMs(-1, 1_500_000_000));
+    try testing.expectEqual(@as(i64, 999), timespecToUnixMs(1, -500_000));
+    try testing.expectEqual(@as(i64, 2_500), timespecToUnixMs(1, 1_500_000_000));
+    try testing.expectEqual(std.math.maxInt(i64), timespecToUnixMs(std.math.maxInt(i64), 999_999_999));
+    try testing.expectEqual(std.math.maxInt(i64), timespecToUnixMs(std.math.maxInt(i128), std.math.maxInt(i128)));
+    try testing.expectEqual(@as(i64, 0), timespecToUnixMs(std.math.minInt(i64), std.math.minInt(i64)));
+    try testing.expectEqual(@as(i64, 0), timespecToUnixMs(std.math.minInt(i128), std.math.minInt(i128)));
 }

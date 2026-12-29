@@ -3,7 +3,7 @@
 //! Wraps a raw native pointer as an opaque JS object via a dedicated JSClassRef. JSValueIsObjectOfClass gives a clean isExternal predicate; JSObjectGetPrivate returns the wrapped pointer.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const common = @import("common.zig");
 
 const jsc = common.jsc;

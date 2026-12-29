@@ -99,7 +99,7 @@ jobs:
                 run_apple=true
                 run_node_windows=true
                 ;;
-              src/backend/jsc*|devtools/jsc-inspector-bridge/*|tests/apple_sync_module_consumer.m)
+              src/backend/jsc*|tests/apple-sdk/run-jsc-bridge-sim.sh|tests/apple_sync_module_consumer.m)
                 run_core=true
                 run_apple=true
                 ;;
@@ -263,7 +263,7 @@ jobs:
         run: |
           set -euo pipefail
           zig build test-fmt --summary all
-          for package in zev js_event_loop inspector inspector_transport bytecode_cache commonjs; do
+          for package in js_event_loop inspector bytecode_cache commonjs; do
             (cd "libs/$package" && zig build test-fmt --summary all)
           done
 
@@ -282,7 +282,7 @@ jobs:
         if: needs.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
-          for package in zev js_event_loop inspector inspector_transport bytecode_cache commonjs; do
+          for package in js_event_loop inspector bytecode_cache commonjs; do
             (cd "libs/$package" && zig build test --summary all --test-timeout 60s)
           done
 
@@ -778,9 +778,7 @@ jobs:
       - name: Test Darwin-sensitive independent packages
         run: |
           set -euo pipefail
-          for package in zev js_event_loop inspector_transport; do
-            (cd "libs/$package" && zig build test --summary all --test-timeout 60s)
-          done
+          (cd libs/js_event_loop && zig build test --summary all --test-timeout 60s)
 
       - name: SDK quality — Apple style and lint
         run: make check CHECKS=apple-style,apple-lint
@@ -966,7 +964,7 @@ jobs:
           set -euo pipefail
           build_start="$(date +%s)"
           zig build safari-demo-build -Dbackend=jsc -Dtarget=aarch64-ios.14.0-simulator "-Dapple-sysroot=$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          (cd devtools/jsc-inspector-bridge && zig build && zig build test)
+          zig build webkit-to-cdp -Dwebkit-to-cdp=true
           printf '[apple-timing] jsc-bridge-and-demo-build: %ds\n' "$(( $(date +%s) - build_start ))"
 
       - name: iOS Simulator consumer smoke

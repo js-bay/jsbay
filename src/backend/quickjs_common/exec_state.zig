@@ -1,7 +1,7 @@
 //! Shared per-runtime JS execution state, thread ownership guard, stack budget anchoring, and pending job drain.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub fn create(
     comptime c: type,

@@ -13,7 +13,7 @@
 | Release | [Release](../.github/workflows/release.yml) | Manual `workflow_dispatch` builds and checks desktop archives, SDK packages, and consumers. Set `publish=true` to request publication. The default is `false`. |
 | Device | [Device tests](../.github/workflows/device-tests.yml) | Manual dispatch selects a self-hosted Android or iOS device runner, or a Harmony SDK runner that builds and stages a HAR. |
 
-The extended `linux` job (Ubuntu 24.04 x86_64) and `macos` job (macOS 26 ARM64) run the same three ThreadSanitizer targets. Both run `zig build test stress -Dtsan=true` in `libs/zev`, then `zig build test-packages -Dtsan=true` and `zig build test-engine -Dbackend=quickjs -Dstress-tests=true -Dtsan=true` from the root.
+The extended `linux` job (Ubuntu 24.04 x86_64) and `macos` job (macOS 26 ARM64) run the same two ThreadSanitizer targets: `zig build test-packages -Dtsan=true` and `zig build test-engine -Dbackend=quickjs -Dstress-tests=true -Dtsan=true` from the root.
 
 The npm workflow limits pull requests to Windows even with `full-ci`. The full matrix runs on `main` pushes. The `scope` job sets `docs_only` for changes limited to Markdown, `LICENSE`, `.editorconfig`, `.gitignore`, and `.gitattributes` unless `full-ci` is active.
 
@@ -23,9 +23,9 @@ Pull-request `macos-ios` boots an available iPhone simulator while compiling the
 
 [`sdk-quality.yml`](../.github/workflows/sdk-quality.yml) runs `Harmony local gate checks` on pull requests and main pushes. Its manually dispatched `harmony_hosted` job attempts a HAR build on a GitHub-hosted runner, and its `harmony` job runs the official formatter, linter, and HAR build on a provisioned self-hosted runner. The Harmony job in [`device-tests.yml`](../.github/workflows/device-tests.yml) builds the matching native core, compiles ArkTS fixtures, and stages a HAR. It does not run a HAP on a device. Portable and Apple SDK quality checks run in their platform CI jobs.
 
-When `docs_only` is false, the Linux CI job runs `test-tools` and loops directly over six packages in `libs/` (`zev`, `js_event_loop`, `inspector`, `inspector_transport`, `bytecode_cache`, and `commonjs`). Extended `linux-arm` repeats the six-package loop. The macOS CI job runs `test-tools -Dtool-tests=darwin` and tests `zev`, `js_event_loop`, and `inspector_transport` directly.
+When `docs_only` is false, the Linux CI job runs `test-tools` and loops directly over four packages in `libs/` (`js_event_loop`, `inspector`, `bytecode_cache`, and `commonjs`). Extended `linux-arm` repeats the four-package loop. The macOS CI job runs `test-tools -Dtool-tests=darwin` and tests `js_event_loop` directly.
 
-The root `zig build test-packages` target runs all nine local suites, adding `simd_utf`, `debug_gate`, and `paged_slab`. The default root `zig build test` also runs these suites. Use `test-state-tcas` for the standalone harnesses and `test-engine` for the engine suite. The Harmony host facade tests invoke the native host consumer.
+The root `zig build test-packages` target runs the seven local suites and the external `cdp_transport` suite. The default root `zig build test` also runs these suites. Use `test-state-tcas` for the standalone harnesses and `test-engine` for the engine suite. The Harmony host facade tests invoke the native host consumer.
 
 Local path-routed fast verification uses `make fast` (`scripts/quality/fast-check.sh`), which runs `test-fmt`, `privacy`, `check-docs`/`check-tooling` when applicable, plus `check-c-abi`, `check-c-allocator`, `quickjs_ng` engine and GC-stress probes (and Darwin `jsc` probes) when core sources change. Use `scripts/check-comment-prose.mjs` for a local prose check.
 

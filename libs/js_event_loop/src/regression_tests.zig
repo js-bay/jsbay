@@ -1,6 +1,6 @@
 const std = @import("std");
 const js_event_loop = @import("js_event_loop");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 const native_sync = js_event_loop.native_sync;
 const testing = std.testing;
@@ -8,8 +8,8 @@ const CompleteStatus = @typeInfo(@TypeOf(native_sync.complete)).@"fn".return_typ
 
 test "native sync: tightening a blocked wait to a future deadline wakes it" {
     const Gate = struct {
-        mutex: zev.Mutex = .{},
-        changed: zev.Condition = .init,
+        mutex: wake_loop.Mutex = .{},
+        changed: wake_loop.Condition = .init,
         waiting: bool = false,
         completed: ?native_sync.Completed = null,
 
@@ -33,7 +33,7 @@ test "native sync: tightening a blocked wait to a future deadline wakes it" {
         const instance_id: i32 = @intCast(3100 + index);
         var started = native_sync.start(instance_id) orelse return error.OutOfMemory;
         defer native_sync.finish(started.id, started.request);
-        native_sync.tightenDeadline(started.request, zev.monotonicMilliseconds() + 1_000);
+        native_sync.tightenDeadline(started.request, wake_loop.monotonicMs() + 1_000);
         var gate = Gate{};
         defer gate.changed.deinit();
         defer gate.mutex.deinit();
@@ -45,7 +45,7 @@ test "native sync: tightening a blocked wait to a future deadline wakes it" {
         gate.mutex.lock();
         while (!gate.waiting) gate.changed.wait(&gate.mutex);
         gate.mutex.unlock();
-        const started_at = zev.monotonicMilliseconds();
+        const started_at = wake_loop.monotonicMs();
         if (bulk) {
             native_sync.tightenDeadlinesForInstance(instance_id, started_at + 50);
         } else {
@@ -54,7 +54,7 @@ test "native sync: tightening a blocked wait to a future deadline wakes it" {
 
         gate.mutex.lock();
         while (gate.completed == null) gate.changed.wait(&gate.mutex);
-        const elapsed_ms = zev.monotonicMilliseconds() - started_at;
+        const elapsed_ms = wake_loop.monotonicMs() - started_at;
         const completed = gate.completed.?;
         gate.mutex.unlock();
         try testing.expectEqual(native_sync.Outcome.timeout, completed.outcome);
@@ -64,8 +64,8 @@ test "native sync: tightening a blocked wait to a future deadline wakes it" {
 
 test "native sync: cancelling a blocked wait wakes it" {
     const Gate = struct {
-        mutex: zev.Mutex = .{},
-        changed: zev.Condition = .init,
+        mutex: wake_loop.Mutex = .{},
+        changed: wake_loop.Condition = .init,
         waiting: bool = false,
         outcome: ?native_sync.Outcome = null,
 
@@ -284,8 +284,8 @@ test "scheduler: debugger control end and backend drain permit are idempotent" {
 test "host wake: two concurrent changes wait for an active notification without retaining old userdata" {
     const wake = js_event_loop.host_wake;
     const State = struct {
-        mutex: zev.Mutex = .{},
-        changed: zev.Condition = .init,
+        mutex: wake_loop.Mutex = .{},
+        changed: wake_loop.Condition = .init,
         old_calls: usize = 0,
         callback_entered: bool = false,
         release_callback: bool = false,
@@ -378,8 +378,8 @@ test "host wake: two concurrent changes wait for an active notification without 
 test "host wake: concurrent replacement and removal detach the active userdata" {
     const wake = js_event_loop.host_wake;
     const State = struct {
-        mutex: zev.Mutex = .{},
-        changed: zev.Condition = .init,
+        mutex: wake_loop.Mutex = .{},
+        changed: wake_loop.Condition = .init,
         old_calls: usize = 0,
         callback_entered: bool = false,
         release_callback: bool = false,
@@ -469,8 +469,8 @@ test "host wake: concurrent replacement and removal detach the active userdata" 
 
 test "native sync: completion holding a temporary reference survives owner finish" {
     const Gate = struct {
-        mutex: zev.Mutex = .{},
-        changed: zev.Condition = .init,
+        mutex: wake_loop.Mutex = .{},
+        changed: wake_loop.Condition = .init,
         entered: bool = false,
         release: bool = false,
         status: ?CompleteStatus = null,
@@ -520,8 +520,8 @@ test "native sync: completion holding a temporary reference survives owner finis
 
 test "native sync: cancel winning before a gated completion makes that completion stale" {
     const Gate = struct {
-        mutex: zev.Mutex = .{},
-        changed: zev.Condition = .init,
+        mutex: wake_loop.Mutex = .{},
+        changed: wake_loop.Condition = .init,
         release: bool = false,
         status: ?CompleteStatus = null,
 

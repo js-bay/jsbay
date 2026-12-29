@@ -3,7 +3,7 @@
 //! Arbitrary signed 32-bit instance identifiers map wait-free to dense route slots via a seqlock-bracketed open-addressing table, while static slot gates serve as both reference counter and condition wakeup coordinate across generation lifetimes without use-after-free when engine state or runtimes are destroyed.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const instance_map = @import("instance_map.zig");
 const engine_thread = @import("owner_admission.zig");

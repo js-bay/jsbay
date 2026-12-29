@@ -10,12 +10,16 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 binary="${1:?usage: run-jsc-bridge-sim.sh <jsc-safari-demo> [extra e2e args]}"
 shift
 simulator="${JSBAY_IOS_SIM_UDID:?set JSBAY_IOS_SIM_UDID to a booted simulator}"
-bridge="${JSBAY_INSPECTOR_BRIDGE:-$root/devtools/jsc-inspector-bridge/zig-out/bin/jsbay-inspector-bridge}"
+bridge="${JSBAY_INSPECTOR_BRIDGE:-$root/zig-out/bin/webkit-to-cdp}"
 port="${JSBAY_INSPECTOR_BRIDGE_PORT:-9333}"
 application_name="$(basename "$binary")"
 
+if [[ -z "${JSBAY_INSPECTOR_BRIDGE:-}" && ! -x "$bridge" ]]; then
+  (cd "$root" && zig build webkit-to-cdp -Dwebkit-to-cdp=true)
+fi
 if [[ ! -x "$bridge" ]]; then
-  (cd "$root/devtools/jsc-inspector-bridge" && zig build)
+  echo "Bridge executable unavailable: $bridge" >&2
+  exit 1
 fi
 
 # A JavaScript callback that a native frame called is the only frame on the paused stack, so a stepOut has no JavaScript caller to stop in: the relay reports Debugger.resumed and the next pause, if any, is a fresh breakpoint hit.

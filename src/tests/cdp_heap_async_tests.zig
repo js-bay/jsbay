@@ -442,10 +442,10 @@ test "cdp: Profiler.stop stays bounded after the sample ring fills" {
     try send(&session, "Profiler.start", "{\"maxSamples\":64}", 2);
     try pumpResponse(&session, 2);
     const src = "function spin(){ var i = 0; while (i < 4000000) i++; } spin();";
-    const started = @import("zev").monotonicMilliseconds();
+    const started = @import("wake_loop").monotonicMs();
     while (profiler.TestCases.recordedSampleCount(session.id) <= reserved) {
         try helpers.evalOk(session.id, src);
-        if (@import("zev").monotonicMilliseconds() - started > 5000) return error.ProfilerSampleTimeout;
+        if (@import("wake_loop").monotonicMs() - started > 5000) return error.ProfilerSampleTimeout;
     }
     try send(&session, "Profiler.stop", "", 3);
     try pumpResponse(&session, 3);

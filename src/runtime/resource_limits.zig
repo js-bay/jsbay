@@ -1,6 +1,6 @@
 //! Native allocations are separate from the VM heap and require their own budgets.
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub const Limits = struct {
     max_timers: usize = 4096,

@@ -80,7 +80,7 @@ pub const KeyPin = struct {
     }
 };
 
-var init_mu: @import("zev").Mutex = .{};
+var init_mu: @import("wake_loop").Mutex = .{};
 
 pub inline fn decodeKey(raw: u64) ?DecodedKey {
     const d = Codec.decode(raw) orelse return null;

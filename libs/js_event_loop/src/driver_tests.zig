@@ -1,6 +1,6 @@
 const std = @import("std");
 const js_event_loop = @import("js_event_loop");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 test "driver hides manual ticks behind engine integration" {
     try std.testing.expect(!@hasDecl(js_event_loop.Driver, "runOnce"));
@@ -1351,7 +1351,7 @@ const BlockingRun = struct {
         var waited: u64 = 0;
         while (counter.load(.seq_cst) < target) : (waited += 1) {
             if (waited >= 5_000) return false;
-            zev.sleepMilliseconds(1);
+            wake_loop.sleepMs(1);
         }
         return true;
     }
@@ -1359,7 +1359,7 @@ const BlockingRun = struct {
         var waited: u64 = 0;
         while (!self.finished.load(.seq_cst)) : (waited += 1) {
             if (waited >= 5_000) return false;
-            zev.sleepMilliseconds(1);
+            wake_loop.sleepMs(1);
         }
         return true;
     }
@@ -1371,7 +1371,7 @@ test "a blocking run idles and ends promptly on a request from another thread" {
     var run = BlockingRun{ .driver = driver };
     const thread = try std.Thread.spawn(.{}, BlockingRun.body, .{&run});
     try std.testing.expect(BlockingRun.reached(&run.turns, 1));
-    zev.sleepMilliseconds(20);
+    wake_loop.sleepMs(20);
     try std.testing.expect(!run.finished.load(.seq_cst));
     try std.testing.expect(run.turns.load(.seq_cst) <= 2);
     driver.requestStop();
@@ -1390,7 +1390,7 @@ test "a stop requested at any moment around a blocking run starts never hangs it
         var run = BlockingRun{ .driver = driver };
         const thread = try std.Thread.spawn(.{}, BlockingRun.body, .{&run});
         if (round % 3 == 1) std.Thread.yield() catch {};
-        if (round % 3 == 2) zev.sleepMilliseconds(1);
+        if (round % 3 == 2) wake_loop.sleepMs(1);
         driver.requestStop();
         const ended = run.finishedInTime();
         if (!ended) driver.requestStop();
@@ -1429,7 +1429,7 @@ test "a blocking run sleeps until a native timer is due and then fires it" {
     var timer: js_event_loop.Timer = .{};
     timer.init(driver, &run, BlockingRun.onTimer);
     defer timer.close();
-    const started = zev.monotonicMilliseconds();
+    const started = wake_loop.monotonicMs();
     try timer.startAfter(40);
     const thread = try std.Thread.spawn(.{}, BlockingRun.body, .{&run});
     const ended = run.finishedInTime();
@@ -1437,7 +1437,7 @@ test "a blocking run sleeps until a native timer is due and then fires it" {
     thread.join();
     try std.testing.expect(ended);
     try std.testing.expectEqual(@as(usize, 1), run.callbacks.load(.seq_cst));
-    try std.testing.expect(zev.monotonicMilliseconds() - started >= 40);
+    try std.testing.expect(wake_loop.monotonicMs() - started >= 40);
     try std.testing.expect(run.turns.load(.seq_cst) <= 4);
 }
 
@@ -1744,7 +1744,7 @@ test "driver notifier pending coalesce does not double-wake the loop waiter" {
     // stays pending and must not bump generation again (Driver must not force a wake).
     const Ctx = struct {
         handle: *js_event_loop.Notifier,
-        before: zev.Generation,
+        before: wake_loop.Generation,
         after_first: std.atomic.Value(u32) = .init(0),
         fn send(self: *@This()) void {
             std.debug.assert(self.handle.notify());

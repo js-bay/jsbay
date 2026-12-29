@@ -2,7 +2,7 @@
 
 ## CDP Inspector
 
-The optional CDP integration uses the independent `libs/inspector` package. `src/inspector/` supplies engine operations; `libs/inspector_transport` can provide the bundled HTTP/WebSocket server. Their standalone transport and package contracts are documented with those packages.
+The optional CDP integration uses the independent `libs/inspector` package. `src/inspector/` supplies engine operations; `cdp_transport` can provide the bundled HTTP/WebSocket server. Their standalone transport and package contracts are documented with those packages.
 
 Build the demo and open its advertised target in Chrome DevTools.
 
@@ -97,11 +97,11 @@ This path depends on platform JavaScriptCore symbols. It does not turn JSC into 
 
 ### JSC CDP bridge
 
-`devtools/jsc-inspector-bridge` exposes a JSC target as a CDP endpoint for hosts that need the same client tooling as the other backends. The bridge runs as a separate host process, attaches to the WebKit Inspector Relay, and serves `/json` discovery plus a CDP WebSocket on loopback. The target keeps its Safari Web Inspector support and needs no extra code or build flags.
+`webkit-to-cdp` exposes a JSC target as a CDP endpoint for hosts that need the same client tooling as the other backends. Build it with `zig build webkit-to-cdp -Dwebkit-to-cdp=true` and run `zig-out/bin/webkit-to-cdp` on the host. The bridge runs as a separate host process, attaches to the WebKit Inspector Relay, and serves `/json` discovery plus a CDP WebSocket on loopback. The target keeps its Safari Web Inspector support and needs no extra code or build flags.
 
-The bridge covers `Runtime` and `Debugger` operations including evaluation, property inspection, source breakpoints, paused-frame evaluation, stepping, resume and script sources. It adds the CDP fields and state the relay omits, including `debuggerId`, call-frame URLs, CDP scope types, `exceptionDetails` for thrown evaluation results, a `debugger`-statement switch, and one synthetic execution context. Its [README](../devtools/jsc-inspector-bridge/README.md) lists the exact command and parameter mapping.
+The bridge covers `Runtime` and `Debugger` operations including evaluation, property inspection, source breakpoints, paused-frame evaluation, stepping, resume and script sources. It adds the CDP fields and state the relay omits, including `debuggerId`, call-frame URLs, CDP scope types, `exceptionDetails` for thrown evaluation results, a `debugger`-statement switch, and one synthetic execution context. Its [README](https://github.com/js-bay/webkit_to_cdp/blob/v0.1.1/README.md) lists the exact command and parameter mapping.
 
-On the iOS Simulator, use the relay socket reported by `RWI_LISTEN_SOCKET`. The macOS relay has no socket, and its Web Inspector Mach services require Apple entitlements for XPC access. An iOS device is supported through a forwarder that carries the relay's lockdown service to a loopback TCP port; the [bridge README](../devtools/jsc-inspector-bridge/README.md) describes that flow and its foreground and unlock requirement.
+On the iOS Simulator, use the relay socket reported by `RWI_LISTEN_SOCKET`. The macOS relay has no socket, and its Web Inspector Mach services require Apple entitlements for XPC access. An iOS device is supported through a forwarder that carries the relay's lockdown service to a loopback TCP port; the [bridge README](https://github.com/js-bay/webkit_to_cdp/blob/v0.1.1/README.md) describes that flow and its foreground and unlock requirement.
 
 On the iOS Simulator, stepping out of a JavaScript callback called by native code resumes execution. Console calls stay with the host console client. Block bindings appear in a separate scope. Only one breakpoint can resolve to a given statement. Exception pauses work, including a pause inside `Runtime.evaluate` and frame evaluation while the application exception is in flight.
 

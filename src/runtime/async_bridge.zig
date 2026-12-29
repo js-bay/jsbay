@@ -111,7 +111,7 @@ pub fn awaitPromise(
     const max_timeout_ms: u64 = 365 * 24 * 60 * 60 * 1000;
     const clamped_timeout = @min(opts.timeout_ms, max_timeout_ms);
     const deadline: i64 = if (clamped_timeout > 0)
-        io.milliTimestamp() + @as(i64, @intCast(clamped_timeout))
+        io.monotonicMilliseconds() + @as(i64, @intCast(clamped_timeout))
     else
         0;
 
@@ -148,7 +148,7 @@ pub fn awaitPromise(
 
         if (abortReason(instance_id, lease)) |err| return err;
 
-        if (deadline > 0 and io.milliTimestamp() >= deadline) {
+        if (deadline > 0 and io.monotonicMilliseconds() >= deadline) {
             return error.TimedOut;
         }
 

@@ -56,11 +56,7 @@ const process_patched =
 ;
 
 fn makeTemp(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    var random: [12]u8 = undefined;
-    io.random(&random);
-    const path = try std.fmt.allocPrint(allocator, "/tmp/jsbay-ios-stdlib-{s}", .{std.fmt.bytesToHex(random, .lower)});
-    try Dir.cwd().createDir(io, path, .default_dir);
-    return path;
+    return @import("distribution_test_support.zig").temp(allocator, io, "jsbay-ios-stdlib");
 }
 
 fn toolPath(allocator: std.mem.Allocator, io: std.Io) ![]u8 {

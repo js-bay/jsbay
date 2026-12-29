@@ -4,9 +4,9 @@ JS Bay presents one Zig and C-facing runtime API over QuickJS, QuickJS-NG, JavaS
 
 ## Package boundaries
 
-The root package uses nine local packages (`libs/zev`, `libs/js_event_loop`, `libs/inspector`, `libs/inspector_transport`, `libs/bytecode_cache`, `libs/commonjs`, `libs/simd_utf`, `libs/debug_gate` and `libs/paged_slab`). [`libs/zev`](../libs/zev/readme.md) adapts `wake_loop` v0.1.0. The public Zig module exposes `simd_utf`. The `test-packages` target runs the local package suites. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency.
+The root package uses seven local packages (`libs/js_event_loop`, `libs/inspector`, `libs/bytecode_cache`, `libs/commonjs`, `libs/simd_utf`, `libs/debug_gate` and `libs/paged_slab`). Event-loop waiting, notifications and timers come directly from the external `wake_loop` v0.1.0 dependency. The public Zig module exposes `simd_utf`. The `test-packages` target runs the local package suites and the external `cdp_transport` suite. The separate `test-state-tcas` target runs a harness for the external `state_tcas` dependency.
 
-`libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `libs/inspector_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
+`libs/inspector` defines CDP state and the transport interface. `src/inspector/` supplies this engine's operations. `cdp_transport` is an optional loopback HTTP/WebSocket transport and does not define Inspector semantics.
 
 `libs/commonjs` manages canonical IDs, loading transactions, cyclic partial exports, instance caching, and cache-reference release through loader, execution, and reference callbacks. `src/script/cjs/` handles VM wrapper execution, per-module `require` closures, native registration, bytecode policy, admission, and teardown timing. The package only depends on its callbacks for engine operations. See the [standalone contract](../libs/commonjs/readme.md). It is maintained in this repository and is not published separately.
 
@@ -16,7 +16,7 @@ The root package uses nine local packages (`libs/zev`, `libs/js_event_loop`, `li
 
 An instance has one owner thread. Evaluation and value access run there. Cross-thread work uses dispatch and callback mechanisms and must not retain backend values across the boundary. Destruction closes new public work before active callbacks unwind.
 
-`libs/zev` re-exports `wake_loop` types for waiting, notifications and timers. The [JavaScript event loop](../libs/js_event_loop/readme.md) uses them to drive task selection and microtask checkpoints. Each turn starts at most one queued JavaScript task and drains its microtasks. The scheduler rotates among host scripts, native dispatch, thread-safe function calls and timers.
+`wake_loop` supplies the native loop, notification, timer and wait primitives. The [JavaScript event loop](../libs/js_event_loop/readme.md) uses them to drive task selection and microtask checkpoints. Each turn starts at most one queued JavaScript task and drains its microtasks. The scheduler rotates among host scripts, native dispatch, thread-safe function calls and timers.
 
 The owner loop runs submitted scripts through `jsbay_engine_run_loop` or `jsbay_engine_attach_loop`. Successful submissions discard the result without string conversion or prototype lookups. Nested VM entries and the turn's microtask checkpoint share one execution budget. The next queued task starts a fresh budget. See the [submission contract](api-contract.md#queued-submissions-and-shutdown) and [execution limits](embedding.md#host-execution-windows-and-per-entry-budgets).
 

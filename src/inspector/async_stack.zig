@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const debugger_mod = @import("debugger.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub const Frame = struct {
     name: []u8,

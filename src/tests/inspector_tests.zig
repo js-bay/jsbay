@@ -37,7 +37,7 @@ const ConcurrentStartProbe = struct {
     }
 };
 
-// -- Minimal WebSocket client (copied from inspector_transport_tests style) ----
+// -- Minimal WebSocket client ----
 
 const test_wire = @import("inspector_test_wire.zig");
 pub const TestStream = test_wire.TestStream;

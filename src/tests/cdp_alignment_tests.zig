@@ -1947,12 +1947,23 @@ test "cdp regression: disconnected queued awaits cannot consume the next session
 
 // Test-only adapter: hold a real WebSocket EOF event before the inspector's callback, modeling an unscheduled transport worker without changing runtime code.
 const EventDeliveryGate = struct {
+    // Keep leak checks without unwinding stacks on transport workers.
+    const WorkerAllocator = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 });
+
     inner: *inspector.Transport,
-    kind: inspector.EventKind = .session_closed,
+    kind: inspector.EventKind,
     event_ctx: ?*anyopaque = null,
     handler: inspector.EventHandler = undefined,
     entered: std.atomic.Value(bool) = .init(false),
     release: std.atomic.Value(bool) = .init(false),
+
+    fn init(allocator: std.mem.Allocator, kind: inspector.EventKind) !EventDeliveryGate {
+        const endpoint = try @import("cdp_transport").Transport.init(allocator, 0);
+        return .{
+            .inner = try @import("../inspector/transport_adapter.zig").adapt(allocator, endpoint.asTransport(), receive),
+            .kind = kind,
+        };
+    }
 
     fn receive(ctx: ?*anyopaque, event: inspector.Event) void {
         const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -2010,8 +2021,9 @@ test "cdp regression: session-removal readiness waits for delayed EOF delivery a
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const endpoint = try @import("inspector_transport").Transport.init(std.heap.c_allocator, 0);
-    var gate = EventDeliveryGate{ .inner = endpoint.asTransport() };
+    var workers: EventDeliveryGate.WorkerAllocator = .init;
+    defer testing.expectEqual(.ok, workers.deinit()) catch @panic("Leaked transport allocation");
+    var gate = try EventDeliveryGate.init(workers.allocator(), .session_closed);
     var transport = inspector.Transport{ .ctx = &gate, .vtable = &EventDeliveryGate.vtable };
     const handle = try inspector.startWithTransport(id, &transport, .{ .target_id = "close-gate" });
     defer inspector.stop(handle);
@@ -2059,8 +2071,9 @@ test "cdp regression: onlySessionId requires a session-opened readiness wait" {
     const id = helpers.nextInstanceId();
     try testing.expect(engine.create(id, .{}));
     defer engine.destroy(id);
-    const endpoint = try @import("inspector_transport").Transport.init(std.heap.c_allocator, 0);
-    var gate = EventDeliveryGate{ .inner = endpoint.asTransport(), .kind = .session_opened };
+    var workers: EventDeliveryGate.WorkerAllocator = .init;
+    defer testing.expectEqual(.ok, workers.deinit()) catch @panic("Leaked transport allocation");
+    var gate = try EventDeliveryGate.init(workers.allocator(), .session_opened);
     var transport = inspector.Transport{ .ctx = &gate, .vtable = &EventDeliveryGate.vtable };
     const handle = try inspector.startWithTransport(id, &transport, .{ .target_id = "open-gate" });
     defer inspector.stop(handle);

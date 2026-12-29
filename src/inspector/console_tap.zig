@@ -18,7 +18,7 @@
 //! Implementation mirrors `src/runtime/tsfn.zig`: lazy-init `AutoHashMap` behind a `sync.Mutex`.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const types = @import("../types.zig");
 
 pub const Level = types.LogLevel;

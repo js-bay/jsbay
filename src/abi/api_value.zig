@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const sso_api = @import("sso_api.zig");

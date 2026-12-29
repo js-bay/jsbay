@@ -1,6 +1,6 @@
 //! Deferred drain hook registry used when teardown defers runtime cleanup.
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const instance_map = @import("instance_map.zig");
 
 var deferred_drain_mu: sync.Mutex = .{};

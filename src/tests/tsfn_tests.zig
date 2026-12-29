@@ -578,7 +578,7 @@ test "TSFN: release with partially consumed queue allocates nothing" {
 }
 
 const CopyBarrier = struct {
-    const sync = @import("zev");
+    const sync = @import("wake_loop");
     mutex: sync.Mutex = .{},
     changed: sync.Condition = .init,
     entered: bool = false,

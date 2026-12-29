@@ -5,13 +5,7 @@ const sdk = @import("sdk.zig");
 const testing = std.testing;
 const Dir = std.Io.Dir;
 
-fn makeTemp(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
-    var random: [12]u8 = undefined;
-    io.random(&random);
-    const path = try std.fmt.allocPrint(allocator, "/tmp/{s}-{s}", .{ prefix, std.fmt.bytesToHex(random, .lower) });
-    try Dir.cwd().createDir(io, path, .default_dir);
-    return path;
-}
+const makeTemp = @import("distribution_test_support.zig").temp;
 
 fn toolPath(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
     return sdk.toolPath(allocator, io);
@@ -221,8 +215,8 @@ test "export-public-source CLI excludes history and rejects a dirty tree" {
     try writeFile(io, try std.fs.path.join(allocator, &.{ repo, "LICENSE" }), "MIT test fixture\n");
     try writeFile(io, try std.fs.path.join(allocator, &.{ repo, "THIRD_PARTY_NOTICES.md" }), "Third-party fixture\n");
     try writeFile(io, try std.fs.path.join(allocator, &.{ repo, "build.zig.zon" }), ".{ .name = .fixture, .version = \"0.1.0\" }\n");
-    try runGit(allocator, io, repo, &.{ "-c", "protocol.file.allow=always", "submodule", "add", "-q", classic, "vendor/quickjs" });
-    try runGit(allocator, io, repo, &.{ "-c", "protocol.file.allow=always", "submodule", "add", "-q", ng, "vendor/quickjs-ng" });
+    try runGit(allocator, io, repo, &.{ "-c", "protocol.file.allow=always", "submodule", "add", "-q", "../upstreams/quickjs", "vendor/quickjs" });
+    try runGit(allocator, io, repo, &.{ "-c", "protocol.file.allow=always", "submodule", "add", "-q", "../upstreams/quickjs-ng", "vendor/quickjs-ng" });
     const marker = privateMarker();
     try writeFile(io, try std.fs.path.join(allocator, &.{ repo, "private.txt" }), try std.fmt.allocPrint(allocator, "{s}\n", .{marker}));
     try runGit(allocator, io, repo, &.{ "add", "." });

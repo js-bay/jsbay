@@ -52,16 +52,16 @@ test "timers stress: schedule, cancel, and fire fifty thousand timers" {
     defer engine.destroy(id);
     installStressCallback(id);
 
-    const schedule_started = @import("zev").monotonicMilliseconds();
+    const schedule_started = @import("wake_loop").monotonicMs();
     try helpers.evalOk(
         id,
         "var __stressIds__=[];" ++
             "for(var i=0;i<50000;i++) __stressIds__.push(setTimeout((function(n){return function(){__stressBump__(n)}})(i),i%4<2?5:60000));" ++
             "for(var i=0;i<__stressIds__.length;i+=2) clearTimeout(__stressIds__[i]);",
     );
-    const schedule_ms = @import("zev").monotonicMilliseconds() - schedule_started;
+    const schedule_ms = @import("wake_loop").monotonicMs() - schedule_started;
 
-    const fire_started = @import("zev").monotonicMilliseconds();
+    const fire_started = @import("wake_loop").monotonicMs();
     var iterations: u32 = 0;
     const near_timer_count = timer_count / 4;
     // A loop turn runs one task, so draining N due timers takes N turns; only idle turns (nothing due yet) need to wait.
@@ -71,13 +71,13 @@ test "timers stress: schedule, cancel, and fire fifty thousand timers" {
         engine.runEventLoopOnce(id);
         if (fired_count.load(.seq_cst) == fired_before) io.sleepMs(1);
     }
-    const near_fire_ms = @import("zev").monotonicMilliseconds() - fire_started;
+    const near_fire_ms = @import("wake_loop").monotonicMs() - fire_started;
 
     try testing.expectEqual(near_timer_count, fired_count.load(.seq_cst));
     try helpers.evalOk(id, "for(var i=3;i<__stressIds__.length;i+=4) clearTimeout(__stressIds__[i]);");
 
-    const late_check_started = @import("zev").monotonicMilliseconds();
-    while (@import("zev").monotonicMilliseconds() - late_check_started < 80) {
+    const late_check_started = @import("wake_loop").monotonicMs();
+    while (@import("wake_loop").monotonicMs() - late_check_started < 80) {
         engine.runEventLoopOnce(id);
         io.sleepMs(1);
     }

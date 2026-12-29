@@ -38,7 +38,7 @@
 //! - JS value in the handle is only touched on the JS thread (acquire, release, drain). `call` never dereferences the pinned value.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const dispatch = @import("dispatch.zig");
 const engine = @import("../engine.zig");

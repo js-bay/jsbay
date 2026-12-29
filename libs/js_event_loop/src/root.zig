@@ -1,4 +1,4 @@
-//! JavaScript task-boundary coordination built on `zev` primitives.
+//! JavaScript task-boundary coordination built on `wake_loop` primitives.
 //!
 //! A `Driver` owns one `Scheduler` per JavaScript environment. It uses `SyncWait` while a native callback must return synchronously, and a `Task` around every queued unit that can execute JavaScript. After an outer task, it runs one non-reentrant microtask checkpoint.
 

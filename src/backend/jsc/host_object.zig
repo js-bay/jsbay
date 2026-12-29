@@ -1,7 +1,7 @@
 //! JavaScriptCore host object. `hasProperty` is true for every name so `in` and `hasOwnProperty` succeed even when the name is not enumerated. `getPropertyNames` is the only source of `Object.keys` / `getOwnPropertyNames`. The finalizer does not call context APIs.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const host_value = @import("../../host_value.zig");
 const common = @import("common.zig");
 

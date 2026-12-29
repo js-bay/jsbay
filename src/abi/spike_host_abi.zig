@@ -3,7 +3,7 @@
 //! Escargot: Context is thread-affine (Shell creates VM per worker thread). Creating Context on the calling thread then evaluating host globals on the engine thread SEGV's in AtomicString/GC. hostInstall is same-thread only on Escargot: refuse when the engine thread is already running; threadStart refuses if hosts are already installed. Full "create Context on ET" would be a large lifecycle refactor — diminishing returns.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const host_value = @import("host_value.zig");

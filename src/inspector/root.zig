@@ -2,7 +2,6 @@
 const std = @import("std");
 const backend = @import("../backend.zig");
 const inspector_package = @import("inspector");
-const inspector_transport = if (@import("build_options").inspector_transport) @import("inspector_transport") else struct {};
 const Host = @import("inspector_host.zig").InspectorHost;
 const Core = inspector_package.Inspector(Host);
 
@@ -69,12 +68,22 @@ pub fn startWithTransport(instance_id: i32, transport: *Transport, opts: struct 
 /// Convenience API backed by the optional HTTP/WebSocket package.
 pub fn start(instance_id: i32, opts: StartOptions) StartError!*Handle {
     if (comptime !@import("build_options").inspector_transport) return error.UnsupportedFeature;
-    const endpoint = inspector_transport.Transport.initWithOptions(std.heap.c_allocator, opts.port, .{
-        .max_message_bytes = opts.max_message_bytes orelse inspector_transport.default_max_message_bytes,
-        .max_backlog_bytes = opts.max_backlog_bytes orelse inspector_transport.default_max_backlog_bytes,
+    const cdp_transport = @import("cdp_transport");
+    const allocator = std.heap.c_allocator;
+    const endpoint = cdp_transport.Transport.initWithOptions(allocator, opts.port, .{
+        .max_message_bytes = opts.max_message_bytes orelse cdp_transport.default_max_message_bytes,
+        .max_backlog_bytes = opts.max_backlog_bytes orelse cdp_transport.default_max_backlog_bytes,
     }) catch return error.OutOfMemory;
     endpoint.setProtocolJson(protocolJson());
-    return startWithTransport(instance_id, endpoint.asTransport(), .{
+    endpoint.setVersionInfo(.{
+        .browser = "js-bay/0.1",
+        .protocol_version = "1.3",
+        .v8_version = "0",
+        .webkit_version = "0",
+        .user_agent = "js-bay",
+    });
+    const transport = @import("transport_adapter.zig").adapt(allocator, endpoint.asTransport(), dispatcher.transportEventHandler) catch return error.OutOfMemory;
+    return startWithTransport(instance_id, transport, .{
         .title = opts.title,
         .url = opts.url,
         .target_id = opts.target_id,

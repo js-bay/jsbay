@@ -8,11 +8,7 @@ const ar_magic = "!<arch>\n";
 const macho64_le = "\xcf\xfa\xed\xfe\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 
 fn makeTemp(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    var random: [12]u8 = undefined;
-    io.random(&random);
-    const path = try std.fmt.allocPrint(allocator, "/tmp/jsbay-apple-archive-{s}", .{std.fmt.bytesToHex(random, .lower)});
-    try Dir.cwd().createDir(io, path, .default_dir);
-    return path;
+    return @import("distribution_test_support.zig").temp(allocator, io, "jsbay-apple-archive");
 }
 
 fn appendMember(writer: *std.Io.Writer.Allocating, name: []const u8, contents: []const u8) !void {

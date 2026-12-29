@@ -1,6 +1,6 @@
 //! TCP and WebSocket helpers shared by inspector test suites.
 //!
-//! Uses the inspector_transport portable socket layer so the same helpers compile and run on POSIX and Windows.
+//! Uses the cdp_transport portable socket layer so the same helpers compile and run on POSIX and Windows.
 
 const std = @import("std");
 const builtin = @import("builtin");

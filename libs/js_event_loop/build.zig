@@ -5,17 +5,19 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const ohos_sysroot = b.option([]const u8, "ohos-sysroot", "OpenHarmony native sysroot (the native/sysroot directory from the SDK)");
     const ohos = target.result.abi == .ohos or target.result.abi == .ohoseabi;
-    const zev_dep = b.dependency("zev", .{
+    const wake_loop_dep = b.dependency("wake_loop", .{
         .target = target,
         .optimize = optimize,
+        // Match the transport dependency options so Zig shares one wake_loop module.
+        .tsan = false,
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
-    const zev = zev_dep.module("zev");
+    const wake_loop = wake_loop_dep.module("wake_loop");
     const js_event_loop = b.addModule("js_event_loop", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "zev", .module = zev }},
+        .imports = &.{.{ .name = "wake_loop", .module = wake_loop }},
     });
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
@@ -24,7 +26,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "js_event_loop", .module = js_event_loop },
-            .{ .name = "zev", .module = zev },
+            .{ .name = "wake_loop", .module = wake_loop },
         },
     }) });
     b.step("test", "Run JS event-loop package tests").dependOn(&b.addRunArtifact(tests).step);

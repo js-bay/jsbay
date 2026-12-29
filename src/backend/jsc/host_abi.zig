@@ -5,7 +5,7 @@
 const std = @import("std");
 const jsc = @import("jsc_c.zig");
 const common = @import("common.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const instance_map = @import("../../runtime/instance_map.zig");
 const host_value = @import("../../host_value.zig");
 

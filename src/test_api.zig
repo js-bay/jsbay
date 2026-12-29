@@ -26,4 +26,4 @@ pub const value = @import("value/root.zig");
 pub const hyper_value = @import("abi/js_value.zig");
 pub const js_event_loop = @import("js_event_loop");
 pub const paged_slab = @import("paged_slab");
-pub const zev = @import("zev");
+pub const wake_loop = @import("wake_loop");

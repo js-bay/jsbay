@@ -7,7 +7,7 @@
 //! * jscEvalModule / jscImportModule forward to the ObjC bridge, which runs the evaluation and captures any exception or stringified result into malloc'd C strings we then dupe into c_allocator memory.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const types = @import("../../types.zig");
 const types_mod = types;
 const common = @import("common.zig");

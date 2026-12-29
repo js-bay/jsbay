@@ -1,5 +1,5 @@
 const std = @import("std");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 const producer_count = 4;
 const signals_per_producer = 250_000;
@@ -7,7 +7,7 @@ const total_signals = producer_count * signals_per_producer;
 const max_runtime_ms: u64 = 120_000;
 
 const Producer = struct {
-    loop: *zev.Loop,
+    loop: *wake_loop.Loop,
     published: *std.atomic.Value(u32),
     start: *std.atomic.Value(bool),
 
@@ -22,7 +22,7 @@ const Producer = struct {
 
 test "event loop stress: zero-timeout waits and one million concurrent signals" {
     const testing = std.testing;
-    const loop = try zev.Loop.create(std.testing.allocator);
+    const loop = try wake_loop.Loop.create(std.testing.allocator);
     defer loop.destroy();
 
     const initial_generation = loop.wakeGeneration();
@@ -45,13 +45,13 @@ test "event loop stress: zero-timeout waits and one million concurrent signals" 
         spawned += 1;
     }
 
-    const started_ms = zev.monotonicMilliseconds();
+    const started_ms = wake_loop.monotonicMs();
     var timed_out_without_wake = false;
     start.store(true, .release);
     while (published.load(.acquire) < total_signals) {
         const generation = loop.wakeGeneration();
         if (published.load(.acquire) == total_signals) break;
-        if (zev.monotonicMilliseconds() - started_ms >= max_runtime_ms) {
+        if (wake_loop.monotonicMs() - started_ms >= max_runtime_ms) {
             timed_out_without_wake = true;
             break;
         }
@@ -65,7 +65,7 @@ test "event loop stress: zero-timeout waits and one million concurrent signals" 
     for (threads[0..spawned]) |thread| thread.join();
     spawned = 0;
 
-    const elapsed_ms = zev.monotonicMilliseconds() - started_ms;
+    const elapsed_ms = wake_loop.monotonicMs() - started_ms;
     try testing.expect(!timed_out_without_wake);
     try testing.expectEqual(@as(u32, total_signals), published.load(.acquire));
     try testing.expectEqual(@backingInt(initial_generation) +% total_signals, @backingInt(loop.wakeGeneration()));

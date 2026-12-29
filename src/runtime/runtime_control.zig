@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const io = @import("../platform/io.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const instance_map = @import("instance_map.zig");

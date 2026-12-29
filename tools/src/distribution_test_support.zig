@@ -12,7 +12,13 @@ pub fn root(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
 pub fn temp(allocator: std.mem.Allocator, io: std.Io, prefix: []const u8) ![]u8 {
     var random: [12]u8 = undefined;
     io.random(&random);
-    const directory = try std.fmt.allocPrint(allocator, "/tmp/{s}-{s}", .{ prefix, std.fmt.bytesToHex(random, .lower) });
+    const base = testing.environ.getAlloc(allocator, "TMPDIR") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => try allocator.dupe(u8, "/tmp"),
+        else => return err,
+    };
+    defer allocator.free(base);
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    const directory = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}", .{ if (trimmed.len == 0) "/tmp" else trimmed, prefix, std.fmt.bytesToHex(random, .lower) });
     try Dir.cwd().createDir(io, directory, .default_dir);
     return directory;
 }
