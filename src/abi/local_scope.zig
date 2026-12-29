@@ -1574,13 +1574,6 @@ noinline fn runLocalCallbackManyArgs(
     out_local: *u64,
     exc_local: *u64,
 ) ?c_int {
-    if (args.len <= INLINE_ARGS_CAP) {
-        var stack_locals: [INLINE_ARGS_CAP]u64 = undefined;
-        for (args, 0..) |arg, idx| {
-            stack_locals[idx] = boxBorrowedToLocal(frame, arg) orelse return null;
-        }
-        return callback(cb_scope_id, user_data, this_local, args.len, &stack_locals, out_local, exc_local);
-    }
     const heap_locals = allocator.alloc(u64, args.len) catch return null;
     defer allocator.free(heap_locals);
     for (args, 0..) |arg, idx| {
@@ -1604,8 +1597,8 @@ inline fn runLocalCallbackInFrame(
     var rc: c_int = undefined;
     if (args.len == 0) {
         rc = callback(cb_scope_id, user_data, this_local, 0, null, &out_local, &exc_local);
-    } else if (args.len <= 8) {
-        var stack_locals: [8]u64 = undefined;
+    } else if (args.len <= INLINE_ARGS_CAP) {
+        var stack_locals: [INLINE_ARGS_CAP]u64 = undefined;
         for (args, 0..) |arg, idx| {
             stack_locals[idx] = boxBorrowedToLocal(frame, arg) orelse return .{ .error_message = "out of memory" };
         }

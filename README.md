@@ -71,39 +71,70 @@ Start with the [documentation index](docs/readme.md). The most commonly needed g
 
 Run `bash bench/run.sh --backends=quickjs_ng` to compare native calls with the C ABI. The batch suite (`bash bench/interop/run-batch.sh all`) has six runners across the C ABI, Swift, Objective-C, Kotlin/JVM, Node-API, and Harmony N-API. Swift and Objective-C run only on macOS. See [performance](docs/performance.md) for measurement methods and regression checks.
 
-Representative peer highlights (Apple M4, `ReleaseFast` / `-O3`, ns/op, lower is better):
+Representative peer highlights (Apple M6, `16 GiB RAM`, macOS `27.2.1`, Zig `0.17.0`, `ReleaseFast` / `-O3`, median/P50 ns/op, lower is better):
 
-**QuickJS (bellard, 16–18 samples)**
+**QuickJS (bellard, 16–18 samples, default `-Dinspector=true`)**
 
 | Workload | Native QJS | ScriptX | libjs (C) | jsbay | vs ScriptX |
 |---|---:|---:|---:|---:|---:|
-| `call_js_0` (no-rewind) | 12.1 | 36.2 | 55.7 | **22.0** | 0.61x |
-| `call_js_4` (no-rewind) | 21.2 | 61.4 | 69.5 | **36.7** | 0.60x |
-| `callback_host_add` | 19.9 | 50.1 | 49.8 | **40.7** | 0.81x |
-| `property_get_hit` (no-rewind) | 3.0 | 26.9 | 48.1 | **16.5** | 0.61x |
-| `property_get_miss` | 2.3 | 50.2 | N/A | **12.8** | 0.25x |
-| `property_set_overwrite` | 1.8 | 26.4 | 46.8 | **12.2** | 0.46x |
-| `str_16k_utf8_mix` (mixed UTF-8) | 26,848.8 | 26,988.9 | N/A | **13,912.4** | 0.52x |
-| `string_roundtrip_16k` (ASCII SIMD) | 4,923.3 | 4,888.4 | 4,796.5 | **961.7** | 0.20x |
-| `touch_120hz_cold` (host bridge) | 1,297.4 | 1,572.2 | — | **1,482.4** | 0.94x |
-| `sync_invoke_kv_storm` (host bridge) | 1,054.4 | 1,310.9 | — | **1,096.0** | 0.84x |
+| `call_js_0` (no-rewind) | 9.8 | 25.5 | 36.5 | **16.9** | 0.66x |
+| `call_js_4` (no-rewind) | 16.6 | 44.1 | 44.5 | **27.5** | 0.62x |
+| `callback_host_add` | 15.6 | 34.6 | 35.4 | 42.5 | 1.23x |
+| `property_get_hit` (no-rewind) | 2.0 | 19.7 | 30.5 | **11.9** | 0.60x |
+| `property_get_miss` | 2.0 | 40.6 | N/A | **10.4** | 0.26x |
+| `property_set_overwrite` | 1.5 | 20.3 | 31.0 | **9.5** | 0.47x |
+| `str_16k_utf8_mix` (mixed UTF-8) | 20,498.2 | 20,582.9 | N/A | **10,878.6** | 0.53x |
+| `string_roundtrip_16k` (ASCII SIMD) | 3,952.0 | 3,943.3 | 3,960.6 | **717.4** | 0.18x |
+| `game_frame_bin_4k` (`-Dinspector=true`) | 2,290.0 | 2,464.5 | 1,834.6 | **2,298.9** | 0.93x |
+| `game_frame_bin_4k` (`-Dinspector=false`)* | 1,819.6 | 2,081.8 | 1,885.1 | **1,901.8** | 0.91x |
+| `touch_120hz_cold` (host bridge) | 939.5 | 1,131.3 | — | **1,084.5** | 0.96x |
+| `sync_invoke_kv_storm` (host bridge) | 744.6 | 925.6 | — | **801.5** | 0.87x |
 
 **macOS JavaScriptCore (16–18 samples)**
 
 | Workload | Native JSC | ScriptX | libjs (C) | Meta JSI | jsbay (Coop) | vs ScriptX |
 |---|---:|---:|---:|---:|---:|---:|
-| `call_js_0` (no-rewind) | 57.6 | 123.1 | 198.2 | 62.3 | **51.7** | 0.42x |
-| `callback_host_noop` | 27.7 | 57.7 | 223.3 | 92.8 | **50.1** | 0.87x |
-| `callback_host_add` | 64.5 | 118.0 | 271.4 | 132.5 | **66.2** | 0.56x |
-| `property_get_hit` (no-rewind) | 51.2 | 57.7 | 123.0 | 54.4 | **42.8** | 0.74x |
-| `property_set_overwrite` | 29.9 | 42.3 | 98.0 | 31.7 | 55.8 | 1.32x |
-| `vm_str_16k_utf8_mix` (mixed UTF-8) | 15,483.3 | 15,743.2 | 19,051.6 | 16,109.5 | **13,915.9** | 0.88x |
-| `vm_string_roundtrip_16k` (ASCII) | 28,554.5 | 26,262.3 | 15,162.4 | 25,995.5 | **3,792.6** | 0.14x |
-| `touch_120hz_cold` (host bridge) | 491.1 | 811.0 | — | — | **591.9** | 0.73x |
-| `touch_burst_8_in_turn` (host bridge) | 3,924.5 | 6,296.5 | — | — | **4,542.6** | 0.72x |
-| `sync_invoke_kv_storm` (host bridge) | 654.3 | 715.3 | — | — | **602.3** | 0.84x |
+| `call_js_0` (no-rewind) | 59.7 | 110.6 | 168.4 | 62.4 | **45.5** | 0.41x |
+| `callback_host_noop` | 24.2 | 47.8 | 144.0 | 68.4 | **45.9** | 0.96x |
+| `callback_host_add` | 58.4 | 93.6 | 179.0 | 105.3 | **55.6** | 0.59x |
+| `property_get_hit` (no-rewind) | 55.3 | 60.3 | 110.5 | 58.5 | **39.0** | 0.65x |
+| `property_set_overwrite` | 31.2 | 36.8 | 84.6 | 32.3 | 50.8 | 1.38x |
+| `vm_str_16k_utf8_mix` (mixed UTF-8) | 11,230.2 | 12,021.8 | 14,494.8 | 12,002.6 | **10,738.1** | 0.89x |
+| `vm_string_roundtrip_16k` (ASCII) | 6,221.1 | 6,949.8 | 11,944.0 | 7,492.3 | **2,728.1** | 0.39x |
+| `touch_120hz_cold` (host bridge) | 381.3 | 645.1 | — | — | **469.3** | 0.73x |
+| `touch_burst_8_in_turn` (host bridge) | 3,042.0 | 5,004.1 | — | — | **3,487.2** | 0.70x |
+| `sync_invoke_kv_storm` (host bridge) | 320.5 | 622.8 | — | — | **444.9** | 0.71x |
 
-Notes: `jsbay`, `ScriptX`, and `JSI` hold a batch scope/turn while `libjs` opens and closes a handle scope per op. QuickJS `property_get_miss` pre-interns `JSAtom` on Native; `string_roundtrip_16k` uses `jsbay`'s ASCII SIMD path (compare `str_16k_utf8_mix` for mixed UTF-8). On JSC, `jsbay` preserves strict-mode `TypeError` semantics on `property_set_overwrite` (non-writable/frozen targets throw), whereas Native, ScriptX, and JSI call sloppy `JSObjectSetProperty`; `vm_str_16k_utf8_mix` and `vm_string_roundtrip_16k` pass through JS `__strTouch` on all peers. On QuickJS host-bridge scenarios `jsbay` beats or ties ScriptX on 8/8 cases (`0.84x–1.00x`); on JSC `jsbay (Coop)` beats ScriptX on 7/8 cases (`0.72x–0.95x`, `setdata_pub_16k` `1.04x`).
+**Memory footprint (isolated process `phys_footprint` delta, median of 3 runs, KB)**
+
+| Backend | Peer | `idle_1` | `idle_16` | Marginal / engine | `workload_1` |
+|---|---|---:|---:|---:|---:|
+| QuickJS | Native QJS | 160.0 | 2,576.0 | 161.1 | 448.0 |
+| QuickJS | ScriptX | 240.0 | 2,800.0 | 170.7 | 496.0 |
+| QuickJS | libjs (C) | 176.0 | 2,816.0 | 176.0 | 416.0 |
+| QuickJS | jsbay (`-Dinspector=true`) | 1,136.0 | 3,760.0 | 174.9 | 1,456.0 |
+| QuickJS | jsbay (`-Dinspector=false`) | 1,120.0 | 3,728.0 | 173.9 | 1,376.0 |
+| JSC | Native JSC | 2,480.1 | 13,856.1 | 758.4 | 2,864.1 |
+| JSC | ScriptX | 2,480.1 | 13,984.1 | 766.9 | 2,832.1 |
+| JSC | libjs (C) | 2,496.1 | 14,032.1 | 769.1 | 2,880.1 |
+| JSC | Meta JSI | 2,512.1 | 13,888.1 | 758.4 | 2,896.1 |
+| JSC | jsbay | 3,632.1 | 16,800.1 | 877.9 | 4,000.2 |
+
+**Native wiring layers vs Native (`n=1024`, best of 5 samples, ns/row, lower is better)**
+
+| Layer | `quickjs_ng` `turn_loop` | `quickjs_ng` `rec_many` | `quickjs_ng` `call_many` | `jsc` `turn_loop` | `jsc` `rec_many` | `jsc` `call_many` |
+|---|---:|---:|---:|---:|---:|---:|
+| Native C API | 46.3 | 46.5 | 10.9 | 149.2 | 124.1 | 35.8 |
+| `c_abi` | 89.3 (1.93x) | 50.0 (1.08x) | 13.5 (1.24x) | 162.3 (1.09x) | 93.3 (0.75x) | 28.4 (0.79x) |
+| `objc` | 129.8 (2.80x) | 47.2 (1.02x) | 16.6 (1.52x) | 200.0 (1.34x) | 92.6 (0.75x) | 28.0 (0.78x) |
+| `swift` | 250.4 (5.41x) | 47.7 (1.03x) | 14.5 (1.33x) | 327.0 (2.19x) | 93.2 (0.75x) | 28.0 (0.78x) |
+| `jvm_kotlin` | 102.6 (2.22x) | 53.5 (1.15x) | 14.6 (1.34x) | 135.4 (0.91x) | 74.5 (0.60x) | 23.1 (0.65x) |
+| `node_napi` (TA)† | 171.3 (3.70x) | 48.2 (1.04x) | 14.9 (1.37x) | 257.7 (1.73x) | 87.6 (0.71x) | 26.2 (0.73x) |
+| `harmony_napi` (host Node.js, TA)† | 175.1 (3.78x) | 51.2 (1.10x) | 14.9 (1.37x) | 258.0 (1.73x) | 87.4 (0.70x) | 25.9 (0.72x) |
+
+On a HarmonyOS 7.0.1 arm64 emulator (`quickjs_ng`, `n=1024`), `c_abi` vs Native runs `turn_loop` `107.9` vs `46.8 ns` (`2.31x`), `record_call_many` `48.8` vs `46.3 ns` (`1.05x`), and `call_many` `10.7` vs `8.8 ns` (`1.22x`).
+
+Notes: Latency tables show median (`P50`) ns/op for peers and best-of-5 ns/row for wiring layers; ratios are rounded from the displayed values. `jsbay`, `ScriptX`, and `Meta JSI` hold a batch scope/turn while `libjs` opens and closes a handle scope per op. QuickJS `property_get_miss` pre-interns `JSAtom` on Native; `string_roundtrip_16k` uses `jsbay`'s ASCII SIMD path (compare `str_16k_utf8_mix` for mixed UTF-8). `jsbay` beats the public Native C API on `str_16k_utf8_mix` via single-pass UTF-8 transcoding/direct copy (vs `JS_NewStringLen` + `JS_ToCStringLen`), and on several JSC rows via verified NaN-boxing and SIMD UTF-16 `JSStringGetCharactersPtr` reads (vs public `JSValueMakeNumber`/`JSStringGetUTF8CString`); `jvm_kotlin` ran in a separate JVM process with independent JSC JIT tier-up timing. \*On QuickJS, default `-Dinspector=true` enables bytecode debugger hooks; `libjs` (`libqjs`) links `bellard/quickjs#e585640` with patches 001–018 and no inspector hooks, so the `-Dinspector=false` row reflects a separate run with its matched baselines. On JSC, `jsbay` preserves strict-mode `TypeError` semantics on `property_set_overwrite` (non-writable/frozen targets throw), whereas Native, ScriptX, and JSI call sloppy `JSObjectSetProperty`; `vm_str_16k_utf8_mix` and `vm_string_roundtrip_16k` pass through JS `__strTouch` on all peers. The tables show representative host-bridge rows; across all 8 host-bridge scenarios tested in the external peer suite, `jsbay` matched or beat ScriptX on 8/8 QuickJS cases (`0.87x–1.00x`) and `jsbay (Coop)` beat ScriptX on 8/8 JSC cases (`0.70x–0.98x`). Memory figures measure macOS `phys_footprint` delta per fresh process: `jsbay` shows a ~976 KB one-time delta on first engine creation (matching its ~6.9 MB static `__bss` runtime tables faulted in on first use); marginal per-engine cost (`(idle_16 - idle_1) / 15`) matches `ScriptX`/`libjs` on QuickJS (`174.9` vs `170.7–176.0 KB`) and is ~+110 KB (+15%) higher on JSC (`877.9` vs `758.4–769.1 KB`). †In wiring-layer batch runs (`bench/interop/batch/`), the standalone Native C API baseline converts return values on the final row only for `call_many`/`rec_many` (matching fused `*_many_f64`) and uses `JSObjectSetPropertyForKey` on JSC; `node_batch.cjs` and `harmony_batch.cjs` hoist `scope.mark()` outside the inner loop so `n=1024` runs stay below the 65,535 mark limit (retained per contract). Android device/emulator and `.NET` SDK were not installed on this host (`jvm_kotlin` ran on host JDK 17).
 
 ## C API and SDK checks
 

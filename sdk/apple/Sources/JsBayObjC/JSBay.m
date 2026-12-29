@@ -894,7 +894,7 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
     NSUInteger count = arguments.count;
     jsbay_local_t stackHandles[8];
     jsbay_local_t *handles =
-        count <= 8 ? stackHandles : (count ? calloc(count, sizeof(jsbay_local_t)) : NULL);
+        count == 0 ? NULL : (count <= 8 ? stackHandles : calloc(count, sizeof(jsbay_local_t)));
     if (count > 8 && !handles) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
@@ -936,7 +936,7 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
     NSUInteger count = arguments.count;
     jsbay_local_t stackHandles[8];
     jsbay_local_t *handles =
-        count <= 8 ? stackHandles : (count ? calloc(count, sizeof(jsbay_local_t)) : NULL);
+        count == 0 ? NULL : (count <= 8 ? stackHandles : calloc(count, sizeof(jsbay_local_t)));
     if (count > 8 && !handles) {
         if (error)
             *error = JSBayStatusError(JSBAY_OUT_OF_MEMORY);
@@ -1063,7 +1063,6 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
     jsbay_key_t _rawKey;
 }
 @property(nonatomic, weak) JSBayEngine *engine;
-@property(nonatomic) jsbay_key_t rawKey;
 - (instancetype)initWithEngine:(JSBayEngine *)engine rawKey:(jsbay_key_t)rawKey;
 @end
 
@@ -1103,6 +1102,7 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
   @package
     __unsafe_unretained JSBayEngine *_engine;
     jsbay_engine_t _engineID;
+    pthread_t _owner;
 }
 @property(nonatomic) jsbay_scope_t rawScope;
 - (instancetype)initWithEngine:(JSBayEngine *)engine rawScope:(jsbay_scope_t)rawScope;
@@ -1114,6 +1114,7 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
     if ((self = [super init])) {
         _engine = engine;
         _engineID = engine.identifier;
+        _owner = pthread_self();
         _rawScope = rawScope;
     }
     return self;
@@ -1124,6 +1125,11 @@ static NSString *JSBayDataToUTF8String(NSData *data, NSError **error) {
     _engineID = 0;
 }
 - (BOOL)requireActive:(NSError **)error {
+    if (!pthread_equal(_owner, pthread_self())) {
+        if (error)
+            *error = JSBayStatusError(JSBAY_WRONG_THREAD);
+        return NO;
+    }
     if (!_rawScope) {
         if (error)
             *error = JSBayStatusError(JSBAY_STALE_VALUE);

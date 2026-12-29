@@ -658,8 +658,13 @@ static bool string(napi_env env, napi_value input, std::string *out) {
     size_t size = 0;
     if (napi_get_value_string_utf8(env, input, nullptr, 0, &size) != napi_ok)
         return false;
+    if (size < sizeof(stack)) {
+        out->assign(stack, size);
+        return true;
+    }
     out->resize(size);
-    return napi_get_value_string_utf8(env, input, out->data(), size + 1, &copied) == napi_ok;
+    return napi_get_value_string_utf8(env, input, out->data(), size + 1, &copied) == napi_ok &&
+           copied == size;
 }
 static bool boundedString(napi_env env, napi_value input, ConversionBudget *budget,
                           std::string *out) {
@@ -677,8 +682,13 @@ static bool boundedString(napi_env env, napi_value input, ConversionBudget *budg
     if (napi_get_value_string_utf8(env, input, nullptr, 0, &size) != napi_ok ||
         !budget->addBytes(size))
         return false;
+    if (size < sizeof(stack)) {
+        out->assign(stack, size);
+        return true;
+    }
     out->resize(size);
-    return napi_get_value_string_utf8(env, input, out->data(), size + 1, &copied) == napi_ok;
+    return napi_get_value_string_utf8(env, input, out->data(), size + 1, &copied) == napi_ok &&
+           copied == size;
 }
 static jsbay_utf8_t text(const std::string &value) {
     return {reinterpret_cast<const uint8_t *>(value.data()), value.size()};

@@ -30,7 +30,6 @@ pub extern fn jsbay_qjs_JS_IsNumber(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsString(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsSymbol(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsObject(val: qjs.JSValue) c_int;
-pub extern fn jsbay_qjs_new_ascii_string(ctx: ?*qjs.JSContext, ptr: [*]const u8, len: usize) qjs.JSValue;
 pub extern fn jsbay_qjs_new_utf8_string(ctx: ?*qjs.JSContext, ptr: [*]const u8, len: usize, out_invalid: *c_int) qjs.JSValue;
 pub extern fn jsbay_qjs_copy_utf8_into(val: qjs.JSValue, dst: ?[*]u8, cap: usize, out_len: *usize) c_int;
 

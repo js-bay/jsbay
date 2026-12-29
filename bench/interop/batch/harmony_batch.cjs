@@ -46,25 +46,25 @@ try {
       const sliceArr = Array.from(sliceTa)
 
       for (let w = 0; w < warmup; w++) {
+        const m = scope.mark()
         for (let i = 0; i < n; i++) {
-          const m = scope.mark()
           const obj = scope.newObject()
           scope.setKeyNumber(obj, kx, sliceTa[i * 2])
           scope.setKeyNumber(obj, ky, sliceTa[i * 2 + 1])
           checksum += scope.toNumber(scope.call1(r2, g, obj))
-          scope.rewind(m)
         }
+        scope.rewind(m)
       }
       const [turnNs, turnAcc] = measureNs(iters, () => {
         let acc = 0
+        const m = scope.mark()
         for (let i = 0; i < n; i++) {
-          const m = scope.mark()
           const obj = scope.newObject()
           scope.setKeyNumber(obj, kx, sliceTa[i * 2])
           scope.setKeyNumber(obj, ky, sliceTa[i * 2 + 1])
           acc += scope.toNumber(scope.call1(r2, g, obj))
-          scope.rewind(m)
         }
+        scope.rewind(m)
         return acc
       })
       checksum += turnAcc

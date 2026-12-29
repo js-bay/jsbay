@@ -564,11 +564,6 @@ pub fn newArrayBuffer(ctx: ActiveEngine.Context, bytes: []const u8) Result {
 
 pub fn newAsciiString(ctx: ActiveEngine.Context, input: []const u8) Result {
     if (consumeConstructorFault()) return .out_of_memory;
-    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        const c = backend.ActiveEngineModule.c_api;
-        const v = c.jsbay_qjs_new_ascii_string(ctx, input.ptr, input.len);
-        return qjsConstructorResult(ctx, v);
-    }
     if (comptime backend.isV8Backend(backend.active_backend)) {
         const c = @import("../backend/v8/c_api.zig");
         const v = c.v8_new_ascii_string(ctx, input.ptr, input.len);
@@ -990,7 +985,7 @@ fn jscBufferExceptionWindow(ctx: ActiveEngine.Context, exception: @import("../ba
     return .{ .exception = ActiveEngine.dupValue(ctx, thrown) };
 }
 
-fn jscBufferExceptionBorrow(ctx: ActiveEngine.Context, exception: @import("../backend/jsc.zig").jsc.JSValueRef) BorrowedBufferResult {
+pub fn jscBufferExceptionBorrow(ctx: ActiveEngine.Context, exception: @import("../backend/jsc.zig").jsc.JSValueRef) BorrowedBufferResult {
     return switch (jscBufferExceptionWindow(ctx, exception)) {
         .ok => unreachable,
         .exception => |e| .{ .exception = e },

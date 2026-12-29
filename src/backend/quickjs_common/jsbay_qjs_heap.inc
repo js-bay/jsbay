@@ -190,14 +190,6 @@ void JS_WalkHeapGraph(JSRuntime *rt, JSHeapGraphNodeVisitor *visit_node,
 #endif
 }
 
-/* Allocate a pure 7-bit ASCII JSString directly once the caller already validated ASCII. */
-JSValue jsbay_qjs_new_ascii_string(JSContext *ctx, const char *ptr, size_t len)
-{
-    if (len == 0 || len > JS_STRING_LEN_MAX)
-        return JS_NewStringLen(ctx, ptr, len);
-    return js_new_string8_len(ctx, ptr, (int)len);
-}
-
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -352,6 +344,101 @@ static int jsbay_qjs_decode_utf8_to_u8(const uint8_t *src, size_t len, size_t as
     return 0;
 }
 
+/* Strictly validate UTF-8 and compute exact QuickJS code-unit length (UTF-16 units) and width.
+ * Returns 0 on valid UTF-8, or -1 on invalid UTF-8. */
+static int jsbay_qjs_measure_utf8(const uint8_t *src, size_t len, size_t ascii_prefix,
+                                  size_t *out_len, int *out_is_wide)
+{
+    size_t i = ascii_prefix;
+    size_t units = ascii_prefix;
+    int is_wide = 0;
+    while (i < len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80U) {
+            i += 1;
+            units += 1;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 2 > len) return -1;
+            uint8_t b1 = src[i + 1];
+            if ((b1 & 0xC0U) != 0x80U) return -1;
+            uint32_t cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(b1 & 0x3FU);
+            if (cp > 0xFFU) is_wide = 1;
+            i += 2;
+            units += 1;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 3 > len) return -1;
+            uint8_t b1 = src[i + 1], b2 = src[i + 2];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return -1;
+            if (b0 == 0xE0U && b1 < 0xA0U) return -1;
+            if (b0 == 0xEDU && b1 >= 0xA0U) return -1;
+            is_wide = 1;
+            i += 3;
+            units += 1;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 4 > len) return -1;
+            uint8_t b1 = src[i + 1], b2 = src[i + 2], b3 = src[i + 3];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return -1;
+            if (b0 == 0xF0U && b1 < 0x90U) return -1;
+            if (b0 == 0xF4U && b1 >= 0x90U) return -1;
+            is_wide = 1;
+            i += 4;
+            units += 2;
+        } else {
+            return -1;
+        }
+    }
+    *out_len = units;
+    *out_is_wide = is_wide;
+    return 0;
+}
+
+/* Exact-size fallback used when input byte length exceeds JS_STRING_LEN_MAX or optimistic
+ * pre-allocation hits JS_SetMemoryLimit. Preserves *out_invalid=1 precedence over OOM. */
+static JSValue jsbay_qjs_new_utf8_string_exact(JSContext *ctx, const uint8_t *src, size_t len,
+                                               size_t ascii_prefix, int *out_invalid)
+{
+    size_t units = 0;
+    int is_wide = 0;
+    if (jsbay_qjs_measure_utf8(src, len, ascii_prefix, &units, &is_wide) < 0) {
+        *out_invalid = 1;
+        return JS_UNDEFINED;
+    }
+    if (units > JS_STRING_LEN_MAX)
+        return JS_EXCEPTION;
+    JSString *s = js_alloc_string_rt(ctx->rt, (int)units, is_wide);
+    if (!s)
+        return JS_EXCEPTION;
+    if (!is_wide) {
+        size_t w = 0, resume_i = 0;
+#ifdef JS_EXTERN
+        uint8_t *d8 = str8(s);
+#else
+        uint8_t *d8 = s->u.str8;
+#endif
+        if (ascii_prefix > 0) memcpy(d8, src, ascii_prefix);
+        if (jsbay_qjs_decode_utf8_to_u8(src, len, ascii_prefix, d8, &w, &resume_i) != 0 || w != units) {
+            js_free_string(ctx->rt, s);
+            *out_invalid = 1;
+            return JS_UNDEFINED;
+        }
+        d8[units] = '\0';
+    } else {
+        size_t w = 0;
+#ifdef JS_EXTERN
+        uint16_t *d16 = str16(s);
+#else
+        uint16_t *d16 = s->u.str16;
+#endif
+        if (jsbay_qjs_decode_utf8_to_u16(src, len, ascii_prefix, d16, &w) != 0 || w != units) {
+            js_free_string(ctx->rt, s);
+            *out_invalid = 1;
+            return JS_UNDEFINED;
+        }
+    }
+    s->len = (int)units;
+    return JS_MKPTR(JS_TAG_STRING, s);
+}
+
 /* Strictly validate UTF-8 and construct a JSString in a single pass without redundant validation or widening reallocations. Sets *out_invalid=1 (returning JS_UNDEFINED, no pending exception) on invalid UTF-8, or returns JS_EXCEPTION on OOM/length overflow (caller validates UTF-8 on OOM to preserve InvalidArgument precedence). */
 JSValue jsbay_qjs_new_utf8_string(JSContext *ctx, const char *ptr, size_t len, int *out_invalid)
 {
@@ -359,9 +446,12 @@ JSValue jsbay_qjs_new_utf8_string(JSContext *ctx, const char *ptr, size_t len, i
     size_t ascii_prefix, w = 0, resume_i = 0;
     uint8_t first;
     *out_invalid = 0;
-    if (len > JS_STRING_LEN_MAX)
-        return JS_EXCEPTION;
     ascii_prefix = (len == 0) ? 0 : jsbay_qjs_ascii_prefix_len(src, len);
+    if (len > JS_STRING_LEN_MAX) {
+        if (ascii_prefix == len)
+            return JS_EXCEPTION;
+        return jsbay_qjs_new_utf8_string_exact(ctx, src, len, ascii_prefix, out_invalid);
+    }
     if (len == 0 || ascii_prefix == len) {
         JSString *s8 = js_alloc_string_rt(ctx->rt, (int)len, 0);
         uint8_t *d8;
@@ -387,7 +477,7 @@ JSValue jsbay_qjs_new_utf8_string(JSContext *ctx, const char *ptr, size_t len, i
         uint8_t *d8;
         int rc;
         if (!s8)
-            return JS_EXCEPTION;
+            return jsbay_qjs_new_utf8_string_exact(ctx, src, len, ascii_prefix, out_invalid);
 #ifdef JS_EXTERN
         d8 = str8(s8);
 #else
@@ -422,7 +512,7 @@ JSValue jsbay_qjs_new_utf8_string(JSContext *ctx, const char *ptr, size_t len, i
             js_free_string(ctx->rt, s8);
             s16 = js_alloc_string_rt(ctx->rt, (int)cap16, 1);
             if (!s16)
-                return JS_EXCEPTION;
+                return jsbay_qjs_new_utf8_string_exact(ctx, src, len, ascii_prefix, out_invalid);
 #ifdef JS_EXTERN
             d16 = str16(s16);
 #else
@@ -443,7 +533,7 @@ JSValue jsbay_qjs_new_utf8_string(JSContext *ctx, const char *ptr, size_t len, i
         JSString *s16 = js_alloc_string_rt(ctx->rt, (int)len, 1);
         uint16_t *d16;
         if (!s16)
-            return JS_EXCEPTION;
+            return jsbay_qjs_new_utf8_string_exact(ctx, src, len, ascii_prefix, out_invalid);
 #ifdef JS_EXTERN
         d16 = str16(s16);
 #else

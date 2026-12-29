@@ -1682,11 +1682,6 @@ public final class Engine {
     if let loopRestoreFailure { throw JsBayError.status(loopRestoreFailure) }
     try requireOK(jsbay_engine_loop_status(id))
   }
-  fileprivate func requireTurnOpen() throws {
-    guard isOpen else { throw JsBayError.engineClosed }
-    try requireOwner()
-    if let loopRestoreFailure { throw JsBayError.status(loopRestoreFailure) }
-  }
   fileprivate func requireOK(_ status: jsbay_status_t) throws {
     if status.rawValue != JSBAY_OK.rawValue { throw JsBayError.status(Int32(status.rawValue)) }
   }
@@ -1980,11 +1975,11 @@ public final class TurnScope {
 
   @inline(__always)
   private func requireActiveScope() throws -> UInt64 {
+    guard pthread_equal(owner, pthread_self()) != 0 else { throw JsBayError.wrongThread }
     guard scope != 0, let eng = activeEngine else {
       throw JsBayError.status(JsBayStatus.staleValue)
     }
     guard eng.isOpen else { throw JsBayError.engineClosed }
-    guard pthread_equal(owner, pthread_self()) != 0 else { throw JsBayError.wrongThread }
     if let loopRestoreFailure = eng.loopRestoreFailure {
       throw JsBayError.status(loopRestoreFailure)
     }
@@ -2408,57 +2403,26 @@ public final class TurnScope {
     if count == 0 {
       return try body(nil)
     }
-    if count <= 16 {
-      var stack:
-        (
-          UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
-          UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
-        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-      return try withUnsafeMutablePointer(to: &stack) { tuplePtr in
-        let rawKeys = UnsafeMutableRawPointer(tuplePtr).assumingMemoryBound(to: UInt64.self)
-        try keys.withUnsafeBufferPointer { kp in
-          if let base = kp.baseAddress {
-            for i in 0..<count {
-              let key = base[i]
-              guard key.engineID == expectedEngineID, key.rawKey != 0 else {
-                throw JsBayError.status(JsBayStatus.staleValue)
-              }
-              rawKeys[i] = key.rawKey
-            }
-          } else {
-            for i in 0..<count {
-              let key = keys[i]
-              guard key.engineID == expectedEngineID, key.rawKey != 0 else {
-                throw JsBayError.status(JsBayStatus.staleValue)
-              }
-              rawKeys[i] = key.rawKey
-            }
-          }
-        }
-        return try body(rawKeys)
-      }
+    guard count <= 16 else {
+      throw JsBayError.status(Int32(JSBAY_INVALID_ARGUMENT.rawValue))
     }
-    return try withUnsafeTemporaryAllocation(of: UInt64.self, capacity: count) { rawKeys in
+    var stack:
+      (
+        UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+        UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+      ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    return try withUnsafeMutablePointer(to: &stack) { tuplePtr in
+      let rawKeys = UnsafeMutableRawPointer(tuplePtr).assumingMemoryBound(to: UInt64.self)
       try keys.withUnsafeBufferPointer { kp in
-        if let base = kp.baseAddress {
-          for i in 0..<count {
-            let key = base[i]
-            guard key.engineID == expectedEngineID, key.rawKey != 0 else {
-              throw JsBayError.status(JsBayStatus.staleValue)
-            }
-            rawKeys[i] = key.rawKey
+        for i in 0..<count {
+          let key = kp.baseAddress.map { $0[i] } ?? keys[i]
+          guard key.engineID == expectedEngineID, key.rawKey != 0 else {
+            throw JsBayError.status(JsBayStatus.staleValue)
           }
-        } else {
-          for i in 0..<count {
-            let key = keys[i]
-            guard key.engineID == expectedEngineID, key.rawKey != 0 else {
-              throw JsBayError.status(JsBayStatus.staleValue)
-            }
-            rawKeys[i] = key.rawKey
-          }
+          rawKeys[i] = key.rawKey
         }
       }
-      return try body(rawKeys.baseAddress)
+      return try body(rawKeys)
     }
   }
 

@@ -1102,15 +1102,17 @@ pub inline fn localCopyBufferIntoWithFrame(frame: *LocalFrame, local_val: u64, d
         .ok => {},
         .buffer_too_small, .invalid_argument => return error.InvalidArgument,
         .out_of_memory => return error.OutOfMemory,
-        .exception => |e| {
-            if (frame.inst.isTeardownPendingAtomic()) {
-                ActiveEngine.freeValue(frame.ctx, e);
-                return error.InstanceNotFound;
-            }
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
-            return error.Exception;
-        },
+        .exception => |e| return finishBorrowException(frame, e, out_exception),
     }
+}
+
+fn finishBorrowException(frame: *LocalFrame, e: ActiveEngine.Value, out_exception: *u64) ScopeError {
+    if (frame.inst.isTeardownPendingAtomic()) {
+        ActiveEngine.freeValue(frame.ctx, e);
+        return error.InstanceNotFound;
+    }
+    out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+    return error.Exception;
 }
 
 pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBorrowFn, user_data: ?*anyopaque, out_exception: *u64) ScopeError!c_int {
@@ -1150,7 +1152,15 @@ pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBor
                 if (!known_ab and (flags & FLAG_IS_OBJ) != 0) {
                     var type_exc: m.jsc.JSValueRef = null;
                     const kind = m.jsc.JSValueGetTypedArrayType(ctx_ref, val, &type_exc);
-                    if (type_exc == null and kind == m.jsc.kJSTypedArrayTypeArrayBuffer) {
+                    if (type_exc != null) {
+                        return switch (api_backend.jscBufferExceptionBorrow(frame.ctx, type_exc)) {
+                            .ok => unreachable,
+                            .invalid_argument => error.InvalidArgument,
+                            .out_of_memory => error.OutOfMemory,
+                            .exception => |e| finishBorrowException(frame, e, out_exception),
+                        };
+                    }
+                    if (kind == m.jsc.kJSTypedArrayTypeArrayBuffer) {
                         flags |= ls.FLAG_IS_ARRAY_BUFFER;
                         frame.inline_flags[hint] = flags;
                         known_ab = true;
@@ -1160,17 +1170,31 @@ pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBor
                     const buffer: m.jsc.JSObjectRef = @constCast(val);
                     var exception: m.jsc.JSValueRef = null;
                     const ab_len = m.jsc.JSObjectGetArrayBufferByteLength(ctx_ref, buffer, &exception);
-                    if (exception == null and ab_len > 0) {
+                    if (exception != null) {
+                        return switch (api_backend.jscBufferExceptionBorrow(frame.ctx, exception)) {
+                            .ok => unreachable,
+                            .invalid_argument => error.InvalidArgument,
+                            .out_of_memory => error.OutOfMemory,
+                            .exception => |e| finishBorrowException(frame, e, out_exception),
+                        };
+                    }
+                    if (ab_len > 0) {
                         const ptr = m.jsc.JSObjectGetArrayBufferBytesPtr(ctx_ref, buffer, &exception);
-                        if (exception == null) {
-                            const raw = ptr orelse return error.OutOfMemory;
-                            var borrow_guard = engine_thread.BufferBorrowGuard{ .instance_id = frame.instance_id };
-                            borrow_guard.enter();
-                            defer borrow_guard.exit();
-                            const rc = cb(@as([*]const u8, @ptrCast(raw)), ab_len, user_data);
-                            if (rc == 1) return error.InvalidArgument;
-                            return rc;
+                        if (exception != null) {
+                            return switch (api_backend.jscBufferExceptionBorrow(frame.ctx, exception)) {
+                                .ok => unreachable,
+                                .invalid_argument => error.InvalidArgument,
+                                .out_of_memory => error.OutOfMemory,
+                                .exception => |e| finishBorrowException(frame, e, out_exception),
+                            };
                         }
+                        const raw = ptr orelse return error.OutOfMemory;
+                        var borrow_guard = engine_thread.BufferBorrowGuard{ .instance_id = frame.instance_id };
+                        borrow_guard.enter();
+                        defer borrow_guard.exit();
+                        const rc = cb(@as([*]const u8, @ptrCast(raw)), ab_len, user_data);
+                        if (rc == 1) return error.InvalidArgument;
+                        return rc;
                     }
                 }
             }
@@ -1187,14 +1211,7 @@ pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBor
         .ok => |b| b,
         .invalid_argument => return error.InvalidArgument,
         .out_of_memory => return error.OutOfMemory,
-        .exception => |e| {
-            if (frame.inst.isTeardownPendingAtomic()) {
-                ActiveEngine.freeValue(frame.ctx, e);
-                return error.InstanceNotFound;
-            }
-            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
-            return error.Exception;
-        },
+        .exception => |e| return finishBorrowException(frame, e, out_exception),
     };
     defer borrowed.deinit(frame.ctx);
     var borrow_guard = engine_thread.BufferBorrowGuard{ .instance_id = frame.instance_id };
