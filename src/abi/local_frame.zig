@@ -22,8 +22,13 @@ const FLAG_OWNED = ls.FLAG_OWNED;
 const FLAG_JSC_STRING_REF = ls.FLAG_JSC_STRING_REF;
 const TurnState = ls.TurnState;
 
-pub threadlocal var top_local_frame: ?*LocalFrame = null;
-pub threadlocal var tl_reclaiming_depth: u32 = 0;
+pub const ThreadState = struct {
+    top_frame: ?*LocalFrame = null,
+    active_turn: ?*TurnState = null,
+    reclaiming_depth: u32 = 0,
+};
+
+pub threadlocal var tl: ThreadState = .{};
 
 pub const SlotChunk = struct {
     vals: [CHUNK_SIZE]ActiveEngine.Value,
@@ -50,8 +55,8 @@ pub const LocalFrame = struct {
     rewind_epoch_dirty: bool = false,
     has_cleanup: bool = false,
     current_gen: LocalToken = 0,
-    next_mark_epoch: u32 = 1,
-    jsc_call_fn_ptr: ?*anyopaque = null,
+    jsc_call_fn_ptr: if (backend.active_traits.uses_jsc_c_api) ?*anyopaque else void = if (backend.active_traits.uses_jsc_c_api) null else {},
+    jsc_set_strict_ptr: if (backend.active_traits.uses_jsc_c_api) ?*anyopaque else void = if (backend.active_traits.uses_jsc_c_api) null else {},
     pending_json_local: u64 = 0,
     pending_json_bytes: ?[]u8 = null,
     pending_utf8_local: u64 = 0,
@@ -90,16 +95,30 @@ pub const LocalFrame = struct {
     }
 
     pub fn deinitSlotsFrom(self: *LocalFrame, start: usize) void {
-        const ctx = self.ctx;
-        if (start < self.cursor) {
-            self.rewind_epoch_dirty = true;
-            self.clearPendingJson();
-            self.clearPendingUtf8();
+        if (start >= self.cursor) return;
+        self.rewind_epoch_dirty = true;
+        // Fast path when no slot owns a VM ref, JSC string ref, pending buffer, or overflow chunk.
+        if (!self.has_cleanup and self.cursor <= INLINE_SLOTS_CAP) {
+            while (self.cursor > start) {
+                self.cursor -= 1;
+                const idx = self.cursor;
+                self.inline_tokens[idx] = 0;
+                self.inline_flags[idx] = 0;
+                if (comptime backend.active_traits.uses_jsc_c_api) {
+                    const slot_ptr: *volatile ActiveEngine.Value = &self.inline_vals[idx];
+                    slot_ptr.* = null;
+                }
+            }
+            return;
         }
+        const ctx = self.ctx;
+        self.clearPendingJson();
+        self.clearPendingUtf8();
+        const tl_ptr = &tl;
         self.reclaiming = true;
-        tl_reclaiming_depth += 1;
+        tl_ptr.reclaiming_depth += 1;
         defer {
-            tl_reclaiming_depth -= 1;
+            tl_ptr.reclaiming_depth -= 1;
             self.reclaiming = false;
         }
         while (self.cursor > start) {
@@ -183,6 +202,14 @@ pub const LocalFrame = struct {
         const call_fn = @import("../backend/jsc/value.zig").functionCall(self.ctx) orelse return null;
         self.jsc_call_fn_ptr = @ptrCast(@constCast(call_fn));
         return call_fn;
+    }
+
+    pub inline fn getJscSetStrict(self: *LocalFrame) ?@import("../backend/jsc.zig").jsc.JSObjectRef {
+        if (comptime !backend.active_traits.uses_jsc_c_api) return null;
+        if (self.jsc_set_strict_ptr) |p| return @as(@import("../backend/jsc.zig").jsc.JSObjectRef, @ptrCast(p));
+        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(self.ctx)) orelse return null;
+        self.jsc_set_strict_ptr = @ptrCast(@constCast(intrinsics.set_strict));
+        return intrinsics.set_strict;
     }
 
     pub fn pushBackendOwned(self: *LocalFrame, val: ActiveEngine.Value, owns_vm_ref: bool) ?u64 {
@@ -377,7 +404,7 @@ pub const LocalFrame = struct {
 
 pub inline fn findActiveScope(scope_token: u64) ?*LocalFrame {
     if (scope_token == 0) return null;
-    if (top_local_frame) |top| {
+    if (tl.top_frame) |top| {
         if (top.scope_id == scope_token) return top;
         return findActiveScopeSlow(top.prev, scope_token);
     }
@@ -393,7 +420,7 @@ noinline fn findActiveScopeSlow(start: ?*LocalFrame, scope_token: u64) ?*LocalFr
 }
 
 noinline fn hasReclaimingFrameForInstance(instance_id: i32) bool {
-    var cur = top_local_frame;
+    var cur = tl.top_frame;
     while (cur) |f| : (cur = f.prev) {
         if (f.reclaiming and f.instance_id == instance_id) return true;
     }
@@ -401,7 +428,7 @@ noinline fn hasReclaimingFrameForInstance(instance_id: i32) bool {
 }
 
 pub inline fn checkScopeOperationalWithFlags(frame: *LocalFrame) ScopeError!u32 {
-    if (host_wake.isNotifying() or frame.reclaiming or (tl_reclaiming_depth != 0 and hasReclaimingFrameForInstance(frame.instance_id)) or engine_thread.isBufferBorrowActive(frame.instance_id)) return error.InvalidArgument;
+    if (host_wake.isNotifying() or frame.reclaiming or (tl.reclaiming_depth != 0 and hasReclaimingFrameForInstance(frame.instance_id)) or engine_thread.isBufferBorrowActive(frame.instance_id)) return error.InvalidArgument;
     const flags = frame.inst.op_flags.load(.acquire);
     if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) return error.InstanceNotFound;
     if (frame.inst.loop.hasFailedFast()) return error.LoopFailed;

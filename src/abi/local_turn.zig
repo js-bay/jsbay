@@ -26,8 +26,6 @@ pub const TurnState = struct {
     aborted_err: ?ScopeError = null,
 };
 
-pub threadlocal var active_turn: ?*TurnState = null;
-
 pub const JscTurnLaunch = struct {
     inst: *instance_map.EngineInstance,
     thread_state: *engine_thread.InstanceThreadState,
@@ -285,7 +283,7 @@ pub const OpExecution = struct {
 };
 
 pub fn currentTurnForInstance(inst: *instance_map.EngineInstance) ?*TurnState {
-    var cur = active_turn;
+    var cur = ls.local_frame.tl.active_turn;
     while (cur) |ts| : (cur = ts.prev) {
         if (ts.instance_id == inst.instance_id and ts.generation == inst.generation) return ts;
     }
@@ -301,9 +299,10 @@ pub fn runTurnScopeFrame(
     callback: LocalScopeCallback,
     user_data: ?*anyopaque,
 ) c_int {
+    const tl_ptr = &ls.local_frame.tl;
     var frame = LocalFrame{
         .scope_id = allocScopeId(),
-        .prev = ls.local_frame.top_local_frame,
+        .prev = tl_ptr.top_frame,
         .instance_id = inst.instance_id,
         .engine_generation = inst.generation,
         .allocator = allocator,
@@ -314,9 +313,9 @@ pub fn runTurnScopeFrame(
         .in_turn = turn_state != null,
         .turn_state = turn_state,
     };
-    ls.local_frame.top_local_frame = &frame;
+    tl_ptr.top_frame = &frame;
     defer {
-        ls.local_frame.top_local_frame = frame.prev;
+        tl_ptr.top_frame = frame.prev;
         frame.deinitAll();
     }
     return callback(frame.scope_id, user_data);
@@ -363,14 +362,15 @@ pub fn runAdmittedOuterTurn(
     defer if (!exec_closed) execution.end();
 
     const ctrl = @atomicLoad(?*runtime_control.InterruptState, &inst.control_state, .acquire);
+    const tl_ptr = &ls.local_frame.tl;
     var turn = TurnState{
-        .prev = active_turn,
+        .prev = tl_ptr.active_turn,
         .instance_id = inst.instance_id,
         .generation = inst.generation,
         .control_state = ctrl,
     };
-    active_turn = &turn;
-    defer active_turn = turn.prev;
+    tl_ptr.active_turn = &turn;
+    defer tl_ptr.active_turn = turn.prev;
 
     const cb_status: c_int = if ((comptime backend.active_traits.uses_jsc_c_api) and inst.execution_policy != .cooperative) blk: {
         const m = @import("../backend/jsc.zig");

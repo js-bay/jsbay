@@ -906,6 +906,14 @@ struct SwiftConsumer {
       } catch let error as JsBayError {
         guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
       }
+      do {
+        try turn.withBufferBytes(borrowAb) { _ in
+          _ = try turn.toNumber(TurnScope.int32(42))
+        }
+        fatalError("toNumber inside borrow should fail scope operational check")
+      } catch let error as JsBayError {
+        guard error.statusCode == JsBayStatus.invalidArgument else { throw error }
+      }
     }
     print("PASS: Swift TurnScope/PropertyKey/bindLocal/recordCallMany")
   }

@@ -62,7 +62,6 @@ fn fuzzTranscodeUtf16ToUtf8(_: void, smith: *std.testing.Smith) !void {
     var tiny: [7]u8 = undefined;
     _ = simd_utf.transcodeUtf16ToUtf8(&tiny, units[0..unit_count]) catch |err| switch (err) {
         error.NoSpaceLeft => return,
-        else => return err,
     };
 }
 

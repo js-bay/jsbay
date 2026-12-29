@@ -782,12 +782,12 @@ public final class Engine {
   }
 
   public let id: jsbay_engine_t
-  private let owner: pthread_t
+  fileprivate let owner: pthread_t
   private let allowMainRunLoopAttach: Bool
   private let synchronous: Bool
   private var callbackScopes: [CallbackScope] = []
   private var loopBinding: UnsafeMutableRawPointer?
-  private var loopRestoreFailure: Int32?
+  fileprivate var loopRestoreFailure: Int32?
   fileprivate private(set) var isOpen = true
   private var teardownPending = false
 
@@ -1682,11 +1682,6 @@ public final class Engine {
     if let loopRestoreFailure { throw JsBayError.status(loopRestoreFailure) }
     try requireOK(jsbay_engine_loop_status(id))
   }
-  fileprivate func requireTurnOpen() throws {
-    guard isOpen else { throw JsBayError.engineClosed }
-    try requireOwner()
-    if let loopRestoreFailure { throw JsBayError.status(loopRestoreFailure) }
-  }
   fileprivate func requireOK(_ status: jsbay_status_t) throws {
     if status.rawValue != JSBAY_OK.rawValue { throw JsBayError.status(Int32(status.rawValue)) }
   }
@@ -1905,12 +1900,14 @@ public final class Engine {
 
 public final class PropertyKey {
   fileprivate weak var engine: Engine?
+  fileprivate let engineID: jsbay_engine_t
   fileprivate var rawKey: UInt64
 
   public var rawHandle: UInt64 { rawKey }
 
   fileprivate init(engine: Engine, rawKey: UInt64) {
     self.engine = engine
+    self.engineID = engine.id
     self.rawKey = rawKey
   }
 
@@ -1958,31 +1955,74 @@ public final class TurnScope {
   }
 
   public unowned let engine: Engine
+  private unowned(unsafe) var activeEngine: Engine?
+  private let engineID: jsbay_engine_t
+  private let owner: pthread_t
   private var scope: UInt64
 
   fileprivate init(engine: Engine, scope: UInt64) {
     self.engine = engine
+    self.activeEngine = engine
+    self.engineID = engine.id
+    self.owner = engine.owner
     self.scope = scope
   }
 
-  fileprivate func invalidate() { scope = 0 }
+  fileprivate func invalidate() {
+    scope = 0
+    activeEngine = nil
+  }
 
-  private func requireActive() throws -> UInt64 {
-    guard scope != 0 else { throw JsBayError.status(JsBayStatus.staleValue) }
-    try engine.requireTurnOpen()
+  @inline(__always)
+  private func requireActiveScope() throws -> UInt64 {
+    guard pthread_equal(owner, pthread_self()) != 0 else { throw JsBayError.wrongThread }
+    guard scope != 0, let eng = activeEngine else {
+      throw JsBayError.status(JsBayStatus.staleValue)
+    }
+    guard eng.isOpen else { throw JsBayError.engineClosed }
+    if let loopRestoreFailure = eng.loopRestoreFailure {
+      throw JsBayError.status(loopRestoreFailure)
+    }
     return scope
   }
 
+  @inline(__always)
+  private func requireOK(_ status: jsbay_status_t) throws {
+    if status.rawValue != JSBAY_OK.rawValue {
+      throw JsBayError.status(Int32(status.rawValue))
+    }
+  }
+
+  @inline(never)
+  private func checkResultSlow(_ active: UInt64, _ status: jsbay_status_t, _ exception: UInt64)
+    throws
+  {
+    guard let eng = activeEngine else {
+      throw JsBayError.status(Int32(status.rawValue))
+    }
+    try eng.checkTurnResult(active, status, exception)
+  }
+
+  @inline(__always)
+  private func checkResult(_ active: UInt64, _ status: jsbay_status_t, _ exception: UInt64) throws {
+    if status.rawValue == JSBAY_OK.rawValue && exception == 0 { return }
+    try checkResultSlow(active, status, exception)
+  }
+
+  private func requireActive() throws -> UInt64 {
+    return try requireActiveScope()
+  }
+
   public func mark() throws -> UInt64 {
-    let active = try requireActive()
+    let active = try requireActiveScope()
     var out: UInt64 = 0
-    try engine.requireOK(jsbay_scope_mark(active, &out))
+    try requireOK(jsbay_scope_mark(active, &out))
     return out
   }
 
   public func rewind(_ mark: UInt64) throws {
-    let active = try requireActive()
-    try engine.requireOK(jsbay_scope_rewind(active, mark))
+    let active = try requireActiveScope()
+    try requireOK(jsbay_scope_rewind(active, mark))
   }
 
   public func escape(_ value: UInt64) throws -> UInt64 {
@@ -2024,16 +2064,16 @@ public final class TurnScope {
   }
 
   public func newObject() throws -> UInt64 {
-    let active = try requireActive()
+    let active = try requireActiveScope()
     var out: UInt64 = 0
-    try engine.requireOK(jsbay_local_new_object(active, &out))
+    try requireOK(jsbay_local_new_object(active, &out))
     return out
   }
 
   public func newArray() throws -> UInt64 {
-    let active = try requireActive()
+    let active = try requireActiveScope()
     var out: UInt64 = 0
-    try engine.requireOK(jsbay_local_new_array(active, &out))
+    try requireOK(jsbay_local_new_array(active, &out))
     return out
   }
 
@@ -2092,9 +2132,9 @@ public final class TurnScope {
   }
 
   public func toNumber(_ value: UInt64) throws -> Double {
-    let active = try requireActive()
+    let active = try requireActiveScope()
     var out = 0.0
-    try engine.requireOK(jsbay_local_to_number(active, value, &out))
+    try requireOK(jsbay_local_to_number(active, value, &out))
     return out
   }
 
@@ -2160,14 +2200,14 @@ public final class TurnScope {
   }
 
   public func get(_ object: UInt64, key: PropertyKey) throws -> UInt64 {
-    let active = try requireActive()
-    guard key.rawKey != 0, key.engine === engine else {
+    let active = try requireActiveScope()
+    guard key.rawKey != 0, key.engineID == engineID else {
       throw JsBayError.status(JsBayStatus.staleValue)
     }
     var out: UInt64 = 0
     var exception: UInt64 = 0
     let status = jsbay_local_get_key(active, object, key.rawKey, &out, &exception)
-    try engine.checkTurnResult(active, status, exception)
+    try checkResult(active, status, exception)
     return out
   }
 
@@ -2190,13 +2230,13 @@ public final class TurnScope {
   }
 
   public func set(_ object: UInt64, key: PropertyKey, to value: UInt64) throws {
-    let active = try requireActive()
-    guard key.rawKey != 0, key.engine === engine else {
+    let active = try requireActiveScope()
+    guard key.rawKey != 0, key.engineID == engineID else {
       throw JsBayError.status(JsBayStatus.staleValue)
     }
     var exception: UInt64 = 0
     let status = jsbay_local_set_key(active, object, key.rawKey, value, &exception)
-    try engine.checkTurnResult(active, status, exception)
+    try checkResult(active, status, exception)
   }
 
   public func set(_ object: UInt64, index: UInt32, to value: UInt64) throws {
@@ -2218,14 +2258,14 @@ public final class TurnScope {
   }
 
   public func has(_ object: UInt64, key: PropertyKey) throws -> Bool {
-    let active = try requireActive()
-    guard key.rawKey != 0, key.engine === engine else {
+    let active = try requireActiveScope()
+    guard key.rawKey != 0, key.engineID == engineID else {
       throw JsBayError.status(JsBayStatus.staleValue)
     }
     var found = false
     var exception: UInt64 = 0
     let status = jsbay_local_has_key(active, object, key.rawKey, &found, &exception)
-    try engine.checkTurnResult(active, status, exception)
+    try checkResult(active, status, exception)
     return found
   }
 
@@ -2241,14 +2281,14 @@ public final class TurnScope {
   }
 
   public func delete(_ object: UInt64, key: PropertyKey) throws -> Bool {
-    let active = try requireActive()
-    guard key.rawKey != 0, key.engine === engine else {
+    let active = try requireActiveScope()
+    guard key.rawKey != 0, key.engineID == engineID else {
       throw JsBayError.status(JsBayStatus.staleValue)
     }
     var deleted = false
     var exception: UInt64 = 0
     let status = jsbay_local_delete_key(active, object, key.rawKey, &deleted, &exception)
-    try engine.checkTurnResult(active, status, exception)
+    try checkResult(active, status, exception)
     return deleted
   }
 
@@ -2284,22 +2324,22 @@ public final class TurnScope {
   public func call(
     _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, _ a0: UInt64
   ) throws -> UInt64 {
-    let active = try requireActive()
+    let active = try requireActiveScope()
     var out: UInt64 = 0
     var exception: UInt64 = 0
     let status = jsbay_local_call_1(active, function, thisValue, a0, &out, &exception)
-    try engine.checkTurnResult(active, status, exception)
+    try checkResult(active, status, exception)
     return out
   }
 
   public func call(
     _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, _ a0: UInt64, _ a1: UInt64
   ) throws -> UInt64 {
-    let active = try requireActive()
+    let active = try requireActiveScope()
     var out: UInt64 = 0
     var exception: UInt64 = 0
     let status = jsbay_local_call_2(active, function, thisValue, a0, a1, &out, &exception)
-    try engine.checkTurnResult(active, status, exception)
+    try checkResult(active, status, exception)
     return out
   }
 
@@ -2354,6 +2394,38 @@ public final class TurnScope {
     return out
   }
 
+  @inline(__always)
+  private func withRawKeys<T>(
+    _ keys: [PropertyKey], _ body: (UnsafePointer<UInt64>?) throws -> T
+  ) throws -> T {
+    let count = keys.count
+    let expectedEngineID = engineID
+    if count == 0 {
+      return try body(nil)
+    }
+    guard count <= 16 else {
+      throw JsBayError.status(Int32(JSBAY_INVALID_ARGUMENT.rawValue))
+    }
+    var stack:
+      (
+        UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+        UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+      ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    return try withUnsafeMutablePointer(to: &stack) { tuplePtr in
+      let rawKeys = UnsafeMutableRawPointer(tuplePtr).assumingMemoryBound(to: UInt64.self)
+      try keys.withUnsafeBufferPointer { kp in
+        for i in 0..<count {
+          let key = kp.baseAddress.map { $0[i] } ?? keys[i]
+          guard key.engineID == expectedEngineID, key.rawKey != 0 else {
+            throw JsBayError.status(JsBayStatus.staleValue)
+          }
+          rawKeys[i] = key.rawKey
+        }
+      }
+      return try body(rawKeys)
+    }
+  }
+
   public func recordCall(
     _ function: UInt64, this thisValue: UInt64 = TurnScope.undefined, keys: [PropertyKey],
     values: [Double], sloppyThis: Bool = false
@@ -2361,23 +2433,17 @@ public final class TurnScope {
     guard keys.count == values.count else {
       throw JsBayError.status(JsBayStatus.invalidArgument)
     }
-    let active = try requireActive()
-    return try withUnsafeTemporaryAllocation(of: UInt64.self, capacity: keys.count) { rawKeys in
-      for (i, key) in keys.enumerated() {
-        guard key.engine === engine, key.rawKey != 0 else {
-          throw JsBayError.status(JsBayStatus.staleValue)
-        }
-        rawKeys[i] = key.rawKey
-      }
+    let active = try requireActiveScope()
+    return try withRawKeys(keys) { rawKeys in
       var out = 0.0
       var exception: UInt64 = 0
       let flags = sloppyThis ? UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS) : 0
       let status = values.withUnsafeBufferPointer { vp in
         jsbay_local_record_call_f64(
-          active, function, thisValue, rawKeys.baseAddress, vp.baseAddress, keys.count, flags,
+          active, function, thisValue, rawKeys, vp.baseAddress, keys.count, flags,
           &out, &exception)
       }
-      try engine.checkTurnResult(active, status, exception)
+      try checkResult(active, status, exception)
       return out
     }
   }
@@ -2413,23 +2479,17 @@ public final class TurnScope {
     if runCount > 0, f64Stride > 0, values.count / f64Stride < runCount {
       throw JsBayError.status(JsBayStatus.invalidArgument)
     }
-    let active = try requireActive()
-    return try withUnsafeTemporaryAllocation(of: UInt64.self, capacity: keys.count) { rawKeys in
-      for (i, key) in keys.enumerated() {
-        guard key.engine === engine, key.rawKey != 0 else {
-          throw JsBayError.status(JsBayStatus.staleValue)
-        }
-        rawKeys[i] = key.rawKey
-      }
+    let active = try requireActiveScope()
+    return try withRawKeys(keys) { rawKeys in
       var out = 0.0
       var exception: UInt64 = 0
       let flags = sloppyThis ? UInt32(JSBAY_CALL_FLAG_SLOPPY_THIS) : 0
       let status = values.withUnsafeBufferPointer { vp in
         jsbay_local_record_call_many_f64(
-          active, function, thisValue, rawKeys.baseAddress, keys.count, vp.baseAddress, runCount,
+          active, function, thisValue, rawKeys, keys.count, vp.baseAddress, runCount,
           f64Stride, flags, &out, nil, &exception)
       }
-      try engine.checkTurnResult(active, status, exception)
+      try checkResult(active, status, exception)
       return out
     }
   }

@@ -58,6 +58,7 @@ pub const FLAG_OWNED = local_encoding.FLAG_OWNED;
 pub const FLAG_IS_OBJ = local_encoding.FLAG_IS_OBJ;
 pub const FLAG_IS_STR = local_encoding.FLAG_IS_STR;
 pub const FLAG_JSC_STRING_REF = local_encoding.FLAG_JSC_STRING_REF;
+pub const FLAG_IS_ARRAY_BUFFER = local_encoding.FLAG_IS_ARRAY_BUFFER;
 pub const local_frame = @import("local_frame.zig");
 pub const SlotChunk = local_frame.SlotChunk;
 pub const LocalFrame = local_frame.LocalFrame;
@@ -133,7 +134,7 @@ pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) ScopeError!void {
     if (val == 0) return error.StaleValue;
     if (decodeLocalSlot(val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
-        const type_flags = found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF);
+        const type_flags = found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF | FLAG_IS_ARRAY_BUFFER);
         if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
             const duped = ActiveEngine.dupValue(parent.ctx, found.val);
             if (comptime isHandleLocalBackend()) {
@@ -359,6 +360,22 @@ pub inline fn isAsciiSliceFast(bytes: []const u8) bool {
     var i: usize = 0;
     if (bytes.len >= 16) {
         const Vec = @Vector(16, u8);
+        if (@reduce(.Or, @as(Vec, bytes[0..16].*)) >= 0x80) return false;
+        i = 16;
+        while (i + 64 <= bytes.len) {
+            const limit = @min(i + 1024, bytes.len);
+            var a0: Vec = @splat(0);
+            var a1: Vec = @splat(0);
+            var a2: Vec = @splat(0);
+            var a3: Vec = @splat(0);
+            while (i + 64 <= limit) : (i += 64) {
+                a0 |= bytes[i..][0..16].*;
+                a1 |= bytes[i + 16 ..][0..16].*;
+                a2 |= bytes[i + 32 ..][0..16].*;
+                a3 |= bytes[i + 48 ..][0..16].*;
+            }
+            if (@reduce(.Or, (a0 | a1) | (a2 | a3)) >= 0x80) return false;
+        }
         var acc: Vec = @splat(0);
         while (i + 16 <= bytes.len) : (i += 16) {
             acc |= bytes[i..][0..16].*;
@@ -385,9 +402,36 @@ pub inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out
         out_local.* = sso.raw;
         return;
     }
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        switch (api_backend.newValidatedUtf8StringQjs(frame.ctx, input)) {
+            .ok => |v| out_local.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_STR) orelse return error.OutOfMemory,
+            .invalid_argument => return error.InvalidArgument,
+            .out_of_memory => return error.OutOfMemory,
+        }
+        return;
+    }
+    if (comptime backend.active_traits.uses_jsc_c_api) {
+        if (api_backend.peekConstructorFaultForTesting()) {
+            if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
+            _ = api_backend.consumeConstructorFault();
+            return error.OutOfMemory;
+        }
+        const common = @import("../backend/jsc/common.zig");
+        switch (common.jsStringFromUtf8Checked(input)) {
+            .ok => |js_str| {
+                out_local.* = frame.pushBackendWithFlags(@ptrFromInt(@intFromPtr(js_str)), FLAG_JSC_STRING_REF) orelse {
+                    @import("../backend/jsc.zig").jsc.JSStringRelease(js_str);
+                    return error.OutOfMemory;
+                };
+            },
+            .invalid_argument => return error.InvalidArgument,
+            .out_of_memory => return error.OutOfMemory,
+        }
+        return;
+    }
     const is_ascii = isAsciiSliceFast(input);
     if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
-    if (comptime backend.active_traits.uses_quickjs_c_api or isHandleLocalBackend()) {
+    if (comptime isHandleLocalBackend()) {
         const res = if (is_ascii) api_backend.newAsciiString(frame.ctx, input) else api_backend.newString(frame.ctx, input);
         switch (res) {
             .ok => |v| out_local.* = frame.pushBackendWithFlags(v, FLAG_OWNED | FLAG_IS_STR) orelse return error.OutOfMemory,
@@ -397,16 +441,6 @@ pub inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out
             },
             .out_of_memory => return error.OutOfMemory,
         }
-        return;
-    }
-    if (comptime backend.active_traits.uses_jsc_c_api) {
-        if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
-        const common = @import("../backend/jsc/common.zig");
-        const js_str = common.jsStringFromSlice(input) orelse return error.OutOfMemory;
-        out_local.* = frame.pushBackendWithFlags(@ptrFromInt(@intFromPtr(js_str)), FLAG_JSC_STRING_REF) orelse {
-            @import("../backend/jsc.zig").jsc.JSStringRelease(js_str);
-            return error.OutOfMemory;
-        };
         return;
     }
     return error.Unsupported;
@@ -471,6 +505,10 @@ pub fn localToBool(scope: u64, local_val: u64, out_flag: *bool) ScopeError!void 
 pub inline fn localToBoolWithFrame(frame: *LocalFrame, local_val: u64, out_flag: *bool) ScopeError!void {
     out_flag.* = false;
     if (local_val == 0) return error.StaleValue;
+    if ((local_val & ~@as(u64, 1)) == hyper_value.VAL_FALSE.raw) {
+        out_flag.* = (local_val & 1) != 0;
+        return;
+    }
     if (decodeLocalSlot(local_val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         if ((found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF)) != 0) return error.InvalidArgument;
@@ -480,8 +518,7 @@ pub inline fn localToBoolWithFrame(frame: *LocalFrame, local_val: u64, out_flag:
     }
     const hv = HyperValue{ .raw = local_val };
     if (!hv.isPrimitive()) return error.StaleValue;
-    if (!hv.isBool()) return error.InvalidArgument;
-    out_flag.* = hv.asBool();
+    return error.InvalidArgument;
 }
 
 pub fn localToNumber(scope: u64, local_val: u64, out_num: *f64) ScopeError!void {
@@ -494,6 +531,15 @@ pub fn localToNumber(scope: u64, local_val: u64, out_num: *f64) ScopeError!void 
 pub inline fn localToNumberWithFrame(frame: *LocalFrame, local_val: u64, out_num: *f64) ScopeError!void {
     out_num.* = 0;
     if (local_val == 0) return error.StaleValue;
+    const hv = HyperValue{ .raw = local_val };
+    if (hv.isInt32()) {
+        out_num.* = @floatFromInt(hv.asInt32());
+        return;
+    }
+    if (hv.isDouble()) {
+        out_num.* = @bitCast(local_val);
+        return;
+    }
     if (decodeLocalSlot(local_val)) |decoded| {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         if ((found.flags & (FLAG_IS_OBJ | FLAG_IS_STR | FLAG_JSC_STRING_REF)) != 0) return error.InvalidArgument;
@@ -501,10 +547,8 @@ pub inline fn localToNumberWithFrame(frame: *LocalFrame, local_val: u64, out_num
         out_num.* = ActiveEngine.toFloat64(frame.ctx, found.val) orelse return error.InvalidArgument;
         return;
     }
-    const hv = HyperValue{ .raw = local_val };
     if (!hv.isPrimitive()) return error.StaleValue;
-    if (!hv.isNumber()) return error.InvalidArgument;
-    out_num.* = hv.asFloat();
+    return error.InvalidArgument;
 }
 
 pub fn localToUtf8Into(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
@@ -528,6 +572,19 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
         if (capacity < bytes.len) return error.InvalidArgument;
         if (bytes.len > 0) @memcpy(out_ptr[0..bytes.len], bytes);
         return;
+    }
+
+    // Fast path for inline QuickJS FLAG_IS_STR slots: copy directly without pinning or operand wrapping.
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (decodeLocalSlot(local_val)) |decoded| {
+            const hint: usize = decoded.hint;
+            if (hint < INLINE_SLOTS_CAP and hint < frame.cursor and frame.inline_tokens[hint] == decoded.token and (frame.inline_flags[hint] & FLAG_IS_STR) != 0) {
+                if (frame.pending_utf8_bytes != null) frame.clearPendingUtf8();
+                const m = backend.ActiveEngineModule;
+                const rc = m.c_api.jsbay_qjs_copy_utf8_into(frame.inline_vals[hint], dst, capacity, out_len);
+                if (rc >= 0) return statusToScopeError(rc);
+            }
+        }
     }
 
     const op = switch (resolveLocalOperandUtf8Pinned(frame, local_val)) {
@@ -1176,13 +1233,14 @@ pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
-        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(frame.ctx)) orelse return error.OutOfMemory;
+        const set_strict = frame.getJscSetStrict() orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
-        const js_str: m.jsc.JSStringRef = @ptrFromInt(key_pin.backend_key.jsc_str);
-        const key_val = m.jsc.JSValueMakeString(ctx_ref, js_str);
+        // Reuse the JSValueProtect-ed JSValueRef already held by PropertyKey (pinned until defer unpin).
+        std.debug.assert(key_pin.backend_key.jsc_val != 0);
+        const key_val: m.jsc.JSValueRef = @ptrFromInt(key_pin.backend_key.jsc_val);
         const call_args = [_]m.jsc.JSValueRef{ obj_op.val, key_val, val_op.val };
-        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, intrinsics.set_strict, null, call_args.len, &call_args, &exc);
+        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, set_strict, null, call_args.len, &call_args, &exc);
         if (exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
@@ -1389,7 +1447,8 @@ pub fn runBridgeLocalCallbackBound(
     var state_ptr: ?*engine_thread.InstanceThreadState = bound_state;
     var inherited_in_turn = false;
     var inherited_turn: ?*TurnState = null;
-    if (local_frame.top_local_frame) |outer| {
+    const tl_ptr = &local_frame.tl;
+    if (tl_ptr.top_frame) |outer| {
         if (outer.instance_id == instance_id) {
             inst_ptr = outer.inst;
             state_ptr = outer.thread_state;
@@ -1399,14 +1458,14 @@ pub fn runBridgeLocalCallbackBound(
     }
     const inst = inst_ptr orelse instance_map.getInstance(instance_id) orelse return .{ .status = 3 };
     const thread_state = state_ptr orelse engine_thread.threadStateForFastPath(instance_id) orelse return .{ .status = 3 };
-    if (inherited_turn == null and local_turn.active_turn != null) {
+    if (inherited_turn == null and tl_ptr.active_turn != null) {
         inherited_turn = currentTurnForInstance(inst);
         inherited_in_turn = inherited_turn != null;
     }
 
     var frame = LocalFrame{
         .scope_id = allocScopeId(),
-        .prev = local_frame.top_local_frame,
+        .prev = tl_ptr.top_frame,
         .instance_id = instance_id,
         .engine_generation = inst.generation,
         .allocator = allocator,
@@ -1417,9 +1476,9 @@ pub fn runBridgeLocalCallbackBound(
         .in_turn = inherited_in_turn,
         .turn_state = inherited_turn,
     };
-    local_frame.top_local_frame = &frame;
+    tl_ptr.top_frame = &frame;
     defer {
-        local_frame.top_local_frame = frame.prev;
+        tl_ptr.top_frame = frame.prev;
         frame.deinitAll();
     }
     const this_local = boxBridgeBorrowedVal(&frame, this_val) orelse return .{ .status = 2 };
@@ -1467,7 +1526,8 @@ pub fn runLocalCallbackBound(
     var state_ptr: ?*engine_thread.InstanceThreadState = bound_state;
     var inherited_in_turn = false;
     var inherited_turn: ?*TurnState = null;
-    if (local_frame.top_local_frame) |outer| {
+    const tl_ptr = &local_frame.tl;
+    if (tl_ptr.top_frame) |outer| {
         if (outer.instance_id == instance_id) {
             inst_ptr = outer.inst;
             state_ptr = outer.thread_state;
@@ -1477,14 +1537,14 @@ pub fn runLocalCallbackBound(
     }
     const inst = inst_ptr orelse instance_map.getInstance(instance_id) orelse return .{ .error_message = "native binding is gone" };
     const thread_state = state_ptr orelse engine_thread.threadStateForFastPath(instance_id) orelse return .{ .error_message = "native binding is gone" };
-    if (inherited_turn == null and local_turn.active_turn != null) {
+    if (inherited_turn == null and tl_ptr.active_turn != null) {
         inherited_turn = currentTurnForInstance(inst);
         inherited_in_turn = inherited_turn != null;
     }
 
     var frame = LocalFrame{
         .scope_id = allocScopeId(),
-        .prev = local_frame.top_local_frame,
+        .prev = tl_ptr.top_frame,
         .instance_id = instance_id,
         .engine_generation = inst.generation,
         .allocator = allocator,
@@ -1495,12 +1555,31 @@ pub fn runLocalCallbackBound(
         .in_turn = inherited_in_turn,
         .turn_state = inherited_turn,
     };
-    local_frame.top_local_frame = &frame;
+    tl_ptr.top_frame = &frame;
     defer {
-        local_frame.top_local_frame = frame.prev;
+        tl_ptr.top_frame = frame.prev;
         frame.deinitAll();
     }
     return runLocalCallbackInFrame(&frame, frame.scope_id, allocator, callback, user_data, this_val, args);
+}
+
+noinline fn runLocalCallbackManyArgs(
+    frame: *LocalFrame,
+    cb_scope_id: u64,
+    allocator: std.mem.Allocator,
+    callback: LocalCallback,
+    user_data: ?*anyopaque,
+    this_local: u64,
+    args: []const ActiveEngine.Value,
+    out_local: *u64,
+    exc_local: *u64,
+) ?c_int {
+    const heap_locals = allocator.alloc(u64, args.len) catch return null;
+    defer allocator.free(heap_locals);
+    for (args, 0..) |arg, idx| {
+        heap_locals[idx] = boxBorrowedToLocal(frame, arg) orelse return null;
+    }
+    return callback(cb_scope_id, user_data, this_local, args.len, heap_locals.ptr, out_local, exc_local);
 }
 
 inline fn runLocalCallbackInFrame(
@@ -1525,12 +1604,7 @@ inline fn runLocalCallbackInFrame(
         }
         rc = callback(cb_scope_id, user_data, this_local, args.len, &stack_locals, &out_local, &exc_local);
     } else {
-        const heap_locals = allocator.alloc(u64, args.len) catch return .{ .error_message = "out of memory" };
-        defer allocator.free(heap_locals);
-        for (args, 0..) |arg, idx| {
-            heap_locals[idx] = boxBorrowedToLocal(frame, arg) orelse return .{ .error_message = "out of memory" };
-        }
-        rc = callback(cb_scope_id, user_data, this_local, args.len, heap_locals.ptr, &out_local, &exc_local);
+        rc = runLocalCallbackManyArgs(frame, cb_scope_id, allocator, callback, user_data, this_local, args, &out_local, &exc_local) orelse return .{ .error_message = "out of memory" };
     }
 
     if (rc == 0 and out_local != 0 and exc_local == 0) {
@@ -1882,7 +1956,7 @@ pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64
         if (api_backend.consumeKeyFault()) return error.OutOfMemory;
         const m = @import("../backend/jsc.zig");
         const common = @import("../backend/jsc/common.zig");
-        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(frame.ctx)) orelse return error.OutOfMemory;
+        const set_strict = frame.getJscSetStrict() orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         const js_str = common.jsStringFromSlice(key) orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(js_str);
@@ -1891,7 +1965,7 @@ pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64
         var exc: m.jsc.JSValueRef = null;
         const key_val = m.jsc.JSValueMakeString(ctx_ref, js_str);
         const call_args = [_]m.jsc.JSValueRef{ obj_op.val, key_val, val_op.val };
-        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, intrinsics.set_strict, null, call_args.len, &call_args, &exc);
+        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, set_strict, null, call_args.len, &call_args, &exc);
         if (exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {
