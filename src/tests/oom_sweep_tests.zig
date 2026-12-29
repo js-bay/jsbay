@@ -355,7 +355,7 @@ test "oom sweep: host APIs stay valid and the engine recovers at every memory he
     // The widest step must complete every operation, and allocating ops must hit the failure paths this sweep exists to cover.
     // On QuickJS / QuickJS-NG, direct UTF-8 encoding copies flat strings without allocating on the JS heap, so `.to_utf8` can succeed at every headroom step.
     for (fixture.tally, 0..) |tally, index| {
-        const op: Op = @enumFromInt(index);
+        const op: Op = @fromBackingInt(@intCast(index));
         const require_failure = !(comptime backend.isQuickJsApiBackend(backend.active_backend)) or op != .to_utf8;
         if (tally.ok == 0 or (require_failure and tally.exception + tally.out_of_memory == 0)) {
             std.debug.print("op {d}: ok={d} exception={d} oom={d}\n", .{ index, tally.ok, tally.exception, tally.out_of_memory });
