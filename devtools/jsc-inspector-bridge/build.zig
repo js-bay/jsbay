@@ -8,10 +8,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const wake_loop_dep = b.dependency("wake_loop", .{
-        .target = target,
-        .optimize = optimize,
-    });
+    const transport = transport_dep.module("inspector_transport");
+    const wake_loop = transport.import_table.get("wake_loop") orelse @panic("inspector_transport must import wake_loop");
 
     const exe = b.addExecutable(.{
         .name = "jsbay-inspector-bridge",
@@ -21,8 +19,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    exe.root_module.addImport("inspector_transport", transport_dep.module("inspector_transport"));
-    exe.root_module.addImport("wake_loop", wake_loop_dep.module("wake_loop"));
+    exe.root_module.addImport("inspector_transport", transport);
+    exe.root_module.addImport("wake_loop", wake_loop);
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);

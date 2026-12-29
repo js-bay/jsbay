@@ -148,6 +148,9 @@ pub fn build(b: *std.Build) void {
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
     const inspector_transport = inspector_transport_dep.module("inspector_transport");
+    if ((inspector_transport.import_table.get("wake_loop") orelse @panic("inspector_transport must import wake_loop")) != wake_loop) {
+        @panic("inspector_transport and js_event_loop must share the same wake_loop module instance");
+    }
     const bytecode_cache_dep = b.dependency("bytecode_cache", .{ .target = target, .optimize = optimize });
     const bytecode_cache = bytecode_cache_dep.module("bytecode_cache");
     const commonjs_dep = b.dependency("commonjs", .{ .target = target, .optimize = optimize });
@@ -170,6 +173,9 @@ pub fn build(b: *std.Build) void {
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
     const paged_slab = paged_slab_dep.module("paged_slab");
+    if ((paged_slab.import_table.get("wake_loop") orelse @panic("paged_slab must import wake_loop")) != wake_loop) {
+        @panic("paged_slab and js_event_loop must share the same wake_loop module instance");
+    }
     const state_tcas_dep = if (enable_state_tcas) b.lazyDependency("state_tcas", .{ .target = target, .optimize = optimize }) else null;
     const state_tcas = if (state_tcas_dep) |dep| dep.module("state_tcas") else null;
 

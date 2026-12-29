@@ -254,5 +254,6 @@ comptime {
     _ = @import("simd_utf");
     _ = @import("../abi/bridge_atoms.zig");
     _ = @import("../abi/js_value.zig");
+    _ = @import("../platform/io.zig");
     _ = @import("../runtime/bit_matrix.zig");
 }

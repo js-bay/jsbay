@@ -135,6 +135,32 @@ test "js_event_loop owns native helpers without importing the engine" {
     }
 }
 
+const WakeLoopPin = struct {
+    url: []const u8,
+    hash: []const u8,
+};
+
+fn extractQuotedField(block: []const u8, key: []const u8) ![]const u8 {
+    const start_key = std.mem.indexOf(u8, block, key) orelse return error.MissingWakeLoopField;
+    const after_key = block[start_key + key.len ..];
+    const open_quote = std.mem.indexOfScalar(u8, after_key, '"') orelse return error.MissingWakeLoopField;
+    const value_start = after_key[open_quote + 1 ..];
+    const close_quote = std.mem.indexOfScalar(u8, value_start, '"') orelse return error.MissingWakeLoopField;
+    return value_start[0..close_quote];
+}
+
+fn extractWakeLoopPin(manifest: []const u8) !WakeLoopPin {
+    const marker = ".wake_loop = .{";
+    const start = std.mem.indexOf(u8, manifest, marker) orelse return error.MissingWakeLoopDependency;
+    const body = manifest[start + marker.len ..];
+    const end = std.mem.indexOfScalar(u8, body, '}') orelse return error.MissingWakeLoopDependency;
+    const block = body[0..end];
+    return .{
+        .url = try extractQuotedField(block, ".url ="),
+        .hash = try extractQuotedField(block, ".hash ="),
+    };
+}
+
 test "local packages depend directly on wake_loop and libs/zev is retired" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -145,15 +171,28 @@ test "local packages depend directly on wake_loop and libs/zev is retired" {
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.c" }));
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.h" }));
 
+    var expected_pin: ?WakeLoopPin = null;
     for ([_][]const u8{ "js_event_loop", "inspector_transport", "paged_slab" }) |name| {
         const manifest = try read(allocator, io, cwd, &.{ "libs", name, "build.zig.zon" });
         const build = try read(allocator, io, cwd, &.{ "libs", name, "build.zig" });
         try expectNotContains(manifest, ".zev =");
-        try expectContains(manifest, ".wake_loop = .{");
-        try expectContains(manifest, ".url = \"git+https://github.com/js-bay/wake_loop.git#");
-        try expectContains(manifest, ".hash = \"wake_loop-");
+        const pin = try extractWakeLoopPin(manifest);
+        try testing.expect(std.mem.startsWith(u8, pin.url, "git+https://github.com/js-bay/wake_loop.git#"));
+        try testing.expect(std.mem.startsWith(u8, pin.hash, "wake_loop-"));
+        if (expected_pin) |expected| {
+            try testing.expectEqualStrings(expected.url, pin.url);
+            try testing.expectEqualStrings(expected.hash, pin.hash);
+        } else {
+            expected_pin = pin;
+        }
         try expectContains(build, ".@\"ohos-sysroot\" = if (ohos) ohos_sysroot else null");
     }
+
+    const bridge_manifest = try read(allocator, io, cwd, &.{ "devtools", "jsc-inspector-bridge", "build.zig.zon" });
+    try expectNotContains(bridge_manifest, ".zev =");
+    const bridge_pin = try extractWakeLoopPin(bridge_manifest);
+    try testing.expectEqualStrings(expected_pin.?.url, bridge_pin.url);
+    try testing.expectEqualStrings(expected_pin.?.hash, bridge_pin.hash);
 
     const root_manifest = try read(allocator, io, cwd, &.{"build.zig.zon"});
     try expectNotContains(root_manifest, "libs/zev");
