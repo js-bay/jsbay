@@ -25,7 +25,7 @@ Pull-request `macos-ios` boots an available iPhone simulator while compiling the
 
 When `docs_only` is false, the Linux CI job runs `test-tools` and loops directly over four packages in `libs/` (`js_event_loop`, `inspector`, `bytecode_cache`, and `commonjs`). Extended `linux-arm` repeats the four-package loop. The macOS CI job runs `test-tools -Dtool-tests=darwin` and tests `js_event_loop` directly.
 
-The root `zig build test-packages` target runs the seven local suites and the external `cdp_transport` suite. The default root `zig build test` also runs these suites. Use `test-state-tcas` for the standalone harnesses and `test-engine` for the engine suite. The Harmony host facade tests invoke the native host consumer.
+The root `zig build test-packages` target runs the six local suites and the external `cdp_transport` suite. The default root `zig build test` also runs these suites. Use `test-state-tcas` for the standalone harnesses and `test-engine` for the engine suite. The Harmony host facade tests invoke the native host consumer.
 
 Local path-routed fast verification uses `make fast` (`scripts/quality/fast-check.sh`), which runs `test-fmt`, `privacy`, `check-docs`/`check-tooling` when applicable, plus `check-c-abi`, `check-c-allocator`, `quickjs_ng` engine and GC-stress probes (and Darwin `jsc` probes) when core sources change. Use `scripts/check-comment-prose.mjs` for a local prose check.
 

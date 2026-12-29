@@ -22,7 +22,6 @@
             .hash = "hyper_value-0.3.0-WlF4N16GAwBSt6zyGUR1kBQAxnRaoUvqgg-Q48aq0xiO",
         },
         .simd_utf = .{ .path = "libs/simd_utf" },
-        .debug_gate = .{ .path = "libs/debug_gate" },
         .paged_slab = .{ .path = "libs/paged_slab" },
         .state_tcas = .{
             .url = "git+https://github.com/lbb00/state_tcas.git#v0.3.1",
@@ -52,7 +51,6 @@
         "libs/bytecode_cache",
         "libs/commonjs",
         "libs/simd_utf",
-        "libs/debug_gate",
         "libs/paged_slab",
         "vendor/quickjs",
         "vendor/quickjs-ng",
