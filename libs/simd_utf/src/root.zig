@@ -8,16 +8,36 @@ pub const VEC_SIZE: usize = 16;
 const ascii_mask: @Vector(VEC_SIZE, u8) = @splat(0x80);
 
 /// Check whether a UTF-8 slice consists entirely of 7-bit ASCII code points.
+/// Uses 4x16-byte unrolled OR accumulators with one horizontal reduction per 1 KiB and a branchless tail.
 pub fn isAscii(src: []const u8) bool {
     var i: usize = 0;
-    while (i + VEC_SIZE <= src.len) : (i += VEC_SIZE) {
-        const chunk: @Vector(VEC_SIZE, u8) = src[i..][0..VEC_SIZE].*;
-        if (!@reduce(.And, chunk < ascii_mask)) return false;
+    if (src.len >= VEC_SIZE) {
+        const Vec = @Vector(VEC_SIZE, u8);
+        if (@reduce(.Or, @as(Vec, src[0..VEC_SIZE].*)) >= 0x80) return false;
+        i = VEC_SIZE;
+        while (i + 64 <= src.len) {
+            const limit = @min(i + 1024, src.len);
+            var a0: Vec = @splat(0);
+            var a1: Vec = @splat(0);
+            var a2: Vec = @splat(0);
+            var a3: Vec = @splat(0);
+            while (i + 64 <= limit) : (i += 64) {
+                a0 |= src[i..][0..VEC_SIZE].*;
+                a1 |= src[i + 16 ..][0..VEC_SIZE].*;
+                a2 |= src[i + 32 ..][0..VEC_SIZE].*;
+                a3 |= src[i + 48 ..][0..VEC_SIZE].*;
+            }
+            if (@reduce(.Or, (a0 | a1) | (a2 | a3)) >= 0x80) return false;
+        }
+        var acc: Vec = @splat(0);
+        while (i + VEC_SIZE <= src.len) : (i += VEC_SIZE) {
+            acc |= src[i..][0..VEC_SIZE].*;
+        }
+        if (@reduce(.Or, acc) >= 0x80) return false;
     }
-    while (i < src.len) : (i += 1) {
-        if (src[i] >= 0x80) return false;
-    }
-    return true;
+    var tail: u8 = 0;
+    while (i < src.len) : (i += 1) tail |= src[i];
+    return tail < 0x80;
 }
 
 /// Validate whether a byte slice contains valid UTF-8 sequences.

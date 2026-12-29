@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const backend = @import("../backend.zig");
+const simd_utf = @import("simd_utf");
 const EvalResult = @import("../types.zig").EvalResult;
 const ActiveEngine = backend.ActiveEngine;
 
@@ -75,40 +76,9 @@ pub const BytesIntoResult = union(enum) {
     invalid_argument,
 };
 
-inline fn isAsciiOnly(bytes: []const u8) bool {
-    var i: usize = 0;
-    if (bytes.len >= 16) {
-        const Vec = @Vector(16, u8);
-        if (@reduce(.Or, @as(Vec, bytes[0..16].*)) >= 0x80) return false;
-        i = 16;
-        while (i + 64 <= bytes.len) {
-            const limit = @min(i + 1024, bytes.len);
-            var a0: Vec = @splat(0);
-            var a1: Vec = @splat(0);
-            var a2: Vec = @splat(0);
-            var a3: Vec = @splat(0);
-            while (i + 64 <= limit) : (i += 64) {
-                a0 |= bytes[i..][0..16].*;
-                a1 |= bytes[i + 16 ..][0..16].*;
-                a2 |= bytes[i + 32 ..][0..16].*;
-                a3 |= bytes[i + 48 ..][0..16].*;
-            }
-            if (@reduce(.Or, (a0 | a1) | (a2 | a3)) >= 0x80) return false;
-        }
-        var acc: Vec = @splat(0);
-        while (i + 16 <= bytes.len) : (i += 16) {
-            acc |= bytes[i..][0..16].*;
-        }
-        if (@reduce(.Or, acc) >= 0x80) return false;
-    }
-    var tail: u8 = 0;
-    while (i < bytes.len) : (i += 1) tail |= bytes[i];
-    return tail < 0x80;
-}
-
 /// Validate or transcode QuickJS WTF-8/UTF-8 bytes into caller buffer without heap allocation. Always sets `out_len.*` when input is valid UTF-8/WTF-8.
 pub fn copyValidatedUtf8(dst: ?[*]u8, capacity: usize, out_len: *usize, src: []const u8) enum { ok, buffer_too_small, invalid_argument } {
-    if (isAsciiOnly(src) or std.unicode.utf8ValidateSlice(src)) {
+    if (simd_utf.isAscii(src) or std.unicode.utf8ValidateSlice(src)) {
         out_len.* = src.len;
         const out_ptr = dst orelse return .buffer_too_small;
         if (capacity < src.len) return .buffer_too_small;
