@@ -1,7 +1,7 @@
 //! Data-only completion registry for a native operation that returns into JS. Completion threads copy bytes and wake the owner; they never enter a VM.
 
 const std = @import("std");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const builtin = @import("builtin");
 
 pub const Outcome = enum { ok, exception, timeout, cancelled };
@@ -16,8 +16,8 @@ pub const CompleteResult = enum { ok, stale, out_of_memory };
 
 const Request = struct {
     instance_id: i32,
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     outcome: ?Outcome = null,
     payload: ?[]u8 = null,
     kind: PayloadKind = .utf8_string,
@@ -34,7 +34,7 @@ const Request = struct {
     }
 };
 
-var registry_mutex: zev.Mutex = .{};
+var registry_mutex: wake_loop.Mutex = .{};
 var requests = std.AutoHashMap(u64, *Request).init(std.heap.c_allocator);
 var next_id: u64 = 1;
 var ids_exhausted = false;
@@ -86,7 +86,7 @@ pub fn complete(id: u64, outcome: Outcome, kind: PayloadKind, data: []const u8) 
         release(request);
     }
     if (request.outcome != null) return .stale;
-    const now = zev.monotonicMilliseconds();
+    const now = wake_loop.monotonicMs();
     if (now >= request.deadline_ms) {
         request.outcome = .timeout;
         request.changed.broadcast();
@@ -116,7 +116,7 @@ fn tightenDeadlineLocked(request: *Request, deadline_ms: u64) void {
             }
         }
     } else {
-        if (zev.monotonicMilliseconds() >= request.deadline_ms) {
+        if (wake_loop.monotonicMs() >= request.deadline_ms) {
             request.outcome = .timeout;
         }
         if (deadline_was_tightened or request.outcome != null) request.changed.broadcast();
@@ -147,7 +147,7 @@ pub fn wait(request: *Request) Completed {
     request.mutex.lock();
     defer request.mutex.unlock();
     while (request.outcome == null) {
-        const now = zev.monotonicMilliseconds();
+        const now = wake_loop.monotonicMs();
         if (now >= request.deadline_ms) {
             request.outcome = .timeout;
             break;

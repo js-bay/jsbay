@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -49,7 +49,7 @@ test "pump expires aggregate removal before delivering a late relay reply" {
     };
     const pump_thread = try std.Thread.spawn(.{}, PumpThread.run, .{PumpThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.next_data_entered.load(.acquire));
     const requested_wait_ms = harness.relay.next_data_timeout_ms.load(.acquire);
     try std.testing.expectEqual(@as(?u64, 1), harness.relay.wake_count.load(.acquire));

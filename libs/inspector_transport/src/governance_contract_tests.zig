@@ -5,7 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const transport = @import("inspector_transport");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const test_client = @import("test_client");
 const test_helpers = @import("test_helpers.zig");
 
@@ -64,7 +64,7 @@ fn retryableHandshakeError(err: anyerror) bool {
 }
 
 fn remainingPollTimeout(deadline_ms: u64) !i32 {
-    const now = zev.monotonicMilliseconds();
+    const now = wake_loop.monotonicMs();
     if (now >= deadline_ms) return error.HandshakeTimeout;
     return @intCast(@min(deadline_ms - now, @as(u64, std.math.maxInt(i32))));
 }
@@ -201,7 +201,7 @@ fn adoptPeerBeforeDeadline(peer: Stream, deadline_ms: u64) !Stream {
 ///
 /// `session_closed` is fired before the last worker releases the session slot, so the first attempt after waitClosed can still receive HTTP 503. Connect, write, and response read all share one deadline; only 503 is retried.
 fn handshakeUntilAccepted(port: u16, target: []const u8, timeout_ms: u64) !Stream {
-    const deadline = zev.monotonicMilliseconds() + timeout_ms;
+    const deadline = wake_loop.monotonicMs() + timeout_ms;
     while (true) {
         const peer = connectLoopbackUntil(port, deadline) catch |err| {
             if (err == error.HandshakeTimeout) return err;
@@ -249,8 +249,8 @@ fn readTextFrame(alloc: std.mem.Allocator, stream: Stream) ![]u8 {
 }
 
 const Opened = struct {
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     ids: [40]transport.SessionId = @splat(0),
     count: usize = 0,
     closed: usize = 0,
@@ -342,7 +342,7 @@ test "transport: tracked delivery reports its token regardless of local backlog 
     defer alloc.free(tracked);
     try testing.expectEqualStrings("tracked-small-frame", tracked);
     var attempts: usize = 0;
-    while (delivery.calls.load(.acquire) < 1 and attempts < 500) : (attempts += 1) zev.sleepMilliseconds(1);
+    while (delivery.calls.load(.acquire) < 1 and attempts < 500) : (attempts += 1) wake_loop.sleepMs(1);
     try testing.expectEqual(@as(u64, 41), delivery.token.load(.acquire));
 
     const ordinary_large = try alloc.alloc(u8, 600 * 1024);
@@ -357,7 +357,7 @@ test "transport: tracked delivery reports its token regardless of local backlog 
     defer alloc.free(sentinel);
     try testing.expectEqualStrings("tracked-sentinel", sentinel);
     attempts = 0;
-    while (delivery.calls.load(.acquire) < 2 and attempts < 500) : (attempts += 1) zev.sleepMilliseconds(1);
+    while (delivery.calls.load(.acquire) < 2 and attempts < 500) : (attempts += 1) wake_loop.sleepMs(1);
     try testing.expectEqual(@as(usize, 2), delivery.calls.load(.acquire));
     try testing.expectEqual(@as(u64, 42), delivery.token.load(.acquire));
 }
@@ -386,7 +386,7 @@ test "transport: delivery observer can unregister itself while completing a fram
     defer alloc.free(first);
     try testing.expectEqualStrings("first-tracked-frame", first);
     var attempts: usize = 0;
-    while (delivery.token.load(.acquire) == 0 and attempts < 500) : (attempts += 1) zev.sleepMilliseconds(1);
+    while (delivery.token.load(.acquire) == 0 and attempts < 500) : (attempts += 1) wake_loop.sleepMs(1);
     try testing.expectEqual(@as(u64, 73), delivery.token.load(.acquire));
 
     try testing.expect(t.sendTrackedText(session, "second-tracked-frame", 74));
@@ -416,7 +416,7 @@ test "transport: delivery observer can defer transport destruction until its wor
     defer std.heap.page_allocator.free(received);
     try testing.expectEqualStrings("destroy-after-delivery", received);
     var attempts: usize = 0;
-    while (!delivery.completed.load(.acquire) and attempts < 500) : (attempts += 1) zev.sleepMilliseconds(1);
+    while (!delivery.completed.load(.acquire) and attempts < 500) : (attempts += 1) wake_loop.sleepMs(1);
     try testing.expect(delivery.completed.load(.acquire));
 
     var byte: [1]u8 = undefined;
@@ -472,8 +472,8 @@ const SendProbe = struct {
     transport_ptr: *transport.Transport,
     session: transport.SessionId,
     payload: []const u8,
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     finished: bool = false,
     result: bool = false,
 
@@ -496,8 +496,8 @@ const SendProbe = struct {
 const RepeatedSender = struct {
     transport_ptr: *transport.Transport,
     session: transport.SessionId,
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     started: bool = false,
     finished: bool = false,
 
@@ -529,8 +529,8 @@ const RepeatedSender = struct {
 const ReentrantDeinitProbe = struct {
     transport_ptr: ?*transport.Transport = null,
     target_event: transport.EventKind,
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     entered: bool = false,
     returned: bool = false,
 
@@ -554,8 +554,8 @@ const ReentrantDeinitProbe = struct {
 /// Observes the transport's own allocation being released.  `Transport.init` allocates the Transport object first, and `destroyStorage` destroys it after every worker-owned allocation has been released.  Waiting for this free therefore makes the reentrant-close tests prove both callback return and eventual ownership cleanup without relying on a delay.
 const TransportFreeObserver = struct {
     inner: std.mem.Allocator,
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     transport_memory: ?[*]u8 = null,
     transport_freed: bool = false,
 
@@ -623,7 +623,7 @@ const TransportFreeObserver = struct {
 /// FailingAllocator counters are shared by detached socket workers.
 const LockedFailingAllocator = struct {
     failing: testing.FailingAllocator,
-    mutex: zev.Mutex = .{},
+    mutex: wake_loop.Mutex = .{},
 
     fn init(inner: std.mem.Allocator, config: testing.FailingAllocator.Config) LockedFailingAllocator {
         return .{ .failing = testing.FailingAllocator.init(inner, config) };
@@ -1147,9 +1147,9 @@ test "transport: shutdown completes when an HTTP peer leaves its headers unfinis
 const fixture_poll_ms: i32 = 20;
 
 fn waitMs(ms: u64) void {
-    var mutex: zev.Mutex = .{};
+    var mutex: wake_loop.Mutex = .{};
     defer mutex.deinit();
-    var cond: zev.Condition = .init;
+    var cond: wake_loop.Condition = .init;
     defer cond.deinit();
     mutex.lock();
     defer mutex.unlock();
@@ -1245,9 +1245,9 @@ const ScriptedServer = struct {
     }
 
     fn waitOrStop(self: *ScriptedServer, ms: u64) void {
-        const deadline = zev.monotonicMilliseconds() + ms;
+        const deadline = wake_loop.monotonicMs() + ms;
         while (!self.stopped()) {
-            const now = zev.monotonicMilliseconds();
+            const now = wake_loop.monotonicMs();
             if (now >= deadline) return;
             waitMs(@min(deadline - now, @as(u64, @intCast(fixture_poll_ms))));
         }
@@ -1267,9 +1267,9 @@ test "transport: handshakeUntilAccepted rejects a 101 that arrives after the dea
     };
     try server.start();
     defer serveAndJoin(&server);
-    const start = zev.monotonicMilliseconds();
+    const start = wake_loop.monotonicMs();
     try testing.expectError(error.HandshakeTimeout, handshakeUntilAccepted(listener.port, "test", 10));
-    try testing.expect(zev.monotonicMilliseconds() - start < 100);
+    try testing.expect(wake_loop.monotonicMs() - start < 100);
 }
 
 test "transport: a silent handshake peer is bounded by the retry deadline" {
@@ -1280,9 +1280,9 @@ test "transport: a silent handshake peer is bounded by the retry deadline" {
     };
     try server.start();
     defer serveAndJoin(&server);
-    const start = zev.monotonicMilliseconds();
+    const start = wake_loop.monotonicMs();
     try testing.expectError(error.HandshakeTimeout, handshakeUntilAccepted(listener.port, "test", 10));
-    try testing.expect(zev.monotonicMilliseconds() - start < 100);
+    try testing.expect(wake_loop.monotonicMs() - start < 100);
 }
 
 test "transport: HTTP status 1010 is not treated as 101" {
@@ -1306,9 +1306,9 @@ test "transport: HTTP 404 is not retried as a handshake timeout" {
     };
     try server.start();
     defer serveAndJoin(&server);
-    const start = zev.monotonicMilliseconds();
+    const start = wake_loop.monotonicMs();
     try testing.expectError(error.HandshakeRejected, handshakeUntilAccepted(listener.port, "test", 200));
-    try testing.expect(zev.monotonicMilliseconds() - start < 100);
+    try testing.expect(wake_loop.monotonicMs() - start < 100);
 }
 
 test "transport: HTTP 503 is retried until a later 101 succeeds" {
@@ -1330,8 +1330,8 @@ test "transport: peer cleanup only closes sockets that finished connect" {
     const listener = try socket.listenLoopback(0);
     const Held = struct {
         listener: socket.Listener,
-        mutex: zev.Mutex = .{},
-        changed: zev.Condition = .init,
+        mutex: wake_loop.Mutex = .{},
+        changed: wake_loop.Condition = .init,
         accepted: [2]socket.Socket = undefined,
         accepted_len: usize = 0,
         listener_closed: bool = false,
@@ -1423,9 +1423,9 @@ test "transport: continuously readable headers still honor the handshake deadlin
     var server = ScriptedServer{ .listener = listener, .scripts = &scripts };
     try server.start();
     defer serveAndJoin(&server);
-    const start = zev.monotonicMilliseconds();
+    const start = wake_loop.monotonicMs();
     try testing.expectError(error.HandshakeTimeout, handshakeUntilAccepted(listener.port, "test", 10));
-    try testing.expect(zev.monotonicMilliseconds() - start < 100);
+    try testing.expect(wake_loop.monotonicMs() - start < 100);
 }
 
 test "transport: scripted server join does not wait for an unused scripted accept" {
@@ -1441,9 +1441,9 @@ test "transport: scripted server join does not wait for an unused scripted accep
     const peer = try connectLoopback(listener.port);
     defer peer.close();
     try testing.expectError(error.SessionCapacity, handshake(peer, "test"));
-    const start = zev.monotonicMilliseconds();
+    const start = wake_loop.monotonicMs();
     serveAndJoin(&server);
-    try testing.expect(zev.monotonicMilliseconds() - start < 300);
+    try testing.expect(wake_loop.monotonicMs() - start < 300);
 }
 
 test "transport: scripted server join does not wait for unread request headers" {
@@ -1455,9 +1455,9 @@ test "transport: scripted server join does not wait for unread request headers" 
     try server.start();
     const peer = try connectLoopback(listener.port);
     defer peer.close();
-    const start = zev.monotonicMilliseconds();
+    const start = wake_loop.monotonicMs();
     serveAndJoin(&server);
-    try testing.expect(zev.monotonicMilliseconds() - start < 300);
+    try testing.expect(wake_loop.monotonicMs() - start < 300);
 }
 
 test "transport: a late deadline after accepting a peer closes that socket" {
@@ -1557,7 +1557,7 @@ test "transport: fragmented control frame is rejected with 1002" {
 }
 
 const TokenRecorder = struct {
-    mutex: zev.Mutex = .{},
+    mutex: wake_loop.Mutex = .{},
     tokens: [8]u64 = @splat(0),
     count: usize = 0,
     fn observer(ctx: ?*anyopaque, _: transport.SessionId, token: u64) void {
@@ -1596,7 +1596,7 @@ test "transport: peer disconnect drains queued tracked tokens exactly once" {
     try testing.expect(t.sendTrackedText(session, "drain-2", 102));
     peer.close();
     opened.waitClosed(1);
-    zev.sleepMilliseconds(50);
+    wake_loop.sleepMs(50);
     recorder.mutex.lock();
     defer recorder.mutex.unlock();
     try testing.expectEqual(@as(usize, 2), recorder.count);
@@ -1630,13 +1630,13 @@ test "transport: deferred deinit in a delivery callback skips another session's 
     t.asTransport().setDeliveryObserver(&delivery, DestroyingDelivery.observer);
     try testing.expect(t.sendTrackedText(trigger_session, "trigger-deferred-deinit", 502));
     var attempts: usize = 0;
-    while (!delivery.completed.load(.acquire) and attempts < 3_000) : (attempts += 1) zev.sleepMilliseconds(1);
+    while (!delivery.completed.load(.acquire) and attempts < 3_000) : (attempts += 1) wake_loop.sleepMs(1);
     try testing.expect(delivery.completed.load(.acquire));
 }
 
 const ReentrantDeliveryClosure = struct {
     transport_ptr: *transport.Transport,
-    mutex: zev.Mutex = .{},
+    mutex: wake_loop.Mutex = .{},
     allow_reentrant: std.atomic.Value(bool) = .init(false),
     received_tokens: [8]u64 = @splat(0),
     received_count: usize = 0,
@@ -1645,7 +1645,7 @@ const ReentrantDeliveryClosure = struct {
     fn observer(ctx: ?*anyopaque, session: transport.SessionId, token: u64) void {
         const self: *ReentrantDeliveryClosure = @ptrCast(@alignCast(ctx.?));
         if (token == 101) {
-            while (!self.allow_reentrant.load(.acquire)) zev.sleepMilliseconds(1);
+            while (!self.allow_reentrant.load(.acquire)) wake_loop.sleepMs(1);
         }
         self.mutex.lock();
         if (self.received_count < self.received_tokens.len) {
@@ -1696,7 +1696,7 @@ test "transport: reentrant session closure preserves queued delivery tokens" {
         count = delivery.received_count;
         delivery.mutex.unlock();
         if (count >= 2) break;
-        zev.sleepMilliseconds(1);
+        wake_loop.sleepMs(1);
     }
 
     delivery.mutex.lock();
@@ -1741,7 +1741,7 @@ test "transport: nested delivery queues are isolated between transports" {
     const CrossDelivery = struct {
         tb_ptr: *transport.Transport,
         session_b: transport.SessionId,
-        mutex: zev.Mutex = .{},
+        mutex: wake_loop.Mutex = .{},
         a_tokens: [4]u64 = @splat(0),
         a_count: usize = 0,
         b_tokens: [4]u64 = @splat(0),
@@ -1791,7 +1791,7 @@ test "transport: nested delivery queues are isolated between transports" {
     while (attempts < 1000) : (attempts += 1) {
         const c = cross.counts();
         if (c.a >= 1 and c.b >= 1) break;
-        zev.sleepMilliseconds(1);
+        wake_loop.sleepMs(1);
     }
 
     cross.mutex.lock();
@@ -1867,7 +1867,7 @@ test "transport: outer delivery callback recognizes active frame during nested c
     try testing.expect(ta.sendTrackedText(session_a, "trigger-a", 100));
 
     var attempts: usize = 0;
-    while (!teardown.nested_teardown_done.load(.acquire) and attempts < 1000) : (attempts += 1) zev.sleepMilliseconds(1);
+    while (!teardown.nested_teardown_done.load(.acquire) and attempts < 1000) : (attempts += 1) wake_loop.sleepMs(1);
     try testing.expect(teardown.nested_teardown_done.load(.acquire));
 }
 
@@ -1880,7 +1880,7 @@ const CallerThreadDeliveryTeardown = struct {
         if (token == 201) {
             self.transport_ptr.asTransport().setDeliveryObserver(null, null);
             self.transport_ptr.deinit();
-            zev.sleepMilliseconds(20);
+            wake_loop.sleepMs(20);
             self.completed.store(true, .release);
         }
     }
@@ -1918,6 +1918,6 @@ test "transport: caller-thread delivery callback retains transport lifetime duri
     try testing.expect(!t.sendTrackedText(session, &overflow_buf, 999));
 
     var attempts: usize = 0;
-    while (!delivery.completed.load(.acquire) and attempts < 1000) : (attempts += 1) zev.sleepMilliseconds(1);
+    while (!delivery.completed.load(.acquire) and attempts < 1000) : (attempts += 1) wake_loop.sleepMs(1);
     try testing.expect(delivery.completed.load(.acquire));
 }

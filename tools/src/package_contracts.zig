@@ -124,7 +124,7 @@ test "js_event_loop owns native helpers without importing the engine" {
             remaining = remaining[start + "@import(\"".len ..];
             const end = std.mem.indexOfScalar(u8, remaining, '"') orelse break;
             const imported = remaining[0..end];
-            if (!std.mem.eql(u8, imported, "std") and !std.mem.eql(u8, imported, "builtin") and !std.mem.eql(u8, imported, "zev") and !std.mem.eql(u8, imported, "js_event_loop")) {
+            if (!std.mem.eql(u8, imported, "std") and !std.mem.eql(u8, imported, "builtin") and !std.mem.eql(u8, imported, "wake_loop") and !std.mem.eql(u8, imported, "js_event_loop")) {
                 if (std.mem.indexOfScalar(u8, imported, '/') != null or std.mem.endsWith(u8, imported, ".zig")) {
                     const local = try std.fs.path.resolve(allocator, &.{ std.fs.path.dirname(name) orelse return error.InvalidPath, imported });
                     try testing.expect(std.mem.startsWith(u8, local, package));
@@ -135,68 +135,29 @@ test "js_event_loop owns native helpers without importing the engine" {
     }
 }
 
-test "zev delegates to the published wake_loop package without importing the engine" {
+test "local packages depend directly on wake_loop and libs/zev is retired" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const io = testing.io;
     const cwd = try root(allocator, io);
-    const package = try path(allocator, cwd, &.{ "libs", "zev" });
-    const manifest = try read(allocator, io, cwd, &.{ "libs", "zev", "build.zig.zon" });
-    try expectContains(manifest, "\"readme.md\"");
-    const build = try read(allocator, io, cwd, &.{ "libs", "zev", "build.zig" });
-    const support = try read(allocator, io, cwd, &.{ "libs", "zev", "build_support.zig" });
-    const root_source = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "root.zig" });
-    for ([_][]const u8{ "loop.zig", "native.zig", "sync.zig" }) |removed| {
-        try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev", "src", removed }));
-    }
-    try expectContains(build, ".@\"ohos-sysroot\" = if (ohos) ohos_sysroot else null");
-    try expectContains(manifest, ".wake_loop = .{");
-    try expectContains(manifest, ".url = \"git+https://github.com/js-bay/wake_loop.git#");
-    try expectContains(manifest, ".hash = \"wake_loop-");
-    try expectContains(support, "addTranslateC");
-    try expectContains(support, "configureOhosMutex");
-    try expectContains(root_source, "pub const Loop");
-    try expectContains(root_source, "pub const Timer");
-    try expectNotContains(root_source, "pub const TimerQueue");
-    try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev", "src", "timer_queue.zig" }));
-    try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev", "src", "ohos_mutex.c" }));
-
-    var c_sources = try sdk.run(allocator, io, &.{ "rg", "--files", try path(allocator, package, &.{"src"}), "-g", "*.c" }, cwd);
-    defer c_sources.deinit();
-    try testing.expect(c_sources.succeeded());
-    const expected_c = try std.fmt.allocPrint(allocator, "{s}\n", .{try path(allocator, package, &.{ "src", "ohos_stress_statx.c" })});
-    try testing.expectEqualStrings(expected_c, c_sources.result.stdout);
-    const header = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "ohos_pthread.h" });
-    const stress_compat = try read(allocator, io, cwd, &.{ "libs", "zev", "src", "ohos_stress_statx.c" });
-    try expectContains(header, "#include <pthread.h>");
-    try expectContains(header, "PTHREAD_MUTEX_INITIALIZER");
-    try expectContains(stress_compat, "statx");
-    try expectNotContains(stress_compat, "pthread");
-    try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev", "src", "event_loop.c" }));
-    try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev", "src", "event_loop.h" }));
+    try testing.expect(!try exists(io, allocator, cwd, &.{ "libs", "zev" }));
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.c" }));
     try testing.expect(!try exists(io, allocator, cwd, &.{ "src", "event_loop.h" }));
 
-    const zig_sources = try sources(allocator, io, cwd, try path(allocator, package, &.{"src"}));
-    var source_lines = std.mem.splitScalar(u8, zig_sources, '\n');
-    while (source_lines.next()) |name| {
-        if (name.len == 0) continue;
-        const text = try Dir.cwd().readFileAlloc(io, name, allocator, .limited(16 * 1024 * 1024));
-        for ([_][]const u8{ "std.Io.Mutex", "std.Io.Condition", "std.Io.Clock", "@import(\"build_options\")" }) |forbidden| try expectNotContains(text, forbidden);
+    for ([_][]const u8{ "js_event_loop", "inspector_transport", "paged_slab" }) |name| {
+        const manifest = try read(allocator, io, cwd, &.{ "libs", name, "build.zig.zon" });
+        const build = try read(allocator, io, cwd, &.{ "libs", name, "build.zig" });
+        try expectNotContains(manifest, ".zev =");
+        try expectContains(manifest, ".wake_loop = .{");
+        try expectContains(manifest, ".url = \"git+https://github.com/js-bay/wake_loop.git#");
+        try expectContains(manifest, ".hash = \"wake_loop-");
+        try expectContains(build, ".@\"ohos-sysroot\" = if (ohos) ohos_sysroot else null");
     }
 
-    var package_files = try sdk.run(allocator, io, &.{ "rg", "--files", package }, cwd);
-    defer package_files.deinit();
-    try testing.expect(package_files.succeeded());
-    var files = std.mem.splitScalar(u8, package_files.result.stdout, '\n');
-    while (files.next()) |name| {
-        if (name.len == 0) continue;
-        const text = Dir.cwd().readFileAlloc(io, name, allocator, .limited(16 * 1024 * 1024)) catch continue;
-        const lowered = try std.ascii.allocLowerString(allocator, text);
-        const independent = if (std.mem.eql(u8, std.fs.path.basename(name), "build.zig.zon")) try std.mem.replaceOwned(u8, allocator, lowered, "https://github.com/js-bay/wake_loop.git#", "") else lowered;
-        for ([_][]const u8{ "jsbay", "js-bay", "jsbay" }) |engine_name| try expectNotContains(independent, engine_name);
-    }
+    const root_manifest = try read(allocator, io, cwd, &.{"build.zig.zon"});
+    try expectNotContains(root_manifest, "libs/zev");
+    try expectNotContains(root_manifest, ".zev =");
 }
 
 fn extractBuildPaths(allocator: std.mem.Allocator, source: [:0]const u8, package: []const u8, roots: *std.ArrayList([]const u8)) !void {
@@ -311,7 +272,6 @@ test "every package source file is reachable from a build root" {
         "js_event_loop",
         "paged_slab",
         "simd_utf",
-        "zev",
     }) |name| {
         const package = try path(allocator, cwd, &.{ "libs", name });
         var queue: std.ArrayList([]const u8) = .empty;

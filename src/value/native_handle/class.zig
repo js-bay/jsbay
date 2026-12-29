@@ -3,7 +3,7 @@
 //! Owns the singleton `class_id` shared by every NativeHandle instance and wires the QuickJS class callbacks (finalizer, GC mark, call). All other NativeHandle submodules depend on this one for the class id and for the HandleData opaque accessor.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const types = @import("types.zig");
 
 const c = types.c;

@@ -4,7 +4,6 @@
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x72461bb335e796f6,
     .dependencies = .{
-        .zev = .{ .path = "libs/zev" },
         .js_event_loop = .{ .path = "libs/js_event_loop" },
         .inspector = .{ .path = "libs/inspector" },
         .inspector_transport = .{ .path = "libs/inspector_transport" },
@@ -40,7 +39,6 @@
         "scripts/hermes-cmake-linker-flags.sh",
         "bench",
         "examples",
-        "libs/zev",
         "libs/js_event_loop",
         "libs/inspector",
         "libs/inspector_transport",

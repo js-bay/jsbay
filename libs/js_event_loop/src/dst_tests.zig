@@ -1,4 +1,4 @@
-//! Single-threaded deterministic simulation tests (DST) for `Driver` + `Scheduler` + `zev.Loop`.
+//! Single-threaded deterministic simulation tests (DST) for `Driver` + `Scheduler` + `wake_loop.Loop`.
 
 const std = @import("std");
 const js_event_loop = @import("js_event_loop");

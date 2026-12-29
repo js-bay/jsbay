@@ -5,7 +5,7 @@
 const std = @import("std");
 const plist = @import("plist.zig");
 const wir = @import("wir.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const cdp = @import("cdp.zig");
 
 test {
@@ -34,7 +34,7 @@ const default_discovery_timeout_ms: u64 = 10_000;
 const max_discovery_timeout_ms: u64 = 60_000;
 
 pub fn main(init: std.process.Init) !void {
-    const startup_started = zev.monotonicMilliseconds();
+    const startup_started = wake_loop.monotonicMs();
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
     // The client, the bridge, and the transport outlive the argument arena. An arena ignores every free it did not just hand out, so a long debug session would grow until the process is killed.
@@ -107,9 +107,9 @@ fn probe(init: std.process.Init, allocator: std.mem.Allocator, client: anytype, 
 
 fn probeWithPrinter(init: ?std.process.Init, allocator: std.mem.Allocator, client: anytype, target: *const wir.Target) !void {
     try client.sendSocketData(target, "{\"id\":1,\"method\":\"Runtime.enable\"}");
-    const deadline = std.math.add(u64, zev.monotonicMilliseconds(), 5_000) catch std.math.maxInt(u64);
+    const deadline = std.math.add(u64, wake_loop.monotonicMs(), 5_000) catch std.math.maxInt(u64);
     while (true) {
-        const now = zev.monotonicMilliseconds();
+        const now = wake_loop.monotonicMs();
         if (now >= deadline) return error.ProbeTimeout;
         var message = (try client.next(@min(@as(u64, 500), deadline - now))) orelse {
             if (client.isClosed()) return error.Closed;
@@ -289,10 +289,10 @@ test "probe fails fast with Closed when relay disconnects before reply" {
         .page = 1,
         .title = @constCast("JSContext"),
     };
-    const started = zev.monotonicMilliseconds();
+    const started = wake_loop.monotonicMs();
     try std.testing.expectError(error.Closed, probeWithPrinter(null, std.testing.allocator, &client, &target));
     try std.testing.expectEqual(@as(usize, 1), client.next_calls);
-    try std.testing.expect(zev.monotonicMilliseconds() - started < 500);
+    try std.testing.expect(wake_loop.monotonicMs() - started < 500);
 }
 
 fn print(init: std.process.Init, comptime format: []const u8, args: anytype) !void {

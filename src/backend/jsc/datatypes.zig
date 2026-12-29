@@ -5,7 +5,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const value_mod = @import("value.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 const jsc = common.jsc;
 

@@ -1,7 +1,7 @@
 //! QuickJS job-queue hook. Promise reactions and `queueMicrotask` both become `JS_EnqueueJob` entries. The hook records the scheduling stack when the job is queued and restores it while the job runs.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 /// Each native API namespace gets its own types, callbacks, and mutable storage. Engine-bound collaborators remain explicit arguments.
 pub fn create(comptime c: type, comptime async_stack: type, comptime debug_probe: type, comptime inspector_enabled: bool) type {

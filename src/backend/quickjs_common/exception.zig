@@ -3,7 +3,7 @@
 //! QuickJS fires JSHostPromiseRejectionTracker synchronously, including for `Promise.reject(x).catch(fn)` before the current job queue drains. We queue unhandled rejections and flush only after the outermost microtask drain. A `.catch` before flush cancels notification; a `.catch` after flush notifies once with `handled = true`.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const exception_format = @import("exception_format.zig");
 
 pub fn create(

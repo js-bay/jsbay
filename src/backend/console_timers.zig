@@ -3,7 +3,7 @@
 //! Values are native allocations, so keep both label size and entry count bounded independently of a VM heap limit.  All functions are safe to call from a console callback and deliberately fail closed on allocation failure.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const io = @import("../platform/io.zig");
 
 pub const max_label_bytes = 1024;

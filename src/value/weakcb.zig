@@ -29,7 +29,7 @@ const std = @import("std");
 const backend = @import("../backend.zig");
 const engine = @import("../engine.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 const ActiveEngine = backend.ActiveEngine;
 

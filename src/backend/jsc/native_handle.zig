@@ -13,7 +13,7 @@
 //! - No gc_mark_fn — JSC GC is internal. The field is preserved on the HandleData struct (set to null) for source-level parity with QuickJS.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const common = @import("common.zig");
 
 /// Reuse the JavaScriptCore declarations shared with the backend facade.

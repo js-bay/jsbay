@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 

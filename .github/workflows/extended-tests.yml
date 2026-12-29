@@ -110,14 +110,6 @@ jobs:
       - name: Stress — OOM contracts (quickjs)
         run: zig build test-engine -Dbackend=quickjs -Dtest-filter=OOM --summary all
 
-      - name: zev wait/notification contention
-        working-directory: libs/zev
-        run: zig build stress --summary all
-
-      - name: zev ThreadSanitizer
-        working-directory: libs/zev
-        run: zig build test stress -Dtsan=true --summary all
-
       - name: Package suites — ThreadSanitizer
         run: zig build test-packages -Dtsan=true --summary all
 
@@ -218,7 +210,7 @@ jobs:
       - name: Independent packages on ARM64 (quickjs_ng)
         run: |
           set -euo pipefail
-          for package in zev js_event_loop inspector inspector_transport bytecode_cache commonjs; do
+          for package in js_event_loop inspector inspector_transport bytecode_cache commonjs; do
             (cd "libs/$package" && zig build test --summary all)
           done
 
@@ -229,10 +221,6 @@ jobs:
           set -euo pipefail
           zig build test-engine -Dbackend=quickjs -Doptimize=Debug --summary all
           bash tests/ci/run-desktop-consumers.sh quickjs
-
-      - name: zev wait/notification contention
-        working-directory: libs/zev
-        run: zig build stress --summary all
 
       - name: Shut down .NET build servers
         if: ${{ !cancelled() }}
@@ -319,14 +307,6 @@ jobs:
       - name: Stress — OOM contracts (quickjs)
         run: zig build test-engine -Dbackend=quickjs -Dtest-filter=OOM --summary all
 
-      - name: zev wait/notification contention
-        working-directory: libs/zev
-        run: zig build stress --summary all
-
-      - name: zev ThreadSanitizer
-        working-directory: libs/zev
-        run: zig build test stress -Dtsan=true --summary all
-
       - name: Package suites — ThreadSanitizer
         run: zig build test-packages -Dtsan=true --summary all
 
@@ -403,10 +383,6 @@ jobs:
           zig build test-engine -Dbackend=jsc -Doptimize=Debug --summary all
           bash tests/ci/run-desktop-consumers.sh jsc
 
-      - name: zev wait/notification contention
-        working-directory: libs/zev
-        run: zig build stress --summary all
-
       - name: Shut down .NET build servers
         if: ${{ !cancelled() }}
         run: |
@@ -441,10 +417,6 @@ jobs:
           set -euo pipefail
           zig build test-engine -Dbackend=quickjs -Doptimize=Debug -Dinspector-transport=false --summary all
           bash tests/ci/run-desktop-consumers.sh quickjs
-
-      - name: zev wait/notification contention
-        working-directory: libs/zev
-        run: zig build stress --summary all
 
       - name: Shut down .NET build servers
         if: ${{ !cancelled() }}

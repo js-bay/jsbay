@@ -7,7 +7,7 @@ const reference = @import("../value/reference.zig");
 const engine = @import("../engine.zig");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 const ActiveEngine = backend.ActiveEngine;
 const large_count: usize = 16;

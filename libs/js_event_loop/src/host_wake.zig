@@ -1,7 +1,7 @@
 //! Foreign-host notification slots. User callbacks run outside all locks; replacing or removing a handler waits for admitted notifications to finish.
 
 const std = @import("std");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const builtin = @import("builtin");
 
 pub const Handler = *const fn (c_int, ?*anyopaque) callconv(.c) void;
@@ -10,8 +10,8 @@ const Slot = struct {
     userdata: ?*anyopaque,
     active: usize = 0,
 };
-var mutex: zev.Mutex = .{};
-var changed: zev.Condition = .init;
+var mutex: wake_loop.Mutex = .{};
+var changed: wake_loop.Condition = .init;
 var slots = std.AutoHashMap(i32, *Slot).init(std.heap.c_allocator);
 var slot_pool: std.heap.MemoryPool(Slot) = .empty;
 threadlocal var notification_depth: usize = 0;

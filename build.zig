@@ -133,18 +133,13 @@ pub fn build(b: *std.Build) void {
         _ = b.run(&.{ "bash", stamp_script, @tagName(backend), "check", install_path });
     }
 
-    const zev_dep = b.dependency("zev", .{
-        .target = target,
-        .optimize = optimize,
-        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
-    });
-    const zev = zev_dep.module("zev");
     const js_event_loop_dep = b.dependency("js_event_loop", .{
         .target = target,
         .optimize = optimize,
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
     const js_event_loop = js_event_loop_dep.module("js_event_loop");
+    const wake_loop = js_event_loop.import_table.get("wake_loop") orelse @panic("js_event_loop must import wake_loop");
     const inspector_dep = b.dependency("inspector", .{ .target = target, .optimize = optimize });
     const inspector = inspector_dep.module("inspector");
     const inspector_transport_dep = b.dependency("inspector_transport", .{
@@ -248,7 +243,7 @@ pub fn build(b: *std.Build) void {
         .strip = if (apple_package) true else null,
         .error_tracing = if (apple_package) false else null,
     });
-    wireImports(lib_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(lib_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (target.result.abi.isAndroid()) {
         if (android_sysroot) |sysroot| {
             const api = target.result.os.version_range.linux.android;
@@ -309,7 +304,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    wireImports(mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(mod, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| mod.addIncludePath(root);
 
     // Demos and benchmarks use this repository-private implementation module. It stays out of the public `jsbay` module so product consumers use the typed C ABI or the documented Zig expert modules instead.
@@ -319,7 +314,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(internal_tools_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(internal_tools_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| internal_tools_module.addIncludePath(root);
 
     // Out-of-tree whitebox suites import this module directly with backend C sources attached so they share a single instance of global runtime state instead of linking `libjsbay` twice.
@@ -329,7 +324,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(test_api_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(test_api_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     if (qjs_root) |root| test_api_module.addIncludePath(root);
     if (ohos) {
         if (ohos_sysroot) |sysroot| {
@@ -351,7 +346,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = sanitize_thread,
     });
-    wireImports(test_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(test_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     // Engine inspector suites drive loopback sockets through the portable layer used by inspector_transport.
     test_module.addImport("portable_socket", inspector_transport_dep.module("portable_socket"));
     if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
@@ -411,20 +406,6 @@ pub fn build(b: *std.Build) void {
 
     if (!stress_tests) {
         const package_test_step = b.step("test-packages", "Run local package suites and the state_tcas harness");
-        const zev_tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = zev_dep.path("src/tests.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .sanitize_thread = sanitize_thread,
-                .imports = &.{.{ .name = "zev", .module = zev }},
-            }),
-            .filters = if (test_filter) |filter| &.{filter} else &.{},
-        });
-        const run_zev_package = b.addRunArtifact(zev_tests);
-        test_step.dependOn(&run_zev_package.step);
-        package_test_step.dependOn(&run_zev_package.step);
         const js_event_loop_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = js_event_loop_dep.path("src/tests.zig"),
             .target = target,
@@ -433,7 +414,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = sanitize_thread,
             .imports = &.{
                 .{ .name = "js_event_loop", .module = js_event_loop },
-                .{ .name = "zev", .module = zev },
+                .{ .name = "wake_loop", .module = wake_loop },
             },
         }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_js_event_loop_package = b.addRunArtifact(js_event_loop_tests);
@@ -451,7 +432,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "inspector_transport", .module = inspector_transport },
                     .{ .name = "test_client", .module = inspector_transport_dep.module("portable_test_client") },
                     .{ .name = "portable_socket", .module = inspector_transport_dep.module("portable_socket") },
-                    .{ .name = "zev", .module = zev },
+                    .{ .name = "wake_loop", .module = wake_loop },
                 },
             }),
             .filters = if (test_filter) |filter| &.{filter} else &.{},
@@ -474,7 +455,7 @@ pub fn build(b: *std.Build) void {
             .sanitize_thread = sanitize_thread,
             .imports = &.{
                 .{ .name = "paged_slab", .module = paged_slab },
-                .{ .name = "zev", .module = zev },
+                .{ .name = "wake_loop", .module = wake_loop },
             },
         }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_paged_slab_package = b.addRunArtifact(paged_slab_tests);
@@ -486,7 +467,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
-        wireImports(fuzz_engine_mod, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+        wireImports(fuzz_engine_mod, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
         // Engine inspector suites drive loopback sockets through the portable layer used by inspector_transport.
         fuzz_engine_mod.addImport("portable_socket", inspector_transport_dep.module("portable_socket"));
         if (state_tcas) |state_tcas_mod| fuzz_engine_mod.addImport("state_tcas", state_tcas_mod);
@@ -524,9 +505,9 @@ pub fn build(b: *std.Build) void {
             else => addOneBackendSources(b, fuzz_engine_mod, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
         }
         if (fuzz_c_mod) |m| fuzz_engine_mod.linkLibrary(b.addLibrary(.{ .name = "jsbay_fuzz_c", .root_module = m, .linkage = .static }));
-        build_support.addFuzzSteps(b, fuzz_engine_mod, unit_tests.use_llvm, unit_tests.zig_lib_dir, test_filter, &.{ zev_tests, js_event_loop_tests, simd_utf_tests, bytecode_cache_tests, commonjs_tests, inspector_tests, transport_tests });
+        build_support.addFuzzSteps(b, fuzz_engine_mod, unit_tests.use_llvm, unit_tests.zig_lib_dir, test_filter, &.{ js_event_loop_tests, simd_utf_tests, bytecode_cache_tests, commonjs_tests, inspector_tests, transport_tests });
 
-        // state_tcas: calendar / toy ducks / real Scheduler+Driver (Timer/Notifier) / Safety-Liveness. Independent of ActiveEngine vendors so it can green without QuickJS checkout. Driver.testing pulls zev.Loop; import zev like js_event_loop package tests.
+        // state_tcas: calendar / toy ducks / real Scheduler+Driver (Timer/Notifier) / Safety-Liveness. Independent of ActiveEngine vendors so it can green without QuickJS checkout. Driver.testing pulls wake_loop.Loop; import wake_loop like js_event_loop package tests.
         const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas harnesses: calendar / toy+Scheduler+Driver / Safety-Liveness (no ActiveEngine)");
         const check_explore_gates_step = b.step("check-state-tcas-explore-gates", "Ban L2 Ungated / loop.dispatchEvents* in state_tcas explore harnesses");
         if (state_tcas) |state_tcas_mod| {
@@ -540,7 +521,7 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{
                         .{ .name = "state_tcas", .module = state_tcas_mod },
                         .{ .name = "js_event_loop", .module = js_event_loop },
-                        .{ .name = "zev", .module = zev },
+                        .{ .name = "wake_loop", .module = wake_loop },
                         .{ .name = "hyper_value", .module = hyper_value },
                         .{ .name = "paged_slab", .module = paged_slab },
                         .{ .name = "engine_handle_codec", .module = b.createModule(.{
@@ -595,7 +576,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .pic = true,
         });
-        wireImports(contract_module, contract_build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+        wireImports(contract_module, contract_build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
         addPlatformCompatSources(b, contract_module);
         addBackendSources(b, contract_module, backend, false, os, qjs_root, true, heap_snapshot, false, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
         contract_module.linkSystemLibrary("m", .{});
@@ -623,7 +604,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    wireImports(conformance_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(conformance_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
     addPlatformCompatSources(b, conformance_module);
     addBackendSources(b, conformance_module, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
     const conformance_library = b.addLibrary(.{
@@ -806,7 +787,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     demo_module.addImport("jsbay_tools", internal_tools_module);
-    wireImports(demo_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
+    wireImports(demo_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, qjs_mod);
 
     addPlatformCompatSources(b, demo_module);
     addBackendSources(b, demo_module, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
@@ -905,7 +886,7 @@ pub fn build(b: *std.Build) void {
         });
         build_support.applyAppleSysroot(b, safari_module, apple_sysroot);
         safari_module.addImport("jsbay_tools", internal_tools_module);
-        wireImports(safari_module, build_options, zev, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, null);
+        wireImports(safari_module, build_options, wake_loop, js_event_loop, inspector, inspector_transport, bytecode_cache, commonjs, hyper_value, simd_utf, debug_gate, paged_slab, null);
         addBackendSources(b, safari_module, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
         safari_module.linkFramework("JavaScriptCore", .{});
         safari_module.linkFramework("Foundation", .{});
@@ -1433,9 +1414,9 @@ fn ohosLibTriple(arch: std.Target.Cpu.Arch) []const u8 {
 }
 
 /// Only identical module imports belong here. Sources, target/link setup, test dependencies and private tooling imports remain explicit at their call sites.
-fn wireImports(module: *std.Build.Module, options: *std.Build.Step.Options, zev: *std.Build.Module, event_loop: *std.Build.Module, inspector: *std.Build.Module, transport: *std.Build.Module, bytecode_cache: *std.Build.Module, commonjs: *std.Build.Module, hyper_value: *std.Build.Module, simd_utf: *std.Build.Module, debug_gate: *std.Build.Module, paged_slab: *std.Build.Module, qjs: ?*std.Build.Module) void {
+fn wireImports(module: *std.Build.Module, options: *std.Build.Step.Options, wake_loop: *std.Build.Module, event_loop: *std.Build.Module, inspector: *std.Build.Module, transport: *std.Build.Module, bytecode_cache: *std.Build.Module, commonjs: *std.Build.Module, hyper_value: *std.Build.Module, simd_utf: *std.Build.Module, debug_gate: *std.Build.Module, paged_slab: *std.Build.Module, qjs: ?*std.Build.Module) void {
     module.addOptions("build_options", options);
-    module.addImport("zev", zev);
+    module.addImport("wake_loop", wake_loop);
     module.addImport("js_event_loop", event_loop);
     module.addImport("inspector", inspector);
     module.addImport("inspector_transport", transport);

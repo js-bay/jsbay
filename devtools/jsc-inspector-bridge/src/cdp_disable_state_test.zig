@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -36,7 +36,7 @@ test "an initial breakpoint error during a failed disable stays inactive" {
         fn wait(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             var waited: usize = 0;
-            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
         }
     };
     var failure_gate = FailureGate{ .done = &reply_done };
@@ -68,7 +68,7 @@ test "an initial breakpoint error during a failed disable stays inactive" {
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
 
     const reply_thread = try std.Thread.spawn(.{}, ReplyThread.run, .{ReplyThread{ .bridge = harness.bridge, .reply = initial_reply, .done = &reply_done }});
@@ -78,7 +78,7 @@ test "an initial breakpoint error during a failed disable stays inactive" {
         harness.bridge.mutex.lock();
         initial_settled = harness.bridge.url_breakpoints.items[0].pending == 0;
         harness.bridge.mutex.unlock();
-        if (!initial_settled) zev.sleepMilliseconds(1);
+        if (!initial_settled) wake_loop.sleepMs(1);
     }
     try std.testing.expect(initial_settled);
     harness.relay.disable_released.store(true, .release);
@@ -134,7 +134,7 @@ test "a script parsed during a failed disable is replayed after the write fails"
         fn wait(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             var waited: usize = 0;
-            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
         }
     };
     var failure_gate = FailureGate{ .done = &event_done };
@@ -165,7 +165,7 @@ test "a script parsed during a failed disable is replayed after the write fails"
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
 
     const script_thread = try std.Thread.spawn(.{}, ScriptThread.run, .{ScriptThread{ .bridge = harness.bridge, .done = &event_done }});
@@ -175,7 +175,7 @@ test "a script parsed during a failed disable is replayed after the write fails"
         harness.bridge.mutex.lock();
         script_recorded = harness.bridge.scripts.contains("8");
         harness.bridge.mutex.unlock();
-        if (!script_recorded) zev.sleepMilliseconds(1);
+        if (!script_recorded) wake_loop.sleepMs(1);
     }
     try std.testing.expect(script_recorded);
     harness.relay.disable_released.store(true, .release);
@@ -206,7 +206,7 @@ test "a taken disable reply and the write commit produce the same final state" {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.entered.store(true, .release);
             var waited: usize = 0;
-            while (!self.released.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+            while (!self.released.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
         }
     };
     var reply_gate = ReplyGate{};
@@ -236,7 +236,7 @@ test "a taken disable reply and the write commit produce the same final state" {
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
     var disable_relay_id: ?u64 = null;
     harness.bridge.mutex.lock();
@@ -250,7 +250,7 @@ test "a taken disable reply and the write commit produce the same final state" {
     const reply = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"disable failed\"}}}}", .{relay_id});
     const reply_thread = try std.Thread.spawn(.{}, ReplyThread.run, .{ReplyThread{ .bridge = harness.bridge, .reply = reply }});
     waited = 0;
-    while (!reply_gate.entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!reply_gate.entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(reply_gate.entered.load(.acquire));
 
     harness.relay.disable_released.store(true, .release);

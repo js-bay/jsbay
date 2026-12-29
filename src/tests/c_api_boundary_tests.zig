@@ -1,7 +1,7 @@
 //! Boundary and lifecycle concurrency tests for C API destroy, loop attachment, and replacement.
 const std = @import("std");
 const testing = std.testing;
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 const c_api = @import("../c_api.zig");
 const engine = @import("../engine.zig");

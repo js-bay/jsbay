@@ -2,15 +2,15 @@ const std = @import("std");
 const testing = std.testing;
 const test_helpers = @import("test_helpers.zig");
 const transport = @import("inspector_transport");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const test_client = @import("test_client");
 const socket = @import("portable_socket");
 
 const Stream = test_client.Stream;
 
 const Opened = struct {
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     sessions: [2]transport.SessionId = @splat(0),
     count: usize = 0,
 
@@ -73,7 +73,7 @@ fn handshake(stream: Stream) !void {
 fn readExactUntil(peer: socket.Socket, bytes: []u8, deadline: u64) !void {
     var received: usize = 0;
     while (received < bytes.len) {
-        const now = zev.monotonicMilliseconds();
+        const now = wake_loop.monotonicMs();
         if (now >= deadline) return error.PeerReadDeadlineExceeded;
         const result = try peer.poll(.read, @intCast(deadline - now));
         if (result.closed and !result.ready) return error.PeerClosedBeforeFrame;
@@ -114,8 +114,8 @@ fn waitForPeerCloseUntil(stream: Stream, deadline: u64) !void {
     const peer = socket.Socket{ .handle = stream.handle };
     try peer.setNonBlocking(true);
     var buffer: [16 * 1024]u8 = undefined;
-    while (zev.monotonicMilliseconds() < deadline) {
-        const remaining = deadline - zev.monotonicMilliseconds();
+    while (wake_loop.monotonicMs() < deadline) {
+        const remaining = deadline - wake_loop.monotonicMs();
         const result = try peer.poll(.read, @intCast(remaining));
         if (!result.ready and !result.closed) continue;
         const count = peer.read(&buffer) catch |err| switch (err) {
@@ -168,7 +168,7 @@ test "transport shutdown delivers accepted output before closing a paused writer
     deinit_complete = true;
     try testing.expect(close_started);
 
-    const read_deadline = zev.monotonicMilliseconds() + 5_000;
+    const read_deadline = wake_loop.monotonicMs() + 5_000;
     const message = try readTextFrameUntil(alloc, peer, read_deadline);
     defer alloc.free(message);
     try testing.expectEqualStrings("accepted-before-shutdown", message);
@@ -222,14 +222,14 @@ test "transport shutdown shares its deadline across slow sessions" {
     try testing.expect(instance.sendText(second_session, payload));
 
     var probe = DeinitProbe{ .transport_ptr = instance };
-    const started = zev.monotonicMilliseconds();
+    const started = wake_loop.monotonicMs();
     deinit_thread = try std.Thread.spawn(.{}, DeinitProbe.run, .{&probe});
     const close_started = barrier.waitUntilCloseStarted(5_000);
     barrier.releaseWriter();
     deinit_thread.?.join();
     deinit_thread = null;
     deinit_complete = true;
-    const elapsed = zev.monotonicMilliseconds() - started;
+    const elapsed = wake_loop.monotonicMs() - started;
 
     try testing.expect(close_started);
     try testing.expect(elapsed <= 4_000);
@@ -276,19 +276,19 @@ test "transport shutdown delivers accepted frames to multiple peers before closi
     try testing.expect(barrier.waitUntilPausedCount(2, 5_000));
 
     var probe = DeinitProbe{ .transport_ptr = instance };
-    const started = zev.monotonicMilliseconds();
+    const started = wake_loop.monotonicMs();
     deinit_thread = try std.Thread.spawn(.{}, DeinitProbe.run, .{&probe});
     const close_started = barrier.waitUntilCloseStarted(5_000);
     barrier.releaseWriter();
     deinit_thread.?.join();
     deinit_thread = null;
     deinit_complete = true;
-    const elapsed = zev.monotonicMilliseconds() - started;
+    const elapsed = wake_loop.monotonicMs() - started;
 
     try testing.expect(close_started);
     try testing.expect(elapsed <= 4_000);
     try testing.expect(probe.completed.load(.acquire));
-    const read_deadline = zev.monotonicMilliseconds() + 5_000;
+    const read_deadline = wake_loop.monotonicMs() + 5_000;
     const first_message = try readTextFrameUntil(alloc, first_peer, read_deadline);
     defer alloc.free(first_message);
     try testing.expectEqualStrings("first-accepted-frame", first_message);

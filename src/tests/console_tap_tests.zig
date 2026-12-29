@@ -8,7 +8,7 @@
 //!   - Tap works even when no log_handler is installed on the engine.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const io = @import("../platform/io.zig");
 const testing = std.testing;
 

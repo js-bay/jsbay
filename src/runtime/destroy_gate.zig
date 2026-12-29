@@ -1,7 +1,7 @@
 //! Synchronization gate for instance teardown across threads.
 const std = @import("std");
 const builtin = @import("builtin");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub const DestroyGate = struct {
     mutex: sync.Mutex = .{},

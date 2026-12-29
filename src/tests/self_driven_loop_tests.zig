@@ -5,7 +5,7 @@ const testing = std.testing;
 const c_api = @import("../c_api.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const helpers = @import("test_helpers.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 const Api = struct {
     fn eval(id: u64, source: []const u8) !void {
@@ -83,7 +83,7 @@ test "self-driven loop: run_loop fires timers and can stop from a native callbac
 }
 
 const PostedStop = struct {
-    ready: zev.Waiter = .init,
+    ready: wake_loop.Waiter = .init,
     post_now: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(usize) = .init(0),
 
@@ -191,8 +191,8 @@ const FakePlatform = struct {
         generation: u64,
     };
 
-    mutex: zev.Mutex = .{},
-    changed: zev.Waiter = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Waiter = .init,
     task: ?Task = null,
     generation: u64 = 0,
     schedule_count: usize = 0,
@@ -244,7 +244,7 @@ const FakePlatform = struct {
     }
 
     fn runDequeuedOnOwner(self: *FakePlatform, scheduled: Task) void {
-        zev.sleepMilliseconds(scheduled.delay_ms);
+        wake_loop.sleepMs(scheduled.delay_ms);
         self.mutex.lock();
         const still_current = self.generation == scheduled.generation;
         self.mutex.unlock();
@@ -254,7 +254,7 @@ const FakePlatform = struct {
 
 const RecordProbe = struct {
     calls: std.atomic.Value(usize) = .init(0),
-    changed: zev.Waiter = .init,
+    changed: wake_loop.Waiter = .init,
 
     fn deinit(self: *RecordProbe) void {
         self.changed.deinit();

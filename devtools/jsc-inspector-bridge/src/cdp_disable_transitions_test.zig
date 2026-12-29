@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -37,7 +37,7 @@ test "a remove reply cannot complete while disable cancellation is pending" {
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
 
     var disable_relay_id: ?u64 = null;
@@ -85,7 +85,7 @@ test "a remove fully replied during a failed disable completes after cancellatio
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
     try harness.replyTo(1, "{\"result\":{}} ");
     const early_remove_reply = try harness.frontend.replyFor(arena.allocator(), 52);
@@ -130,7 +130,7 @@ test "a failed newer disable settles an earlier confirmed remove in either reply
     };
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = early.bridge }});
     var waited: usize = 0;
-    while (!early.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!early.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(early.relay.disable_entered.load(.acquire));
     const early_d1 = PendingIds.forClient(early.bridge, 52) orelse return error.MissingFirstDisablePending;
     const d1_reply = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":{d},\"result\":{{}}}}", .{early_d1});
@@ -207,7 +207,7 @@ test "a replay completing during a failed disable does not remove an active brea
         fn wait(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             var waited: usize = 0;
-            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
         }
     };
     var failure_gate = FailureGate{ .done = &replay_done };
@@ -239,7 +239,7 @@ test "a replay completing during a failed disable does not remove an active brea
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
 
     const replay_thread = try std.Thread.spawn(.{}, ReplayThread.run, .{ReplayThread{ .bridge = harness.bridge, .reply = replay_reply, .done = &replay_done }});
@@ -249,7 +249,7 @@ test "a replay completing during a failed disable does not remove an active brea
         harness.bridge.mutex.lock();
         replay_settled = harness.bridge.url_breakpoints.items[0].pending == 0;
         harness.bridge.mutex.unlock();
-        if (!replay_settled) zev.sleepMilliseconds(1);
+        if (!replay_settled) wake_loop.sleepMs(1);
     }
     try std.testing.expect(replay_settled);
     harness.relay.disable_released.store(true, .release);
@@ -282,7 +282,7 @@ test "an initial breakpoint reply during a failed disable keeps queued scripts f
         fn wait(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             var waited: usize = 0;
-            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+            while (!self.done.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
         }
     };
     var failure_gate = FailureGate{ .done = &reply_done };
@@ -314,7 +314,7 @@ test "an initial breakpoint reply during a failed disable keeps queued scripts f
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
 
     const reply_thread = try std.Thread.spawn(.{}, ReplyThread.run, .{ReplyThread{ .bridge = harness.bridge, .reply = initial_reply, .done = &reply_done }});
@@ -324,7 +324,7 @@ test "an initial breakpoint reply during a failed disable keeps queued scripts f
         harness.bridge.mutex.lock();
         initial_settled = harness.bridge.url_breakpoints.items[0].pending == 0 and harness.bridge.url_breakpoints.items[0].ready;
         harness.bridge.mutex.unlock();
-        if (!initial_settled) zev.sleepMilliseconds(1);
+        if (!initial_settled) wake_loop.sleepMs(1);
     }
     try std.testing.expect(initial_settled);
     harness.relay.disable_released.store(true, .release);

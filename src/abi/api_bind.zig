@@ -3,7 +3,7 @@
 //! Bindings deliberately survive replacement of their global property: an old function can still be held by JavaScript.  They are released only during runtime teardown, after no callback can remain on the JS stack.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const api_value = @import("api_value.zig");
 const local_scope = @import("local_scope.zig");

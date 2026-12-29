@@ -178,7 +178,6 @@ runs:
         path: |
           .zig-cache
           .zig-global-cache
-          libs/zev/.zig-cache
           libs/js_event_loop/.zig-cache
           libs/inspector/.zig-cache
           libs/inspector_transport/.zig-cache

@@ -4,7 +4,7 @@ const std = @import("std");
 const cdp = @import("cdp.zig");
 const wir = @import("wir.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 
 const Allocator = std.mem.Allocator;
@@ -56,7 +56,7 @@ pub const Recorded = struct {
 /// Stands in for the relay connection. Records what the bridge sends and can hold `sendDidClose` open so a close can be interleaved with another session opening.
 pub const FakeRelay = struct {
     allocator: Allocator,
-    mutex: zev.Mutex = .{},
+    mutex: wake_loop.Mutex = .{},
     recorded: std.ArrayListUnmanaged(Recorded) = .empty,
     attached: bool = false,
     closed: bool = false,
@@ -114,7 +114,7 @@ pub const FakeRelay = struct {
         if (self.fail_did_close) return false;
         if (self.hold_close.load(.acquire)) {
             self.close_entered.store(true, .release);
-            while (!self.close_released.load(.acquire)) zev.sleepMilliseconds(1);
+            while (!self.close_released.load(.acquire)) wake_loop.sleepMs(1);
         }
         self.mutex.lock();
         self.attached = false;
@@ -139,7 +139,7 @@ pub const FakeRelay = struct {
         if (std.mem.indexOf(u8, json, "\"method\":\"Debugger.disable\"") != null) {
             if (self.hold_disable.load(.acquire)) {
                 self.disable_entered.store(true, .release);
-                while (!self.disable_released.load(.acquire)) zev.sleepMilliseconds(1);
+                while (!self.disable_released.load(.acquire)) wake_loop.sleepMs(1);
             }
             if (self.fail_disable) return false;
         }
@@ -150,7 +150,7 @@ pub const FakeRelay = struct {
             self.mutex.unlock();
             if (should_hold) {
                 self.remove_entered.store(true, .release);
-                while (!self.remove_released.load(.acquire)) zev.sleepMilliseconds(1);
+                while (!self.remove_released.load(.acquire)) wake_loop.sleepMs(1);
             }
         }
         if (self.fail_replay_remove and std.mem.indexOf(u8, json, "\"method\":\"Debugger.removeBreakpoint\"") != null and std.mem.indexOf(u8, json, "bp-replay") != null) return false;
@@ -168,7 +168,7 @@ pub const FakeRelay = struct {
         self.next_data_timeout_ms.store(timeout_ms, .release);
         if (self.hold_next_data.load(.acquire)) {
             self.next_data_entered.store(true, .release);
-            while (!self.next_data_released.load(.acquire)) zev.sleepMilliseconds(1);
+            while (!self.next_data_released.load(.acquire)) wake_loop.sleepMs(1);
         }
         if (self.disconnect.swap(false, .acquire)) return error.TargetDisconnected;
         if (self.next_data_json) |json| {

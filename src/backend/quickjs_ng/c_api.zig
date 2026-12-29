@@ -3,7 +3,7 @@
 //! This is the ONLY place that imports the translated `quickjs.h`. Other quickjs/* submodules pull symbols through here.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 // Translated from vendor/quickjs-ng/quickjs.h by the build script.
 pub const qjs = @import("qjs");

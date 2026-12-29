@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -333,7 +333,7 @@ test "a disable reply before write commit cannot change the remove cancellation 
     harness.relay.hold_disable.store(true, .release);
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
 
     var disable_relay_id: ?u64 = null;

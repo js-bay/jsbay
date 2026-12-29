@@ -6,7 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const active_frames = @import("active_frames.zig");
 const inspector = @import("inspector");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const socket = @import("portable_socket");
 const FrameDeadline = @import("frame_deadline.zig").FrameDeadline;
 const writer_test_support = @import("writer_test_support.zig");
@@ -63,12 +63,12 @@ const RawSocket = struct {
 
     fn writeUntil(s: RawSocket, bytes: []const u8, frame_deadline: FrameDeadline, sess: ?*Session, shutdown: ?*const std.atomic.Value(bool)) !void {
         var off: usize = 0;
-        var now = @as(i64, @intCast(zev.monotonicMilliseconds()));
+        var now = @as(i64, @intCast(wake_loop.monotonicMs()));
         var deadline = if (sess) |active| active.writeDeadline(frame_deadline.max_deadline) else frame_deadline.max_deadline;
         if (now >= deadline) return error.TimedOut;
         var stall_deadline = @min(frame_deadline.stallDeadline(now), deadline);
         while (off < bytes.len) {
-            now = @as(i64, @intCast(zev.monotonicMilliseconds()));
+            now = @as(i64, @intCast(wake_loop.monotonicMs()));
             deadline = if (sess) |active| active.writeDeadline(frame_deadline.max_deadline) else frame_deadline.max_deadline;
             if (now >= deadline) return error.TimedOut;
             if (sess) |active| {
@@ -87,7 +87,7 @@ const RawSocket = struct {
             };
             if (n == 0) return error.WriteFailed;
             off += @intCast(n);
-            now = @as(i64, @intCast(zev.monotonicMilliseconds()));
+            now = @as(i64, @intCast(wake_loop.monotonicMs()));
             deadline = if (sess) |active| active.writeDeadline(frame_deadline.max_deadline) else frame_deadline.max_deadline;
             if (now >= deadline) return error.TimedOut;
             stall_deadline = @min(frame_deadline.stallDeadline(now), deadline);
@@ -126,8 +126,8 @@ const Session = struct {
     refs: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
     /// Reserved before either worker is spawned.  A slot stays occupied until both detached workers exit, so rapid disconnects cannot bypass the connection cap while writers are still draining or timing out.
     workers_remaining: std.atomic.Value(u8) = std.atomic.Value(u8).init(2),
-    queue_mu: zev.Mutex = .{},
-    queue_changed: zev.Condition = .init,
+    queue_mu: wake_loop.Mutex = .{},
+    queue_changed: wake_loop.Condition = .init,
     queue: std.ArrayListUnmanaged(Outbound) = .empty,
     queue_head: usize = 0,
     queued_bytes: usize = 0,
@@ -335,11 +335,11 @@ pub const Transport = struct {
 
     accept_thread: ?std.Thread = null,
 
-    sessions_mu: zev.Mutex = .{},
+    sessions_mu: wake_loop.Mutex = .{},
     sessions: std.ArrayList(*Session),
     session_slots: usize = 0,
-    workers_mu: zev.Mutex = .{},
-    workers_changed: zev.Condition = .init,
+    workers_mu: wake_loop.Mutex = .{},
+    workers_changed: wake_loop.Condition = .init,
     /// Both detached workers are counted.  Detaching reclaims completed sessions continuously; deinit still waits for all owned socket workers before returning.
     workers_alive: usize = 0,
     accept_exited: bool = true,
@@ -363,7 +363,7 @@ pub const Transport = struct {
     target_set: bool = false,
     /// Borrowed protocol document. It must outlive this transport.
     protocol_json: []const u8 = "{}",
-    delivery_mu: zev.Mutex = .{},
+    delivery_mu: wake_loop.Mutex = .{},
     delivery_observer: ?*const fn (?*anyopaque, SessionId, u64) void = null,
     delivery_observer_ctx: ?*anyopaque = null,
     nested_deliveries: [max_nested_deliveries]NestedDelivery = undefined,
@@ -410,7 +410,7 @@ pub const Transport = struct {
     pub fn deinit(self: *Transport) void {
         _ = self.close_deadline_ms.cmpxchgStrong(
             0,
-            @as(i64, @intCast(zev.monotonicMilliseconds())) + write_deadline_ms,
+            @as(i64, @intCast(wake_loop.monotonicMs())) + write_deadline_ms,
             .acq_rel,
             .acquire,
         );
@@ -721,7 +721,7 @@ fn handleConnection(t: *Transport, conn: RawSocket) !void {
     // Read until we see \r\n\r\n or fill the buffer. 8 KiB is ample for DevTools handshake requests.
     var buf: [8 * 1024]u8 = undefined;
     var used: usize = 0;
-    const deadline = @as(i64, @intCast(zev.monotonicMilliseconds())) + write_deadline_ms;
+    const deadline = @as(i64, @intCast(wake_loop.monotonicMs())) + write_deadline_ms;
     while (used < buf.len) {
         if (t.shutdown.load(.acquire)) return error.Closed;
         const n = stream.read(buf[used..]) catch |err| switch (err) {
@@ -1064,7 +1064,7 @@ fn waitSocket(stream: RawSocket, events: socket.PollEvent, deadline: ?i64, sess:
             effective_deadline = if (deadline) |limit| @min(limit, close_limit) else close_limit;
         }
         if (effective_deadline) |limit| {
-            const remaining = limit - @as(i64, @intCast(zev.monotonicMilliseconds()));
+            const remaining = limit - @as(i64, @intCast(wake_loop.monotonicMs()));
             if (remaining <= 0) return error.TimedOut;
             timeout = @intCast(@min(remaining, @as(i64, io_poll_ms)));
         }

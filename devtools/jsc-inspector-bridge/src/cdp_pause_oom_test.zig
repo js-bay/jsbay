@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const wir = @import("wir.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 
 const Allocator = std.mem.Allocator;
@@ -54,7 +54,7 @@ test "a taken disable reply cannot clear events from a replacement session" {
     };
     const thread = try std.Thread.spawn(.{}, delivery.run, .{&bridge});
     var waited: usize = 0;
-    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(gate.entered.load(.acquire));
 
     bridge.closeSession(1);

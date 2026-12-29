@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const plist = @import("plist.zig");
 const diagnostics = @import("wir_diagnostics.zig");
 const wir = @import("wir.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 const Allocator = std.mem.Allocator;
 
@@ -60,11 +60,11 @@ pub const Client = struct {
     connection_id: []u8,
     /// Relay sender registered by `_rpc_forwardSocketSetup`. The target addresses replies to it.
     sender_id: []u8,
-    send_mutex: zev.Mutex = .{},
-    queue_mutex: zev.Mutex = .{},
-    queue_changed: zev.Condition = .init,
-    close_wait_mutex: zev.Mutex = .{},
-    close_wait: zev.Condition = .init,
+    send_mutex: wake_loop.Mutex = .{},
+    queue_mutex: wake_loop.Mutex = .{},
+    queue_changed: wake_loop.Condition = .init,
+    close_wait_mutex: wake_loop.Mutex = .{},
+    close_wait: wake_loop.Condition = .init,
     queue: std.ArrayListUnmanaged(Message) = .empty,
     queued_bytes: usize = 0,
     wake_generation: u64 = 0,
@@ -180,7 +180,7 @@ pub const Client = struct {
     }
 
     pub fn nowMs(_: *const Client) u64 {
-        return zev.monotonicMilliseconds();
+        return wake_loop.monotonicMs();
     }
 
     pub fn sleepRetry(self: *Client, wait_ms: u64) bool {

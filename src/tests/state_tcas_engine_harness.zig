@@ -24,7 +24,7 @@ const dispatch = @import("../runtime/dispatch.zig");
 const js_scheduler = @import("../runtime/js_scheduler.zig");
 const helpers = @import("test_helpers.zig");
 const value = @import("../value/root.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const submission = @import("../runtime/submission.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 

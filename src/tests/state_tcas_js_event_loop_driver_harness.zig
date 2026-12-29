@@ -1,7 +1,7 @@
 //! Drives a real `js_event_loop.Driver` (+ Timer / Notifier) under `state_tcas`.
 //!
 //! ## Process (live Driver — no fake BFS)
-//! 1. **Explore shape**: act-log rebuild + `dfs` / `dfsKeyed` only. `undo` = teardown + boot + replay `log[0..len]`. Never value-copy / half-clone `Driver`/`zev.Loop`.
+//! 1. **Explore shape**: act-log rebuild + `dfs` / `dfsKeyed` only. `undo` = teardown + boot + replay `log[0..len]`. Never value-copy / half-clone `Driver`/`wake_loop.Loop`.
 //! 2. **L0/L1/L2 discipline**: explore/exhaust *dispatch* acts = L0 (`runOnce`/`advance`) only; pure clock acts may use L1 `setNow`; L2 escape hatch is gap-only (`state_tcas_js_event_loop_driver_gap.zig`). `ExploreAct` physically has no L2.
 //! 3. **Rebuild invariant**: any prefix of the act-log, after boot+apply, matches the observations seen when exploration reached that prefix.
 //! 4. **Key fields** (dfsKeyed): early/late armed+cancelled+fired, suspended, now_target, dual_timers / allow_suspend flags as encoded by `ExploreWorld.key`.
@@ -497,7 +497,7 @@ const ExploreAct = enum {
     resume_sched,
 };
 
-/// Live Driver + two timers. Undo rebuilds by destroying the Driver and replaying `log[0..len]`. Honest because zev.Loop cannot be value-copied.
+/// Live Driver + two timers. Undo rebuilds by destroying the Driver and replaying `log[0..len]`. Honest because wake_loop.Loop cannot be value-copied.
 const ExploreWorld = struct {
     allocator: std.mem.Allocator,
     driver: ?*Driver = null,
@@ -833,7 +833,7 @@ test "state_tcas Driver: rebuild of every act-log prefix succeeds" {
 }
 
 test "state_tcas Driver: BFS clone of live Driver intentionally unsupported" {
-    // Honesty lock: zev.Loop / Timer heap / notifier queues are opaque and pointer-rich. ExploreWorld rebuilds via act-log for DFS/dfsKeyed only. Scheduler-value bfs stays in state_tcas_js_event_loop_harness.zig.
+    // Honesty lock: wake_loop.Loop / Timer heap / notifier queues are opaque and pointer-rich. ExploreWorld rebuilds via act-log for DFS/dfsKeyed only. Scheduler-value bfs stays in state_tcas_js_event_loop_harness.zig.
     try std.testing.expect(!@hasDecl(Driver, "clone"));
 }
 

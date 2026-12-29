@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const zev_dep = b.dependency("zev", .{
+    const wake_loop_dep = b.dependency("wake_loop", .{
         .target = target,
         .optimize = optimize,
     });
@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addImport("inspector_transport", transport_dep.module("inspector_transport"));
-    exe.root_module.addImport("zev", zev_dep.module("zev"));
+    exe.root_module.addImport("wake_loop", wake_loop_dep.module("wake_loop"));
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);

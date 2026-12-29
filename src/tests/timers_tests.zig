@@ -42,7 +42,7 @@ fn jsBump(ctx: ?*qjs.JSContext, _this: qjs.JSValue, argc: c_int, argv: [*c]qjs.J
     _ = _this;
     _ = argc;
     _ = argv;
-    g_bump_time_ms.store(@import("zev").monotonicMilliseconds(), .seq_cst);
+    g_bump_time_ms.store(@import("wake_loop").monotonicMs(), .seq_cst);
     _ = g_bump_count.fetchAdd(1, .seq_cst);
     return quickjs_api.mkval(qjs.JS_TAG_UNDEFINED);
 }
@@ -52,7 +52,7 @@ fn jsMarkTimerReference(ctx: ?*qjs.JSContext, _this: qjs.JSValue, argc: c_int, a
     _ = _this;
     _ = argc;
     _ = argv;
-    g_timer_reference_ms.store(@import("zev").monotonicMilliseconds(), .seq_cst);
+    g_timer_reference_ms.store(@import("wake_loop").monotonicMs(), .seq_cst);
     return quickjs_api.mkval(qjs.JS_TAG_UNDEFINED);
 }
 

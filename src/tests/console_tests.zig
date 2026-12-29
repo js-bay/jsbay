@@ -3,7 +3,7 @@
 //! console.* methods route to the instance's `log_handler` with the correct LogLevel and a pre-formatted message string. These tests install a capturing handler and assert on the messages/levels it receives.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const testing = std.testing;
 
 const backend = @import("../backend.zig");

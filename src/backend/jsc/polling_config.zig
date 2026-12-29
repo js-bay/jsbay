@@ -2,7 +2,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 const applies = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 

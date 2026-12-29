@@ -12,7 +12,7 @@
 //! Thread safety: all operations on a given `instance_id` MUST happen on the owning thread — the per-instance state is stored behind a global mutex but the JS context itself is single-threaded.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const types = @import("../../types.zig");
 const engine = @import("../../engine.zig");
 const bytecode = @import("../bytecode.zig");

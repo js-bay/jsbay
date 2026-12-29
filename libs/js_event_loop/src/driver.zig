@@ -1,15 +1,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const Scheduler = @import("scheduler.zig").Scheduler;
 
 /// Owns native waiting, timer readiness, and browser-style task turns for one JavaScript environment.
 pub const Driver = struct {
     pub const testing = DriverTesting;
     allocator: std.mem.Allocator,
-    loop: *zev.Loop,
+    loop: *wake_loop.Loop,
     scheduler: Scheduler = .{},
-    state_mutex: zev.Mutex = .{},
+    state_mutex: wake_loop.Mutex = .{},
     mode: Mode = .idle,
     stop_requested: bool = false,
     /// When true, keep VM/timer/task state but do not run turns or schedule the Host.
@@ -22,10 +22,10 @@ pub const Driver = struct {
     desired: Desired = .none,
     /// Published before schedule so a callback can consume it even before schedule returns.
     armed_at: ?u64 = null,
-    host_ops_cv: zev.Condition = .init,
+    host_ops_cv: wake_loop.Condition = .init,
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_error: ?Error = null,
-    /// Max Notifier+Timer callbacks per turn passed to `zev.Loop.dispatch`. `null` = unlimited.
+    /// Max Notifier+Timer callbacks per turn passed to `wake_loop.Loop.dispatch`. `null` = unlimited.
     dispatch_budget: ?usize = null,
     /// Optional time cap for one native dispatch turn (`Loop.nowMs` from turn start). `null` = no limit.
     dispatch_time_budget_ms: ?u64 = null,
@@ -74,7 +74,7 @@ pub const Driver = struct {
     pub fn create(allocator: std.mem.Allocator) !*Driver {
         const self = try allocator.create(Driver);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .loop = try zev.Loop.create(allocator) };
+        self.* = .{ .allocator = allocator, .loop = try wake_loop.Loop.create(allocator) };
         return self;
     }
 
@@ -309,7 +309,7 @@ pub const Driver = struct {
         self.scheduleAttached(0);
     }
 
-    /// After zev already coalesced/woke (or skipped an in-run owner wake), only nudge an attached host. Avoids a second `Waiter.signal` that would undo pending coalesce.
+    /// After wake_loop already coalesced/woke (or skipped an in-run owner wake), only nudge an attached host. Avoids a second `Waiter.signal` that would undo pending coalesce.
     fn nudgeHost(self: *Driver) void {
         self.scheduleAttached(0);
     }
@@ -538,7 +538,7 @@ pub const Driver = struct {
 
 /// A one-shot native timer owned by a Driver.
 pub const Timer = struct {
-    raw: zev.Timer = .{},
+    raw: wake_loop.Timer = .{},
     last_deadline_ms: u64 = 0,
     driver: ?*Driver = null,
     context: ?*anyopaque = null,
@@ -566,7 +566,7 @@ pub const Timer = struct {
     }
     pub fn cancel(self: *Timer) bool {
         const cancelled = self.raw.cancel();
-        // zev cancel does not wake; recompute deadlines for blockers and attached hosts.
+        // wake_loop cancel does not wake; recompute deadlines for blockers and attached hosts.
         if (cancelled) if (self.driver) |driver| driver.wake();
         return cancelled;
     }
@@ -581,7 +581,7 @@ pub const Timer = struct {
     pub fn deadline(self: *const Timer) u64 {
         return @constCast(&self.raw).deadlineMs() orelse self.last_deadline_ms;
     }
-    fn onTimer(context: ?*anyopaque, _: *zev.Timer) void {
+    fn onTimer(context: ?*anyopaque, _: *wake_loop.Timer) void {
         const self: *Timer = @ptrCast(@alignCast(context.?));
         if (self.callback) |callback| callback(self.context, self);
     }
@@ -589,7 +589,7 @@ pub const Timer = struct {
 
 /// A coalescing native notification owned by a Driver.
 pub const Notifier = struct {
-    raw: zev.Notifier = .{},
+    raw: wake_loop.Notifier = .{},
     driver: ?*Driver = null,
     context: ?*anyopaque = null,
     callback: ?*const fn (?*anyopaque, *Notifier) void = null,
@@ -602,7 +602,7 @@ pub const Notifier = struct {
     }
     pub fn notify(self: *Notifier) bool {
         const notified = self.raw.notify();
-        // zev already coalesced and woke (or skipped an in-run owner wake).
+        // wake_loop already coalesced and woke (or skipped an in-run owner wake).
         if (notified) if (self.driver) |driver| driver.nudgeHost();
         return notified;
     }
@@ -610,7 +610,7 @@ pub const Notifier = struct {
         self.raw.close();
         self.driver = null;
     }
-    fn onNotifier(context: ?*anyopaque, _: *zev.Notifier) void {
+    fn onNotifier(context: ?*anyopaque, _: *wake_loop.Notifier) void {
         const self: *Notifier = @ptrCast(@alignCast(context.?));
         if (self.callback) |callback| callback(self.context, self);
     }

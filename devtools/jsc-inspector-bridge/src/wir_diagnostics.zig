@@ -3,7 +3,7 @@
 const std = @import("std");
 const plist = @import("plist.zig");
 const wir = @import("wir.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 const Allocator = std.mem.Allocator;
 
@@ -39,7 +39,7 @@ pub fn beginDiagnostics(started_at: u64) void {
 pub fn diagnosticStartup(stage: StartupDiagnosticStage) void {
     if (!wir.diagnostic_enabled) return;
     const started_at = diagnostic_epoch_ms orelse return;
-    const now = zev.monotonicMilliseconds();
+    const now = wake_loop.monotonicMs();
     const elapsed = if (now >= started_at) now - started_at else 0;
     var buffer: [160]u8 = undefined;
     const line = formatStartupDiagnostic(&buffer, stage, elapsed) orelse return;
@@ -53,7 +53,7 @@ pub fn formatDiagnostic(buffer: []u8, selector: []const u8, phase: []const u8, e
 pub fn diagnostic(selector: []const u8, phase: []const u8, started_at: u64) void {
     if (!wir.diagnostic_enabled) return;
     var buffer: [192]u8 = undefined;
-    const now = zev.monotonicMilliseconds();
+    const now = wake_loop.monotonicMs();
     const elapsed = if (now >= started_at) now - started_at else 0;
     const line = formatDiagnostic(&buffer, selector, phase, elapsed) catch return;
     std.debug.print("{s}\n", .{line});
@@ -84,7 +84,7 @@ pub fn formatInboundDiagnostic(buffer: []u8, selector: []const u8, has_applicati
 pub fn diagnosticInbound(name: []const u8, has_application_dictionary: bool, started_at: u64) void {
     if (!wir.diagnostic_enabled) return;
     var buffer: [192]u8 = undefined;
-    const now = zev.monotonicMilliseconds();
+    const now = wake_loop.monotonicMs();
     const elapsed = if (now >= started_at) now - started_at else 0;
     const line = formatInboundDiagnostic(&buffer, name, has_application_dictionary, elapsed) orelse return;
     std.debug.print("{s}\n", .{line});

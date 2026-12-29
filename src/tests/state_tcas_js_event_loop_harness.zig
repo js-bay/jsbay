@@ -4,7 +4,7 @@
 //!
 //! ## Layering vs live Driver/Engine
 //! - **This file**: Scheduler + host toy queues are **value-copyable** → `dfs` / `dfsKeyed` / **`explore.bfs`** are all honest here (`Snap` clone).
-//! - **Live Driver / ActiveEngine**: opaque `zev.Loop` → act-log + DFS only (`*_driver_harness.zig`, `*_engine_harness.zig`). Do not claim those as BFS.
+//! - **Live Driver / ActiveEngine**: opaque `wake_loop.Loop` → act-log + DFS only (`*_driver_harness.zig`, `*_engine_harness.zig`). Do not claim those as BFS.
 //! - L2 Ungated / Loop direct dispatch: gap file only; never explore acts here.
 //!
 //! Run: `zig build test-state-tcas`
@@ -482,5 +482,5 @@ test "state_tcas js_event_loop: publish Scheduler task-checkpoint picture lock" 
     try std.testing.expect(std.mem.indexOf(u8, text, "begin_queued_task") != null);
 }
 
-// - Live Driver + zev timers: `state_tcas_js_event_loop_driver_harness.zig` (act-log DFS).
+// - Live Driver + wake_loop timers: `state_tcas_js_event_loop_driver_harness.zig` (act-log DFS).
 // - L2 escape probes: `state_tcas_js_event_loop_driver_gap.zig` (not explore).

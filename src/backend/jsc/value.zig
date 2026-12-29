@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const common = @import("common.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub const jsc = common.jsc;
 

@@ -1,10 +1,10 @@
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 pub const WriterTestBarrier = struct {
     const max_sessions = 32;
 
-    mutex: zev.Mutex = .{},
-    changed: zev.Condition = .init,
+    mutex: wake_loop.Mutex = .{},
+    changed: wake_loop.Condition = .init,
     pause_limit: usize = 1,
     paused: bool = false,
     paused_count: usize = 0,
@@ -85,9 +85,9 @@ pub const WriterTestBarrier = struct {
         defer self.mutex.unlock();
         var remaining = timeout_ms;
         while (self.paused_count < want and remaining != 0) {
-            const started = zev.monotonicMilliseconds();
+            const started = wake_loop.monotonicMs();
             if (self.changed.waitTimeout(&self.mutex, remaining) == .timed_out) break;
-            const elapsed = zev.monotonicMilliseconds() - started;
+            const elapsed = wake_loop.monotonicMs() - started;
             remaining = if (elapsed >= remaining) 0 else remaining - elapsed;
         }
         return self.paused_count >= want;
@@ -98,9 +98,9 @@ pub const WriterTestBarrier = struct {
         defer self.mutex.unlock();
         var remaining = timeout_ms;
         while (!self.close_started and remaining != 0) {
-            const started = zev.monotonicMilliseconds();
+            const started = wake_loop.monotonicMs();
             if (self.changed.waitTimeout(&self.mutex, remaining) == .timed_out) break;
-            const elapsed = zev.monotonicMilliseconds() - started;
+            const elapsed = wake_loop.monotonicMs() - started;
             remaining = if (elapsed >= remaining) 0 else remaining - elapsed;
         }
         return self.close_started;

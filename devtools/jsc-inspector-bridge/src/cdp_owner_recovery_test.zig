@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const wir = @import("wir.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 
 const Allocator = std.mem.Allocator;
@@ -98,7 +98,7 @@ const PauseTranslationGate = struct {
     fn block(ctx: *anyopaque) void {
         const self: *PauseTranslationGate = @ptrCast(@alignCast(ctx));
         self.entered.store(true, .release);
-        while (!self.released.load(.acquire)) zev.sleepMilliseconds(1);
+        while (!self.released.load(.acquire)) wake_loop.sleepMs(1);
     }
 };
 
@@ -109,7 +109,7 @@ const ResumedDeliveryGate = struct {
     fn block(ctx: *anyopaque) void {
         const self: *ResumedDeliveryGate = @ptrCast(@alignCast(ctx));
         self.entered.store(true, .release);
-        while (!self.released.load(.acquire)) zev.sleepMilliseconds(1);
+        while (!self.released.load(.acquire)) wake_loop.sleepMs(1);
     }
 };
 
@@ -120,7 +120,7 @@ pub const PendingReplyGate = struct {
     pub fn block(ctx: *anyopaque) void {
         const self: *PendingReplyGate = @ptrCast(@alignCast(ctx));
         self.entered.store(true, .release);
-        while (!self.released.load(.acquire)) zev.sleepMilliseconds(1);
+        while (!self.released.load(.acquire)) wake_loop.sleepMs(1);
     }
 };
 
@@ -190,12 +190,12 @@ test "an immediate pause remains bound to its owner during a session switch" {
 
     const delivery_thread = try std.Thread.spawn(.{}, delivery.run, .{&bridge});
     var waited: usize = 0;
-    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(gate.entered.load(.acquire));
     var lifecycle_done = std.atomic.Value(bool).init(false);
     const lifecycle_thread = try std.Thread.spawn(.{}, Lifecycle.run, .{Lifecycle{ .bridge_ptr = &bridge, .done = &lifecycle_done }});
     waited = 0;
-    while (!lifecycle_done.load(.acquire) and waited < 100) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!lifecycle_done.load(.acquire) and waited < 100) : (waited += 1) wake_loop.sleepMs(1);
     gate.released.store(true, .release);
     delivery_thread.join();
     lifecycle_thread.join();
@@ -261,12 +261,12 @@ test "a resumed event keeps pause cleanup reply and broadcast bound to its owner
 
     const delivery_thread = try std.Thread.spawn(.{}, delivery.run, .{&bridge});
     var waited: usize = 0;
-    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(gate.entered.load(.acquire));
     var lifecycle_done = std.atomic.Value(bool).init(false);
     const lifecycle_thread = try std.Thread.spawn(.{}, Lifecycle.run, .{Lifecycle{ .bridge_ptr = &bridge, .done = &lifecycle_done }});
     waited = 0;
-    while (!lifecycle_done.load(.acquire) and waited < 100) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!lifecycle_done.load(.acquire) and waited < 100) : (waited += 1) wake_loop.sleepMs(1);
     const lifecycle_waited_for_owner = !lifecycle_done.load(.acquire);
     gate.released.store(true, .release);
     delivery_thread.join();

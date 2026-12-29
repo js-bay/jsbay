@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub const SLOTS_PER_PAGE: usize = 64;
 

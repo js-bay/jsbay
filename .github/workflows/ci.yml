@@ -263,7 +263,7 @@ jobs:
         run: |
           set -euo pipefail
           zig build test-fmt --summary all
-          for package in zev js_event_loop inspector inspector_transport bytecode_cache commonjs; do
+          for package in js_event_loop inspector inspector_transport bytecode_cache commonjs; do
             (cd "libs/$package" && zig build test-fmt --summary all)
           done
 
@@ -282,7 +282,7 @@ jobs:
         if: needs.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
-          for package in zev js_event_loop inspector inspector_transport bytecode_cache commonjs; do
+          for package in js_event_loop inspector inspector_transport bytecode_cache commonjs; do
             (cd "libs/$package" && zig build test --summary all --test-timeout 60s)
           done
 
@@ -778,7 +778,7 @@ jobs:
       - name: Test Darwin-sensitive independent packages
         run: |
           set -euo pipefail
-          for package in zev js_event_loop inspector_transport; do
+          for package in js_event_loop inspector_transport; do
             (cd "libs/$package" && zig build test --summary all --test-timeout 60s)
           done
 

@@ -10,7 +10,7 @@ const testing = std.testing;
 const c_api = @import("../c_api.zig");
 const engine = @import("../engine.zig");
 const helpers = @import("test_helpers.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const io = @import("../platform/io.zig");
 
 const API_OK: c_int = 0;
@@ -151,7 +151,7 @@ test "shutdown race: foreign stop_loop ends run_loop then destroy is clean" {
     const id = try helpers.createHandle();
 
     const Ready = struct {
-        ready: zev.Waiter = .init,
+        ready: wake_loop.Waiter = .init,
         seen: std.atomic.Value(bool) = .init(false),
 
         fn ping(_: u64, userdata: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {

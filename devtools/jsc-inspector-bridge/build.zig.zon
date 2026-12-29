@@ -5,7 +5,10 @@
     .fingerprint = 0x4b02dda29f3c3979,
     .dependencies = .{
         .inspector_transport = .{ .path = "../../libs/inspector_transport" },
-        .zev = .{ .path = "../../libs/zev" },
+        .wake_loop = .{
+            .url = "git+https://github.com/js-bay/wake_loop.git#v0.1.0",
+            .hash = "wake_loop-0.1.0-J7pawap-AgA0cjPXZ7MO9PaV4zf6MnhBMc_qGI--okI3",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
 }

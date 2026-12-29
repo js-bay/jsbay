@@ -3,7 +3,7 @@
 //! Wraps a raw native pointer as an opaque JS object. Uses a dedicated QuickJS class so JS_GetOpaque(val, class_id) returns null for anything that isn't one of ours — giving a clean isExternal / getExternal predicate.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 /// Each native API namespace gets its own types, callbacks, and mutable storage. Engine-bound collaborators remain explicit arguments.
 pub fn create(comptime c: type) type {

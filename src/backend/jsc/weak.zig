@@ -3,7 +3,7 @@
 //! JavaScriptCore ships an ABI-stable private weak-reference API in its framework binary; the symbols are not present in the public headers on macOS, so we declare the externs ourselves. They resolve at link time against JavaScriptCore.framework.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const reference_mod = @import("../../value/reference.zig");
 const common = @import("common.zig");
 

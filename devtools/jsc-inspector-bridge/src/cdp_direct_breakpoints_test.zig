@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -39,7 +39,7 @@ test "a timed out aggregate remove and concurrent disable only answer the remove
     };
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
 
     harness.bridge.mutex.lock();
@@ -112,7 +112,7 @@ test "a timeout between alias removals does not register the remaining aliases" 
     };
     const remove_thread = try std.Thread.spawn(.{}, RemoveThread.run, .{RemoveThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.remove_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.remove_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.remove_entered.load(.acquire));
 
     harness.bridge.request_timeout_ms = 100;
@@ -155,7 +155,7 @@ test "a confirmed earlier disable settles a remove while a later disable write i
     };
     const disable_thread = try std.Thread.spawn(.{}, DisableThread.run, .{DisableThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.disable_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(harness.relay.disable_entered.load(.acquire));
     try harness.replyTo(1, "{\"result\":{}}");
 
@@ -206,7 +206,7 @@ test "a timeout sweep does not expire a transaction started while its earlier re
         if (!sweep_joined) sweep_thread.join();
     }
     var waited: usize = 0;
-    while (!harness.frontend.send_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.frontend.send_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     cdp.test_monotonic_now_ms = 101;
     harness.bridge.onMessage(1, "{\"id\":53,\"method\":\"Debugger.setBreakpointByUrl\",\"params\":{\"url\":\"second.js\",\"lineNumber\":2}}");
     try harness.replyTo(2, "{\"result\":{\"breakpointId\":\"bp-second\",\"locations\":[{\"scriptId\":\"9\",\"lineNumber\":2,\"columnNumber\":0}]}}");
@@ -232,7 +232,7 @@ test "timeout sweep samples monotonic time after acquiring the breakpoint state 
             if (now_ms != 100) return;
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.entered.store(true, .release);
-            while (!self.released.load(.acquire)) zev.sleepMilliseconds(1);
+            while (!self.released.load(.acquire)) wake_loop.sleepMs(1);
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -272,7 +272,7 @@ test "timeout sweep samples monotonic time after acquiring the breakpoint state 
         if (!sweep_joined) sweep_thread.join();
     }
     var waited: usize = 0;
-    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!gate.entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(gate.entered.load(.acquire));
     cdp.test_monotonic_now_ms = 101;
 
@@ -299,10 +299,10 @@ test "timeout sweep samples monotonic time after acquiring the breakpoint state 
         if (!remove_joined) remove_thread.join();
     }
     waited = 0;
-    while (!remove_started.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!remove_started.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     try std.testing.expect(remove_started.load(.acquire));
     waited = 0;
-    while (!remove_finished.load(.acquire) and waited < 50) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!remove_finished.load(.acquire) and waited < 50) : (waited += 1) wake_loop.sleepMs(1);
     const completed_before_sweep_unlock = remove_finished.load(.acquire);
     gate.released.store(true, .release);
     sweep_thread.join();

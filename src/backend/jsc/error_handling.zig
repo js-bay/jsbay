@@ -118,7 +118,7 @@ pub fn jscIsError(ctx: jsc.JSContextRef, val: jsc.JSValueRef) bool {
 //
 // The public JavaScriptCore C API can create a deferred promise but cannot read its state. Records are written when this engine creates or settles a promise and dropped when the context goes away. They are not a stand-in for a host rejection tracker (JSC has no equivalent of JS_SetHostPromiseRejectionTracker).
 
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub const PromiseStateTag = enum(u8) {
     pending,

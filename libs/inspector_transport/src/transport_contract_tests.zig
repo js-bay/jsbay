@@ -4,7 +4,7 @@ const std = @import("std");
 const testing = std.testing;
 const test_helpers = @import("test_helpers.zig");
 const transport = @import("inspector_transport");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const test_client = @import("test_client");
 
 // -- Test harness helpers -------------------------------------------------
@@ -144,7 +144,7 @@ const HandlerState = struct {
     transport: ?*transport.Transport = null,
 
     /// Recorded ordering for a single session lifecycle (open → msg → close).
-    order_mu: zev.Mutex = .{},
+    order_mu: wake_loop.Mutex = .{},
     order: std.ArrayListUnmanaged(transport.EventKind) = .empty,
     order_alloc: ?std.mem.Allocator = null,
 };
@@ -340,7 +340,7 @@ test "transport: text frame roundtrip" {
     // Wait briefly (bounded) for session_closed to fire.
     var spins: usize = 0;
     while (state.closed_count.load(.seq_cst) == 0 and spins < 200) : (spins += 1) {
-        zev.sleepMilliseconds(10);
+        wake_loop.sleepMs(10);
     }
     try testing.expectEqual(@as(u32, 1), state.opened_count.load(.seq_cst));
     try testing.expectEqual(@as(u32, 1), state.closed_count.load(.seq_cst));
@@ -373,7 +373,7 @@ const Watchdog = struct {
         // Spin with short sleeps so the thread exits quickly once done.
         var elapsed: u64 = 0;
         while (!self.done.load(.seq_cst) and elapsed < self.deadline_ms) {
-            zev.sleepMilliseconds(20);
+            wake_loop.sleepMs(20);
             elapsed += 20;
         }
         if (!self.done.load(.seq_cst)) self.fired.store(true, .seq_cst);
@@ -431,7 +431,7 @@ test "transport: deinit joins all threads" {
         // Wait for session_opened so we know the reader thread is up.
         var spins: usize = 0;
         while (state.opened_count.load(.seq_cst) == 0 and spins < 200) : (spins += 1) {
-            zev.sleepMilliseconds(10);
+            wake_loop.sleepMs(10);
         }
         try testing.expectEqual(@as(u32, 1), state.opened_count.load(.seq_cst));
 

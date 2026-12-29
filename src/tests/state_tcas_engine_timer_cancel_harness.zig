@@ -6,7 +6,7 @@ const state_tcas = @import("state_tcas");
 const engine = @import("../engine.zig");
 const helpers = @import("test_helpers.zig");
 const value = @import("../value/root.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const instance_map = @import("../runtime/instance_map.zig");
 
 const Trace = struct {

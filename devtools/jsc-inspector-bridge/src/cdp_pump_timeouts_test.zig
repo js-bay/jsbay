@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -284,7 +284,7 @@ test "missing monotonic time preserves normal idle relay waits without a removal
     };
     const pump_thread = try std.Thread.spawn(.{}, PumpThread.run, .{PumpThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     const wait_ms = harness.relay.next_data_timeout_ms.load(.acquire);
     harness.relay.close_after_next_data = true;
     harness.relay.next_data_released.store(true, .release);
@@ -361,7 +361,7 @@ test "a new removal interrupts an idle relay wait and starts its own deadline pr
     };
     const pump_thread = try std.Thread.spawn(.{}, PumpThread.run, .{PumpThread{ .bridge = harness.bridge }});
     var waited: usize = 0;
-    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.next_data_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     const idle_wait_ms = harness.relay.next_data_timeout_ms.load(.acquire);
     harness.bridge.onMessage(1, "{\"id\":52,\"method\":\"Debugger.removeBreakpoint\",\"params\":{\"breakpointId\":\"bp-client\"}}");
     if (harness.relay.wake_count.load(.acquire) == 0) {

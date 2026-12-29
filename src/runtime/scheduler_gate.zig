@@ -1,12 +1,12 @@
 //! Dependency-light bridge used by backend pending-job implementations. Root installs the hook after an engine instance exists; standalone backend contexts use the backend's default scheduling when no hook recognizes them.
 const std = @import("std");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 pub const Hook = struct {
     enter: *const fn (?*anyopaque) bool,
     leave: *const fn (?*anyopaque) void,
 };
 var hook: ?Hook = null;
-var hook_mutex: zev.Mutex = .{};
+var hook_mutex: wake_loop.Mutex = .{};
 pub fn set(value: Hook) void {
     hook_mutex.lock();
     defer hook_mutex.unlock();

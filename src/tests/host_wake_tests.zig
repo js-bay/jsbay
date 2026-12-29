@@ -2,7 +2,7 @@ const std = @import("std");
 const api = @import("../c_api.zig");
 const dispatch = @import("../runtime/dispatch.zig");
 const helpers = @import("test_helpers.zig");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 const Counter = struct {
     hints: std.atomic.Value(usize) = .init(0),

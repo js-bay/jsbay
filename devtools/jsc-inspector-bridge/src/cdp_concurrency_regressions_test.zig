@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const cdp = @import("cdp.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -133,7 +133,7 @@ test "onMessage drops setBreakpointByUrl cleanly if session enters recovery befo
 
     harness.bridge.frontend_mutex.lock();
     const thread = try std.Thread.spawn(.{}, MsgThread.run, .{MsgThread{ .bridge = harness.bridge }});
-    zev.sleepMilliseconds(5);
+    wake_loop.sleepMs(5);
     harness.bridge.failBreakpointSessionLocked(1, "concurrent failure");
     harness.bridge.frontend_mutex.unlock();
     thread.join();

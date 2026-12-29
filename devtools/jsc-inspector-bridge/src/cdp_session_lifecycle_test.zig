@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const plist = @import("plist.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const h = @import("cdp_test_harness.zig");
 
@@ -244,13 +244,13 @@ test "a session that opens while the last one closes stays attached" {
 
     const closer = try std.Thread.spawn(.{}, Closer.run, .{harness.bridge});
     var waited: usize = 0;
-    while (!harness.relay.close_entered.load(.acquire) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while (!harness.relay.close_entered.load(.acquire) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     // Without the close in flight there is no interleaving to check.
     try std.testing.expect(harness.relay.close_entered.load(.acquire));
 
     // The opener arrives while `sendDidClose` is still in flight. It has to wait for the close to finish instead of attaching underneath it.
     const opener = try std.Thread.spawn(.{}, Opener.run, .{harness.bridge});
-    zev.sleepMilliseconds(50);
+    wake_loop.sleepMs(50);
     try std.testing.expectEqual(@as(usize, 0), harness.sessionCount());
 
     harness.relay.close_released.store(true, .release);

@@ -3,7 +3,7 @@
 //! Input strings are borrowed during the callback. Output strings use host-owned storage that remains valid after callback return, until copied into JS strings. The slot table is process-wide; each function carries its own instance id.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 /// Each native API namespace gets its own types, callbacks, and mutable storage. Engine-bound collaborators remain explicit arguments.
 pub fn create(comptime c: type, comptime instance_map: type, comptime host_value: type) type {

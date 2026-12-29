@@ -3,7 +3,7 @@
 //! `finalize` runs from the class finalizer. It must not evaluate script. The opaque pointer is cleared before the user callback so a nested collection cannot enter the same finalizer again.
 
 const std = @import("std");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 const writeEnumerationOrder = @import("host_keys.zig").writeEnumerationOrder;
 const host_object_helpers = @import("host_object_helpers.zig");
 

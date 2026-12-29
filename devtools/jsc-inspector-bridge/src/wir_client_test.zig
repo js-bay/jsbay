@@ -5,7 +5,7 @@ const plist = @import("plist.zig");
 const wir = @import("wir.zig");
 const client_mod = @import("wir_client.zig");
 const diagnostics = @import("wir_diagnostics.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 
 test "the trace names the application of a lifecycle notification" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -88,7 +88,7 @@ test "wakeNext is not lost when it races with a newly starting next call" {
         return err;
     };
     var waited: usize = 0;
-    while ((!next_started.load(.acquire) or !wake_started.load(.acquire)) and waited < 2000) : (waited += 1) zev.sleepMilliseconds(1);
+    while ((!next_started.load(.acquire) or !wake_started.load(.acquire)) and waited < 2000) : (waited += 1) wake_loop.sleepMs(1);
     client.queue_mutex.unlock();
     next_thread.join();
     wake_thread.join();
@@ -111,7 +111,7 @@ test "client close interrupts retry wait and send fails closed" {
     const CloseThread = struct {
         client: *client_mod.Client,
         fn run(self: @This()) void {
-            zev.sleepMilliseconds(5);
+            wake_loop.sleepMs(5);
             self.client.close();
         }
     };
@@ -221,9 +221,9 @@ test "writeAll returns WriteFailed instead of looping forever on blocking socket
     const payload = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
     defer std.testing.allocator.free(payload);
     @memset(payload, 'x');
-    const started = zev.monotonicMilliseconds();
+    const started = wake_loop.monotonicMs();
     try std.testing.expectError(error.WriteFailed, client.writeAll(payload));
-    try std.testing.expect(zev.monotonicMilliseconds() - started < 2_000);
+    try std.testing.expect(wake_loop.monotonicMs() - started < 2_000);
 }
 
 test "client next preserves parsed selector and nested strings after reader frees frame buffer" {

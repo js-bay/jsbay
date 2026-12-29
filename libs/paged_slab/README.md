@@ -1,6 +1,6 @@
 # paged_slab
 
-`paged_slab` is a generic 64-slot structure-of-arrays (`SoA`) paged generational slab directory with lock-free cross-thread metadata validation. It depends on `zev` and the Zig standard library, and contains no JavaScript engine or host bridge dependencies.
+`paged_slab` is a generic 64-slot structure-of-arrays (`SoA`) paged generational slab directory with lock-free cross-thread metadata validation. It depends on `wake_loop` and the Zig standard library, and contains no JavaScript engine or host bridge dependencies.
 
 ## Design
 

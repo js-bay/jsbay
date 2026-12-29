@@ -3,7 +3,7 @@
 const std = @import("std");
 const transport = @import("inspector_transport");
 const wir = @import("wir.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const local_reply = @import("local_reply.zig");
 
 const adapters = @import("cdp_adapters.zig");
@@ -73,9 +73,9 @@ pub const Bridge = struct {
     relay: Relay,
     target: wir.Target,
     frontend: Frontend,
-    mutex: zev.Mutex = .{},
+    mutex: wake_loop.Mutex = .{},
     /// Serializes the relay frontend registration with session add and remove. Taking it under `mutex` would order two relay calls by hash-map iteration.
-    frontend_mutex: zev.Mutex = .{},
+    frontend_mutex: wake_loop.Mutex = .{},
     sessions: std.ArrayListUnmanaged(types.Session) = .empty,
     pending: std.AutoHashMapUnmanaged(u64, types.Pending) = .empty,
     url_breakpoints: std.ArrayListUnmanaged(types.UrlBreakpoint) = .empty,

@@ -3,7 +3,7 @@
 const std = @import("std");
 const cdp = @import("cdp.zig");
 const wir = @import("wir.zig");
-const zev = @import("zev");
+const wake_loop = @import("wake_loop");
 const transport = @import("inspector_transport");
 const relay_mod = @import("cdp_test_fake_relay.zig");
 
@@ -21,7 +21,7 @@ pub const Outgoing = struct {
 /// Stands in for the loopback CDP transport and records the messages the bridge sends to a client.
 pub const FakeFrontend = struct {
     allocator: Allocator,
-    mutex: zev.Mutex = .{},
+    mutex: wake_loop.Mutex = .{},
     sent: std.ArrayListUnmanaged(Outgoing) = .empty,
     closed: std.ArrayListUnmanaged(transport.SessionId) = .empty,
     relay: ?*FakeRelay = null,
@@ -42,7 +42,7 @@ pub const FakeFrontend = struct {
             const needle = std.fmt.bufPrint(&needle_buffer, "\"id\":{d}", .{id}) catch unreachable;
             if (std.mem.indexOf(u8, text, needle) != null) {
                 self.send_entered.store(true, .release);
-                while (!self.send_released.load(.acquire)) zev.sleepMilliseconds(1);
+                while (!self.send_released.load(.acquire)) wake_loop.sleepMs(1);
             }
         }
         if (self.fail_paused and std.mem.indexOf(u8, text, "\"method\":\"Debugger.paused\"") != null) {

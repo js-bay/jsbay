@@ -1,6 +1,6 @@
 //! Deterministic, instance-scoped allocation faults in Zig test builds only.
 const builtin = @import("builtin");
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub const Stage = enum {
     profiler_samples,

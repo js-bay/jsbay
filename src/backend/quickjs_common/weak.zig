@@ -2,7 +2,7 @@
 //!
 //! Approach: attach a per-runtime "WeakWatcher" JS class to the target object as a hidden property. The target strongly references the watcher, not the other way around, so the watcher is GC'd exactly when the target is. The watcher's finalizer flips a flag on a refcounted `WatcherData` struct owned by reference.zig.
 
-const sync = @import("zev");
+const sync = @import("wake_loop");
 
 pub fn create(
     comptime c: type,
