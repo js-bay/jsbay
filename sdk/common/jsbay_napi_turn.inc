@@ -171,9 +171,25 @@ static inline napi_value pushTurnSlotValue(napi_env env, Engine *engine, jsbay_l
 
 static inline bool resolveTurnSlotDouble(Engine *engine, double raw, jsbay_local_t *out,
                                          jsbay_status_t *out_status) {
-    if (!std::isfinite(raw) || std::floor(raw) != raw) {
-        *out_status = JSBAY_INVALID_ARGUMENT;
-        return false;
+    if (raw >= 0.0) {
+        if (raw > 9007199254740991.0) {
+            *out_status = JSBAY_INVALID_ARGUMENT;
+            return false;
+        }
+        const uint64_t u = static_cast<uint64_t>(raw);
+        if (static_cast<double>(u) != raw) {
+            *out_status = JSBAY_INVALID_ARGUMENT;
+            return false;
+        }
+        const uint64_t gen = u >> 16;
+        const size_t idx = static_cast<size_t>(u & 0xFFFFU);
+        if (gen == 0 || gen >= TURN_GEN_LIMIT || idx < engine->active_turn_base ||
+            idx >= engine->turn_slots.size() || engine->turn_slots[idx].gen != gen) {
+            *out_status = JSBAY_STALE_VALUE;
+            return false;
+        }
+        *out = engine->turn_slots[idx].local;
+        return true;
     }
     if (raw < 0.0) {
         if (raw == static_cast<double>(TURN_SLOT_UNDEFINED)) {
@@ -192,23 +208,12 @@ static inline bool resolveTurnSlotDouble(Engine *engine, double raw, jsbay_local
             *out = JSBAY_LOCAL_FALSE;
             return true;
         }
-        *out_status = JSBAY_STALE_VALUE;
+        *out_status = (!std::isfinite(raw) || std::floor(raw) != raw) ? JSBAY_INVALID_ARGUMENT
+                                                                      : JSBAY_STALE_VALUE;
         return false;
     }
-    if (raw > 9007199254740991.0) {
-        *out_status = JSBAY_INVALID_ARGUMENT;
-        return false;
-    }
-    const uint64_t u = static_cast<uint64_t>(raw);
-    const uint64_t gen = u >> 16;
-    const size_t idx = static_cast<size_t>(u & 0xFFFFU);
-    if (gen == 0 || gen >= TURN_GEN_LIMIT || idx < engine->active_turn_base ||
-        idx >= engine->turn_slots.size() || engine->turn_slots[idx].gen != gen) {
-        *out_status = JSBAY_STALE_VALUE;
-        return false;
-    }
-    *out = engine->turn_slots[idx].local;
-    return true;
+    *out_status = JSBAY_INVALID_ARGUMENT;
+    return false;
 }
 
 static inline bool resolveTurnSlot(Engine *engine, napi_env env, napi_value input,
@@ -229,12 +234,16 @@ static inline bool resolveTurnSlot(Engine *engine, napi_env env, napi_value inpu
 static inline bool decodeTurnKey(Engine *engine, napi_env env, napi_value input, size_t *out_idx,
                                  jsbay_status_t *out_status) {
     double raw = -1.0;
-    if (napi_get_value_double(env, input, &raw) != napi_ok || !std::isfinite(raw) || raw < 0.0 ||
-        raw > 9007199254740991.0 || std::floor(raw) != raw) {
+    if (napi_get_value_double(env, input, &raw) != napi_ok || !(raw >= 0.0) ||
+        raw > 9007199254740991.0) {
         *out_status = JSBAY_INVALID_ARGUMENT;
         return false;
     }
     const uint64_t packed = static_cast<uint64_t>(raw);
+    if (static_cast<double>(packed) != raw) {
+        *out_status = JSBAY_INVALID_ARGUMENT;
+        return false;
+    }
     const uint32_t token = static_cast<uint32_t>(packed >> 28);
     const size_t idx = static_cast<size_t>(packed & 0x0FFFFFFFULL);
     if (token == 0 || token != engine->turn_key_token || idx >= engine->turn_keys.size()) {

@@ -56,7 +56,7 @@ private func runBench(backend: String) throws {
           try turn.set(obj, key: kx, to: TurnScope.number(slice[i * 2]))
           try turn.set(obj, key: ky, to: TurnScope.number(slice[i * 2 + 1]))
           let out = try turn.call(r2, this: g, obj)
-          checksum += try turn.toNumber(out)
+          checksum += try TurnScope.asNumber(out) ?? turn.toNumber(out)
           try turn.rewind(m)
         }
       }
@@ -68,7 +68,7 @@ private func runBench(backend: String) throws {
           try turn.set(obj, key: kx, to: TurnScope.number(slice[i * 2]))
           try turn.set(obj, key: ky, to: TurnScope.number(slice[i * 2 + 1]))
           let out = try turn.call(r2, this: g, obj)
-          acc += try turn.toNumber(out)
+          acc += try TurnScope.asNumber(out) ?? turn.toNumber(out)
           try turn.rewind(m)
         }
         return acc

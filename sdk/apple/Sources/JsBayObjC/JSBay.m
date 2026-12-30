@@ -20,6 +20,7 @@ NSErrorUserInfoKey const JSBayExceptionValueKey = @"JSBayExceptionValue";
 @property(nonatomic, strong) NSMutableArray<JSBayCallbackScope *> *scopes;
 - (nullable JSBayValue *)ownedValue:(uint64_t)handle;
 - (BOOL)requireOpen:(NSError **)error;
+// Caller (`JSBayTurnScope requireActive:`) must verify owner-thread affinity first.
 - (BOOL)requireTurnOpen:(NSError **)error;
 - (BOOL)requireOpenCrossThread:(NSError **)error;
 - (BOOL)requireSame:(JSBayValue *)value error:(NSError **)error;
@@ -1988,11 +1989,6 @@ static void JSBaySyncStart(jsbay_engine_t engineHandle, void *userData, uint64_t
     if (!_open) {
         if (error)
             *error = JSBayStatusError(JSBAY_INSTANCE_NOT_FOUND);
-        return NO;
-    }
-    if (!pthread_equal(_owner, pthread_self())) {
-        if (error)
-            *error = JSBayStatusError(JSBAY_WRONG_THREAD);
         return NO;
     }
     if (_loopRestoreFailure != JSBAY_OK) {
