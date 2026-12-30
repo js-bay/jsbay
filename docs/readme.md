@@ -4,7 +4,6 @@ Public declarations are in [the C header](../include/jsbay.h). These guides expl
 
 ## Integrate JS Bay
 
-- [Migration to 0.2.0](migration-0-2.md)
 - [Embedding](embedding.md): choose a backend and use Zig, C, or an SDK.
 - [Public API contract](api-contract.md): ownership, turns, local scopes, status codes, callbacks, and lifecycle.
 - [Public C ABI reference](c-abi-reference.md): generated catalog of opaque handle types, public enumerations, capability and call flags, structs, and exported C functions.
