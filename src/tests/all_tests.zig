@@ -79,6 +79,7 @@ comptime {
     _ = @import("atoms_tests.zig");
     _ = @import("errors_tests.zig");
     _ = @import("bytecode_tests.zig");
+    _ = @import("bytecode_storage_tests.zig");
     _ = @import("fuzz_tests.zig");
     _ = @import("boundary_regressions_tests.zig");
     // Disk cache: Hermes .hbc and V8 code cache; Escargot has no bytecode blob — keep gated.

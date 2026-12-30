@@ -165,7 +165,6 @@ pub const baseline_tsfn_exports = [_][]const u8{ "TsfnHandle", "acquire", "call"
 
 /// Per-file non-comment `c_allocator` occurrence caps for internal production Zig files (excludes `src/c_api.zig` and tests). Counts may shrink; never increase or introduce new files.
 pub const baseline_c_allocator_limits = [_]AllocatorLimit{
-    .{ .path = "libs/bytecode_cache/src/root.zig", .max = 2 },
     .{ .path = "libs/inspector/src/await_promise_qjs.zig", .max = 9 },
     .{ .path = "libs/inspector/src/core.zig", .max = 1 },
     .{ .path = "libs/inspector/src/debugger_cdp.zig", .max = 15 },

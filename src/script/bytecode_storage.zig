@@ -1,6 +1,6 @@
 //! Content-addressed storage for serialized bytecode.
 //!
-//! This package deliberately has no JavaScript-engine dependency. Callers own compile/run/error behavior; this module only names and publishes artifacts.
+//! This module deliberately has no JavaScript-engine dependency. Callers own compile/run/error behavior; it only names and publishes artifacts.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -77,7 +77,7 @@ pub fn writeAtomically(io: std.Io, allocator: std.mem.Allocator, path: []const u
     }
     const dir = std.Io.Dir.cwd();
     if (builtin.abi.isAndroid()) {
-        if (!createAndroidDirPath(path[0..separator])) return;
+        if (!createAndroidDirPath(allocator, path[0..separator])) return;
     } else dir.createDirPath(io, path[0..separator]) catch return;
     const suffix = temporarySuffix(io, allocator, path) orelse return;
     defer allocator.free(suffix);
@@ -94,10 +94,10 @@ pub fn writeAtomically(io: std.Io, allocator: std.mem.Allocator, path: []const u
     dir.rename(temporary, dir, path, io) catch dir.deleteFile(io, temporary) catch {};
 }
 
-fn createAndroidDirPath(path: []const u8) bool {
+pub fn createAndroidDirPath(allocator: std.mem.Allocator, path: []const u8) bool {
     if (path.len == 0) return true;
-    var owned = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch return false;
-    defer std.heap.c_allocator.free(owned);
+    var owned = allocator.dupeSentinel(u8, path, 0) catch return false;
+    defer allocator.free(owned);
     for (owned[1..], 1..) |*byte, index| {
         if (byte.* != '/') continue;
         byte.* = 0;
@@ -320,16 +320,4 @@ fn temporarySuffix(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?
         suffix[16 + index * 2 + 1] = digits[byte & 0xf];
     }
     return suffix;
-}
-
-test "Android directory creation handles nested and root paths" {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var name: [96]u8 = undefined;
-    var random: [8]u8 = undefined;
-    io.random(&random);
-    const directory = try std.fmt.bufPrint(&name, ".zig-cache/bytecode-cache-android-{x}", .{std.mem.readInt(u64, &random, .little)});
-    defer std.Io.Dir.cwd().deleteTree(io, directory) catch {};
-    try std.testing.expect(createAndroidDirPath(directory));
-    try std.testing.expect(createAndroidDirPath(directory));
-    try std.testing.expect(createAndroidDirPath(""));
 }

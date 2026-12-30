@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const io = @import("../platform/io.zig");
-const bytecode_cache = @import("bytecode_cache");
+const bytecode_cache = @import("bytecode_storage.zig");
 const build_options = @import("build_options");
 const engine = @import("../engine.zig");
 const instance_map = @import("../runtime/instance_map.zig");

@@ -15,7 +15,6 @@
             .hash = "webkit_to_cdp-0.1.1-jt9CjSwBDQAr54W8ytacrTZ9EwuIazxDykmYGJFXM_Ah",
             .lazy = true,
         },
-        .bytecode_cache = .{ .path = "libs/bytecode_cache" },
         .commonjs = .{ .path = "libs/commonjs" },
         .hyper_value = .{
             .url = "git+https://github.com/js-bay/hyper_value.git#v0.3.0",
@@ -48,7 +47,6 @@
         "examples",
         "libs/js_event_loop",
         "libs/inspector",
-        "libs/bytecode_cache",
         "libs/commonjs",
         "libs/simd_utf",
         "libs/paged_slab",
