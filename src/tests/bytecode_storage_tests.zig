@@ -1,9 +1,5 @@
 const std = @import("std");
-const cache = @import("bytecode_cache");
-
-comptime {
-    _ = @import("fuzz_tests.zig");
-}
+const cache = @import("../script/bytecode_storage.zig");
 
 test "artifact identity separates version and fingerprint" {
     const allocator = std.testing.allocator;
@@ -145,4 +141,16 @@ test "component length and sha256 digest boundaries are enforced" {
     try std.testing.expect(!cache.isSha256Hex(&hex_63));
     try std.testing.expect(cache.isSha256Hex(&hex_64));
     try std.testing.expect(!cache.isSha256Hex(&hex_65));
+}
+
+test "Android directory creation handles nested and root paths" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var name: [96]u8 = undefined;
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const directory = try std.fmt.bufPrint(&name, ".zig-cache/bytecode-cache-android-{x}", .{std.mem.readInt(u64, &random, .little)});
+    defer std.Io.Dir.cwd().deleteTree(io, directory) catch {};
+    try std.testing.expect(cache.createAndroidDirPath(std.testing.allocator, directory));
+    try std.testing.expect(cache.createAndroidDirPath(std.testing.allocator, directory));
+    try std.testing.expect(cache.createAndroidDirPath(std.testing.allocator, ""));
 }

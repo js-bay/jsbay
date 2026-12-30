@@ -263,7 +263,7 @@ jobs:
         run: |
           set -euo pipefail
           zig build test-fmt --summary all
-          for package in js_event_loop inspector bytecode_cache commonjs; do
+          for package in js_event_loop inspector commonjs; do
             (cd "libs/$package" && zig build test-fmt --summary all)
           done
 
@@ -282,7 +282,7 @@ jobs:
         if: needs.scope.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
-          for package in js_event_loop inspector bytecode_cache commonjs; do
+          for package in js_event_loop inspector commonjs; do
             (cd "libs/$package" && zig build test --summary all --test-timeout 60s)
           done
 

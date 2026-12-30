@@ -416,3 +416,53 @@ test "corpus coverage: jsbay c_api lifecycle hits SSO, text reads, GC, and stale
     try testing.expect(state.hits.utf16_reads > 0);
     try testing.expect(state.hits.gc_runs > 0);
 }
+
+fn fuzzBytecodeComponentAndPath(_: void, smith: *std.testing.Smith) !void {
+    const cache = @import("../script/bytecode_storage.zig");
+    var buf: [256]u8 = undefined;
+    const len = smith.slice(&buf);
+    const input = buf[0..len];
+
+    const safe = cache.isSafeComponent(input);
+    if (safe) {
+        try testing.expect(input.len > 0 and input.len <= 64);
+        try testing.expect(!std.mem.eql(u8, input, "."));
+        try testing.expect(!std.mem.eql(u8, input, ".."));
+        try testing.expect(std.mem.indexOfScalar(u8, input, '/') == null);
+        try testing.expect(std.mem.indexOfScalar(u8, input, '\\') == null);
+        try testing.expect(std.mem.indexOfScalar(u8, input, 0) == null);
+    }
+
+    const is_hex = cache.isSha256Hex(input);
+    if (is_hex) {
+        try testing.expectEqual(@as(usize, 64), input.len);
+        for (input) |ch| {
+            try testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+        }
+    }
+
+    const src_key = cache.sha256Hex(testing.allocator, input) orelse return error.OutOfMemory;
+    defer testing.allocator.free(src_key);
+    try testing.expect(cache.isSha256Hex(src_key));
+
+    if (cache.artifactPath(testing.allocator, "cache", input, "fp", src_key, src_key)) |path| {
+        defer testing.allocator.free(path);
+        try testing.expect(safe);
+        try testing.expect(std.mem.startsWith(u8, path, "cache/"));
+        try testing.expect(std.mem.endsWith(u8, path, ".bc"));
+        try testing.expect(std.mem.indexOf(u8, path, "/../") == null);
+    }
+}
+
+test "fuzz bytecode_cache: path component validation and artifactPath invariants" {
+    try std.testing.fuzz({}, fuzzBytecodeComponentAndPath, .{
+        .corpus = &.{
+            seed(""),
+            seed("."),
+            seed(".."),
+            seed("../etc/passwd"),
+            seed("v1.2.3-rc1_0"),
+            seed("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        },
+    });
+}
