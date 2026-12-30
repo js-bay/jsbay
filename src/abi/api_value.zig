@@ -17,10 +17,10 @@ const ActiveEngine = backend.ActiveEngine;
 
 pub const HyperValue = hyper_value.Value;
 
-pub const MAX_PAGES: usize = 16384;
+pub const MAX_PAGES: usize = if (builtin.os.tag == .freestanding) 64 else 16384;
 pub const SLOTS_PER_PAGE: usize = paged_slab.SLOTS_PER_PAGE;
-pub const MAX_ROUTES: usize = 8192;
-pub const DIRECT_ROUTE_CAP: usize = 8192;
+pub const MAX_ROUTES: usize = if (builtin.os.tag == .freestanding) 16 else 8192;
+pub const DIRECT_ROUTE_CAP: usize = if (builtin.os.tag == .freestanding) 16 else 8192;
 pub const MAX_GENERATION: u25 = std.math.maxInt(u25);
 
 pub const DecodedHandle = struct {
@@ -195,7 +195,7 @@ pub const Publication = struct {
 /// The caller owns the instance lifetime through publication or a control-plane lease.
 fn createShardForInstance(inst: *instance_map.EngineInstance) NoteCreatedError!void {
     const instance_id = inst.instance_id;
-    const owner_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const owner_tid: u64 = @import("../platform/io.zig").currentThreadId();
     create_mu.lock();
     defer create_mu.unlock();
 
@@ -353,7 +353,7 @@ fn entryFromSlotValue(instance_id: i32, sv: SlotValue) ?ActiveEngine.Value {
 
 pub fn get(value: u64) ?Entry {
     const d = Codec.decode(value) orelse return null;
-    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
     const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return null;
     return .{
         .instance_id = found.meta.instance_id,
@@ -465,7 +465,7 @@ pub fn revokeBorrowedOnShard(shard: *ValueShard, value: u64) void {
 pub fn revokeBorrowed(value: u64) void {
     const d = Codec.decode(value) orelse return;
     if (!d.tag) return;
-    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
     const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return;
     revokeBorrowedOnShard(found.shard, value);
 }
@@ -518,7 +518,7 @@ fn takeOwnedFromLocation(shard: *ValueShard, ref: Dir.SlotRef, known_ctx: ?Activ
 pub fn takeOwned(value: u64) ?Entry {
     const h = Codec.decode(value) orelse return null;
     if (h.tag) return null;
-    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
     const found = Dir.shardForRefIfOwner(h.ref, cur_tid) orelse return null;
     return takeOwnedFromLocation(found.shard, h.ref, null);
 }
@@ -559,7 +559,7 @@ pub fn takeOwnedForCallback(expected_instance_id: i32, expected_ctx: ActiveEngin
     if (val.isEmpty()) return .invalid;
     if (val.isHandle()) {
         const h = Codec.decode(value) orelse return .invalid;
-        const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+        const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
         const found = Dir.shardForRefIfOwner(h.ref, cur_tid) orelse {
             if (Dir.metaForLiveRef(h.ref)) |meta| {
                 if (meta.instance_id != expected_instance_id) return .foreign;
@@ -615,7 +615,7 @@ pub fn retainResult(value: u64) RetainResult {
     const val = HyperValue{ .raw = value };
     if (val.isPrimitive()) return .{ .ok = value };
     const d = Codec.decode(value) orelse return .stale;
-    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
     const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return .stale;
     const sv = found.page.payloads[found.offset];
     if (sv != .backend) return if (putScalarOnShard(found.shard, sv)) |h| .{ .ok = h } else .out_of_memory;
@@ -682,7 +682,7 @@ pub fn release(value: u64) bool {
     if (val.isPrimitive()) return true;
     const d = Codec.decode(value) orelse return false;
     if (d.tag) return false;
-    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
     const found = Dir.shardForRefIfOwner(d.ref, cur_tid) orelse return false;
     if (found.page.payloads[d.offset] != .backend) {
         return switch (found.shard.beginRevoke(d.ref)) {
@@ -719,7 +719,7 @@ pub fn isReserved(value: u64) bool {
 pub fn setSlotGenerationForTesting(handle: u64, generation: u25) ?u64 {
     if (!builtin.is_test) return null;
     const d = Codec.decode(handle) orelse return null;
-    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
     if (Dir.shardForRefIfOwner(d.ref, cur_tid) == null) return null;
     const updated = Dir.setSlotGenerationForTesting(d.ref, generation) orelse return null;
     return Codec.encode(updated);
@@ -734,7 +734,7 @@ test "api_value: handle reservation, commit, cancel, and access invariants" {
     const shard = Dir.createShard(std.testing.allocator, instance_id, .{
         .instance_id = instance_id,
         .engine_generation = 0,
-        .owner_thread_id = @intCast(std.Thread.getCurrentId()),
+        .owner_thread_id = @import("../platform/io.zig").currentThreadId(),
     }).?;
     _ = shard;
     defer dropInstance(instance_id);
@@ -807,7 +807,7 @@ test "api_value: concurrent ensureInitialized is idempotent and preserves regist
     _ = Dir.createShard(std.testing.allocator, instance_id, .{
         .instance_id = instance_id,
         .engine_generation = 0,
-        .owner_thread_id = @intCast(std.Thread.getCurrentId()),
+        .owner_thread_id = @import("../platform/io.zig").currentThreadId(),
     }).?;
     defer dropInstance(instance_id);
     try std.testing.expect(isOwner(instance_id));
@@ -819,7 +819,7 @@ test "api_value: distinct instances sharing 12-bit id residue remain isolated an
 
     const id1: i32 = 1;
     const id2: i32 = 4097;
-    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    const tid: u64 = @import("../platform/io.zig").currentThreadId();
     const shard1 = Dir.createShard(std.testing.allocator, id1, .{ .instance_id = id1, .engine_generation = 0, .owner_thread_id = tid }).?;
     defer dropInstance(id1);
     _ = Dir.createShard(std.testing.allocator, id2, .{ .instance_id = id2, .engine_generation = 0, .owner_thread_id = tid }).?;
@@ -851,7 +851,7 @@ test "api_value: same-id recreate invalidates prior handles and max generation r
     defer deinit();
 
     const id: i32 = 17;
-    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    const tid: u64 = @import("../platform/io.zig").currentThreadId();
     _ = Dir.createShard(std.testing.allocator, id, .{ .instance_id = id, .engine_generation = 0, .owner_thread_id = tid }).?;
     const h_old = putOwned(id, ActiveEngine.nullValue()) orelse return error.OutOfMemory;
     try std.testing.expect(get(h_old) != null);
@@ -878,7 +878,7 @@ test "api_value: foreign thread rejects live handles via static metadata without
     defer deinit();
 
     const id: i32 = 23;
-    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    const tid: u64 = @import("../platform/io.zig").currentThreadId();
     _ = Dir.createShard(std.testing.allocator, id, .{ .instance_id = id, .engine_generation = 1, .owner_thread_id = tid }).?;
     defer dropInstance(id);
 

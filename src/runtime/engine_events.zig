@@ -3,6 +3,7 @@
 //! Handlers run outside all locks; replacing or removing a handler waits for admitted callbacks to finish. Handlers must not call engine/Value APIs.
 
 const std = @import("std");
+const platform_io = @import("../platform/io.zig");
 const sync = @import("wake_loop");
 const types = @import("../types.zig");
 const instance_map = @import("instance_map.zig");
@@ -22,7 +23,7 @@ const Slot = struct {
 
 var events_mutex: sync.Mutex = .{};
 var events_changed: sync.Condition = .init;
-var slots = std.AutoHashMap(i32, *Slot).init(std.heap.page_allocator);
+var slots = std.AutoHashMap(i32, *Slot).init(platform_io.backingAllocator());
 var slot_pool: std.heap.MemoryPool(Slot) = .empty;
 threadlocal var firing_depth: usize = 0;
 
@@ -61,7 +62,7 @@ pub fn setHandler(instance_id: i32, handler: ?types.EngineEventHandler, user_dat
             break;
         }
         if (handler != null) {
-            const slot = slot_pool.create(std.heap.page_allocator) catch {
+            const slot = slot_pool.create(platform_io.backingAllocator()) catch {
                 events_mutex.unlock();
                 return false;
             };

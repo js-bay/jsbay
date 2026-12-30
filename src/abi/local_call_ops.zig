@@ -184,7 +184,7 @@ pub inline fn resolveFixedArgToBackend(
 ) ScopeError!void {
     if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (decodeLocalSlot(raw_arg) == null) {
                 const hv = HyperValue{ .raw = raw_arg };
                 if (hv.isInt32()) {
@@ -335,7 +335,7 @@ inline fn tryQjsFastCall(
 ) ScopeError!bool {
     if (comptime !backend.active_traits.uses_quickjs_c_api) return false;
     const m = backend.ActiveEngineModule;
-    if (comptime !(@hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64"))) return false;
+    if (comptime !(@typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64"))) return false;
     const argc: usize = if (fixed_argc) |n| n else raw_args.len;
     if (argc > 8 or this_local != hyper_value.VAL_UNDEFINED.raw or !frame.in_turn) return false;
     if ((op_flags & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) return false;

@@ -13,7 +13,7 @@ pub fn valueToAlloc(allocator: std.mem.Allocator, ctx: Context, val: Value) ?[]u
     var len: usize = 0;
     const ptr = c.JS_ToCStringLenUTF16(ctx, &len, val) orelse {
         const pending = qjs.JS_GetException(ctx);
-        if (pending.tag != qjs.JS_TAG_UNINITIALIZED and !c.jsIsNull(pending)) {
+        if (c.jsValueTag(pending) != qjs.JS_TAG_UNINITIALIZED and !c.jsIsNull(pending)) {
             c.jsbay_qjs_JS_FreeValue(ctx, pending);
         }
         return null;

@@ -39,7 +39,7 @@ pub fn qjsMkValInt32(tag: i64, val: i32) ActiveEngine.Value {
 
 pub inline fn boxQjsValue(frame: *LocalFrame, raw_val: ActiveEngine.Value, owned: bool) ?u64 {
     const m = backend.ActiveEngineModule;
-    if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+    if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
         return switch (raw_val.tag) {
             m.qjs.JS_TAG_UNDEFINED => hyper_value.VAL_UNDEFINED.raw,
             m.qjs.JS_TAG_NULL => hyper_value.VAL_NULL.raw,
@@ -55,7 +55,7 @@ pub inline fn boxQjsValue(frame: *LocalFrame, raw_val: ActiveEngine.Value, owned
 noinline fn boxQjsRefValue(frame: *LocalFrame, raw_val: ActiveEngine.Value, owned: bool) ?u64 {
     const m = backend.ActiveEngineModule;
     const c = m.c_api;
-    if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+    if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
         switch (raw_val.tag) {
             m.qjs.JS_TAG_STRING => {
                 const v = if (owned) raw_val else c.jsbay_qjs_JS_DupValue(frame.ctx, raw_val);
@@ -185,7 +185,7 @@ pub fn captureProtectedBackendResult(frame: *LocalFrame, val: ActiveEngine.Value
 pub inline fn boxBorrowedQjsVmArg(frame: *LocalFrame, raw_val: ActiveEngine.Value) ?u64 {
     const m = backend.ActiveEngineModule;
     const c = m.c_api;
-    if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+    if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
         return switch (raw_val.tag) {
             m.qjs.JS_TAG_UNDEFINED => hyper_value.VAL_UNDEFINED.raw,
             m.qjs.JS_TAG_NULL => hyper_value.VAL_NULL.raw,
@@ -337,7 +337,7 @@ pub inline fn resolveLocalOperandImpl(frame: *LocalFrame, raw: u64, pin_slot: bo
     const hv = HyperValue{ .raw = raw };
     if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (hv.isInt32()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32()) } };
             if (hv.isDouble()) {
                 const d = hv.asFloat();
@@ -373,7 +373,7 @@ pub noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_sl
     if (!hv.isPrimitive()) return .stale;
     if (comptime backend.active_traits.uses_quickjs_c_api) {
         const m = backend.ActiveEngineModule;
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (hv.isUndefined()) return .{ .ok = .{ .val = m.c_api.JS_UNDEFINED } };
             if (hv.isNull()) return .{ .ok = .{ .val = m.c_api.JS_NULL } };
             if (hv.isBool()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool())) } };

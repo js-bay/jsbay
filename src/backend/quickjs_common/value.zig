@@ -32,14 +32,14 @@ pub fn create(
         }
 
         pub inline fn hasRefCount(val: Value) bool {
-            if (comptime @hasField(Value, "tag")) {
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) {
                 return val.tag < 0;
             }
             return true;
         }
 
         inline fn refCountPtr(val: Value) ?*c_int {
-            if (comptime !(@hasField(Value, "tag") and @hasField(Value, "u"))) return null;
+            if (comptime !(@typeInfo(Value) == .@"struct" and @hasField(Value, "tag") and @hasField(Value, "u"))) return null;
             const ptr = val.u.ptr orelse return null;
             return @ptrFromInt(@intFromPtr(ptr) - @sizeOf(c_int));
         }
@@ -92,35 +92,35 @@ pub fn create(
         // ---- Type predicates ----
 
         pub inline fn isUndefined(_: Context, val: Value) bool {
-            return val.tag == qjs.JS_TAG_UNDEFINED;
+            return c.jsIsUndefined(val);
         }
 
         pub inline fn isNull(_: Context, val: Value) bool {
-            return val.tag == qjs.JS_TAG_NULL;
+            return c.jsIsNull(val);
         }
 
         pub inline fn isBool(_: Context, val: Value) bool {
-            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_BOOL;
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_BOOL;
             return c.jsbay_qjs_JS_IsBool(val) != 0;
         }
 
         pub inline fn isNumber(_: Context, val: Value) bool {
-            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_INT or val.tag == qjs.JS_TAG_FLOAT64;
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_INT or val.tag == qjs.JS_TAG_FLOAT64;
             return c.jsbay_qjs_JS_IsNumber(val) != 0;
         }
 
         pub inline fn isString(_: Context, val: Value) bool {
-            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_STRING or val.tag == qjs.JS_TAG_STRING_ROPE;
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_STRING or val.tag == qjs.JS_TAG_STRING_ROPE;
             return c.jsbay_qjs_JS_IsString(val) != 0;
         }
 
         pub inline fn isSymbol(_: Context, val: Value) bool {
-            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_SYMBOL;
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_SYMBOL;
             return c.jsbay_qjs_JS_IsSymbol(val) != 0;
         }
 
         pub inline fn isObjectVal(_: Context, val: Value) bool {
-            if (comptime @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_OBJECT;
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) return val.tag == qjs.JS_TAG_OBJECT;
             return c.jsbay_qjs_JS_IsObject(val) != 0;
         }
 
@@ -158,7 +158,7 @@ pub fn create(
         // ---- Value creation ----
 
         pub inline fn newBoolVal(ctx: Context, val: bool) Value {
-            if (comptime @hasField(Value, "tag")) {
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) {
                 const raw: i32 = @intFromBool(val);
                 const u: qjs.JSValueUnion = if (comptime @hasField(qjs.JSValueUnion, "int32"))
                     .{ .int32 = raw }
@@ -170,7 +170,7 @@ pub fn create(
         }
 
         pub inline fn newInt32Val(ctx: Context, val: i32) Value {
-            if (comptime @hasField(Value, "tag")) {
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag")) {
                 const u: qjs.JSValueUnion = if (comptime @hasField(qjs.JSValueUnion, "int32"))
                     .{ .int32 = val }
                 else
@@ -181,7 +181,7 @@ pub fn create(
         }
 
         pub inline fn newFloat64Val(ctx: Context, val: f64) Value {
-            if (comptime @hasField(Value, "tag") and @hasField(qjs.JSValueUnion, "int32")) {
+            if (comptime @typeInfo(Value) == .@"struct" and @hasField(Value, "tag") and @hasField(qjs.JSValueUnion, "int32")) {
                 return .{ .u = .{ .float64 = val }, .tag = qjs.JS_TAG_FLOAT64 };
             }
             return c.jsbay_qjs_JS_NewFloat64(ctx, val);

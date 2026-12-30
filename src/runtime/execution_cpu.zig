@@ -4,7 +4,7 @@ const thread_cpu = @import("../platform/thread_cpu.zig");
 pub const Ledger = struct {
     allocator: std.mem.Allocator,
     refs: std.atomic.Value(usize) = .init(1),
-    total_ns: std.atomic.Value(u64) = .init(0),
+    total_ns: @import("../platform/atomic64.zig").Value(u64) = .init(0),
     closing: std.atomic.Value(bool) = .init(false),
     measurable: std.atomic.Value(bool) = .init(true),
     measurement_users: std.atomic.Value(usize) = .init(0),

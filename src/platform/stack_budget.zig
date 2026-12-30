@@ -10,7 +10,7 @@ pub const reserve_bytes: usize = 128 * 1024;
 pub const min_js_budget_bytes: usize = 96 * 1024;
 
 /// Fallback when a caller supplies no cap or the platform cannot report a current thread boundary. Unknown smaller stacks still require host validation.
-pub const conservative_limit: usize = 1024 * 1024;
+pub const conservative_limit: usize = if (builtin.os.tag == .freestanding) 16 * 1024 else 1024 * 1024;
 
 const StackBounds = struct {
     low: usize,

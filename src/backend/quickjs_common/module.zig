@@ -97,12 +97,12 @@ pub fn create(comptime c: type, comptime exception: type, comptime lifecycle: ty
                 return null;
             }
             // With COMPILE_ONLY + TYPE_MODULE QuickJS returns a JSValue with tag == JS_TAG_MODULE whose `u.ptr` is the JSModuleDef*.
-            if (compiled.tag != qjs.JS_TAG_MODULE) {
+            if (c.jsValueTag(compiled) != qjs.JS_TAG_MODULE) {
                 c.jsbay_qjs_JS_FreeValue(ctx, compiled);
                 _ = qjs.JS_ThrowReferenceError(ctx, "module compile produced unexpected tag for '%s'", module_name);
                 return null;
             }
-            const mod_ptr: ?*qjs.JSModuleDef = @ptrCast(@alignCast(compiled.u.ptr));
+            const mod_ptr: ?*qjs.JSModuleDef = @ptrCast(@alignCast(c.jsValuePtr(compiled)));
             // Mirror QuickJS's own `js_module_loader` reference impl: extract the module pointer, then `JS_FreeValue` the JSValue wrapper — the module is kept alive by the runtime's internal module table, so the refcount drop here only releases the wrapper.
             c.jsbay_qjs_JS_FreeValue(ctx, compiled);
             return mod_ptr;

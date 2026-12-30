@@ -49,9 +49,9 @@ pub fn create(
             const req_ptr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
             if (req_ptr.load(.monotonic) != 0) return 1;
 
-            const shutdown_ptr: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
-            const deadline_ptr: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
-            const budget_ptr: *std.atomic.Value(u64) = @ptrCast(&state.budget_deadline_ms);
+            const shutdown_ptr: *@import("../../platform/atomic64.zig").Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+            const deadline_ptr: *@import("../../platform/atomic64.zig").Value(u64) = @ptrCast(&state.deadline_ms);
+            const budget_ptr: *@import("../../platform/atomic64.zig").Value(u64) = @ptrCast(&state.budget_deadline_ms);
             const shutdown_deadline = shutdown_ptr.load(.monotonic);
             const deadline = deadline_ptr.load(.monotonic);
             const budget_deadline = budget_ptr.load(.monotonic);

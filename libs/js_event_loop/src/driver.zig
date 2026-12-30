@@ -1,6 +1,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wake_loop = @import("wake_loop");
+
+extern "c" fn jsbay_platform_current_thread_id() u64;
+
+fn currentThreadId() u64 {
+    if (comptime builtin.os.tag == .freestanding) return jsbay_platform_current_thread_id();
+    return @intCast(std.Thread.getCurrentId());
+}
 const Scheduler = @import("scheduler.zig").Scheduler;
 
 /// Owns native waiting, timer readiness, and browser-style task turns for one JavaScript environment.
@@ -18,7 +25,7 @@ pub const Driver = struct {
     attached: ?Attached = null,
     binding_epoch: u64 = 0,
     /// The thread draining Host requests, including the final cancel during teardown.
-    host_reconciling: ?std.Thread.Id = null,
+    host_reconciling: ?u64 = null,
     desired: Desired = .none,
     /// Published before schedule so a callback can consume it even before schedule returns.
     armed_at: ?u64 = null,
@@ -392,7 +399,7 @@ pub const Driver = struct {
     /// A Host callback cannot detach its own binding because teardown must wait for that callback to return.
     pub fn detach(self: *Driver) void {
         self.state_mutex.lock();
-        if (self.host_reconciling == std.Thread.getCurrentId()) {
+        if (self.host_reconciling == currentThreadId()) {
             @panic("Cannot detach a driver from its own Host callback");
         }
         if (self.mode == .detaching) {
@@ -418,7 +425,7 @@ pub const Driver = struct {
         // A schedule still inside the Host needs its own soft cancel before final teardown.
         self.clearSchedules(self.host_reconciling != null and self.armed_at != null);
         while (self.host_reconciling != null) self.host_ops_cv.wait(&self.state_mutex);
-        self.host_reconciling = std.Thread.getCurrentId();
+        self.host_reconciling = currentThreadId();
         self.state_mutex.unlock();
         host.cancel(host.context);
         self.state_mutex.lock();
@@ -511,7 +518,7 @@ pub const Driver = struct {
         defer self.state_mutex.unlock();
         if (self.host_reconciling != null or self.desired == .none) return true;
         const host = self.attached.?.host;
-        self.host_reconciling = std.Thread.getCurrentId();
+        self.host_reconciling = currentThreadId();
         var accepted = true;
         while (self.desired != .none) {
             const action = self.desired;

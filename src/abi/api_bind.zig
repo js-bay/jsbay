@@ -59,7 +59,7 @@ pub fn ensureInitialized(allocator: std.mem.Allocator) void {
     if (registry_allocator == null) registry_allocator = allocator;
     initialized.store(true, .release);
 }
-var binding_epoch = std.atomic.Value(u64).init(1);
+var binding_epoch = @import("../platform/atomic64.zig").Value(u64).init(1);
 const INLINE_HANDLES_CAP: usize = 8;
 const TL_CACHE_SIZE: usize = 64;
 
@@ -817,7 +817,7 @@ noinline fn dispatchQjsF64Many(ctx: ?*qjs.JSContext, count: usize, argv: [*c]qjs
     var coerced = false;
     for (0..count) |i| {
         const raw = argv[i];
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (raw.tag == m.qjs.JS_TAG_INT) {
                 heap_args[i] = @floatFromInt(local_scope.plan_host.qjsInt32FromVal(raw));
                 continue;
@@ -836,7 +836,7 @@ noinline fn dispatchQjsF64Many(ctx: ?*qjs.JSContext, count: usize, argv: [*c]qjs
     var out_val: f64 = 0;
     const rc = f64_cb(binding.user_data, count, heap_args.ptr, &out_val);
     if (rc == 0) {
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
             if (out_val >= -2147483648.0 and out_val <= 2147483647.0) {
                 const iv: i32 = @intFromFloat(out_val);
                 if (@as(f64, @floatFromInt(iv)) == out_val and @as(u64, @bitCast(out_val)) != @as(u64, @bitCast(@as(f64, -0.0)))) {
@@ -863,7 +863,7 @@ inline fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValu
     var i: usize = 0;
     while (i < count) : (i += 1) {
         const raw = argv[i];
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (raw.tag == m.qjs.JS_TAG_INT) {
                 args_slice[i] = @floatFromInt(local_scope.plan_host.qjsInt32FromVal(raw));
                 continue;
@@ -882,7 +882,7 @@ inline fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValu
     var out_val: f64 = 0;
     const rc = f64_cb(binding.user_data, count, if (count == 0) null else args_slice.ptr, &out_val);
     if (rc == 0) {
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
             if (out_val >= -2147483648.0 and out_val <= 2147483647.0) {
                 const iv: i32 = @intFromFloat(out_val);
                 if (@as(f64, @floatFromInt(iv)) == out_val and @as(u64, @bitCast(out_val)) != @as(u64, @bitCast(@as(f64, -0.0)))) {

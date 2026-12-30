@@ -162,9 +162,32 @@ pub extern fn JS_IsInstanceOf(ctx: ?*qjs.JSContext, val: qjs.JSValue, obj: qjs.J
 
 // ---- Sentinel JSValue constants ----
 // Manually define JS value constants since @cImport's zeroInit can't handle the union member.
+pub const is_nan_boxing = @typeInfo(qjs.JSValue) != .@"struct";
+
+pub inline fn jsValueTag(val: qjs.JSValue) i64 {
+    if (comptime is_nan_boxing) {
+        return @as(i32, @bitCast(@as(u32, @truncate(val >> 32))));
+    } else {
+        return val.tag;
+    }
+}
+
+pub inline fn jsValuePtr(val: qjs.JSValue) ?*anyopaque {
+    if (comptime is_nan_boxing) {
+        return @ptrFromInt(@as(usize, @truncate(val)));
+    } else {
+        return val.u.ptr;
+    }
+}
+
 pub fn mkval(tag: i64) qjs.JSValue {
-    const u: qjs.JSValueUnion = .{ .int32 = 0 };
-    return .{ .u = u, .tag = tag };
+    if (comptime is_nan_boxing) {
+        const hi: u64 = @as(u32, @bitCast(@as(i32, @intCast(tag))));
+        return hi << 32;
+    } else {
+        const u: qjs.JSValueUnion = .{ .int32 = 0 };
+        return .{ .u = u, .tag = tag };
+    }
 }
 pub const JS_UNDEFINED = mkval(qjs.JS_TAG_UNDEFINED);
 pub const JS_NULL = mkval(qjs.JS_TAG_NULL);
@@ -174,19 +197,19 @@ pub const JS_EXCEPTION = mkval(qjs.JS_TAG_EXCEPTION);
 // These do not call into QuickJS — they only inspect the JSValue tag — so we keep them on the C-API floor where every other submodule can grab them without acquiring a back-edge to QuickJsBackend.
 
 pub fn jsIsException(val: qjs.JSValue) bool {
-    return val.tag == qjs.JS_TAG_EXCEPTION;
+    return jsValueTag(val) == qjs.JS_TAG_EXCEPTION;
 }
 
 pub fn jsIsUndefined(val: qjs.JSValue) bool {
-    return val.tag == qjs.JS_TAG_UNDEFINED;
+    return jsValueTag(val) == qjs.JS_TAG_UNDEFINED;
 }
 
 pub fn jsIsNull(val: qjs.JSValue) bool {
-    return val.tag == qjs.JS_TAG_NULL;
+    return jsValueTag(val) == qjs.JS_TAG_NULL;
 }
 
 pub fn jsIsObject(val: qjs.JSValue) bool {
-    return val.tag == qjs.JS_TAG_OBJECT;
+    return jsValueTag(val) == qjs.JS_TAG_OBJECT;
 }
 
 pub extern fn jsbay_qjs_clear_pending_jobs(rt: ?*qjs.JSRuntime) void;

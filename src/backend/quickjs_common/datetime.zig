@@ -42,7 +42,8 @@ pub fn create(comptime c: type) type {
 
         pub fn qjsIsBigInt(_: ?*qjs.JSContext, val: qjs.JSValue) bool {
             // Inline equivalent of static-inline JS_IsBigInt in quickjs.h.
-            return val.tag == qjs.JS_TAG_BIG_INT or val.tag == qjs.JS_TAG_SHORT_BIG_INT;
+            const tag = c.jsValueTag(val);
+            return tag == qjs.JS_TAG_BIG_INT or tag == qjs.JS_TAG_SHORT_BIG_INT;
         }
 
         pub fn qjsToBigIntI64(ctx: ?*qjs.JSContext, val: qjs.JSValue) ?i64 {

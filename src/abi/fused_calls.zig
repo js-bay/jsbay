@@ -154,7 +154,7 @@ inline fn finishBridgeF64Result(
 
 inline fn qjsFreeValueFast(ctx: ActiveEngine.Context, val: ActiveEngine.Value) void {
     const m = backend.ActiveEngineModule;
-    if (comptime @hasField(m.qjs.JSValue, "tag")) {
+    if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag")) {
         // In QuickJS and QuickJS-NG, all reference-counted tags are strictly negative (JS_TAG_FIRST..=-1).
         if (val.tag >= 0) return;
     }
@@ -164,7 +164,7 @@ inline fn qjsFreeValueFast(ctx: ActiveEngine.Context, val: ActiveEngine.Value) v
 inline fn backendValueFromF64Bulk(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Value {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             return .{ .u = .{ .float64 = v }, .tag = m.qjs.JS_TAG_FLOAT64 };
         }
         return m.qjs.JS_NewFloat64(ctx, v);
@@ -175,7 +175,7 @@ inline fn backendValueFromF64Bulk(ctx: ActiveEngine.Context, v: f64) ActiveEngin
 inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Value {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
             if (v >= -2147483648.0 and v <= 2147483647.0) {
                 const i: i32 = @intFromFloat(v);
                 if (@as(f64, @floatFromInt(i)) == v and @as(u64, @bitCast(v)) != @as(u64, @bitCast(@as(f64, -0.0)))) {
@@ -203,7 +203,7 @@ inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Va
 inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, out: *f64) ScopeError!void {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (raw.tag == m.qjs.JS_TAG_INT) {
                 out.* = @floatFromInt(ph.qjsInt32FromVal(raw));
                 return;

@@ -35,7 +35,7 @@ pub const NativeTask = struct {
     complete: ?*const fn (?*anyopaque) void = null,
     completion_ctx: ?*anyopaque = null,
     owner: ?*anyopaque = null,
-    thread_id_slot: ?*std.atomic.Value(u64) = null,
+    thread_id_slot: ?*@import("../platform/atomic64.zig").Value(u64) = null,
     /// Explicit Inspector control work that may inspect or resume a paused JS stack. `drainPausedDebuggerControl` is the only path permitted to run these while an ordinary JS execution is paused.
     debugger_control: bool = false,
 };
@@ -230,6 +230,10 @@ const TeardownQueue = struct {
     pub fn push(action: DeferredDestroyAction) void {
         mu.lock();
         defer mu.unlock();
+        if (comptime @import("builtin").os.tag == .freestanding) {
+            initialized = true;
+            return;
+        }
         if (!initialized) {
             const t = std.Thread.spawn(.{}, worker, .{}) catch {
                 mu.unlock();
@@ -610,7 +614,7 @@ pub fn runOneTask(instance_id: i32, completion: *?TaskCompletion) bool {
         instance_map.endDispatchTask(instance_lease);
         return false;
     };
-    if (task.thread_id_slot) |slot| slot.store(@intCast(std.Thread.getCurrentId()), .seq_cst);
+    if (task.thread_id_slot) |slot| slot.store(@import("../platform/io.zig").currentThreadId(), .seq_cst);
     var owner_frame: TaskOwnerFrame = undefined;
     enterTaskOwnerFrame(&owner_frame, instance_id, task.owner);
     task.run(task.ctx);
@@ -651,7 +655,7 @@ pub fn drainPausedDebuggerControl(instance_id: i32) usize {
             }
         }{}) orelse return executed;
         defer if (task.resources) |resources| resources.release(task.resource_kind, task.resource_bytes);
-        if (task.thread_id_slot) |slot| slot.store(@intCast(std.Thread.getCurrentId()), .seq_cst);
+        if (task.thread_id_slot) |slot| slot.store(@import("../platform/io.zig").currentThreadId(), .seq_cst);
         {
             var owner_frame: TaskOwnerFrame = undefined;
             enterTaskOwnerFrame(&owner_frame, instance_id, task.owner);

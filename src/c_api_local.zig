@@ -79,7 +79,7 @@ pub export fn jsbay_local_new_string(scope: u64, input_arg: Utf8, out_local: *u6
 }
 
 pub export fn jsbay_local_new_string_utf16(scope: u64, input: Utf16, out_local: *u64) c_int {
-    local_scope.localNewStringUtf16(scope, input.data, input.len, out_local) catch |err| return mapScopeError(err);
+    local_scope.localNewStringUtf16(scope, input.ptr(), input.len, out_local) catch |err| return mapScopeError(err);
     return API_OK;
 }
 

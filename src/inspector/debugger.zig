@@ -960,7 +960,7 @@ fn armExecution(binding: *Binding) void {
     if (comptime backend.isEscargotBackend(backend.active_backend)) {
         const ctx = engine.getContext(binding.instance_id) orelse return;
         backend.ActiveEngineModule.c_api.escargot_debugger_set_execution(ctx, true);
-        binding.handler_install_thread_id.store(@intCast(std.Thread.getCurrentId()), .seq_cst);
+        binding.handler_install_thread_id.store(@import("../platform/io.zig").currentThreadId(), .seq_cst);
         binding.execution_armed.store(true, .seq_cst);
         return;
     }
@@ -973,7 +973,7 @@ fn armExecution(binding: *Binding) void {
         qjs.jsbay_qjs_set_exception_work_predicate(@ptrCast(rt), @ptrCast(&exceptionWorkPredicate));
         qjs.JS_SetDebuggerHandler(@ptrCast(rt), @ptrCast(&debuggerTrampoline), binding);
     }
-    binding.handler_install_thread_id.store(@intCast(std.Thread.getCurrentId()), .seq_cst);
+    binding.handler_install_thread_id.store(@import("../platform/io.zig").currentThreadId(), .seq_cst);
     binding.execution_armed.store(true, .seq_cst);
 }
 

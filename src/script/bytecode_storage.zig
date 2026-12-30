@@ -81,6 +81,7 @@ pub fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, version
 }
 
 pub fn read(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    if (comptime builtin.os.tag == .freestanding) return null;
     if (builtin.os.tag == .windows) {
         return readWindows(allocator, path) catch null;
     }
@@ -89,6 +90,7 @@ pub fn read(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
 
 /// Publish bytes through a unique temporary sibling. Storage failures are intentionally non-fatal for callers that can fall back to source parsing.
 pub fn writeAtomically(io: std.Io, allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) void {
+    if (comptime builtin.os.tag == .freestanding) return;
     const separator = std.mem.lastIndexOfScalar(u8, path, '/') orelse return;
     if (builtin.os.tag == .windows) {
         writeAtomicallyWindows(io, allocator, path, separator, bytes) catch {};
@@ -128,6 +130,7 @@ pub fn createAndroidDirPath(allocator: std.mem.Allocator, path: []const u8) bool
 }
 
 pub fn delete(io: std.Io, allocator: std.mem.Allocator, path: []const u8) void {
+    if (comptime builtin.os.tag == .freestanding) return;
     if (builtin.os.tag == .windows) {
         deleteWindows(allocator, path);
         return;

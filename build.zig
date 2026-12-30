@@ -91,6 +91,8 @@ pub fn build(b: *std.Build) void {
     const android_sysroot = b.option([]const u8, "android-sysroot", "NDK sysroot whose usr/include provides Bionic headers");
     const android_lib_dir = b.option([]const u8, "android-lib-dir", "Directory of static stubs Zig can resolve while linking a static archive. The NDK clang step links the real Bionic libraries.");
     const ohos_sysroot = b.option([]const u8, "ohos-sysroot", "OpenHarmony native sysroot (the native/sysroot directory from the SDK)");
+    const libc_file = b.option([]const u8, "libc-file", "Custom Zig libc paths file for freestanding/embedded cross-compilation");
+    const freestanding_include = b.option([]const u8, "freestanding-include", "System C include directory for freestanding/embedded targets (e.g. newlib include)");
 
     const escargot_install_opt = b.option([]const u8, "escargot-install", "Escargot install prefix (default vendor/escargot-install)");
     const hermes_install_opt = b.option([]const u8, "hermes-install", "Hermes install prefix (default vendor/hermes-install)");
@@ -142,15 +144,23 @@ pub fn build(b: *std.Build) void {
     const wake_loop = js_event_loop.import_table.get("wake_loop") orelse @panic("js_event_loop must import wake_loop");
     const inspector_dep = b.dependency("inspector", .{ .target = target, .optimize = optimize });
     const inspector = inspector_dep.module("inspector");
-    const cdp_transport_dep = b.dependency("cdp_transport", .{
+    const cdp_transport_dep = if (os == .freestanding) null else b.dependency("cdp_transport", .{
         .target = target,
         .optimize = optimize,
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
-    const cdp_transport = cdp_transport_dep.module("cdp_transport");
-    if ((cdp_transport.import_table.get("wake_loop") orelse @panic("cdp_transport must import wake_loop")) != wake_loop) {
-        @panic("cdp_transport and js_event_loop must share the same wake_loop module instance");
-    }
+    const cdp_transport = if (cdp_transport_dep) |dep| blk: {
+        const mod = dep.module("cdp_transport");
+        if ((mod.import_table.get("wake_loop") orelse @panic("cdp_transport must import wake_loop")) != wake_loop) {
+            @panic("cdp_transport and js_event_loop must share the same wake_loop module instance");
+        }
+        break :blk mod;
+    } else b.createModule(.{
+        .root_source_file = b.path("src/platform/freestanding_cdp_transport_stub.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "wake_loop", .module = wake_loop }},
+    });
     const commonjs_dep = b.dependency("commonjs", .{ .target = target, .optimize = optimize });
     const commonjs = commonjs_dep.module("commonjs");
     const hyper_value_dep = b.dependency("hyper_value", .{ .target = target, .optimize = optimize });
@@ -163,15 +173,23 @@ pub fn build(b: *std.Build) void {
     });
     const simd_utf_dep = b.dependency("simd_utf", .{ .target = target, .optimize = optimize });
     const simd_utf = simd_utf_dep.module("simd_utf");
-    const paged_slab_dep = b.dependency("paged_slab", .{
+    const paged_slab = if (os == .freestanding) b.createModule(.{
+        .root_source_file = b.path("libs/paged_slab/src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
-    });
-    const paged_slab = paged_slab_dep.module("paged_slab");
-    if ((paged_slab.import_table.get("wake_loop") orelse @panic("paged_slab must import wake_loop")) != wake_loop) {
-        @panic("paged_slab and js_event_loop must share the same wake_loop module instance");
-    }
+        .imports = &.{.{ .name = "wake_loop", .module = wake_loop }},
+    }) else blk: {
+        const paged_slab_dep = b.dependency("paged_slab", .{
+            .target = target,
+            .optimize = optimize,
+            .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
+        });
+        const mod = paged_slab_dep.module("paged_slab");
+        if ((mod.import_table.get("wake_loop") orelse @panic("paged_slab must import wake_loop")) != wake_loop) {
+            @panic("paged_slab and js_event_loop must share the same wake_loop module instance");
+        }
+        break :blk mod;
+    };
     const bridge_step = b.step("webkit-to-cdp", "Install the WebKit Inspector Relay bridge");
     if (b.option(bool, "webkit-to-cdp", "Enable the WebKit Inspector Relay bridge") orelse false) {
         if (b.lazyDependency("webkit_to_cdp", .{ .target = target, .optimize = optimize })) |dep| {
@@ -210,7 +228,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             // -lc on a Darwin host appends the macOS SDK, causing Bionic limits.h to include_next into that SDK and fail translation.
-            .link_libc = !android and !ohos,
+            .link_libc = !android and !ohos and os != .freestanding,
         });
         translate_c.defineCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
         translate_c.defineCMacro("JSBAY_HEAP_SNAPSHOT", if (heap_snapshot) "1" else "0");
@@ -242,6 +260,12 @@ pub fn build(b: *std.Build) void {
                 translate_c.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sysroot}) });
             }
         }
+        if (os == .freestanding) {
+            translate_c.defineCMacro("wint_t", "unsigned int");
+            if (freestanding_include) |inc| {
+                translate_c.addSystemIncludePath(.{ .cwd_relative = inc });
+            }
+        }
         break :blk translate_c.createModule();
     } else null;
 
@@ -251,7 +275,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .pic = true,
+        .pic = if (os == .freestanding) false else true,
         .strip = if (apple_package) true else null,
         .error_tracing = if (apple_package) false else null,
     });
@@ -294,12 +318,26 @@ pub fn build(b: *std.Build) void {
     addBackendSources(b, lib_module, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, heap_snapshot, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, false);
 
     build_support.linkMathLibrary(lib_module, os);
+    if (os == .freestanding) {
+        lib_module.addCMacro("__INT64", "\"ll\"");
+        lib_module.addCMacro("PRId64", "\"lld\"");
+        lib_module.addCMacro("PRIu64", "\"llu\"");
+        lib_module.addCMacro("PRIx64", "\"llx\"");
+        lib_module.addCMacro("PRIX64", "\"llX\"");
+        lib_module.addCMacro("PRIi64", "\"lli\"");
+        if (freestanding_include) |inc| {
+            lib_module.addSystemIncludePath(.{ .cwd_relative = inc });
+        }
+    }
     const lib = b.addLibrary(.{
         .name = "jsbay",
         .root_module = lib_module,
         .linkage = if (shared) .dynamic else .static,
         .zig_lib_dir = if (os == .ios) prepareIosStdlib(b, tool) else null,
     });
+    if (libc_file) |lf| {
+        lib.setLibCFile(.{ .cwd_relative = lf });
+    }
     if (!shared and (os.isDarwin() or (os == .linux and !target.result.abi.isAndroid() and !ohos) or os == .windows))
         lib.bundle_compiler_rt = true;
     b.installArtifact(lib);
@@ -360,7 +398,7 @@ pub fn build(b: *std.Build) void {
     });
     wireImports(test_module, build_options, wake_loop, js_event_loop, inspector, cdp_transport, commonjs, hyper_value, simd_utf, paged_slab, qjs_mod);
     // Engine inspector suites drive loopback sockets through the portable layer used by cdp_transport.
-    test_module.addImport("portable_socket", cdp_transport_dep.module("portable_socket"));
+    if (cdp_transport_dep) |dep| test_module.addImport("portable_socket", dep.module("portable_socket"));
     if (state_tcas) |state_tcas_mod| test_module.addImport("state_tcas", state_tcas_mod);
 
     if (ohos) {
@@ -433,32 +471,35 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_js_event_loop_package.step);
         package_test_step.dependOn(&run_js_event_loop_package.step);
         const inspector_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, inspector_dep, "inspector", inspector, target, optimize, true, test_filter, sanitize_thread);
-        const transport_tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = cdp_transport_dep.path("src/tests.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .sanitize_thread = sanitize_thread,
-                .imports = &.{
-                    .{ .name = "cdp_transport", .module = cdp_transport },
-                    .{ .name = "test_client", .module = cdp_transport_dep.module("portable_test_client") },
-                    .{ .name = "portable_socket", .module = cdp_transport_dep.module("portable_socket") },
-                    .{ .name = "wake_loop", .module = wake_loop },
-                },
-            }),
-            .filters = if (test_filter) |filter| &.{filter} else &.{},
-        });
-        const run_transport_package = b.addRunArtifact(transport_tests);
-        test_step.dependOn(&run_transport_package.step);
-        package_test_step.dependOn(&run_transport_package.step);
+        const transport_tests: ?*std.Build.Step.Compile = if (cdp_transport_dep) |dep| blk: {
+            const t = b.addTest(.{
+                .root_module = b.createModule(.{
+                    .root_source_file = dep.path("src/tests.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .sanitize_thread = sanitize_thread,
+                    .imports = &.{
+                        .{ .name = "cdp_transport", .module = cdp_transport },
+                        .{ .name = "test_client", .module = dep.module("portable_test_client") },
+                        .{ .name = "portable_socket", .module = dep.module("portable_socket") },
+                        .{ .name = "wake_loop", .module = wake_loop },
+                    },
+                }),
+                .filters = if (test_filter) |filter| &.{filter} else &.{},
+            });
+            const run_transport_package = b.addRunArtifact(t);
+            test_step.dependOn(&run_transport_package.step);
+            package_test_step.dependOn(&run_transport_package.step);
+            break :blk t;
+        } else null;
         const commonjs_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = commonjs_dep.path("src/tests.zig"), .target = target, .optimize = optimize, .sanitize_thread = sanitize_thread }), .filters = if (test_filter) |filter| &.{filter} else &.{} });
         const run_commonjs_package = b.addRunArtifact(commonjs_tests);
         test_step.dependOn(&run_commonjs_package.step);
         package_test_step.dependOn(&run_commonjs_package.step);
         const simd_utf_tests = build_support.addSimplePackageTest(b, test_step, package_test_step, simd_utf_dep, "simd_utf", simd_utf, target, optimize, false, test_filter, sanitize_thread);
         const paged_slab_tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = paged_slab_dep.path("src/tests.zig"),
+            .root_source_file = b.path("libs/paged_slab/src/tests.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -479,7 +520,7 @@ pub fn build(b: *std.Build) void {
         });
         wireImports(fuzz_engine_mod, build_options, wake_loop, js_event_loop, inspector, cdp_transport, commonjs, hyper_value, simd_utf, paged_slab, qjs_mod);
         // Engine inspector suites drive loopback sockets through the portable layer used by cdp_transport.
-        fuzz_engine_mod.addImport("portable_socket", cdp_transport_dep.module("portable_socket"));
+        if (cdp_transport_dep) |dep| fuzz_engine_mod.addImport("portable_socket", dep.module("portable_socket"));
         if (state_tcas) |state_tcas_mod| fuzz_engine_mod.addImport("state_tcas", state_tcas_mod);
         build_support.applyAppleSysroot(b, fuzz_engine_mod, apple_sysroot);
         fuzz_engine_mod.addCMacro("JSBAY_INSPECTOR", if (inspector_enabled) "1" else "0");
@@ -515,7 +556,11 @@ pub fn build(b: *std.Build) void {
             else => addOneBackendSources(b, fuzz_engine_mod, backend, quickjs_gc_stress, os, qjs_root, inspector_enabled, asan, spike_escargot_install, spike_hermes_install, v8_cfg, spike_libstdcxx, spike_icu_lib_dir, escargot_eval_fault_tests),
         }
         if (fuzz_c_mod) |m| fuzz_engine_mod.linkLibrary(b.addLibrary(.{ .name = "jsbay_fuzz_c", .root_module = m, .linkage = .static }));
-        build_support.addFuzzSteps(b, fuzz_engine_mod, unit_tests.use_llvm, unit_tests.zig_lib_dir, test_filter, &.{ js_event_loop_tests, simd_utf_tests, commonjs_tests, inspector_tests, transport_tests });
+        if (transport_tests) |tt| {
+            build_support.addFuzzSteps(b, fuzz_engine_mod, unit_tests.use_llvm, unit_tests.zig_lib_dir, test_filter, &.{ js_event_loop_tests, simd_utf_tests, commonjs_tests, inspector_tests, tt });
+        } else {
+            build_support.addFuzzSteps(b, fuzz_engine_mod, unit_tests.use_llvm, unit_tests.zig_lib_dir, test_filter, &.{ js_event_loop_tests, simd_utf_tests, commonjs_tests, inspector_tests });
+        }
 
         // state_tcas: calendar / toy ducks / real Scheduler+Driver (Timer/Notifier) / Safety-Liveness. Independent of ActiveEngine vendors so it can green without QuickJS checkout. Driver.testing pulls wake_loop.Loop; import wake_loop like js_event_loop package tests.
         const test_state_tcas_step = b.step("test-state-tcas", "Run state_tcas harnesses: calendar / toy+Scheduler+Driver / Safety-Liveness (no ActiveEngine)");

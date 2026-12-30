@@ -113,7 +113,7 @@ pub fn create(
         }
 
         fn samePromise(a: qjs.JSValue, b: qjs.JSValue) bool {
-            return a.tag == qjs.JS_TAG_OBJECT and b.tag == qjs.JS_TAG_OBJECT and a.u.ptr == b.u.ptr;
+            return c.jsIsObject(a) and c.jsIsObject(b) and c.jsValuePtr(a) == c.jsValuePtr(b);
         }
 
         fn copyHost(instance_id: i32) ?Host {
@@ -237,7 +237,7 @@ pub fn create(
         pub fn clearPendingException(ctx: ?*qjs.JSContext) void {
             if (ctx == null) return;
             const exc = qjs.JS_GetException(ctx);
-            if (exc.tag != qjs.JS_TAG_UNINITIALIZED and !c.jsIsNull(exc)) {
+            if (c.jsValueTag(exc) != qjs.JS_TAG_UNINITIALIZED and !c.jsIsNull(exc)) {
                 c.jsbay_qjs_JS_FreeValue(ctx, exc);
             }
         }

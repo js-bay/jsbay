@@ -192,7 +192,7 @@ pub const EvalOptions = extern struct {
 };
 
 pub fn checkedUtf8(value: Utf8) ?[]const u8 {
-    if (value.data) |data| return data[0..value.len];
+    if (value.ptr()) |data| return data[0..value.len];
     return if (value.len == 0) "" else null;
 }
 

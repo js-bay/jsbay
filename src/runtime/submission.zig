@@ -272,7 +272,7 @@ fn postGcLeased(allocator_override: ?std.mem.Allocator, instance_id: i32, genera
                 break;
             },
             .submitting => {
-                std.Thread.yield() catch {};
+                @import("../platform/io.zig").yieldThread();
                 continue;
             },
         }
