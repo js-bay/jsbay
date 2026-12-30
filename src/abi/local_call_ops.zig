@@ -784,12 +784,12 @@ pub inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, inde
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
         const m = @import("../backend/jsc.zig");
-        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(frame.ctx)) orelse return error.OutOfMemory;
+        const set_strict = frame.getJscSetStrict() orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
         const key_val = m.jsc.JSValueMakeNumber(ctx_ref, @floatFromInt(index));
         const call_args = [_]m.jsc.JSValueRef{ obj_op.val, key_val, val_op.val };
-        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, intrinsics.set_strict, null, call_args.len, &call_args, &exc);
+        _ = m.jsc.JSObjectCallAsFunction(ctx_ref, set_strict, null, call_args.len, &call_args, &exc);
         if (exc != null) op_exec.noteException();
         if (!op_exec.finishOkOrTeardown()) return error.InstanceNotFound;
         if (exc != null) {

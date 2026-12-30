@@ -42,7 +42,7 @@ static double run_turn_loop_step(bench_ctx_t *ctx) {
         if (jsbay_local_set_key(ctx->scope, obj, ctx->ky, JSBAY_LOCAL_F64(y), &le) != JSBAY_OK)
             abort();
         jsbay_local_t res = 0;
-        if (jsbay_local_call(ctx->scope, ctx->fn_rec2, ctx->global, &obj, 1, &res, &le) != JSBAY_OK)
+        if (jsbay_local_call_1(ctx->scope, ctx->fn_rec2, ctx->global, obj, &res, &le) != JSBAY_OK)
             abort();
         double val = 0.0;
         if (JSBAY_LOCAL_IS_NUMBER(res)) {
