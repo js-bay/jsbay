@@ -788,6 +788,35 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
 /// Deadlines expire automatically when monotonic time passes `now + millis` and do not leave a sticky interrupt flag. Setting a non-zero time limit establishes a new execution window and automatically clears any stale user interrupt flag.
 ///
 /// Enforcement precision varies by backend: QuickJS checks interrupts at bytecode safe points (every ~10,000 opcode ticks, sub-millisecond in compute loops); JavaScriptCore (JSC) relies on a watchdog timer checking thread CPU time at min(remaining, 50ms) intervals (clamped to >= 5ms).
+/// Owner-thread lock-free fast path for re-arming a non-zero relative execution limit when deadline tracking is already active and no interrupt is pending.
+pub fn trySetExecutionTimeLimitFast(inst: *instance_map.EngineInstance, millis: u64) ?u64 {
+    if (millis == 0) return null;
+    if (comptime backend.isV8Backend(backend.active_backend)) return null;
+    const state = @atomicLoad(?*InterruptState, &inst.control_state, .acquire) orelse return null;
+    if (state.cooperative) return null;
+    if (@atomicLoad(HandlerStatus, &state.handler_status, .acquire) != .ready) return null;
+    if (@atomicLoad(u8, &state.interrupt_requested, .acquire) != 0) return null;
+    const fast_bits = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    const want_mask = control_registry.FAST_ABORT_DEADLINE | control_registry.FAST_ABORT_INTERRUPT;
+    if ((fast_bits & want_mask) != control_registry.FAST_ABORT_DEADLINE) return null;
+    if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) return null;
+    const now: u64 = @intCast(io.monotonicMilliseconds());
+    const deadline = std.math.add(u64, now, millis) catch std.math.maxInt(u64);
+    const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
+    p.store(deadline, .release);
+    return deadline;
+}
+
+/// Owner-thread lock-free fast path for clearing an interrupt when none is pending.
+pub fn tryClearInterruptFast(inst: *instance_map.EngineInstance) bool {
+    if (comptime backend.isV8Backend(backend.active_backend)) return false;
+    const state = @atomicLoad(?*InterruptState, &inst.control_state, .acquire) orelse return false;
+    if (@atomicLoad(HandlerStatus, &state.handler_status, .acquire) != .ready) return false;
+    if (@atomicLoad(u8, &state.interrupt_requested, .acquire) != 0) return false;
+    const fast_bits = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    return (fast_bits & control_registry.FAST_ABORT_INTERRUPT) == 0;
+}
+
 pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
     return setExecutionTimeLimitStatus(instance_id, millis) == .ok;
 }

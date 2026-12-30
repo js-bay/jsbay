@@ -10,6 +10,7 @@ const native_sync = c_api.native_sync;
 const host_wake = c_api.host_wake;
 const submission = c_api.submission;
 const instance_registry = c_api.instance_registry;
+const turn_directory = @import("runtime/turn_directory.zig");
 const api_async = c_api.api_async;
 const interrupt_control = c_api.interrupt_control;
 const engine_handle = c_api.engine_handle;
@@ -188,6 +189,11 @@ pub export fn jsbay_engine_cancel(engine_raw: u64) c_int {
 /// Clear a previously requested interrupt before evaluating more JavaScript.
 pub export fn jsbay_engine_clear_interrupt(engine_raw: u64) c_int {
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    if (turn_directory.acquireFastTurn(decoded.id, engine_thread.currentThreadIdFast())) |fast_lease| {
+        defer fast_lease.release();
+        if (fast_lease.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
+        if (runtime_control.tryClearInterruptFast(fast_lease.inst)) return API_OK;
+    }
     const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
     defer lease.end();
     if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
@@ -199,6 +205,14 @@ pub export fn jsbay_engine_clear_interrupt(engine_raw: u64) c_int {
 /// Arm a relative execution limit without blocking the caller. Zero disables the limit.
 pub export fn jsbay_engine_set_execution_time_limit(engine_raw: u64, millis: u64) c_int {
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
+    if (turn_directory.acquireFastTurn(decoded.id, engine_thread.currentThreadIdFast())) |fast_lease| {
+        defer fast_lease.release();
+        if (fast_lease.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
+        if (runtime_control.trySetExecutionTimeLimitFast(fast_lease.inst, millis)) |deadline| {
+            native_sync.tightenDeadlinesForInstance(decoded.id, deadline);
+            return API_OK;
+        }
+    }
     const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
     defer lease.end();
     if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;

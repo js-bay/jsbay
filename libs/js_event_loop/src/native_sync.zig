@@ -35,6 +35,7 @@ const Request = struct {
 };
 
 var registry_mutex: wake_loop.Mutex = .{};
+var active_requests: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 var requests = std.AutoHashMap(u64, *Request).init(std.heap.c_allocator);
 var next_id: u64 = 1;
 var ids_exhausted = false;
@@ -61,6 +62,7 @@ pub fn start(instance_id: i32) ?Started {
         std.heap.c_allocator.destroy(request);
         return null;
     };
+    _ = active_requests.fetchAdd(1, .release);
     return .{ .id = id, .request = request };
 }
 
@@ -135,6 +137,7 @@ pub fn tightenDeadline(request: *Request, deadline_ms: u64) void {
 }
 
 pub fn tightenDeadlinesForInstance(instance_id: i32, deadline_ms: u64) void {
+    if (active_requests.load(.acquire) == 0) return;
     registry_mutex.lock();
     defer registry_mutex.unlock();
     var it = requests.valueIterator();
@@ -177,6 +180,7 @@ pub fn takePayload(request: *Request) ?[]u8 {
 pub fn finish(id: u64, request: *Request) void {
     registry_mutex.lock();
     const removed = requests.fetchRemove(id);
+    if (removed != null) _ = active_requests.fetchSub(1, .release);
     registry_mutex.unlock();
     std.debug.assert(removed != null and removed.?.value == request);
     release(request);
@@ -184,6 +188,7 @@ pub fn finish(id: u64, request: *Request) void {
 }
 
 pub fn cancelForInstance(instance_id: i32) void {
+    if (active_requests.load(.acquire) == 0) return;
     registry_mutex.lock();
     var it = requests.valueIterator();
     while (it.next()) |entry| {

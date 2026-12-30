@@ -115,8 +115,8 @@ pub const LocalFrame = struct {
             return;
         }
         const ctx = self.ctx;
-        self.clearPendingJson();
-        self.clearPendingUtf8();
+        if (self.pending_json_bytes != null) self.clearPendingJson();
+        if (self.pending_utf8_bytes != null) self.clearPendingUtf8();
         const tl_ptr = &tl;
         self.reclaiming = true;
         tl_ptr.reclaiming_depth += 1;
@@ -153,6 +153,15 @@ pub const LocalFrame = struct {
                     } else if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
                     const slot_ptr: *volatile ActiveEngine.Value = &self.inline_vals[idx];
                     slot_ptr.* = null;
+                } else if (comptime backend.active_traits.uses_quickjs_c_api) {
+                    if ((flags & FLAG_OWNED) != 0) {
+                        const m = backend.ActiveEngineModule;
+                        if (comptime @hasField(m.qjs.JSValue, "tag")) {
+                            if (v.tag < 0) ActiveEngine.freeValue(ctx, v);
+                        } else {
+                            ActiveEngine.freeValue(ctx, v);
+                        }
+                    }
                 } else {
                     if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
                 }

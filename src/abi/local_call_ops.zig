@@ -183,7 +183,7 @@ pub inline fn resolveFixedArgToBackend(
                     return;
                 }
                 if (hv.isDouble()) {
-                    out_val.* = .{ .u = .{ .float64 = hv.asFloat() }, .tag = m.qjs.JS_TAG_FLOAT64 };
+                    out_val.* = qjsNumberFromHyperDouble(m, hv.asFloat());
                     return;
                 }
                 if (hv.isUndefined()) {
@@ -225,6 +225,97 @@ pub inline fn defaultUndefinedBackendValue(ctx: ActiveEngine.Context) ActiveEngi
     return ActiveEngine.undefinedValue();
 }
 
+inline fn qjsNumberFromHyperDouble(comptime m: type, d: f64) m.qjs.JSValue {
+    if (d >= -2147483648.0 and d <= 2147483647.0) {
+        const i: i32 = @intFromFloat(d);
+        if (@as(f64, @floatFromInt(i)) == d and @as(u64, @bitCast(d)) != 0x8000_0000_0000_0000) {
+            return qjsMkValInt32(m.qjs.JS_TAG_INT, i);
+        }
+    }
+    return .{ .u = .{ .float64 = d }, .tag = m.qjs.JS_TAG_FLOAT64 };
+}
+
+inline fn tryQjsFastCall(
+    frame: *LocalFrame,
+    op_flags: u32,
+    fn_local: u64,
+    this_local: u64,
+    raw_args: []const u64,
+    out_value: *u64,
+    out_exception: *u64,
+) ScopeError!bool {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return false;
+    const m = backend.ActiveEngineModule;
+    if (comptime !(@hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64"))) return false;
+    if (raw_args.len > 8 or this_local != hyper_value.VAL_UNDEFINED.raw or !frame.in_turn) return false;
+    if ((op_flags & (ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN | ls.instance_map.EngineInstance.OP_FLAG_ABORT)) != 0) return false;
+    const ts = frame.turn_state orelse return false;
+    if (ts.terminated) return false;
+    const fn_dec = decodeLocalSlot(fn_local) orelse return false;
+    const fn_hint: usize = fn_dec.hint;
+    if (fn_hint >= ls.INLINE_SLOTS_CAP or fn_hint >= frame.cursor or frame.inline_tokens[fn_hint] != fn_dec.token) return false;
+
+    const fn_val = frame.inline_vals[fn_hint];
+    const saved_ceil = frame.pinned_ceil;
+    var max_ceil = @max(saved_ceil, fn_hint + 1);
+    var arg_vals: [8]m.qjs.JSValue = undefined;
+    for (raw_args, 0..) |raw_arg, idx| {
+        if (decodeLocalSlot(raw_arg)) |ad| {
+            const ah: usize = ad.hint;
+            if (ah < ls.INLINE_SLOTS_CAP and ah < frame.cursor and frame.inline_tokens[ah] == ad.token) {
+                arg_vals[idx] = frame.inline_vals[ah];
+                max_ceil = @max(max_ceil, ah + 1);
+                continue;
+            }
+            return false;
+        }
+        const hv = HyperValue{ .raw = raw_arg };
+        if (hv.isDouble()) {
+            arg_vals[idx] = qjsNumberFromHyperDouble(m, hv.asFloat());
+        } else if (hv.isInt32()) {
+            arg_vals[idx] = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32());
+        } else if (hv.isUndefined()) {
+            arg_vals[idx] = m.c_api.JS_UNDEFINED;
+        } else if (hv.isNull()) {
+            arg_vals[idx] = m.c_api.JS_NULL;
+        } else if (hv.isBool()) {
+            arg_vals[idx] = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool()));
+        } else {
+            return false;
+        }
+    }
+
+    frame.pinned_ceil = max_ceil;
+    frame.bumpMutationEpoch();
+    const argv_ptr: [*c]m.qjs.JSValue = if (raw_args.len == 0) null else &arg_vals;
+    const raw = m.qjs.JS_Call(frame.ctx, fn_val, m.c_api.JS_UNDEFINED, @intCast(raw_args.len), argv_ptr);
+    frame.pinned_ceil = saved_ceil;
+    if (m.c_api.jsIsException(raw)) {
+        @branchHint(.cold);
+        const exc = m.qjs.JS_GetException(frame.ctx);
+        if (ts.control_state) |ctrl| {
+            if (ls.runtime_control.shouldAbortFast(ctrl)) ts.terminated = true;
+        }
+        if ((frame.inst.op_flags.load(.acquire) & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) {
+            ts.terminated = true;
+            ts.aborted_err = error.InstanceNotFound;
+            ActiveEngine.freeValue(frame.ctx, exc);
+            return error.InstanceNotFound;
+        }
+        out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
+        return error.Exception;
+    }
+    if ((frame.inst.op_flags.load(.acquire) & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) {
+        @branchHint(.cold);
+        ts.terminated = true;
+        ts.aborted_err = error.InstanceNotFound;
+        if (raw.tag < 0) ActiveEngine.freeValue(frame.ctx, raw);
+        return error.InstanceNotFound;
+    }
+    out_value.* = captureOwnedBackendResult(frame, raw) orelse return error.OutOfMemory;
+    return true;
+}
+
 pub inline fn localCallFixedWithFrame(
     comptime argc: usize,
     frame: *LocalFrame,
@@ -237,6 +328,8 @@ pub inline fn localCallFixedWithFrame(
 ) ScopeError!void {
     out_value.* = 0;
     out_exception.* = 0;
+
+    if (try tryQjsFastCall(frame, op_flags, fn_local, this_local, &args_fixed, out_value, out_exception)) return;
 
     const fn_op = switch (resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
@@ -324,6 +417,11 @@ pub inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: 
     out_value.* = 0;
     out_exception.* = 0;
 
+    if (argc <= 8) {
+        const arg_slice: []const u64 = if (argc == 0 or args == null) &.{} else args.?[0..argc];
+        if (try tryQjsFastCall(frame, op_flags, fn_local, this_local, arg_slice, out_value, out_exception)) return;
+    }
+
     const fn_op = switch (resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
         .stale => return error.StaleValue,
@@ -335,7 +433,7 @@ pub inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: 
         return executeBridgeCallSlice(frame, op_flags, fn_op, this_local, arg_slice, out_value, out_exception);
     }
 
-    if (argc > 4) {
+    if (argc > 8) {
         return localCallManySlow(frame, op_flags, call_flags, fn_op, this_local, args, argc, out_value, out_exception);
     }
 
@@ -353,8 +451,8 @@ pub inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: 
     if (comptime backend.active_traits.uses_jsc_c_api) {
         const jsc_mod = @import("../backend/jsc.zig");
         if ((!sloppy_this and this_is_undef) or (!this_is_undef and !this_op.is_obj and (this_op.val == null or !jsc_mod.jsc.JSValueIsObject(@ptrCast(frame.ctx), this_op.val)))) {
-            var s_ops: [4]ResolvedOperand = undefined;
-            var s_args: [5]jsc_mod.jsc.JSValueRef = undefined;
+            var s_ops: [8]ResolvedOperand = undefined;
+            var s_args: [9]jsc_mod.jsc.JSValueRef = undefined;
             s_args[0] = this_op.val;
             var pin_count: usize = 0;
             defer {
@@ -374,8 +472,8 @@ pub inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: 
         }
     }
 
-    var arg_vals: [4]ActiveEngine.Value = undefined;
-    var arg_ops: [4]ResolvedOperand = undefined;
+    var arg_vals: [8]ActiveEngine.Value = undefined;
+    var arg_ops: [8]ResolvedOperand = undefined;
     var pin_count: usize = 0;
     defer {
         var idx = pin_count;

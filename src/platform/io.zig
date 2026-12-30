@@ -49,6 +49,11 @@ pub fn milliTimestamp() i64 {
         GetSystemTimeAsFileTime(&filetime);
         return filetimeToUnixMs((@as(u64, filetime.high) << 32) | filetime.low);
     }
+    if (comptime builtin.link_libc) {
+        var now: std.c.timespec = undefined;
+        if (clock_gettime(@backingInt(std.c.CLOCK.REALTIME), &now) != 0) @panic("realtime clock unavailable");
+        return timespecToUnixMs(now.sec, now.nsec);
+    }
     if (comptime is_linux) {
         var now: std.os.linux.timespec = undefined;
         if (std.os.linux.clock_gettime(.REALTIME, &now) != 0) @panic("realtime clock unavailable");
@@ -61,6 +66,15 @@ pub fn milliTimestamp() i64 {
 
 /// Monotonic milliseconds for deadlines and elapsed-time decisions. Unlike `milliTimestamp`, this value is unaffected by wall-clock/NTP changes.
 pub fn monotonicMilliseconds() i64 {
+    if (comptime !is_windows and builtin.link_libc) {
+        var now: std.c.timespec = undefined;
+        if (clock_gettime(@backingInt(std.c.CLOCK.MONOTONIC), &now) == 0) {
+            const sec: u64 = if (now.sec > 0) @intCast(now.sec) else 0;
+            const nsec: u64 = if (now.nsec > 0) @intCast(now.nsec) else 0;
+            const ms = sec *| 1_000 +| (nsec / 1_000_000);
+            return @intCast(@min(ms, @as(u64, std.math.maxInt(i64))));
+        }
+    }
     return @intCast(@min(wake_loop.monotonicMs(), @as(u64, std.math.maxInt(i64))));
 }
 

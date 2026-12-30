@@ -338,7 +338,16 @@ pub inline fn resolveLocalOperandImpl(frame: *LocalFrame, raw: u64, pin_slot: bo
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (hv.isInt32()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32()) } };
-            if (hv.isDouble()) return .{ .ok = .{ .val = .{ .u = .{ .float64 = hv.asFloat() }, .tag = m.qjs.JS_TAG_FLOAT64 } } };
+            if (hv.isDouble()) {
+                const d = hv.asFloat();
+                if (d >= -2147483648.0 and d <= 2147483647.0) {
+                    const i: i32 = @intFromFloat(d);
+                    if (@as(f64, @floatFromInt(i)) == d and @as(u64, @bitCast(d)) != 0x8000_0000_0000_0000) {
+                        return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_INT, i) } };
+                    }
+                }
+                return .{ .ok = .{ .val = .{ .u = .{ .float64 = d }, .tag = m.qjs.JS_TAG_FLOAT64 } } };
+            }
             if (hv.isUndefined()) return .{ .ok = .{ .val = m.c_api.JS_UNDEFINED } };
             if (hv.isNull()) return .{ .ok = .{ .val = m.c_api.JS_NULL } };
             if (hv.isBool()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool())) } };
