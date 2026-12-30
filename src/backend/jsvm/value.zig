@@ -69,7 +69,7 @@ pub fn isConstructor(ctx: Context, v: Value) bool {
 }
 
 pub fn sameValue(ctx: Context, a: Value, b: Value) bool {
-    return c_api.jsvm_strict_equal(ctx, a, b);
+    return c_api.jsvm_same_value(ctx, a, b);
 }
 
 pub fn strictEqual(ctx: Context, a: Value, b: Value) bool {
@@ -77,19 +77,22 @@ pub fn strictEqual(ctx: Context, a: Value, b: Value) bool {
 }
 
 pub fn toBool(ctx: Context, v: Value) ?bool {
-    if (v == null) return null;
+    // `undefinedValue()` is the null pointer; `Boolean(undefined) === false`.
+    if (v == null) return false;
     return c_api.jsvm_to_bool(ctx, v);
 }
 
 pub fn toInt32(ctx: Context, v: Value) ?i32 {
-    if (v == null) return null;
+    // `ToInt32(undefined) === 0`.
+    if (v == null) return 0;
     var out: i32 = 0;
     if (!c_api.jsvm_to_int32(ctx, v, &out)) return null;
     return out;
 }
 
 pub fn toFloat64(ctx: Context, v: Value) ?f64 {
-    if (v == null) return null;
+    // `Number(undefined) === NaN`.
+    if (v == null) return std.math.nan(f64);
     var out: f64 = 0;
     if (!c_api.jsvm_to_float64(ctx, v, &out)) return null;
     return out;

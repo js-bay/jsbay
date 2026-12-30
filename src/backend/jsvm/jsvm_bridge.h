@@ -111,6 +111,7 @@ bool jsvm_get_length(JsvmContext *ctx, JsvmValue obj, uint32_t *out_len);
 bool jsvm_set_length(JsvmContext *ctx, JsvmValue obj, uint32_t length);
 bool jsvm_define_data_property(JsvmContext *ctx, JsvmValue obj, const char *key, JsvmValue val, bool writable);
 bool jsvm_strict_equal(JsvmContext *ctx, JsvmValue a, JsvmValue b);
+bool jsvm_same_value(JsvmContext *ctx, JsvmValue a, JsvmValue b);
 JsvmValue jsvm_new_symbol(JsvmContext *ctx, const char *desc, size_t desc_len);
 JsvmValue jsvm_symbol_for(JsvmContext *ctx, const char *key, size_t key_len);
 
@@ -244,6 +245,7 @@ JsvmValue jsvm_new_proxy(JsvmContext *ctx, JsvmValue target, JsvmValue handler);
 void *jsvm_weak_ref_create(JsvmContext *ctx, JsvmValue target, void *watcher_data, JsvmFinalizeFn on_finalize);
 JsvmValue jsvm_weak_ref_get_live(JsvmContext *ctx, void *weak_ref);
 void jsvm_weak_ref_release(JsvmContext *ctx, void *weak_ref);
+JsvmValue jsvm_get_pristine_bind(JsvmContext *ctx);
 
 JsvmRootIdentity *jsvm_root_identity_create(JsvmContext *ctx, JsvmValue v);
 JsvmValue jsvm_root_protect(JsvmContext *ctx, JsvmRootIdentity *id);

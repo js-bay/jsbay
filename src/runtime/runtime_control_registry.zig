@@ -365,6 +365,7 @@ pub fn deinitForInstanceWithWaitObserver(
     observer_context: ?*anyopaque,
     observer: ?DeinitWaitObserver,
 ) bool {
+    if (@import("owner_admission.zig").hasFastEvalOnCurrentThread(instance_id)) return false;
     registry_mutex.lock();
     while (registry.get(instance_id)) |pending| {
         if (pending.handler_status != .installing and pending.handler_status != .removing and pending.handler_status != .failed and pending.registration_waiters == 0) break;

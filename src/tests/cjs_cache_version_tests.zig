@@ -30,6 +30,7 @@ test "cjs: sub-4KiB module hits on the second evaluate" {
     defer engine.destroy(id);
     try testing.expect(cjs.install(id, &loader));
     defer cjs.uninstall(id);
+    try testing.expect(cjs.setCacheDir(id, cdir));
 
     const src = "module.exports = { n: 1 };";
     try evalPublicCjsCache(id, src, "small-entry.js", cdir, "__small1__");
@@ -100,9 +101,8 @@ fn evalPublicCjsCache(id: i32, src: []const u8, filename: []const u8, cache_dir:
     try driver.appendSlice(testing.allocator, slot);
     try driver.appendSlice(testing.allocator, " = __jsbay_cjsCache(src, noopRequire, \"");
     try appendJsStringLiteral(&driver, filename);
-    try driver.appendSlice(testing.allocator, "\", \"");
-    try appendJsStringLiteral(&driver, cache_dir);
     try driver.appendSlice(testing.allocator, "\");\n");
+    _ = cache_dir;
 
     const owned = try driver.toOwnedSlice(testing.allocator);
     defer testing.allocator.free(owned);

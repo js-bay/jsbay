@@ -204,17 +204,19 @@ fn weakBackendAttach(ctx: ActiveEngine.Context, cell: *WeakCell, v: Local) bool 
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakAttach(ctx, cell, v),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakAttach(ctx, cell, v),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakAttach(ctx, cell, v),
-        .escargot, .hermes, .v8 => false,
+        .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakAttach(ctx, cell, v),
+        .escargot, .hermes => false,
     };
 }
 
-/// Return a non-retained Value for the target if it is still live, or null if it has been collected / the engine is gone.
+/// Return a Value for the target if it is still live, or null if it has been collected / the engine is gone. QuickJS/JSC return a non-retained view; V8/JSVM return an independently retained Value the caller owns.
 fn weakBackendGetLive(ctx: ActiveEngine.Context, cell: *WeakCell) ?Local {
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakGetLive(ctx, cell),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakGetLive(ctx, cell),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakGetLive(ctx, cell),
-        .escargot, .hermes, .v8 => null,
+        .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakGetLive(ctx, cell),
+        .escargot, .hermes => null,
     };
 }
 
@@ -223,7 +225,8 @@ fn weakBackendRelease(ctx: ActiveEngine.Context, cell: *WeakCell) void {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakRelease(ctx, cell),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakRelease(ctx, cell),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakRelease(ctx, cell),
-        .escargot, .hermes, .v8 => {},
+        .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakRelease(ctx, cell),
+        .escargot, .hermes => {},
     }
 }
 

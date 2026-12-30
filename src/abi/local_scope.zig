@@ -260,6 +260,10 @@ pub inline fn localRetainWithFrame(frame: *LocalFrame, local_val: u64, out_value
         const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return error.StaleValue;
         const str_val = switch (api_backend.newString(frame.ctx, slice)) {
             .ok => |v| v,
+            .exception => |e| {
+                ActiveEngine.freeValue(frame.ctx, e);
+                return error.OutOfMemory;
+            },
             else => return error.OutOfMemory,
         };
         out_value.* = api_value.putOwnedOnShard(shard, str_val) orelse {
@@ -565,7 +569,7 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
     defer freeOperand(frame.ctx, op);
 
     if (frame.pending_utf8_bytes) |cached| {
-        if (frame.pending_utf8_local == local_val) {
+        if (frame.pending_utf8_local == local_val and frame.pending_utf8_epoch == frame.mutation_epoch) {
             if (dst) |out_ptr| {
                 if (capacity >= cached.len) {
                     if (cached.len > 0) @memcpy(out_ptr[0..cached.len], cached);
@@ -636,6 +640,7 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
                     };
                     frame.clearPendingUtf8();
                     frame.pending_utf8_local = local_val;
+                    frame.pending_utf8_epoch = frame.mutation_epoch;
                     frame.pending_utf8_bytes = stored;
                     frame.has_cleanup = true;
                 }
@@ -690,6 +695,7 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
             };
             frame.clearPendingUtf8();
             frame.pending_utf8_local = local_val;
+            frame.pending_utf8_epoch = frame.mutation_epoch;
             frame.pending_utf8_bytes = stored;
             frame.has_cleanup = true;
         }
@@ -768,6 +774,7 @@ fn escargotToUtf8Into(
                 const cached = frame.allocator.dupe(u8, bytes) catch return error.OutOfMemory;
                 frame.clearPendingUtf8();
                 frame.pending_utf8_local = local_val;
+                frame.pending_utf8_epoch = frame.mutation_epoch;
                 frame.pending_utf8_bytes = cached;
                 frame.has_cleanup = true;
             }
@@ -841,6 +848,7 @@ fn bridgeToUtf8Into(
         };
         frame.clearPendingUtf8();
         frame.pending_utf8_local = local_val;
+        frame.pending_utf8_epoch = frame.mutation_epoch;
         frame.pending_utf8_bytes = stored;
         frame.has_cleanup = true;
         return error.InvalidArgument;
@@ -1448,8 +1456,8 @@ pub fn runBridgeLocalCallbackBound(
     };
     tl_ptr.top_frame = &frame;
     defer {
-        tl_ptr.top_frame = frame.prev;
         frame.deinitAll();
+        tl_ptr.top_frame = frame.prev;
     }
     const this_local = boxBridgeBorrowedVal(&frame, this_val) orelse return .{ .status = 2 };
     var out_local: u64 = 0;
@@ -1527,8 +1535,8 @@ pub fn runLocalCallbackBound(
     };
     tl_ptr.top_frame = &frame;
     defer {
-        tl_ptr.top_frame = frame.prev;
         frame.deinitAll();
+        tl_ptr.top_frame = frame.prev;
     }
     return runLocalCallbackInFrame(&frame, frame.scope_id, allocator, callback, user_data, this_val, args);
 }

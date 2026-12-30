@@ -260,10 +260,26 @@ pub fn freeJsErrorInfo(allocator: std.mem.Allocator, info: JsErrorInfo) void {
 
 /// Thread-local JSC callback exception out-parameter, set by `bindCallbackException` for the duration of a native callback. QuickJS does not consult this: `JS_Throw` already fills the context slot.
 threadlocal var callback_exception_slot: ?*anyopaque = null;
+threadlocal var callback_exception_stack: [64]?*anyopaque = @splat(null);
+threadlocal var callback_exception_depth: usize = 0;
 
-/// Bind the JSC native-callback exception out-parameter for this thread. `throwError` writes the new Error into `slot` (a `[*c]JSValueRef`). Pass `null` when the callback returns. QuickJS ignores the slot; the callback still has to return `JS_EXCEPTION` after a successful `throwError`. Outside a bound callback, JSC `throwError` returns false because JavaScriptCore has no runtime-wide exception slot.
+/// Bind the JSC native-callback exception out-parameter for this thread, saving any active outer slot on a thread-local stack so nested native callbacks restore their caller's slot when they pass `null` on return. `throwError` writes the new Error into `slot` (a `[*c]JSValueRef`). QuickJS ignores the slot; the callback still has to return `JS_EXCEPTION` after a successful `throwError`. Outside a bound callback, JSC `throwError` returns false because JavaScriptCore has no runtime-wide exception slot.
 pub fn bindCallbackException(slot: ?*anyopaque) void {
-    callback_exception_slot = slot;
+    if (slot != null) {
+        if (callback_exception_depth < callback_exception_stack.len) {
+            callback_exception_stack[callback_exception_depth] = callback_exception_slot;
+        }
+        callback_exception_depth += 1;
+        callback_exception_slot = slot;
+    } else if (callback_exception_depth > 0) {
+        callback_exception_depth -= 1;
+        callback_exception_slot = if (callback_exception_depth < callback_exception_stack.len)
+            callback_exception_stack[callback_exception_depth]
+        else
+            null;
+    } else {
+        callback_exception_slot = null;
+    }
 }
 
 /// Throw a typed Error as the current pending exception. Returns `true` on success, `false` if the instance is dead or the backend could not materialise the Error.

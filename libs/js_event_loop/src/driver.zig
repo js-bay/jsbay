@@ -310,7 +310,7 @@ pub const Driver = struct {
     }
 
     /// After wake_loop already coalesced/woke (or skipped an in-run owner wake), only nudge an attached host. Avoids a second `Waiter.signal` that would undo pending coalesce.
-    fn nudgeHost(self: *Driver) void {
+    pub fn nudgeHost(self: *Driver) void {
         self.scheduleAttached(0);
     }
 
@@ -554,9 +554,13 @@ pub const Timer = struct {
     pub fn reserve(self: *Timer) !void {
         try self.raw.reserve();
     }
-    pub fn startAt(self: *Timer, deadline_ms: u64) !void {
+    /// Arm the underlying timer without invoking `Host.schedule`. Callers holding an external lock must call `Driver.nudgeHost()` after releasing that lock.
+    pub fn startAtNoNudge(self: *Timer, deadline_ms: u64) !void {
         try self.raw.startAt(deadline_ms);
         self.last_deadline_ms = deadline_ms;
+    }
+    pub fn startAt(self: *Timer, deadline_ms: u64) !void {
+        try self.startAtNoNudge(deadline_ms);
         if (self.driver) |driver| driver.nudgeHost();
     }
     pub fn startAfter(self: *Timer, delay_ms: u64) !void {

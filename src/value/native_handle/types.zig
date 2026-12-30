@@ -37,6 +37,9 @@ pub const HandleData = struct {
     /// Called when the JS object is garbage-collected.
     finalize_fn: ?*const fn (ptr: ?*anyopaque) void = null,
 
+    /// Optional runtime-aware finalizer receiving the JSRuntime so native state can release JSValues with JS_FreeValueRT safely during runtime teardown. Takes precedence over finalize_fn when set.
+    finalize_rt_fn: ?*const fn (rt: ?*c.JSRuntime, ptr: ?*anyopaque) void = null,
+
     /// Called during GC mark phase. If native code stores JSValues inside the opaque data, this callback MUST call JS_MarkValue() on each of them so the GC knows they are still reachable.
     gc_mark_fn: ?*const fn (
         rt: ?*c.JSRuntime,

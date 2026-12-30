@@ -393,6 +393,7 @@ struct JsbayV8Context {
     v8::Global<v8::Object> pristine_v8_console;
     v8::Global<v8::Function> pristine_ta_includes;
     v8::Global<v8::Function> pristine_dv_byte_length;
+    v8::Global<v8::Function> pristine_function_bind;
     v8::Global<v8::ObjectTemplate> tmpl_internal1;
     v8::Global<v8::ObjectTemplate> tmpl_host_obj;
     void *opaque = nullptr;
@@ -403,6 +404,7 @@ struct JsbayV8Context {
     V8ValBox *boxes_head = nullptr;
     V8KeyBox *keys_head = nullptr;
     WeakNode *weak_head = nullptr;
+    WeakNode *weak_ref_head = nullptr;
     V8RootIdentity *root_id_head = nullptr;
     ExternalBox *ext_head = nullptr;
     NativeFnBox *fn_head = nullptr;
@@ -2332,6 +2334,16 @@ extern "C" JsbayV8Context *v8_context_new(JsbayV8Runtime *rt) {
             c->pristine_object_keys.Reset(rt->isolate, keys_fn.As<v8::Function>());
         }
     }
+    v8::Local<v8::Value> fn_ctor_val;
+    if (global->Get(ctx, newV8String(rt->isolate, "Function", 8)).ToLocal(&fn_ctor_val) && fn_ctor_val->IsObject()) {
+        v8::Local<v8::Value> proto_val;
+        if (fn_ctor_val.As<v8::Object>()->Get(ctx, newV8String(rt->isolate, "prototype", 9)).ToLocal(&proto_val) && proto_val->IsObject()) {
+            v8::Local<v8::Value> bind_fn;
+            if (proto_val.As<v8::Object>()->Get(ctx, newV8String(rt->isolate, "bind", 4)).ToLocal(&bind_fn) && bind_fn->IsFunction()) {
+                c->pristine_function_bind.Reset(rt->isolate, bind_fn.As<v8::Function>());
+            }
+        }
+    }
     v8::Local<v8::Value> console_val;
     if (global->Get(ctx, newV8String(rt->isolate, "console", 7)).ToLocal(&console_val) && console_val->IsObject()) {
         c->pristine_v8_console.Reset(rt->isolate, console_val.As<v8::Object>());
@@ -2373,6 +2385,13 @@ extern "C" void v8_context_free(JsbayV8Context *c) {
             unlinkNode(c->weak_head, n);
             n->ctx = nullptr;
             releaseWeakNode(n);
+            delete n;
+        }
+        while (WeakNode *n = c->weak_ref_head) {
+            unlinkNode(c->weak_ref_head, n);
+            n->ctx = nullptr;
+            n->fired = true;
+            n->weak.Reset();
             delete n;
         }
         while (ExternalBox *e = c->ext_head) {
@@ -3063,6 +3082,13 @@ extern "C" bool v8_strict_equal(JsbayV8Context *c, V8Value a, V8Value b) {
     if (!c || !c->rt) return a == b;
     ScopeGuard guard(c);
     return toLocal(c, a)->StrictEquals(toLocal(c, b));
+}
+extern "C" bool v8_same_value(JsbayV8Context *c, V8Value a, V8Value b) {
+    if (isUndefinedLike(a) && isUndefinedLike(b)) return true;
+    if (isPrimitiveSentinel(a) || isPrimitiveSentinel(b)) return a == b;
+    if (!c || !c->rt) return a == b;
+    ScopeGuard guard(c);
+    return toLocal(c, a)->SameValue(toLocal(c, b));
 }
 extern "C" V8Value v8_new_symbol(JsbayV8Context *c, const char *desc, size_t desc_len) {
     if (!c || !c->rt) return nullptr;
@@ -3909,6 +3935,9 @@ extern "C" V8LocalValueC v8_set_index_local(JsbayV8Context *c, V8LocalValueC obj
     if (!target->Set(ctx, index, bridgeValToV8Local(isolate, c, val)).To(&ok)) {
         return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
     }
+    if (!ok) {
+        return v8LocalToBridgeResult(c, v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34)), 1);
+    }
     out.status = 0;
     out.kind = 1;
     return out;
@@ -3932,9 +3961,15 @@ extern "C" V8LocalValueC v8_call_local(JsbayV8Context *c, V8Value fn, V8LocalVal
         argv_ptr[i] = args ? bridgeValToV8Local(isolate, c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
     v8::Local<v8::Value> recv = bridgeValToV8Local(isolate, c, this_val);
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!fn_lv.As<v8::Function>()->Call(ctx, recv, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+        }
         return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
     }
     return v8LocalToBridgeResult(c, res, 0);
@@ -3957,9 +3992,15 @@ extern "C" V8LocalValueC v8_construct_local(JsbayV8Context *c, V8Value ctor, con
     for (size_t i = 0; i < argc; ++i) {
         argv_ptr[i] = args ? bridgeValToV8Local(isolate, c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!lv.As<v8::Object>()->CallAsConstructor(ctx, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+        }
         return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
     }
     return v8LocalToBridgeResult(c, res, 0);
@@ -3980,6 +4021,10 @@ extern "C" V8OpResult v8_set_index_result(JsbayV8Context *c, V8Value obj, uint32
     bool ok = false;
     if (!target->Set(ctx, index, toLocal(c, val)).To(&ok)) {
         if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+        return out;
+    }
+    if (!ok) {
+        out.exception = retainLocal(c, v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34)));
         return out;
     }
     out.value = kUndefinedSentinel;
@@ -4314,7 +4359,11 @@ extern "C" V8OpResult v8_set_property_result(JsbayV8Context *c, V8Value obj, con
         if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
         return out;
     }
-    out.value = v8_new_bool(c, ok);
+    if (!ok) {
+        out.exception = retainLocal(c, v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34)));
+        return out;
+    }
+    out.value = kUndefinedSentinel;
     return out;
 }
 extern "C" V8OpResult v8_call_result(JsbayV8Context *c, V8Value fn, V8Value this_val, const V8Value *args, size_t argc) {
@@ -4335,10 +4384,18 @@ extern "C" V8OpResult v8_call_result(JsbayV8Context *c, V8Value fn, V8Value this
         argv_ptr[i] = (args && args[i]) ? toLocal(c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
     v8::Local<v8::Value> recv = this_val ? toLocal(c, this_val) : v8::Undefined(isolate).As<v8::Value>();
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        return out;
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!fn_lv.As<v8::Function>()->Call(ctx, recv, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        } else if (tc.HasCaught()) {
+            out.exception = retainLocal(c, tc.Exception());
+        }
         return out;
     }
     out.value = retainLocal(c, res);
@@ -4361,10 +4418,18 @@ extern "C" V8OpResult v8_construct(JsbayV8Context *c, V8Value ctor, const V8Valu
     for (size_t i = 0; i < argc; ++i) {
         argv_ptr[i] = (args && args[i]) ? toLocal(c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        return out;
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!lv.As<v8::Object>()->CallAsConstructor(ctx, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        } else if (tc.HasCaught()) {
+            out.exception = retainLocal(c, tc.Exception());
+        }
         return out;
     }
     out.value = retainLocal(c, res);
@@ -4656,6 +4721,73 @@ extern "C" bool v8_weak_attach_finalizer(JsbayV8Context *c, V8Value target, void
     node->weak.Reset(c->rt->isolate, lv);
     node->weak.SetWeak(node, weakNodeCallback, v8::WeakCallbackType::kParameter);
     return true;
+}
+
+void weakRefPass2(const v8::WeakCallbackInfo<WeakNode> &data) {
+    WeakNode *node = data.GetParameter();
+    node->fired = true;
+}
+
+void weakRefCallback(const v8::WeakCallbackInfo<WeakNode> &data) {
+    WeakNode *node = data.GetParameter();
+    node->weak.Reset();
+    data.SetSecondPassCallback(weakRefPass2);
+}
+
+extern "C" void *v8_weak_ref_create(JsbayV8Context *c, V8Value target) {
+    if (!c || !c->rt || !target || target == kNullSentinel) return nullptr;
+    ScopeGuard guard(c);
+    v8::Local<v8::Value> lv = toLocal(c, target);
+    if (!lv->IsObject()) return nullptr;
+    auto *node = new (std::nothrow) WeakNode{};
+    if (!node) return nullptr;
+    node->ctx = c;
+    node->user_data = nullptr;
+    node->fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(c->box_mu);
+        linkNode(c->weak_ref_head, node);
+    }
+    node->weak.Reset(c->rt->isolate, lv);
+    node->weak.SetWeak(node, weakRefCallback, v8::WeakCallbackType::kParameter);
+    return node;
+}
+
+extern "C" V8Value v8_weak_ref_get_live(JsbayV8Context *c, void *weak_ref) {
+    auto *node = static_cast<WeakNode *>(weak_ref);
+    if (!c || !c->rt || !node || node->fired || node->weak.IsEmpty()) return nullptr;
+    ScopeGuard guard(c);
+    v8::Local<v8::Value> lv = node->weak.Get(c->rt->isolate);
+    if (lv.IsEmpty()) {
+        node->fired = true;
+        return nullptr;
+    }
+    return retainLocal(c, lv);
+}
+
+extern "C" void v8_weak_ref_release(JsbayV8Context *c, void *weak_ref) {
+    auto *node = static_cast<WeakNode *>(weak_ref);
+    if (!node) return;
+    if (c && node->ctx == c) {
+        std::lock_guard<std::mutex> lock(c->box_mu);
+        if (node->ctx == c) {
+            unlinkNode(c->weak_ref_head, node);
+            node->ctx = nullptr;
+        }
+    } else if (node->ctx) {
+        std::lock_guard<std::mutex> lock(node->ctx->box_mu);
+        unlinkNode(node->ctx->weak_ref_head, node);
+        node->ctx = nullptr;
+    }
+    node->fired = true;
+    node->weak.Reset();
+    delete node;
+}
+
+extern "C" V8Value v8_get_pristine_bind(JsbayV8Context *c) {
+    if (!c || !c->rt || c->pristine_function_bind.IsEmpty()) return nullptr;
+    ScopeGuard guard(c);
+    return retainLocal(c, c->pristine_function_bind.Get(c->rt->isolate));
 }
 
 extern "C" V8RootIdentity *v8_root_identity_create(JsbayV8Context *c, V8Value v) {

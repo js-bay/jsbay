@@ -6,6 +6,7 @@ const instance_map = @import("../runtime/instance_map.zig");
 const native_args = @import("native_args.zig");
 const native_result = @import("native_result.zig");
 const dispatch = @import("dispatch.zig");
+const errors = @import("errors.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -242,11 +243,12 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
     return struct {
         fn callback(ctx: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
             const id = ActiveEngine.instanceIdFromCtx(ctx);
+            const empty_argv: [0]qjs.JSValue = .{};
             const args = NativeArgs{
                 .instance_id = id,
                 ._count = if (argc > 0) @intCast(argc) else 0,
                 ._ctx = ctx,
-                ._argv_raw = @ptrCast(argv),
+                ._argv_raw = if (argv != null) @ptrCast(argv) else @ptrCast(&empty_argv),
                 ._this = this_val,
             };
 
@@ -286,9 +288,9 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
                     return p;
                 },
                 .err => |s| {
-                    const z = std.heap.c_allocator.dupeSentinel(u8, s, 0) catch return qjs_mod.JS_EXCEPTION;
+                    defer std.heap.c_allocator.free(@constCast(s));
+                    const z = std.heap.c_allocator.dupeSentinel(u8, s, 0) catch return qjs.JS_ThrowOutOfMemory(ctx);
                     defer std.heap.c_allocator.free(z);
-                    std.heap.c_allocator.free(@constCast(s));
                     return qjs.JS_ThrowInternalError(ctx, "%s", z.ptr);
                 },
                 .value => |v| return v,
@@ -338,25 +340,46 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
             }
         }
 
+        fn drainPendingException(ctx: ?*qjs.JSContext) void {
+            if (!hasPendingException(ctx)) return;
+            const pending = qjs.JS_GetException(ctx);
+            if (!ActiveEngine.jsIsNull(pending)) qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
+        }
+
         pub fn register(ctx: ActiveEngine.Context, parent_name: ?[*:0]const u8, fn_name: [*:0]const u8) void {
             const global = ActiveEngine.getGlobalObject(ctx);
             defer ActiveEngine.freeValue(ctx, global);
             const func = qjs_mod.jsbay_qjs_JS_NewCFunction(ctx, &callback, fn_name, 1);
+            if (ActiveEngine.jsIsException(func)) {
+                drainPendingException(ctx);
+                return;
+            }
 
             if (parent_name) |pn| {
                 const parent = qjs.JS_GetPropertyStr(ctx, global, pn);
+                if (ActiveEngine.jsIsException(parent)) {
+                    drainPendingException(ctx);
+                    qjs_mod.jsbay_qjs_JS_FreeValue(ctx, parent);
+                    qjs_mod.jsbay_qjs_JS_FreeValue(ctx, func);
+                    return;
+                }
                 if (!ActiveEngine.jsIsUndefined(parent) and !ActiveEngine.jsIsNull(parent)) {
-                    _ = qjs.JS_SetPropertyStr(ctx, parent, fn_name, func);
+                    if (qjs.JS_SetPropertyStr(ctx, parent, fn_name, func) < 0) drainPendingException(ctx);
                     qjs_mod.jsbay_qjs_JS_FreeValue(ctx, parent);
                 } else {
                     // Parent doesn't exist, create it
                     qjs_mod.jsbay_qjs_JS_FreeValue(ctx, parent);
                     const obj = qjs.JS_NewObject(ctx);
-                    _ = qjs.JS_SetPropertyStr(ctx, obj, fn_name, func);
-                    _ = qjs.JS_SetPropertyStr(ctx, global, pn, obj);
+                    if (ActiveEngine.jsIsException(obj)) {
+                        drainPendingException(ctx);
+                        qjs_mod.jsbay_qjs_JS_FreeValue(ctx, func);
+                        return;
+                    }
+                    if (qjs.JS_SetPropertyStr(ctx, obj, fn_name, func) < 0) drainPendingException(ctx);
+                    if (qjs.JS_SetPropertyStr(ctx, global, pn, obj) < 0) drainPendingException(ctx);
                 }
             } else {
-                _ = qjs.JS_SetPropertyStr(ctx, global, fn_name, func);
+                if (qjs.JS_SetPropertyStr(ctx, global, fn_name, func) < 0) drainPendingException(ctx);
             }
         }
 
@@ -369,9 +392,17 @@ fn QuickJsWrapper(comptime handler: NativeHandler) type {
 
 fn JscWrapper(comptime handler: NativeHandler) type {
     const jsc_mod = backend.EngineModule(.jsc);
+    const jsc_common = @import("../backend/jsc/common.zig");
     const jsc = jsc_mod.jsc;
 
     return struct {
+        fn unprotectForReturn(ctx: jsc.JSContextRef, val: jsc.JSValueRef) jsc.JSValueRef {
+            if (val == null) return null;
+            if (jsc_common.isSentinel(val)) return jsc.JSValueMakeNull(ctx);
+            jsc.JSValueUnprotect(ctx, val);
+            return val;
+        }
+
         fn callback(
             ctx: jsc.JSContextRef,
             _function: jsc.JSObjectRef,
@@ -381,12 +412,16 @@ fn JscWrapper(comptime handler: NativeHandler) type {
             exception: [*c]jsc.JSValueRef,
         ) callconv(.c) jsc.JSValueRef {
             _ = _function;
+            errors.bindCallbackException(@ptrCast(exception));
+            defer errors.bindCallbackException(null);
+
             const id = ActiveEngine.instanceIdFromCtx(@constCast(ctx));
+            const empty_args: [0]jsc.JSValueRef = .{};
             const args = NativeArgs{
                 .instance_id = id,
                 ._count = argument_count,
                 ._ctx = @constCast(ctx),
-                ._argv_raw = @ptrCast(arguments),
+                ._argv_raw = if (arguments != null) @ptrCast(arguments) else @ptrCast(&empty_args),
                 // JSObjectRef coerces to JSValueRef (adds const). Null stays null, which the value layer treats as undefined.
                 ._this = _this_object,
             };
@@ -417,35 +452,35 @@ fn JscWrapper(comptime handler: NativeHandler) type {
                     std.heap.c_allocator.free(@constCast(s));
                     return val;
                 },
-                .value => |v| return v,
-                .promise => |v| return v,
+                .value => |v| return unprotectForReturn(ctx, v),
+                .promise => |v| return unprotectForReturn(ctx, v),
                 .array_buffer => |p| {
                     const val = B.newArrayBufferCopyVal(@constCast(ctx), p.bytes);
                     if (p.free_after_copy) std.heap.c_allocator.free(@constCast(p.bytes));
-                    return val;
+                    return unprotectForReturn(ctx, val);
                 },
                 .typed_array => |p| {
                     const val = dispatch.newTypedArrayFromBytes(@constCast(ctx), p.kind, p.bytes);
                     if (p.free_after_copy) std.heap.c_allocator.free(@constCast(p.bytes));
-                    return val;
+                    return unprotectForReturn(ctx, val);
                 },
-                .date_ms => |ms| return dispatch.newDateVal(@constCast(ctx), ms),
-                .big_int_i64 => |v| return dispatch.newBigIntI64Val(@constCast(ctx), v),
-                .big_int_u64 => |v| return dispatch.newBigIntU64Val(@constCast(ctx), v),
+                .date_ms => |ms| return unprotectForReturn(ctx, dispatch.newDateVal(@constCast(ctx), ms)),
+                .big_int_i64 => |v| return unprotectForReturn(ctx, dispatch.newBigIntI64Val(@constCast(ctx), v)),
+                .big_int_u64 => |v| return unprotectForReturn(ctx, dispatch.newBigIntU64Val(@constCast(ctx), v)),
                 .map_json => |s| {
                     defer std.heap.c_allocator.free(@constCast(s));
                     const v = dispatch.newMapFromJsonVal(@constCast(ctx), s);
-                    return if (v != null) v else jsc.JSValueMakeNull(ctx);
+                    return if (v != null) unprotectForReturn(ctx, v) else jsc.JSValueMakeNull(ctx);
                 },
                 .set_json => |s| {
                     defer std.heap.c_allocator.free(@constCast(s));
                     const v = dispatch.newSetFromJsonVal(@constCast(ctx), s);
-                    return if (v != null) v else jsc.JSValueMakeNull(ctx);
+                    return if (v != null) unprotectForReturn(ctx, v) else jsc.JSValueMakeNull(ctx);
                 },
                 .data_view => |p| {
                     const val = dispatch.newDataView(@constCast(ctx), p.buffer, p.byte_offset, p.byte_length);
                     if (p.buffer.free_after_copy) std.heap.c_allocator.free(@constCast(p.buffer.bytes));
-                    return val;
+                    return unprotectForReturn(ctx, val);
                 },
             }
         }

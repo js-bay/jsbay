@@ -55,6 +55,8 @@ const CjsState = struct {
     compiled: compile_cache.Memory,
     pending_exception: ?OwnedValue = null,
     require_factory: ?ActiveEngine.Value = null,
+    /// Host-configured bytecode cache directory for `__jsbay_cjsCache`. Guest JS cannot choose or override filesystem paths.
+    cache_dir: ?[]u8 = null,
 };
 
 var cjs_states: std.AutoHashMap(i32, *CjsState) = std.AutoHashMap(i32, *CjsState).init(std.heap.c_allocator);
@@ -168,6 +170,22 @@ pub fn evalAsCjs(instance_id: i32, source: []const u8, filename: []const u8) typ
 }
 
 /// Empty the per-instance require cache. Does NOT uninstall the global `require` function — subsequent `require` calls will re-load modules and repopulate the cache.
+/// Configure the host-owned bytecode cache directory used by `__jsbay_cjsCache`. Passing an empty slice disables disk persistence (in-memory only).
+pub fn setCacheDir(instance_id: i32, dir: []const u8) bool {
+    cjs_mutex.lock();
+    defer cjs_mutex.unlock();
+    const state = cjs_states.get(instance_id) orelse return false;
+    if (dir.len == 0) {
+        if (state.cache_dir) |old| state.allocator.free(old);
+        state.cache_dir = null;
+        return true;
+    }
+    const copy = state.allocator.dupe(u8, dir) catch return false;
+    if (state.cache_dir) |old| state.allocator.free(old);
+    state.cache_dir = copy;
+    return true;
+}
+
 pub fn clearCache(instance_id: i32) void {
     const state = getState(instance_id) orelse return;
     clearCacheState(state);
@@ -184,6 +202,7 @@ pub fn uninstall(instance_id: i32) void {
     clearCacheState(state);
     if (state.pending_exception) |*exception| exception.deinit();
     if (state.require_factory) |factory| ActiveEngine.freeValue(state.ctx, factory);
+    if (state.cache_dir) |dir| alloc.free(dir);
     state.compiled.deinit();
     state.registry.deinitStorage();
     alloc.destroy(state);
@@ -314,6 +333,10 @@ pub fn runCommonJS(instance_id: i32, bytes: []const u8, filename: []const u8) Cj
                 return .{ .err = tofn.err, .err_is_heap = tofn.err_is_heap, .decode_failed = tofn.decode_failed };
             }
             const fn_val = tofn.fn_value orelse return .{ .err = "no function value", .err_is_heap = false };
+            if (!ActiveEngine.isFunction(state.ctx, fn_val)) {
+                ActiveEngine.freeValue(state.ctx, fn_val);
+                return .{ .err = "stale or corrupt bytecode", .err_is_heap = false, .decode_failed = true };
+            }
             const call = runModuleFn(state, fn_val, filename, dirname) catch |e| {
                 discardCapturedException(state.ctx);
                 const msg = switch (e) {
@@ -414,7 +437,7 @@ pub fn evalCachedCjs(
     if (!cache.isSafeVersion(version) or cache_dir.len == 0) return plainCjs(instance_id, source, filename);
 
     const gpa = std.heap.c_allocator;
-    const srckey = cache.sha256Hex(source);
+    const srckey = cache.sha256TaggedHex("cjs", source);
     if (srckey.len == 0) return plainCjs(instance_id, source, filename);
     defer gpa.free(srckey);
     const namekey = cache.sha256Hex(filename);
@@ -508,7 +531,7 @@ fn registerGlobalRequire(ctx: ActiveEngine.Context) bool {
 }
 
 /// Each wrapper receives a JS-owned closure, so saved require functions keep their canonical filename even across nested evaluation and cache eviction. The injected-require path deliberately bypasses this factory.
-fn getModuleRequire(ctx: ActiveEngine.Context, filename: []const u8) error{ Compile, CallFailed }!ActiveEngine.Value {
+fn getModuleRequire(ctx: ActiveEngine.Context, filename: []const u8) error{ OutOfMemory, Compile, CallFailed }!ActiveEngine.Value {
     const state = stateFromCtx(ctx) orelse return error.CallFailed;
     // Compile the constant factory once per installation, not on every bytecode cache replay. Its lifetime is independent of the module instance cache.
     const factory = state.require_factory orelse factory: {
@@ -516,9 +539,9 @@ fn getModuleRequire(ctx: ActiveEngine.Context, filename: []const u8) error{ Comp
         state.require_factory = value;
         break :factory value;
     };
-    var native = OwnedValue.init(ctx, newNativeRequire(ctx));
+    var native = OwnedValue.init(ctx, try wrapper_execution.checkAllocatedValue(ctx, newNativeRequire(ctx)));
     defer native.deinit();
-    var referrer = OwnedValue.init(ctx, ActiveEngine.newStringVal(ctx, if (filename.len == 0) "<cjs>" else filename));
+    var referrer = OwnedValue.init(ctx, try wrapper_execution.checkAllocatedValue(ctx, ActiveEngine.newStringVal(ctx, if (filename.len == 0) "<cjs>" else filename)));
     defer referrer.deinit();
     const args = [_]ActiveEngine.Value{ native.borrow(), referrer.borrow() };
     return ActiveEngine.callFunction(ctx, factory, ActiveEngine.undefinedValue(), &args) orelse error.CallFailed;
@@ -567,11 +590,16 @@ fn qjsModuleRequireCb(
     const state = stateFromCtx(ctx) orelse {
         return qjs_mod.qjs.JS_ThrowReferenceError(ctx, "require: not installed");
     };
-    const spec_cstr = qjs_mod.jsbay_qjs_JS_ToCString(ctx, argv[0]) orelse {
-        return qjs_mod.qjs.JS_ThrowTypeError(ctx, "require: specifier must be a string");
+    var spec_len: usize = 0;
+    const spec_cstr = qjs_mod.qjs.JS_ToCStringLen(ctx, &spec_len, argv[0]) orelse {
+        if (!qjsHasException(ctx)) return qjs_mod.qjs.JS_ThrowTypeError(ctx, "require: specifier must be a string");
+        return qjs_mod.JS_EXCEPTION;
     };
     defer qjs_mod.jsbay_qjs_JS_FreeCString(ctx, spec_cstr);
-    const spec = std.mem.span(spec_cstr);
+    const spec = spec_cstr[0..spec_len];
+    if (std.mem.indexOfScalar(u8, spec, 0) != null) {
+        return qjs_mod.qjs.JS_ThrowTypeError(ctx, "require: specifier must not contain NUL bytes");
+    }
 
     // The per-module JS closure supplies the canonical referrer as the second argument. Root calls without it use the <cjs> resolution context.
     const referrer_cstr = if (argc >= 2 and qjs_mod.jsbay_qjs_JS_IsString(argv[1]) != 0)
@@ -584,6 +612,12 @@ fn qjsModuleRequireCb(
     };
     // doRequire returned a duped value; hand it off to QJS as the function result — the caller (JS `require(x)` site) now owns the reference.
     return loaded;
+}
+
+fn qjsHasException(ctx: ?*@import("../../backend.zig").ActiveEngineModule.qjs.JSContext) bool {
+    const qjs = @import("../../backend.zig").ActiveEngineModule.qjs;
+    const pending = qjs.JS_HasException(ctx);
+    return if (@TypeOf(pending) == bool) pending else pending != 0;
 }
 
 fn qjsThrowRequireError(
@@ -599,9 +633,16 @@ fn qjsThrowRequireError(
                 return qjs_mod.qjs.JS_ThrowReferenceError(ctx, "Cannot find module");
             return qjs_mod.qjs.JS_ThrowInternalError(ctx, "%s", msg.ptr);
         },
-        error.CompileFailed => return qjs_mod.qjs.JS_ThrowSyntaxError(ctx, "require: failed to compile module '%s'", @as([*:0]const u8, @ptrCast(specifier.ptr))),
+        error.CompileFailed => {
+            var msg_buf: [512]u8 = undefined;
+            const msg = std.fmt.bufPrintSentinel(&msg_buf, "require: failed to compile module '{s}'", .{specifier}, 0) catch
+                return qjs_mod.qjs.JS_ThrowSyntaxError(ctx, "require: failed to compile module");
+            return qjs_mod.qjs.JS_ThrowSyntaxError(ctx, "%s", msg.ptr);
+        },
         error.CallFailed => {
-            // The underlying exception is already parked in ctx — let it propagate by returning JS_EXCEPTION.
+            if (!qjsHasException(ctx)) {
+                return qjs_mod.qjs.JS_ThrowInternalError(ctx, "require: module threw during evaluation");
+            }
             return qjs_mod.JS_EXCEPTION;
         },
         error.OutOfMemory => return qjs_mod.qjs.JS_ThrowOutOfMemory(ctx),
@@ -641,6 +682,9 @@ fn jscModuleRequireCb(
         return jsc_mod.JscBackend.throwError(ctx_ref, exception, "require: specifier must be a string");
     };
     defer std.heap.c_allocator.free(@constCast(spec_owned));
+    if (std.mem.indexOfScalar(u8, spec_owned, 0) != null) {
+        return jsc_mod.JscBackend.throwError(ctx_ref, exception, "require: specifier must not contain NUL bytes");
+    }
 
     const referrer_owned = if (argc >= 2 and jsc_mod.jsc.JSValueIsString(ctx_ref, argv[1]))
         jsc_mod.JscBackend.valueToString(ctx, argv[1])
@@ -650,6 +694,8 @@ fn jscModuleRequireCb(
     const loaded = doRequire(state, spec_owned, referrer_owned orelse "<cjs>") catch |e| {
         return jscThrowRequireError(ctx_ref, spec_owned, e, exception);
     };
+    // Release our JSValueProtect GC root before handing the value back on JSC's native callback return path.
+    ActiveEngine.freeValue(ctx, loaded);
     return loaded;
 }
 
@@ -723,6 +769,10 @@ fn spikeModuleRequireCb(
         return null;
     };
     defer std.heap.c_allocator.free(@constCast(spec_owned));
+    if (std.mem.indexOfScalar(u8, spec_owned, 0) != null) {
+        _ = ActiveEngine.throwError(ctx, "require: specifier must not contain NUL bytes");
+        return null;
+    }
 
     const referrer_owned = if (argc >= 2) ActiveEngine.valueToString(ctx, argv[1]) else null;
     defer if (referrer_owned) |text| std.heap.c_allocator.free(@constCast(text));
@@ -870,14 +920,8 @@ fn qjsCjsCacheCb(
         if (filename_buf) |f| filename = std.mem.span(f);
     }
 
-    // argv[3] cacheDir (string, optional; empty ⇒ in-memory only)
-    var cdir_buf: ?[*:0]const u8 = null;
-    defer if (cdir_buf) |d| qjs_mod.jsbay_qjs_JS_FreeCString(ctx, d);
-    var cache_dir: []const u8 = "";
-    if (argc >= 4 and qjs_mod.jsbay_qjs_JS_IsString(argv[3]) != 0) {
-        cdir_buf = qjs_mod.jsbay_qjs_JS_ToCString(ctx, argv[3]);
-        if (cdir_buf) |d| cache_dir = std.mem.span(d);
-    }
+    // Ignore guest-supplied argv[3]; disk caching is strictly confined to the host-configured directory.
+    const cache_dir: []const u8 = state.cache_dir orelse "";
 
     const exports_val = runCjsCacheBundledBody(
         state,
@@ -889,7 +933,7 @@ fn qjsCjsCacheCb(
         return switch (e) {
             error.OutOfMemory => qjs_mod.qjs.JS_ThrowOutOfMemory(ctx),
             error.Compile, error.CompileFailed => qjs_mod.qjs.JS_ThrowSyntaxError(ctx, "__jsbay_cjsCache: failed to compile module"),
-            error.CallFailed => qjs_mod.JS_EXCEPTION,
+            error.CallFailed => if (qjsHasException(ctx)) qjs_mod.JS_EXCEPTION else qjs_mod.qjs.JS_ThrowInternalError(ctx, "__jsbay_cjsCache: call failed"),
         };
     };
     // `exports_val` is duped by runCjsCacheBundledBody; hand to QJS via the return path so the JS caller owns the reference.
@@ -938,13 +982,8 @@ fn v8CjsCacheCb(
         if (filename_owned) |f| filename = f;
     }
 
-    var cache_dir_owned: ?[]u8 = null;
-    defer if (cache_dir_owned) |d| alloc.free(d);
-    var cache_dir: []const u8 = "";
-    if (argc >= 4 and ActiveEngine.isString(ctx, argv[3])) {
-        cache_dir_owned = ActiveEngine.valueToStringAlloc(alloc, ctx, argv[3]);
-        if (cache_dir_owned) |d| cache_dir = d;
-    }
+    // Ignore guest-supplied argv[3]; disk caching is strictly confined to the host-configured directory.
+    const cache_dir: []const u8 = state.cache_dir orelse "";
 
     return runCjsCacheBundledV8(state, source, require_fn, filename, cache_dir) catch |e| {
         switch (e) {
@@ -1000,7 +1039,7 @@ fn runCjsCacheBundledV8(
 ) CjsCacheCbError!ActiveEngine.Value {
     const v8_c = @import("../../backend/v8/c_api.zig");
     const gpa = state.allocator;
-    const srckey = cache.sha256Hex(source);
+    const srckey = cache.sha256TaggedHex("cjs", source);
     if (srckey.len == 0) return error.OutOfMemory;
     defer v8_c.c_mem.free(srckey);
     const namekey = cache.sha256Hex(filename);
@@ -1057,7 +1096,7 @@ fn runCjsCacheBundledBody(
     const qjs_mod = @import("../../backend.zig").ActiveEngineModule;
     const gpa = state.allocator;
 
-    const srckey = cache.sha256Hex(source);
+    const srckey = cache.sha256TaggedHex("cjs", source);
     if (srckey.len == 0) return error.OutOfMemory;
     defer std.heap.c_allocator.free(srckey);
     const namekey = cache.sha256Hex(filename);
@@ -1085,12 +1124,15 @@ fn runCjsCacheBundledBody(
             const fn_result = qjs_mod.qjsRunBytecodeToFn(state.ctx, cached);
             if (!fn_result.decode_failed and fn_result.err == null) {
                 if (fn_result.fn_value) |fnv| {
-                    const exports_val = runWrapperWithRequire(state, fnv, require_fn, filename) catch |e| {
+                    if (qjs_mod.jsbay_qjs_JS_IsFunction(state.ctx, fnv) != 0) {
+                        const exports_val = runWrapperWithRequire(state, fnv, require_fn, filename) catch |e| {
+                            qjs_mod.jsbay_qjs_JS_FreeValue(state.ctx, fnv);
+                            return e;
+                        };
                         qjs_mod.jsbay_qjs_JS_FreeValue(state.ctx, fnv);
-                        return e;
-                    };
+                        return exports_val;
+                    }
                     qjs_mod.jsbay_qjs_JS_FreeValue(state.ctx, fnv);
-                    return exports_val;
                 }
             }
             // Stale/undecodable: drop and rebuild once.
@@ -1139,6 +1181,10 @@ fn runCjsCacheBundledBody(
         return error.CallFailed;
     }
     const fnv = fn_result.fn_value.?;
+    if (qjs_mod.jsbay_qjs_JS_IsFunction(state.ctx, fnv) == 0) {
+        qjs_mod.jsbay_qjs_JS_FreeValue(state.ctx, fnv);
+        return error.CallFailed;
+    }
     const exports_val = runWrapperWithRequire(state, fnv, require_fn, filename) catch |e| {
         qjs_mod.jsbay_qjs_JS_FreeValue(state.ctx, fnv);
         return e;

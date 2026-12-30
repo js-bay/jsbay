@@ -20,6 +20,23 @@ pub fn sha256Hex(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
     return out;
 }
 
+/// Hash `kind` and `source` separated by a NUL byte so incompatible bytecode artifact formats never collide on disk.
+pub fn sha256TaggedHex(allocator: std.mem.Allocator, kind: []const u8, source: []const u8) ?[]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(kind);
+    hasher.update(&.{0});
+    hasher.update(source);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const out = allocator.alloc(u8, digest.len * 2) catch return null;
+    const digits = "0123456789abcdef";
+    for (digest, 0..) |byte, index| {
+        out[index * 2] = digits[byte >> 4];
+        out[index * 2 + 1] = digits[byte & 0xf];
+    }
+    return out;
+}
+
 /// Version and build fingerprint strings are inserted into a path component. Exact "." and ".." are reserved path components, so they are rejected even though `artifactPath` hyphen-joins each component into one filename.
 pub fn isSafeComponent(value: []const u8) bool {
     if (value.len == 0 or value.len > 64) return false;

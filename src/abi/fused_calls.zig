@@ -383,10 +383,10 @@ pub fn localRecordCallManyF64(
     if (field_count != 0 and keys_ptr == null) return error.InvalidArgument;
     const total_vals = std.math.mul(usize, run_count, f64_stride) catch return error.InvalidArgument;
     if (run_count != 0 and field_count != 0 and (values_ptr == null or total_vals == 0)) return error.InvalidArgument;
-    if (run_count == 0) return;
 
     const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
     const op_flags = try ph.checkScopeOperationalWithFlags(frame);
+    if (run_count == 0) return;
     const kt = if (field_count == 0) null else (property_keys.tableForInst(frame.inst) orelse return error.StaleValue);
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
@@ -510,10 +510,10 @@ pub fn localCallManyF64(
     if (argc_per_call > MAX_CALL_MANY_ARGC) return error.InvalidArgument;
     _ = std.math.mul(usize, call_count, argc_per_call) catch return error.InvalidArgument;
     if (call_count != 0 and argc_per_call != 0 and args_ptr == null) return error.InvalidArgument;
-    if (call_count == 0) return;
 
     const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
     const op_flags = try ph.checkScopeOperationalWithFlags(frame);
+    if (call_count == 0) return;
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
         .stale => return error.StaleValue,

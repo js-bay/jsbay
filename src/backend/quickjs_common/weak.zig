@@ -41,33 +41,54 @@ pub fn create(
         /// Hidden-property name used to park the watcher on the target. A plain string key is simpler than a Symbol and sufficient in practice — user code should not be iterating `__$jsbay_qjs_Weak$__` keys on arbitrary objects.
         const qjs_weak_hidden_prop: [*:0]const u8 = "__$jsbay_qjs_Weak$__";
 
-        /// Install a weak watcher on `target`. Returns false if the target refuses the hidden property (e.g. frozen). On success, bumps the WatcherData refcount to 2 (one for the WeakCell, one for the watcher's finalizer).
+        fn hasPendingException(ctx: ?*qjs.JSContext) bool {
+            const pending = qjs.JS_HasException(ctx);
+            return if (@TypeOf(pending) == bool) pending else pending != 0;
+        }
+
+        fn drainPendingException(ctx: ?*qjs.JSContext) void {
+            if (!hasPendingException(ctx)) return;
+            const pending = qjs.JS_GetException(ctx);
+            if (!c.jsIsNull(pending)) c.jsbay_qjs_JS_FreeValue(ctx, pending);
+        }
+
+        /// Install a weak watcher on `target`. Returns false if the target is a proxy or refuses the hidden property (e.g. frozen). On success, bumps the WatcherData refcount to 2 (one for the WeakCell, one for the watcher's finalizer).
         pub fn jsbay_qjsWeakAttach(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell, target: qjs.JSValue) bool {
-            if (!c.jsIsObject(target)) return false;
+            if (!c.jsIsObject(target) or c.JS_IsProxy(ctx, target)) return false;
 
             const rt = qjs.JS_GetRuntime(ctx);
             qjsEnsureWeakWatcherClass(rt);
 
-            // If the target already carries a watcher (installed by a previous Weak pointing at the same object), share its WatcherData. This lets multiple Weaks coexist without having to bump the property slot, and ensures they all flip to "collected" together.
-            const existing = qjs.JS_GetPropertyStr(ctx, target, qjs_weak_hidden_prop);
-            if (!c.jsIsException(existing) and !c.jsIsUndefined(existing)) {
-                defer c.jsbay_qjs_JS_FreeValue(ctx, existing);
-                const op = qjs.JS_GetOpaque(existing, qjs_weak_watcher_class_id);
+            // Check own property only so objects inheriting from a watched prototype never alias the prototype's watcher.
+            const atom = qjs.JS_NewAtom(ctx, qjs_weak_hidden_prop);
+            if (atom == qjs.JS_ATOM_NULL) {
+                drainPendingException(ctx);
+                return false;
+            }
+            defer qjs.JS_FreeAtom(ctx, atom);
+
+            var desc: qjs.JSPropertyDescriptor = .{};
+            const has_own = qjs.JS_GetOwnProperty(ctx, &desc, target, atom);
+            if (has_own < 0) {
+                drainPendingException(ctx);
+                return false;
+            }
+            if (has_own == 1) {
+                defer {
+                    c.jsbay_qjs_JS_FreeValue(ctx, desc.value);
+                    c.jsbay_qjs_JS_FreeValue(ctx, desc.getter);
+                    c.jsbay_qjs_JS_FreeValue(ctx, desc.setter);
+                }
+                if ((desc.flags & qjs.JS_PROP_GETSET) != 0) return false;
+                const op = qjs.JS_GetOpaque(desc.value, qjs_weak_watcher_class_id);
                 if (op != null) {
                     const wd: *reference_mod.WatcherData = @ptrCast(@alignCast(op.?));
                     wd.retain();
                     cell.watcher = wd;
                     return true;
                 }
-                // The hidden property exists but isn't our class — someone else owns it. Fall back to strong retention.
+                // The own hidden property exists but isn't our class — someone else owns it. Fall back to strong retention.
                 return false;
-            } else if (c.jsIsException(existing)) {
-                c.jsbay_qjs_JS_FreeValue(ctx, existing);
-                const pending = qjs.JS_GetException(ctx);
-                if (!c.jsIsNull(pending)) c.jsbay_qjs_JS_FreeValue(ctx, pending);
-            } else {
-                // undefined — clean slate; release and proceed to install.
-                c.jsbay_qjs_JS_FreeValue(ctx, existing);
             }
 
             const wd = reference_mod.WatcherData.create(cell.allocator) orelse return false;
@@ -76,6 +97,7 @@ pub fn create(
             // Create the watcher object with our class.
             const watcher = qjs.JS_NewObjectClass(ctx, @intCast(qjs_weak_watcher_class_id));
             if (c.jsIsException(watcher)) {
+                drainPendingException(ctx);
                 wd.release();
                 return false;
             }
@@ -85,10 +107,9 @@ pub fn create(
 
             // Stash the watcher on the target as a hidden property. If the target refuses the property (frozen / non-extensible), back out. JS_DefinePropertyValueStr with flags=0 means non-enumerable, non-configurable, non-writable which is what we want for a parking slot.
             const ok = qjs.JS_DefinePropertyValueStr(ctx, target, qjs_weak_hidden_prop, watcher, 0);
-            if (ok < 0) {
-                // JS_DefinePropertyValueStr consumes `watcher` even on failure, which will eventually invoke our finalizer and release wd's second refcount. We still need to drop our own. Drop pending exception to avoid poisoning the caller.
-                const pending = qjs.JS_GetException(ctx);
-                if (!c.jsIsNull(pending)) c.jsbay_qjs_JS_FreeValue(ctx, pending);
+            if (ok != 1) {
+                // JS_DefinePropertyValueStr consumes `watcher` even on failure, which will eventually invoke our finalizer and release wd's second refcount. We still need to drop our own. Drop pending exception on error to avoid poisoning the caller.
+                if (ok < 0) drainPendingException(ctx);
                 wd.release();
                 return false;
             }

@@ -934,7 +934,7 @@ pub inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
     out_len.* = 0;
     out_exception.* = 0;
     if (local_val == hyper_value.VAL_UNDEFINED.raw) return error.InvalidArgument;
-    const val_op = switch (resolveLocalOperandImpl(frame, local_val, false, false)) {
+    const val_op = switch (resolveLocalOperandPinned(frame, local_val)) {
         .ok => |v| v,
         .stale => return error.StaleValue,
         .oom => return error.OutOfMemory,
@@ -942,7 +942,7 @@ pub inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
     defer freeOperand(frame.ctx, val_op);
 
     if (frame.pending_json_bytes) |cached| {
-        if (frame.pending_json_local == local_val) {
+        if (frame.pending_json_local == local_val and frame.pending_json_epoch == frame.mutation_epoch) {
             if (dst) |out_ptr| {
                 if (capacity >= cached.len) {
                     if (cached.len > 0) @memcpy(out_ptr[0..cached.len], cached);
@@ -977,6 +977,7 @@ pub inline fn localToJsonIntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
         if (cached_retry) |buf| {
             frame.clearPendingJson();
             frame.pending_json_local = local_val;
+            frame.pending_json_epoch = frame.mutation_epoch;
             frame.pending_json_bytes = buf;
             frame.has_cleanup = true;
         }

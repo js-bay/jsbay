@@ -101,7 +101,7 @@ pub fn jscGetBufferView(
     ctx: jsc.JSContextRef,
     val: jsc.JSValueRef,
 ) ?struct { ptr: [*]u8, len: usize } {
-    if (val == null) return null;
+    if (val == null or common.isSentinel(val)) return null;
     const kind: c_int = @intCast(jsc.JSValueGetTypedArrayType(ctx, val, null));
     if (kind == common.JSC_TA_NONE) return null;
     const obj: jsc.JSObjectRef = @constCast(val);

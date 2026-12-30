@@ -192,6 +192,7 @@ pub const OpExecution = struct {
     }
 
     pub inline fn beginWithFlags(frame: *LocalFrame, op_flags_snapshot: u32, out_exception: *u64) ScopeError!OpExecution {
+        frame.bumpMutationEpoch();
         if (frame.in_turn) {
             const ts = frame.turn_state orelse return error.InstanceNotFound;
             if (ts.terminated) return beginTurnTerminatedSlow(frame, ts, out_exception);
@@ -315,8 +316,8 @@ pub fn runTurnScopeFrame(
     };
     tl_ptr.top_frame = &frame;
     defer {
-        tl_ptr.top_frame = frame.prev;
         frame.deinitAll();
+        tl_ptr.top_frame = frame.prev;
     }
     return callback(frame.scope_id, user_data);
 }

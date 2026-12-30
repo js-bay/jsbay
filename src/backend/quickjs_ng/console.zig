@@ -72,8 +72,16 @@ fn kindFromMagic(magic: c_int) Kind {
     return .{ .level = .debug, .cdp_type = "log", .mode = .normal };
 }
 
+fn drainPendingException(ctx: ?*qjs.JSContext) void {
+    const pending = qjs.JS_HasException(ctx);
+    const has = if (@TypeOf(pending) == bool) pending else pending != 0;
+    if (!has) return;
+    const exc = qjs.JS_GetException(ctx);
+    if (!c.jsIsNull(exc)) c.jsbay_qjs_JS_FreeValue(ctx, exc);
+}
+
 fn argLabel(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue) ?[]u8 {
-    if (argc <= 0) return std.heap.c_allocator.dupe(u8, default_timer_label) catch null;
+    if (argc <= 0 or argv == null) return std.heap.c_allocator.dupe(u8, default_timer_label) catch null;
     if (exception.valueToString(ctx, argv[0])) |s| {
         const copy = std.heap.c_allocator.dupe(u8, s) catch {
             std.heap.c_allocator.free(@constCast(s));
@@ -82,10 +90,12 @@ fn argLabel(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue) ?[]u8 {
         std.heap.c_allocator.free(@constCast(s));
         return copy;
     }
+    drainPendingException(ctx);
     return std.heap.c_allocator.dupe(u8, default_timer_label) catch null;
 }
 
 fn appendJoined(ctx: ?*qjs.JSContext, buf: *std.ArrayList(u8), argc: c_int, argv: [*c]qjs.JSValue) void {
+    if (argc <= 0 or argv == null) return;
     var i: c_int = 0;
     while (i < argc) : (i += 1) {
         if (i > 0) appendPart(buf, " ");
@@ -95,11 +105,14 @@ fn appendJoined(ctx: ?*qjs.JSContext, buf: *std.ArrayList(u8), argc: c_int, argv
                 appendPart(buf, s);
                 std.heap.c_allocator.free(@constCast(s));
             } else {
+                drainPendingException(ctx);
                 appendPart(buf, "[object Object]");
             }
         } else if (exception.valueToString(ctx, val)) |s| {
             appendPart(buf, s);
             std.heap.c_allocator.free(@constCast(s));
+        } else {
+            drainPendingException(ctx);
         }
     }
 }

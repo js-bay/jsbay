@@ -57,6 +57,7 @@ pub const TypedArrayView = struct {
         };
         if (expected != self.kind) return null;
         if (self.bytes.len == 0) return &[_]T{};
+        if (!std.mem.isAligned(@intFromPtr(self.bytes.ptr), @alignOf(T))) return null;
         const ptr: [*]const T = @ptrCast(@alignCast(self.bytes.ptr));
         return ptr[0 .. self.bytes.len / @sizeOf(T)];
     }
@@ -89,15 +90,15 @@ pub const DataViewPayload = struct {
 
     fn viewBytes(self: DataViewPayload) []const u8 {
         const start = self.byte_offset;
-        const end = start + self.byte_length;
+        const end = std.math.add(usize, start, self.byte_length) catch return &.{};
         if (end > self.buffer.bytes.len) return &.{};
         return self.buffer.bytes[start..end];
     }
 
     fn viewBytesMut(self: DataViewPayload) []u8 {
         const start = self.byte_offset;
-        const end = start + self.byte_length;
         const full: []u8 = @constCast(self.buffer.bytes);
+        const end = std.math.add(usize, start, self.byte_length) catch return full[0..0];
         if (end > full.len) return full[0..0];
         return full[start..end];
     }
@@ -106,6 +107,10 @@ pub const DataViewPayload = struct {
         if (off > self.byte_length) return false;
         if (self.byte_length - off < n) return false;
         return true;
+    }
+
+    fn sliceInRange(b: []const u8, off: usize, n: usize) bool {
+        return off <= b.len and b.len - off >= n;
     }
 
     fn endianness(little: bool) std.builtin.Endian {
@@ -117,44 +122,49 @@ pub const DataViewPayload = struct {
     pub fn getInt8(self: DataViewPayload, off: usize) ?i8 {
         if (!self.inRange(off, 1)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 1)) return null;
         return @bitCast(b[off]);
     }
 
     pub fn getUint8(self: DataViewPayload, off: usize) ?u8 {
         if (!self.inRange(off, 1)) return null;
         const b = self.viewBytes();
-        if (off >= b.len) return null;
+        if (!sliceInRange(b, off, 1)) return null;
         return b[off];
     }
 
     pub fn getInt16(self: DataViewPayload, off: usize, little_endian: bool) ?i16 {
         if (!self.inRange(off, 2)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 2)) return null;
         return std.mem.readInt(i16, b[off..][0..2], endianness(little_endian));
     }
 
     pub fn getUint16(self: DataViewPayload, off: usize, little_endian: bool) ?u16 {
         if (!self.inRange(off, 2)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 2)) return null;
         return std.mem.readInt(u16, b[off..][0..2], endianness(little_endian));
     }
 
     pub fn getInt32(self: DataViewPayload, off: usize, little_endian: bool) ?i32 {
         if (!self.inRange(off, 4)) return null;
         const b = self.viewBytes();
-        if (off + 4 > b.len) return null;
+        if (!sliceInRange(b, off, 4)) return null;
         return std.mem.readInt(i32, b[off..][0..4], endianness(little_endian));
     }
 
     pub fn getUint32(self: DataViewPayload, off: usize, little_endian: bool) ?u32 {
         if (!self.inRange(off, 4)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 4)) return null;
         return std.mem.readInt(u32, b[off..][0..4], endianness(little_endian));
     }
 
     pub fn getFloat32(self: DataViewPayload, off: usize, little_endian: bool) ?f32 {
         if (!self.inRange(off, 4)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 4)) return null;
         const bits = std.mem.readInt(u32, b[off..][0..4], endianness(little_endian));
         return @bitCast(bits);
     }
@@ -162,6 +172,7 @@ pub const DataViewPayload = struct {
     pub fn getFloat64(self: DataViewPayload, off: usize, little_endian: bool) ?f64 {
         if (!self.inRange(off, 8)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 8)) return null;
         const bits = std.mem.readInt(u64, b[off..][0..8], endianness(little_endian));
         return @bitCast(bits);
     }
@@ -169,12 +180,14 @@ pub const DataViewPayload = struct {
     pub fn getBigInt64(self: DataViewPayload, off: usize, little_endian: bool) ?i64 {
         if (!self.inRange(off, 8)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 8)) return null;
         return std.mem.readInt(i64, b[off..][0..8], endianness(little_endian));
     }
 
     pub fn getBigUint64(self: DataViewPayload, off: usize, little_endian: bool) ?u64 {
         if (!self.inRange(off, 8)) return null;
         const b = self.viewBytes();
+        if (!sliceInRange(b, off, 8)) return null;
         return std.mem.readInt(u64, b[off..][0..8], endianness(little_endian));
     }
 
@@ -183,6 +196,7 @@ pub const DataViewPayload = struct {
     pub fn setInt8(self: DataViewPayload, off: usize, v: i8) bool {
         if (!self.inRange(off, 1)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 1)) return false;
         b[off] = @bitCast(v);
         return true;
     }
@@ -190,6 +204,7 @@ pub const DataViewPayload = struct {
     pub fn setUint8(self: DataViewPayload, off: usize, v: u8) bool {
         if (!self.inRange(off, 1)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 1)) return false;
         b[off] = v;
         return true;
     }
@@ -197,6 +212,7 @@ pub const DataViewPayload = struct {
     pub fn setInt16(self: DataViewPayload, off: usize, v: i16, little_endian: bool) bool {
         if (!self.inRange(off, 2)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 2)) return false;
         std.mem.writeInt(i16, b[off..][0..2], v, endianness(little_endian));
         return true;
     }
@@ -204,6 +220,7 @@ pub const DataViewPayload = struct {
     pub fn setUint16(self: DataViewPayload, off: usize, v: u16, little_endian: bool) bool {
         if (!self.inRange(off, 2)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 2)) return false;
         std.mem.writeInt(u16, b[off..][0..2], v, endianness(little_endian));
         return true;
     }
@@ -211,6 +228,7 @@ pub const DataViewPayload = struct {
     pub fn setInt32(self: DataViewPayload, off: usize, v: i32, little_endian: bool) bool {
         if (!self.inRange(off, 4)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 4)) return false;
         std.mem.writeInt(i32, b[off..][0..4], v, endianness(little_endian));
         return true;
     }
@@ -218,6 +236,7 @@ pub const DataViewPayload = struct {
     pub fn setUint32(self: DataViewPayload, off: usize, v: u32, little_endian: bool) bool {
         if (!self.inRange(off, 4)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 4)) return false;
         std.mem.writeInt(u32, b[off..][0..4], v, endianness(little_endian));
         return true;
     }
@@ -225,6 +244,7 @@ pub const DataViewPayload = struct {
     pub fn setFloat32(self: DataViewPayload, off: usize, v: f32, little_endian: bool) bool {
         if (!self.inRange(off, 4)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 4)) return false;
         const bits: u32 = @bitCast(v);
         std.mem.writeInt(u32, b[off..][0..4], bits, endianness(little_endian));
         return true;
@@ -233,6 +253,7 @@ pub const DataViewPayload = struct {
     pub fn setFloat64(self: DataViewPayload, off: usize, v: f64, little_endian: bool) bool {
         if (!self.inRange(off, 8)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 8)) return false;
         const bits: u64 = @bitCast(v);
         std.mem.writeInt(u64, b[off..][0..8], bits, endianness(little_endian));
         return true;
@@ -241,6 +262,7 @@ pub const DataViewPayload = struct {
     pub fn setBigInt64(self: DataViewPayload, off: usize, v: i64, little_endian: bool) bool {
         if (!self.inRange(off, 8)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 8)) return false;
         std.mem.writeInt(i64, b[off..][0..8], v, endianness(little_endian));
         return true;
     }
@@ -248,6 +270,7 @@ pub const DataViewPayload = struct {
     pub fn setBigUint64(self: DataViewPayload, off: usize, v: u64, little_endian: bool) bool {
         if (!self.inRange(off, 8)) return false;
         const b = self.viewBytesMut();
+        if (!sliceInRange(b, off, 8)) return false;
         std.mem.writeInt(u64, b[off..][0..8], v, endianness(little_endian));
         return true;
     }

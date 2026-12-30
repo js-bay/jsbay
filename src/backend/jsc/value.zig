@@ -662,7 +662,30 @@ pub fn callFunction(ctx: Context, func: Value, this: Value, args: []const Value)
     // `this` may legitimately be the no-ctx null sentinel — lift it to a real `JSValueMakeNull(ctx)` ref before forwarding so JSC sees a sound `this` argument. C-null falls through unchanged (means "global").
     const this_lifted = common.liftSentinel(ctx_ref, this);
     const this_obj: jsc.JSObjectRef = if (this_lifted != null) @constCast(this_lifted) else null;
-    const result = jsc.JSObjectCallAsFunction(ctx_ref, @constCast(func), this_obj, args.len, @ptrCast(args.ptr), &exc);
+    var has_sentinel = false;
+    for (args) |a| {
+        if (common.isSentinel(a)) {
+            has_sentinel = true;
+            break;
+        }
+    }
+    var stack_args: [16]jsc.JSValueRef = undefined;
+    var heap_args: ?[]jsc.JSValueRef = null;
+    defer if (heap_args) |buf| std.heap.page_allocator.free(buf);
+    const arg_ptr: [*c]const jsc.JSValueRef = if (args.len == 0)
+        null
+    else if (!has_sentinel)
+        @ptrCast(args.ptr)
+    else if (args.len <= stack_args.len) blk: {
+        for (args, 0..) |a, i| stack_args[i] = common.liftSentinel(ctx_ref, a);
+        break :blk @ptrCast(&stack_args);
+    } else blk: {
+        const buf = std.heap.page_allocator.alloc(jsc.JSValueRef, args.len) catch return null;
+        heap_args = buf;
+        for (args, 0..) |a, i| buf[i] = common.liftSentinel(ctx_ref, a);
+        break :blk @ptrCast(buf.ptr);
+    };
+    const result = jsc.JSObjectCallAsFunction(ctx_ref, @constCast(func), this_obj, args.len, arg_ptr, &exc);
     if (exc != null) return null;
     if (result != null) {
         jsc.JSValueProtect(ctx_ref, result);
@@ -697,21 +720,21 @@ pub fn valueToStringVal(ctx: Context, val: Value) ?[]const u8 {
 // ---- ArrayBuffer / TypedArray (used by value.zig) ----
 
 pub fn isArrayBufferVal(ctx: Context, val: Value) bool {
-    if (val == null) return false;
+    if (val == null or common.isSentinel(val)) return false;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     const t: c_int = @intCast(jsc.JSValueGetTypedArrayType(ctx_ref, val, null));
     return t == common.JSC_TA_ARRAYBUFFER;
 }
 
 pub fn isTypedArrayVal(ctx: Context, val: Value) bool {
-    if (val == null) return false;
+    if (val == null or common.isSentinel(val)) return false;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     const t: c_int = @intCast(jsc.JSValueGetTypedArrayType(ctx_ref, val, null));
     return t != common.JSC_TA_NONE and t != common.JSC_TA_ARRAYBUFFER;
 }
 
 pub fn getArrayBufferSliceVal(ctx: Context, val: Value) ?[]u8 {
-    if (val == null) return null;
+    if (val == null or common.isSentinel(val)) return null;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     const t: c_int = @intCast(jsc.JSValueGetTypedArrayType(ctx_ref, val, null));
     if (t != common.JSC_TA_ARRAYBUFFER) return null;
@@ -729,7 +752,7 @@ pub fn getArrayBufferSliceVal(ctx: Context, val: Value) ?[]u8 {
 pub const TypedArrayBytes = struct { bytes: []u8, element_size: usize, kind: c_int };
 
 pub fn getTypedArrayBytesVal(ctx: Context, val: Value) ?TypedArrayBytes {
-    if (val == null) return null;
+    if (val == null or common.isSentinel(val)) return null;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     const kind: c_int = @intCast(jsc.JSValueGetTypedArrayType(ctx_ref, val, null));
     if (kind == common.JSC_TA_NONE or kind == common.JSC_TA_ARRAYBUFFER) return null;
@@ -748,7 +771,7 @@ pub fn getTypedArrayBytesVal(ctx: Context, val: Value) ?TypedArrayBytes {
         common.JSC_TA_INT8, common.JSC_TA_UINT8, common.JSC_TA_UINT8C => 1,
         common.JSC_TA_INT16, common.JSC_TA_UINT16 => 2,
         common.JSC_TA_INT32, common.JSC_TA_UINT32, common.JSC_TA_FLOAT32 => 4,
-        common.JSC_TA_FLOAT64 => 8,
+        common.JSC_TA_FLOAT64, common.JSC_TA_BIG_INT64, common.JSC_TA_BIG_UINT64 => 8,
         else => 0,
     };
     if (ptr == null) return .{ .bytes = @as([*]u8, @ptrFromInt(@alignOf(u8)))[0..0], .element_size = elem_size, .kind = kind };

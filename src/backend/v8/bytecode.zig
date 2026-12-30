@@ -37,9 +37,9 @@ pub fn v8CompileBytecode(ctx: Context, source: []const u8, filename: []const u8)
     const file_ptr: [*]const u8 = if (filename.len > 0) filename.ptr else @as([*]const u8, @ptrCast("<eval>"));
     const r = v8_compile_bytecode(ctx, src_ptr, source.len, file_ptr, if (filename.len > 0) filename.len else 6);
     if (r.err != null) {
-        const err = c_api.cStringToOwned(r.err) orelse "v8 compile failed";
+        const owned = c_api.cStringToOwned(r.err);
         if (r.bytes) |b| std.c.free(b);
-        return .{ .bytes = null, .err = err, .err_is_heap = err.len > 0 };
+        return .{ .bytes = null, .err = owned orelse "v8 compile failed", .err_is_heap = owned != null };
     }
     const ptr = r.bytes orelse return .{ .err = "no bytes", .err_is_heap = false };
     return .{ .bytes = ptr[0..r.len] };

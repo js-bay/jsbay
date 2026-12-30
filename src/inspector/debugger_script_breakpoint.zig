@@ -22,9 +22,15 @@ pub const Installed = struct {
 /// Creates a breakpoint restricted to `script_id` and publishes it with that restriction already set, so no execution hook can observe it as a URL-wide breakpoint. The breakpoint is kept only when it resolves to an executable location; stored line and column stay as requested so later matching can resolve them again.
 pub fn install(binding: anytype, script_id: u32, line: i32, column: i32, condition: []const u8, one_shot: bool, resolve_fn: anytype, refresh_fn: anytype) Error!Installed {
     if (script_id == 0 or line <= 0) return error.InvalidLocation;
-    const allocator = binding.journal.allocator;
     binding.mutex.lock();
     defer binding.mutex.unlock();
+    return installLocked(binding, script_id, line, column, condition, one_shot, resolve_fn, refresh_fn);
+}
+
+/// Same as `install`, for callers that already hold `binding.mutex` (e.g. acquired via `lockBinding`).
+pub fn installLocked(binding: anytype, script_id: u32, line: i32, column: i32, condition: []const u8, one_shot: bool, resolve_fn: anytype, refresh_fn: anytype) Error!Installed {
+    if (script_id == 0 or line <= 0) return error.InvalidLocation;
+    const allocator = binding.journal.allocator;
     const script = binding.journal.findByIdLocked(script_id) orelse return error.UnknownScript;
     const url_copy = allocator.dupe(u8, script.url) catch return error.OutOfMemory;
     const cond = allocator.dupe(u8, condition) catch {

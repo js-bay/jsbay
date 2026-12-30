@@ -23,10 +23,11 @@ pub const NamedListenerRegistry = struct {
     owner_set: bool = false,
 
     pub fn setOwner(self: *NamedListenerRegistry, ctx: ActiveEngine.Context, obj: ActiveEngine.Value) void {
+        const next_owner = ActiveEngine.dupValue(ctx, obj);
         if (self.owner_set) {
             ActiveEngine.freeValue(ctx, self.owner);
         }
-        self.owner = ActiveEngine.dupValue(ctx, obj);
+        self.owner = next_owner;
         self.owner_set = true;
     }
 
@@ -35,8 +36,9 @@ pub const NamedListenerRegistry = struct {
 
         for (&self.entries) |*e| {
             if (e.active and e.name_len == name.len and std.mem.eql(u8, e.name[0..e.name_len], name)) {
+                const next_val = ActiveEngine.dupValue(ctx, func);
                 ActiveEngine.freeValue(ctx, e.value);
-                e.value = ActiveEngine.dupValue(ctx, func);
+                e.value = next_val;
                 return true;
             }
         }
@@ -87,17 +89,15 @@ pub const NamedListenerRegistry = struct {
         defer execution.end();
         for (&self.entries) |*e| {
             if (e.active and e.name_len == name.len and std.mem.eql(u8, e.name[0..e.name_len], name)) {
-                var this_val: ActiveEngine.Value = undefined;
-                var free_this = false;
-                if (self.owner_set) {
-                    this_val = self.owner;
-                } else {
-                    this_val = ActiveEngine.getGlobalObject(ctx);
-                    free_this = true;
-                }
-                defer if (free_this) ActiveEngine.freeValue(ctx, this_val);
+                const fn_val = ActiveEngine.dupValue(ctx, e.value);
+                defer ActiveEngine.freeValue(ctx, fn_val);
+                const this_val = if (self.owner_set)
+                    ActiveEngine.dupValue(ctx, self.owner)
+                else
+                    ActiveEngine.getGlobalObject(ctx);
+                defer ActiveEngine.freeValue(ctx, this_val);
 
-                const result = ActiveEngine.callFunction(ctx, e.value, this_val, args);
+                const result = ActiveEngine.callFunction(ctx, fn_val, this_val, args);
                 if (execution.isClosing()) {
                     if (result) |value| ActiveEngine.freeValue(ctx, value);
                     return null;
@@ -131,6 +131,28 @@ pub const NamedListenerRegistry = struct {
                 e.value = ActiveEngine.undefinedValue();
                 e.active = false;
             }
+        }
+    }
+
+    /// QuickJS-only teardown helper for finalizers running during runtime destruction when no JSContext is alive.
+    pub fn freeAllRT(self: *NamedListenerRegistry, rt: anytype) void {
+        switch (backend.active_backend) {
+            .quickjs, .quickjs_ng => {
+                const qjs = backend.ActiveEngineModule.qjs;
+                if (self.owner_set) {
+                    qjs.JS_FreeValueRT(rt, self.owner);
+                    self.owner = ActiveEngine.undefinedValue();
+                    self.owner_set = false;
+                }
+                for (&self.entries) |*e| {
+                    if (e.active) {
+                        qjs.JS_FreeValueRT(rt, e.value);
+                        e.value = ActiveEngine.undefinedValue();
+                        e.active = false;
+                    }
+                }
+            },
+            .jsc, .escargot, .hermes, .jsvm, .v8 => {},
         }
     }
 

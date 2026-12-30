@@ -57,9 +57,12 @@ pub const LocalFrame = struct {
     current_gen: LocalToken = 0,
     jsc_call_fn_ptr: if (backend.active_traits.uses_jsc_c_api) ?*anyopaque else void = if (backend.active_traits.uses_jsc_c_api) null else {},
     jsc_set_strict_ptr: if (backend.active_traits.uses_jsc_c_api) ?*anyopaque else void = if (backend.active_traits.uses_jsc_c_api) null else {},
+    mutation_epoch: u64 = 0,
     pending_json_local: u64 = 0,
+    pending_json_epoch: u64 = 0,
     pending_json_bytes: ?[]u8 = null,
     pending_utf8_local: u64 = 0,
+    pending_utf8_epoch: u64 = 0,
     pending_utf8_bytes: ?[]u8 = null,
     inline_vals: [INLINE_SLOTS_CAP]ActiveEngine.Value = undefined,
     inline_tokens: [INLINE_SLOTS_CAP]LocalToken = undefined,
@@ -170,14 +173,24 @@ pub const LocalFrame = struct {
             self.allocator.free(buf);
             self.pending_json_bytes = null;
             self.pending_json_local = 0;
+            self.pending_json_epoch = 0;
         }
         if (self.pending_utf8_bytes) |buf| {
             self.allocator.free(buf);
             self.pending_utf8_bytes = null;
             self.pending_utf8_local = 0;
+            self.pending_utf8_epoch = 0;
         }
         if (self.cursor != 0) self.deinitSlotsFrom(0);
         if (self.chunks.items.len != 0) self.deinitChunksSlow();
+    }
+
+    pub inline fn bumpMutationEpoch(self: *LocalFrame) void {
+        self.mutation_epoch +%= 1;
+        var cur = self.prev;
+        while (cur) |f| : (cur = f.prev) {
+            if (f.instance_id == self.instance_id) f.mutation_epoch +%= 1;
+        }
     }
 
     pub fn clearPendingJson(self: *LocalFrame) void {
@@ -185,6 +198,7 @@ pub const LocalFrame = struct {
             self.allocator.free(buf);
             self.pending_json_bytes = null;
             self.pending_json_local = 0;
+            self.pending_json_epoch = 0;
         }
     }
 
@@ -193,6 +207,7 @@ pub const LocalFrame = struct {
             self.allocator.free(buf);
             self.pending_utf8_bytes = null;
             self.pending_utf8_local = 0;
+            self.pending_utf8_epoch = 0;
         }
     }
 

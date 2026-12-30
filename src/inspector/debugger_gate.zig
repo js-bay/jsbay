@@ -65,49 +65,61 @@ fn pipeIsEscaped(pattern: []const u8, i: usize) bool {
     return slashes % 2 == 1;
 }
 
+const max_regex_pattern_len: usize = 4096;
+const max_regex_depth: usize = 128;
+const max_regex_steps: usize = 10_000;
+
 pub fn regexSearch(pattern: []const u8, text: []const u8) bool {
+    if (pattern.len > max_regex_pattern_len) return false;
+    var steps_left: usize = max_regex_steps;
     var start: usize = 0;
     var i: usize = 0;
     while (i <= pattern.len) : (i += 1) {
         const split = i == pattern.len or (pattern[i] == '|' and !pipeIsEscaped(pattern, i));
         if (!split) continue;
-        if (matchAlt(pattern[start..i], text)) return true;
+        if (matchAlt(pattern[start..i], text, &steps_left)) return true;
+        if (steps_left == 0) return false;
         start = i + 1;
     }
     return false;
 }
 
-fn matchAlt(pat: []const u8, text: []const u8) bool {
-    if (pat.len > 0 and pat[0] == '^') return matchHere(pat[1..], text);
+fn matchAlt(pat: []const u8, text: []const u8, steps_left: *usize) bool {
+    if (pat.len > 0 and pat[0] == '^') return matchHere(pat[1..], text, 0, steps_left);
     var i: usize = 0;
     while (true) : (i += 1) {
-        if (matchHere(pat, text[i..])) return true;
+        if (steps_left.* == 0) return false;
+        if (matchHere(pat, text[i..], 0, steps_left)) return true;
         if (i == text.len) return false;
     }
 }
 
-fn matchHere(pat: []const u8, text: []const u8) bool {
+fn matchHere(pat: []const u8, text: []const u8, depth: usize, steps_left: *usize) bool {
+    if (depth >= max_regex_depth or steps_left.* == 0) return false;
+    steps_left.* -= 1;
     if (pat.len == 0) return true;
     if (pat[0] == '$' and pat.len == 1) return text.len == 0;
     const atom = nextAtom(pat) orelse return false;
-    if (atom.rest.len > 0 and atom.rest[0] == '*') return matchStar(atom, atom.rest[1..], text);
+    if (atom.rest.len > 0 and atom.rest[0] == '*') return matchStar(atom, atom.rest[1..], text, depth + 1, steps_left);
     if (atom.rest.len > 0 and atom.rest[0] == '+') {
         if (!atomMatches(atom, text)) return false;
-        return matchStar(atom, atom.rest[1..], text[1..]);
+        return matchStar(atom, atom.rest[1..], text[1..], depth + 1, steps_left);
     }
     if (atom.rest.len > 0 and atom.rest[0] == '?') {
-        if (matchHere(atom.rest[1..], text)) return true;
+        if (matchHere(atom.rest[1..], text, depth + 1, steps_left)) return true;
         if (!atomMatches(atom, text)) return false;
-        return matchHere(atom.rest[1..], text[1..]);
+        return matchHere(atom.rest[1..], text[1..], depth + 1, steps_left);
     }
     if (!atomMatches(atom, text)) return false;
-    return matchHere(atom.rest, text[1..]);
+    return matchHere(atom.rest, text[1..], depth + 1, steps_left);
 }
 
-fn matchStar(atom: Atom, rest: []const u8, text: []const u8) bool {
+fn matchStar(atom: Atom, rest: []const u8, text: []const u8, depth: usize, steps_left: *usize) bool {
     var t = text;
     while (true) {
-        if (matchHere(rest, t)) return true;
+        if (steps_left.* == 0) return false;
+        if (matchHere(rest, t, depth, steps_left)) return true;
+        if (steps_left.* == 0) return false;
         if (!atomMatches(atom, t)) return false;
         t = t[1..];
     }

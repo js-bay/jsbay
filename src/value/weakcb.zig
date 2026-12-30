@@ -57,33 +57,11 @@ pub fn attachFinalizer(
     user_data: ?*anyopaque,
     on_finalize: FinalizerCallback,
 ) bool {
-    const ctx = engine.getContext(instance_id) orelse return false;
-    switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => {
-            const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-            return qjs_mod.qjsWeakAttachFinalizer(ctx, target, user_data, on_finalize);
-        },
-        .jsc => {
-            const jsc_mod = @import("../backend/jsc.zig");
-            return jsc_mod.jscWeakAttachFinalizer(@ptrCast(ctx), target, user_data, on_finalize);
-        },
-        .escargot => {
-            const c = @import("../backend/escargot/c_api.zig");
-            return c.escargot_weak_attach_finalizer(ctx, target, user_data, @ptrCast(on_finalize));
-        },
-        .hermes => {
-            const c = @import("../backend/hermes/c_api.zig");
-            return c.hermes_weak_attach_finalizer(ctx, target, user_data, @ptrCast(on_finalize));
-        },
-        .jsvm => {
-            const c = @import("../backend/jsvm/c_api.zig");
-            return c.jsvm_weak_attach_finalizer(ctx, target, user_data, @ptrCast(on_finalize));
-        },
-        .v8 => {
-            const c = @import("../backend/v8/c_api.zig");
-            return c.v8_weak_attach_finalizer(ctx, target, user_data, @ptrCast(on_finalize));
-        },
-    }
+    return attachDispatch(instance_id, target, .{
+        .instance_id = instance_id,
+        .user_data = user_data,
+        .plain_cb = on_finalize,
+    });
 }
 
 /// Synchronous finalizer with Duktape's heap-destruct flag as the second argument. `destroying` is true on the `engine.destroy` path and false for an ordinary collection. The callback still must not run JavaScript.
@@ -123,6 +101,7 @@ const Dispatch = struct {
     instance_id: i32,
     generation: u64 = 0,
     user_data: ?*anyopaque,
+    plain_cb: ?FinalizerCallback = null,
     destroying_cb: ?DestroyingFinalizerCallback = null,
     deferred_cb: ?DeferredFinalizerCallback = null,
 };
@@ -171,6 +150,10 @@ fn dispatchFinalizer(user_data: ?*anyopaque) callconv(.c) void {
     defer {
         finalizer_depth -= 1;
         std.heap.c_allocator.destroy(box);
+    }
+    if (box.plain_cb) |cb| {
+        cb(box.user_data);
+        return;
     }
     if (box.deferred_cb) |cb| {
         enqueueDeferred(box.instance_id, box.generation, box.user_data, cb);
@@ -234,14 +217,13 @@ fn popDeferred(instance_id: i32, generation: u64) ?*DeferredJob {
 
 /// Called from `processPendingJobs` and, after teardown, from destroy. While a finalizer frame is still on the stack this returns without running user code. While `engine.destroy` is in progress, queued jobs are dropped instead of evaluated.
 pub fn drainDeferred(instance_id: i32, generation: u64) void {
-    if (finalizer_depth != 0) return;
     const engine_thread = @import("../runtime/owner_admission.zig");
-    const destroying = engine_thread.isDestroyingGeneration(instance_id, generation);
-    while (popDeferred(instance_id, generation)) |job| {
+    while (finalizer_depth == 0) {
+        const job = popDeferred(instance_id, generation) orelse break;
         const cb = job.cb;
         const ud = job.user_data;
         std.heap.c_allocator.destroy(job);
-        if (destroying) continue;
+        if (engine_thread.isDestroyingGeneration(instance_id, generation)) continue;
         cb(ud);
     }
 }

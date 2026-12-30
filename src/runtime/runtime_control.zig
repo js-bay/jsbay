@@ -693,7 +693,7 @@ pub fn canEnterExecution(instance_id: i32) bool {
     if (state.shutdown_phase == .closing or state.shutdown_phase == .sealed) {
         refreshShutdown(state, @intCast(io.monotonicMilliseconds()));
     }
-    return state.shutdown_phase == .open or state.shutdown_phase == .closing or state.budget_depth != 0;
+    return state.shutdown_phase == .open or state.shutdown_phase == .closing or @atomicLoad(usize, &state.budget_depth, .acquire) != 0;
 }
 
 /// Called in the same instance admission critical section, only after the final fence has successfully entered the FIFO.
@@ -870,7 +870,7 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
     }
     var short_budget_millis: u64 = 0;
     var outer_entry = false;
-    if (state.budget_depth == 0) {
+    if (@atomicLoad(usize, &state.budget_depth, .acquire) == 0) {
         outer_entry = true;
         const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
@@ -885,7 +885,7 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
             if (state.budget_millis < 50) short_budget_millis = state.budget_millis;
         }
     }
-    state.budget_depth += 1;
+    _ = @atomicRmw(usize, &state.budget_depth, .Add, 1, .acq_rel);
     registry_mutex.unlock();
 
     if (short_budget_millis != 0) {
@@ -916,10 +916,10 @@ pub fn endExecutionBudget(instance_id: i32) void {
         registry_mutex.unlock();
         return;
     }
-    std.debug.assert(state.budget_depth != 0);
-    state.budget_depth -= 1;
+    const prev_depth = @atomicRmw(usize, &state.budget_depth, .Sub, 1, .acq_rel);
+    std.debug.assert(prev_depth != 0);
     var outer_exit = false;
-    if (state.budget_depth == 0) {
+    if (prev_depth == 1) {
         outer_exit = true;
         const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
@@ -940,7 +940,18 @@ pub fn endExecutionBudget(instance_id: i32) void {
 
 /// Fast owner-thread check avoiding registry_mutex when runtime is open and no per-entry budget is armed.
 pub inline fn canEnterFast(ctrl: *const InterruptState) bool {
-    if ((@atomicLoad(u32, &ctrl.fast_abort_bits, .acquire) & control_registry.FAST_ENTER_BLOCK_MASK) == 0) return true;
+    if (comptime backend.active_traits.supports_v8_interrupt) {
+        if (@import("../inspector/sample_hook.zig").load() != null) return false;
+    }
+    const fast_bits = @atomicLoad(u32, &ctrl.fast_abort_bits, .acquire);
+    const block_mask = if (comptime backend.active_traits.supports_v8_interrupt)
+        control_registry.FAST_ENTER_BLOCK_MASK | control_registry.FAST_ABORT_DEADLINE
+    else
+        control_registry.FAST_ENTER_BLOCK_MASK;
+    if ((fast_bits & block_mask) == 0) return true;
+    if (comptime backend.active_traits.supports_v8_interrupt) {
+        if ((fast_bits & control_registry.FAST_ABORT_DEADLINE) != 0) return false;
+    }
     if (@atomicLoad(HandlerStatus, &ctrl.handler_status, .acquire) != .ready) return false;
     if (@atomicLoad(ShutdownPhase, &ctrl.shutdown_phase, .acquire) != .open) return false;
     return @atomicLoad(u64, &ctrl.budget_millis, .acquire) == 0;
@@ -948,12 +959,12 @@ pub inline fn canEnterFast(ctrl: *const InterruptState) bool {
 
 /// Owner-thread fast depth tracking when budget_millis == 0.
 pub inline fn beginExecutionDepthFast(ctrl: *InterruptState) void {
-    ctrl.budget_depth += 1;
+    _ = @atomicRmw(usize, &ctrl.budget_depth, .Add, 1, .acq_rel);
 }
 
 pub inline fn endExecutionDepthFast(ctrl: *InterruptState) void {
-    std.debug.assert(ctrl.budget_depth != 0);
-    ctrl.budget_depth -= 1;
+    const prev_depth = @atomicRmw(usize, &ctrl.budget_depth, .Sub, 1, .acq_rel);
+    std.debug.assert(prev_depth != 0);
 }
 
 pub const FAST_ABORT_ANY: u32 = control_registry.FAST_ABORT_ANY;

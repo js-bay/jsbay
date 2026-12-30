@@ -200,8 +200,10 @@ pub fn getProperty(instance_id: i32, object: ActiveEngine.Value, atom: Atom) ?Ac
         },
         .jsc => {
             const jsc_mod = @import("../backend/jsc.zig");
-            if (object == null) return null;
+            const jsc_common = @import("../backend/jsc/common.zig");
+            if (object == null or jsc_common.isSentinel(object)) return null;
             const ctx_ref: jsc_mod.jsc.JSContextRef = @ptrCast(ctx);
+            if (!jsc_mod.jsc.JSValueIsObject(ctx_ref, object)) return null;
             const str_ref: jsc_mod.jsc.JSStringRef = @ptrFromInt(@as(usize, @intCast(atom.repr)));
             if (str_ref == null) return null;
             var exc: jsc_mod.jsc.JSValueRef = null;
@@ -271,18 +273,28 @@ pub fn setProperty(
             const atom_id: qjs_mod.qjs.JSAtom = @truncate(atom.repr);
             // JS_SetProperty steals `value`'s reference on both success AND failure paths, matching the rest of the QJS property API.
             const rc = qjs_mod.qjs.JS_SetProperty(ctx, object, atom_id, value);
-            return rc >= 0;
+            if (rc < 0) {
+                const pending = qjs_mod.qjs.JS_GetException(ctx);
+                if (!qjs_mod.Backend.jsIsNull(pending)) {
+                    qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
+                }
+                return false;
+            }
+            return true;
         },
         .jsc => {
             const jsc_mod = @import("../backend/jsc.zig");
+            const jsc_common = @import("../backend/jsc/common.zig");
             const ctx_ref: jsc_mod.jsc.JSContextRef = @ptrCast(ctx);
             // Unconditionally unprotect `value` on return to match QJS consume semantics, even on the null-object / null-atom error paths.
-            defer if (value != null) jsc_mod.jsc.JSValueUnprotect(ctx_ref, value);
-            if (object == null) return false;
+            defer if (value != null and !jsc_common.isSentinel(value)) jsc_mod.jsc.JSValueUnprotect(ctx_ref, value);
+            if (object == null or jsc_common.isSentinel(object)) return false;
+            if (!jsc_mod.jsc.JSValueIsObject(ctx_ref, object)) return false;
             const str_ref: jsc_mod.jsc.JSStringRef = @ptrFromInt(@as(usize, @intCast(atom.repr)));
             if (str_ref == null) return false;
             var exc: jsc_mod.jsc.JSValueRef = null;
-            jsc_mod.jsc.JSObjectSetProperty(ctx_ref, @constCast(object), str_ref, value, 0, &exc);
+            const lifted = jsc_common.liftSentinel(ctx_ref, value);
+            jsc_mod.jsc.JSObjectSetProperty(ctx_ref, @constCast(object), str_ref, lifted, 0, &exc);
             return exc == null;
         },
         .escargot => {
@@ -332,8 +344,10 @@ pub fn hasProperty(instance_id: i32, object: ActiveEngine.Value, atom: Atom) boo
         },
         .jsc => {
             const jsc_mod = @import("../backend/jsc.zig");
-            if (object == null) return false;
+            const jsc_common = @import("../backend/jsc/common.zig");
+            if (object == null or jsc_common.isSentinel(object)) return false;
             const ctx_ref: jsc_mod.jsc.JSContextRef = @ptrCast(ctx);
+            if (!jsc_mod.jsc.JSValueIsObject(ctx_ref, object)) return false;
             const str_ref: jsc_mod.jsc.JSStringRef = @ptrFromInt(@as(usize, @intCast(atom.repr)));
             if (str_ref == null) return false;
             return jsc_mod.jsc.JSObjectHasProperty(ctx_ref, @constCast(object), str_ref);

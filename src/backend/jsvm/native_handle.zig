@@ -106,13 +106,16 @@ fn methodBoxFree(_: ?*c_api.Context, user_data: ?*anyopaque) callconv(.c) void {
 }
 
 fn bindMethodToHandle(ctx: Context, fn_obj: Value, handle: Value) Value {
-    const global = c_api.jsvm_get_global(ctx) orelse return null;
-    defer c_api.jsvm_free_value(ctx, global);
-    const Function = c_api.jsvm_get_property(ctx, global, "Function") orelse return null;
-    defer c_api.jsvm_free_value(ctx, Function);
-    const proto = c_api.jsvm_get_property(ctx, Function, "prototype") orelse return null;
-    defer c_api.jsvm_free_value(ctx, proto);
-    const bind_fn = c_api.jsvm_get_property(ctx, proto, "bind") orelse return null;
+    // Prefer the pristine `Function.prototype.bind` captured at context init so guest code cannot replace it.
+    const bind_fn = c_api.jsvm_get_pristine_bind(ctx) orelse blk: {
+        const global = c_api.jsvm_get_global(ctx) orelse return null;
+        defer c_api.jsvm_free_value(ctx, global);
+        const Function = c_api.jsvm_get_property(ctx, global, "Function") orelse return null;
+        defer c_api.jsvm_free_value(ctx, Function);
+        const proto = c_api.jsvm_get_property(ctx, Function, "prototype") orelse return null;
+        defer c_api.jsvm_free_value(ctx, proto);
+        break :blk c_api.jsvm_get_property(ctx, proto, "bind") orelse return null;
+    };
     defer c_api.jsvm_free_value(ctx, bind_fn);
     var err: ?[*:0]u8 = null;
     var err_len: usize = 0;

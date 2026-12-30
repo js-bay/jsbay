@@ -81,12 +81,12 @@ fn lookupJscBinding(key: usize) ?*const Binding {
     const idx = (key >> 4) & (TL_CACHE_SIZE - 1);
     if (cache.tags[idx] == key) {
         const cached = cache.bindings[idx];
-        if (cached.alive) return cached;
+        if (cached.alive and cached.committed) return cached;
     }
     mutex.lock();
     defer mutex.unlock();
     const item = jsc_bindings.get(key) orelse return null;
-    if (!item.alive) return null;
+    if (!item.alive or !item.committed) return null;
     if (binding_epoch.load(.acquire) == cache.epoch) {
         cache.tags[idx] = key;
         cache.bindings[idx] = item;
@@ -105,12 +105,12 @@ inline fn lookupQjsBindingPtr(slot: usize) ?*const Binding {
     const idx = slot & (TL_CACHE_SIZE - 1);
     if (tag != 0 and cache.tags[idx] == tag) {
         const cached = cache.bindings[idx];
-        if (cached.alive) return cached;
+        if (cached.alive and cached.committed) return cached;
     }
     mutex.lock();
     defer mutex.unlock();
     const item = (if (slot < bindings.items.len) bindings.items[slot] else null) orelse return null;
-    if (!item.alive) return null;
+    if (!item.alive or !item.committed) return null;
     if (tag != 0 and binding_epoch.load(.acquire) == cache.epoch) {
         cache.tags[idx] = tag;
         cache.bindings[idx] = item;
@@ -684,7 +684,10 @@ fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Conte
 pub fn commit(binding: *Binding) void {
     mutex.lock();
     defer mutex.unlock();
-    if (binding.alive) binding.committed = true;
+    if (binding.alive) {
+        binding.committed = true;
+        _ = binding_epoch.fetchAdd(1, .seq_cst);
+    }
 }
 
 /// Failed C API binding does not transfer user_data. Leave any function that escaped through an accessor as a tombstone so it rejects safely.

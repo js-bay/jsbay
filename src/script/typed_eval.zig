@@ -147,7 +147,8 @@ fn cacheFile(source: []const u8, filename: []const u8, cache_dir: []const u8, ve
     if (!@import("build_options").bytecode_cache) return null;
     if (cache_dir.len == 0 or !cache.isSafeVersion(version)) return null;
     const gpa = std.heap.c_allocator;
-    const source_hash = cache.sha256Hex(source);
+    const kind = if (comptime source_url_cache_envelope) "script-surl" else "script";
+    const source_hash = cache.sha256TaggedHex(kind, source);
     if (source_hash.len == 0) return null;
     defer gpa.free(source_hash);
     const name_hash = cache.sha256Hex(filename);
@@ -198,8 +199,13 @@ fn evaluateV8(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstan
 }
 
 fn v8Outcome(alloc: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value, exception: ActiveEngine.Value, err_text: ?[]u8, oom: bool, hit: bool) Result {
-    if (oom) return .{ .out_of_memory = true, .cache_hit = hit };
     const v8_value = @import("../backend/v8/value.zig");
+    if (oom) {
+        if (value != null) v8_value.freeValue(ctx, value);
+        if (exception != null) v8_value.freeValue(ctx, exception);
+        if (err_text) |e| alloc.free(e);
+        return .{ .out_of_memory = true, .cache_hit = hit };
+    }
     if (exception != null) {
         if (err_text) |e| alloc.free(e);
         return .{ .exception = exception, .cache_hit = hit };

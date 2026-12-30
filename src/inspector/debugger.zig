@@ -379,42 +379,47 @@ pub fn stopCollector(instance_id: i32) void {
 }
 
 pub fn setBreakpointsActive(instance_id: i32, active: bool) void {
-    const binding = lookup(instance_id) orelse return;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return;
     defer binding.mutex.unlock();
     binding.breakpoints_active.store(if (active) 1 else 0, .seq_cst);
     refreshResolvedBreakpointsLocked(binding);
 }
 
 pub fn setSkipAllPauses(instance_id: i32, skip: bool) void {
-    const binding = lookup(instance_id) orelse return;
+    const binding = lockBinding(instance_id) orelse return;
+    defer binding.mutex.unlock();
     binding.skip_all_pauses.store(if (skip) 1 else 0, .seq_cst);
 }
 
 pub fn setExceptionPause(instance_id: i32, mode: ExceptionPause) void {
-    const binding = lookup(instance_id) orelse return;
+    const binding = lockBinding(instance_id) orelse return;
+    defer binding.mutex.unlock();
     binding.exception_mode.store(@backingInt(mode), .seq_cst);
 }
 
 /// A pause on an exception suppresses the next throw until execution reaches another line. A later eval is a new script, so it must honor the mode.
 pub fn clearExceptionHold(instance_id: i32) void {
-    const binding = lookup(instance_id) orelse return;
+    const binding = lockBinding(instance_id) orelse return;
+    defer binding.mutex.unlock();
     binding.exception_hold.store(0, .seq_cst);
 }
 
 /// `debugger;` pauses only while this is set. Debugger.enable turns it on.
 pub fn setDebuggerStatements(instance_id: i32, enabled: bool) void {
-    const binding = lookup(instance_id) orelse return;
+    const binding = lockBinding(instance_id) orelse return;
+    defer binding.mutex.unlock();
     binding.break_on_debugger.store(if (enabled) 1 else 0, .seq_cst);
 }
 
 pub fn debuggerStatementsEnabled(instance_id: i32) bool {
-    const binding = lookup(instance_id) orelse return false;
+    const binding = lockBinding(instance_id) orelse return false;
+    defer binding.mutex.unlock();
     return binding.break_on_debugger.load(.seq_cst) != 0;
 }
 
 pub fn handlerInstallThreadId(instance_id: i32) u64 {
-    const binding = lookup(instance_id) orelse return 0;
+    const binding = lockBinding(instance_id) orelse return 0;
+    defer binding.mutex.unlock();
     return binding.handler_install_thread_id.load(.seq_cst);
 }
 
@@ -447,14 +452,18 @@ pub fn setBreakpointEx(
     condition: []const u8,
 ) u32 {
     if (line <= 0 or url.len == 0) return 0;
-    const binding = lookup(instance_id) orelse return 0;
-    const copy = std.heap.c_allocator.dupe(u8, url) catch return 0;
+    // Pin the binding before allocating so a concurrent detach cannot free it, and release the pin on every allocation failure.
+    const binding = lockBinding(instance_id) orelse return 0;
+    const copy = std.heap.c_allocator.dupe(u8, url) catch {
+        binding.mutex.unlock();
+        return 0;
+    };
     const cond = std.heap.c_allocator.dupe(u8, condition) catch {
+        binding.mutex.unlock();
         std.heap.c_allocator.free(copy);
         return 0;
     };
     const col: i32 = if (column < 0) 0 else column;
-    binding.mutex.lock();
     const id = binding.next_breakpoint_id;
     binding.next_breakpoint_id += 1;
     binding.breakpoints.append(std.heap.c_allocator, .{
@@ -480,18 +489,24 @@ pub const ScriptBreakpointError = script_breakpoint.Error;
 pub const InstalledScriptBreakpoint = script_breakpoint.Installed;
 
 pub fn setBreakpointForScript(instance_id: i32, script_id: u32, line: i32, column: i32, condition: []const u8) ScriptBreakpointError!InstalledScriptBreakpoint {
-    const binding = lookup(instance_id) orelse return error.DebuggerUnavailable;
-    return script_breakpoint.install(binding, script_id, line, column, condition, false, resolveBreakpoint, refreshResolvedBreakpointsLocked);
+    const binding = lockBinding(instance_id) orelse return error.DebuggerUnavailable;
+    defer binding.mutex.unlock();
+    return script_breakpoint.installLocked(binding, script_id, line, column, condition, false, resolveBreakpoint, refreshResolvedBreakpointsLocked);
 }
 
 pub fn setBlackboxPatterns(instance_id: i32, patterns: []const []const u8) void {
-    const binding = lookup(instance_id) orelse return;
-    replaceBlackboxPatterns(binding, patterns);
+    const binding = lockBinding(instance_id) orelse return;
+    defer binding.mutex.unlock();
+    replaceBlackboxPatternsLocked(binding, patterns);
 }
 
 pub fn replaceBlackboxPatterns(binding: *Binding, patterns: []const []const u8) void {
     binding.mutex.lock();
     defer binding.mutex.unlock();
+    replaceBlackboxPatternsLocked(binding, patterns);
+}
+
+fn replaceBlackboxPatternsLocked(binding: *Binding, patterns: []const []const u8) void {
     for (binding.blackbox.items) |pat| std.heap.c_allocator.free(pat);
     binding.blackbox.clearRetainingCapacity();
     for (patterns) |pat| {
@@ -505,8 +520,7 @@ pub fn replaceBlackboxPatterns(binding: *Binding, patterns: []const []const u8) 
 }
 
 pub fn removeBreakpoint(instance_id: i32, id: u32) bool {
-    const binding = lookup(instance_id) orelse return false;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return false;
     defer binding.mutex.unlock();
     for (binding.breakpoints.items, 0..) |bp, i| {
         if (bp.id != id) continue;
@@ -522,8 +536,11 @@ pub fn removeBreakpoint(instance_id: i32, id: u32) bool {
 
 pub fn continueToLocation(instance_id: i32, script_id: u32, line: i32, column: i32) ScriptBreakpointError!void {
     if (!isPaused(instance_id)) return error.NotPaused;
-    const binding = lookup(instance_id) orelse return error.DebuggerUnavailable;
-    _ = try script_breakpoint.install(binding, script_id, line, column, "", true, resolveBreakpoint, refreshResolvedBreakpointsLocked);
+    {
+        const binding = lockBinding(instance_id) orelse return error.DebuggerUnavailable;
+        defer binding.mutex.unlock();
+        _ = try script_breakpoint.installLocked(binding, script_id, line, column, "", true, resolveBreakpoint, refreshResolvedBreakpointsLocked);
+    }
     resumeExecution(instance_id);
 }
 
@@ -544,18 +561,19 @@ pub fn stepOut(instance_id: i32) void {
 }
 
 pub fn isPaused(instance_id: i32) bool {
-    const binding = lookup(instance_id) orelse return false;
+    const binding = lockBinding(instance_id) orelse return false;
+    defer binding.mutex.unlock();
     return binding.pause.load(.seq_cst) != 0;
 }
 
 pub fn pausedLine(instance_id: i32) i32 {
-    const binding = lookup(instance_id) orelse return 0;
+    const binding = lockBinding(instance_id) orelse return 0;
+    defer binding.mutex.unlock();
     return binding.paused_line.load(.seq_cst);
 }
 
 pub fn pausedReason(instance_id: i32) PauseReason {
-    const binding = lookup(instance_id) orelse return .breakpoint;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return .breakpoint;
     defer binding.mutex.unlock();
     return binding.paused_reason;
 }
@@ -568,13 +586,15 @@ pub fn noteScript(instance_id: i32, url: []const u8, source: []const u8) void {
 }
 
 fn registerScript(instance_id: i32, url: []const u8, source: []const u8) u32 {
-    const binding = lookup(instance_id) orelse return 0;
     if (url.len == 0) return 0;
     const prepared = source_journal.prepare(url, source);
-    binding.mutex.lock();
-    const registration = binding.journal.registerLocked(prepared);
-    refreshResolvedBreakpointsLocked(binding);
-    binding.mutex.unlock();
+    const registration = blk: {
+        const binding = lockBinding(instance_id) orelse return 0;
+        defer binding.mutex.unlock();
+        const reg = binding.journal.registerLocked(prepared);
+        refreshResolvedBreakpointsLocked(binding);
+        break :blk reg;
+    };
     if (registration.published) |info| {
         defer freeScriptInfo(info);
         if (script_hook.load(.seq_cst)) |hook| hook(instance_id, info);
@@ -584,8 +604,7 @@ fn registerScript(instance_id: i32, url: []const u8, source: []const u8) u32 {
 
 /// Latest script id registered for `url`, or 0 when the url is unknown.
 pub fn scriptIdForUrl(instance_id: i32, url: []const u8) u32 {
-    const binding = lookup(instance_id) orelse return 0;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return 0;
     defer binding.mutex.unlock();
     return binding.journal.idForUrlLocked(url);
 }
@@ -593,31 +612,27 @@ pub fn scriptIdForUrl(instance_id: i32, url: []const u8) u32 {
 /// Resolves an evaluator-provided compilation tag. Unlike URL lookup this never guesses after a journal eviction or a tag from another unit.
 pub fn scriptIdForTag(instance_id: i32, tag: u64) u32 {
     if (tag == 0 or tag > std.math.maxInt(u32)) return 0;
-    const binding = lookup(instance_id) orelse return 0;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return 0;
     defer binding.mutex.unlock();
     return if (scriptByIdLocked(binding, @intCast(tag))) |script| script.id else 0;
 }
 
 /// Returns an independently owned snapshot. Release with freeScriptSnapshot.
 pub fn snapshotScripts(instance_id: i32) []ScriptInfo {
-    const binding = lookup(instance_id) orelse return &.{};
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return &.{};
     defer binding.mutex.unlock();
     return binding.journal.snapshotLocked();
 }
 
 /// Returns an independently owned script. Release with freeScriptInfo.
 pub fn scriptById(instance_id: i32, id: u32) ?ScriptInfo {
-    const binding = lookup(instance_id) orelse return null;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return null;
     defer binding.mutex.unlock();
     return binding.journal.snapshotByIdLocked(id);
 }
 
 pub fn scriptSourceLengthById(instance_id: i32, id: u32) ?usize {
-    const binding = lookup(instance_id) orelse return null;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return null;
     defer binding.mutex.unlock();
     const script = binding.journal.findByIdLocked(id) orelse return null;
     return script.source.len;
@@ -633,8 +648,7 @@ pub fn freeScriptSnapshot(scripts: []ScriptInfo) void {
 
 /// Locations use 1-based lines and a 0 column. The caller frees the slice.
 pub fn locationsFor(instance_id: i32, url: []const u8, line: i32) []BreakLocation {
-    const binding = lookup(instance_id) orelse return &.{};
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return &.{};
     defer binding.mutex.unlock();
     var breakpoint_id: u32 = 0;
     for (binding.breakpoints.items) |bp| {
@@ -663,8 +677,7 @@ pub fn locationsFor(instance_id: i32, url: []const u8, line: i32) []BreakLocatio
 
 /// Breakpoints that match this script's url and fall on a real line. The caller frees the slice.
 pub fn breakpointsOnScript(instance_id: i32, script_id: u32) []BreakLocation {
-    const binding = lookup(instance_id) orelse return &.{};
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return &.{};
     defer binding.mutex.unlock();
     var found: ?Script = null;
     for (binding.journal.scripts.items) |script| {
@@ -691,8 +704,7 @@ pub fn breakpointsOnScript(instance_id: i32, script_id: u32) []BreakLocation {
 
 /// Locations for one breakpoint. Column is the first breakable column. The caller frees the slice.
 pub fn locationsForId(instance_id: i32, id: u32) []BreakLocation {
-    const binding = lookup(instance_id) orelse return &.{};
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return &.{};
     defer binding.mutex.unlock();
     var found: ?Breakpoint = null;
     for (binding.breakpoints.items) |bp| {
@@ -726,8 +738,7 @@ pub fn possibleBreakpoints(
     end_line0: i32,
     end_column0: i32,
 ) PossibleBreakpointsError![]BreakLocation {
-    const binding = lookup(instance_id) orelse return error.ScriptUnknown;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return error.ScriptUnknown;
     defer binding.mutex.unlock();
     for (binding.journal.scripts.items) |script| {
         if (script.id != script_id) continue;
@@ -876,8 +887,8 @@ pub const evalDebugFrameValue = debugger_eval.evalDebugFrameValue;
 pub const evalDebugFrame = debugger_eval.evalDebugFrame;
 
 fn continueWith(instance_id: i32, mode: StepMode) void {
-    const binding = lookup(instance_id) orelse return;
-    binding.mutex.lock();
+    const binding = lockBinding(instance_id) orelse return;
+    defer binding.mutex.unlock();
     binding.mode = mode;
     const n = binding.paused_url_len;
     if (n > 0) @memcpy(binding.skip_url[0..n], binding.paused_url[0..n]);
@@ -890,7 +901,6 @@ fn continueWith(instance_id: i32, mode: StepMode) void {
     binding.skip_seen_same = false;
     binding.skip_saw_deeper = false;
     refreshSteppingOrSkipPendingLocked(binding);
-    binding.mutex.unlock();
     binding.pause.store(0, .seq_cst);
 }
 
@@ -929,15 +939,8 @@ fn consumeSkip(binding: *Binding, url: []const u8, line: i32, column: i32, depth
     return false;
 }
 
-pub fn lookup(instance_id: i32) ?*Binding {
-    table_mutex.lock();
-    defer table_mutex.unlock();
-    const map = table orelse return null;
-    return map.get(instance_id);
-}
-
 /// Locks a binding while it is still pinned by the table. Callers release `binding.mutex`; detach takes the same table-then-binding order before it can remove and free the record.
-fn lockBinding(instance_id: i32) ?*Binding {
+pub fn lockBinding(instance_id: i32) ?*Binding {
     table_mutex.lock();
     const map = table orelse {
         table_mutex.unlock();
@@ -1190,7 +1193,7 @@ fn conditionPasses(binding: *Binding, expr: []const u8) bool {
     defer binding.suppress.store(0, .seq_cst);
     _ = binding.condition_source_suppression.fetchAdd(1, .seq_cst);
     defer _ = binding.condition_source_suppression.fetchSub(1, .seq_cst);
-    const wrapped = std.fmt.allocPrint(std.heap.c_allocator, "!!({s})", .{expr}) catch return false;
+    const wrapped = std.fmt.allocPrint(std.heap.c_allocator, "!!({s}\n)", .{expr}) catch return false;
     defer std.heap.c_allocator.free(wrapped);
     const result = evalDebugFrame(binding.instance_id, 0, wrapped);
     defer if (result.text.len > 0) std.heap.c_allocator.free(result.text);

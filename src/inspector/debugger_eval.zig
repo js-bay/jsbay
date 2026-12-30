@@ -49,10 +49,17 @@ pub fn copyDebugThis(instance_id: i32, frame_index: i32) ?backend.ActiveEngine.V
     const c_api = backend.ActiveEngineModule.c_api;
     const qjs = c_api.qjs;
     const local = qjs.JS_CopyDebugScope(ctx, frame_index, 0);
-    if (local.tag == backend.ActiveEngineModule.qjs.JS_TAG_EXCEPTION) return null;
+    if (local.tag == backend.ActiveEngineModule.qjs.JS_TAG_EXCEPTION) {
+        c_api.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
+        return null;
+    }
     defer backend.ActiveEngine.freeValue(ctx, local);
     const this_val = qjs.JS_GetPropertyStr(ctx, local, "this");
-    if (c_api.jsIsException(this_val) or c_api.jsIsUndefined(this_val) or c_api.jsbay_qjs_JS_IsObject(this_val) == 0) {
+    if (c_api.jsIsException(this_val)) {
+        c_api.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
+        return null;
+    }
+    if (c_api.jsIsUndefined(this_val) or c_api.jsbay_qjs_JS_IsObject(this_val) == 0) {
         backend.ActiveEngine.freeValue(ctx, this_val);
         return null;
     }
@@ -68,9 +75,13 @@ pub fn copyDebugScope(instance_id: i32, frame_index: i32, scope: u8) ?backend.Ac
     }
     if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return null;
     const ctx = engine.getContext(instance_id) orelse return null;
-    const qjs = backend.ActiveEngineModule.c_api.qjs;
+    const c_api = backend.ActiveEngineModule.c_api;
+    const qjs = c_api.qjs;
     const value = qjs.JS_CopyDebugScope(ctx, frame_index, scope);
-    if (value.tag == backend.ActiveEngineModule.qjs.JS_TAG_EXCEPTION) return null;
+    if (value.tag == backend.ActiveEngineModule.qjs.JS_TAG_EXCEPTION) {
+        c_api.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
+        return null;
+    }
     return value;
 }
 
@@ -129,38 +140,46 @@ pub fn evalDebugFrameValue(instance_id: i32, frame_index: i32, expr: []const u8)
         .strict => strict_factory_source,
         .tdz => tdz_factory_source,
     };
-    const maybe_binding = debugger.lookup(instance_id);
-    if (maybe_binding) |binding| {
-        if (binding.eval_factory_ctx) |cached_ctx| {
-            if (cached_ctx != ctx) freeEvalFactories(binding, cached_ctx);
-        }
-    }
     const helper = blk: {
-        if (maybe_binding) |binding| {
+        var suppressed = false;
+        if (debugger.lockBinding(instance_id)) |binding| {
+            defer binding.mutex.unlock();
+            if (binding.eval_factory_ctx) |cached_ctx| {
+                if (cached_ctx != ctx) freeEvalFactories(binding, cached_ctx);
+            }
             const slot: *?qjs.JSValue = switch (factory_kind) {
                 .sloppy => &binding.eval_sloppy_factory,
                 .strict => &binding.eval_strict_factory,
                 .tdz => &binding.eval_tdz_factory,
             };
             if (slot.*) |cached| break :blk c_api.jsbay_qjs_JS_DupValue(ctx, cached);
+            _ = binding.condition_source_suppression.fetchAdd(1, .seq_cst);
+            suppressed = true;
         }
+        defer if (suppressed) {
+            if (debugger.lockBinding(instance_id)) |binding| {
+                defer binding.mutex.unlock();
+                _ = binding.condition_source_suppression.fetchSub(1, .seq_cst);
+            }
+        };
         if (comptime @import("build_options").debug_eval_contract_probe) {
             _ = puts("JSBAY_DEBUG_EVAL_HELPER_COMPILED");
             _ = fflush(null);
         }
-        if (maybe_binding) |binding| _ = binding.condition_source_suppression.fetchAdd(1, .seq_cst);
-        defer if (maybe_binding) |binding| {
-            _ = binding.condition_source_suppression.fetchSub(1, .seq_cst);
-        };
         const compiled = qjs.JS_Eval(ctx, factory_source.ptr, factory_source.len, "<debugger>", qjs.JS_EVAL_TYPE_GLOBAL);
         if (c_api.jsIsException(compiled)) return .{ .exception = qjs.JS_GetException(ctx) };
         qjs.JS_MarkDebugEvalHelper(compiled);
-        if (maybe_binding) |binding| {
+        if (debugger.lockBinding(instance_id)) |binding| {
+            defer binding.mutex.unlock();
+            if (binding.eval_factory_ctx) |cached_ctx| {
+                if (cached_ctx != ctx) freeEvalFactories(binding, cached_ctx);
+            }
             const slot: *?qjs.JSValue = switch (factory_kind) {
                 .sloppy => &binding.eval_sloppy_factory,
                 .strict => &binding.eval_strict_factory,
                 .tdz => &binding.eval_tdz_factory,
             };
+            if (slot.*) |prev| c_api.jsbay_qjs_JS_FreeValue(ctx, prev);
             slot.* = compiled;
             binding.eval_factory_ctx = ctx;
             break :blk c_api.jsbay_qjs_JS_DupValue(ctx, compiled);

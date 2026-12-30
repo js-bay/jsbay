@@ -8,7 +8,7 @@ pub const CallResult = struct { exports: ActiveEngine.Value };
 pub const ExceptionSink = *const fn (ActiveEngine.Context, OwnedValue) void;
 pub const Environment = struct { exports: ActiveEngine.Value, module: ActiveEngine.Value };
 pub const Require = union(enum) {
-    module_local: *const fn (ActiveEngine.Context, []const u8) error{ Compile, CallFailed }!ActiveEngine.Value,
+    module_local: *const fn (ActiveEngine.Context, []const u8) error{ OutOfMemory, Compile, CallFailed }!ActiveEngine.Value,
     borrowed: ActiveEngine.Value,
 };
 
@@ -17,9 +17,9 @@ pub fn invoke(ctx: ActiveEngine.Context, wrapper_fn: ActiveEngine.Value, require
     defer exports_obj.deinit();
     var module_obj = OwnedValue.init(ctx, if (environment) |env| ActiveEngine.dupValue(ctx, env.module) else try newModule(ctx, exports_obj.borrow()));
     defer module_obj.deinit();
-    var filename_val = OwnedValue.init(ctx, ActiveEngine.newStringVal(ctx, filename));
+    var filename_val = OwnedValue.init(ctx, try checkAllocatedValue(ctx, ActiveEngine.newStringVal(ctx, filename)));
     defer filename_val.deinit();
-    var dirname_val = OwnedValue.init(ctx, ActiveEngine.newStringVal(ctx, dirname));
+    var dirname_val = OwnedValue.init(ctx, try checkAllocatedValue(ctx, ActiveEngine.newStringVal(ctx, dirname)));
     defer dirname_val.deinit();
     // Module require construction follows environment creation; injection stays borrowed.
     var local_require: ?OwnedValue = switch (require) {
@@ -181,10 +181,25 @@ fn consumeSpikeResult(ctx: ActiveEngine.Context, result: anytype, exception_sink
 }
 
 /// Shared framing bytes remain fingerprinted through the existing cjs_wrapper.zig path.
+/// Validate a freshly allocated engine value, draining any parked QuickJS exception on OOM.
+pub fn checkAllocatedValue(ctx: ActiveEngine.Context, value: ActiveEngine.Value) error{OutOfMemory}!ActiveEngine.Value {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        const qjs_mod = backend.ActiveEngineModule;
+        if (qjs_mod.Backend.jsIsException(value)) {
+            qjs_mod.jsbay_qjs_JS_FreeValue(ctx, qjs_mod.qjs.JS_GetException(ctx));
+            return error.OutOfMemory;
+        }
+        return value;
+    }
+    if (value == null) return error.OutOfMemory;
+    return value;
+}
+
 pub fn appendSource(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), source: []const u8) std.mem.Allocator.Error!void {
-    try buf.appendSlice(allocator, @import("../cjs_wrapper.zig").prefix);
-    try buf.appendSlice(allocator, source);
-    try buf.appendSlice(allocator, @import("../cjs_wrapper.zig").suffix);
+    const cjs_wrapper = @import("../cjs_wrapper.zig");
+    try buf.appendSlice(allocator, cjs_wrapper.prefix);
+    try buf.appendSlice(allocator, cjs_wrapper.stripBomAndShebang(source));
+    try buf.appendSlice(allocator, cjs_wrapper.suffix);
 }
 
 pub fn wrapSource(allocator: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error![]u8 {

@@ -2,6 +2,7 @@
 const adapter = @import("cjs/adapter.zig");
 
 pub const install = adapter.install;
+pub const setCacheDir = adapter.setCacheDir;
 pub const evalAsCjs = adapter.evalAsCjs;
 pub const clearCache = adapter.clearCache;
 pub const uninstall = adapter.uninstall;
