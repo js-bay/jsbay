@@ -36,7 +36,7 @@ run_swift() {
   local sdk target swift_flags
   sdk=$(xcrun --sdk macosx --show-sdk-path)
   target="$(uname -m)-apple-macos11.0"
-  swift_flags=(-O -swift-version 5 -target "$target" -sdk "$sdk" -I"$root/include")
+  swift_flags=(-O -whole-module-optimization -swift-version 5 -target "$target" -sdk "$sdk" -I"$root/include")
   xcrun --sdk macosx swiftc "${swift_flags[@]}" -emit-library -static -emit-module \
     -module-name JsBaySDK "$root/sdk/apple/Sources/JsBaySDK/JsBaySDK.swift" \
     "$root/sdk/apple/Sources/JsBaySDK/DedicatedEngineThread.swift" \
