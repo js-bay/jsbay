@@ -1,0 +1,267 @@
+//! Public contract tests for batched numeric game loops, zero-copy Float32Array backing stores, and hot-reload parity.
+
+const std = @import("std");
+const c_api = @import("../c_api.zig");
+const helpers = @import("test_helpers.zig");
+
+const API_OK: c_int = 0;
+const API_INVALID_ARGUMENT: c_int = 2;
+const API_UNSUPPORTED: c_int = 6;
+const UNDEFINED_LOCAL: u64 = 0xFFFA_0000_0000_0000;
+
+fn textArg(s: []const u8) c_api.Utf8 {
+    return .{ .data = s.ptr, .len = s.len };
+}
+
+const GAME_LOOP_SCRIPT =
+    \\function stepPos(x, y, vx, vy, dt) {
+    \\  return (x + vx * dt) + (y + vy * dt);
+    \\}
+    \\function stepRec(rec) {
+    \\  return (rec.x + rec.vx * rec.dt) + (rec.y + rec.vy * rec.dt);
+    \\}
+    \\function stepNative(n) {
+    \\  let acc = 0;
+    \\  for (let i = 0; i < n; i++) acc += hostScore(i, 2.5);
+    \\  return acc;
+    \\}
+    \\var gView = null;
+    \\function attachBuf(ab) { gView = new Float32Array(ab); }
+    \\function stepZeroCopy(n, dt) {
+    \\  let sum = 0;
+    \\  for (let i = 0; i < n; i++) {
+    \\    const b = i * 4;
+    \\    gView[b] = gView[b] + gView[b + 2] * dt;
+    \\    gView[b + 1] = gView[b + 1] + gView[b + 3] * dt;
+    \\    sum += gView[b] + gView[b + 1];
+    \\  }
+    \\  return sum;
+    \\}
+;
+
+test "c_api: game loop batched call_many_f64, record_call_many_f64, bind_local_f64, and zero-copy Float32Array deallocator contract" {
+    const alloc = std.testing.allocator;
+    const entity_count: usize = 64;
+    const backing = try alloc.alignedAlloc(f32, .@"8", entity_count * 4);
+    var backing_owned_by_vm = false;
+    defer if (!backing_owned_by_vm) alloc.free(backing);
+
+    for (0..entity_count) |i| {
+        backing[i * 4 + 0] = @as(f32, @floatFromInt(i));
+        backing[i * 4 + 1] = @as(f32, @floatFromInt(i)) * 2.0;
+        backing[i * 4 + 2] = 1.0;
+        backing[i * 4 + 3] = 0.5;
+    }
+
+    const DeallocState = struct {
+        alloc: std.mem.Allocator,
+        slice: []align(8) f32,
+        calls: usize = 0,
+        fn freeBuf(raw_ud: ?*anyopaque, _: ?*anyopaque, _: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ud orelse return));
+            self.calls += 1;
+            self.alloc.free(self.slice);
+        }
+    };
+    var dealloc_state = DeallocState{ .alloc = alloc, .slice = backing };
+
+    const NativeState = struct {
+        calls: usize = 0,
+        fn score(raw_ud: ?*anyopaque, argc: usize, args: ?[*]const f64, out_val: *f64) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw_ud orelse return API_INVALID_ARGUMENT));
+            self.calls += 1;
+            if (argc < 2 or args == null) return API_INVALID_ARGUMENT;
+            out_val.* = args.?[0] + args.?[1];
+            return API_OK;
+        }
+    };
+    var native_state = NativeState{};
+
+    {
+        const id = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(id);
+
+        var fn_val: u64 = 0;
+        var exc: u64 = 0;
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local_f64(id, textArg("hostScore"), NativeState.score, &native_state, null, &fn_val, &exc));
+        defer _ = c_api.jsbay_value_release(fn_val);
+
+        var eval_val: u64 = 0;
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(id, textArg(GAME_LOOP_SCRIPT), textArg("game_loop.js"), null, &eval_val, &exc));
+        defer _ = c_api.jsbay_value_release(eval_val);
+
+        var keys: [5]u64 = .{ 0, 0, 0, 0, 0 };
+        const key_names = [_][]const u8{ "x", "y", "vx", "vy", "dt" };
+        for (key_names, 0..) |name, ki| {
+            try std.testing.expectEqual(API_OK, c_api.jsbay_key_create(id, textArg(name), &keys[ki]));
+        }
+        defer for (keys) |k| {
+            _ = c_api.jsbay_key_release(k);
+        };
+
+        const Runner = struct {
+            keys: [5]u64,
+            backing: []align(8) f32,
+            dealloc_state: *DeallocState,
+            backing_owned: *bool,
+            ok: bool = false,
+
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
+                var global: u64 = 0;
+                var fn_pos: u64 = 0;
+                var fn_rec: u64 = 0;
+                var fn_nat: u64 = 0;
+                var fn_attach: u64 = 0;
+                var fn_zc: u64 = 0;
+                var lex: u64 = 0;
+
+                if (c_api.jsbay_local_global(scope, &global) != API_OK) return API_INVALID_ARGUMENT;
+                if (c_api.jsbay_local_get(scope, global, textArg("stepPos"), &fn_pos, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (c_api.jsbay_local_get(scope, global, textArg("stepRec"), &fn_rec, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (c_api.jsbay_local_get(scope, global, textArg("stepNative"), &fn_nat, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (c_api.jsbay_local_get(scope, global, textArg("attachBuf"), &fn_attach, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (c_api.jsbay_local_get(scope, global, textArg("stepZeroCopy"), &fn_zc, &lex) != API_OK) return API_INVALID_ARGUMENT;
+
+                // Attach zero-copy backing store.
+                var ab: u64 = 0;
+                var attach_res: u64 = 0;
+                if (c_api.jsbay_local_new_array_buffer_no_copy(
+                    scope,
+                    self.backing.ptr,
+                    self.backing.len * @sizeOf(f32),
+                    DeallocState.freeBuf,
+                    self.dealloc_state,
+                    &ab,
+                ) != API_OK) return API_INVALID_ARGUMENT;
+                self.backing_owned.* = true;
+                if (c_api.jsbay_local_call_1(scope, fn_attach, UNDEFINED_LOCAL, ab, &attach_res, &lex) != API_OK) return API_INVALID_ARGUMENT;
+
+                // Batched positional and record calls with identical columnar data.
+                var rows: [entity_count * 5]f64 = undefined;
+                for (0..entity_count) |i| {
+                    rows[i * 5 + 0] = @floatFromInt(i);
+                    rows[i * 5 + 1] = @as(f64, @floatFromInt(i)) * 2.0;
+                    rows[i * 5 + 2] = 1.0;
+                    rows[i * 5 + 3] = 0.5;
+                    rows[i * 5 + 4] = 2.0;
+                }
+                var pos_last: f64 = 0;
+                var pos_done: usize = 0;
+                if (c_api.jsbay_local_call_many_f64(scope, fn_pos, UNDEFINED_LOCAL, &rows, entity_count, 5, 0, &pos_last, &pos_done, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (pos_done != entity_count) return API_INVALID_ARGUMENT;
+
+                var rec_last: f64 = 0;
+                var rec_done: usize = 0;
+                if (c_api.jsbay_local_record_call_many_f64(scope, fn_rec, UNDEFINED_LOCAL, &self.keys, 5, &rows, entity_count, 5, 0, &rec_last, &rec_done, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (rec_done != entity_count or @abs(pos_last - rec_last) > 1e-9) return API_INVALID_ARGUMENT;
+
+                // JS -> native f64 callback batch.
+                const nat_arg = [_]f64{16.0};
+                var nat_out: f64 = 0;
+                if (c_api.jsbay_local_call_many_f64(scope, fn_nat, UNDEFINED_LOCAL, &nat_arg, 1, 1, 0, &nat_out, null, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (@abs(nat_out - 160.0) > 1e-9) return API_INVALID_ARGUMENT;
+
+                // Zero-copy Float32Array in-place mutation visible on host.
+                const zc_args = [_]f64{ @floatFromInt(entity_count), 2.0 };
+                var zc_out: f64 = 0;
+                if (c_api.jsbay_local_call_many_f64(scope, fn_zc, UNDEFINED_LOCAL, &zc_args, 1, 2, 0, &zc_out, null, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (@abs(self.backing[0] - 2.0) > 1e-5 or @abs(self.backing[1] - 1.0) > 1e-5) return API_INVALID_ARGUMENT;
+
+                self.ok = true;
+                return API_OK;
+            }
+        };
+
+        var runner = Runner{
+            .keys = keys,
+            .backing = backing,
+            .dealloc_state = &dealloc_state,
+            .backing_owned = &backing_owned_by_vm,
+        };
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Runner.run, &runner));
+        try std.testing.expect(runner.ok);
+        try std.testing.expectEqual(@as(usize, 16), native_state.calls);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), dealloc_state.calls);
+}
+
+test "c_api: 30-cycle hot-reload and bytecode reload parity contract" {
+    const script =
+        \\function tickEntity(x, y, vx, vy, dt) {
+        \\  return hostMix(x + vx * dt, y + vy * dt);
+        \\}
+    ;
+
+    const Host = struct {
+        fn mix(_: ?*anyopaque, argc: usize, args: ?[*]const f64, out_val: *f64) callconv(.c) c_int {
+            if (argc < 2 or args == null) return API_INVALID_ARGUMENT;
+            out_val.* = args.?[0] * 2.0 + args.?[1];
+            return API_OK;
+        }
+    };
+
+    var bytecode: c_api.Bytes = .{ .data = null, .len = 0 };
+    var has_bytecode = false;
+    {
+        const compiler_id = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(compiler_id);
+        var exc: u64 = 0;
+        const bc_status = c_api.jsbay_engine_compile_bytecode(compiler_id, textArg(script), textArg("tick.js"), &bytecode, &exc);
+        if (bc_status == API_OK) {
+            has_bytecode = true;
+        } else {
+            try std.testing.expectEqual(API_UNSUPPORTED, bc_status);
+        }
+    }
+    defer if (has_bytecode) c_api.jsbay_free_bytes(bytecode);
+
+    var expected_result: ?f64 = null;
+    for (0..30) |cycle| {
+        const id = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(id);
+
+        var fn_val: u64 = 0;
+        var exc: u64 = 0;
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local_f64(id, textArg("hostMix"), Host.mix, null, null, &fn_val, &exc));
+        defer _ = c_api.jsbay_value_release(fn_val);
+
+        var load_val: u64 = 0;
+        if (has_bytecode and (cycle % 2 == 1)) {
+            try std.testing.expectEqual(API_OK, c_api.jsbay_engine_run_bytecode(id, bytecode.data, bytecode.len, &load_val, &exc));
+        } else {
+            try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(id, textArg(script), textArg("tick.js"), null, &load_val, &exc));
+        }
+        defer _ = c_api.jsbay_value_release(load_val);
+
+        const TickRunner = struct {
+            out: f64 = 0,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
+                var global: u64 = 0;
+                var fn_tick: u64 = 0;
+                var lex: u64 = 0;
+                if (c_api.jsbay_local_global(scope, &global) != API_OK) return API_INVALID_ARGUMENT;
+                if (c_api.jsbay_local_get(scope, global, textArg("tickEntity"), &fn_tick, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                const args = [_]f64{
+                    1.0, 2.0, 0.5, 0.25, 4.0,
+                    3.0, 4.0, 1.5, 0.5,  2.0,
+                };
+                var done: usize = 0;
+                if (c_api.jsbay_local_call_many_f64(scope, fn_tick, UNDEFINED_LOCAL, &args, 2, 5, 0, &self.out, &done, &lex) != API_OK) return API_INVALID_ARGUMENT;
+                if (done != 2) return API_INVALID_ARGUMENT;
+                return API_OK;
+            }
+        };
+        var tr = TickRunner{};
+        try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, TickRunner.run, &tr));
+        if (expected_result) |exp| {
+            try std.testing.expectApproxEqAbs(exp, tr.out, 1e-9);
+        } else {
+            expected_result = tr.out;
+            // (3 + 1.5*2)*2 + (4 + 0.5*2) = 12 + 5 = 17
+            try std.testing.expectApproxEqAbs(17.0, tr.out, 1e-9);
+        }
+    }
+}

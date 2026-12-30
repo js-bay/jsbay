@@ -173,21 +173,30 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
         .vm_ctx = ctx,
     };
     mutex.lock();
-    const slot = bindings.items.len;
-    if (slot > std.math.maxInt(i32)) {
-        mutex.unlock();
-        alloc.free(name_z);
-        alloc.destroy(binding);
-        return .out_of_memory;
-    }
-    const reg_alloc = registry_allocator orelse alloc;
-    binding.slot_id = slot;
-    bindings.append(reg_alloc, binding) catch {
-        mutex.unlock();
-        alloc.free(name_z);
-        alloc.destroy(binding);
-        return .out_of_memory;
+    const slot = blk: {
+        for (bindings.items, 0..) |*entry, idx| {
+            if (entry.* == null) {
+                entry.* = binding;
+                break :blk idx;
+            }
+        }
+        const next = bindings.items.len;
+        if (next > std.math.maxInt(i32)) {
+            mutex.unlock();
+            alloc.free(name_z);
+            alloc.destroy(binding);
+            return .out_of_memory;
+        }
+        const reg_alloc = registry_allocator orelse alloc;
+        bindings.append(reg_alloc, binding) catch {
+            mutex.unlock();
+            alloc.free(name_z);
+            alloc.destroy(binding);
+            return .out_of_memory;
+        };
+        break :blk next;
     };
+    binding.slot_id = slot;
     mutex.unlock();
 
     // QuickJS stores the magic parameter in int16_t; fall back to closure func_data above INT16_MAX.
@@ -256,6 +265,12 @@ fn destroyBinding(binding: *Binding, run_finalize: bool) void {
 fn addBinding(binding: *Binding) ?usize {
     mutex.lock();
     defer mutex.unlock();
+    for (bindings.items, 0..) |*entry, idx| {
+        if (entry.* == null) {
+            entry.* = binding;
+            return idx;
+        }
+    }
     const slot = bindings.items.len;
     if (slot > std.math.maxInt(i32)) return null;
     const reg_alloc = registry_allocator orelse binding.allocator;
@@ -775,18 +790,25 @@ pub fn dropInstance(id: i32) void {
     }
 }
 
-inline fn bindingAbortCheck(binding: *const Binding) ?[*:0]const u8 {
-    if (binding.inst) |inst| {
-        const flags = inst.op_flags.load(.acquire);
-        if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) return "native binding is gone";
-        if ((flags & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
-            if (inst.control_state) |ctrl| if (runtime_control.shouldAbortFast(ctrl)) return "execution interrupted";
-        }
+noinline fn bindingAbortCheckSlow(inst: *const instance_map.EngineInstance, flags: u32) ?[*:0]const u8 {
+    @branchHint(.cold);
+    if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) return "native binding is gone";
+    if ((flags & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
+        if (inst.control_state) |ctrl| if (runtime_control.shouldAbortFast(ctrl)) return "execution interrupted";
     }
     return null;
 }
 
-fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, binding: *const Binding) qjs.JSValue {
+inline fn bindingAbortCheck(binding: *const Binding) ?[*:0]const u8 {
+    if (binding.inst) |inst| {
+        const flags = inst.op_flags.load(.acquire);
+        if (flags == 0) return null;
+        return bindingAbortCheckSlow(inst, flags);
+    }
+    return null;
+}
+
+inline fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, binding: *const Binding) qjs.JSValue {
     const m = backend.ActiveEngineModule;
     if (bindingAbortCheck(binding)) |msg| return statusException(ctx, msg);
     const f64_cb = binding.f64_callback orelse return statusException(ctx, "native binding is gone");
@@ -824,7 +846,13 @@ fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, bind
     var out_val: f64 = 0;
     const rc = f64_cb(binding.user_data, count, if (count == 0) null else args_slice.ptr, &out_val);
     if (rc == 0) {
-        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
+            if (out_val >= -2147483648.0 and out_val <= 2147483647.0) {
+                const iv: i32 = @intFromFloat(out_val);
+                if (@as(f64, @floatFromInt(iv)) == out_val and @as(u64, @bitCast(out_val)) != @as(u64, @bitCast(@as(f64, -0.0)))) {
+                    return .{ .u = .{ .int32 = iv }, .tag = m.qjs.JS_TAG_INT };
+                }
+            }
             return .{ .u = .{ .float64 = out_val }, .tag = m.qjs.JS_TAG_FLOAT64 };
         }
         return m.qjs.JS_NewFloat64(ctx, out_val);

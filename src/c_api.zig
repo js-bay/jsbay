@@ -502,6 +502,7 @@ pub export fn jsbay_engine_destroy(engine_raw: u64) c_int {
         native_sync.cancelForInstance(id);
     }
     engine.destroyForGeneration(id, generation);
+    engine_handle.releaseInstanceId(id);
     return API_OK;
 }
 
