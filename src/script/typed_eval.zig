@@ -15,6 +15,7 @@ pub const Result = struct {
 
 const source_url_cache_envelope = backend.active_traits.uses_quickjs_c_api and @import("build_options").inspector;
 const identity_cache = @import("../inspector/source_identity_cache.zig");
+const bytecode_envelope = @import("bytecode_envelope.zig");
 const CacheArtifact = identity_cache.Artifact;
 
 pub fn evaluate(ctx: ActiveEngine.Context, source: []const u8, filename: []const u8, cache_dir: []const u8, version: []const u8) Result {
@@ -50,10 +51,7 @@ fn evaluateQuickJs(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineI
     const qjs = module.qjs;
     if (!module.lifecycle.enterJs(ctx)) return .{ .out_of_memory = true };
     defer module.lifecycle.leaveJs(ctx);
-    // Capture the original exception before draining jobs, which may throw too.
-    defer {
-        if (drain_jobs and !isTeardownPendingKnown(ctx, inst)) ActiveEngine.processPendingJobs(ctx);
-    }
+    // Drain pending jobs after evaluation and surface microtask-drain interrupts as errors.
 
     const gpa = std.heap.c_allocator;
     const path = cacheFile(source, filename, cache_dir, version);
@@ -71,25 +69,29 @@ fn evaluateQuickJs(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineI
             defer gpa.free(bytes);
             const artifact: ?CacheArtifact = if (comptime source_url_cache_envelope) identity_cache.decode(bytes) else .{ .bytecode = bytes, .effective_url = filename };
             if (artifact) |entry| {
-                const compiled = qjs.JS_ReadObject(ctx, entry.bytecode.ptr, entry.bytecode.len, 1);
-                if (!c.jsIsException(compiled)) {
-                    if (comptime backend.supportsSourceJournal(backend.active_backend) and @import("build_options").inspector) {
-                        if (comptime source_url_cache_envelope) {
-                            const effective_url_z = gpa.dupeSentinel(u8, entry.effective_url, 0) catch {
-                                c.jsbay_qjs_JS_FreeValue(ctx, compiled);
-                                return .{ .out_of_memory = true };
-                            };
-                            defer gpa.free(effective_url_z);
-                            _ = qjs.JS_RebindScriptTag(ctx, compiled, effective_url_z.ptr, source.ptr, source.len);
-                        } else {
-                            _ = qjs.JS_RebindScriptTag(ctx, compiled, filename_z.ptr, source.ptr, source.len);
+                if (bytecode_envelope.unwrap(entry.bytecode)) |payload| {
+                    const compiled = qjs.JS_ReadObject(ctx, payload.ptr, payload.len, 1);
+                    if (!c.jsIsException(compiled)) {
+                        if (comptime backend.supportsSourceJournal(backend.active_backend) and @import("build_options").inspector) {
+                            if (comptime source_url_cache_envelope) {
+                                const effective_url_z = gpa.dupeSentinel(u8, entry.effective_url, 0) catch {
+                                    c.jsbay_qjs_JS_FreeValue(ctx, compiled);
+                                    return .{ .out_of_memory = true };
+                                };
+                                defer gpa.free(effective_url_z);
+                                _ = qjs.JS_RebindScriptTag(ctx, compiled, effective_url_z.ptr, source.ptr, source.len);
+                            } else {
+                                _ = qjs.JS_RebindScriptTag(ctx, compiled, filename_z.ptr, source.ptr, source.len);
+                            }
                         }
+                        // JS_EvalFunction consumes compiled even when the script throws. A runtime exception is never a reason to execute source again.
+                        return finishQuickJsEval(ctx, inst, quickJsResult(ctx, qjs.JS_EvalFunction(ctx, compiled), true), drain_jobs);
                     }
-                    // JS_EvalFunction consumes compiled even when the script throws. A runtime exception is never a reason to execute source again.
-                    return quickJsResult(ctx, qjs.JS_EvalFunction(ctx, compiled), true);
+                    c.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
+                    cache.deleteFile(file);
+                } else {
+                    cache.deleteFile(file);
                 }
-                c.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
-                cache.deleteFile(file);
             } else {
                 cache.deleteFile(file);
             }
@@ -111,24 +113,38 @@ fn evaluateQuickJs(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineI
         defer if (comptime source_url_cache_envelope) {
             if (source_url != null) qjs.js_free(ctx, source_url);
         };
-        if (c.jsIsException(compiled)) return quickJsResult(ctx, compiled, false);
+        if (c.jsIsException(compiled)) return finishQuickJsEval(ctx, inst, quickJsResult(ctx, compiled, false), drain_jobs);
         var size: usize = 0;
         const bytes = qjs.JS_WriteObject(ctx, &size, compiled, 1);
         if (bytes != null) {
-            if (comptime source_url_cache_envelope) {
-                if (source_url != null) writeCacheArtifact(file, std.mem.span(source_url), bytes[0..size]);
-            } else {
-                cache.writeBytes(file, bytes[0..size]);
-            }
+            if (bytecode_envelope.wrap(gpa, bytes[0..size])) |wrapped| {
+                defer gpa.free(wrapped);
+                if (comptime source_url_cache_envelope) {
+                    if (source_url != null) writeCacheArtifact(file, std.mem.span(source_url), wrapped);
+                } else {
+                    cache.writeBytes(file, wrapped);
+                }
+            } else |_| {}
             qjs.js_free(ctx, bytes);
         } else {
             // Serialization failure affects persistence only. The already compiled program is still executed exactly once.
             c.jsbay_qjs_JS_FreeValue(ctx, qjs.JS_GetException(ctx));
         }
-        return quickJsResult(ctx, qjs.JS_EvalFunction(ctx, compiled), false);
+        return finishQuickJsEval(ctx, inst, quickJsResult(ctx, qjs.JS_EvalFunction(ctx, compiled), false), drain_jobs);
     }
 
-    return quickJsResult(ctx, qjs.JS_Eval(ctx, source_z.ptr, source_z.len, filename_z.ptr, qjs.JS_EVAL_TYPE_GLOBAL), false);
+    return finishQuickJsEval(ctx, inst, quickJsResult(ctx, qjs.JS_Eval(ctx, source_z.ptr, source_z.len, filename_z.ptr, qjs.JS_EVAL_TYPE_GLOBAL), false), drain_jobs);
+}
+
+fn finishQuickJsEval(ctx: ActiveEngine.Context, inst: ?*const instance_map.EngineInstance, result: Result, drain_jobs: bool) Result {
+    if (drain_jobs and !isTeardownPendingKnown(ctx, inst)) {
+        ActiveEngine.processPendingJobs(ctx);
+        if (backend.takePendingJobDrainInterrupted(ctx) and result.exception == null and !result.out_of_memory) {
+            if (result.value) |v| ActiveEngine.freeValue(ctx, v);
+            return .{ .exception = backend.newInterruptedError(ctx), .cache_hit = result.cache_hit };
+        }
+    }
+    return result;
 }
 
 fn writeCacheArtifact(path: []const u8, effective_url: []const u8, bytecode: []const u8) void {

@@ -65,6 +65,7 @@ enum : uint32_t {
     kFlagLazyPrimitive = 1u << 7,
     kFlagBorrowedLocal = 1u << 8,
     kFlagStackBorrowed = 1u << 9,
+    kFlagWeakBorrowed = 1u << 10,
 };
 
 int kNullSentinelStorage = 0;
@@ -109,6 +110,8 @@ inline int32_t jsDoubleToInt32(double d) {
     return static_cast<int32_t>(static_cast<uint32_t>(rem));
 }
 
+struct WeakNode;
+
 struct V8ValBox {
     v8::Isolate *isolate = nullptr;
     v8::Global<v8::Value> global;
@@ -120,6 +123,7 @@ struct V8ValBox {
     V8ValBox *prev = nullptr;
     V8ValBox *next = nullptr;
     bool unlinked = false;
+    WeakNode *borrowed_weak = nullptr;
 };
 
 struct TlsBoxPool {
@@ -152,6 +156,7 @@ inline V8ValBox *allocBox() {
         b->prev = nullptr;
         b->next = nullptr;
         b->unlinked = false;
+        b->borrowed_weak = nullptr;
         return b;
     }
     return new (std::nothrow) V8ValBox();
@@ -180,6 +185,9 @@ struct WeakNode {
     bool fired = false;
     WeakNode *prev = nullptr;
     WeakNode *next = nullptr;
+    V8ValBox *borrowed = nullptr;
+
+    ~WeakNode() { delete borrowed; }
 };
 
 struct ExternalBox {
@@ -582,6 +590,11 @@ v8::Local<v8::Value> toLocal(JsbayV8Context *c, V8Value v) {
     if (v == kFalseSentinel) return v8::False(isolate);
     if (v == kTrueSentinel) return v8::True(isolate);
     auto *box = static_cast<V8ValBox *>(v);
+    if ((box->flags & kFlagWeakBorrowed) != 0) {
+        WeakNode *node = box->borrowed_weak;
+        if (!node || !node->ctx || node->fired || node->weak.IsEmpty()) return v8::Undefined(isolate);
+        return node->weak.Get(isolate);
+    }
     if ((box->flags & kFlagBorrowedLocal) != 0) return box->borrowed_local;
     if ((box->flags & kFlagLazyPrimitive) != 0) return v8::Number::New(isolate, box->num_val);
     if (box->unlinked || box->global.IsEmpty()) return v8::Undefined(isolate);
@@ -2714,6 +2727,15 @@ extern "C" V8Value v8_new_array(JsbayV8Context *c, uint32_t len) {
 extern "C" V8Value v8_dup(JsbayV8Context *c, V8Value v) {
     if (isPrimitiveSentinel(v)) return v;
     auto *box = static_cast<V8ValBox *>(v);
+    if ((box->flags & kFlagWeakBorrowed) != 0) {
+        WeakNode *node = box->borrowed_weak;
+        if (!node || !node->ctx || !node->ctx->rt || node->fired || node->weak.IsEmpty()) return nullptr;
+        JsbayV8Context *owner = node->ctx;
+        ScopeGuard guard(owner);
+        v8::Local<v8::Value> lv = node->weak.Get(owner->rt->isolate);
+        if (lv.IsEmpty()) return nullptr;
+        return retainLocal(owner, lv);
+    }
     if ((box->flags & kFlagStackBorrowed) != 0) {
         JsbayV8Context *owner = box->owner_ctx ? box->owner_ctx : c;
         if (!owner || !owner->rt) return nullptr;
@@ -2734,7 +2756,7 @@ extern "C" V8Value v8_dup(JsbayV8Context *c, V8Value v) {
 extern "C" void v8_free_value(JsbayV8Context *c, V8Value v) {
     if (isPrimitiveSentinel(v)) return;
     auto *box = static_cast<V8ValBox *>(v);
-    if ((box->flags & kFlagStackBorrowed) != 0) return;
+    if ((box->flags & (kFlagStackBorrowed | kFlagWeakBorrowed)) != 0) return;
     if (box->refcount.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (!box->unlinked && box->owner_ctx && (!c || c == box->owner_ctx)) {
         JsbayV8Context *owner = box->owner_ctx;
@@ -4762,7 +4784,17 @@ extern "C" V8Value v8_weak_ref_get_live(JsbayV8Context *c, void *weak_ref) {
         node->fired = true;
         return nullptr;
     }
-    return retainLocal(c, lv);
+    if (!node->borrowed) {
+        auto *box = new (std::nothrow) V8ValBox();
+        if (!box) return nullptr;
+        box->isolate = c->rt->isolate;
+        box->flags = valueTypeFlags(lv) | kFlagWeakBorrowed;
+        box->owner_ctx = c;
+        box->unlinked = true;
+        box->borrowed_weak = node;
+        node->borrowed = box;
+    }
+    return node->borrowed;
 }
 
 extern "C" void v8_weak_ref_release(JsbayV8Context *c, void *weak_ref) {

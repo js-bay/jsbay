@@ -506,7 +506,18 @@ pub fn isArray(ctx: Context, val: Value) bool {
 
 pub fn sameValue(ctx: Context, a: Value, b: Value) bool {
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
-    return jsc.JSValueIsStrictEqual(ctx_ref, common.liftValue(ctx_ref, a), common.liftValue(ctx_ref, b));
+    const la = common.liftValue(ctx_ref, a);
+    const lb = common.liftValue(ctx_ref, b);
+    if (jsc.JSValueIsNumber(ctx_ref, la) and jsc.JSValueIsNumber(ctx_ref, lb)) {
+        var exc: jsc.JSValueRef = null;
+        const na = jsc.JSValueToNumber(ctx_ref, la, &exc);
+        if (exc != null) return false;
+        const nb = jsc.JSValueToNumber(ctx_ref, lb, &exc);
+        if (exc != null) return false;
+        if (std.math.isNan(na) and std.math.isNan(nb)) return true;
+        return @as(u64, @bitCast(na)) == @as(u64, @bitCast(nb));
+    }
+    return jsc.JSValueIsStrictEqual(ctx_ref, la, lb);
 }
 
 // ---- Type extraction ----
@@ -524,7 +535,8 @@ pub fn toInt32(ctx: Context, val: Value) ?i32 {
     if (common.isSentinel(val)) return 0;
     var exc: jsc.JSValueRef = null;
     const d = jsc.JSValueToNumber(@ptrCast(ctx), val, &exc);
-    if (exc != null or !std.math.isFinite(d)) return null;
+    if (exc != null) return null;
+    if (!std.math.isFinite(d) or d == 0.0) return 0;
     const rem = @rem(@trunc(d), 4294967296.0);
     return @bitCast(@as(u32, @intFromFloat(if (rem < 0.0) rem + 4294967296.0 else rem)));
 }

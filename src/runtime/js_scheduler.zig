@@ -210,6 +210,10 @@ pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
 
 /// Drain microtasks for the instance.
 pub fn checkpointInstance(instance_id: i32) void {
+    const gate = @import("scheduler_gate.zig");
+    const previous = gate.preserve_interrupted_jobs;
+    gate.preserve_interrupted_jobs = true;
+    defer gate.preserve_interrupted_jobs = previous;
     const instance = instance_map.getInstance(instance_id) orelse return;
     var cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else execution_cpu.Scope{};
     defer cpu_scope.end();

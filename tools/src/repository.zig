@@ -256,7 +256,7 @@ fn copyTree(c: Context, source: []const u8, destination: []const u8, exclude_git
 }
 
 pub fn validatePatchEngineArgs(args: []const []const u8, ng: bool) !void {
-    if (args.len != @as(usize, if (ng) 6 else 7)) return error.Usage;
+    if (args.len != @as(usize, if (ng) 7 else 8)) return error.Usage;
 }
 
 fn patchEngine(c: Context, args: []const []const u8, ng: bool) !void {

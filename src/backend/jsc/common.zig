@@ -361,7 +361,10 @@ pub fn jsonStringify(ctx_ref: jsc.JSContextRef, val: jsc.JSValueRef) ?[]const u8
     if (val == null) return null;
     var exc: jsc.JSValueRef = null;
     const js_str = jsc.JSValueCreateJSONString(ctx_ref, val, 0, &exc);
-    if (js_str == null) return null;
+    if (exc != null or js_str == null) {
+        if (js_str != null) jsc.JSStringRelease(js_str);
+        return null;
+    }
     defer jsc.JSStringRelease(js_str);
     return jsStringToOwned(js_str);
 }

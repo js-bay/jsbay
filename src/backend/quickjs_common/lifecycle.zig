@@ -176,12 +176,19 @@ pub fn create(
                 defer std.heap.c_allocator.free(src);
                 exec.syncStackTopForJs(ctx);
                 const result = qjs.JS_Eval(ctx, src.ptr, src.len, fname.ptr, qjs.JS_EVAL_TYPE_GLOBAL);
-                // JavaScript jobs belong to this eval turn even when evaluation throws.
-                defer processPendingJobs(ctx);
 
                 if (c.jsIsException(result)) {
+                    // JavaScript jobs belong to this eval turn even when evaluation throws.
+                    defer _ = exec.takePendingJobDrainInterrupted(ctx);
+                    defer processPendingJobs(ctx);
                     const msg = exception.getAndFormatException(ctx);
                     return .{ .result = null, .err = msg orelse "JavaScript error", .err_is_heap = msg != null };
+                }
+
+                processPendingJobs(ctx);
+                if (exec.takePendingJobDrainInterrupted(ctx)) {
+                    c.jsbay_qjs_JS_FreeValue(ctx, result);
+                    return .{ .result = null, .err = "InternalError: interrupted", .err_is_heap = false };
                 }
 
                 if (!stringify_result) {

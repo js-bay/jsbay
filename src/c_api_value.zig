@@ -189,7 +189,10 @@ pub export fn jsbay_engine_evaluate(engine_raw: u64, source_arg: Utf8, filename_
     defer op.deinit();
     @import("inspector/debugger.zig").clearExceptionHold(id);
     const result = typed_eval.evaluateForInstanceNoDrain(op.ctx, inst, source, filename, cache_dir, cache_version);
-    if (!drainApiJobs(&op)) {
+    _ = backend.takePendingJobDrainInterrupted(op.ctx);
+    const drained = drainApiJobs(&op);
+    const drain_interrupted = backend.takePendingJobDrainInterrupted(op.ctx);
+    if (!drained) {
         if (result.value) |value| ActiveEngine.freeValue(op.ctx, value);
         if (result.exception) |exception| ActiveEngine.freeValue(op.ctx, exception);
         return API_INSTANCE_NOT_FOUND;
@@ -205,6 +208,13 @@ pub export fn jsbay_engine_evaluate(engine_raw: u64, source_arg: Utf8, filename_
         // Time-limit / requestInterrupt both surface as JS exceptions; memory-limit OOM may also.
         maybeFireInterrupted(id);
         const stored = apiStore(id, exception, out_exception);
+        return if (stored == API_OK) 1 else stored;
+    }
+    if (drain_interrupted) {
+        if (result.value) |value| ActiveEngine.freeValue(op.ctx, value);
+        maybeFireInterrupted(id);
+        const exc = backend.newInterruptedError(op.ctx);
+        const stored = apiStore(id, exc, out_exception);
         return if (stored == API_OK) 1 else stored;
     }
     if (result.value) |value| return apiStore(id, value, out_value);

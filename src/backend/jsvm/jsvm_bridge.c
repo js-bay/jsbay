@@ -4962,8 +4962,7 @@ JsvmValue jsvm_weak_ref_get_live(JsvmContext *ctx, void *weak_ref) {
     JSVM_Value jv = NULL;
     JsvmValue res = NULL;
     if (OH_JSVM_GetReferenceValue(ctx->env, box->weak_ref, &jv) == JSVM_OK && jv != NULL) {
-        /* Independently retained so the returned slot outlives the weak-ref box. */
-        res = wrap(ctx, jv);
+        res = &box->borrowed_slot;
     }
     jsvm_close_scope(ctx, hs);
     return res;

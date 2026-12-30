@@ -470,17 +470,29 @@ pub fn Module(comptime Host: type) type {
                     json_writer.sendInvalidParams(state, session_id, request_id, "callFrameId");
                     return true;
                 }
-                const box = state.allocator.create(request_box.RequestBox) catch return true;
+                const box = state.allocator.create(request_box.RequestBox) catch {
+                    json_writer.sendError(state, session_id, request_id, -32000, "Out of memory");
+                    return true;
+                };
+                const expr_copy = state.allocator.dupe(u8, expression) catch {
+                    state.allocator.destroy(box);
+                    json_writer.sendError(state, session_id, request_id, -32000, "Out of memory");
+                    return true;
+                };
                 box.* = .{
                     .state = state,
                     .session_id = session_id,
                     .request_id = request_id,
                     .run_fn = runEvalOnCallFrame,
-                    .expression = state.allocator.dupe(u8, expression) catch &.{},
+                    .expression = expr_copy,
                     .frame_index = frame_index,
                 };
                 if (stringField(params, "objectGroup")) |group| {
-                    box.object_group = state.allocator.dupe(u8, group) catch &.{};
+                    box.object_group = state.allocator.dupe(u8, group) catch {
+                        request_box.freeRequestBox(state.allocator, box);
+                        json_writer.sendError(state, session_id, request_id, -32000, "Out of memory");
+                        return true;
+                    };
                 }
                 if (!request_box.postJsRequest(state, box)) {
                     request_box.freeRequestBox(state.allocator, box);

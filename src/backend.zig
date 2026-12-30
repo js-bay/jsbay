@@ -579,3 +579,18 @@ pub fn traitsFor(comptime tag: BackendType) Traits {
 }
 
 pub const active_traits: Traits = traitsFor(active_backend);
+
+pub fn takePendingJobDrainInterrupted(ctx: ActiveEngine.Context) bool {
+    if (comptime isQuickJsApiBackend(active_backend)) {
+        return ActiveEngineModule.takePendingJobDrainInterrupted(ctx);
+    }
+    return false;
+}
+
+pub fn newInterruptedError(ctx: ActiveEngine.Context) ActiveEngine.Value {
+    if (comptime isQuickJsApiBackend(active_backend)) {
+        _ = ActiveEngineModule.qjs.JS_ThrowInternalError(ctx, "interrupted");
+        return ActiveEngineModule.qjs.JS_GetException(ctx);
+    }
+    return ActiveEngine.newStringVal(ctx, "InternalError: interrupted");
+}

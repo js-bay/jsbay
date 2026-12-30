@@ -46,19 +46,26 @@ pub fn create(comptime c: type, comptime instance_map: type, comptime host_value
             };
 
             mutex.lock();
-            const slot = slots.items.len;
+            const reused: ?usize = for (slots.items, 0..) |entry, idx| {
+                if (entry == null) break idx;
+            } else null;
+            const slot = reused orelse slots.items.len;
             if (slot > std.math.maxInt(c_int)) {
                 mutex.unlock();
                 std.heap.c_allocator.free(name_z);
                 std.heap.c_allocator.destroy(binding);
                 return false;
             }
-            slots.append(std.heap.c_allocator, binding) catch {
-                mutex.unlock();
-                std.heap.c_allocator.free(name_z);
-                std.heap.c_allocator.destroy(binding);
-                return false;
-            };
+            if (reused) |idx| {
+                slots.items[idx] = binding;
+            } else {
+                slots.append(std.heap.c_allocator, binding) catch {
+                    mutex.unlock();
+                    std.heap.c_allocator.free(name_z);
+                    std.heap.c_allocator.destroy(binding);
+                    return false;
+                };
+            }
             mutex.unlock();
 
             const global = qjs.JS_GetGlobalObject(ctx);
@@ -139,6 +146,8 @@ pub fn create(comptime c: type, comptime instance_map: type, comptime host_value
             var slot_i64: i64 = 0;
             if (qjs.JS_ToInt64(ctx, &slot_i64, func_data[0]) < 0 or slot_i64 < 0) return c.JS_EXCEPTION;
             const call = lookup(@intCast(slot_i64)) orelse return c.JS_EXCEPTION;
+            const ctx_instance_id: i32 = @bitCast(@as(u32, @truncate(@intFromPtr(qjs.JS_GetContextOpaque(ctx)))));
+            if (call.instance_id != ctx_instance_id) return c.JS_EXCEPTION;
             const n: usize = if (argc > 0) @intCast(argc) else 0;
 
             var small: [8]host_value.HostValue = undefined;

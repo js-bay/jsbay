@@ -5,6 +5,9 @@ pub const Hook = struct {
     enter: *const fn (?*anyopaque) bool,
     leave: *const fn (?*anyopaque) void,
 };
+/// Set only while the event loop drains a queued task, whose interrupted microtasks resume on a later turn.
+pub threadlocal var preserve_interrupted_jobs: bool = false;
+
 var hook: ?Hook = null;
 var hook_mutex: wake_loop.Mutex = .{};
 pub fn set(value: Hook) void {

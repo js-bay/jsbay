@@ -3,17 +3,17 @@ const repository = @import("repository.zig");
 const Dir = std.Io.Dir;
 
 test "patch engine argument count matches the backend patch list" {
-    var quickjs_args: [7][]const u8 = undefined;
+    var quickjs_args: [8][]const u8 = undefined;
     @memset(&quickjs_args, "patch");
     quickjs_args[0] = "source";
     quickjs_args[1] = "destination";
     try repository.validatePatchEngineArgs(&quickjs_args, false);
-    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_args[0..6], false));
+    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_args[0..7], false));
 
-    var quickjs_ng_args: [6][]const u8 = undefined;
+    var quickjs_ng_args: [7][]const u8 = undefined;
     @memset(&quickjs_ng_args, "patch");
     try repository.validatePatchEngineArgs(&quickjs_ng_args, true);
-    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_ng_args[0..5], true));
+    try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(quickjs_ng_args[0..6], true));
     try std.testing.expectError(error.Usage, repository.validatePatchEngineArgs(&quickjs_args, true));
 }
 

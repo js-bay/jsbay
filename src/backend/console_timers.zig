@@ -59,7 +59,7 @@ pub fn remember(instance_id: i32, label: []const u8) void {
         std.heap.c_allocator.free(key);
         return;
     }
-    timers.put(std.heap.c_allocator, key, io.milliTimestamp()) catch {
+    timers.put(std.heap.c_allocator, key, io.monotonicMilliseconds()) catch {
         std.heap.c_allocator.free(key);
         return;
     };

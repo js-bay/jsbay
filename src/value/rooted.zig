@@ -3,15 +3,25 @@ const std = @import("std");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const ref_op = @import("reference_op.zig");
+const reference = @import("reference.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 pub const Local = ActiveEngine.Value;
 
 fn rootBackendProtect(ctx: ActiveEngine.Context, cell: *RootCell) ?Local {
     return switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.weak.jsbay_qjsRootProtect(ctx, cell.val),
-        .jsc => @import("../backend/jsc/weak.zig").jsbay_qjsRootProtect(ctx, cell.val),
-        .escargot => ActiveEngine.dupValue(ctx, cell.val),
+        .quickjs, .quickjs_ng => blk: {
+            const live = cell.weak.get() orelse break :blk null;
+            break :blk @import("../backend.zig").ActiveEngineModule.weak.jsbay_qjsRootProtect(ctx, live);
+        },
+        .jsc => blk: {
+            const live = cell.weak.get() orelse break :blk null;
+            break :blk @import("../backend/jsc/weak.zig").jsbay_qjsRootProtect(ctx, live);
+        },
+        .escargot => blk: {
+            const live = cell.weak.get() orelse break :blk null;
+            break :blk ActiveEngine.dupValue(ctx, live);
+        },
         .hermes => blk: {
             const c = @import("../backend/hermes/c_api.zig");
             const id = cell.identity orelse break :blk null;
@@ -79,7 +89,8 @@ pub const RootCell = struct {
     generation: u64,
     ctx: ActiveEngine.Context,
     allocator: std.mem.Allocator,
-    val: ActiveEngine.Value,
+    val: ActiveEngine.Value = ActiveEngine.undefinedValue(),
+    weak: reference.Weak(Local) = .{ .instance_id = 0, .cell = null },
     identity: ?*anyopaque = null,
     root_count: u32 = 0,
     protected: bool = false,
@@ -91,6 +102,10 @@ pub const RootCell = struct {
         if (cell.protected) {
             rootBackendUnprotect(cell.ctx, cell.val);
             cell.protected = false;
+            cell.val = ActiveEngine.undefinedValue();
+        }
+        if (comptime !backend.active_traits.uses_bridge_rooted_values) {
+            cell.weak.deinit();
         }
         if (cell.identity) |id| {
             rootBackendIdentityFree(cell.ctx, id);
@@ -128,13 +143,18 @@ pub const Rooted = struct {
                 return Rooted{ .instance_id = instance_id, .cell = null };
             }
         }
+        const weak_ref = if (comptime backend.active_traits.uses_bridge_rooted_values)
+            reference.Weak(Local){ .instance_id = instance_id, .cell = null }
+        else
+            reference.Weak(Local).init(instance_id, v);
         cell.* = .{
             .entry = .{ .reset_fn = RootCell.releaseValue, .free_fn = RootCell.freeCell },
             .instance_id = instance_id,
             .generation = op.lease.generation,
             .ctx = ctx,
             .allocator = inst.allocator,
-            .val = v,
+            .val = ActiveEngine.undefinedValue(),
+            .weak = weak_ref,
             .identity = identity,
         };
         ref_op.registerEntryDirect(inst, &cell.entry);
@@ -156,6 +176,7 @@ pub const Rooted = struct {
         defer op.end();
         if (cell.entry.state.load(.acquire) != @backingInt(instance_map.RefEntryState.linked)) return;
         if (cell.released) return;
+        if (cell.root_count == std.math.maxInt(u32)) return;
         if (cell.root_count == 0) {
             const protected_val = rootBackendProtect(cell.ctx, cell) orelse return;
             cell.val = protected_val;
@@ -175,9 +196,7 @@ pub const Rooted = struct {
         if (cell.root_count == 0 and cell.protected) {
             rootBackendUnprotect(cell.ctx, cell.val);
             cell.protected = false;
-            if (comptime backend.active_traits.uses_bridge_rooted_values) {
-                cell.val = ActiveEngine.undefinedValue();
-            }
+            cell.val = ActiveEngine.undefinedValue();
         }
     }
 

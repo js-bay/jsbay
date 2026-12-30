@@ -102,6 +102,8 @@ pub const Binding = struct {
     paused_script_tag: u64 = 0,
     paused_url: [512]u8 = undefined,
     paused_url_len: usize = 0,
+    paused_url_full_len: usize = 0,
+    paused_url_hash: u64 = 0,
     // After resume, ignore this exact frame line once. Nested eval resets QuickJS's last-line cache, so the same breakpoint would hit again. A callee's lines must not cancel that skip, or step-over stops on the call a second time when the callee returns.
     skip_line: i32 = -1,
     skip_column: i32 = -1,
@@ -109,6 +111,8 @@ pub const Binding = struct {
     skip_frame_token: u64 = 0,
     skip_url: [512]u8 = undefined,
     skip_url_len: usize = 0,
+    skip_url_full_len: usize = 0,
+    skip_url_hash: u64 = 0,
     skip_script_tag: u64 = 0,
     skip_seen_same: bool = false,
     skip_saw_deeper: bool = false,
@@ -893,6 +897,8 @@ fn continueWith(instance_id: i32, mode: StepMode) void {
     const n = binding.paused_url_len;
     if (n > 0) @memcpy(binding.skip_url[0..n], binding.paused_url[0..n]);
     binding.skip_url_len = n;
+    binding.skip_url_full_len = binding.paused_url_full_len;
+    binding.skip_url_hash = binding.paused_url_hash;
     binding.skip_script_tag = binding.paused_script_tag;
     binding.skip_line = binding.paused_line.load(.seq_cst);
     binding.skip_column = binding.paused_column.load(.seq_cst);
@@ -908,9 +914,11 @@ fn consumeSkip(binding: *Binding, url: []const u8, line: i32, column: i32, depth
     binding.mutex.lock();
     defer binding.mutex.unlock();
     if (binding.skip_line < 0) return false;
+    const url_prefix = url[0..@min(url.len, binding.skip_url.len)];
     const same = binding.skip_frame_token == frame_token and binding.skip_script_tag == script_tag and binding.skip_line == line and binding.skip_depth == depth and binding.skip_column == column and
-        binding.skip_url_len == url.len and
-        std.mem.eql(u8, binding.skip_url[0..binding.skip_url_len], url);
+        binding.skip_url_full_len == url.len and
+        binding.skip_url_hash == std.hash.Wyhash.hash(0, url) and
+        std.mem.eql(u8, binding.skip_url[0..binding.skip_url_len], url_prefix);
     if (same and repeated) {
         if (binding.skip_saw_deeper) {
             binding.skip_line = -1;
@@ -1082,7 +1090,8 @@ fn breakpointHit(binding: *Binding, url: []const u8, line: i32, column: i32, dep
             binding.mutex.lock();
         }
     }
-    const same_paused_location = binding.paused_frame_token == frame_token and binding.paused_script_tag == script_tag and binding.paused_line.load(.seq_cst) == line and binding.paused_depth == depth and binding.paused_url_len == url.len and std.mem.eql(u8, binding.paused_url[0..binding.paused_url_len], url);
+    const paused_prefix = url[0..@min(url.len, binding.paused_url.len)];
+    const same_paused_location = binding.paused_frame_token == frame_token and binding.paused_script_tag == script_tag and binding.paused_line.load(.seq_cst) == line and binding.paused_depth == depth and binding.paused_url_full_len == url.len and binding.paused_url_hash == std.hash.Wyhash.hash(0, url) and std.mem.eql(u8, binding.paused_url[0..binding.paused_url_len], paused_prefix);
     const stepped = switch (binding.mode) {
         .step_in => !same_paused_location,
         .step_over => depth < binding.paused_depth or (depth == binding.paused_depth and !same_paused_location),
@@ -1484,6 +1493,8 @@ fn enterPause(
     const n = @min(url.len, binding.paused_url.len);
     if (n > 0) @memcpy(binding.paused_url[0..n], url[0..n]);
     binding.paused_url_len = n;
+    binding.paused_url_full_len = url.len;
+    binding.paused_url_hash = std.hash.Wyhash.hash(0, url);
     script_breakpoint.clearOneShotLocked(binding, refreshResolvedBreakpointsLocked);
     binding.mutex.unlock();
     binding.paused_line.store(line, .seq_cst);

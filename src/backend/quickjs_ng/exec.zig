@@ -33,5 +33,6 @@ pub const syncStackTopForJs = shared.syncStackTopForJs;
 pub const debugStackAnchorThread = shared.debugStackAnchorThread;
 pub const debugStackAnchorSp = shared.debugStackAnchorSp;
 pub const processPendingJobsImpl = shared.processPendingJobsImpl;
+pub const takePendingJobDrainInterrupted = shared.takePendingJobDrainInterrupted;
 pub const debug_state_installs = &shared.debug_state_installs;
 pub const debug_state_frees = &shared.debug_state_frees;

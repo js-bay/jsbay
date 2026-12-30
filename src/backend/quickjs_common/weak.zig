@@ -123,7 +123,7 @@ pub fn create(
         pub fn jsbay_qjsWeakGetLive(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell) ?qjs.JSValue {
             _ = ctx;
             const wd = cell.watcher orelse return null;
-            if (wd.target_collected) return null;
+            if (wd.isCollected()) return null;
             return cell.val;
         }
 

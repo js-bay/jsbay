@@ -94,24 +94,32 @@ fn matchAlt(pat: []const u8, text: []const u8, steps_left: *usize) bool {
     }
 }
 
-fn matchHere(pat: []const u8, text: []const u8, depth: usize, steps_left: *usize) bool {
-    if (depth >= max_regex_depth or steps_left.* == 0) return false;
-    steps_left.* -= 1;
-    if (pat.len == 0) return true;
-    if (pat[0] == '$' and pat.len == 1) return text.len == 0;
-    const atom = nextAtom(pat) orelse return false;
-    if (atom.rest.len > 0 and atom.rest[0] == '*') return matchStar(atom, atom.rest[1..], text, depth + 1, steps_left);
-    if (atom.rest.len > 0 and atom.rest[0] == '+') {
+fn matchHere(pattern: []const u8, input: []const u8, depth: usize, steps_left: *usize) bool {
+    if (depth >= max_regex_depth) return false;
+    var pat = pattern;
+    var text = input;
+    while (true) {
+        if (steps_left.* == 0) return false;
+        steps_left.* -= 1;
+        if (pat.len == 0) return true;
+        if (pat[0] == '$' and pat.len == 1) return text.len == 0;
+        const atom = nextAtom(pat) orelse return false;
+        if (atom.rest.len > 0 and atom.rest[0] == '*') return matchStar(atom, atom.rest[1..], text, depth + 1, steps_left);
+        if (atom.rest.len > 0 and atom.rest[0] == '+') {
+            if (!atomMatches(atom, text)) return false;
+            return matchStar(atom, atom.rest[1..], text[1..], depth + 1, steps_left);
+        }
+        if (atom.rest.len > 0 and atom.rest[0] == '?') {
+            if (matchHere(atom.rest[1..], text, depth + 1, steps_left)) return true;
+            if (!atomMatches(atom, text)) return false;
+            pat = atom.rest[1..];
+            text = text[1..];
+            continue;
+        }
         if (!atomMatches(atom, text)) return false;
-        return matchStar(atom, atom.rest[1..], text[1..], depth + 1, steps_left);
+        pat = atom.rest;
+        text = text[1..];
     }
-    if (atom.rest.len > 0 and atom.rest[0] == '?') {
-        if (matchHere(atom.rest[1..], text, depth + 1, steps_left)) return true;
-        if (!atomMatches(atom, text)) return false;
-        return matchHere(atom.rest[1..], text[1..], depth + 1, steps_left);
-    }
-    if (!atomMatches(atom, text)) return false;
-    return matchHere(atom.rest, text[1..], depth + 1, steps_left);
 }
 
 fn matchStar(atom: Atom, rest: []const u8, text: []const u8, depth: usize, steps_left: *usize) bool {
@@ -346,4 +354,22 @@ test "debugger_gate: urlRegex alternation respects backslash parity before pipe"
     try std.testing.expect(!regexSearch("a\\\\|b", "zzz"));
     try std.testing.expect(regexSearch("\\\\\\|", "\\|"));
     try std.testing.expect(!regexSearch("\\\\\\|", "|"));
+}
+
+test "debugger_gate: regex matches long linear patterns and stays bounded" {
+    const linear: [300]u8 = @splat('a');
+    try std.testing.expect(regexSearch("^" ++ linear ++ "$", &linear));
+    try std.testing.expect(regexSearch(".*" ++ linear ++ "$", "prefix" ++ linear));
+    try std.testing.expect(!regexSearch("^" ++ linear ++ "$", linear[0..299]));
+
+    var quantified: [600]u8 = undefined;
+    for (0..300) |i| {
+        quantified[i * 2] = 'a';
+        quantified[i * 2 + 1] = '*';
+    }
+    var path: [602]u8 = undefined;
+    path[0] = '^';
+    @memcpy(path[1..601], &quantified);
+    path[601] = 'b';
+    try std.testing.expect(!regexSearch(&path, &linear));
 }

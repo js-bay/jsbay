@@ -503,7 +503,7 @@ pub const MemoryUsageC = extern struct {
 pub export fn jsbay_engine_get_memory_usage(engine_raw: u64, out_usage: ?*MemoryUsageC) c_int {
     const out = out_usage orelse return API_INVALID_ARGUMENT;
     const caller_size = out.struct_size;
-    if (caller_size < 4) return API_INVALID_ARGUMENT;
+    if (caller_size < @sizeOf(MemoryUsageC)) return API_INVALID_ARGUMENT;
     const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
     const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
     defer lease.end();

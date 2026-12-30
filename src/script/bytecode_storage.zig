@@ -65,7 +65,9 @@ pub fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, version
     if (directory.len == 0) return null;
     if (!isSafeComponent(version) or !isSafeComponent(fingerprint) or !isSha256Hex(source_key) or !isSha256Hex(name_key)) return null;
     // Both keys contribute their full validated 64-character hex, so distinct filename keys never share an artifact path.
-    const total = directory.len + 1 + version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key.len + 3;
+    const basename_len = version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key.len + 3;
+    if (basename_len > 255) return null;
+    const total = directory.len + 1 + basename_len;
     const path = allocator.alloc(u8, total) catch return null;
     var index: usize = 0;
     inline for (.{ directory, "/", version, "-", fingerprint, "-", source_key, "-" }) |part| {

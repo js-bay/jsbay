@@ -40,3 +40,4 @@ pub const syncStackTopForJs = exec.syncStackTopForJs;
 pub const debugStackAnchorThread = exec.debugStackAnchorThread;
 pub const debugStackAnchorSp = exec.debugStackAnchorSp;
 pub const processPendingJobsImpl = exec.processPendingJobsImpl;
+pub const takePendingJobDrainInterrupted = exec.takePendingJobDrainInterrupted;

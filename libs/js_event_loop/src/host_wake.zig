@@ -21,7 +21,7 @@ pub inline fn isNotifying() bool {
 }
 
 pub fn set(instance_id: i32, handler: ?Handler, userdata: ?*anyopaque) error{OutOfMemory}!void {
-    std.debug.assert(!isNotifying());
+    if (isNotifying()) return;
     mutex.lock();
     while (true) {
         if (slots.get(instance_id)) |slot| {

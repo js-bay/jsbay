@@ -115,20 +115,28 @@ const WeakKind = enum {
 /// On weak-handle backends, this struct records the weak ref in an opaque slot.
 pub const WatcherData = struct {
     /// True once the backend's finalizer/weak-ref reports the target has been garbage collected. On weak-handle backends this may be implicit (polled null); see `getLive`.
-    target_collected: bool = false,
+    target_collected: std.atomic.Value(bool) = .init(false),
     /// Platform-opaque handle. On weak-handle backends this is the weak ref; on refcount backends it's unused (the watcher JS object owns the lifetime).
     native_handle: ?*anyopaque = null,
-    ref_count: u32 = 1,
+    ref_count: std.atomic.Value(u32) = .init(1),
     allocator: std.mem.Allocator,
 
+    pub fn isCollected(self: *const WatcherData) bool {
+        return self.target_collected.load(.acquire);
+    }
+
+    pub fn markCollected(self: *WatcherData) void {
+        self.target_collected.store(true, .release);
+    }
+
     pub fn retain(self: *WatcherData) void {
-        self.ref_count += 1;
+        _ = self.ref_count.fetchAdd(1, .monotonic);
     }
 
     pub fn release(self: *WatcherData) void {
-        std.debug.assert(self.ref_count > 0);
-        self.ref_count -= 1;
-        if (self.ref_count == 0) self.allocator.destroy(self);
+        const prev = self.ref_count.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+        if (prev == 1) self.allocator.destroy(self);
     }
 
     pub fn create(allocator: std.mem.Allocator) ?*WatcherData {
@@ -186,7 +194,7 @@ fn ctxForInstance(instance_id: i32) ?ActiveEngine.Context {
 pub fn weakFinalizerCallback(opaque_ptr: ?*anyopaque) callconv(.c) void {
     const wd_ptr = opaque_ptr orelse return;
     const wd: *WatcherData = @ptrCast(@alignCast(wd_ptr));
-    wd.target_collected = true;
+    wd.markCollected();
     wd.release();
 }
 

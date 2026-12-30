@@ -184,3 +184,5 @@ pub fn jsIsNull(val: qjs.JSValue) bool {
 pub fn jsIsObject(val: qjs.JSValue) bool {
     return val.tag == qjs.JS_TAG_OBJECT;
 }
+
+pub extern fn jsbay_qjs_clear_pending_jobs(rt: ?*qjs.JSRuntime) void;

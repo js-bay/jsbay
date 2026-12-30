@@ -163,7 +163,7 @@ pub export fn jsbay_engine_create(
     var max_heap_size: usize = 0;
     var exec_policy: types.ExecutionPolicy = .interruptible;
     if (options_arg) |options| {
-        if (options.struct_size < @sizeOf(EngineOptionsC)) return API_INVALID_ARGUMENT;
+        if (options.struct_size != @sizeOf(EngineOptionsC)) return API_INVALID_ARGUMENT;
         log_handler = options.log_handler;
         log_user_data = options.log_user_data;
         limits_arg = options.limits;

@@ -92,7 +92,12 @@ pub fn complete(id: u64, outcome: Outcome, kind: PayloadKind, data: []const u8) 
         request.changed.broadcast();
         return .stale;
     }
-    const copy = std.heap.c_allocator.alloc(u8, data.len) catch return .out_of_memory;
+    const copy = std.heap.c_allocator.alloc(u8, data.len) catch {
+        request.outcome = .cancelled;
+        request.completed_at_ms = now;
+        request.changed.broadcast();
+        return .out_of_memory;
+    };
     @memcpy(copy, data);
     request.payload = copy;
     request.kind = kind;

@@ -54,7 +54,7 @@ pub fn jsbay_qjsWeakGetLive(ctx: jsc.JSGlobalContextRef, cell: *reference_mod.We
     const obj = JSWeakGetObject(weak);
     if (obj == null) {
         // Target has been collected. Flip the flag for parity with QJS.
-        wd.target_collected = true;
+        wd.markCollected();
         return null;
     }
     // JSObjectRef → JSValueRef is an upcast; the ABI is identical but Zig treats them as distinct optional pointer types.

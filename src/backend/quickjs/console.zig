@@ -144,7 +144,7 @@ pub fn jsConsoleLog(ctx: ?*qjs.JSContext, _this: qjs.JSValue, argc: c_int, argv:
             const label = argLabel(ctx, argc, argv) orelse return c.JS_UNDEFINED;
             defer std.heap.c_allocator.free(label);
             const text = if (console_timers.take(id, label)) |start|
-                std.fmt.allocPrint(std.heap.c_allocator, "{s}: {d} ms", .{ label, @import("../../platform/io.zig").milliTimestamp() - start }) catch return c.JS_UNDEFINED
+                std.fmt.allocPrint(std.heap.c_allocator, "{s}: {d} ms", .{ label, @max(@import("../../platform/io.zig").monotonicMilliseconds() - start, 0) }) catch return c.JS_UNDEFINED
             else
                 std.fmt.allocPrint(std.heap.c_allocator, "Timer '{s}' does not exist", .{label}) catch return c.JS_UNDEFINED;
             defer std.heap.c_allocator.free(text);
