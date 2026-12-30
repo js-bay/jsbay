@@ -8,7 +8,7 @@ For C, download a [release archive](https://github.com/js-bay/jsbay/releases) ma
 cc -std=c11 -Iinclude app.c lib/libjsbay.a -lm -pthread -o app
 ```
 
-On macOS, add `-framework Foundation -framework JavaScriptCore -lobjc -fsanitize=undefined` as in the [desktop consumer check](../tests/ci/release-desktop-consumer.sh). For Zig, see [package installation and linking](release.md#zig-package). For SDKs, see the [platform guides](../README.md#sdks-and-integration). Existing C consumers should follow the [0.2.0 migration guide](migration-0-2.md).
+On macOS, add `-framework Foundation -framework JavaScriptCore -lobjc -fsanitize=undefined` as in the [desktop consumer check](../tests/ci/release-desktop-consumer.sh). For Zig, see [package installation and linking](release.md#zig-package). For SDKs, see the [platform guides](../README.md#sdks-and-integration). Because JS Bay is pre-1.0, rebuild consumers against the matching headers for each release.
 
 ## Backend selection
 

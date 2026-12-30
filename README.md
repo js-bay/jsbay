@@ -8,7 +8,7 @@
 
 JS Bay is a Zig package and a typed C ABI for embedding JavaScript engines. Each build links one backend. Choose QuickJS (default), QuickJS-NG, JavaScriptCore on Apple platforms, JSVM on OpenHarmony, or V8 with an external installation. See [backend selection](docs/embedding.md#backend-selection) for build options and [capabilities](docs/capability.md) for experimental Escargot and Hermes builds.
 
-**Upgrading from 0.1.5?** The current release is 0.2.0. Recompile and relink C consumers against the 0.2.0 headers and library. See the [0.2.0 migration guide](docs/migration-0-2.md).
+**Experimental (pre-1.0):** JS Bay is still experimental. Public APIs, headers, and build options may change significantly before 1.0, and compatibility migration guides are not provided. Rebuild consumers against the matching headers and libraries for each release.
 
 ## Quick start
 
