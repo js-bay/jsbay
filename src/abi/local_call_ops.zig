@@ -31,7 +31,7 @@ const ResolvedOperand = ls.ResolvedOperand;
 const resolveLocalOperandPinned = ls.resolveLocalOperandPinned;
 const resolveLocalOperandImpl = ls.resolveLocalOperandImpl;
 const freeOperand = ls.freeOperand;
-const isAsciiSliceFast = ls.isAsciiSliceFast;
+const simd_utf = @import("simd_utf");
 const resolveLocalToBridgeVal = ls.resolveLocalToBridgeVal;
 const finishBridgeLocalResult = ls.finishBridgeLocalResult;
 const jscCoerceObject = ls.jscCoerceObject;
@@ -896,7 +896,7 @@ pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exceptio
     const is_ascii_no_nul = if (comptime backend.active_traits.uses_jsc_c_api)
         @import("../backend/jsc/common.zig").isAsciiNoNul(input)
     else
-        isAsciiSliceFast(input);
+        simd_utf.isAscii(input);
     if (!is_ascii_no_nul and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
     const frame = findActiveScope(scope) orelse return error.StaleValue;
     try checkScopeOperational(frame);

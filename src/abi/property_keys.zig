@@ -6,6 +6,7 @@ const std = @import("std");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const paged_slab = @import("paged_slab");
+const simd_utf = @import("simd_utf");
 const HandleCodec = @import("handle_codec.zig").HandleCodec;
 
 const ActiveEngine = backend.ActiveEngine;
@@ -13,7 +14,7 @@ const ActiveEngine = backend.ActiveEngine;
 pub const KEY_KIND_BITS: u64 = @as(u64, 0b10) << 20;
 pub const KEY_KIND_MASK: u64 = @as(u64, 0b11) << 20;
 pub const MAX_KEY_PAGES: usize = 4096;
-pub const KEYS_PER_PAGE: usize = 64;
+pub const KEYS_PER_PAGE: usize = paged_slab.SLOTS_PER_PAGE;
 pub const MAX_KEY_ROUTES: usize = 8192;
 pub const MAX_KEY_GEN: u26 = std.math.maxInt(u26);
 
@@ -91,18 +92,11 @@ pub inline fn decodeKey(raw: u64) ?DecodedKey {
     };
 }
 
-fn isAsciiSlice(bytes: []const u8) bool {
-    for (bytes) |ch| {
-        if (ch >= 0x80) return false;
-    }
-    return true;
-}
-
 fn allocBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, name: []const u8) ?BackendKey {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         const c = m.c_api;
-        if (isAsciiSlice(name)) {
+        if (simd_utf.isAscii(name)) {
             const atom = m.qjs.JS_NewAtomLen(ctx, name.ptr, name.len);
             if (atom == 0) {
                 ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));

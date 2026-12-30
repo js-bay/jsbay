@@ -18,24 +18,10 @@ const ActiveEngine = backend.ActiveEngine;
 pub const HyperValue = hyper_value.Value;
 
 pub const MAX_PAGES: usize = 16384;
-pub const SLOTS_PER_PAGE: usize = 64;
+pub const SLOTS_PER_PAGE: usize = paged_slab.SLOTS_PER_PAGE;
 pub const MAX_ROUTES: usize = 8192;
 pub const DIRECT_ROUTE_CAP: usize = 8192;
 pub const MAX_GENERATION: u25 = std.math.maxInt(u25);
-
-pub const SlotState = enum(u3) {
-    free = 0,
-    reserved = 1,
-    public_live = 2,
-    revoked = 3,
-    reclaiming = 4,
-    retired = 5,
-};
-
-pub const SlotAddress = struct {
-    page_id: u16,
-    offset: u6,
-};
 
 pub const DecodedHandle = struct {
     page_id: u16,
@@ -422,15 +408,9 @@ pub fn putOwned(instance_id: i32, value: ActiveEngine.Value) ?u64 {
     return putOwnedOnShard(shard, value);
 }
 
-pub const ReserveHandleError = error{
-    HandleExhausted,
-    OutOfMemory,
-};
+pub const ReserveHandleError = paged_slab.ReserveError;
 
-pub const CommitError = error{
-    RegistryUnavailable,
-    InvalidReservation,
-};
+pub const CommitError = paged_slab.CommitError;
 
 pub const ReservedHandle = struct {
     handle: u64,
@@ -450,10 +430,7 @@ pub const ReservedHandle = struct {
 
 /// Reserve a handle and actual table slot in advance so publishing can never fail with out-of-memory or capacity race.
 pub fn reserveHandle(instance_id: i32) ReserveHandleError!ReservedHandle {
-    const ref = Dir.reserveSlotForKey(instance_id) catch |err| return switch (err) {
-        error.HandleExhausted => error.HandleExhausted,
-        error.OutOfMemory => error.OutOfMemory,
-    };
+    const ref = try Dir.reserveSlotForKey(instance_id);
     return .{ .handle = Codec.encode(ref) };
 }
 

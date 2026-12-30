@@ -19,6 +19,7 @@ const debugger = @import("../inspector/debugger.zig");
 pub const host_wake = @import("js_event_loop").host_wake;
 pub const hyper_value = @import("js_value.zig");
 pub const sso_api = @import("sso_api.zig");
+const simd_utf = @import("simd_utf");
 
 pub const ActiveEngine = backend.ActiveEngine;
 pub const HyperValue = hyper_value.Value;
@@ -356,37 +357,6 @@ pub inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeErr
     return error.Unsupported;
 }
 
-pub inline fn isAsciiSliceFast(bytes: []const u8) bool {
-    var i: usize = 0;
-    if (bytes.len >= 16) {
-        const Vec = @Vector(16, u8);
-        if (@reduce(.Or, @as(Vec, bytes[0..16].*)) >= 0x80) return false;
-        i = 16;
-        while (i + 64 <= bytes.len) {
-            const limit = @min(i + 1024, bytes.len);
-            var a0: Vec = @splat(0);
-            var a1: Vec = @splat(0);
-            var a2: Vec = @splat(0);
-            var a3: Vec = @splat(0);
-            while (i + 64 <= limit) : (i += 64) {
-                a0 |= bytes[i..][0..16].*;
-                a1 |= bytes[i + 16 ..][0..16].*;
-                a2 |= bytes[i + 32 ..][0..16].*;
-                a3 |= bytes[i + 48 ..][0..16].*;
-            }
-            if (@reduce(.Or, (a0 | a1) | (a2 | a3)) >= 0x80) return false;
-        }
-        var acc: Vec = @splat(0);
-        while (i + 16 <= bytes.len) : (i += 16) {
-            acc |= bytes[i..][0..16].*;
-        }
-        if (@reduce(.Or, acc) >= 0x80) return false;
-    }
-    var tail: u8 = 0;
-    while (i < bytes.len) : (i += 1) tail |= bytes[i];
-    return tail < 0x80;
-}
-
 pub fn localNewString(scope: u64, input: []const u8, out_local: *u64) ScopeError!void {
     out_local.* = 0;
     const frame = findActiveScope(scope) orelse return error.StaleValue;
@@ -429,7 +399,7 @@ pub inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out
         }
         return;
     }
-    const is_ascii = isAsciiSliceFast(input);
+    const is_ascii = simd_utf.isAscii(input);
     if (!is_ascii and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
     if (comptime isHandleLocalBackend()) {
         const res = if (is_ascii) api_backend.newAsciiString(frame.ctx, input) else api_backend.newString(frame.ctx, input);

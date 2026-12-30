@@ -14,6 +14,25 @@ test "simd_utf: isAscii detects pure ASCII across alignment boundaries" {
     try std.testing.expect(simd_utf.isAscii("0123456789abcdefg")); // 17 bytes
     try std.testing.expect(!simd_utf.isAscii("hello 世界"));
     try std.testing.expect(!simd_utf.isAscii("0123456789abcde\x80"));
+
+    // Unrolled 64-byte / 1024-byte chunk and tail boundaries.
+    var buf: [1041]u8 = @splat('a');
+    for ([_]usize{ 0, 1, 15, 16, 17, 63, 64, 65, 1023, 1024, 1025, 1041 }) |len| {
+        try std.testing.expect(simd_utf.isAscii(buf[0..len]));
+        if (len > 0) {
+            buf[0] = 0x80;
+            try std.testing.expect(!simd_utf.isAscii(buf[0..len]));
+            buf[0] = 'a';
+            buf[len - 1] = 0xFF;
+            try std.testing.expect(!simd_utf.isAscii(buf[0..len]));
+            buf[len - 1] = 'a';
+        }
+    }
+    // High bit only in middle of 1 KiB unrolled block.
+    buf[513] = 0x81;
+    try std.testing.expect(!simd_utf.isAscii(&buf));
+    buf[513] = 0x00; // embedded NUL is still 7-bit ASCII
+    try std.testing.expect(simd_utf.isAscii(&buf));
 }
 
 test "simd_utf: validateUtf8 accepts valid sequences and rejects invalid" {
