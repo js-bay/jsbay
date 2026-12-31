@@ -272,6 +272,7 @@ pub extern fn v8_get_external(ctx: ?*Context, v: Value) ?*anyopaque;
 pub extern fn v8_is_external(ctx: ?*Context, v: Value) bool;
 pub extern fn v8_weak_attach_finalizer(ctx: ?*Context, target: Value, user_data: ?*anyopaque, cb: WeakFinalizer) bool;
 pub extern fn v8_weak_ref_create(ctx: ?*Context, target: Value) ?*anyopaque;
+pub extern fn v8_weak_ref_is_collected(weak_ref: ?*const anyopaque) bool;
 pub extern fn v8_weak_ref_get_live(ctx: ?*Context, weak_ref: ?*anyopaque) Value;
 pub extern fn v8_weak_ref_release(ctx: ?*Context, weak_ref: ?*anyopaque) void;
 pub extern fn v8_get_pristine_bind(ctx: ?*Context) Value;

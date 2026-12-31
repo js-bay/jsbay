@@ -57,6 +57,10 @@ pub fn startWithTransport(instance_id: i32, transport: *Transport, opts: struct 
     url: []const u8 = "file:///js-bay",
     target_id: ?[]const u8 = null,
 }) StartError!*Handle {
+    if (!@import("../runtime/dispatch.zig").ensureTeardownWorkerStarted()) {
+        transport.deinit();
+        return error.OutOfMemory;
+    }
     return Core.start(instance_id, .{
         .transport = transport,
         .title = opts.title,

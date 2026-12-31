@@ -576,6 +576,49 @@ test "c_api: reset_context releases tsfn handles before replacing context" {
     try helpers.expectEvalEquals(internal_id, "typeof globalThis.__tsfn_leaked", "undefined");
 }
 
+test "c_api: reset_context rejects reentrant reset and destroy from binding finalizer" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    const State = struct {
+        eng: u64,
+        finalized: bool = false,
+        nested_reset_ctx: c_int = API_OK,
+        nested_reset_globals: c_int = API_OK,
+        nested_snapshot: c_int = API_OK,
+        nested_destroy: c_int = API_OK,
+
+        fn cb(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_val: *u64, out_exc: *u64) callconv(.c) c_int {
+            out_val.* = 0;
+            out_exc.* = 0;
+            return API_OK;
+        }
+
+        fn finalize(ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.finalized = true;
+            self.nested_reset_ctx = c_api.jsbay_engine_reset_context(self.eng);
+            self.nested_reset_globals = c_api.jsbay_engine_reset_globals(self.eng);
+            self.nested_snapshot = c_api.jsbay_engine_snapshot_globals(self.eng);
+            self.nested_destroy = c_api.jsbay_engine_destroy(self.eng);
+        }
+    };
+    var st = State{ .eng = id };
+    var fn_h: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(id, textArg("reentrantFinalizer"), State.cb, &st, State.finalize, &fn_h, &exc));
+    if (fn_h != 0) _ = c_api.jsbay_value_release(fn_h);
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_reset_context(id));
+    try std.testing.expect(st.finalized);
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, st.nested_reset_ctx);
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, st.nested_reset_globals);
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, st.nested_snapshot);
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, st.nested_destroy);
+    try helpers.expectEvalEquals(helpers.internalId(id), "10 + 5", "15");
+}
+
 test "c_api: local_call_fixed clears out_value on QuickJS fast-path OOM" {
     if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
     const id = try helpers.createHandle();

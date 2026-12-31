@@ -4776,6 +4776,17 @@ extern "C" void *v8_weak_ref_create(JsbayV8Context *c, V8Value target) {
     if (!lv->IsObject()) return nullptr;
     auto *node = new (std::nothrow) WeakNode{};
     if (!node) return nullptr;
+    auto *box = new (std::nothrow) V8ValBox();
+    if (!box) {
+        delete node;
+        return nullptr;
+    }
+    box->isolate = c->rt->isolate;
+    box->flags = valueTypeFlags(lv) | kFlagWeakBorrowed;
+    box->owner_ctx = c;
+    box->unlinked = true;
+    box->borrowed_weak = node;
+    node->borrowed = box;
     node->ctx = c;
     node->user_data = nullptr;
     node->fn = nullptr;
@@ -4786,6 +4797,11 @@ extern "C" void *v8_weak_ref_create(JsbayV8Context *c, V8Value target) {
     node->weak.Reset(c->rt->isolate, lv);
     node->weak.SetWeak(node, weakRefCallback, v8::WeakCallbackType::kParameter);
     return node;
+}
+
+extern "C" bool v8_weak_ref_is_collected(const void *weak_ref) {
+    const auto *node = static_cast<const WeakNode *>(weak_ref);
+    return !node || node->fired || node->weak.IsEmpty();
 }
 
 extern "C" V8Value v8_weak_ref_get_live(JsbayV8Context *c, void *weak_ref) {
