@@ -793,21 +793,6 @@ fn killFunction(key: usize) void {
     if (retired) |item| destroyBinding(item, false);
 }
 
-/// Update cached ValueShard pointers on every surviving binding for an instance (e.g. during reset_globals) and invalidate thread-local caches.
-pub fn refreshShardForInstance(id: i32, new_shard: ?*api_value.ValueShard) void {
-    mutex.lock();
-    defer mutex.unlock();
-    _ = binding_epoch.fetchAdd(1, .seq_cst);
-    for (bindings.items) |entry| {
-        switch (entry) {
-            .active => |binding| {
-                if (binding.instance_id == id) binding.shard = new_shard;
-            },
-            .empty, .tombstone => {},
-        }
-    }
-}
-
 pub fn dropInstance(id: i32) void {
     // Detach one binding at a time so teardown never allocates. A finalizer is arbitrary host code and therefore always runs after releasing the registry lock.
     _ = binding_epoch.fetchAdd(1, .seq_cst);

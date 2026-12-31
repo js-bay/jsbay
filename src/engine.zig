@@ -110,7 +110,7 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
 
 pub fn createWithInitialization(instance_id: i32, config: types.EngineConfig, comptime initializer: ?type) CreateError!u64 {
     @import("runtime/scheduler_gate.zig").set(.{ .enter = @import("runtime/js_scheduler.zig").backendDrainAllowed, .leave = @import("runtime/js_scheduler.zig").backendDrainFinished });
-    if (instance_map.getPtrs(instance_id) != null) return error.InstanceAlreadyExists;
+    if (instance_map.getInstance(instance_id) != null) return error.InstanceAlreadyExists;
 
     const alloc = config.allocator orelse std.heap.c_allocator;
     const loop = event_loop.Driver.create(alloc) catch return error.OutOfMemory;
@@ -302,15 +302,16 @@ pub fn evalScriptWithOptions(instance_id: i32, script: []const u8, filename: []c
     const ptrs = instance_map.getPtrs(instance_id) orelse
         return missingInstanceResult();
     const inst = instance_map.getInstance(instance_id) orelse return missingInstanceResult();
+    const ctx = inst.monoCtx() orelse return missingInstanceResult();
     var execution = @import("runtime/js_scheduler.zig").beginExecution(instance_id) orelse return missingInstanceResult();
     @import("inspector/root.zig").drainRetired(instance_id);
     reconcileInspectorBeforeEvaluation(instance_id);
     debugger_mod.noteScript(instance_id, filename, script);
     debugger_mod.clearExceptionHold(instance_id);
     const result = if (options.stringify_result)
-        ActiveEngine.eval(inst.engine_handles.ctx, script, filename)
+        ActiveEngine.eval(ctx, script, filename)
     else
-        ActiveEngine.evalDiscardingResult(inst.engine_handles.ctx, script, filename);
+        ActiveEngine.evalDiscardingResult(ctx, script, filename);
     @import("runtime/js_scheduler.zig").checkpointInstanceAfterExecution(&execution);
     _ = ptrs;
     if (options.report_uncaught) {
@@ -758,7 +759,7 @@ pub fn dispatchTask(instance_id: i32, script: [*:0]const u8) bool {
     const dispatched = instance_map.withInstanceReturn(instance_id, struct {
         script: []const u8,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic()) return false;
+            if (inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic() or inst.monoCtx() == null) return false;
             inst.task_mutex.lock();
             defer inst.task_mutex.unlock();
             if (!inst.resources.reserve(.script_task, self.script.len)) return false;
@@ -995,7 +996,7 @@ pub fn getRuntime(instance_id: i32) ?ActiveEngine.Runtime {
 // ---- Event-loop work ----
 
 fn runOneAsync(instance_id: i32) bool {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return false;
+    if (instance_map.getPtrs(instance_id) == null) return false;
     var queued = @import("runtime/js_scheduler.zig").beginQueuedTask(instance_id) orelse return false;
     const PendingScript = struct { script: [:0]const u8, resources: *@import("runtime/resource_limits.zig").Budget, allocator: std.mem.Allocator };
     const task = instance_map.withInstanceReturn(instance_id, struct {
@@ -1014,7 +1015,14 @@ fn runOneAsync(instance_id: i32) bool {
         task.allocator.free(script);
         task.resources.release(.script_task, script.len);
     }
-    const result = ActiveEngine.eval(ptrs.ctx, script, "<dispatch>");
+    const ctx = blk: {
+        const live = instance_map.getInstance(instance_id) orelse break :blk null;
+        break :blk live.monoCtx();
+    } orelse {
+        _ = queued.end();
+        return false;
+    };
+    const result = ActiveEngine.eval(ctx, script, "<dispatch>");
     if (result.result) |value| std.heap.c_allocator.free(@constCast(value));
     if (result.err_is_heap) if (result.err) |value| std.heap.c_allocator.free(@constCast(value));
     _ = queued.end();

@@ -798,3 +798,33 @@ test "c_api: reset_context and reset_globals cancel queued post_script submissio
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(handle, textArg(assert_clean), textArg("<check2>"), null, &check2_val, &check2_exc));
     if (check2_val != 0) _ = c_api.jsbay_value_release(check2_val);
 }
+
+test "c_api: failed reset_context OOM rejects later eval and posted scripts without crashing" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const engine = @import("../engine.zig");
+    const dispatch = @import("../runtime/dispatch.zig");
+
+    const id = try helpers.createHandle();
+    const internal = helpers.internalId(id);
+
+    @import("../c_api_lifecycle.zig").failNextResetContextAllocForTesting();
+    try std.testing.expectEqual(c_api.API_OUT_OF_MEMORY, c_api.jsbay_engine_reset_context(id));
+
+    const posted = c_api.jsbay_engine_post_script(id, textArg("globalThis.__after_failed_reset = 1;"), textArg("after-oom.js"), null, null);
+    try std.testing.expect(posted != API_OK);
+    // Drain whatever the loop would run. A context-less instance must not evaluate.
+    engine.runEventLoopOnce(internal);
+    _ = dispatch.tickInstance(internal);
+
+    const script_result = engine.evalScript(internal, "1 + 1", "after-oom-script.js");
+    defer script_result.deinit(std.heap.c_allocator);
+    try std.testing.expect(script_result.result == null);
+    try std.testing.expect(script_result.err != null);
+
+    const module_result = engine.evalModule(internal, "export const x = 1;", "after-oom-module.js");
+    defer module_result.deinit(std.heap.c_allocator);
+    try std.testing.expect(module_result.result == null);
+    try std.testing.expect(module_result.err != null);
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_destroy(id));
+}

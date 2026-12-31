@@ -161,6 +161,12 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
         }
         break :blk ActiveEngine.newContext(runtime);
     } orelse {
+        // The old context is already gone. Close task admission so no later submission can be queued
+        // against a context-less instance; destroy still works because it looks the instance up by generation.
+        inst.task_admission_closed = true;
+        inst.native_task_queue.mutex.lock();
+        inst.native_task_queue.closed = true;
+        inst.native_task_queue.mutex.unlock();
         turn_directory.setClosing(id, inst.generation);
         return API_OUT_OF_MEMORY;
     };
