@@ -220,9 +220,9 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `JSBAY_LOCAL_UTF8_VALID_` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_UTF8_VALID_(const uint8_t *s, size_t n)` |
 | `JSBAY_LOCAL_IS_SSO` | `include/jsbay.h` | `static inline bool JSBAY_LOCAL_IS_SSO(jsbay_local_t v)` |
 
-## Exported functions (105 total)
+## Exported functions (108 total)
 
-### `include/jsbay.h` (97)
+### `include/jsbay.h` (100)
 
 | Function | Signature |
 | --- | --- |
@@ -232,6 +232,9 @@ This file is generated directly from `include/jsbay.h`, `include/jsbay_sync.h`, 
 | `jsbay_engine_version` | `jsbay_status_t jsbay_engine_version(jsbay_engine_version_info_t *out)` |
 | `jsbay_engine_create` | `jsbay_status_t jsbay_engine_create(const jsbay_engine_options_t *options, jsbay_engine_t *out_engine)` |
 | `jsbay_engine_destroy` | `jsbay_status_t jsbay_engine_destroy(jsbay_engine_t engine)` |
+| `jsbay_engine_reset_context` | `jsbay_status_t jsbay_engine_reset_context(jsbay_engine_t engine)` |
+| `jsbay_engine_snapshot_globals` | `jsbay_status_t jsbay_engine_snapshot_globals(jsbay_engine_t engine)` |
+| `jsbay_engine_reset_globals` | `jsbay_status_t jsbay_engine_reset_globals(jsbay_engine_t engine)` |
 | `jsbay_engine_with_access` | `jsbay_status_t jsbay_engine_with_access(jsbay_engine_t engine, jsbay_value_scope_callback_t callback, void *user_data)` |
 | `jsbay_engine_request_interrupt` | `jsbay_status_t jsbay_engine_request_interrupt(jsbay_engine_t engine)` |
 | `jsbay_engine_clear_interrupt` | `jsbay_status_t jsbay_engine_clear_interrupt(jsbay_engine_t engine)` |

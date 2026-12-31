@@ -490,3 +490,22 @@ const InspectorDisabled = if (!@import("build_options").inspector and backend.is
 comptime {
     _ = InspectorDisabled;
 }
+
+test "console: lazy methods satisfy in-operator, preserve replacements, and handle non-extensible console" {
+    const id = helpers.nextInstanceId();
+    try testing.expect(engine.create(id, .{}));
+    defer engine.destroy(id);
+
+    // Property-existence checks must succeed before the first method lookup.
+    try helpers.expectEvalEquals(id, "String(('log' in console) && ('warn' in console) && !('__missing_console_prop__' in console) && ('toString' in console))", "true");
+
+    // Replacing one method before accessing another must preserve the replacement.
+    try helpers.evalOk(id, "console.log = function () { return 777; };");
+    try helpers.expectEvalEquals(id, "String(typeof console.warn === 'function' && console.log() === 777)", "true");
+
+    // Making a fresh engine's console non-extensible before first lookup must not recurse infinitely.
+    const id2 = helpers.nextInstanceId();
+    try testing.expect(engine.create(id2, .{}));
+    defer engine.destroy(id2);
+    try helpers.expectEvalEquals(id2, "Object.preventExtensions(console); String(('log' in console) && typeof console.log === 'function')", "true");
+}

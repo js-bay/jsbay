@@ -893,13 +893,15 @@ fn freeInstanceRuntime(instance_id: i32, instance: *instance_map.EngineInstance)
             instance.global_snapshot_len = 0;
         }
     }
-    if (handles.ctx != null and handles.runtime != null) {
-        if (comptime !backend.active_traits.uses_quickjs_c_api) {
-            ActiveEngine.runGc(handles.runtime);
-            ActiveEngine.freeContext(handles.ctx);
-            ActiveEngine.runGc(handles.runtime);
-        } else {
-            ActiveEngine.freeContext(handles.ctx);
+    if (handles.runtime != null) {
+        if (handles.ctx != null) {
+            if (comptime !backend.active_traits.uses_quickjs_c_api) {
+                ActiveEngine.runGc(handles.runtime);
+                ActiveEngine.freeContext(handles.ctx);
+                ActiveEngine.runGc(handles.runtime);
+            } else {
+                ActiveEngine.freeContext(handles.ctx);
+            }
         }
         ActiveEngine.freeRuntime(handles.runtime);
     }
