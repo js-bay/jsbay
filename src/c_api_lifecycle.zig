@@ -137,9 +137,9 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
 
     var reset_frame = ResetGuardFrame{ .instance_id = id, .previous = reset_guard_top };
     reset_guard_top = &reset_frame;
-    inst.setResetInProgress(true);
+    instance_registry.setResetInProgressLocked(inst, true);
     defer {
-        inst.setResetInProgress(false);
+        instance_registry.setResetInProgressLocked(inst, false);
         reset_guard_top = reset_frame.previous;
     }
 
@@ -221,12 +221,13 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
     var reset_frame = ResetGuardFrame{ .instance_id = id, .previous = reset_guard_top };
     reset_guard_top = &reset_frame;
-    inst.setResetInProgress(true);
+    instance_registry.setResetInProgressLocked(inst, true);
     defer {
-        inst.setResetInProgress(false);
+        instance_registry.setResetInProgressLocked(inst, false);
         reset_guard_top = reset_frame.previous;
     }
 
+    engine.cancelQueuedSubmissions(id, inst);
     const c = backend.ActiveEngineModule.c_api;
     if (inst.engine_handles.runtime) |rt| c.jsbay_qjs_clear_pending_jobs(rt);
     @import("abi/api_async.zig").cancelForInstance(@import("types.zig").InstanceId.fromInt(id));

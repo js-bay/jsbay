@@ -169,6 +169,13 @@ pub const waitForRefOps = ref_admission.waitForRefOps;
 pub const setRefHooksForTesting = ref_admission.setRefHooksForTesting;
 pub const noteRefBookkeepingDrainedForTesting = ref_admission.noteRefBookkeepingDrainedForTesting;
 
+/// Serialize reset_in_progress visibility with the global registry mutex so concurrent task submissions either queue before reset cancels them or see reset_in_progress and are rejected.
+pub fn setResetInProgressLocked(inst: *EngineInstance, active: bool) void {
+    mutex.lock();
+    defer mutex.unlock();
+    inst.setResetInProgress(active);
+}
+
 pub fn insert(instance: *EngineInstance) InsertError!void {
     return insertWith(instance, struct {
         pub fn call(_: @This(), _: *EngineInstance) InsertError!void {}
