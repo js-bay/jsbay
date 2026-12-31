@@ -1,4 +1,5 @@
 const std = @import("std");
+const zig_scope = @import("../zig_scope.zig");
 const api_value = @import("../abi/api_value.zig");
 const backend = @import("../backend.zig");
 const c_api = @import("../c_api.zig");
@@ -2352,10 +2353,10 @@ test "zig_scope: typed native Scope executes turn ops, batching, and typed excep
         json_len: usize = 0,
     };
     var ctx = Ctx{ .key_val = key_val };
-    try local_scope.zig_scope.withTurn(id, &ctx, struct {
-        fn run(s: *local_scope.zig_scope.Scope, st: *Ctx) !void {
+    try zig_scope.withTurn(id, &ctx, struct {
+        fn run(s: *zig_scope.Scope, st: *Ctx) !void {
             const obj = try s.newObject();
-            try s.setKey(obj, st.key_val, local_scope.zig_scope.Scope.int32(42));
+            try s.setKey(obj, st.key_val, zig_scope.Scope.int32(42));
             const got = try s.getKey(obj, st.key_val);
             st.sum = try s.toNumber(got);
             st.json_len = try s.toJsonInto(obj, &st.json_buf);

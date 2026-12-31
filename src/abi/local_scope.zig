@@ -24,17 +24,17 @@ const simd_utf = @import("simd_utf");
 pub const ActiveEngine = backend.ActiveEngine;
 pub const HyperValue = hyper_value.Value;
 
-pub const LOCAL_KIND_BITS: u64 = @as(u64, 0b01) << 20;
-pub const LOCAL_KIND_MASK: u64 = @as(u64, 0b11) << 20;
+pub const LOCAL_KIND_BITS = local_encoding.LOCAL_KIND_BITS;
+pub const LOCAL_KIND_MASK = local_encoding.LOCAL_KIND_MASK;
 pub const INLINE_SLOTS_CAP: usize = 128;
 pub const CHUNK_SHIFT: usize = 7;
 pub const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 pub const CHUNK_MASK: usize = CHUNK_SIZE - 1;
-pub const LocalHint = u12;
-pub const HINT_SENTINEL: usize = std.math.maxInt(LocalHint);
-pub const LocalToken = u34;
-pub const TOKEN_BLOCK_SIZE: u64 = 64;
-pub const MAX_LOCAL_TOKEN: LocalToken = std.math.maxInt(LocalToken);
+pub const LocalHint = local_encoding.LocalHint;
+pub const HINT_SENTINEL = local_encoding.HINT_SENTINEL;
+pub const LocalToken = local_encoding.LocalToken;
+pub const TOKEN_BLOCK_SIZE = local_encoding.TOKEN_BLOCK_SIZE;
+pub const MAX_LOCAL_TOKEN = local_encoding.MAX_LOCAL_TOKEN;
 
 pub var after_arg_resolved_hook_for_testing: ?*const fn (i32, usize) void = null;
 
@@ -2098,20 +2098,19 @@ noinline fn finishBatchOpFailure(
     return error.InvalidArgument;
 }
 
-pub const zig_scope = @import("local_zig_scope.zig");
-
+const LocalScopeModule = @This();
 pub const plan_host = struct {
-    pub const LocalFrame = @import("local_scope.zig").LocalFrame;
-    pub const OpExecution = @import("local_scope.zig").OpExecution;
-    pub const ResolvedOperand = @import("local_scope.zig").ResolvedOperand;
-    pub const findActiveScope = @import("local_scope.zig").findActiveScope;
-    pub const checkScopeOperationalWithFlags = @import("local_scope.zig").checkScopeOperationalWithFlags;
-    pub const finishBatchOpFailure = @import("local_scope.zig").finishBatchOpFailure;
-    pub const finishTypeError = @import("local_scope.zig").finishTypeError;
-    pub const defaultUndefinedBackendValue = @import("local_scope.zig").defaultUndefinedBackendValue;
-    pub const resolveLocalOperandPinned = @import("local_scope.zig").resolveLocalOperandPinned;
-    pub const freeOperand = @import("local_scope.zig").freeOperand;
-    pub const qjsInt32FromVal = @import("local_scope.zig").qjsInt32FromVal;
+    pub const LocalFrame = LocalScopeModule.LocalFrame;
+    pub const OpExecution = LocalScopeModule.OpExecution;
+    pub const ResolvedOperand = LocalScopeModule.ResolvedOperand;
+    pub const findActiveScope = LocalScopeModule.findActiveScope;
+    pub const checkScopeOperationalWithFlags = LocalScopeModule.checkScopeOperationalWithFlags;
+    pub const finishBatchOpFailure = LocalScopeModule.finishBatchOpFailure;
+    pub const finishTypeError = LocalScopeModule.finishTypeError;
+    pub const defaultUndefinedBackendValue = LocalScopeModule.defaultUndefinedBackendValue;
+    pub const resolveLocalOperandPinned = LocalScopeModule.resolveLocalOperandPinned;
+    pub const freeOperand = LocalScopeModule.freeOperand;
+    pub const qjsInt32FromVal = LocalScopeModule.qjsInt32FromVal;
 };
 
 test "local_scope: token counter rejects exhaustion instead of wrapping" {

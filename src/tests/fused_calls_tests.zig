@@ -1,6 +1,7 @@
 //! Tests for engine_create_ex, bind_local_f64, local_record_call_f64, local_record_call_many_f64, and local_call_many_f64.
 
 const std = @import("std");
+const zig_scope = @import("../zig_scope.zig");
 const backend = @import("../backend.zig");
 const c_api = @import("../c_api.zig");
 const local_scope = @import("../abi/local_scope.zig");
@@ -150,7 +151,7 @@ test "c_api: local_record_call_f64, local_record_call_many_f64, and call_many_f6
 
             // Primitive receiver passed explicitly.
             const single_x = [_]f64{ 4, 5 };
-            if (c_api.jsbay_local_record_call_many_f64(scope, scale_fn, local_scope.zig_scope.Scope.int32(3), &keys, 1, &single_x, 2, 1, 0, &last_v, &done, &lex) != API_OK or last_v != 35.0 or done != 2) return API_INVALID_ARGUMENT;
+            if (c_api.jsbay_local_record_call_many_f64(scope, scale_fn, zig_scope.Scope.int32(3), &keys, 1, &single_x, 2, 1, 0, &last_v, &done, &lex) != API_OK or last_v != 35.0 or done != 2) return API_INVALID_ARGUMENT;
 
             // Zero runs is a no-op; zero fields constructs empty objects cleanly without values pointer.
             if (c_api.jsbay_local_record_call_many_f64(scope, rec_accum_fn, 0xFFFA_0000_0000_0000, &keys, 2, null, 0, 2, 0, &last_v, &done, &lex) != API_OK or done != 0) return API_INVALID_ARGUMENT;

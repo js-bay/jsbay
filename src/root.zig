@@ -30,7 +30,7 @@ pub const listeners = @import("runtime/listeners.zig");
 // Typed reference lifecycle (Local/Global/Weak/Scope/StackFrameScope).
 pub const reference = @import("value/reference.zig");
 // Zero-C-ABI typed Zig local scope surface backed directly by LocalFrame.
-pub const scope = @import("abi/local_scope.zig").zig_scope;
+pub const scope = @import("zig_scope.zig");
 // Promise creation / resolution from native code (async boundary helpers).
 pub const promise = @import("runtime/promise.zig");
 // External values: wrap a raw native pointer as an opaque JS value.

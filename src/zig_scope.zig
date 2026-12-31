@@ -1,7 +1,7 @@
 //! Zero-C-ABI typed Zig local scope surface backed directly by LocalFrame.
 const std = @import("std");
-const hyper_value = @import("js_value.zig");
-const ls = @import("local_scope.zig");
+const hyper_value = @import("abi/js_value.zig");
+const ls = @import("abi/local_scope.zig");
 const HyperValue = ls.HyperValue;
 const checkScopeOperationalWithFlags = ls.checkScopeOperationalWithFlags;
 const checkScopeOperational = ls.checkScopeOperational;
@@ -243,9 +243,9 @@ fn enterTypedScope(
     };
     var state = State{ .ctx = context };
     const status = if (as_turn)
-        @import("../c_api.zig").jsbay_engine_with_turn(engine_handle, State.run, &state)
+        @import("c_api.zig").jsbay_engine_with_turn(engine_handle, State.run, &state)
     else
-        @import("../c_api.zig").jsbay_engine_with_local_scope(engine_handle, State.run, &state);
+        @import("c_api.zig").jsbay_engine_with_local_scope(engine_handle, State.run, &state);
     try statusToError(status);
     if (state.err) |err| return err;
 }

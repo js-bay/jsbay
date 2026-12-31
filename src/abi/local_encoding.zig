@@ -1,15 +1,14 @@
 //! HyperValue local-slot encoding, token/scope-id allocation, and scope error mapping.
 const std = @import("std");
 const hyper_value = @import("js_value.zig");
-const ls = @import("local_scope.zig");
-const HyperValue = ls.HyperValue;
-const LOCAL_KIND_BITS = ls.LOCAL_KIND_BITS;
-const LOCAL_KIND_MASK = ls.LOCAL_KIND_MASK;
-const LocalHint = ls.LocalHint;
-const HINT_SENTINEL = ls.HINT_SENTINEL;
-const LocalToken = ls.LocalToken;
-const TOKEN_BLOCK_SIZE = ls.TOKEN_BLOCK_SIZE;
-const MAX_LOCAL_TOKEN = ls.MAX_LOCAL_TOKEN;
+pub const HyperValue = hyper_value.Value;
+pub const LOCAL_KIND_BITS: u64 = @as(u64, 0b01) << 20;
+pub const LOCAL_KIND_MASK: u64 = @as(u64, 0b11) << 20;
+pub const LocalHint = u12;
+pub const HINT_SENTINEL: usize = std.math.maxInt(LocalHint);
+pub const LocalToken = u34;
+pub const TOKEN_BLOCK_SIZE: u64 = 64;
+pub const MAX_LOCAL_TOKEN: LocalToken = std.math.maxInt(LocalToken);
 
 pub const ScopeError = error{
     Exception,

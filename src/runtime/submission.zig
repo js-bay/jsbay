@@ -9,7 +9,6 @@ const runtime_control = @import("runtime_control.zig");
 const host_value = @import("../abi/host_value.zig");
 const api_backend = @import("../abi/api_backend.zig");
 const backend = @import("../backend.zig");
-const c_api = @import("../c_api.zig");
 
 pub const Status = enum(c_int) {
     completed = 0,
