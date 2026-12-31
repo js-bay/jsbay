@@ -314,12 +314,21 @@ pub fn create(
             return interrupted;
         }
 
-        fn abortPendingJobDrain(rt: ?*qjs.JSRuntime, st: ?*ExecState) void {
+        fn abortPendingJobDrain(instance_id: i32, rt: ?*qjs.JSRuntime, st: ?*ExecState) void {
             // Event-loop tasks retain their interrupted microtasks so the next turn can resume them.
             if (scheduler_gate.preserve_interrupted_jobs) return;
             if (st) |state| {
                 c.jsbay_qjs_clear_pending_jobs(rt);
-                state.job_drain_interrupted = true;
+                // When a host event loop is attached and only the per-entry soft execution budget
+                // expired during post-eval microtask draining, stop the runaway microtask chain so
+                // scheduled timers can still run without failing the already-succeeded sync eval.
+                const attached_loop = if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst|
+                    inst.loop.isAttached()
+                else
+                    false;
+                if (!attached_loop or runtime_control.isHardInterruptOrManualLimitExpired(instance_id)) {
+                    state.job_drain_interrupted = true;
+                }
             }
         }
 
@@ -340,7 +349,7 @@ pub fn create(
             }
             const instance_id: i32 = @bitCast(@as(u32, @truncate(@intFromPtr(qjs.JS_GetContextOpaque(ctx)))));
             if (shouldStopPendingJobDrain(instance_id)) {
-                if (has_pending_jobs) abortPendingJobDrain(rt, maybe_st);
+                if (has_pending_jobs) abortPendingJobDrain(instance_id, rt, maybe_st);
                 return;
             }
             if (!scheduler_gate.allows(@ptrCast(ctx))) return;
@@ -357,7 +366,7 @@ pub fn create(
             var ctx1: ?*qjs.JSContext = null;
             while (true) {
                 if (shouldStopPendingJobDrain(instance_id)) {
-                    abortPendingJobDrain(rt, st);
+                    abortPendingJobDrain(instance_id, rt, st);
                     break;
                 }
                 const status = qjs.JS_ExecutePendingJob(rt, &ctx1);
@@ -373,7 +382,7 @@ pub fn create(
                     }
                     c.jsbay_qjs_JS_FreeValue(ctx1, exc);
                     if (shouldStopPendingJobDrain(failed_instance_id)) {
-                        abortPendingJobDrain(rt, st);
+                        abortPendingJobDrain(failed_instance_id, rt, st);
                         break;
                     }
                     continue;

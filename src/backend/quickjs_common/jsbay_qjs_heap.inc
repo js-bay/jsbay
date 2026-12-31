@@ -1049,13 +1049,15 @@ void jsbay_qjs_free_global_snapshot(JSContext *ctx, uint32_t *atoms, size_t len)
     }
 }
 
-/* Delete any own properties on globalThis not present in snap_atoms. Returns 0 on success, -1 on error. */
+/* Delete any own properties on globalThis not present in snap_atoms.
+ * Returns 0 on success, -1 on allocation/enumeration error, -2 if any non-configurable global could not be deleted. */
 int jsbay_qjs_reset_globals(JSContext *ctx, const uint32_t *snap_atoms, size_t snap_len)
 {
     JSValue global = JS_GetGlobalObject(ctx);
     JSPropertyEnum *tab = NULL;
     uint32_t len = 0;
     uint32_t i;
+    int undeletable = 0;
     if (JS_GetOwnPropertyNames(ctx, &tab, &len, global, JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0) {
         JS_FreeValue(ctx, global);
         return -1;
@@ -1074,11 +1076,17 @@ int jsbay_qjs_reset_globals(JSContext *ctx, const uint32_t *snap_atoms, size_t s
                 }
             }
         }
-        if (!keep)
-            JS_DeleteProperty(ctx, global, tab[i].atom, 0);
+        if (!keep) {
+            int del = JS_DeleteProperty(ctx, global, tab[i].atom, 0);
+            if (del <= 0) {
+                if (del < 0)
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                undeletable = 1;
+            }
+        }
         JS_FreeAtom(ctx, tab[i].atom);
     }
     js_free(ctx, tab);
     JS_FreeValue(ctx, global);
-    return 0;
+    return undeletable ? -2 : 0;
 }
