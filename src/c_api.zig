@@ -32,51 +32,10 @@ pub const fused_calls = @import("abi/fused_calls.zig");
 
 pub const ActiveEngine = backend.ActiveEngine;
 
-var destroy_admission_hook_for_testing: ?*const fn (i32, ?*anyopaque) void = null;
-var destroy_admission_hook_context_for_testing: ?*anyopaque = null;
-
-pub const DestroyStageForTesting = enum { before_detach, after_detach, before_wake_drop, after_wake_drop };
-var destroy_stage_hook_for_testing: ?*const fn (i32, DestroyStageForTesting, ?*anyopaque) void = null;
-var destroy_stage_hook_context_for_testing: ?*anyopaque = null;
-
-const DestroySignalFrame = struct {
-    instance_id: i32,
-    previous: ?*DestroySignalFrame,
-};
-
-threadlocal var destroy_signal_top: ?*DestroySignalFrame = null;
-
-fn destroySignalsActive(instance_id: i32) bool {
-    var frame = destroy_signal_top;
-    while (frame) |current| : (frame = current.previous) {
-        if (current.instance_id == instance_id) return true;
-    }
-    return false;
-}
-
-fn setDestroyAdmissionHookForTesting(hook: ?*const fn (i32, ?*anyopaque) void, context: ?*anyopaque) void {
-    if (!builtin.is_test) return;
-    destroy_admission_hook_context_for_testing = context;
-    destroy_admission_hook_for_testing = hook;
-}
-
-fn notifyDestroyAdmissionHookForTesting(instance_id: i32) void {
-    if (!builtin.is_test) return;
-    if (destroy_admission_hook_for_testing) |hook| hook(instance_id, destroy_admission_hook_context_for_testing);
-}
-
-fn setDestroyStageHookForTesting(hook: ?*const fn (i32, DestroyStageForTesting, ?*anyopaque) void, context: ?*anyopaque) void {
-    if (!builtin.is_test) return;
-    destroy_stage_hook_context_for_testing = context;
-    destroy_stage_hook_for_testing = hook;
-}
-
-fn notifyDestroyStageHookForTesting(instance_id: i32, stage: DestroyStageForTesting) void {
-    if (!builtin.is_test) return;
-    if (destroy_stage_hook_for_testing) |hook| hook(instance_id, stage, destroy_stage_hook_context_for_testing);
-}
-
-// ---- Library identity (compile-time -Dbackend; no instance) ----
+const c_api_lifecycle = @import("c_api_lifecycle.zig");
+pub const DestroyStageForTesting = c_api_lifecycle.DestroyStageForTesting;
+const setDestroyAdmissionHookForTesting = c_api_lifecycle.setDestroyAdmissionHookForTesting;
+const setDestroyStageHookForTesting = c_api_lifecycle.setDestroyStageHookForTesting;
 
 pub const BackendC = backend.BackendC;
 pub const CapabilityFlags = backend.CapabilityFlags;
@@ -200,7 +159,7 @@ pub const ShutdownStatusC = extern struct {
     remaining_ms: u64,
 };
 
-const sync_start_observer = if (builtin.is_test) struct {
+pub const sync_start_observer = if (builtin.is_test) struct {
     const Observer = *const fn (?*anyopaque) void;
 
     var before_register: ?Observer = null;
@@ -213,16 +172,16 @@ const sync_start_observer = if (builtin.is_test) struct {
         context = observer_context;
     }
 
-    fn notifyBeforeRegister() void {
+    pub fn notifyBeforeRegister() void {
         if (before_register) |observer| observer(context);
     }
 
-    fn notifyAfterRegister() void {
+    pub fn notifyAfterRegister() void {
         if (after_register) |observer| observer(context);
     }
 } else struct {
-    fn notifyBeforeRegister() void {}
-    fn notifyAfterRegister() void {}
+    pub fn notifyBeforeRegister() void {}
+    pub fn notifyAfterRegister() void {}
 };
 
 /// Test-only C-string helpers support Zig regression suites. Production imports receive an empty namespace and only expose the typed execution API.
@@ -354,135 +313,16 @@ fn cApiEngineConfig(
 
 // ---- Lifecycle ----
 
-pub const VersionInfo = extern struct {
-    struct_size: u32,
-    version: ?[*:0]const u8 = null,
-    commit: ?[*:0]const u8 = null,
-    backend: ?[*:0]const u8 = null,
-};
-
-const version_z: [:0]const u8 = @import("build_options").package_version ++ "\x00";
-const commit_z: [:0]const u8 = @import("build_options").git_commit ++ "\x00";
-const backend_z: [:0]const u8 = @import("build_options").backend_name ++ "\x00";
-
-/// Reset an engine's JavaScript context (global object, bindings, retained values, timers) in-place on its warm runtime.
-/// Owner-thread only, outside active turns/local scopes/buffer borrows. Currently supported on QuickJS backends.
-pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
-    if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
-    if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    const inst = lease.inst;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (local_scope.currentTurnForInstance(inst) != null) return API_INVALID_ARGUMENT;
-    if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
-
-    const runtime = inst.engine_handles.runtime;
-    const old_ctx = inst.engine_handles.ctx;
-    if (runtime == null or old_ctx == null) return API_INSTANCE_NOT_FOUND;
-
-    // Clear context-bound state before replacing the context.
-    @import("runtime/timers.zig").cancelAll(inst);
-    api_bind.dropInstance(id);
-    @import("abi/property_keys.zig").dropInstance(id);
-    api_value.resetShardForInstance(inst) catch |err| return switch (err) {
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.Failed => API_INVALID_ARGUMENT,
-    };
-    @import("runtime/ref_admission.zig").forceResetBookkeeping(&inst.ref_bookkeeping);
-    @import("backend/console_timers.zig").deinitInstance(id);
-
-    if (inst.global_snapshot_atoms) |atoms| {
-        backend.ActiveEngineModule.c_api.jsbay_qjs_free_global_snapshot(old_ctx, atoms, inst.global_snapshot_len);
-        inst.global_snapshot_atoms = null;
-        inst.global_snapshot_len = 0;
-    }
-
-    ActiveEngine.freeContext(old_ctx);
-    const new_ctx = ActiveEngine.newContext(runtime) orelse {
-        inst.engine_handles.ctx = null;
-        return API_OUT_OF_MEMORY;
-    };
-    ActiveEngine.setContextOpaque(new_ctx, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(id))))));
-    ActiveEngine.registerConsole(new_ctx);
-    ActiveEngine.registerTimers(new_ctx);
-    inst.engine_handles.ctx = new_ctx;
-    @import("runtime/turn_directory.zig").updateContext(id, inst.generation, new_ctx);
-    return API_OK;
-}
-
-/// Snapshot the current set of own properties on globalThis so jsbay_engine_reset_globals can later delete any user-added globals in microseconds without rebuilding JS intrinsics.
-/// Owner-thread only, outside active turns/local scopes/buffer borrows. Supported on QuickJS backends.
-pub export fn jsbay_engine_snapshot_globals(engine_raw: u64) c_int {
-    if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
-    if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    const inst = lease.inst;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (local_scope.currentTurnForInstance(inst) != null) return API_INVALID_ARGUMENT;
-    if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
-
-    const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
-    const c = backend.ActiveEngineModule.c_api;
-    var atoms: ?[*]u32 = null;
-    var len: usize = 0;
-    if (c.jsbay_qjs_snapshot_globals(ctx, &atoms, &len) != 0) return API_OUT_OF_MEMORY;
-    if (inst.global_snapshot_atoms) |old_atoms| {
-        c.jsbay_qjs_free_global_snapshot(ctx, old_atoms, inst.global_snapshot_len);
-    }
-    inst.global_snapshot_atoms = atoms;
-    inst.global_snapshot_len = len;
-    return API_OK;
-}
-
-/// Fast warm-context global reset: deletes any own properties added to globalThis since jsbay_engine_snapshot_globals, cancels pending timers, and revokes retained values without destroying JS intrinsics.
-/// Note: does not revert mutations to built-in prototypes (e.g. Object.prototype); use jsbay_engine_reset_context for full intrinsic isolation against untrusted scripts.
-pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
-    if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
-    if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    const inst = lease.inst;
-    if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (local_scope.currentTurnForInstance(inst) != null) return API_INVALID_ARGUMENT;
-    if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
-
-    const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
-    if (inst.timers.entries.count() != 0) @import("runtime/timers.zig").cancelAll(inst);
-    api_value.resetShardForInstance(inst) catch |err| return switch (err) {
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.Failed => API_INVALID_ARGUMENT,
-    };
-    const c = backend.ActiveEngineModule.c_api;
-    if (c.jsbay_qjs_reset_globals(ctx, inst.global_snapshot_atoms, inst.global_snapshot_len) != 0) return API_OUT_OF_MEMORY;
-    return API_OK;
-}
-
-/// Fill `out` with process-wide build identity. See `include/jsbay.h`.
-pub export fn jsbay_engine_version(out: ?*VersionInfo) c_int {
-    const info = out orelse return API_INVALID_ARGUMENT;
-    // Do not touch fields when struct_size is too small: a C caller may have allocated only the prefix.
-    if (info.struct_size < @sizeOf(VersionInfo)) return API_INVALID_ARGUMENT;
-    info.version = version_z.ptr;
-    info.commit = commit_z.ptr;
-    info.backend = backend_z.ptr;
-    return API_OK;
+pub const VersionInfo = c_api_lifecycle.VersionInfo;
+pub const jsbay_engine_reset_context = c_api_lifecycle.jsbay_engine_reset_context;
+pub const jsbay_engine_snapshot_globals = c_api_lifecycle.jsbay_engine_snapshot_globals;
+pub const jsbay_engine_reset_globals = c_api_lifecycle.jsbay_engine_reset_globals;
+pub const jsbay_engine_version = c_api_lifecycle.jsbay_engine_version;
+pub const jsbay_engine_destroy = c_api_lifecycle.jsbay_engine_destroy;
+pub const jsbay_engine_inspector_start = c_api_lifecycle.jsbay_engine_inspector_start;
+pub const jsbay_engine_inspector_stop = c_api_lifecycle.jsbay_engine_inspector_stop;
+comptime {
+    _ = c_api_lifecycle;
 }
 
 const LocalScopeAnchorProbe = struct {
@@ -563,89 +403,6 @@ test "c_api: engine creation keeps recursion below native stack limits" {
     try std.testing.expect(recovery_error == null);
     const result = recovery_result orelse return error.ExpectedRecoveryResult;
     try std.testing.expectEqualStrings("42", std.mem.span(result));
-}
-
-pub export fn jsbay_engine_destroy(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const generation = decoded.generation;
-    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (destroySignalsActive(id)) return API_INVALID_ARGUMENT;
-    // Choose the instance lifetime and close its public admission before touching any ID-indexed host state.
-    switch (instance_registry.closeAdmissionForGeneration(id, generation)) {
-        .not_found => return API_INSTANCE_NOT_FOUND,
-        .already_closing => {
-            if (!api_value.isOwner(id) and !engine_thread.isTeardownOwnerThread(id, generation)) {
-                engine_thread.waitGenerationGone(id, generation);
-            }
-            return API_INSTANCE_NOT_FOUND;
-        },
-        .closed_now => {},
-    }
-    notifyDestroyAdmissionHookForTesting(id);
-    notifyDestroyStageHookForTesting(id, .before_detach);
-    notifyDestroyStageHookForTesting(id, .before_wake_drop);
-
-    const signals = instance_registry.beginTeardownSignals(id, generation) orelse {
-        engine.destroyForGeneration(id, generation);
-        return API_OK;
-    };
-    {
-        var frame = DestroySignalFrame{
-            .instance_id = id,
-            .previous = destroy_signal_top,
-        };
-        destroy_signal_top = &frame;
-        defer {
-            destroy_signal_top = frame.previous;
-            signals.end();
-        }
-
-        // Deferred destroy must detach the owner's loop and silence host notifications before returning to the callback.
-        if (api_value.isOwner(id)) {
-            signals.ptrs.loop.detach();
-            notifyDestroyStageHookForTesting(id, .after_detach);
-        }
-        host_wake.drop(id);
-        notifyDestroyStageHookForTesting(id, .after_wake_drop);
-        native_sync.cancelForInstance(id);
-    }
-    engine.destroyForGeneration(id, generation);
-    engine_handle.releaseInstanceId(id);
-    return API_OK;
-}
-
-/// Listen for a DevTools connection. `port` 0 picks an ephemeral port. On success, `out_port` receives the bound port when it is non-NULL.
-pub export fn jsbay_engine_inspector_start(engine_raw: u64, port: u16, out_port: ?*u16) c_int {
-    if (out_port) |slot| slot.* = 0;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (lease.inst.monoCtx() == null) return API_INSTANCE_NOT_FOUND;
-    const handle = inspector_mod.start(id, .{ .port = port }) catch |err| return switch (err) {
-        error.UnsupportedFeature => API_UNSUPPORTED,
-        error.UnsupportedPlatform => API_UNSUPPORTED,
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.InstanceNotFound => API_INSTANCE_NOT_FOUND,
-        error.AlreadyStarted, error.EngineThreadViolation, error.TransportStartFailed => API_INVALID_ARGUMENT,
-    };
-    if (out_port) |slot| slot.* = inspector_mod.boundPort(handle);
-    return API_OK;
-}
-
-/// Close the inspector for this instance. Safe if none is running.
-pub export fn jsbay_engine_inspector_stop(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    inspector_mod.dropInstance(id);
-    return API_OK;
 }
 
 pub const LoopTask = *const fn (?*anyopaque) callconv(.c) void;
@@ -1144,166 +901,11 @@ comptime {
     _ = c_api_local;
 }
 
-pub const NativeSyncStart = *const fn (u64, ?*anyopaque, u64, u64, usize, ?[*]const u64) callconv(.c) void;
-
-pub const SyncBinding = struct {
-    start: NativeSyncStart,
-    user_data: ?*anyopaque,
-    finalize: ?api_bind.Finalize,
-    timeout_ms: u64,
-};
-
-pub fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
-    const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return));
-    if (binding.finalize) |finalize| finalize(binding.user_data);
-    abi_allocator.destroy(binding);
-}
-
-fn syncError(instance_id: i32, message: []const u8, out_exception: *u64) c_int {
-    const status = valueNewErrorInternal(instance_id, .{ .data = message.ptr, .len = message.len }, out_exception);
-    return if (status == API_OK) API_EXCEPTION else status;
-}
-
-fn syncNewStringFromPayload(instance_id: i32, payload: []const u8, out_value: *u64) c_int {
-    out_value.* = 0;
-    var op = switch (beginApiOp(instance_id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    // UTF-8 already validated on the completer thread for STRING / EXCEPTION paths.
-    const result = api_backend.newString(op.ctx, payload);
-    return switch (result) {
-        .ok => |val| apiStore(instance_id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) c_int {
-    out_value.* = 0;
-    var op = switch (beginApiOp(instance_id)) {
-        .status => |status| {
-            std.heap.c_allocator.free(payload);
-            return status;
-        },
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-
-    if (comptime backend.active_traits.uses_quickjs_c_api) {
-        const buffers = switch (comptime backend.active_backend) {
-            .quickjs => @import("backend/quickjs/buffers.zig"),
-            .quickjs_ng => @import("backend/quickjs_ng/buffers.zig"),
-            .jsc, .escargot, .hermes, .jsvm, .v8 => unreachable,
-        };
-        const freer = struct {
-            fn f(_: ?*anyopaque, bytes: [*]u8, len: usize) callconv(.c) void {
-                std.heap.c_allocator.free(bytes[0..len]);
-            }
-        }.f;
-        const val = buffers.qjsNewArrayBufferFromBytes(op.ctx, payload.ptr, payload.len, freer, null);
-        if (ActiveEngine.jsIsException(val)) {
-            const exc = backend.ActiveEngineModule.qjs.JS_GetException(op.ctx);
-            ActiveEngine.freeValue(op.ctx, exc);
-            return API_OUT_OF_MEMORY;
-        }
-        return apiStore(instance_id, val, out_value);
-    }
-
-    const result = api_backend.newArrayBuffer(op.ctx, payload);
-    std.heap.c_allocator.free(payload);
-    return switch (result) {
-        .ok => |val| apiStore(instance_id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-pub fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc: usize, args: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return API_INSTANCE_NOT_FOUND));
-    // This covers the host start callback and the native wait. A host may receive queued work while here, but a reentrant tick must not execute it.
-    var sync_wait = @import("runtime/js_scheduler.zig").beginSyncWait(instance_id) orelse return API_INSTANCE_NOT_FOUND;
-    defer sync_wait.end();
-    sync_start_observer.notifyBeforeRegister();
-    const started = native_sync.start(instance_id) orelse return API_OUT_OF_MEMORY;
-    defer native_sync.finish(started.id, started.request);
-    sync_start_observer.notifyAfterRegister();
-
-    const started_at: u64 = @intCast(@import("platform/io.zig").monotonicMilliseconds());
-    var deadline = std.math.add(u64, started_at, binding.timeout_ms) catch std.math.maxInt(u64);
-    if (runtime_control.effectiveExecutionDeadlineMillis(instance_id)) |execution_deadline| deadline = @min(deadline, execution_deadline);
-    native_sync.tightenDeadline(started.request, deadline);
-
-    // The host start callback receives borrowed JS handles only while it is running. It may complete inline, but must otherwise hand only the ID to its system completion path.
-    const shutdown_cancelled = if (runtime_control.shutdownStatus(instance_id)) |shutdown| shutdown.phase == .cancelled else true;
-    // Destroy closes admission before scanning requests. A registration that missed the scan must cancel itself.
-    if (instance_registry.isTeardownPending(instance_id) or shutdown_cancelled or runtime_control.isInterruptRequested(instance_id) or runtime_control.isStopRequested(instance_id)) {
-        native_sync.cancel(started.id);
-    } else {
-        binding.start(engine_handle.handleForInstance(instance_id), binding.user_data, started.id, this_value, argc, args);
-    }
-
-    // A start callback can arm a shorter execution budget. Re-snapshot its absolute deadline after it returns, then tighten the request before waiting; a completion arriving after that deadline cannot win.
-    if (runtime_control.effectiveExecutionDeadlineMillis(instance_id)) |execution_deadline| {
-        deadline = @min(deadline, execution_deadline);
-        native_sync.tightenDeadline(started.request, deadline);
-    }
-    const completed = native_sync.wait(started.request);
-    switch (completed.outcome) {
-        .ok, .exception => {
-            const payload = native_sync.takePayload(started.request) orelse return syncError(instance_id, "native sync completion omitted payload", out_exception);
-            switch (completed.kind) {
-                .json => {
-                    const utf8 = Utf8{ .data = payload.ptr, .len = payload.len };
-                    var parsed: u64 = 0;
-                    var parse_exception: u64 = 0;
-                    const parsed_status = valueNewJsonInternal(instance_id, utf8, &parsed, &parse_exception);
-                    std.heap.c_allocator.free(payload);
-                    if (parsed_status != API_OK) {
-                        out_exception.* = parse_exception;
-                        return if (parsed_status == API_EXCEPTION) API_EXCEPTION else parsed_status;
-                    }
-                    if (completed.outcome == .ok) {
-                        out_value.* = parsed;
-                        return API_OK;
-                    }
-                    out_exception.* = parsed;
-                    return API_EXCEPTION;
-                },
-                .utf8_string => {
-                    if (completed.outcome == .exception) {
-                        const status = syncError(instance_id, payload, out_exception);
-                        std.heap.c_allocator.free(payload);
-                        return status;
-                    }
-                    const status = syncNewStringFromPayload(instance_id, payload, out_value);
-                    std.heap.c_allocator.free(payload);
-                    return if (status == API_OK) API_OK else status;
-                },
-                .bytes => {
-                    if (completed.outcome == .exception) {
-                        const status = syncError(instance_id, payload, out_exception);
-                        std.heap.c_allocator.free(payload);
-                        return status;
-                    }
-                    // BYTES OK: prefer adopt (one engine-owned buffer) on QuickJS backends.
-                    return syncAdoptOrCopyArrayBuffer(instance_id, payload, out_value);
-                },
-            }
-        },
-        .timeout => return syncError(instance_id, "native sync operation timed out", out_exception),
-        .cancelled => return syncError(instance_id, "native sync operation cancelled", out_exception),
-    }
-}
+const c_api_sync = @import("c_api_sync.zig");
+pub const NativeSyncStart = c_api_sync.NativeSyncStart;
+pub const SyncBinding = c_api_sync.SyncBinding;
+pub const syncBindingFinalize = c_api_sync.syncBindingFinalize;
+pub const syncTrampoline = c_api_sync.syncTrampoline;
 
 /// Publish a native operation that synchronously waits for a data-only completion. See include/jsbay_sync.h for the cross-thread contract.
 pub const jsbay_engine_bind_sync = c_api_bind_async.jsbay_engine_bind_sync;
