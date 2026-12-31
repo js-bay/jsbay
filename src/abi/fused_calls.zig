@@ -425,6 +425,103 @@ pub fn localRecordCallF64(
     return localRecordCallManyF64(scope, fn_local, this_local, keys_ptr, field_count, values_ptr, 1, field_count, call_flags, out_value, &done, out_exception);
 }
 
+noinline fn qjsRecordCallManyF64Loop(
+    frame: *ph.LocalFrame,
+    op_exec: *ph.OpExecution,
+    fn_val: ActiveEngine.Value,
+    this_val: ActiveEngine.Value,
+    raw_atoms: []const backend.ActiveEngineModule.qjs.JSAtom,
+    values_ptr: ?[*]const f64,
+    run_count: usize,
+    f64_stride: usize,
+    has_proto_key: bool,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) ScopeError!void {
+    const m = backend.ActiveEngineModule;
+    const ctx = frame.ctx;
+    const field_count = raw_atoms.len;
+    const use_bulk_f64 = run_count > 1;
+    const inst = frame.inst;
+    const in_turn = frame.in_turn;
+    const ts = if (in_turn) frame.turn_state else null;
+    var run_i: usize = 0;
+    while (run_i < run_count) : (run_i += 1) {
+        if (run_i > 0) {
+            const cur_flags = inst.op_flags.load(.acquire);
+            const blocked = cur_flags != 0 or frame.reclaiming or (if (ts) |t_s| t_s.terminated else false);
+            if (blocked) {
+                @branchHint(.cold);
+                if (checkStepAbortSlow(frame, cur_flags, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+            }
+        }
+        const obj = m.qjs.JS_NewObject(ctx);
+        if (m.c_api.jsIsException(obj)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = run_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), obj, out_exception);
+        }
+        defer ActiveEngine.freeValue(ctx, obj);
+
+        const base = run_i * f64_stride;
+        if (!has_proto_key) {
+            for (0..field_count) |fi| {
+                const val = if (use_bulk_f64)
+                    backendValueFromF64Bulk(ctx, values_ptr.?[base + fi])
+                else
+                    backendValueFromF64(ctx, values_ptr.?[base + fi]);
+                if (m.qjs.JS_DefinePropertyValue(ctx, obj, raw_atoms[fi], val, m.qjs.JS_PROP_C_W_E) < 0) {
+                    @branchHint(.cold);
+                    if (out_completed) |c| c.* = run_i;
+                    return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), null, out_exception);
+                }
+            }
+        } else {
+            for (0..field_count) |fi| {
+                if (fi > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+                const val = backendValueFromF64(ctx, values_ptr.?[base + fi]);
+                if (m.qjs.JS_SetProperty(ctx, obj, raw_atoms[fi], val) < 0) {
+                    @branchHint(.cold);
+                    if (out_completed) |c| c.* = run_i;
+                    return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), null, out_exception);
+                }
+            }
+            if (field_count > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+        }
+
+        var arg_obj = obj;
+        const raw = m.qjs.JS_Call(ctx, fn_val, this_val, 1, &arg_obj);
+        if (m.c_api.jsIsException(raw)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = run_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
+        }
+        if (run_i + 1 == run_count) {
+            defer qjsFreeValueFast(ctx, raw);
+            if (out_last) |dst| {
+                backendValueToF64(ctx, raw, dst) catch |err| {
+                    if (err == error.InvalidArgument) {
+                        if (!op_exec.finishOkOrTeardown()) {
+                            if (out_completed) |c| c.* = run_i + 1;
+                            return error.InstanceNotFound;
+                        }
+                    }
+                    if (out_completed) |c| c.* = run_i;
+                    return err;
+                };
+            }
+        } else {
+            qjsFreeValueFast(ctx, raw);
+        }
+    }
+    if (!op_exec.finishOkOrTeardown()) {
+        if (out_completed) |c| c.* = run_count;
+        return error.InstanceNotFound;
+    }
+    if (out_completed) |c| c.* = run_count;
+}
+
 pub fn localRecordCallManyF64(
     scope: u64,
     fn_local: u64,
@@ -563,75 +660,7 @@ pub fn localRecordCallManyF64(
             }
         }
 
-        const use_bulk_f64 = run_count > 1;
-        const inst = frame.inst;
-        const engine_gen = frame.engine_generation;
-        const in_turn = frame.in_turn;
-        const ts = if (in_turn) frame.turn_state else null;
-        var run_i: usize = 0;
-        while (run_i < run_count) : (run_i += 1) {
-            if (run_i > 0) if (checkStepAbortHoisted(frame, inst, engine_gen, in_turn, ts, run_i, out_completed, out_exception)) |abort_err| return abort_err;
-            const obj = m.qjs.JS_NewObject(ctx);
-            if (m.c_api.jsIsException(obj)) {
-                if (out_completed) |c| c.* = run_i;
-                return ph.finishBatchOpFailure(frame, &op_exec, m.qjs.JS_GetException(ctx), obj, out_exception);
-            }
-            defer ActiveEngine.freeValue(ctx, obj);
-
-            const base = run_i * f64_stride;
-            if (!has_proto_key) {
-                for (0..field_count) |fi| {
-                    const val = if (use_bulk_f64)
-                        backendValueFromF64Bulk(ctx, values_ptr.?[base + fi])
-                    else
-                        backendValueFromF64(ctx, values_ptr.?[base + fi]);
-                    if (m.qjs.JS_DefinePropertyValue(ctx, obj, raw_atoms[fi], val, m.qjs.JS_PROP_C_W_E) < 0) {
-                        if (out_completed) |c| c.* = run_i;
-                        return ph.finishBatchOpFailure(frame, &op_exec, m.qjs.JS_GetException(ctx), null, out_exception);
-                    }
-                }
-            } else {
-                for (0..field_count) |fi| {
-                    if (fi > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
-                    const val = backendValueFromF64(ctx, values_ptr.?[base + fi]);
-                    if (m.qjs.JS_SetProperty(ctx, obj, raw_atoms[fi], val) < 0) {
-                        if (out_completed) |c| c.* = run_i;
-                        return ph.finishBatchOpFailure(frame, &op_exec, m.qjs.JS_GetException(ctx), null, out_exception);
-                    }
-                }
-                if (field_count > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
-            }
-
-            var arg_obj = obj;
-            const raw = m.qjs.JS_Call(ctx, fn_op.val, this_op.val, 1, &arg_obj);
-            if (m.c_api.jsIsException(raw)) {
-                if (out_completed) |c| c.* = run_i;
-                return ph.finishBatchOpFailure(frame, &op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
-            }
-            if (run_i + 1 == run_count) {
-                defer qjsFreeValueFast(ctx, raw);
-                if (out_last) |dst| {
-                    backendValueToF64(ctx, raw, dst) catch |err| {
-                        if (err == error.InvalidArgument) {
-                            if (!op_exec.finishOkOrTeardown()) {
-                                if (out_completed) |c| c.* = run_i + 1;
-                                return error.InstanceNotFound;
-                            }
-                        }
-                        if (out_completed) |c| c.* = run_i;
-                        return err;
-                    };
-                }
-            } else {
-                qjsFreeValueFast(ctx, raw);
-            }
-        }
-        if (!op_exec.finishOkOrTeardown()) {
-            if (out_completed) |c| c.* = run_count;
-            return error.InstanceNotFound;
-        }
-        if (out_completed) |c| c.* = run_count;
-        return;
+        return qjsRecordCallManyF64Loop(frame, &op_exec, fn_op.val, this_op.val, raw_atoms[0..field_count], values_ptr, run_count, f64_stride, has_proto_key, out_last, out_completed, out_exception);
     }
 
     const active_pins = pins[0..field_count];
@@ -657,6 +686,91 @@ pub fn localRecordCallManyF64(
         return error.InstanceNotFound;
     }
     if (out_completed) |c| c.* = run_count;
+}
+
+noinline fn qjsCallManyF64Loop(
+    frame: *ph.LocalFrame,
+    op_exec: *ph.OpExecution,
+    fn_val: ActiveEngine.Value,
+    this_val: ActiveEngine.Value,
+    args_ptr: ?[*]const f64,
+    call_count: usize,
+    argc_per_call: usize,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) ScopeError!void {
+    const m = backend.ActiveEngineModule;
+    const ctx = frame.ctx;
+    const argc_c: c_int = @intCast(argc_per_call);
+    const use_bulk_f64 = call_count > 1;
+    const inst = frame.inst;
+    const engine_gen = frame.engine_generation;
+    const in_turn = frame.in_turn;
+    const ts = if (in_turn) frame.turn_state else null;
+    var arg_vals: [MAX_CALL_MANY_ARGC]m.qjs.JSValue = undefined;
+    const argv_ptr: ?[*]m.qjs.JSValue = if (argc_per_call == 0) null else &arg_vals;
+    const last_i = call_count - 1;
+    var call_i: usize = 0;
+    var cur_args = args_ptr;
+    while (call_i < last_i) : (call_i += 1) {
+        if (call_i > 0) {
+            const cur_flags = inst.op_flags.load(.acquire);
+            const blocked = cur_flags != 0 or frame.reclaiming or (if (ts) |t_s| t_s.terminated else false);
+            if (blocked) {
+                @branchHint(.cold);
+                if (checkStepAbortSlow(frame, cur_flags, call_i, out_completed, out_exception)) |abort_err| return abort_err;
+            }
+        }
+        if (cur_args) |ap| {
+            for (0..argc_per_call) |ai| {
+                arg_vals[ai] = backendValueFromF64Bulk(ctx, ap[ai]);
+            }
+            cur_args = ap + argc_per_call;
+        }
+        const raw = m.qjs.JS_Call(ctx, fn_val, this_val, argc_c, argv_ptr);
+        if (m.c_api.jsIsException(raw)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = call_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
+        }
+        qjsFreeValueFast(ctx, raw);
+    }
+    if (last_i > 0) if (checkStepAbortHoisted(frame, inst, engine_gen, in_turn, ts, last_i, out_completed, out_exception)) |abort_err| return abort_err;
+    {
+        if (cur_args) |ap| {
+            for (0..argc_per_call) |ai| {
+                arg_vals[ai] = if (use_bulk_f64)
+                    backendValueFromF64Bulk(ctx, ap[ai])
+                else
+                    backendValueFromF64(ctx, ap[ai]);
+            }
+        }
+        const raw = m.qjs.JS_Call(ctx, fn_val, this_val, argc_c, argv_ptr);
+        if (m.c_api.jsIsException(raw)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = last_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
+        }
+        defer qjsFreeValueFast(ctx, raw);
+        if (out_last) |dst| {
+            backendValueToF64(ctx, raw, dst) catch |err| {
+                if (err == error.InvalidArgument) {
+                    if (!op_exec.finishOkOrTeardown()) {
+                        if (out_completed) |c| c.* = call_count;
+                        return error.InstanceNotFound;
+                    }
+                }
+                if (out_completed) |c| c.* = last_i;
+                return err;
+            };
+        }
+    }
+    if (!op_exec.finishOkOrTeardown()) {
+        if (out_completed) |c| c.* = call_count;
+        return error.InstanceNotFound;
+    }
+    if (out_completed) |c| c.* = call_count;
 }
 
 pub fn localCallManyF64(
@@ -729,65 +843,7 @@ pub fn localCallManyF64(
     }
 
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        const m = backend.ActiveEngineModule;
-        const ctx = frame.ctx;
-        const argc_c: c_int = @intCast(argc_per_call);
-        const use_bulk_f64 = call_count > 1;
-        const inst = frame.inst;
-        const engine_gen = frame.engine_generation;
-        const in_turn = frame.in_turn;
-        const ts = if (in_turn) frame.turn_state else null;
-        var arg_vals: [MAX_CALL_MANY_ARGC]m.qjs.JSValue = undefined;
-        const argv_ptr: ?[*]m.qjs.JSValue = if (argc_per_call == 0) null else &arg_vals;
-        const last_i = call_count - 1;
-        var call_i: usize = 0;
-        while (call_i < last_i) : (call_i += 1) {
-            if (call_i > 0) if (checkStepAbortHoisted(frame, inst, engine_gen, in_turn, ts, call_i, out_completed, out_exception)) |abort_err| return abort_err;
-            const base = call_i * argc_per_call;
-            for (0..argc_per_call) |ai| {
-                arg_vals[ai] = backendValueFromF64Bulk(ctx, args_ptr.?[base + ai]);
-            }
-            const raw = m.qjs.JS_Call(ctx, fn_op.val, this_op.val, argc_c, argv_ptr);
-            if (m.c_api.jsIsException(raw)) {
-                if (out_completed) |c| c.* = call_i;
-                return ph.finishBatchOpFailure(frame, &op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
-            }
-            qjsFreeValueFast(ctx, raw);
-        }
-        if (last_i > 0) if (checkStepAbortHoisted(frame, inst, engine_gen, in_turn, ts, last_i, out_completed, out_exception)) |abort_err| return abort_err;
-        {
-            const base = last_i * argc_per_call;
-            for (0..argc_per_call) |ai| {
-                arg_vals[ai] = if (use_bulk_f64)
-                    backendValueFromF64Bulk(ctx, args_ptr.?[base + ai])
-                else
-                    backendValueFromF64(ctx, args_ptr.?[base + ai]);
-            }
-            const raw = m.qjs.JS_Call(ctx, fn_op.val, this_op.val, argc_c, argv_ptr);
-            if (m.c_api.jsIsException(raw)) {
-                if (out_completed) |c| c.* = last_i;
-                return ph.finishBatchOpFailure(frame, &op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
-            }
-            defer qjsFreeValueFast(ctx, raw);
-            if (out_last) |dst| {
-                backendValueToF64(ctx, raw, dst) catch |err| {
-                    if (err == error.InvalidArgument) {
-                        if (!op_exec.finishOkOrTeardown()) {
-                            if (out_completed) |c| c.* = call_count;
-                            return error.InstanceNotFound;
-                        }
-                    }
-                    if (out_completed) |c| c.* = last_i;
-                    return err;
-                };
-            }
-        }
-        if (!op_exec.finishOkOrTeardown()) {
-            if (out_completed) |c| c.* = call_count;
-            return error.InstanceNotFound;
-        }
-        if (out_completed) |c| c.* = call_count;
-        return;
+        return qjsCallManyF64Loop(frame, &op_exec, fn_op.val, this_op.val, args_ptr, call_count, argc_per_call, out_last, out_completed, out_exception);
     }
 
     const owns_arg_handles = comptime (backend.active_backend == .escargot or backend.isHermesBackend(backend.active_backend));

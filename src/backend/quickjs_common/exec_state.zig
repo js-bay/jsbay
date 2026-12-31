@@ -189,8 +189,13 @@ pub fn create(
             }
             if (st.owner.cmpxchgStrong(0, cur_bits, .acquire, .monotonic) != null) return false;
             st.depth = 1;
+            if (st.anchor_thread) |at| {
+                if (at == cur and sp <= st.anchor_sp and st.last_budget_bytes != 0) {
+                    return true;
+                }
+            }
             const rt = qjs.JS_GetRuntime(ctx);
-            if (st.anchor_thread == null or st.anchor_thread.? != cur or sp >= st.anchor_sp) {
+            if (st.anchor_thread == null or st.anchor_thread.? != cur or sp > st.anchor_sp) {
                 st.anchor_thread = cur;
                 st.anchor_sp = sp;
                 st.synced_for_anchor = false;

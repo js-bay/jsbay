@@ -809,21 +809,56 @@ inline fn bindingAbortCheck(binding: *const Binding) ?[*:0]const u8 {
     return null;
 }
 
+noinline fn dispatchQjsF64Many(ctx: ?*qjs.JSContext, count: usize, argv: [*c]qjs.JSValue, binding: *const Binding, f64_cb: LocalF64Callback) qjs.JSValue {
+    @branchHint(.cold);
+    const m = backend.ActiveEngineModule;
+    const heap_args = binding.allocator.alloc(f64, count) catch return m.qjs.JS_ThrowOutOfMemory(ctx);
+    defer binding.allocator.free(heap_args);
+    var coerced = false;
+    for (0..count) |i| {
+        const raw = argv[i];
+        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+            if (raw.tag == m.qjs.JS_TAG_INT) {
+                heap_args[i] = @floatFromInt(local_scope.plan_host.qjsInt32FromVal(raw));
+                continue;
+            }
+            if (raw.tag == m.qjs.JS_TAG_FLOAT64) {
+                heap_args[i] = raw.u.float64;
+                continue;
+            }
+        }
+        coerced = true;
+        var d: f64 = 0;
+        if (m.qjs.JS_ToFloat64(ctx, &d, raw) < 0) return m.c_api.JS_EXCEPTION;
+        heap_args[i] = d;
+    }
+    if (coerced) if (bindingAbortCheck(binding)) |msg| return statusException(ctx, msg);
+    var out_val: f64 = 0;
+    const rc = f64_cb(binding.user_data, count, heap_args.ptr, &out_val);
+    if (rc == 0) {
+        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
+            if (out_val >= -2147483648.0 and out_val <= 2147483647.0) {
+                const iv: i32 = @intFromFloat(out_val);
+                if (@as(f64, @floatFromInt(iv)) == out_val and @as(u64, @bitCast(out_val)) != @as(u64, @bitCast(@as(f64, -0.0)))) {
+                    return .{ .u = .{ .int32 = iv }, .tag = m.qjs.JS_TAG_INT };
+                }
+            }
+            return .{ .u = .{ .float64 = out_val }, .tag = m.qjs.JS_TAG_FLOAT64 };
+        }
+        return m.qjs.JS_NewFloat64(ctx, out_val);
+    }
+    if (rc == -2) return m.qjs.JS_ThrowOutOfMemory(ctx);
+    return statusException(ctx, "native f64 callback failed");
+}
+
 inline fn dispatchQjsF64(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, binding: *const Binding) qjs.JSValue {
     const m = backend.ActiveEngineModule;
     if (bindingAbortCheck(binding)) |msg| return statusException(ctx, msg);
     const f64_cb = binding.f64_callback orelse return statusException(ctx, "native binding is gone");
     const count: usize = if (argc > 0) @intCast(argc) else 0;
+    if (count > INLINE_HANDLES_CAP) return dispatchQjsF64Many(ctx, count, argv, binding, f64_cb);
     var stack_args: [INLINE_HANDLES_CAP]f64 = undefined;
-    var heap_args: ?[]f64 = null;
-    defer if (heap_args) |h| binding.allocator.free(h);
-    const args_slice = if (count <= INLINE_HANDLES_CAP)
-        stack_args[0..count]
-    else blk: {
-        const h = binding.allocator.alloc(f64, count) catch return m.qjs.JS_ThrowOutOfMemory(ctx);
-        heap_args = h;
-        break :blk h;
-    };
+    const args_slice = stack_args[0..count];
     var coerced = false;
     var i: usize = 0;
     while (i < count) : (i += 1) {

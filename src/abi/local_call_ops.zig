@@ -313,7 +313,7 @@ inline fn resolveQjsFastArg(
     return resolveQjsFastOtherSlow(m, frame, raw_arg, out_val, sso_mask, idx);
 }
 
-noinline fn freeQjsSsoArgs(comptime m: type, ctx: ActiveEngine.Context, arg_vals: *[8]m.qjs.JSValue, sso_mask: u8) void {
+noinline fn freeQjsSsoArgs(comptime m: type, ctx: ActiveEngine.Context, arg_vals: []m.qjs.JSValue, sso_mask: u8) void {
     @branchHint(.cold);
     var mask = sso_mask;
     while (mask != 0) {
@@ -338,9 +338,14 @@ inline fn tryQjsFastCall(
     if (comptime !(@hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64"))) return false;
     const argc: usize = if (fixed_argc) |n| n else raw_args.len;
     if (argc > 8 or this_local != hyper_value.VAL_UNDEFINED.raw or !frame.in_turn) return false;
-    if ((op_flags & (ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN | ls.instance_map.EngineInstance.OP_FLAG_ABORT)) != 0) return false;
+    if ((op_flags & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) return false;
     const ts = frame.turn_state orelse return false;
     if (ts.terminated) return false;
+    if ((op_flags & ls.instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
+        if (ts.control_state) |ctrl| {
+            if (ls.runtime_control.shouldAbortFast(ctrl)) return false;
+        }
+    }
     const fn_dec = decodeLocalSlot(fn_local) orelse return false;
     const fn_hint: usize = fn_dec.hint;
     if (fn_hint >= ls.INLINE_SLOTS_CAP or fn_hint >= frame.cursor or frame.inline_tokens[fn_hint] != fn_dec.token) return false;
@@ -348,7 +353,8 @@ inline fn tryQjsFastCall(
     const fn_val = frame.inline_vals[fn_hint];
     const saved_ceil = frame.pinned_ceil;
     var max_ceil = @max(saved_ceil, fn_hint + 1);
-    var arg_vals: [8]m.qjs.JSValue = undefined;
+    const buf_len: usize = if (fixed_argc) |n| (if (n == 0) 1 else n) else 8;
+    var arg_vals: [buf_len]m.qjs.JSValue = undefined;
     var sso_mask: u8 = 0;
 
     if (comptime fixed_argc) |n| {
@@ -1119,9 +1125,11 @@ pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exceptio
     const frame = findActiveScope(scope) orelse return error.StaleValue;
     const op_flags = try checkScopeOperationalWithFlags(frame);
     if (comptime backend.active_traits.uses_quickjs_c_api) {
-        if (frame.in_turn and (op_flags & (ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN | ls.instance_map.EngineInstance.OP_FLAG_ABORT)) == 0) {
+        if (frame.in_turn and (op_flags & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) == 0) {
             if (frame.turn_state) |ts| {
-                if (!ts.terminated) {
+                const aborted = (op_flags & ls.instance_map.EngineInstance.OP_FLAG_ABORT) != 0 and
+                    (if (ts.control_state) |ctrl| ls.runtime_control.shouldAbortFast(ctrl) else false);
+                if (!ts.terminated and !aborted) {
                     const parsed = api_backend.parseJsonLocalClassified(frame.allocator, frame.ctx, input, is_ascii_no_nul);
                     if ((frame.inst.op_flags.load(.acquire) & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) {
                         switch (parsed) {

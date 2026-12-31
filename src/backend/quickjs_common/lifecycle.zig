@@ -296,9 +296,18 @@ pub fn create(
                 };
 
                 fn ensureClass(rt: ?*qjs.JSRuntime) qjs.JSClassID {
-                    class_mu.lock();
-                    defer class_mu.unlock();
-                    _ = c.JS_NewClassID(rt, &class_id);
+                    var cid = @atomicLoad(qjs.JSClassID, &class_id, .acquire);
+                    if (cid == 0) {
+                        class_mu.lock();
+                        defer class_mu.unlock();
+                        cid = @atomicLoad(qjs.JSClassID, &class_id, .monotonic);
+                        if (cid == 0) {
+                            var allocated: qjs.JSClassID = 0;
+                            _ = c.JS_NewClassID(rt, &allocated);
+                            @atomicStore(qjs.JSClassID, &class_id, allocated, .release);
+                            cid = allocated;
+                        }
+                    }
                     const def = qjs.JSClassDef{
                         .class_name = "JsBayLazyConsoleProto",
                         .finalizer = null,
@@ -306,8 +315,8 @@ pub fn create(
                         .call = null,
                         .exotic = &exotic,
                     };
-                    _ = qjs.JS_NewClass(rt, class_id, &def);
-                    return class_id;
+                    _ = qjs.JS_NewClass(rt, cid, &def);
+                    return cid;
                 }
             };
 
