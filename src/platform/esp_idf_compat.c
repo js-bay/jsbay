@@ -55,45 +55,99 @@ uint64_t jsbay_platform_current_thread_id(void) {
     return (uint64_t)(uintptr_t)xTaskGetCurrentTaskHandle();
 }
 
-static SemaphoreHandle_t ensure_mutex(uintptr_t *slot) {
-    SemaphoreHandle_t handle = (SemaphoreHandle_t)(*slot);
-    if (handle != NULL) return handle;
-    SemaphoreHandle_t created = xSemaphoreCreateMutex();
-    if (created == NULL) abort();
+/* Allocation-free mutex: *slot holds the owning TaskHandle_t (0 = unlocked).
+ * Contended waiters link stack-allocated static binary semaphores into a list protected
+ * by a statically allocated guard mutex, so lock/trylock/unlock/deinit never allocate or abort. */
+typedef struct jsbay_mutex_waiter {
+    uintptr_t *slot;
+    SemaphoreHandle_t sem;
+    StaticSemaphore_t sem_buf;
+    struct jsbay_mutex_waiter *next;
+} jsbay_mutex_waiter_t;
+
+static StaticSemaphore_t g_mutex_lock_buf;
+static SemaphoreHandle_t g_mutex_lock = NULL;
+static jsbay_mutex_waiter_t *g_mutex_waiter_head = NULL;
+
+static SemaphoreHandle_t ensure_mutex_lock(void) {
+    SemaphoreHandle_t lock = g_mutex_lock;
+    if (lock != NULL) return lock;
     portENTER_CRITICAL(&g_init_mux);
-    if (*slot == 0) {
-        *slot = (uintptr_t)created;
-        handle = created;
-        created = NULL;
-    } else {
-        handle = (SemaphoreHandle_t)(*slot);
+    if (g_mutex_lock == NULL) {
+        g_mutex_lock = xSemaphoreCreateMutexStatic(&g_mutex_lock_buf);
     }
+    lock = g_mutex_lock;
     portEXIT_CRITICAL(&g_init_mux);
-    if (created != NULL) vSemaphoreDelete(created);
-    return handle;
+    return lock;
 }
 
 void jsbay_platform_mutex_lock(uintptr_t *slot) {
-    SemaphoreHandle_t h = ensure_mutex(slot);
-    xSemaphoreTake(h, portMAX_DELAY);
+    SemaphoreHandle_t lock = ensure_mutex_lock();
+    uintptr_t self = (uintptr_t)xTaskGetCurrentTaskHandle();
+    if (self == 0) self = 1;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (*slot == 0) {
+        *slot = self;
+        xSemaphoreGive(lock);
+        return;
+    }
+    jsbay_mutex_waiter_t node;
+    node.slot = slot;
+    node.sem = xSemaphoreCreateBinaryStatic(&node.sem_buf);
+    node.next = g_mutex_waiter_head;
+    g_mutex_waiter_head = &node;
+    for (;;) {
+        xSemaphoreGive(lock);
+        xSemaphoreTake(node.sem, portMAX_DELAY);
+        xSemaphoreTake(lock, portMAX_DELAY);
+        if (*slot == 0) {
+            *slot = self;
+            break;
+        }
+    }
+    jsbay_mutex_waiter_t **pp = &g_mutex_waiter_head;
+    while (*pp != NULL) {
+        if (*pp == &node) {
+            *pp = node.next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    xSemaphoreGive(lock);
 }
 
 void jsbay_platform_mutex_unlock(uintptr_t *slot) {
-    SemaphoreHandle_t h = (SemaphoreHandle_t)(*slot);
-    if (h != NULL) xSemaphoreGive(h);
+    SemaphoreHandle_t lock = ensure_mutex_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    *slot = 0;
+    for (jsbay_mutex_waiter_t *n = g_mutex_waiter_head; n != NULL; n = n->next) {
+        if (n->slot == slot) {
+            xSemaphoreGive(n->sem);
+            break;
+        }
+    }
+    xSemaphoreGive(lock);
 }
 
 int jsbay_platform_mutex_trylock(uintptr_t *slot) {
-    SemaphoreHandle_t h = ensure_mutex(slot);
-    return xSemaphoreTake(h, 0) == pdTRUE ? 1 : 0;
+    SemaphoreHandle_t lock = ensure_mutex_lock();
+    uintptr_t self = (uintptr_t)xTaskGetCurrentTaskHandle();
+    if (self == 0) self = 1;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    int acquired = 0;
+    if (*slot == 0) {
+        *slot = self;
+        acquired = 1;
+    }
+    xSemaphoreGive(lock);
+    return acquired;
 }
 
 void jsbay_platform_mutex_deinit(uintptr_t *slot) {
-    SemaphoreHandle_t h = (SemaphoreHandle_t)(*slot);
-    if (h != NULL) {
-        *slot = 0;
-        vSemaphoreDelete(h);
-    }
+    SemaphoreHandle_t lock = ensure_mutex_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    *slot = 0;
+    xSemaphoreGive(lock);
 }
 
 /* Allocation-free waiter registry: *slot stores the 32-bit generation directly, and blocked tasks
