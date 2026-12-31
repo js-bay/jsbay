@@ -405,7 +405,7 @@ pub fn reserveTaskWithToken(token: InstanceToken, kind: resource_limits.Kind, by
         kind: resource_limits.Kind,
         bytes: usize,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.generation != self.generation) return false;
+            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic() or inst.generation != self.generation) return false;
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
             if (inst.native_task_queue.closed) return false;
@@ -432,7 +432,7 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
         reservation: *TaskReservation,
         task: NativeTask,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.generation != self.generation) return false;
+            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic() or inst.generation != self.generation) return false;
             if (self.task.admission_check) |check| {
                 if (!check(self.task.ctx)) return false;
             }
@@ -472,7 +472,7 @@ fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: Na
         expected_generation: ?u64,
         admitted_token: *InstanceToken,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?PostTaskResult {
-            if (inst.lifecycle != .live or inst.task_admission_closed) return .closed;
+            if (inst.lifecycle != .live or inst.task_admission_closed or inst.isResetInProgressAtomic()) return .closed;
             if (self.expected_generation) |generation| {
                 if (inst.generation != generation) return .closed;
             }

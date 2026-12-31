@@ -281,7 +281,8 @@ pub fn acceptsPublicSubmission(instance_id: i32, generation: u64) bool {
         pub fn call(self: @This(), inst: *instance_registry.EngineInstance) ?bool {
             return inst.generation == self.expected_generation and
                 !inst.teardown_pending and
-                !inst.task_admission_closed;
+                !inst.task_admission_closed and
+                !inst.isResetInProgressAtomic();
         }
     }{ .expected_generation = generation }) orelse false;
 }

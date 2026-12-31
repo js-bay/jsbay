@@ -758,7 +758,7 @@ pub fn dispatchTask(instance_id: i32, script: [*:0]const u8) bool {
     const dispatched = instance_map.withInstanceReturn(instance_id, struct {
         script: []const u8,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst.task_admission_closed or inst.teardown_pending) return false;
+            if (inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic()) return false;
             inst.task_mutex.lock();
             defer inst.task_mutex.unlock();
             if (!inst.resources.reserve(.script_task, self.script.len)) return false;
@@ -877,11 +877,23 @@ fn beginRuntimeTeardown(instance_id: i32, expected_instance: *instance_map.Engin
 /// Release all context-bound per-instance resources while the backend context is still valid.
 /// Shared by full engine teardown (reset_shard = false) and warm context reset (reset_shard = true)
 /// so new per-instance resources cannot drift between the two lifecycle paths.
+pub fn cancelQueuedSubmissions(instance_id: i32, instance: *instance_map.EngineInstance) void {
+    instance.task_mutex.lock();
+    for (instance.task_queue.pendingSlice()) |task| {
+        instance.allocator.free(task);
+        instance.resources.release(.script_task, task.len);
+    }
+    instance.task_queue.clear(instance.allocator);
+    instance.task_mutex.unlock();
+    dispatch.releaseAllTasksForInstance(instance_id);
+}
+
 pub fn releaseContextBoundResources(
     instance_id: i32,
     instance: *instance_map.EngineInstance,
     comptime reset_shard: bool,
 ) void {
+    cancelQueuedSubmissions(instance_id, instance);
     @import("inspector/root.zig").dropInstance(instance_id);
     debugger_mod.detach(instance_id);
     @import("abi/api_bind.zig").dropInstance(instance_id);
@@ -924,13 +936,6 @@ pub fn releaseContextBoundResources(
 }
 
 fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInstance) void {
-    instance.task_mutex.lock();
-    for (instance.task_queue.pendingSlice()) |task| {
-        instance.allocator.free(task);
-        instance.resources.release(.script_task, task.len);
-    }
-    instance.task_queue.clear(instance.allocator);
-    instance.task_mutex.unlock();
     releaseContextBoundResources(instance_id, instance, false);
     @import("runtime/promise.zig").dropHermesErrorObserver(instance_id);
     @import("runtime/promise.zig").dropEscargotErrorObserver(instance_id);

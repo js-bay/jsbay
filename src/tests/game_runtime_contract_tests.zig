@@ -729,3 +729,72 @@ test "c_api: local_call_fixed clears out_value on QuickJS fast-path OOM" {
     if (scope_ctx.err) |e| return e;
     try std.testing.expect(scope_ctx.hit_oom);
 }
+
+test "c_api: reset_context and reset_globals cancel queued post_script submissions" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return;
+    const SubmissionStatus = @import("../runtime/submission.zig").Status;
+
+    const StopCtx = struct {
+        handle: u64,
+        ran: bool = false,
+
+        fn onComplete(_: u64, _: SubmissionStatus, _: ?[*]const u8, _: usize, ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.ran = true;
+            _ = c_api.jsbay_engine_stop_loop(self.handle);
+        }
+    };
+    const PriorCtx = struct {
+        called: bool = false,
+        status: c_int = API_OK,
+
+        fn onComplete(_: u64, status: SubmissionStatus, _: ?[*]const u8, _: usize, ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.called = true;
+            self.status = @backingInt(status);
+        }
+    };
+
+    var handle: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_create(null, &handle));
+    defer _ = c_api.jsbay_engine_destroy(handle);
+
+    const script = "globalThis.__leaked_from_prior_request = 999;";
+    const assert_clean = "if (typeof globalThis.__leaked_from_prior_request !== 'undefined') throw new Error('leaked');";
+
+    var prior1 = PriorCtx{};
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_post_script(handle, textArg(script), textArg("<prior>"), PriorCtx.onComplete, &prior1));
+
+    // Resetting the context must cancel the queued prior-request submission so it never runs on the new context.
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_reset_context(handle));
+    try std.testing.expect(prior1.called);
+    try std.testing.expect(prior1.status != API_OK);
+
+    var stop1 = StopCtx{ .handle = handle };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_post_script(handle, textArg("1"), textArg("<stop1>"), StopCtx.onComplete, &stop1));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_run_loop(handle));
+    try std.testing.expect(stop1.ran);
+
+    var check_val: u64 = 0;
+    var check_exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(handle, textArg(assert_clean), textArg("<check>"), null, &check_val, &check_exc));
+    if (check_val != 0) _ = c_api.jsbay_value_release(check_val);
+
+    // Same guarantee for jsbay_engine_reset_globals.
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_snapshot_globals(handle));
+    var prior2 = PriorCtx{};
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_post_script(handle, textArg(script), textArg("<prior2>"), PriorCtx.onComplete, &prior2));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_reset_globals(handle));
+    try std.testing.expect(prior2.called);
+    try std.testing.expect(prior2.status != API_OK);
+
+    var stop2 = StopCtx{ .handle = handle };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_post_script(handle, textArg("1"), textArg("<stop2>"), StopCtx.onComplete, &stop2));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_run_loop(handle));
+    try std.testing.expect(stop2.ran);
+
+    var check2_val: u64 = 0;
+    var check2_exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(handle, textArg(assert_clean), textArg("<check2>"), null, &check2_val, &check2_exc));
+    if (check2_val != 0) _ = c_api.jsbay_value_release(check2_val);
+}
