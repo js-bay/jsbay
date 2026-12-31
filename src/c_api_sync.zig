@@ -1,6 +1,7 @@
 //! Synchronous native host-bridge binding and trampoline helpers for the C ABI.
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
+const c_api_value = @import("c_api_value.zig");
 const backend = c_api.backend;
 const ActiveEngine = c_api.ActiveEngine;
 const api_backend = c_api.api_backend;
@@ -13,8 +14,8 @@ const Utf8 = c_api.Utf8;
 const abi_allocator = c_api.abi_allocator;
 const beginApiOp = c_api.beginApiOp;
 const apiStore = c_api.apiStore;
-const valueNewJsonInternal = c_api.valueNewJsonInternal;
-const valueNewErrorInternal = c_api.valueNewErrorInternal;
+const valueNewJsonInternal = c_api_value.valueNewJsonInternal;
+const valueNewErrorInternal = c_api_value.valueNewErrorInternal;
 const API_OK = c_api.API_OK;
 const API_EXCEPTION = c_api.API_EXCEPTION;
 const API_INVALID_ARGUMENT = c_api.API_INVALID_ARGUMENT;

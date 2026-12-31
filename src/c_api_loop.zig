@@ -1,6 +1,6 @@
 //! Event loop, runtime control, submission queue, resource limits, and observability C ABI exports.
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
 const engine = c_api.engine;
 const types = c_api.types;
 const runtime_control = c_api.runtime_control;

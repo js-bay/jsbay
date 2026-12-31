@@ -1,13 +1,6 @@
 //! Persistent value, evaluation, and scoped host-access C ABI exports.
 const std = @import("std");
-const c_api = @import("c_api.zig");
-const jsbay_engine_create = c_api.jsbay_engine_create;
-const jsbay_engine_destroy = c_api.jsbay_engine_destroy;
-const jsbay_engine_inspector_start = c_api.jsbay_engine_inspector_start;
-const jsbay_engine_inspector_stop = c_api.jsbay_engine_inspector_stop;
-const jsbay_local_import = c_api.jsbay_local_import;
-const jsbay_local_to_number = c_api.jsbay_local_to_number;
-const jsbay_engine_with_turn = c_api.jsbay_engine_with_turn;
+const c_api = @import("c_api_common.zig");
 const builtin = c_api.builtin;
 const engine = c_api.engine;
 const value_mod = c_api.value_mod;
@@ -102,10 +95,7 @@ pub export fn jsbay_value_release(value: u64) c_int {
 
 pub const BytesDeallocatorFn = ?*const fn (user_data: ?*anyopaque, bytes: ?*anyopaque, len: usize) callconv(.c) void;
 
-// Shared validation and output-storage helpers for C value operations.
-pub fn noEmbeddedNul(bytes: []const u8) bool {
-    return std.mem.indexOfScalar(u8, bytes, 0) == null;
-}
+pub const noEmbeddedNul = c_api.noEmbeddedNul;
 
 pub const EngineAccessCallback = ?*const fn (?*anyopaque) callconv(.c) void;
 
@@ -120,12 +110,13 @@ pub export fn jsbay_engine_with_access(
 threadlocal var evaluate_lookup_test_hook: ?*const fn (u64) void = null;
 
 test "c_api: evaluate rejects an instance destroyed before admission" {
+    const facade = @import("c_api.zig");
     var eng: u64 = 0;
-    try std.testing.expectEqual(API_OK, jsbay_engine_create(null, &eng));
+    try std.testing.expectEqual(API_OK, facade.jsbay_engine_create(null, &eng));
     const Probe = struct {
         var destroyed = false;
         fn destroyOnWorker(handle: u64) void {
-            destroyed = jsbay_engine_destroy(handle) == API_OK;
+            destroyed = facade.jsbay_engine_destroy(handle) == API_OK;
         }
         fn replace(handle: u64) void {
             const worker = std.Thread.spawn(.{}, destroyOnWorker, .{handle}) catch unreachable;
@@ -222,16 +213,17 @@ pub export fn jsbay_engine_evaluate(engine_raw: u64, source_arg: Utf8, filename_
     return API_OUT_OF_MEMORY;
 }
 test "c_api: inspector startup preserves backend source collection policy" {
+    const facade = @import("c_api.zig");
     const testing = std.testing;
     const debugger = @import("inspector/debugger.zig");
     var eng: u64 = 0;
-    try testing.expectEqual(API_OK, jsbay_engine_create(null, &eng));
-    defer _ = jsbay_engine_destroy(eng);
+    try testing.expectEqual(API_OK, facade.jsbay_engine_create(null, &eng));
+    defer _ = facade.jsbay_engine_destroy(eng);
     const id = engine_handle.decode(eng).?.id;
     if (comptime !@import("build_options").inspector or !backend.supportsSourceJournal(backend.active_backend)) return error.SkipZigTest;
     var port: u16 = 0;
     if (comptime !@import("build_options").inspector_transport) {
-        try testing.expect(jsbay_engine_inspector_start(eng, 0, &port) != API_OK);
+        try testing.expect(facade.jsbay_engine_inspector_start(eng, 0, &port) != API_OK);
         try testing.expectEqual(@as(u16, 0), port);
         const result = engine.evalScript(id, "42", "inspector-without-http.js");
         defer @import("tests/test_helpers.zig").freeEvalResult(result);
@@ -240,8 +232,8 @@ test "c_api: inspector startup preserves backend source collection policy" {
         try testing.expectEqual(@as(u64, 0), debugger.scriptIdForUrl(id, "inspector-without-http.js"));
         return;
     }
-    try testing.expectEqual(API_OK, jsbay_engine_inspector_start(eng, 0, &port));
-    defer _ = jsbay_engine_inspector_stop(eng);
+    try testing.expectEqual(API_OK, facade.jsbay_engine_inspector_start(eng, 0, &port));
+    defer _ = facade.jsbay_engine_inspector_stop(eng);
     try testing.expect(port != 0);
     const source = "globalThis.inspectorStartSource = 1;";
     const filename = "inspector-start-source.js";
@@ -262,12 +254,13 @@ test "c_api: inspector startup preserves backend source collection policy" {
 }
 
 test "c_api: evaluation and cache preserve inspector source contract" {
+    const facade = @import("c_api.zig");
     const testing = std.testing;
     const debugger = @import("inspector/debugger.zig");
     const instance_map = @import("runtime/instance_map.zig");
     var eng: u64 = 0;
-    try testing.expectEqual(API_OK, jsbay_engine_create(null, &eng));
-    defer _ = jsbay_engine_destroy(eng);
+    try testing.expectEqual(API_OK, facade.jsbay_engine_create(null, &eng));
+    defer _ = facade.jsbay_engine_destroy(eng);
     const id = engine_handle.decode(eng).?.id;
     const instance = instance_map.getInstance(id) orelse return error.MissingEngine;
     const inspector_enabled = @import("build_options").inspector;
@@ -334,13 +327,13 @@ test "c_api: evaluation and cache preserve inspector source contract" {
             fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
                 const s: *@This() = @ptrCast(@alignCast(raw.?));
                 var lv: u64 = 0;
-                const imp_st = jsbay_local_import(scope, s.handle, &lv);
+                const imp_st = facade.jsbay_local_import(scope, s.handle, &lv);
                 if (imp_st != API_OK) return imp_st;
-                return jsbay_local_to_number(scope, lv, s.out);
+                return facade.jsbay_local_to_number(scope, lv, s.out);
             }
         };
         var rn = ReadNum{ .handle = value, .out = &runs };
-        try testing.expectEqual(API_OK, jsbay_engine_with_turn(eng, ReadNum.run, &rn));
+        try testing.expectEqual(API_OK, facade.jsbay_engine_with_turn(eng, ReadNum.run, &rn));
         try testing.expectEqual(@as(f64, @floatFromInt(index + 1)), runs);
     }
 }

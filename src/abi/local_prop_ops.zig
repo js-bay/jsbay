@@ -1,5 +1,6 @@
 //! Local scope evaluation, UTF-16 string conversion, error construction, and dynamic property operations.
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const ls = @import("local_scope.zig");
 const backend = ls.backend;
 const ActiveEngine = ls.ActiveEngine;
@@ -243,7 +244,7 @@ pub fn localToUtf16(
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
         if (op.is_jsc_string_ref) {
-            const m = @import("../backend/jsc.zig");
+            const m = backend_native.jsc;
             const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(op.val));
             const len = m.jsc.JSStringGetLength(js_str);
             const units = allocator.alloc(u16, len) catch return error.OutOfMemory;
@@ -305,8 +306,8 @@ pub fn localGet(scope: u64, object_local: u64, key: []const u8, out_value: *u64,
     defer freeOperand(frame.ctx, obj_op);
     if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeKeyFault()) return error.OutOfMemory;
-        const m = @import("../backend/jsc.zig");
-        const common = @import("../backend/jsc/common.zig");
+        const m = backend_native.jsc;
+        const common = backend_native.jsc_common;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         const js_str = common.jsStringFromSlice(key) orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(js_str);
@@ -354,8 +355,8 @@ pub fn localSet(scope: u64, object_local: u64, key: []const u8, value_local: u64
     defer freeOperand(frame.ctx, val_op);
     if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeKeyFault()) return error.OutOfMemory;
-        const m = @import("../backend/jsc.zig");
-        const common = @import("../backend/jsc/common.zig");
+        const m = backend_native.jsc;
+        const common = backend_native.jsc_common;
         const set_strict = frame.getJscSetStrict() orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         const js_str = common.jsStringFromSlice(key) orelse return error.OutOfMemory;

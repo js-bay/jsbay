@@ -1,6 +1,6 @@
 //! Local-scope and turn-scoped C ABI exports (jsbay_scope_*, jsbay_local_*).
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
 const local_scope = @import("abi/local_scope.zig");
 const engine_handle = @import("abi/engine_handle.zig");
 const property_keys = c_api.property_keys;
@@ -8,7 +8,7 @@ const fused_calls = c_api.fused_calls;
 const API_STALE_VALUE = c_api.API_STALE_VALUE;
 const beginCleanupApiOpForGeneration = c_api.beginCleanupApiOpForGeneration;
 const beginReleaseApiOpForGeneration = c_api.beginReleaseApiOpForGeneration;
-const BytesDeallocatorFn = c_api.BytesDeallocatorFn;
+const BytesDeallocatorFn = @import("c_api_value.zig").BytesDeallocatorFn;
 const API_INSTANCE_NOT_FOUND = c_api.API_INSTANCE_NOT_FOUND;
 const API_OUT_OF_MEMORY = c_api.API_OUT_OF_MEMORY;
 const API_UNSUPPORTED = c_api.API_UNSUPPORTED;
@@ -20,7 +20,7 @@ const Utf16 = c_api.Utf16;
 const Utf16Buffer = c_api.Utf16Buffer;
 const EvalOptions = c_api.EvalOptions;
 const checkedUtf8 = c_api.checkedUtf8;
-const mapScopeError = c_api.mapScopeError;
+const mapScopeError = c_api.abi_status.scopeErrorToStatus;
 
 pub export fn jsbay_scope_escape(scope: u64, value: u64, out_escaped: *u64) c_int {
     local_scope.scopeEscape(scope, value, out_escaped) catch |err| return mapScopeError(err);

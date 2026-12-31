@@ -3,6 +3,7 @@
 //! Escargot: Context is thread-affine (Shell creates VM per worker thread). Creating Context on the calling thread then evaluating host globals on the engine thread SEGV's in AtomicString/GC. hostInstall is same-thread only on Escargot: refuse when the engine thread is already running; threadStart refuses if hosts are already installed. Full "create Context on ET" would be a large lifecycle refactor — diminishing returns.
 
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
@@ -190,19 +191,19 @@ fn lookup(slot: usize, generation: Gen) ?CopiedCall {
 
 fn throwMsg(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend.ActiveEngine.Value {
     if (comptime backend.active_backend == .escargot) {
-        @import("../backend/escargot/c_api.zig").escargot_throw(ctx, message);
+        backend_native.escargot.escargot_throw(ctx, message);
         return null;
     }
     if (comptime backend.active_backend == .hermes) {
-        @import("../backend/hermes/c_api.zig").hermes_throw(ctx, message);
+        backend_native.hermes.hermes_throw(ctx, message);
         return null;
     }
     if (comptime backend.active_backend == .jsvm) {
-        @import("../backend/jsvm/c_api.zig").jsvm_throw(ctx, message);
+        backend_native.jsvm.jsvm_throw(ctx, message);
         return null;
     }
     if (comptime backend.active_backend == .v8) {
-        @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
+        backend_native.v8.v8_throw(ctx, message);
         return null;
     }
     return null;

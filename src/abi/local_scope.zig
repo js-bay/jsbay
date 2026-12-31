@@ -3,6 +3,7 @@
 //! Primitive numbers, booleans, undefined, null, and <=6B UTF-8 strings travel inline as HyperValue values without touching any slot store or backend VM. Heap-backed JS values reside on stack-scoped LocalFrames indexed by non-wrapping 34-bit monotonic epoch tokens and O(1) direct 12-bit chunk indices up to 4094 slots; inline slots [0..127] avoid JSC JSValueProtect while >=128 stable 128-slot chunks maintain explicit VM protection until rewind or frame exit.
 
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const builtin = @import("builtin");
 pub const backend = @import("../backend.zig");
 pub const instance_map = @import("../runtime/instance_map.zig");
@@ -146,7 +147,7 @@ pub fn scopeEscape(scope: u64, val: u64, out_escaped: *u64) ScopeError!void {
         }
         if (comptime backend.active_traits.uses_jsc_c_api) {
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
-                const m = @import("../backend/jsc.zig");
+                const m = backend_native.jsc;
                 const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(found.val));
                 _ = m.jsc.JSStringRetain(js_str);
                 out_escaped.* = parent.pushBackendWithFlags(found.val, FLAG_JSC_STRING_REF) orelse {
@@ -291,7 +292,7 @@ pub inline fn localGlobalWithFrame(frame: *LocalFrame, out_global: *u64) ScopeEr
         return;
     }
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const g = m.jsc.JSContextGetGlobalObject(@ptrCast(frame.ctx));
         out_global.* = frame.pushBackendWithFlags(g, FLAG_IS_OBJ) orelse return error.OutOfMemory;
         return;
@@ -321,7 +322,7 @@ pub inline fn localNewObjectWithFrame(frame: *LocalFrame, out_obj: *u64) ScopeEr
     }
     if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const obj = m.jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
         out_obj.* = frame.pushBackendWithFlags(obj, FLAG_IS_OBJ) orelse return error.OutOfMemory;
         return;
@@ -351,7 +352,7 @@ pub inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeErr
     }
     if (comptime backend.active_traits.uses_jsc_c_api) {
         if (api_backend.consumeConstructorFault()) return error.OutOfMemory;
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         var exc: m.jsc.JSValueRef = null;
         const arr = m.jsc.JSObjectMakeArray(@ptrCast(frame.ctx), 0, null, &exc) orelse return error.OutOfMemory;
         if (exc != null) return error.OutOfMemory;
@@ -397,11 +398,11 @@ pub inline fn localNewStringWithFrame(frame: *LocalFrame, input: []const u8, out
             _ = api_backend.consumeConstructorFault();
             return error.OutOfMemory;
         }
-        const common = @import("../backend/jsc/common.zig");
+        const common = backend_native.jsc_common;
         switch (common.jsStringFromUtf8Checked(input)) {
             .ok => |js_str| {
                 out_local.* = frame.pushBackendWithFlags(@ptrFromInt(@intFromPtr(js_str)), FLAG_JSC_STRING_REF) orelse {
-                    @import("../backend/jsc.zig").jsc.JSStringRelease(js_str);
+                    backend_native.jsc.jsc.JSStringRelease(js_str);
                     return error.OutOfMemory;
                 };
             },
@@ -436,7 +437,7 @@ pub fn localType(scope: u64, local_val: u64, out_kind: *c_int) ScopeError!void {
         const found = frame.resolveSlot(decoded) orelse return error.StaleValue;
         const bv = found.val;
         if (comptime backend.active_traits.uses_jsc_c_api) {
-            const m = @import("../backend/jsc.zig");
+            const m = backend_native.jsc;
             const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
             if ((found.flags & FLAG_JSC_STRING_REF) != 0) {
                 out_kind.* = 4;
@@ -673,8 +674,8 @@ noinline fn localToUtf8IntoSlow(frame: *LocalFrame, local_val: u64, dst: ?[*]u8,
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
-        const common = @import("../backend/jsc/common.zig");
+        const m = backend_native.jsc;
+        const common = backend_native.jsc_common;
         if (op.is_jsc_string_ref) {
             const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(op.val));
             if (common.jsStringToUtf8Into(js_str, dst, capacity, out_len)) return;
@@ -732,20 +733,20 @@ noinline fn localToUtf8IntoSlow(frame: *LocalFrame, local_val: u64, dst: ?[*]u8,
     return error.Unsupported;
 }
 
-pub fn escargotOpResult(result: @import("../backend/escargot/c_api.zig").OpResult) api_backend.Result {
+pub fn escargotOpResult(result: backend_native.escargot.OpResult) api_backend.Result {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.value != null) return .{ .ok = result.value };
     return .out_of_memory;
 }
 
-pub fn escargotBoolResult(result: @import("../backend/escargot/c_api.zig").BoolOpResult) api_backend.BoolResult {
+pub fn escargotBoolResult(result: backend_native.escargot.BoolOpResult) api_backend.BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.oom) return .out_of_memory;
     return .{ .ok = result.value };
 }
 
 fn escargotStringUtf8(frame: *LocalFrame, v: ActiveEngine.Value) ?[]u8 {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     var len: usize = 0;
     const ptr = c.escargot_value_to_utf8_n(frame.ctx, v, &len) orelse return null;
     defer std.c.free(ptr);
@@ -763,7 +764,7 @@ fn escargotToUtf8Into(
     out_len: *usize,
     out_exception: *u64,
 ) ScopeError!void {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     const is_str = is_str_hint or ActiveEngine.isString(frame.ctx, val);
     var owned_str: ActiveEngine.Value = null;
     defer if (owned_str) |sv| ActiveEngine.freeValue(frame.ctx, sv);
@@ -807,11 +808,11 @@ fn escargotToUtf8Into(
 
 inline fn bridgeStringCopyUtf8Into(ctx: ActiveEngine.Context, v: ActiveEngine.Value, dst: ?[*]u8, capacity: usize, out_len: *usize) c_int {
     return if (comptime backend.isV8Backend(backend.active_backend))
-        @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, v, dst, capacity, out_len)
+        backend_native.v8.v8_string_copy_utf8_into(ctx, v, dst, capacity, out_len)
     else if (comptime backend.isHermesBackend(backend.active_backend))
-        @import("../backend/hermes/local_ops.zig").stringCopyUtf8Into(ctx, v, dst, capacity, out_len)
+        backend_native.hermes_local_ops.stringCopyUtf8Into(ctx, v, dst, capacity, out_len)
     else
-        @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, v, dst, capacity, out_len);
+        backend_native.jsvm.jsvm_string_copy_utf8_into(ctx, v, dst, capacity, out_len);
 }
 
 fn bridgeToUtf8Into(
@@ -833,11 +834,11 @@ fn bridgeToUtf8Into(
     var op_exec = try OpExecution.begin(frame, out_exception);
     defer op_exec.abortEarly();
     const str_res = if (comptime backend.isV8Backend(backend.active_backend))
-        @import("../backend/v8/c_api.zig").v8_value_to_string_result(frame.ctx, val)
+        backend_native.v8.v8_value_to_string_result(frame.ctx, val)
     else if (comptime backend.isHermesBackend(backend.active_backend))
-        @import("../backend/hermes/c_api.zig").hermes_value_to_string_result(frame.ctx, val)
+        backend_native.hermes.hermes_value_to_string_result(frame.ctx, val)
     else
-        @import("../backend/jsvm/c_api.zig").jsvm_value_to_string_result(frame.ctx, val);
+        backend_native.jsvm.jsvm_value_to_string_result(frame.ctx, val);
     if (str_res.exception != null) op_exec.noteException();
     if (!op_exec.finishOkOrTeardown()) {
         if (str_res.exception != null) ActiveEngine.freeValue(frame.ctx, str_res.exception) else ActiveEngine.freeValue(frame.ctx, str_res.value);
@@ -1059,8 +1060,8 @@ pub fn jscCoerceObject(
     op_exec: *OpExecution,
     val: ActiveEngine.Value,
     out_exception: *u64,
-) ScopeError!@import("../backend/jsc.zig").jsc.JSObjectRef {
-    const m = @import("../backend/jsc.zig");
+) ScopeError!backend_native.jsc.jsc.JSObjectRef {
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
     var exc: m.jsc.JSValueRef = null;
     const coerced = m.jsc.JSValueToObject(ctx_ref, val, &exc);
@@ -1100,11 +1101,11 @@ pub inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_get_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr)
+            backend_native.v8.v8_get_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").getKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr)
+            backend_native.hermes_local_ops.getKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_get_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr);
+            backend_native.jsvm.jsvm_get_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr);
         return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
     }
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
@@ -1135,7 +1136,7 @@ pub inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
@@ -1155,7 +1156,7 @@ pub inline fn localGetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         return;
     }
     if (comptime backend.active_backend == .escargot) {
-        const c = @import("../backend/escargot/c_api.zig");
+        const c = backend_native.escargot;
         const key_ptr: ?[*]const u8 = if (key_pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
         const key_len: usize = key_pin.backend_key.atom;
         return finishBackendResult(frame, &op_exec, escargotOpResult(c.escargot_get_property_n_result(frame.ctx, obj_op.val, key_ptr, key_len)), out_value, out_exception);
@@ -1189,11 +1190,11 @@ pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_set_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv)
+            backend_native.v8.v8_set_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").setKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv)
+            backend_native.hermes_local_ops.setKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_set_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv);
+            backend_native.jsvm.jsvm_set_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr, val_bv);
         return finishBridgeLocalResult(frame, &op_exec, res, null, out_exception);
     }
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
@@ -1232,7 +1233,7 @@ pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const set_strict = frame.getJscSetStrict() orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
@@ -1250,7 +1251,7 @@ pub inline fn localSetKeyWithFrame(frame: *LocalFrame, op_flags: u32, object_loc
         return;
     }
     if (comptime backend.active_backend == .escargot) {
-        const c = @import("../backend/escargot/c_api.zig");
+        const c = backend_native.escargot;
         const key_ptr: ?[*]const u8 = if (key_pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
         const key_len: usize = key_pin.backend_key.atom;
         var dummy: u64 = 0;
@@ -1276,11 +1277,11 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
         var op_exec = try OpExecution.begin(frame, out_exception);
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_has_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr)
+            backend_native.v8.v8_has_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").hasKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr)
+            backend_native.hermes_local_ops.hasKeyLocal(frame.ctx, obj_bv, key_pin.backend_key.ptr)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_has_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr);
+            backend_native.jsvm.jsvm_has_key_local(frame.ctx, obj_bv, key_pin.backend_key.ptr);
         return handleBridgeBoolResult(frame, &op_exec, res, out_has, out_exception);
     }
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
@@ -1314,7 +1315,7 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
         if (!obj_op.is_obj and !m.jsc.JSValueIsObject(ctx_ref, obj_op.val)) {
@@ -1336,15 +1337,15 @@ pub fn localHasKey(scope: u64, object_local: u64, key_handle: u64, out_has: *boo
             return finishTypeError(frame, &op_exec, "cannot use 'in' operator on non-object", out_exception);
         }
         const res = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
+            backend_native.v8.v8_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/c_api.zig").hermes_has_atom_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
+            backend_native.hermes.hermes_has_atom_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr);
+            backend_native.jsvm.jsvm_has_key_result(frame.ctx, obj_op.val, key_pin.backend_key.ptr);
         return handleBridgeBoolResult(frame, &op_exec, res, out_has, out_exception);
     }
     if (comptime backend.active_backend == .escargot) {
-        const c = @import("../backend/escargot/c_api.zig");
+        const c = backend_native.escargot;
         const key_ptr: ?[*]const u8 = if (key_pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
         const key_len: usize = key_pin.backend_key.atom;
         return finishBackendBool(frame, &op_exec, escargotBoolResult(c.escargot_has_n_result(frame.ctx, obj_op.val, key_ptr, key_len)), out_has, out_exception);

@@ -1,6 +1,6 @@
 //! Bytecode compilation and execution C ABI exports.
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
 const backend = c_api.backend;
 const ActiveEngine = c_api.ActiveEngine;
 const maybeFireInterrupted = c_api.maybeFireInterrupted;

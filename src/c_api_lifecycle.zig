@@ -1,6 +1,6 @@
 //! Engine lifecycle, warm context reset, version identity, and inspector C ABI exports.
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
 const builtin = c_api.builtin;
 const engine = c_api.engine;
 const backend = c_api.backend;

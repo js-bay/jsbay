@@ -1,6 +1,7 @@
 //! Fused zero-marshaling host numeric record and call batches (`recordCallF64`, `recordCallManyF64`, `callManyF64`).
 
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
@@ -186,15 +187,15 @@ inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Va
         return m.qjs.JS_NewFloat64(ctx, v);
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const jsc_val = backend_native.jsc_value;
         if (comptime @sizeOf(usize) == 8) if (jsc_val.hasVerifiedNanBox()) return jsc_val.nanBoxDouble(v);
-        return @import("../backend/jsc.zig").jsc.JSValueMakeNumber(@ptrCast(ctx), v);
+        return backend_native.jsc.jsc.JSValueMakeNumber(@ptrCast(ctx), v);
     }
     if (comptime backend.active_backend == .escargot) {
         return ActiveEngine.newFloat64Val(ctx, v);
     }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
-        return @import("../backend/hermes/c_api.zig").hermes_new_float64(ctx, v);
+        return backend_native.hermes.hermes_new_float64(ctx, v);
     }
     unreachable;
 }
@@ -214,7 +215,7 @@ inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, 
             return error.InvalidArgument;
         }
     } else if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const jsc_val = backend_native.jsc_value;
         if ((comptime @sizeOf(usize) == 8) and jsc_val.hasVerifiedNanBox()) {
             if (jsc_val.decodeVerifiedPrimitive(raw)) |prim| switch (prim) {
                 .int32 => |i| {
@@ -235,7 +236,7 @@ inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, 
 }
 
 const JscCallDispatch = struct {
-    const m_jsc = if (backend.isJscApiBackend(backend.active_backend)) @import("../backend/jsc.zig") else struct {
+    const m_jsc = if (backend.isJscApiBackend(backend.active_backend)) backend_native.jsc else struct {
         pub const jsc = struct {
             pub const JSObjectRef = ?*anyopaque;
         };
@@ -255,7 +256,7 @@ fn resolveJscCallDispatch(
     out_exception: *u64,
 ) ScopeError!JscCallDispatch {
     if (comptime !backend.isJscApiBackend(backend.active_backend)) return .{};
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
     if (!fn_op.is_obj and (fn_op.val == null or !m.jsc.JSValueIsObject(ctx_ref, fn_op.val))) {
         return ph.finishTypeError(frame, op_exec, "value is not callable", out_exception);
@@ -291,7 +292,7 @@ inline fn callAndExtractOptionalF64(
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
         var ret: m.jsc.JSValueRef = null;
@@ -309,7 +310,7 @@ inline fn callAndExtractOptionalF64(
         return;
     }
     if (comptime backend.active_backend == .escargot) {
-        const c = @import("../backend/escargot/c_api.zig");
+        const c = backend_native.escargot;
         const r = c.escargot_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
         if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
         // A successful undefined result is a retained undefined value; two null pointers mean the bridge could not allocate.
@@ -322,7 +323,7 @@ inline fn callAndExtractOptionalF64(
         return;
     }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
-        const hc = @import("../backend/hermes/c_api.zig");
+        const hc = backend_native.hermes;
         const r = hc.hermes_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
         if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
         if (r.value == null) return error.OutOfMemory;
@@ -358,13 +359,13 @@ inline fn buildAndCallRecordRow(
             };
         }
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
-            break :blk @import("../backend/jsc.zig").jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
+            break :blk backend_native.jsc.jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
         }
         if (comptime backend.active_backend == .escargot) {
             break :blk ActiveEngine.newObject(frame.ctx) orelse return error.OutOfMemory;
         }
         if (comptime backend.isHermesBackend(backend.active_backend)) {
-            break :blk @import("../backend/hermes/c_api.zig").hermes_new_object(frame.ctx) orelse return error.OutOfMemory;
+            break :blk backend_native.hermes.hermes_new_object(frame.ctx) orelse return error.OutOfMemory;
         }
         return error.Unsupported;
     };
@@ -381,7 +382,7 @@ inline fn buildAndCallRecordRow(
         } else if (comptime backend.active_backend == .escargot) {
             if (val == null) return error.OutOfMemory;
             defer ActiveEngine.freeValue(frame.ctx, val);
-            const c = @import("../backend/escargot/c_api.zig");
+            const c = backend_native.escargot;
             const key_ptr: ?[*]const u8 = if (pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
             const key_len: usize = pin.backend_key.atom;
             const r = c.escargot_set_property_n_result(frame.ctx, obj, key_ptr, key_len, val);
@@ -391,13 +392,13 @@ inline fn buildAndCallRecordRow(
         } else if (comptime backend.isHermesBackend(backend.active_backend)) {
             if (val == null) return error.OutOfMemory;
             defer ActiveEngine.freeValue(frame.ctx, val);
-            const hc = @import("../backend/hermes/c_api.zig");
+            const hc = backend_native.hermes;
             const r = hc.hermes_set_atom_result(frame.ctx, obj, pin.backend_key.ptr, val);
             if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
             if (r.value == null) return error.OutOfMemory;
             ActiveEngine.freeValue(frame.ctx, r.value);
         } else {
-            const m = @import("../backend/jsc.zig");
+            const m = backend_native.jsc;
             var exc: m.jsc.JSValueRef = null;
             m.jsc.JSObjectSetProperty(@ptrCast(frame.ctx), @ptrCast(@constCast(obj)), @ptrFromInt(pin.backend_key.jsc_str), val, 0, &exc);
             if (exc != null) return ph.finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
@@ -493,7 +494,7 @@ pub fn localRecordCallManyF64(
             const dst = if (run_i + 1 == run_count) out_last else null;
             var abort_ctx = AbortBridgeCtx{ .frame = frame, .run_i = run_i, .out_completed = out_completed };
             const r = if (comptime backend.isV8Backend(backend.active_backend))
-                @import("../backend/v8/c_api.zig").v8_record_call_f64_result(
+                backend_native.v8.v8_record_call_f64_result(
                     frame.ctx,
                     fn_op.val,
                     this_op.val,
@@ -505,7 +506,7 @@ pub fn localRecordCallManyF64(
                     dst != null,
                 )
             else
-                @import("../backend/jsvm/c_api.zig").jsvm_record_call_f64_result(
+                backend_native.jsvm.jsvm_record_call_f64_result(
                     frame.ctx,
                     fn_op.val,
                     this_op.val,
@@ -711,9 +712,9 @@ pub fn localCallManyF64(
             const dst = if (call_i + 1 == call_count) out_last else null;
             const args_slice_ptr: ?[*]const f64 = if (argc_per_call == 0) null else args_ptr.? + base;
             const r = if (comptime backend.isV8Backend(backend.active_backend))
-                @import("../backend/v8/c_api.zig").v8_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null)
+                backend_native.v8.v8_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null)
             else
-                @import("../backend/jsvm/c_api.zig").jsvm_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null);
+                backend_native.jsvm.jsvm_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null);
             finishBridgeF64Result(frame, &op_exec, r.status, r.value, r.exception, call_i, out_completed, dst, out_exception) catch |err| {
                 if (out_completed) |c| c.* = call_i;
                 return err;

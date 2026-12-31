@@ -1,6 +1,7 @@
 //! Host function binding, scope entry, synchronous bridge, and async Promise C ABI exports.
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
+const c_api_sync = @import("c_api_sync.zig");
 const types = c_api.types;
 const api_bind = c_api.api_bind;
 const native_sync = c_api.native_sync;
@@ -25,10 +26,10 @@ const beginCleanupApiOpForGeneration = c_api.beginCleanupApiOpForGeneration;
 const apiStore = c_api.apiStore;
 const noEmbeddedNul = c_api.noEmbeddedNul;
 const engineBindInternalForGeneration = c_api.engineBindInternalForGeneration;
-const NativeSyncStart = c_api.NativeSyncStart;
-const SyncBinding = c_api.SyncBinding;
-const syncBindingFinalize = c_api.syncBindingFinalize;
-const syncTrampoline = c_api.syncTrampoline;
+const NativeSyncStart = c_api_sync.NativeSyncStart;
+const SyncBinding = c_api_sync.SyncBinding;
+const syncBindingFinalize = c_api_sync.syncBindingFinalize;
+const syncTrampoline = c_api_sync.syncTrampoline;
 
 pub export fn jsbay_engine_bind_local(engine_raw: u64, name_arg: Utf8, callback: ?api_bind.LocalCallback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
     out_function.* = 0;

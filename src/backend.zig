@@ -594,3 +594,18 @@ pub fn newInterruptedError(ctx: ActiveEngine.Context) ActiveEngine.Value {
     }
     return ActiveEngine.newStringVal(ctx, "InternalError: interrupted");
 }
+
+/// Concrete backend native entry points for the ABI layer. Declarations are analyzed lazily, so only the active backend's branches reference them.
+pub const native = struct {
+    pub const escargot = @import("backend/escargot/c_api.zig");
+    pub const hermes = @import("backend/hermes/c_api.zig");
+    pub const hermes_local_ops = @import("backend/hermes/local_ops.zig");
+    pub const jsc = @import("backend/jsc.zig");
+    pub const jsc_c = @import("backend/jsc/jsc_c.zig");
+    pub const jsc_common = @import("backend/jsc/common.zig");
+    pub const jsc_object_intrinsics = @import("backend/jsc/object_intrinsics.zig");
+    pub const jsc_value = @import("backend/jsc/value.zig");
+    pub const jsc_weak = @import("backend/jsc/weak.zig");
+    pub const jsvm = @import("backend/jsvm/c_api.zig");
+    pub const v8 = @import("backend/v8/c_api.zig");
+};

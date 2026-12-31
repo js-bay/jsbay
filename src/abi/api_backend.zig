@@ -1,6 +1,7 @@
 //! Raw Value operations for the public opaque-Value ABI.  Unlike the older convenience helpers, these preserve an arbitrary JavaScript throw value.
 
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const builtin = @import("builtin");
 const backend = @import("../backend.zig");
 const simd_utf = @import("simd_utf");
@@ -52,7 +53,7 @@ pub const BorrowedBuffer = struct {
     pub fn deinit(self: *BorrowedBuffer, ctx: ActiveEngine.Context) void {
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             if (self.jsc_guard_obj) |raw_obj| {
-                const m = @import("../backend/jsc.zig");
+                const m = backend_native.jsc;
                 const obj: m.jsc.JSObjectRef = @ptrCast(raw_obj);
                 m.jsc.JSValueUnprotect(@ptrCast(ctx), obj);
                 self.jsc_guard_obj = null;
@@ -152,7 +153,7 @@ pub fn toJsonIntoCachedWithHint(
         if (!known_obj and ActiveEngine.isUndefined(ctx, value)) return .invalid_argument;
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
             if (known_obj) {
-                const m = @import("../backend/jsc.zig");
+                const m = backend_native.jsc;
                 if (m.jsc.JSObjectIsFunction(@ptrCast(ctx), @ptrCast(@constCast(value)))) return .invalid_argument;
             } else if (ActiveEngine.isFunction(ctx, value)) {
                 return .invalid_argument;
@@ -181,7 +182,7 @@ fn escargotToJsonInto(
     out_len: *usize,
     out_cached: *?[]u8,
 ) BytesIntoResult {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     const json_val = switch (escargotOp(c.escargot_json_stringify_result(ctx, value))) {
         .exception => |exception| return .{ .exception = exception },
         .out_of_memory => return .out_of_memory,
@@ -216,7 +217,7 @@ fn hermesToJsonInto(
     out_len: *usize,
     out_cached: *?[]u8,
 ) BytesIntoResult {
-    const hc = @import("../backend/hermes/c_api.zig");
+    const hc = backend_native.hermes;
     const op = hermesOp(hc.hermes_json_stringify_result(ctx, value));
     const json_val = switch (op) {
         .exception => |exception| return .{ .exception = exception },
@@ -225,7 +226,7 @@ fn hermesToJsonInto(
     };
     defer ActiveEngine.freeValue(ctx, json_val);
     if (ActiveEngine.isUndefined(ctx, json_val)) return .invalid_argument;
-    const copy = @import("../backend/hermes/local_ops.zig").stringCopyUtf8Into;
+    const copy = backend_native.hermes_local_ops.stringCopyUtf8Into;
     const rc = copy(ctx, json_val, dst, capacity, out_len);
     if (rc == 0) return .ok;
     if (rc == 2) {
@@ -252,10 +253,10 @@ pub fn get(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const
         .quickjs, .quickjs_ng => qjsGet(ctx, object, key),
         .jsc => jscGet(ctx, object, key[0..key.len]),
         // Exception-preserving property reads (getter throws must not collapse to OOM).
-        .escargot => escargotOp(@import("../backend/escargot/c_api.zig").escargot_get_property_result(ctx, object, key.ptr)),
-        .hermes => hermesOp(@import("../backend/hermes/c_api.zig").hermes_get_property_result(ctx, object, key.ptr)),
-        .jsvm => jsvmOp(@import("../backend/jsvm/c_api.zig").jsvm_get_property_result(ctx, object, key.ptr)),
-        .v8 => v8Op(@import("../backend/v8/c_api.zig").v8_get_property_result(ctx, object, key.ptr)),
+        .escargot => escargotOp(backend_native.escargot.escargot_get_property_result(ctx, object, key.ptr)),
+        .hermes => hermesOp(backend_native.hermes.hermes_get_property_result(ctx, object, key.ptr)),
+        .jsvm => jsvmOp(backend_native.jsvm.jsvm_get_property_result(ctx, object, key.ptr)),
+        .v8 => v8Op(backend_native.v8.v8_get_property_result(ctx, object, key.ptr)),
     };
 }
 
@@ -276,26 +277,26 @@ pub fn set(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const
         .quickjs, .quickjs_ng => qjsSet(ctx, object, key, value),
         .jsc => jscSet(ctx, object, key[0..key.len], value),
         .escargot => blk: {
-            const c = @import("../backend/escargot/c_api.zig");
+            const c = backend_native.escargot;
             const r = c.escargot_set_property_result(ctx, object, key.ptr, value);
             // Consume value like setPropertyStr (bridge copies into the engine).
             ActiveEngine.freeValue(ctx, value);
             break :blk escargotOp(r);
         },
         .hermes => blk: {
-            const c = @import("../backend/hermes/c_api.zig");
+            const c = backend_native.hermes;
             const r = c.hermes_set_property_result(ctx, object, key.ptr, value);
             ActiveEngine.freeValue(ctx, value);
             break :blk hermesOp(r);
         },
         .jsvm => blk: {
-            const c = @import("../backend/jsvm/c_api.zig");
+            const c = backend_native.jsvm;
             const r = c.jsvm_set_property_result(ctx, object, key.ptr, value);
             ActiveEngine.freeValue(ctx, value);
             break :blk jsvmOp(r);
         },
         .v8 => blk: {
-            const c = @import("../backend/v8/c_api.zig");
+            const c = backend_native.v8;
             const r = c.v8_set_property_result(ctx, object, key.ptr, value);
             ActiveEngine.freeValue(ctx, value);
             break :blk v8Op(r);
@@ -343,17 +344,17 @@ pub fn deleteKey(ctx: ActiveEngine.Context, object: ActiveEngine.Value, backend_
     return switch (backend.active_backend) {
         .quickjs, .quickjs_ng => qjsDeleteAtom(ctx, object, @intCast(backend_key.atom)),
         .jsc => blk: {
-            const m = @import("../backend/jsc.zig");
-            const common = @import("../backend/jsc/common.zig");
+            const m = backend_native.jsc;
+            const common = backend_native.jsc_common;
             const intrinsics = jscObjectIntrinsics(ctx) orelse break :blk .out_of_memory;
             const key_val: m.jsc.JSValueRef = @ptrFromInt(backend_key.jsc_val);
             const args = [_]m.jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), object), key_val };
             break :blk jscBoolResult(ctx, jscCallIntrinsic(ctx, intrinsics.delete, &args));
         },
-        .jsvm => jsvmBoolOp(@import("../backend/jsvm/c_api.zig").jsvm_delete_key_result(ctx, object, backend_key.ptr)),
-        .v8 => v8BoolOp(@import("../backend/v8/c_api.zig").v8_delete_key_result(ctx, object, backend_key.ptr)),
+        .jsvm => jsvmBoolOp(backend_native.jsvm.jsvm_delete_key_result(ctx, object, backend_key.ptr)),
+        .v8 => v8BoolOp(backend_native.v8.v8_delete_key_result(ctx, object, backend_key.ptr)),
         .escargot => escargotDeleteKey(ctx, object, backend_key),
-        .hermes => hermesBoolOp(@import("../backend/hermes/c_api.zig").hermes_delete_atom_result(ctx, object, backend_key.ptr)),
+        .hermes => hermesBoolOp(backend_native.hermes.hermes_delete_atom_result(ctx, object, backend_key.ptr)),
     };
 }
 
@@ -414,19 +415,19 @@ pub fn parseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input:
         .quickjs, .quickjs_ng => qjsParseJson(allocator, ctx, input),
         .jsc => jscParseJson(allocator, ctx, input, true, false),
         .escargot => escargotOp(blk: {
-            const c = @import("../backend/escargot/c_api.zig");
+            const c = backend_native.escargot;
             break :blk c.escargot_json_parse_result(ctx, input.ptr, input.len);
         }),
         .hermes => hermesOp(blk: {
-            const c = @import("../backend/hermes/c_api.zig");
+            const c = backend_native.hermes;
             break :blk c.hermes_json_parse_result(ctx, input.ptr, input.len);
         }),
         .jsvm => jsvmOp(blk: {
-            const c = @import("../backend/jsvm/c_api.zig");
+            const c = backend_native.jsvm;
             break :blk c.jsvm_json_parse_result(ctx, input.ptr, input.len);
         }),
         .v8 => v8Op(blk: {
-            const c = @import("../backend/v8/c_api.zig");
+            const c = backend_native.v8;
             break :blk c.v8_json_parse_result(ctx, input.ptr, input.len);
         }),
     };
@@ -535,12 +536,12 @@ pub fn newArrayBuffer(ctx: ActiveEngine.Context, bytes: []const u8) Result {
 pub fn newAsciiString(ctx: ActiveEngine.Context, input: []const u8) Result {
     if (consumeConstructorFault()) return .out_of_memory;
     if (comptime backend.isV8Backend(backend.active_backend)) {
-        const c = @import("../backend/v8/c_api.zig");
+        const c = backend_native.v8;
         const v = c.v8_new_ascii_string(ctx, input.ptr, input.len);
         return if (v == null) .out_of_memory else .{ .ok = v };
     }
     if (comptime backend.isJsvmBackend(backend.active_backend)) {
-        const c = @import("../backend/jsvm/c_api.zig");
+        const c = backend_native.jsvm;
         const v = c.jsvm_new_ascii_string(ctx, input.ptr, input.len);
         return if (v == null) .out_of_memory else .{ .ok = v };
     }
@@ -638,8 +639,8 @@ fn qjsBufferSlice(ctx: ActiveEngine.Context, value: ActiveEngine.Value) BufferSl
 }
 
 const JscBufferWindow = struct {
-    buffer: @import("../backend/jsc.zig").jsc.JSObjectRef,
-    source: @import("../backend/jsc.zig").jsc.JSObjectRef,
+    buffer: backend_native.jsc.jsc.JSObjectRef,
+    source: backend_native.jsc.jsc.JSObjectRef,
     byte_offset: usize,
     byte_length: usize,
 };
@@ -652,10 +653,10 @@ const JscWindowResult = union(enum) {
 };
 
 fn jscResolveBufferWindow(ctx: ActiveEngine.Context, value: ActiveEngine.Value) JscWindowResult {
-    const m = @import("../backend/jsc.zig");
-    const intrinsics = @import("../backend/jsc/value.zig");
+    const m = backend_native.jsc;
+    const intrinsics = backend_native.jsc_value;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
-    const effective = @import("../backend/jsc/common.zig").liftValue(ctx_ref, value);
+    const effective = backend_native.jsc_common.liftValue(ctx_ref, value);
     if (!m.jsc.JSValueIsObject(ctx_ref, effective)) return .invalid_argument;
 
     var exception: m.jsc.JSValueRef = null;
@@ -707,8 +708,8 @@ fn jscResolveBufferWindow(ctx: ActiveEngine.Context, value: ActiveEngine.Value) 
 }
 
 fn jscCopyViaTempTypedArray(ctx: ActiveEngine.Context, window: JscBufferWindow, dst_out: []u8) union(enum) { ok, exception: ActiveEngine.Value, out_of_memory, invalid_argument } {
-    const m = @import("../backend/jsc.zig");
-    const intrinsics = @import("../backend/jsc/value.zig");
+    const m = backend_native.jsc;
+    const intrinsics = backend_native.jsc_value;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     var exception: m.jsc.JSValueRef = null;
     if (intrinsics.acquireCopyScratch(ctx, window.byte_length)) |scratch| {
@@ -776,7 +777,7 @@ fn jscCopyViaTempTypedArray(ctx: ActiveEngine.Context, window: JscBufferWindow, 
 }
 
 fn jscCopyBufferAlloc(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const window = switch (jscResolveBufferWindow(ctx, value)) {
         .ok => |w| w,
@@ -811,9 +812,9 @@ fn jscCopyBufferAlloc(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, v
 }
 
 fn jscCopyBufferInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool, known_ab: bool, dst: ?[*]u8, capacity: usize, out_len: *usize) BytesIntoResult {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
-    const effective = if (known_obj or known_ab) value else @import("../backend/jsc/common.zig").liftValue(ctx_ref, value);
+    const effective = if (known_obj or known_ab) value else backend_native.jsc_common.liftValue(ctx_ref, value);
     if (!known_obj and !known_ab and !m.jsc.JSValueIsObject(ctx_ref, effective)) return .invalid_argument;
 
     var exception: m.jsc.JSValueRef = null;
@@ -891,9 +892,9 @@ fn jscCopyBufferInto(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known
 }
 
 fn jscAcquireBorrowedBuffer(ctx: ActiveEngine.Context, value: ActiveEngine.Value, known_obj: bool) BorrowedBufferResult {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
-    const effective = if (known_obj) value else @import("../backend/jsc/common.zig").liftValue(ctx_ref, value);
+    const effective = if (known_obj) value else backend_native.jsc_common.liftValue(ctx_ref, value);
     if (!known_obj and !m.jsc.JSValueIsObject(ctx_ref, effective)) return .invalid_argument;
 
     var exception: m.jsc.JSValueRef = null;
@@ -943,11 +944,11 @@ fn jscAcquireBorrowedBuffer(ctx: ActiveEngine.Context, value: ActiveEngine.Value
     } };
 }
 
-fn jscBufferExceptionWindow(ctx: ActiveEngine.Context, exception: @import("../backend/jsc.zig").jsc.JSValueRef) JscWindowResult {
-    const m = @import("../backend/jsc.zig");
+fn jscBufferExceptionWindow(ctx: ActiveEngine.Context, exception: backend_native.jsc.jsc.JSValueRef) JscWindowResult {
+    const m = backend_native.jsc;
     const thrown = exception orelse return .out_of_memory;
     if (m.jsc.JSValueIsObject(@ptrCast(ctx), thrown)) {
-        const type_error_prototype = @import("../backend/jsc/value.zig").typeErrorPrototype(@ptrCast(ctx));
+        const type_error_prototype = backend_native.jsc_value.typeErrorPrototype(@ptrCast(ctx));
         if (type_error_prototype) |prototype| {
             if (m.jsc.JSValueIsStrictEqual(@ptrCast(ctx), m.jsc.JSObjectGetPrototype(@ptrCast(ctx), @constCast(thrown)), prototype)) return .invalid_argument;
         }
@@ -955,7 +956,7 @@ fn jscBufferExceptionWindow(ctx: ActiveEngine.Context, exception: @import("../ba
     return .{ .exception = ActiveEngine.dupValue(ctx, thrown) };
 }
 
-pub fn jscBufferExceptionBorrow(ctx: ActiveEngine.Context, exception: @import("../backend/jsc.zig").jsc.JSValueRef) BorrowedBufferResult {
+pub fn jscBufferExceptionBorrow(ctx: ActiveEngine.Context, exception: backend_native.jsc.jsc.JSValueRef) BorrowedBufferResult {
     return switch (jscBufferExceptionWindow(ctx, exception)) {
         .ok => unreachable,
         .exception => |e| .{ .exception = e },
@@ -1197,8 +1198,8 @@ fn qjsToJsonInto(
 }
 
 fn jscGet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8) Result {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     var exception: m.jsc.JSValueRef = null;
     const target = m.jsc.JSValueToObject(ctx_ref, common.liftValue(ctx_ref, object), &exception);
@@ -1207,7 +1208,7 @@ fn jscGet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8
         return .{ .exception = exception };
     }
     if (target == null) return .out_of_memory;
-    const name = @import("../backend/jsc/common.zig").jsStringFromSlice(key) orelse return .out_of_memory;
+    const name = backend_native.jsc_common.jsStringFromSlice(key) orelse return .out_of_memory;
     defer m.jsc.JSStringRelease(name);
     const value = m.jsc.JSObjectGetProperty(ctx_ref, target, name, &exception);
     if (exception != null) {
@@ -1220,9 +1221,9 @@ fn jscGet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8
 }
 
 fn jscCall(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
-    const common = @import("../backend/jsc/common.zig");
+    const common = backend_native.jsc_common;
     const lifted_function = common.liftValue(ctx_ref, function);
     if (!m.jsc.JSValueIsObject(ctx_ref, lifted_function)) {
         // Ask JSC itself for the ECMAScript TypeError.  Boxing first keeps undefined/null valid JSC values and avoids passing a primitive to JSObjectCallAsFunction, which requires an object pointer.
@@ -1271,7 +1272,7 @@ fn jscCall(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, function: Ac
         m.jsc.JSValueProtect(ctx_ref, value);
         return .{ .ok = value };
     }
-    const call_fn = @import("../backend/jsc/value.zig").functionCall(ctx) orelse return .out_of_memory;
+    const call_fn = backend_native.jsc_value.functionCall(ctx) orelse return .out_of_memory;
     // Pristine Function.prototype.call forwards primitive/null/undefined `this` directly without constructing a temporary JS array.
     const call_inline_cap = inline_cap + 1;
     var stack_call_args: [call_inline_cap]m.jsc.JSValueRef = undefined;
@@ -1298,8 +1299,8 @@ fn jscCall(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, function: Ac
 }
 
 fn jscSet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8, value: ActiveEngine.Value) Result {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     // `set` consumes its value on every path, including a non-object target.
     defer ActiveEngine.freeValue(ctx, value);
@@ -1310,7 +1311,7 @@ fn jscSet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8
         return .{ .exception = exception };
     }
     if (target == null) return .out_of_memory;
-    const name = @import("../backend/jsc/common.zig").jsStringFromSlice(key) orelse return .out_of_memory;
+    const name = backend_native.jsc_common.jsStringFromSlice(key) orelse return .out_of_memory;
     defer m.jsc.JSStringRelease(name);
     m.jsc.JSObjectSetProperty(ctx_ref, target, name, common.liftValue(ctx_ref, value), 0, &exception);
     // `set` consumes the duplicate supplied by the public API.  JSC property assignment does not consume a JSValueProtect reference itself.
@@ -1322,7 +1323,7 @@ fn jscSet(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8
 }
 
 fn jscTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const made = jscNewError(ctx, message);
     const error_value = switch (made) {
@@ -1331,19 +1332,19 @@ fn jscTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
         .out_of_memory => return .out_of_memory,
     };
     // The pristine TypeError.prototype keeps `name` and `instanceof` correct even when page code has replaced the global TypeError.
-    if (@import("../backend/jsc/value.zig").typeErrorPrototype(@ptrCast(ctx))) |prototype| {
+    if (backend_native.jsc_value.typeErrorPrototype(@ptrCast(ctx))) |prototype| {
         m.jsc.JSObjectSetPrototype(ctx_ref, @ptrCast(@constCast(error_value)), prototype);
     }
     return .{ .exception = error_value };
 }
 
-fn jscObjectIntrinsics(ctx: ActiveEngine.Context) ?@import("../backend/jsc/object_intrinsics.zig").Intrinsics {
-    return @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(ctx));
+fn jscObjectIntrinsics(ctx: ActiveEngine.Context) ?backend_native.jsc_object_intrinsics.Intrinsics {
+    return backend_native.jsc_object_intrinsics.get(@ptrCast(ctx));
 }
 
 /// Invoke a captured helper. Every helper is a plain function, so `this` is unused.
-fn jscCallIntrinsic(ctx: ActiveEngine.Context, function: @import("../backend/jsc.zig").jsc.JSObjectRef, args: []const @import("../backend/jsc.zig").jsc.JSValueRef) Result {
-    const m = @import("../backend/jsc.zig");
+fn jscCallIntrinsic(ctx: ActiveEngine.Context, function: backend_native.jsc.jsc.JSObjectRef, args: []const backend_native.jsc.jsc.JSValueRef) Result {
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     var exception: m.jsc.JSValueRef = null;
     const value = m.jsc.JSObjectCallAsFunction(ctx_ref, function, null, args.len, args.ptr, &exception);
@@ -1357,7 +1358,7 @@ fn jscCallIntrinsic(ctx: ActiveEngine.Context, function: @import("../backend/jsc
 }
 
 fn jscBoolResult(ctx: ActiveEngine.Context, result: Result) BoolResult {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     switch (result) {
         .exception => |exception| return .{ .exception = exception },
         .ok => |value| {
@@ -1368,16 +1369,16 @@ fn jscBoolResult(ctx: ActiveEngine.Context, result: Result) BoolResult {
     }
 }
 
-fn jscKeyValue(ctx: ActiveEngine.Context, key: []const u8) ?@import("../backend/jsc.zig").jsc.JSValueRef {
-    const m = @import("../backend/jsc.zig");
-    const text = @import("../backend/jsc/common.zig").jsStringFromSlice(key) orelse return null;
+fn jscKeyValue(ctx: ActiveEngine.Context, key: []const u8) ?backend_native.jsc.jsc.JSValueRef {
+    const m = backend_native.jsc;
+    const text = backend_native.jsc_common.jsStringFromSlice(key) orelse return null;
     defer m.jsc.JSStringRelease(text);
     return m.jsc.JSValueMakeString(@ptrCast(ctx), text);
 }
 
 fn jscConstruct(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const lifted_function = common.liftValue(ctx_ref, function);
     // JSObjectCallAsConstructor returns null without an exception for a non-constructor, and requires an object pointer.
@@ -1408,32 +1409,32 @@ fn jscConstruct(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, functio
 }
 
 fn jscHas(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8) BoolResult {
-    const common = @import("../backend/jsc/common.zig");
+    const common = backend_native.jsc_common;
     const intrinsics = jscObjectIntrinsics(ctx) orelse return .out_of_memory;
     const key_value = jscKeyValue(ctx, key) orelse return .out_of_memory;
-    const args = [_]@import("../backend/jsc.zig").jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), object), key_value };
+    const args = [_]backend_native.jsc.jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), object), key_value };
     return jscBoolResult(ctx, jscCallIntrinsic(ctx, intrinsics.has, &args));
 }
 
 fn jscDelete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: []const u8) BoolResult {
-    const common = @import("../backend/jsc/common.zig");
+    const common = backend_native.jsc_common;
     const intrinsics = jscObjectIntrinsics(ctx) orelse return .out_of_memory;
     const key_value = jscKeyValue(ctx, key) orelse return .out_of_memory;
-    const args = [_]@import("../backend/jsc.zig").jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), object), key_value };
+    const args = [_]backend_native.jsc.jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), object), key_value };
     return jscBoolResult(ctx, jscCallIntrinsic(ctx, intrinsics.delete, &args));
 }
 
 fn jscKeys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
-    const common = @import("../backend/jsc/common.zig");
+    const common = backend_native.jsc_common;
     const intrinsics = jscObjectIntrinsics(ctx) orelse return .out_of_memory;
-    const args = [_]@import("../backend/jsc.zig").jsc.JSValueRef{common.liftValue(@ptrCast(ctx), object)};
+    const args = [_]backend_native.jsc.jsc.JSValueRef{common.liftValue(@ptrCast(ctx), object)};
     return jscCallIntrinsic(ctx, intrinsics.keys, &args);
 }
 
 fn jscInstanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, constructor: ActiveEngine.Value) BoolResult {
-    const common = @import("../backend/jsc/common.zig");
+    const common = backend_native.jsc_common;
     const intrinsics = jscObjectIntrinsics(ctx) orelse return .out_of_memory;
-    const args = [_]@import("../backend/jsc.zig").jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), value), common.liftValue(@ptrCast(ctx), constructor) };
+    const args = [_]backend_native.jsc.jsc.JSValueRef{ common.liftValue(@ptrCast(ctx), value), common.liftValue(@ptrCast(ctx), constructor) };
     return jscBoolResult(ctx, jscCallIntrinsic(ctx, intrinsics.instance_of, &args));
 }
 
@@ -1449,8 +1450,8 @@ pub fn parseJsonLocalClassified(allocator: std.mem.Allocator, ctx: ActiveEngine.
 }
 
 fn jscParseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8, comptime protect: bool, known_ascii_no_nul: bool) Result {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const text = if (known_ascii_no_nul) common.jsStringFromKnownAsciiNoNulWithAllocator(allocator, input) else common.jsStringFromSliceWithAllocator(allocator, input);
     const resolved_text = text orelse return .out_of_memory;
@@ -1469,8 +1470,8 @@ fn jscParseJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: 
 }
 
 fn jscNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const text = common.jsStringFromSlice(message) orelse return .out_of_memory;
     defer m.jsc.JSStringRelease(text);
@@ -1488,8 +1489,8 @@ fn jscNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
 }
 
 fn jscNewString(ctx: ActiveEngine.Context, input: []const u8) Result {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const text = common.jsStringFromSlice(input) orelse return .out_of_memory;
     defer m.jsc.JSStringRelease(text);
@@ -1500,28 +1501,28 @@ fn jscNewString(ctx: ActiveEngine.Context, input: []const u8) Result {
 }
 
 fn jscToUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     var exception: m.jsc.JSValueRef = null;
-    const string = m.jsc.JSValueToStringCopy(ctx_ref, @import("../backend/jsc/common.zig").liftValue(ctx_ref, value), &exception);
+    const string = m.jsc.JSValueToStringCopy(ctx_ref, backend_native.jsc_common.liftValue(ctx_ref, value), &exception);
     if (exception != null) {
         m.jsc.JSValueProtect(ctx_ref, exception);
         return .{ .exception = exception };
     }
     const text = string orelse return .out_of_memory;
     defer m.jsc.JSStringRelease(text);
-    return .{ .ok = @import("../backend/jsc/common.zig").jsStringToOwnedAlloc(allocator, text) orelse return .out_of_memory };
+    return .{ .ok = backend_native.jsc_common.jsStringToOwnedAlloc(allocator, text) orelse return .out_of_memory };
 }
 
 fn jscCreateJsonString(ctx: ActiveEngine.Context, value: ActiveEngine.Value) union(enum) {
-    ok: @import("../backend/jsc.zig").jsc.JSStringRef,
+    ok: backend_native.jsc.jsc.JSStringRef,
     invalid_argument,
     out_of_memory,
-    exception: @import("../backend/jsc.zig").jsc.JSValueRef,
+    exception: backend_native.jsc.jsc.JSValueRef,
 } {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
-    const jsc_val = @import("../backend/jsc/value.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
+    const jsc_val = backend_native.jsc_value;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const lifted = common.liftValue(ctx_ref, value);
     var exception: m.jsc.JSValueRef = null;
@@ -1549,7 +1550,7 @@ fn jscCreateJsonString(ctx: ActiveEngine.Context, value: ActiveEngine.Value) uni
 }
 
 fn jscToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value) BytesResult {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const text = switch (jscCreateJsonString(ctx, value)) {
         .ok => |s| s,
         .invalid_argument => return .invalid_argument,
@@ -1557,7 +1558,7 @@ fn jscToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: Act
         .exception => |e| return .{ .exception = e },
     };
     defer m.jsc.JSStringRelease(text);
-    return .{ .ok = @import("../backend/jsc/common.zig").jsStringToOwnedAlloc(allocator, text) orelse return .out_of_memory };
+    return .{ .ok = backend_native.jsc_common.jsStringToOwnedAlloc(allocator, text) orelse return .out_of_memory };
 }
 
 fn jscToJsonInto(
@@ -1569,8 +1570,8 @@ fn jscToJsonInto(
     out_len: *usize,
     out_cached: *?[]u8,
 ) BytesIntoResult {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const text = switch (jscCreateJsonString(ctx, value)) {
         .ok => |s| s,
         .invalid_argument => return .invalid_argument,
@@ -1604,31 +1605,31 @@ fn jscToJsonInto(
     return .buffer_too_small;
 }
 
-fn escargotOp(result: @import("../backend/escargot/c_api.zig").OpResult) Result {
+fn escargotOp(result: backend_native.escargot.OpResult) Result {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.value != null) return .{ .ok = result.value };
     return .out_of_memory;
 }
 
-fn escargotBoolOp(result: @import("../backend/escargot/c_api.zig").BoolOpResult) BoolResult {
+fn escargotBoolOp(result: backend_native.escargot.BoolOpResult) BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.oom) return .out_of_memory;
     return .{ .ok = result.value };
 }
 
 fn escargotConstruct(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     const r = c.escargot_construct(ctx, function, if (args.len == 0) null else args.ptr, args.len);
     return escargotOp(r);
 }
 
 fn escargotHas(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     return escargotBoolOp(c.escargot_has_in(ctx, object, key.ptr));
 }
 
 fn escargotDelete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     return escargotBoolOp(c.escargot_delete_property(ctx, object, key.ptr));
 }
 
@@ -1638,51 +1639,51 @@ fn escargotKeyBytes(backend_key: @import("property_keys.zig").BackendKey) struct
 }
 
 fn escargotDeleteKey(ctx: ActiveEngine.Context, object: ActiveEngine.Value, backend_key: @import("property_keys.zig").BackendKey) BoolResult {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     const key = escargotKeyBytes(backend_key);
     return escargotBoolOp(c.escargot_delete_property_n_result(ctx, object, key.ptr, key.len));
 }
 
 fn escargotKeys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     return escargotOp(c.escargot_own_keys(ctx, object));
 }
 
 fn escargotInstanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, constructor: ActiveEngine.Value) BoolResult {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     return escargotBoolOp(c.escargot_instance_of(ctx, value, constructor));
 }
 
 fn hermesCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     return hermesOp(c.hermes_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
 }
 
 fn escargotCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     return escargotOp(c.escargot_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
 }
 
 fn hermesNewTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     const v = c.hermes_new_error(ctx, 1, message.ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
 
 fn hermesNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     const v = c.hermes_new_error(ctx, 0, message.ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
 
 fn escargotNewError(ctx: ActiveEngine.Context, message: []const u8) Result {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     const v = c.escargot_new_error(ctx, 0, message.ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
 
 fn escargotNewTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
-    const c = @import("../backend/escargot/c_api.zig");
+    const c = backend_native.escargot;
     // Kind 1 is TypeError (see escargot_new_error). ErrorObjectRef::create uses the intrinsic prototype, so a page-replaced globalThis.TypeError does not change the result.
     const v = c.escargot_new_error(ctx, 1, message.ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
@@ -1690,10 +1691,10 @@ fn escargotNewTypeError(ctx: ActiveEngine.Context, message: []const u8) Result {
 
 fn spikeToUtf8(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, comptime which: enum { escargot, hermes, jsvm, v8 }, value: ActiveEngine.Value) BytesResult {
     const op = switch (which) {
-        .escargot => escargotOp(@import("../backend/escargot/c_api.zig").escargot_value_to_string_result(ctx, value)),
-        .hermes => hermesOp(@import("../backend/hermes/c_api.zig").hermes_value_to_string_result(ctx, value)),
-        .jsvm => jsvmOp(@import("../backend/jsvm/c_api.zig").jsvm_value_to_string_result(ctx, value)),
-        .v8 => v8Op(@import("../backend/v8/c_api.zig").v8_value_to_string_result(ctx, value)),
+        .escargot => escargotOp(backend_native.escargot.escargot_value_to_string_result(ctx, value)),
+        .hermes => hermesOp(backend_native.hermes.hermes_value_to_string_result(ctx, value)),
+        .jsvm => jsvmOp(backend_native.jsvm.jsvm_value_to_string_result(ctx, value)),
+        .v8 => v8Op(backend_native.v8.v8_value_to_string_result(ctx, value)),
     };
     switch (op) {
         .exception => |exception| return .{ .exception = exception },
@@ -1717,8 +1718,8 @@ fn spikeToJsonInto(
     out_cached: *?[]u8,
 ) BytesIntoResult {
     const op = switch (which) {
-        .jsvm => jsvmOp(@import("../backend/jsvm/c_api.zig").jsvm_json_stringify_result(ctx, value)),
-        .v8 => v8Op(@import("../backend/v8/c_api.zig").v8_json_stringify_result(ctx, value)),
+        .jsvm => jsvmOp(backend_native.jsvm.jsvm_json_stringify_result(ctx, value)),
+        .v8 => v8Op(backend_native.v8.v8_json_stringify_result(ctx, value)),
     };
     const json_val = switch (op) {
         .exception => |exception| return .{ .exception = exception },
@@ -1728,8 +1729,8 @@ fn spikeToJsonInto(
     defer ActiveEngine.freeValue(ctx, json_val);
     if (ActiveEngine.isUndefined(ctx, json_val)) return .invalid_argument;
     const rc = switch (which) {
-        .jsvm => @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
-        .v8 => @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
+        .jsvm => backend_native.jsvm.jsvm_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
+        .v8 => backend_native.v8.v8_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
     };
     // Match `jsbay_status_t` codes returned by `jsvm_string_copy_utf8_into` / `v8_string_copy_utf8_into`.
     // `JSBAY_INVALID_ARGUMENT` (2) is overloaded by both bridges to report an undersized buffer.
@@ -1743,8 +1744,8 @@ fn spikeToJsonInto(
                 if (alloc.alloc(u8, out_len.*)) |buf| {
                     var retry_len: usize = 0;
                     const retry_rc = switch (which) {
-                        .jsvm => @import("../backend/jsvm/c_api.zig").jsvm_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
-                        .v8 => @import("../backend/v8/c_api.zig").v8_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
+                        .jsvm => backend_native.jsvm.jsvm_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
+                        .v8 => backend_native.v8.v8_string_copy_utf8_into(ctx, json_val, buf.ptr, buf.len, &retry_len),
                     };
                     if (retry_rc == status_ok and retry_len == buf.len) {
                         out_cached.* = buf;
@@ -1761,10 +1762,10 @@ fn spikeToJsonInto(
 
 fn spikeToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: ActiveEngine.Value, comptime which: enum { escargot, hermes, jsvm, v8 }) BytesResult {
     const op = switch (which) {
-        .escargot => escargotOp(@import("../backend/escargot/c_api.zig").escargot_json_stringify_result(ctx, value)),
-        .hermes => hermesOp(@import("../backend/hermes/c_api.zig").hermes_json_stringify_result(ctx, value)),
-        .jsvm => jsvmOp(@import("../backend/jsvm/c_api.zig").jsvm_json_stringify_result(ctx, value)),
-        .v8 => v8Op(@import("../backend/v8/c_api.zig").v8_json_stringify_result(ctx, value)),
+        .escargot => escargotOp(backend_native.escargot.escargot_json_stringify_result(ctx, value)),
+        .hermes => hermesOp(backend_native.hermes.hermes_json_stringify_result(ctx, value)),
+        .jsvm => jsvmOp(backend_native.jsvm.jsvm_json_stringify_result(ctx, value)),
+        .v8 => v8Op(backend_native.v8.v8_json_stringify_result(ctx, value)),
     };
     const json_val = switch (op) {
         .exception => |exception| return .{ .exception = exception },
@@ -1777,112 +1778,112 @@ fn spikeToJson(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, value: A
     return toUtf8(allocator, ctx, json_val);
 }
 
-fn hermesOp(result: @import("../backend/hermes/c_api.zig").OpResult) Result {
+fn hermesOp(result: backend_native.hermes.OpResult) Result {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.value != null) return .{ .ok = result.value };
     return .out_of_memory;
 }
-fn hermesBoolOp(result: @import("../backend/hermes/c_api.zig").BoolOpResult) BoolResult {
+fn hermesBoolOp(result: backend_native.hermes.BoolOpResult) BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.oom) return .out_of_memory;
     return .{ .ok = result.value };
 }
 fn hermesConstruct(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     return hermesOp(c.hermes_construct(ctx, function, if (args.len == 0) null else args.ptr, args.len));
 }
 fn hermesHas(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     return hermesBoolOp(c.hermes_has_in(ctx, object, key.ptr));
 }
 fn hermesDelete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     return hermesBoolOp(c.hermes_delete_property(ctx, object, key.ptr));
 }
 fn hermesKeys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     return hermesOp(c.hermes_own_keys(ctx, object));
 }
 fn hermesInstanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, constructor: ActiveEngine.Value) BoolResult {
-    const c = @import("../backend/hermes/c_api.zig");
+    const c = backend_native.hermes;
     return hermesBoolOp(c.hermes_instance_of(ctx, value, constructor));
 }
 fn jsvmCall(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/jsvm/c_api.zig");
+    const c = backend_native.jsvm;
     return jsvmOp(c.jsvm_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
 }
 fn jsvmNewError(ctx: ActiveEngine.Context, kind: c_int, message: []const u8) Result {
-    const c = @import("../backend/jsvm/c_api.zig");
+    const c = backend_native.jsvm;
     const ptr: [*]const u8 = if (message.len > 0) message.ptr else @as([*]const u8, @ptrCast(""));
     const v = c.jsvm_new_error(ctx, kind, ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
-fn jsvmOp(result: @import("../backend/jsvm/c_api.zig").OpResultC) Result {
+fn jsvmOp(result: backend_native.jsvm.OpResultC) Result {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.value != null) return .{ .ok = result.value };
     return .out_of_memory;
 }
-fn jsvmBoolOp(result: @import("../backend/jsvm/c_api.zig").BoolOpResultC) BoolResult {
+fn jsvmBoolOp(result: backend_native.jsvm.BoolOpResultC) BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
     return .{ .ok = result.value };
 }
 fn jsvmConstruct(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/jsvm/c_api.zig");
+    const c = backend_native.jsvm;
     return jsvmOp(c.jsvm_construct(ctx, function, if (args.len == 0) null else args.ptr, args.len));
 }
 fn jsvmHas(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/jsvm/c_api.zig");
+    const c = backend_native.jsvm;
     return jsvmBoolOp(c.jsvm_has_in(ctx, object, key.ptr));
 }
 fn jsvmDelete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/jsvm/c_api.zig");
+    const c = backend_native.jsvm;
     return jsvmBoolOp(c.jsvm_delete_property(ctx, object, key.ptr));
 }
 fn jsvmKeys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
-    const c = @import("../backend/jsvm/c_api.zig");
+    const c = backend_native.jsvm;
     return jsvmOp(c.jsvm_own_keys(ctx, object));
 }
 fn jsvmInstanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, constructor: ActiveEngine.Value) BoolResult {
-    const c = @import("../backend/jsvm/c_api.zig");
+    const c = backend_native.jsvm;
     return jsvmBoolOp(c.jsvm_instance_of(ctx, value, constructor));
 }
 
 fn v8Call(ctx: ActiveEngine.Context, function: ActiveEngine.Value, this_value: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/v8/c_api.zig");
+    const c = backend_native.v8;
     return v8Op(c.v8_call_result(ctx, function, this_value, if (args.len > 0) args.ptr else null, args.len));
 }
 fn v8NewError(ctx: ActiveEngine.Context, kind: c_int, message: []const u8) Result {
-    const c = @import("../backend/v8/c_api.zig");
+    const c = backend_native.v8;
     const ptr: [*]const u8 = if (message.len > 0) message.ptr else @as([*]const u8, @ptrCast(""));
     const v = c.v8_new_error(ctx, kind, ptr, message.len);
     return if (v == null) .out_of_memory else .{ .ok = v };
 }
-fn v8Op(result: @import("../backend/v8/c_api.zig").OpResult) Result {
+fn v8Op(result: backend_native.v8.OpResult) Result {
     if (result.exception != null) return .{ .exception = result.exception };
     if (result.value != null) return .{ .ok = result.value };
     return .out_of_memory;
 }
-fn v8BoolOp(result: @import("../backend/v8/c_api.zig").BoolOpResult) BoolResult {
+fn v8BoolOp(result: backend_native.v8.BoolOpResult) BoolResult {
     if (result.exception != null) return .{ .exception = result.exception };
     return .{ .ok = result.value };
 }
 fn v8Construct(ctx: ActiveEngine.Context, function: ActiveEngine.Value, args: []const ActiveEngine.Value) Result {
-    const c = @import("../backend/v8/c_api.zig");
+    const c = backend_native.v8;
     return v8Op(c.v8_construct(ctx, function, if (args.len == 0) null else args.ptr, args.len));
 }
 fn v8Has(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/v8/c_api.zig");
+    const c = backend_native.v8;
     return v8BoolOp(c.v8_has_in(ctx, object, key.ptr));
 }
 fn v8Delete(ctx: ActiveEngine.Context, object: ActiveEngine.Value, key: [:0]const u8) BoolResult {
-    const c = @import("../backend/v8/c_api.zig");
+    const c = backend_native.v8;
     return v8BoolOp(c.v8_delete_property(ctx, object, key.ptr));
 }
 fn v8Keys(ctx: ActiveEngine.Context, object: ActiveEngine.Value) Result {
-    const c = @import("../backend/v8/c_api.zig");
+    const c = backend_native.v8;
     return v8Op(c.v8_own_keys(ctx, object));
 }
 fn v8InstanceOf(ctx: ActiveEngine.Context, value: ActiveEngine.Value, constructor: ActiveEngine.Value) BoolResult {
-    const c = @import("../backend/v8/c_api.zig");
+    const c = backend_native.v8;
     return v8BoolOp(c.v8_instance_of(ctx, value, constructor));
 }

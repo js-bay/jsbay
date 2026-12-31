@@ -32,6 +32,69 @@ pub const fused_calls = @import("abi/fused_calls.zig");
 
 pub const ActiveEngine = backend.ActiveEngine;
 
+const common = @import("c_api_common.zig");
+pub const engine_events = common.engine_events;
+pub const abi_allocator = common.abi_allocator;
+pub const ensureValueRegistry = common.ensureValueRegistry;
+pub const ShutdownStatusC = common.ShutdownStatusC;
+pub const sync_start_observer = common.sync_start_observer;
+pub const resource_limits = common.resource_limits;
+pub const ResourceLimitsC = common.ResourceLimitsC;
+pub const ResourceUsageC = common.ResourceUsageC;
+pub const ResourceGlobalUsageC = common.ResourceGlobalUsageC;
+pub const resource_global_usage_legacy_size = common.resource_global_usage_legacy_size;
+pub const AdmissionClassC = common.AdmissionClassC;
+pub const InstanceSnapshotC = common.InstanceSnapshotC;
+pub const limitsFromC = common.limitsFromC;
+pub const LoopTask = common.LoopTask;
+pub const LoopSchedule = common.LoopSchedule;
+pub const LoopCancel = common.LoopCancel;
+pub const maybeFireInterrupted = common.maybeFireInterrupted;
+pub const maybeFireMemoryLimit = common.maybeFireMemoryLimit;
+pub const Utf8 = common.Utf8;
+pub const Utf16 = common.Utf16;
+pub const Utf16Buffer = common.Utf16Buffer;
+pub const Bytes = common.Bytes;
+pub const EvalOptions = common.EvalOptions;
+pub const checkedUtf8 = common.checkedUtf8;
+pub const abi_status = common.abi_status;
+pub const API_OK = common.API_OK;
+pub const API_EXCEPTION = common.API_EXCEPTION;
+pub const API_INVALID_ARGUMENT = common.API_INVALID_ARGUMENT;
+pub const API_WRONG_THREAD = common.API_WRONG_THREAD;
+pub const API_INSTANCE_NOT_FOUND = common.API_INSTANCE_NOT_FOUND;
+pub const API_STALE_VALUE = common.API_STALE_VALUE;
+pub const API_OUT_OF_MEMORY = common.API_OUT_OF_MEMORY;
+pub const API_UNSUPPORTED = common.API_UNSUPPORTED;
+pub const API_LOOP_FAILED = common.API_LOOP_FAILED;
+pub const value_operation = common.value_operation;
+pub const beginApiOp = common.beginApiOp;
+pub const beginApiOpForGeneration = common.beginApiOpForGeneration;
+pub const beginCleanupApiOp = common.beginCleanupApiOp;
+pub const beginCleanupApiOpForGeneration = common.beginCleanupApiOpForGeneration;
+pub const beginReleaseApiOp = common.beginReleaseApiOp;
+pub const beginReleaseApiOpForGeneration = common.beginReleaseApiOpForGeneration;
+pub const apiStore = common.apiStore;
+pub const drainApiJobs = common.drainApiJobs;
+pub const discardBackendResult = common.discardBackendResult;
+pub const discardTypedBytecodeResult = common.discardTypedBytecodeResult;
+pub const engineBindInternal = common.engineBindInternal;
+pub const engineBindInternalForGeneration = common.engineBindInternalForGeneration;
+pub const noEmbeddedNul = common.noEmbeddedNul;
+const ApiOp = common.ApiOp;
+const ApiOpResult = common.ApiOpResult;
+const beginApiOpMode = common.beginApiOpMode;
+const beginGenerationScopeOp = common.beginGenerationScopeOp;
+const apiContext = common.apiContext;
+const ValueOp = common.ValueOp;
+const beginValueOp = common.beginValueOp;
+const PinnedValue = common.PinnedValue;
+const pinValue = common.pinValue;
+const duplicateForConsume = common.duplicateForConsume;
+const apiStoreOp = common.apiStoreOp;
+const apiStoreScalarOp = common.apiStoreScalarOp;
+const discardBytesResult = common.discardBytesResult;
+
 const c_api_lifecycle = @import("c_api_lifecycle.zig");
 pub const DestroyStageForTesting = c_api_lifecycle.DestroyStageForTesting;
 const setDestroyAdmissionHookForTesting = c_api_lifecycle.setDestroyAdmissionHookForTesting;
@@ -101,14 +164,6 @@ pub const EngineOptionsC = extern struct {
     execution_policy: c_int = 0,
 };
 
-pub const abi_allocator: std.mem.Allocator = std.heap.c_allocator;
-
-pub fn ensureValueRegistry() void {
-    _ = api_value.ensureInitialized(abi_allocator);
-    _ = property_keys.ensureInitialized(abi_allocator);
-    api_bind.ensureInitialized(abi_allocator);
-}
-
 pub export fn jsbay_engine_create(
     options_arg: ?*const EngineOptionsC,
     out_engine_arg: ?*u64,
@@ -154,36 +209,6 @@ pub export fn jsbay_engine_create(
     return API_OK;
 }
 
-pub const ShutdownStatusC = extern struct {
-    phase: c_int,
-    remaining_ms: u64,
-};
-
-pub const sync_start_observer = if (builtin.is_test) struct {
-    const Observer = *const fn (?*anyopaque) void;
-
-    var before_register: ?Observer = null;
-    var after_register: ?Observer = null;
-    var context: ?*anyopaque = null;
-
-    fn set(before: ?Observer, after: ?Observer, observer_context: ?*anyopaque) void {
-        before_register = before;
-        after_register = after;
-        context = observer_context;
-    }
-
-    pub fn notifyBeforeRegister() void {
-        if (before_register) |observer| observer(context);
-    }
-
-    pub fn notifyAfterRegister() void {
-        if (after_register) |observer| observer(context);
-    }
-} else struct {
-    pub fn notifyBeforeRegister() void {}
-    pub fn notifyAfterRegister() void {}
-};
-
 /// Test-only C-string helpers support Zig regression suites. Production imports receive an empty namespace and only expose the typed execution API.
 pub const test_only = if (builtin.is_test) struct {
     pub const advance = testAdvance;
@@ -205,98 +230,6 @@ pub const test_only = if (builtin.is_test) struct {
 
 // QuickJS measures this budget against the native stack pointer, so it must stay below common host thread stack sizes.
 const C_API_ENGINE_MAX_STACK_SIZE: usize = 1 * 1024 * 1024;
-
-pub const resource_limits = @import("runtime/resource_limits.zig");
-
-pub const ResourceLimitsC = extern struct {
-    struct_size: u32,
-    max_timers: usize,
-    max_tsfn_handles: usize,
-    max_pending_calls: usize,
-    max_pending_bytes: usize,
-    max_pending_tasks: usize,
-};
-
-pub const ResourceUsageC = extern struct {
-    struct_size: u32,
-    timers: usize,
-    tsfn_handles: usize,
-    pending_calls: usize,
-    native_tasks: usize,
-    script_tasks: usize,
-    pending_bytes: usize,
-    max_timers: usize,
-    max_tsfn_handles: usize,
-    max_pending_calls: usize,
-    max_pending_bytes: usize,
-    max_pending_tasks: usize,
-};
-
-pub const ResourceGlobalUsageC = extern struct {
-    struct_size: u32,
-    timers: usize,
-    tsfn_handles: usize,
-    pending_calls: usize,
-    native_tasks: usize,
-    script_tasks: usize,
-    pending_bytes: usize,
-    max_timers: usize,
-    max_tsfn_handles: usize,
-    max_pending_calls: usize,
-    max_native_tasks: usize,
-    max_script_tasks: usize,
-    max_pending_bytes: usize,
-    fg_headroom_timers: usize = 0,
-    fg_headroom_tsfn_handles: usize = 0,
-    fg_headroom_pending_calls: usize = 0,
-    fg_headroom_native_tasks: usize = 0,
-    fg_headroom_script_tasks: usize = 0,
-    fg_headroom_pending_bytes: usize = 0,
-    bg_effective_max_timers: usize = 0,
-    bg_effective_max_tsfn_handles: usize = 0,
-    bg_effective_max_pending_calls: usize = 0,
-    bg_effective_max_native_tasks: usize = 0,
-    bg_effective_max_script_tasks: usize = 0,
-    bg_effective_max_pending_bytes: usize = 0,
-};
-
-/// Legacy C layout ended at max_pending_bytes (before FG headroom fields).
-pub const resource_global_usage_legacy_size = @offsetOf(ResourceGlobalUsageC, "fg_headroom_timers");
-
-pub const AdmissionClassC = enum(c_int) {
-    foreground = 0,
-    background = 1,
-    _,
-};
-
-pub const InstanceSnapshotC = extern struct {
-    struct_size: u32,
-    engine: u64,
-    owner_thread_id: u64,
-    loop_mode: u8,
-    flags: u8,
-    admission_class: AdmissionClassC,
-    timers_reserved: usize,
-    timers_registered: usize,
-    script_tasks_queued: usize,
-    native_tasks_queued: usize,
-    pending_bytes: usize,
-    max_timers: usize,
-    max_pending_tasks: usize,
-    max_pending_bytes: usize,
-};
-
-pub fn limitsFromC(limits: ?*const ResourceLimitsC) ?resource_limits.Limits {
-    const l = limits orelse return resource_limits.Limits{};
-    if (l.struct_size < @sizeOf(ResourceLimitsC)) return null;
-    return .{
-        .max_timers = l.max_timers,
-        .max_tsfn_handles = l.max_tsfn_handles,
-        .max_pending_calls = l.max_pending_calls,
-        .max_pending_bytes = l.max_pending_bytes,
-        .max_pending_tasks = l.max_pending_tasks,
-    };
-}
 
 fn cApiEngineConfig(
     log_handler: ?types.LogHandler,
@@ -405,14 +338,9 @@ test "c_api: engine creation keeps recursion below native stack limits" {
     try std.testing.expectEqualStrings("42", std.mem.span(result));
 }
 
-pub const LoopTask = *const fn (?*anyopaque) callconv(.c) void;
-pub const LoopSchedule = *const fn (?*anyopaque, u64, LoopTask, ?*anyopaque) callconv(.c) bool;
-pub const LoopCancel = *const fn (?*anyopaque) callconv(.c) void;
-
 const c_api_loop = @import("c_api_loop.zig");
 pub const jsbay_engine_request_interrupt = c_api_loop.jsbay_engine_request_interrupt;
 pub const MemoryUsageC = c_api_loop.MemoryUsageC;
-pub const engine_events = c_api_loop.engine_events;
 pub const testSetWakeHandler = c_api_loop.testSetWakeHandler;
 pub const jsbay_engine_attach_loop = c_api_loop.jsbay_engine_attach_loop;
 pub const jsbay_engine_detach_loop = c_api_loop.jsbay_engine_detach_loop;
@@ -448,22 +376,6 @@ comptime {
     _ = c_api_loop;
 }
 
-pub fn maybeFireInterrupted(id: i32) void {
-    if (runtime_control.isInterruptRequested(id)) {
-        engine_events.fireInterrupted(id, 0, "interrupt requested");
-        return;
-    }
-    if (runtime_control.remainingEffectiveExecutionLimitMillis(id)) |remaining| {
-        if (remaining == 0) engine_events.fireInterrupted(id, 0, "execution time limit");
-    }
-}
-
-pub fn maybeFireMemoryLimit(id: i32, status: c_int) void {
-    const usage = runtime_control.getMemoryUsage(id) orelse return;
-    if (usage.malloc_limit == 0) return;
-    engine_events.fireMemoryLimit(id, usage.malloc_limit, @intCast(status));
-}
-
 // ---- Evaluation ----
 
 /// Copy an `EvalResult` into the malloc'd C-string contract used by `testEvalCString`. The caller frees both strings with `testFreeCString`.
@@ -495,23 +407,6 @@ fn publishCachedEvalResult(result: cache_mod.CachedEvalResult, out_error: ?*?[*:
 fn scriptBytes(script: [*]const u8, script_len: usize) []const u8 {
     if (script_len == 0) return "";
     return script[0..script_len];
-}
-
-pub const Utf8 = @import("abi/string_types.zig").Utf8;
-pub const Utf16 = @import("abi/string_types.zig").Utf16;
-pub const Utf16Buffer = @import("abi/string_types.zig").Utf16Buffer;
-pub const Bytes = @import("abi/string_types.zig").Bytes;
-
-pub const EvalOptions = extern struct {
-    struct_size: u32,
-    cache_dir: Utf8,
-    cache_version: Utf8,
-    out_cache_hit: ?*bool,
-};
-
-pub fn checkedUtf8(value: Utf8) ?[]const u8 {
-    if (value.data) |data| return data[0..value.len];
-    return if (value.len == 0) "" else null;
 }
 
 fn invalidEvalArguments(out_error: ?*?[*:0]const u8, message: []const u8) ?[*:0]const u8 {
@@ -617,71 +512,6 @@ fn testAdvance(instance_id: c_int, now_ms: i64) i64 {
     return engine.testing.advance(id, now_ms);
 }
 
-pub const abi_status = @import("abi/status.zig");
-pub const API_OK: c_int = abi_status.API_OK;
-pub const API_EXCEPTION: c_int = abi_status.API_EXCEPTION;
-pub const API_INVALID_ARGUMENT: c_int = abi_status.API_INVALID_ARGUMENT;
-pub const API_WRONG_THREAD: c_int = abi_status.API_WRONG_THREAD;
-pub const API_INSTANCE_NOT_FOUND: c_int = abi_status.API_INSTANCE_NOT_FOUND;
-pub const API_STALE_VALUE: c_int = abi_status.API_STALE_VALUE;
-pub const API_OUT_OF_MEMORY: c_int = abi_status.API_OUT_OF_MEMORY;
-pub const API_UNSUPPORTED: c_int = abi_status.API_UNSUPPORTED;
-pub const API_LOOP_FAILED: c_int = abi_status.API_LOOP_FAILED;
-
-pub const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
-    .API_OK = API_OK,
-    .API_EXCEPTION = API_EXCEPTION,
-    .API_INVALID_ARGUMENT = API_INVALID_ARGUMENT,
-    .API_WRONG_THREAD = API_WRONG_THREAD,
-    .API_INSTANCE_NOT_FOUND = API_INSTANCE_NOT_FOUND,
-    .API_STALE_VALUE = API_STALE_VALUE,
-    .API_OUT_OF_MEMORY = API_OUT_OF_MEMORY,
-    .API_UNSUPPORTED = API_UNSUPPORTED,
-    .API_LOOP_FAILED = API_LOOP_FAILED,
-});
-
-const ApiOp = value_operation.ApiOp;
-
-const ApiOpResult = value_operation.ApiOpResult;
-
-const beginApiOpMode = value_operation.beginApiOpMode;
-
-pub const beginApiOp = value_operation.beginApiOp;
-pub const beginApiOpForGeneration = value_operation.beginApiOpForGeneration;
-
-pub const beginCleanupApiOp = value_operation.beginCleanupApiOp;
-pub const beginCleanupApiOpForGeneration = value_operation.beginCleanupApiOpForGeneration;
-pub const beginReleaseApiOp = value_operation.beginReleaseApiOp;
-pub const beginReleaseApiOpForGeneration = value_operation.beginReleaseApiOpForGeneration;
-const beginGenerationScopeOp = value_operation.beginGenerationScopeOp;
-
-const apiContext = value_operation.apiContext;
-
-/// Resolve a public handle while keeping the runtime admitted for the whole operation.  A handle lookup alone is not sufficient: a callback may ask to destroy its engine and otherwise leave the remainder of this API call with a freed context.
-const ValueOp = value_operation.ValueOp;
-
-const beginValueOp = value_operation.beginValueOp;
-
-const PinnedValue = value_operation.PinnedValue;
-
-const pinValue = value_operation.pinValue;
-
-const duplicateForConsume = value_operation.duplicateForConsume;
-
-pub const apiStore = value_operation.apiStore;
-
-const apiStoreOp = value_operation.apiStoreOp;
-
-const apiStoreScalarOp = value_operation.apiStoreScalarOp;
-
-pub const drainApiJobs = value_operation.drainApiJobs;
-
-pub const discardBackendResult = value_operation.discardBackendResult;
-
-const discardBytesResult = value_operation.discardBytesResult;
-
-pub const discardTypedBytecodeResult = value_operation.discardTypedBytecodeResult;
-
 const c_api_value = @import("c_api_value.zig");
 pub const BytesDeallocatorFn = c_api_value.BytesDeallocatorFn;
 pub const jsbay_value_retain = c_api_value.jsbay_value_retain;
@@ -690,7 +520,6 @@ pub const jsbay_engine_with_access = c_api_value.jsbay_engine_with_access;
 pub const jsbay_engine_evaluate = c_api_value.jsbay_engine_evaluate;
 pub const jsbay_free_utf16 = c_api_value.jsbay_free_utf16;
 pub const jsbay_free_bytes = c_api_value.jsbay_free_bytes;
-pub const noEmbeddedNul = c_api_value.noEmbeddedNul;
 pub const valueNewJsonInternal = c_api_value.valueNewJsonInternal;
 pub const valueNewErrorInternal = c_api_value.valueNewErrorInternal;
 comptime {
@@ -803,37 +632,6 @@ test "c_api: bind_local OOM clears the pending QuickJS exception" {
         return;
     }
     return error.NoOom;
-}
-
-pub fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
-    return engineBindInternalForGeneration(instance_id_raw, null, name_arg, callback, user_data, finalize, out_function, out_exception);
-}
-
-pub fn engineBindInternalForGeneration(instance_id_raw: c_int, expected_generation: ?u64, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
-    out_function.* = 0;
-    out_exception.* = 0;
-    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
-    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
-    const cb = callback orelse return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id_raw);
-    var op = switch (if (expected_generation) |gen| beginApiOpForGeneration(id, gen) else beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const installed = api_bind.install(op.allocator, id, op.ctx, name, cb, user_data, finalize);
-    switch (installed) {
-        .out_of_memory => return API_OUT_OF_MEMORY,
-        .exception => |exception| {
-            const stored = apiStore(id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .installed => |ok| {
-            const stored = apiStore(id, ok.function, out_function);
-            if (stored == API_OK) api_bind.commit(ok.binding) else api_bind.abort(ok.binding);
-            return stored;
-        },
-    }
 }
 
 const c_api_bind_async = @import("c_api_bind_async.zig");

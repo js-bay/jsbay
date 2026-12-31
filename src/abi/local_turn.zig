@@ -1,5 +1,6 @@
 //! Turn admission, nested turn/local-scope frame runners, and OpExecution lifecycle.
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const builtin = @import("builtin");
 const ls = @import("local_scope.zig");
 const backend = ls.backend;
@@ -41,14 +42,14 @@ pub const JscTurnLaunch = struct {
 pub threadlocal var active_jsc_turn: ?*JscTurnLaunch = null;
 
 pub fn jscTurnTrampoline(
-    ctx_ref: @import("../backend/jsc.zig").jsc.JSContextRef,
-    _: @import("../backend/jsc.zig").jsc.JSObjectRef,
-    _: @import("../backend/jsc.zig").jsc.JSObjectRef,
+    ctx_ref: backend_native.jsc.jsc.JSContextRef,
+    _: backend_native.jsc.jsc.JSObjectRef,
+    _: backend_native.jsc.jsc.JSObjectRef,
     _: usize,
-    _: [*c]const @import("../backend/jsc.zig").jsc.JSValueRef,
-    _: [*c]@import("../backend/jsc.zig").jsc.JSValueRef,
-) callconv(.c) @import("../backend/jsc.zig").jsc.JSValueRef {
-    const m = @import("../backend/jsc.zig");
+    _: [*c]const backend_native.jsc.jsc.JSValueRef,
+    _: [*c]backend_native.jsc.jsc.JSValueRef,
+) callconv(.c) backend_native.jsc.jsc.JSValueRef {
+    const m = backend_native.jsc;
     if (active_jsc_turn) |launch| {
         launch.entered = true;
         launch.cb_status = runTurnScopeFrame(
@@ -69,11 +70,11 @@ pub inline fn isBridgeLocalBackend() bool {
 }
 
 pub const BridgeLocalValC = if (backend.isV8Backend(backend.active_backend))
-    @import("../backend/v8/c_api.zig").LocalValueC
+    backend_native.v8.LocalValueC
 else if (backend.isHermesBackend(backend.active_backend))
-    @import("../backend/hermes/local_ops.zig").LocalValueC
+    backend_native.hermes_local_ops.LocalValueC
 else if (backend.isJsvmBackend(backend.active_backend))
-    @import("../backend/jsvm/c_api.zig").LocalValueC
+    backend_native.jsvm.LocalValueC
 else
     extern struct {
         payload: u64 = 0,
@@ -130,8 +131,8 @@ pub fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError 
         return error.Exception;
     }
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
-        const common = @import("../backend/jsc/common.zig");
+        const m = backend_native.jsc;
+        const common = backend_native.jsc_common;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         const msg = common.jsStringFromSlice("Execution interrupted") orelse return error.OutOfMemory;
         defer m.jsc.JSStringRelease(msg);
@@ -147,11 +148,11 @@ pub fn finishInterruptError(frame: *LocalFrame, out_exception: *u64) ScopeError 
     if (comptime isBridgeLocalBackend()) {
         const msg = "Execution interrupted";
         const err_val: ActiveEngine.Value = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_new_error(frame.ctx, 0, msg.ptr, msg.len)
+            backend_native.v8.v8_new_error(frame.ctx, 0, msg.ptr, msg.len)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/c_api.zig").hermes_new_error(frame.ctx, 0, msg.ptr, msg.len)
+            backend_native.hermes.hermes_new_error(frame.ctx, 0, msg.ptr, msg.len)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_new_error(frame.ctx, 0, msg.ptr, msg.len);
+            backend_native.jsvm.jsvm_new_error(frame.ctx, 0, msg.ptr, msg.len);
         if (err_val == null) return error.OutOfMemory;
         if (frame.inst.isTeardownPendingAtomic()) {
             ActiveEngine.freeValue(frame.ctx, err_val);
@@ -374,8 +375,8 @@ pub fn runAdmittedOuterTurn(
     defer tl_ptr.active_turn = turn.prev;
 
     const cb_status: c_int = if ((comptime backend.active_traits.uses_jsc_c_api) and inst.execution_policy != .cooperative) blk: {
-        const m = @import("../backend/jsc.zig");
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const m = backend_native.jsc;
+        const jsc_val = backend_native.jsc_value;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
         const turn_fn = jsc_val.getOrCreateTurnTrampoline(@ptrCast(ctx), jscTurnTrampoline) orelse return error.OutOfMemory;
         var launch = JscTurnLaunch{
@@ -413,11 +414,11 @@ pub fn runAdmittedOuterTurn(
         active_bridge_turn = &launch;
         defer active_bridge_turn = prev_launch;
         const turn_rc: c_int = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_turn_run(ctx, bridgeTurnTrampoline, &launch)
+            backend_native.v8.v8_turn_run(ctx, bridgeTurnTrampoline, &launch)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").turnRun(ctx, bridgeTurnTrampoline, &launch)
+            backend_native.hermes_local_ops.turnRun(ctx, bridgeTurnTrampoline, &launch)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_turn_run(ctx, bridgeTurnTrampoline, &launch);
+            backend_native.jsvm.jsvm_turn_run(ctx, bridgeTurnTrampoline, &launch);
         if (!launch.entered) {
             if (inst.isTeardownPendingAtomic()) return error.InstanceNotFound;
             turn.terminated = true;

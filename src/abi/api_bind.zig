@@ -3,6 +3,7 @@
 //! Bindings deliberately survive replacement of their global property: an old function can still be held by JavaScript.  They are released only during runtime teardown, after no callback can remain on the JS stack.
 
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const sync = @import("wake_loop");
 const backend = @import("../backend.zig");
 const api_value = @import("api_value.zig");
@@ -10,9 +11,9 @@ const local_scope = @import("local_scope.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const engine_thread = @import("../runtime/owner_admission.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
-const jsc_val_mod = @import("../backend/jsc/value.zig");
+const jsc_val_mod = backend_native.jsc_value;
 const qjs = backend.ActiveEngineModule.qjs;
-const jsc = @import("../backend/jsc/jsc_c.zig");
+const jsc = backend_native.jsc_c;
 
 pub const Callback = *const fn (i32, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int;
 pub const LocalCallback = local_scope.LocalCallback;
@@ -252,7 +253,7 @@ fn releaseJscRoot(binding: *Binding) void {
     const ctx = binding.vm_ctx orelse return;
     const root = binding.jsc_root orelse return;
     binding.jsc_root = null;
-    @import("../backend/jsc.zig").jsc.JSValueUnprotect(@ptrCast(ctx), root);
+    backend_native.jsc.jsc.JSValueUnprotect(@ptrCast(ctx), root);
 }
 
 fn destroyBinding(binding: *Binding, run_finalize: bool) void {
@@ -280,33 +281,33 @@ fn addBinding(binding: *Binding) ?usize {
 
 fn spikeThrow(ctx: backend.ActiveEngine.Context, message: [*:0]const u8) backend.ActiveEngine.Value {
     if (comptime backend.active_backend == .escargot) {
-        @import("../backend/escargot/c_api.zig").escargot_throw(ctx, message);
+        backend_native.escargot.escargot_throw(ctx, message);
         return null;
     }
-    if (comptime backend.active_backend == .hermes) @import("../backend/hermes/c_api.zig").hermes_throw(ctx, message);
-    if (comptime backend.active_backend == .jsvm) @import("../backend/jsvm/c_api.zig").jsvm_throw(ctx, message);
-    if (comptime backend.active_backend == .v8) @import("../backend/v8/c_api.zig").v8_throw(ctx, message);
+    if (comptime backend.active_backend == .hermes) backend_native.hermes.hermes_throw(ctx, message);
+    if (comptime backend.active_backend == .jsvm) backend_native.jsvm.jsvm_throw(ctx, message);
+    if (comptime backend.active_backend == .v8) backend_native.v8.v8_throw(ctx, message);
     return null;
 }
 
 fn spikeThrowValue(ctx: backend.ActiveEngine.Context, exception: backend.ActiveEngine.Value) backend.ActiveEngine.Value {
     if (comptime backend.active_traits.uses_spike_throw) {
         if (comptime backend.active_backend == .escargot) {
-            @import("../backend/escargot/c_api.zig").escargot_throw_value(ctx, exception);
+            backend_native.escargot.escargot_throw_value(ctx, exception);
         } else if (comptime backend.active_backend == .v8) {
-            const api = @import("../backend/v8/c_api.zig");
+            const api = backend_native.v8;
             if (!api.v8_take_throw_value(ctx, exception)) {
                 backend.ActiveEngine.freeValue(ctx, exception);
                 api.v8_throw_static(ctx, "native callback exception transfer failed");
             }
         } else if (comptime backend.active_backend == .hermes) {
-            const api = @import("../backend/hermes/c_api.zig");
+            const api = backend_native.hermes;
             if (!api.hermes_take_throw_value(ctx, exception)) {
                 backend.ActiveEngine.freeValue(ctx, exception);
                 api.hermes_throw_static(ctx, "native callback exception transfer failed");
             }
         } else {
-            const api = @import("../backend/jsvm/c_api.zig");
+            const api = backend_native.jsvm;
             if (!api.jsvm_take_throw_value(ctx, exception)) {
                 backend.ActiveEngine.freeValue(ctx, exception);
                 api.jsvm_throw_static(ctx, "native callback exception transfer failed");
@@ -348,13 +349,13 @@ fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.C
     const slot_ud: ?*anyopaque = @ptrFromInt(slot + 1);
     const function = if (f64_callback) |f64_cb| blk: {
         if (comptime backend.isV8Backend(backend.active_backend)) {
-            break :blk @import("../backend/v8/c_api.zig").v8_make_f64_function_ex(ctx, name_z.ptr, f64_cb, &spikeF64AbortCheck, slot_ud, user_data, null) orelse {
+            break :blk backend_native.v8.v8_make_f64_function_ex(ctx, name_z.ptr, f64_cb, &spikeF64AbortCheck, slot_ud, user_data, null) orelse {
                 kill(slot);
                 return .out_of_memory;
             };
         }
         if (comptime backend.isJsvmBackend(backend.active_backend)) {
-            break :blk @import("../backend/jsvm/c_api.zig").jsvm_make_f64_function_ex(ctx, name_z.ptr, f64_cb, &spikeF64AbortCheck, slot_ud, user_data, null) orelse {
+            break :blk backend_native.jsvm.jsvm_make_f64_function_ex(ctx, name_z.ptr, f64_cb, &spikeF64AbortCheck, slot_ud, user_data, null) orelse {
                 kill(slot);
                 return .out_of_memory;
             };
@@ -375,12 +376,12 @@ fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.C
         return .out_of_memory;
     } else if (local_callback != null and (comptime backend.active_traits.uses_bridge_local_bind)) blk: {
         if (comptime backend.isV8Backend(backend.active_backend)) {
-            break :blk @import("../backend/v8/c_api.zig").v8_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
+            break :blk backend_native.v8.v8_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
                 kill(slot);
                 return .out_of_memory;
             };
         }
-        break :blk @import("../backend/jsvm/c_api.zig").jsvm_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
+        break :blk backend_native.jsvm.jsvm_make_local_function_ex(ctx, name_z.ptr, &spikeBridgeLocalTrampoline, slot_ud, null) orelse {
             kill(slot);
             return .out_of_memory;
         };
@@ -611,10 +612,10 @@ fn spikeBridgeLocalTrampoline(
 }
 
 fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Context, name: []const u8, callback: ?Callback, local_callback: ?LocalCallback, f64_callback: ?LocalF64Callback, user_data: ?*anyopaque, finalize: ?Finalize) InstallResult {
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
     const name_z = alloc.dupeSentinel(u8, name, 0) catch return .out_of_memory;
-    const js_name = @import("../backend/jsc/common.zig").jsStringFromSlice(name) orelse {
+    const js_name = backend_native.jsc_common.jsStringFromSlice(name) orelse {
         alloc.free(name_z);
         return .out_of_memory;
     };
@@ -683,9 +684,9 @@ fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Conte
         killFunction(binding.function_key);
         return .out_of_memory;
     }
-    if (!@import("../backend/jsc/weak.zig").jsbay_qjsStrictEqual(ctx_ref, published, function)) {
+    if (!backend_native.jsc_weak.jsbay_qjsStrictEqual(ctx_ref, published, function)) {
         // JSObjectSetProperty is intentionally non-strict.  A readonly global can therefore ignore the assignment without throwing.  Use JSC's direct Error constructor, rather than a mutable global constructor.
-        _ = @import("../backend/jsc/common.zig").throwError(ctx_ref, &exception, "native binding was not published");
+        _ = backend_native.jsc_common.throwError(ctx_ref, &exception, "native binding was not published");
         killFunction(binding.function_key);
         if (exception == null) return .out_of_memory;
         m.jsc.JSValueProtect(ctx_ref, exception);
@@ -954,8 +955,8 @@ fn trampoline(ctx: ?*qjs.JSContext, this_value: qjs.JSValue, argc: c_int, argv: 
 }
 
 fn dispatchJscF64(ctx: jsc.JSContextRef, argc: usize, argv: [*c]const jsc.JSValueRef, exception: [*c]jsc.JSValueRef, live: *const Binding) jsc.JSValueRef {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     if (bindingAbortCheck(live)) |msg| return common.throwError(ctx, exception, std.mem.span(msg));
     const f64_cb = live.f64_callback orelse return common.throwError(ctx, exception, "native binding is gone");
     var stack_args: [INLINE_HANDLES_CAP]f64 = undefined;
@@ -1005,8 +1006,8 @@ fn dispatchJscF64(ctx: jsc.JSContextRef, argc: usize, argv: [*c]const jsc.JSValu
 }
 
 fn jscTrampoline(ctx: jsc.JSContextRef, function: jsc.JSObjectRef, this_value: jsc.JSObjectRef, argc: usize, argv: [*c]const jsc.JSValueRef, exception: [*c]jsc.JSValueRef) callconv(.c) jsc.JSValueRef {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
     const key = @intFromPtr(function orelse return common.throwError(ctx, exception, "native binding is gone"));
     const live = lookupJscBinding(key) orelse return common.throwError(ctx, exception, "native binding is gone");
     const ctx_ptr: backend.ActiveEngine.Context = @ptrCast(@constCast(ctx));

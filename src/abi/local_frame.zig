@@ -1,5 +1,6 @@
 //! LocalFrame lifecycle, chunked slot storage, and active scope lookup.
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const builtin = @import("builtin");
 const ls = @import("local_scope.zig");
 const backend = ls.backend;
@@ -177,7 +178,7 @@ pub const LocalFrame = struct {
                 chunk.flags[off] = 0;
                 if (comptime backend.active_traits.uses_jsc_c_api) {
                     if ((flags & FLAG_JSC_STRING_REF) != 0) {
-                        @import("../backend/jsc.zig").jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
+                        backend_native.jsc.jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
                     } else if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
                 } else {
                     if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
@@ -189,7 +190,7 @@ pub const LocalFrame = struct {
                 self.inline_flags[idx] = 0;
                 if (comptime backend.active_traits.uses_jsc_c_api) {
                     if ((flags & FLAG_JSC_STRING_REF) != 0) {
-                        @import("../backend/jsc.zig").jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
+                        backend_native.jsc.jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
                     } else if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
                     const slot_ptr: *volatile ActiveEngine.Value = &self.inline_vals[idx];
                     slot_ptr.* = null;
@@ -260,18 +261,18 @@ pub const LocalFrame = struct {
         }
     }
 
-    pub inline fn getJscCallFn(self: *LocalFrame) ?@import("../backend/jsc.zig").jsc.JSObjectRef {
+    pub inline fn getJscCallFn(self: *LocalFrame) ?backend_native.jsc.jsc.JSObjectRef {
         if (comptime !backend.active_traits.uses_jsc_c_api) return null;
-        if (self.jsc_call_fn_ptr) |p| return @as(@import("../backend/jsc.zig").jsc.JSObjectRef, @ptrCast(p));
-        const call_fn = @import("../backend/jsc/value.zig").functionCall(self.ctx) orelse return null;
+        if (self.jsc_call_fn_ptr) |p| return @as(backend_native.jsc.jsc.JSObjectRef, @ptrCast(p));
+        const call_fn = backend_native.jsc_value.functionCall(self.ctx) orelse return null;
         self.jsc_call_fn_ptr = @ptrCast(@constCast(call_fn));
         return call_fn;
     }
 
-    pub inline fn getJscSetStrict(self: *LocalFrame) ?@import("../backend/jsc.zig").jsc.JSObjectRef {
+    pub inline fn getJscSetStrict(self: *LocalFrame) ?backend_native.jsc.jsc.JSObjectRef {
         if (comptime !backend.active_traits.uses_jsc_c_api) return null;
-        if (self.jsc_set_strict_ptr) |p| return @as(@import("../backend/jsc.zig").jsc.JSObjectRef, @ptrCast(p));
-        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(self.ctx)) orelse return null;
+        if (self.jsc_set_strict_ptr) |p| return @as(backend_native.jsc.jsc.JSObjectRef, @ptrCast(p));
+        const intrinsics = backend_native.jsc_object_intrinsics.get(@ptrCast(self.ctx)) orelse return null;
         self.jsc_set_strict_ptr = @ptrCast(@constCast(intrinsics.set_strict));
         return intrinsics.set_strict;
     }

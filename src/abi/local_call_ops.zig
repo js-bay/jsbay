@@ -1,5 +1,6 @@
 //! Local call, construct, indexed access, JSON, and ArrayBuffer operations.
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const builtin = @import("builtin");
 const ls = @import("local_scope.zig");
 const backend = ls.backend;
@@ -132,11 +133,11 @@ pub fn localCallFixed(
 pub inline fn resolveFixedArgToJsc(
     frame: *LocalFrame,
     raw_arg: u64,
-    out_val: *@import("../backend/jsc.zig").jsc.JSValueRef,
+    out_val: *backend_native.jsc.jsc.JSValueRef,
     s_ops: []ResolvedOperand,
     pin_count: *usize,
 ) ScopeError!void {
-    const jsc_val = @import("../backend/jsc/value.zig");
+    const jsc_val = backend_native.jsc_value;
     if (comptime @sizeOf(usize) == 8) {
         if (jsc_val.hasVerifiedNanBox() and decodeLocalSlot(raw_arg) == null) {
             const hv = HyperValue{ .raw = raw_arg };
@@ -224,11 +225,11 @@ pub inline fn resolveFixedArgToBackend(
 pub inline fn defaultUndefinedBackendValue(ctx: ActiveEngine.Context) ActiveEngine.Value {
     if (comptime backend.active_traits.uses_quickjs_c_api) return backend.ActiveEngineModule.c_api.JS_UNDEFINED;
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const jsc_val = backend_native.jsc_value;
         if (comptime @sizeOf(usize) == 8) {
             if (jsc_val.hasVerifiedNanBox()) return jsc_val.NANBOX_UNDEFINED;
         }
-        return @import("../backend/jsc.zig").jsc.JSValueMakeUndefined(@ptrCast(ctx));
+        return backend_native.jsc.jsc.JSValueMakeUndefined(@ptrCast(ctx));
     }
     return ActiveEngine.undefinedValue();
 }
@@ -472,7 +473,7 @@ noinline fn localCallFixedSlow(
     defer if (!this_is_undef) freeOperand(frame.ctx, this_op);
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const jsc_mod = @import("../backend/jsc.zig");
+        const jsc_mod = backend_native.jsc;
         if (this_is_undef or (!this_op.is_obj and (this_op.val == null or !jsc_mod.jsc.JSValueIsObject(@ptrCast(frame.ctx), this_op.val)))) {
             if (comptime argc == 0) {
                 const s_args = [_]jsc_mod.jsc.JSValueRef{this_op.val};
@@ -568,7 +569,7 @@ pub inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: 
     defer if (!this_is_undef) freeOperand(frame.ctx, this_op);
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const jsc_mod = @import("../backend/jsc.zig");
+        const jsc_mod = backend_native.jsc;
         if ((!sloppy_this and this_is_undef) or (!this_is_undef and !this_op.is_obj and (this_op.val == null or !jsc_mod.jsc.JSValueIsObject(@ptrCast(frame.ctx), this_op.val)))) {
             var s_ops: [8]ResolvedOperand = undefined;
             var s_args: [9]jsc_mod.jsc.JSValueRef = undefined;
@@ -614,13 +615,13 @@ pub inline fn executeJscCallWithFunctionCallFlags(
     frame: *LocalFrame,
     op_flags: u32,
     fn_op: ResolvedOperand,
-    s_args: []const @import("../backend/jsc.zig").jsc.JSValueRef,
+    s_args: []const backend_native.jsc.jsc.JSValueRef,
     out_value: *u64,
     out_exception: *u64,
 ) ScopeError!void {
     var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
     if (!fn_op.is_obj and !m.jsc.JSValueIsObject(ctx_ref, fn_op.val)) {
         return finishTypeError(frame, &op_exec, "value is not callable", out_exception);
@@ -700,7 +701,7 @@ pub inline fn executeLocalCallFlags(
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         if (!fn_op.is_obj and !m.jsc.JSValueIsObject(ctx_ref, fn_op.val)) {
             return finishTypeError(frame, &op_exec, "value is not callable", out_exception);
@@ -847,11 +848,11 @@ pub fn executeBridgeCallSlice(
     var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
     const res = if (comptime backend.isV8Backend(backend.active_backend))
-        @import("../backend/v8/c_api.zig").v8_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
+        backend_native.v8.v8_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
     else if (comptime backend.isHermesBackend(backend.active_backend))
-        @import("../backend/hermes/local_ops.zig").callLocal(frame.allocator, frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
+        backend_native.hermes_local_ops.callLocal(frame.allocator, frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len)
     else
-        @import("../backend/jsvm/c_api.zig").jsvm_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len);
+        backend_native.jsvm.jsvm_call_local(frame.ctx, fn_op.val, this_bv, if (arg_bvs.len == 0) null else arg_bvs.ptr, arg_bvs.len);
     return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
 }
 
@@ -875,11 +876,11 @@ pub inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_l
         var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_get_index_local(frame.ctx, obj_bv, index)
+            backend_native.v8.v8_get_index_local(frame.ctx, obj_bv, index)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").getIndexLocal(frame.ctx, obj_bv, index)
+            backend_native.hermes_local_ops.getIndexLocal(frame.ctx, obj_bv, index)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_get_index_local(frame.ctx, obj_bv, index);
+            backend_native.jsvm.jsvm_get_index_local(frame.ctx, obj_bv, index);
         return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
     }
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
@@ -910,7 +911,7 @@ pub inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_l
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
         const target: m.jsc.JSObjectRef = if (obj_op.is_obj)
@@ -929,7 +930,7 @@ pub inline fn localGetIndexWithFrame(frame: *LocalFrame, op_flags: u32, object_l
         return;
     }
     if (comptime backend.active_backend == .escargot) {
-        const c = @import("../backend/escargot/c_api.zig");
+        const c = backend_native.escargot;
         return finishBackendResult(frame, &op_exec, escargotOpResult(c.escargot_get_index_result(frame.ctx, obj_op.val, index)), out_value, out_exception);
     }
     return error.Unsupported;
@@ -958,11 +959,11 @@ pub inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, inde
         var op_exec = try OpExecution.begin(frame, out_exception);
         defer op_exec.abortEarly();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_set_index_local(frame.ctx, obj_bv, index, val_bv)
+            backend_native.v8.v8_set_index_local(frame.ctx, obj_bv, index, val_bv)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").setIndexLocal(frame.ctx, obj_bv, index, val_bv)
+            backend_native.hermes_local_ops.setIndexLocal(frame.ctx, obj_bv, index, val_bv)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_set_index_local(frame.ctx, obj_bv, index, val_bv);
+            backend_native.jsvm.jsvm_set_index_local(frame.ctx, obj_bv, index, val_bv);
         return finishBridgeLocalResult(frame, &op_exec, res, null, out_exception);
     }
     const obj_op = switch (resolveLocalOperandPinned(frame, object_local)) {
@@ -1000,7 +1001,7 @@ pub inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, inde
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const set_strict = frame.getJscSetStrict() orelse return error.OutOfMemory;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
@@ -1016,7 +1017,7 @@ pub inline fn localSetIndexWithFrame(frame: *LocalFrame, object_local: u64, inde
         return;
     }
     if (comptime backend.active_backend == .escargot) {
-        const c = @import("../backend/escargot/c_api.zig");
+        const c = backend_native.escargot;
         var dummy: u64 = 0;
         return finishBackendResult(frame, &op_exec, escargotOpResult(c.escargot_set_index_result(frame.ctx, obj_op.val, index, val_op.val)), &dummy, out_exception);
     }
@@ -1048,11 +1049,11 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
         if (argc > 0) try bresolved.resolveSlice(args.?[0..argc]);
         const b_args = bresolved.slice();
         const res = if (comptime backend.isV8Backend(backend.active_backend))
-            @import("../backend/v8/c_api.zig").v8_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
+            backend_native.v8.v8_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
         else if (comptime backend.isHermesBackend(backend.active_backend))
-            @import("../backend/hermes/local_ops.zig").constructLocal(frame.allocator, frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
+            backend_native.hermes_local_ops.constructLocal(frame.allocator, frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len)
         else
-            @import("../backend/jsvm/c_api.zig").jsvm_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len);
+            backend_native.jsvm.jsvm_construct_local(frame.ctx, fn_op.val, if (b_args.len == 0) null else b_args.ptr, b_args.len);
         return finishBridgeLocalResult(frame, &op_exec, res, out_value, out_exception);
     }
 
@@ -1081,7 +1082,7 @@ pub fn localConstruct(scope: u64, fn_local: u64, args: ?[*]const u64, argc: usiz
     }
 
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         if ((!fn_op.is_obj and !m.jsc.JSValueIsObject(ctx_ref, fn_op.val)) or !m.jsc.JSObjectIsConstructor(ctx_ref, @ptrCast(@constCast(fn_op.val)))) {
             return finishTypeError(frame, &op_exec, "value is not a constructor", out_exception);
@@ -1111,7 +1112,7 @@ pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exceptio
     out_value.* = 0;
     out_exception.* = 0;
     const is_ascii_no_nul = if (comptime backend.active_traits.uses_jsc_c_api)
-        @import("../backend/jsc/common.zig").isAsciiNoNul(input)
+        backend_native.jsc_common.isAsciiNoNul(input)
     else
         simd_utf.isAscii(input);
     if (!is_ascii_no_nul and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
@@ -1246,7 +1247,7 @@ pub fn localNewArrayBuffer(scope: u64, data: ?[*]const u8, len: usize, out_value
     const frame = findActiveScope(scope) orelse return error.StaleValue;
     try checkScopeOperational(frame);
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const val = @import("../backend/jsc/value.zig").newArrayBufferUnprotectedVal(frame.ctx, bytes) orelse return error.OutOfMemory;
+        const val = backend_native.jsc_value.newArrayBufferUnprotectedVal(frame.ctx, bytes) orelse return error.OutOfMemory;
         out_value.* = frame.pushBackendWithFlags(val, FLAG_IS_OBJ | ls.FLAG_IS_ARRAY_BUFFER) orelse return error.OutOfMemory;
         return;
     }
@@ -1390,7 +1391,7 @@ pub fn localWithBufferBytes(scope: u64, local_val: u64, callback: LocalBufferBor
         if (ls.decodeLocalSlot(local_val)) |decoded| {
             const hint: usize = decoded.hint;
             if (hint < ls.INLINE_SLOTS_CAP and hint < frame.cursor and frame.inline_tokens[hint] == decoded.token) {
-                const m = @import("../backend/jsc.zig");
+                const m = backend_native.jsc;
                 const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
                 const val = frame.inline_vals[hint];
                 var flags = frame.inline_flags[hint];
