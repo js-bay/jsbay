@@ -394,3 +394,34 @@ test "game runtime contract: jsbay_engine_snapshot_globals and jsbay_engine_rese
     if (v2 != 0) _ = c_api.jsbay_value_release(v2);
     try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_engine_reset_globals(id));
 }
+
+test "c_api: reset_context retires CommonJS state so it can be cleanly reinstalled" {
+    const cjs = @import("../script/cjs.zig");
+    const types = @import("../types.zig");
+    const loader = types.ModuleLoader{
+        .vtable = &.{
+            .resolve = null,
+            .load = struct {
+                fn load(_: ?*anyopaque, _: [*:0]const u8, _: *types.ModuleLoadResult) callconv(.c) bool {
+                    return false;
+                }
+            }.load,
+            .free_resolved = null,
+        },
+        .user_data = null,
+    };
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    const internal_id = helpers.internalId(id);
+
+    if (!cjs.install(internal_id, &loader)) return error.SkipZigTest;
+    try helpers.expectEvalEquals(internal_id, "typeof require", "function");
+    const rc = c_api.jsbay_engine_reset_context(id);
+    if (rc == c_api.API_UNSUPPORTED) return error.SkipZigTest;
+    try std.testing.expectEqual(API_OK, rc);
+
+    // CommonJS state was retired before replacing the context, so require is absent until reinstalled.
+    try helpers.expectEvalEquals(internal_id, "typeof require", "undefined");
+    try std.testing.expect(cjs.install(internal_id, &loader));
+    try helpers.expectEvalEquals(internal_id, "typeof require", "function");
+}

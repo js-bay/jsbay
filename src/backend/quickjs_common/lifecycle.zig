@@ -231,6 +231,9 @@ pub fn create(
                 const MaterializeStatus = enum { detached, kept_lazy, exception };
 
                 fn materializeOnto(ctx: ?*qjs.JSContext, target: qjs.JSValue) MaterializeStatus {
+                    const ext = qjs.JS_IsExtensible(ctx, target);
+                    if (ext < 0) return .exception;
+                    if (ext == 0) return .kept_lazy;
                     for (console_cb.console_bindings) |binding| {
                         const atom = qjs.JS_NewAtom(ctx, binding.js_name);
                         if (atom == 0) return .exception;
@@ -300,12 +303,31 @@ pub fn create(
                     return qjs.JS_GetProperty(ctx, obj_proto, atom);
                 }
 
+                fn lazyHas(
+                    ctx: ?*qjs.JSContext,
+                    _: qjs.JSValue,
+                    atom: qjs.JSAtom,
+                ) callconv(.c) c_int {
+                    const name_c = qjs.JS_AtomToCString(ctx, atom);
+                    if (name_c != null) {
+                        defer qjs.JS_FreeCString(ctx, name_c);
+                        const name = std.mem.span(name_c);
+                        for (console_cb.console_bindings) |binding| {
+                            if (std.mem.eql(u8, name, std.mem.span(binding.js_name))) return 1;
+                        }
+                    }
+                    const obj_proto = qjs.JS_GetClassProto(ctx, 1);
+                    if (c.jsIsException(obj_proto)) return -1;
+                    defer c.jsbay_qjs_JS_FreeValue(ctx, obj_proto);
+                    return qjs.JS_HasProperty(ctx, obj_proto, atom);
+                }
+
                 var exotic = qjs.JSClassExoticMethods{
                     .get_own_property = null,
                     .get_own_property_names = null,
                     .delete_property = null,
                     .define_own_property = null,
-                    .has_property = null,
+                    .has_property = lazyHas,
                     .get_property = lazyGet,
                     .set_property = null,
                 };

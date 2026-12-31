@@ -107,6 +107,7 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
         error.OutOfMemory => API_OUT_OF_MEMORY,
         error.Failed => API_INVALID_ARGUMENT,
     };
+    @import("script/cjs.zig").uninstall(id);
     @import("runtime/ref_admission.zig").forceResetBookkeeping(&inst.ref_bookkeeping);
     @import("backend/console_timers.zig").deinitInstance(id);
 
