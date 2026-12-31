@@ -21,6 +21,13 @@ const API_INSTANCE_NOT_FOUND = c_api.API_INSTANCE_NOT_FOUND;
 const API_OUT_OF_MEMORY = c_api.API_OUT_OF_MEMORY;
 const API_UNSUPPORTED = c_api.API_UNSUPPORTED;
 
+var fail_next_reset_context_alloc_for_testing: bool = false;
+
+pub fn failNextResetContextAllocForTesting() void {
+    if (!builtin.is_test) return;
+    fail_next_reset_context_alloc_for_testing = true;
+}
+
 var destroy_admission_hook_for_testing: ?*const fn (i32, ?*anyopaque) void = null;
 var destroy_admission_hook_context_for_testing: ?*anyopaque = null;
 
@@ -136,6 +143,11 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
         reset_guard_top = reset_frame.previous;
     }
 
+    const turn_directory = @import("runtime/turn_directory.zig");
+    // Invalidate and drain fast-turn metadata before freeing or mutating context-bound state
+    // so no subsequent fast-turn admission can ever observe the retired old_ctx.
+    turn_directory.invalidateFastContext(id, inst.generation);
+
     // Release all context-bound per-instance resources via the shared teardown helper
     // while old_ctx is still valid, before replacing the context.
     engine.releaseContextBoundResources(id, inst, true) catch |err| return switch (err) {
@@ -143,16 +155,23 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
         error.Failed => API_INVALID_ARGUMENT,
     };
 
+    inst.engine_handles.ctx = null;
     ActiveEngine.freeContext(old_ctx);
-    const new_ctx = ActiveEngine.newContext(runtime) orelse {
-        inst.engine_handles.ctx = null;
+    const new_ctx = blk: {
+        if (builtin.is_test and fail_next_reset_context_alloc_for_testing) {
+            fail_next_reset_context_alloc_for_testing = false;
+            break :blk null;
+        }
+        break :blk ActiveEngine.newContext(runtime);
+    } orelse {
+        turn_directory.setClosing(id, inst.generation);
         return API_OUT_OF_MEMORY;
     };
     ActiveEngine.setContextOpaque(new_ctx, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(id))))));
     ActiveEngine.registerConsole(new_ctx);
     ActiveEngine.registerTimers(new_ctx);
     inst.engine_handles.ctx = new_ctx;
-    @import("runtime/turn_directory.zig").updateContext(id, inst.generation, new_ctx);
+    turn_directory.updateContext(id, inst.generation, new_ctx);
     return API_OK;
 }
 

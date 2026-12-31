@@ -349,6 +349,8 @@ fn canRestoreFast(slot: *const Slot, generation: u64) bool {
     const inst = slot.inst orelse return false;
     const state = slot.state orelse return false;
     return (inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) == 0 and
+        !inst.isResetInProgressAtomic() and
+        inst.monoCtx() != null and
         inst.generation == generation and
         !state.exclusive_eval.load(.seq_cst);
 }
@@ -370,6 +372,8 @@ pub fn noteFastReady(
     pub_mu.lock();
     defer pub_mu.unlock();
     if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or
+        inst.isResetInProgressAtomic() or
+        inst.monoCtx() == null or
         inst.generation != state.generation or
         state.exclusive_eval.load(.seq_cst))
     {
@@ -435,6 +439,7 @@ pub inline fn acquireFastTurnByRoute(route_id: u16, expected_id: i32, expected_t
     const gen = slot.generation;
     if (slot.owner_tid != expected_tid or
         (inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or
+        inst.isResetInProgressAtomic() or
         inst.generation != gen or
         inst.loop.hasFailedFast() or
         state.deferred_eval_destroy.load(.acquire))
@@ -502,13 +507,46 @@ pub fn waitAndClearOnDestroy(id: i32, generation: u64) void {
     clearRouteLocked(id, route_id);
 }
 
+/// Atomically disable fast-turn admission and drain active fast leases before freeing or replacing the backend context.
+/// Leaves BIT_FAST_READY cleared until updateContext publishes a valid replacement context.
+pub fn invalidateFastContext(id: i32, generation: u64) void {
+    pub_mu.lock();
+    defer pub_mu.unlock();
+    const route_id = lookupRouteLocked(id) orelse return;
+    const slot = &slots[route_id];
+    if (slot.instance_id != id or slot.generation != generation) return;
+    slot.flags.restore_fast_on_leave = false;
+    var g = slot.gate.load(.acquire);
+    while ((g & BIT_FAST_READY) != 0) {
+        if (slot.gate.cmpxchgWeak(g, g & ~BIT_FAST_READY, .acq_rel, .monotonic)) |cur| {
+            g = cur;
+            continue;
+        }
+        break;
+    }
+    waitRefsZeroLocked(slot, generation);
+    if (slot.instance_id != id or slot.generation != generation) return;
+    slot.ctx = undefined;
+}
+
+/// Publish a newly allocated replacement context and re-enable fast-turn admission if the slot is otherwise eligible.
 pub fn updateContext(id: i32, generation: u64, new_ctx: ActiveEngine.Context) void {
     pub_mu.lock();
     defer pub_mu.unlock();
     const route_id = lookupRouteLocked(id) orelse return;
     const slot = &slots[route_id];
-    if (slot.instance_id == id and slot.generation == generation) {
-        slot.ctx = new_ctx;
+    if (slot.instance_id != id or slot.generation != generation) return;
+    slot.ctx = new_ctx;
+    const cur = slot.gate.load(.acquire);
+    if ((cur & (BIT_CLOSING | BIT_EXCLUSIVE | REFS_MASK)) == 0 and
+        slot.inst != null and
+        slot.state != null and
+        (slot.inst.?.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_TEARDOWN) == 0 and
+        slot.inst.?.generation == generation and
+        !slot.state.?.exclusive_eval.load(.seq_cst))
+    {
+        const next_epoch = (cur +% EPOCH_UNIT) & EPOCH_MASK;
+        slot.gate.store(next_epoch | BIT_FAST_READY, .release);
     }
 }
 

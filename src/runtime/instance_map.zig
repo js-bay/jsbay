@@ -71,10 +71,16 @@ pub const EngineInstance = struct {
     }
 
     pub fn monoCtx(self: *const EngineInstance) ?ActiveEngine.Context {
+        if (@typeInfo(ActiveEngine.Context) == .optional) {
+            if (self.engine_handles.ctx == null) return null;
+        }
         return self.engine_handles.ctx;
     }
 
     pub fn monoRuntime(self: *const EngineInstance) ?ActiveEngine.Runtime {
+        if (@typeInfo(ActiveEngine.Runtime) == .optional) {
+            if (self.engine_handles.runtime == null) return null;
+        }
         return self.engine_handles.runtime;
     }
 

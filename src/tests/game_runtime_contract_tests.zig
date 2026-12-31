@@ -634,6 +634,50 @@ test "c_api: reset_context rejects reentrant reset and destroy from binding fina
     try helpers.expectEvalEquals(helpers.internalId(id), "10 + 5", "15");
 }
 
+test "c_api: reset_context OOM invalidates fast-turn directory so subsequent scopes fail safely" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    const Probe = struct {
+        ran: usize = 0,
+        fn scopeCb(_: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.ran += 1;
+            return API_OK;
+        }
+        fn accessCb(ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.ran += 1;
+        }
+    };
+
+    // Warm up the fast-turn directory so BIT_FAST_READY is published with old_ctx.
+    var warmup = Probe{};
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Probe.scopeCb, &warmup));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_local_scope(id, Probe.scopeCb, &warmup));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_access(id, Probe.accessCb, &warmup));
+    try std.testing.expectEqual(@as(usize, 3), warmup.ran);
+
+    // Force newContext() inside jsbay_engine_reset_context to fail with OOM.
+    @import("../c_api_lifecycle.zig").failNextResetContextAllocForTesting();
+    const reset_rc = c_api.jsbay_engine_reset_context(id);
+    try std.testing.expectEqual(c_api.API_OUT_OF_MEMORY, reset_rc);
+
+    // Every subsequent fast-path and slow-path entry must reject the context-less engine safely without UAF.
+    var post = Probe{};
+    try std.testing.expectEqual(c_api.API_INSTANCE_NOT_FOUND, c_api.jsbay_engine_with_local_scope(id, Probe.scopeCb, &post));
+    try std.testing.expectEqual(c_api.API_INSTANCE_NOT_FOUND, c_api.jsbay_engine_with_turn(id, Probe.scopeCb, &post));
+    try std.testing.expectEqual(c_api.API_INSTANCE_NOT_FOUND, c_api.jsbay_engine_with_access(id, Probe.accessCb, &post));
+    try std.testing.expectEqual(@as(usize, 0), post.ran);
+
+    var out: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(c_api.API_INSTANCE_NOT_FOUND, c_api.jsbay_engine_evaluate(id, textArg("1+1"), textArg("oom.js"), null, &out, &exc));
+    try std.testing.expectEqual(@as(u64, 0), out);
+    try std.testing.expectEqual(@as(u64, 0), exc);
+}
+
 test "c_api: local_call_fixed clears out_value on QuickJS fast-path OOM" {
     if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
     const id = try helpers.createHandle();
