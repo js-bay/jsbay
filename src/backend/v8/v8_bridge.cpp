@@ -398,6 +398,8 @@ struct JsbayV8Context {
     v8::Global<v8::Function> pristine_stringify;
     v8::Global<v8::Function> pristine_parse;
     v8::Global<v8::Function> pristine_object_keys;
+    // Pristine Reflect.set captured at context creation: strict [[Set]] that keeps a primitive receiver as the setter's this (ignore page-replaced Reflect).
+    v8::Global<v8::Function> pristine_reflect_set;
     v8::Global<v8::Object> pristine_v8_console;
     v8::Global<v8::Function> pristine_ta_includes;
     v8::Global<v8::Function> pristine_dv_byte_length;
@@ -2347,6 +2349,13 @@ extern "C" JsbayV8Context *v8_context_new(JsbayV8Runtime *rt) {
             c->pristine_object_keys.Reset(rt->isolate, keys_fn.As<v8::Function>());
         }
     }
+    v8::Local<v8::Value> reflect_val;
+    if (global->Get(ctx, newV8String(rt->isolate, "Reflect", 7)).ToLocal(&reflect_val) && reflect_val->IsObject()) {
+        v8::Local<v8::Value> set_fn;
+        if (reflect_val.As<v8::Object>()->Get(ctx, newV8String(rt->isolate, "set", 3)).ToLocal(&set_fn) && set_fn->IsFunction()) {
+            c->pristine_reflect_set.Reset(rt->isolate, set_fn.As<v8::Function>());
+        }
+    }
     v8::Local<v8::Value> fn_ctor_val;
     if (global->Get(ctx, newV8String(rt->isolate, "Function", 8)).ToLocal(&fn_ctor_val) && fn_ctor_val->IsObject()) {
         v8::Local<v8::Value> proto_val;
@@ -2494,6 +2503,7 @@ extern "C" void v8_context_free(JsbayV8Context *c) {
         c->pristine_stringify.Reset();
         c->pristine_parse.Reset();
         c->pristine_object_keys.Reset();
+        c->pristine_reflect_set.Reset();
         c->pristine_v8_console.Reset();
         c->pristine_ta_includes.Reset();
         c->pristine_dv_byte_length.Reset();
@@ -2958,6 +2968,43 @@ extern "C" V8Value v8_get_property(JsbayV8Context *c, V8Value obj, const char *k
     if (!target->Get(ctx, newV8String(isolate, key, std::strlen(key))).ToLocal(&prop)) return nullptr;
     return retainLocal(c, prop);
 }
+
+// Strict property write (OrdinarySet with Throw=true), matching the other backends:
+//  - null/undefined receivers throw TypeError via ToObject;
+//  - other primitive receivers are boxed only for the lookup, while an inherited setter still
+//    receives the original primitive as `this`; a write that no setter handles creates no
+//    property and is rejected;
+//  - a rejected write (frozen/non-writable/sealed/proxy trap returning false) throws TypeError
+//    instead of silently succeeding as V8's sloppy Object::Set does.
+// Returns true on success. On failure returns false and stores the exception in *out_exc
+// (empty when the failure carries no JS exception, e.g. termination).
+static bool v8StrictSet(JsbayV8Context *c, v8::Local<v8::Context> ctx, v8::Local<v8::Value> base,
+                        v8::Local<v8::Value> key, v8::Local<v8::Value> val, v8::TryCatch &tc,
+                        v8::Local<v8::Value> *out_exc) {
+    v8::Isolate *isolate = c->rt->isolate;
+    *out_exc = v8::Local<v8::Value>();
+    if (base.IsEmpty() || key.IsEmpty()) return false;
+    if (val.IsEmpty()) val = v8::Undefined(isolate);
+    v8::Local<v8::Object> target;
+    if (!base->ToObject(ctx).ToLocal(&target)) {
+        if (tc.HasCaught()) *out_exc = tc.Exception();
+        return false;
+    }
+    if (c->pristine_reflect_set.IsEmpty()) return false;
+    const bool primitive_receiver = !base->IsObject();
+    v8::Local<v8::Value> args[4] = {target, key, val, base};
+    v8::Local<v8::Value> result;
+    if (!c->pristine_reflect_set.Get(isolate)->Call(ctx, v8::Undefined(isolate), primitive_receiver ? 4 : 3, args).ToLocal(&result)) {
+        if (tc.HasCaught()) *out_exc = tc.Exception();
+        return false;
+    }
+    if (!result->BooleanValue(isolate)) {
+        *out_exc = v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34));
+        return false;
+    }
+    return true;
+}
+
 extern "C" bool v8_set_property(JsbayV8Context *c, V8Value obj, const char *key, V8Value val) {
     if (!c || !c->rt || !obj || obj == kNullSentinel || !key) return false;
     ScopeGuard guard(c);
@@ -3779,14 +3826,9 @@ extern "C" V8OpResult v8_set_key_result(JsbayV8Context *c, V8Value obj, void *ke
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!toLocal(c, obj)->ToObject(ctx).ToLocal(&target)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, kbox->key.Get(isolate), toLocal(c, val)).To(&ok)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, toLocal(c, obj), kbox->key.Get(isolate), toLocal(c, val), tc, &exc)) {
+        if (!exc.IsEmpty()) out.exception = retainLocal(c, exc);
         return out;
     }
     out.value = kUndefinedSentinel;
@@ -3887,13 +3929,9 @@ extern "C" V8LocalValueC v8_set_key_local(JsbayV8Context *c, V8LocalValueC obj, 
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, kbox->key.Get(isolate), bridgeValToV8Local(isolate, c, val)).To(&ok)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, bridgeValToV8Local(isolate, c, obj), kbox->key.Get(isolate), bridgeValToV8Local(isolate, c, val), tc, &exc)) {
+        return exc.IsEmpty() ? out : v8LocalToBridgeResult(c, exc, 1);
     }
     out.status = 0;
     out.kind = 1;
@@ -3949,16 +3987,9 @@ extern "C" V8LocalValueC v8_set_index_local(JsbayV8Context *c, V8LocalValueC obj
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, index, bridgeValToV8Local(isolate, c, val)).To(&ok)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
-    }
-    if (!ok) {
-        return v8LocalToBridgeResult(c, v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34)), 1);
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, bridgeValToV8Local(isolate, c, obj), v8::Integer::NewFromUnsigned(isolate, index), bridgeValToV8Local(isolate, c, val), tc, &exc)) {
+        return exc.IsEmpty() ? out : v8LocalToBridgeResult(c, exc, 1);
     }
     out.status = 0;
     out.kind = 1;
@@ -4035,18 +4066,9 @@ extern "C" V8OpResult v8_set_index_result(JsbayV8Context *c, V8Value obj, uint32
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!toLocal(c, obj)->ToObject(ctx).ToLocal(&target)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, index, toLocal(c, val)).To(&ok)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    if (!ok) {
-        out.exception = retainLocal(c, v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34)));
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, toLocal(c, obj), v8::Integer::NewFromUnsigned(isolate, index), toLocal(c, val), tc, &exc)) {
+        if (!exc.IsEmpty()) out.exception = retainLocal(c, exc);
         return out;
     }
     out.value = kUndefinedSentinel;
@@ -4371,18 +4393,9 @@ extern "C" V8OpResult v8_set_property_result(JsbayV8Context *c, V8Value obj, con
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!toLocal(c, obj)->ToObject(ctx).ToLocal(&target)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, newV8String(isolate, key, std::strlen(key)), toLocal(c, val)).To(&ok)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    if (!ok) {
-        out.exception = retainLocal(c, v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34)));
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, toLocal(c, obj), newV8String(isolate, key, std::strlen(key)), toLocal(c, val), tc, &exc)) {
+        if (!exc.IsEmpty()) out.exception = retainLocal(c, exc);
         return out;
     }
     out.value = kUndefinedSentinel;
