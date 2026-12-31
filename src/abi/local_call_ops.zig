@@ -438,6 +438,7 @@ pub inline fn localCallFixedWithFrame(
     out_value: *u64,
     out_exception: *u64,
 ) ScopeError!void {
+    out_value.* = 0;
     out_exception.* = 0;
     if (try tryQjsFastCall(argc, frame, op_flags, fn_local, this_local, &args_fixed, out_value, out_exception)) return;
     return localCallFixedSlow(argc, frame, op_flags, fn_local, this_local, args_fixed, out_value, out_exception);

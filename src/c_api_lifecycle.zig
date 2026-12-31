@@ -99,7 +99,9 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     const old_ctx = inst.engine_handles.ctx;
     if (runtime == null or old_ctx == null) return API_INSTANCE_NOT_FOUND;
 
-    // Clear context-bound state before replacing the context.
+    // Discard any pending microtasks on the warm runtime while the old context is still valid,
+    // then clear context-bound state before replacing the context.
+    backend.ActiveEngineModule.c_api.jsbay_qjs_clear_pending_jobs(runtime);
     @import("runtime/timers.zig").cancelAll(inst);
     api_bind.dropInstance(id);
     @import("abi/property_keys.zig").dropInstance(id);
@@ -178,12 +180,13 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
 
     const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
+    const c = backend.ActiveEngineModule.c_api;
+    if (inst.engine_handles.runtime) |rt| c.jsbay_qjs_clear_pending_jobs(rt);
     if (inst.timers.entries.count() != 0) @import("runtime/timers.zig").cancelAll(inst);
     api_value.resetShardForInstance(inst) catch |err| return switch (err) {
         error.OutOfMemory => API_OUT_OF_MEMORY,
         error.Failed => API_INVALID_ARGUMENT,
     };
-    const c = backend.ActiveEngineModule.c_api;
     const rc = c.jsbay_qjs_reset_globals(ctx, inst.global_snapshot_atoms, inst.global_snapshot_len);
     if (rc == -1) return API_OUT_OF_MEMORY;
     if (rc != 0) return API_INVALID_ARGUMENT;
