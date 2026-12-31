@@ -124,18 +124,7 @@ pub export fn jsbay_engine_with_turn(engine_raw: u64, callback: ?local_scope.Loc
     return runScopeOrTurn(engine_raw, true, callback, user_data);
 }
 
-pub fn mapScopeError(err: local_scope.ScopeError) c_int {
-    return switch (err) {
-        error.Exception => API_EXCEPTION,
-        error.InvalidArgument => API_INVALID_ARGUMENT,
-        error.WrongThread => API_WRONG_THREAD,
-        error.InstanceNotFound => API_INSTANCE_NOT_FOUND,
-        error.StaleValue => API_STALE_VALUE,
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.Unsupported => API_UNSUPPORTED,
-        error.LoopFailed => API_LOOP_FAILED,
-    };
-}
+pub const mapScopeError = c_api.abi_status.scopeErrorToStatus;
 
 pub export fn jsbay_scope_mark(scope: u64, out_mark: *u64) c_int {
     local_scope.scopeMark(scope, out_mark) catch |err| return mapScopeError(err);

@@ -10,33 +10,10 @@ pub const LocalToken = u34;
 pub const TOKEN_BLOCK_SIZE: u64 = 64;
 pub const MAX_LOCAL_TOKEN: LocalToken = std.math.maxInt(LocalToken);
 
-pub const ScopeError = error{
-    Exception,
-    InvalidArgument,
-    WrongThread,
-    InstanceNotFound,
-    StaleValue,
-    OutOfMemory,
-    Unsupported,
-    LoopFailed,
-};
-
-pub const FrameError = ScopeError;
-
-pub fn statusToScopeError(status: c_int) ScopeError!void {
-    return switch (status) {
-        0 => {},
-        1 => error.Exception,
-        2 => error.InvalidArgument,
-        3 => error.WrongThread,
-        4 => error.InstanceNotFound,
-        5 => error.StaleValue,
-        6 => error.OutOfMemory,
-        7 => error.Unsupported,
-        8 => error.LoopFailed,
-        else => error.InvalidArgument,
-    };
-}
+const abi_status = @import("status.zig");
+pub const ScopeError = abi_status.ScopeError;
+pub const FrameError = abi_status.FrameError;
+pub const statusToScopeError = abi_status.statusToScopeError;
 
 pub const LocalScopeCallback = *const fn (u64, ?*anyopaque) callconv(.c) c_int;
 pub const LocalCallback = *const fn (u64, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int;

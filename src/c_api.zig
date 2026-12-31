@@ -860,15 +860,16 @@ fn testAdvance(instance_id: c_int, now_ms: i64) i64 {
     return engine.testing.advance(id, now_ms);
 }
 
-pub const API_OK: c_int = 0;
-pub const API_EXCEPTION: c_int = 1;
-pub const API_INVALID_ARGUMENT: c_int = 2;
-pub const API_WRONG_THREAD: c_int = 3;
-pub const API_INSTANCE_NOT_FOUND: c_int = 4;
-pub const API_STALE_VALUE: c_int = 5;
-pub const API_OUT_OF_MEMORY: c_int = 6;
-pub const API_UNSUPPORTED: c_int = 7;
-pub const API_LOOP_FAILED: c_int = 8;
+pub const abi_status = @import("abi/status.zig");
+pub const API_OK: c_int = abi_status.API_OK;
+pub const API_EXCEPTION: c_int = abi_status.API_EXCEPTION;
+pub const API_INVALID_ARGUMENT: c_int = abi_status.API_INVALID_ARGUMENT;
+pub const API_WRONG_THREAD: c_int = abi_status.API_WRONG_THREAD;
+pub const API_INSTANCE_NOT_FOUND: c_int = abi_status.API_INSTANCE_NOT_FOUND;
+pub const API_STALE_VALUE: c_int = abi_status.API_STALE_VALUE;
+pub const API_OUT_OF_MEMORY: c_int = abi_status.API_OUT_OF_MEMORY;
+pub const API_UNSUPPORTED: c_int = abi_status.API_UNSUPPORTED;
+pub const API_LOOP_FAILED: c_int = abi_status.API_LOOP_FAILED;
 
 pub const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
     .API_OK = API_OK,
