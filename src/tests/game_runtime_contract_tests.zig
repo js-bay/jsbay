@@ -427,6 +427,7 @@ test "c_api: reset_context retires CommonJS state so it can be cleanly reinstall
 }
 
 test "c_api: reset_globals refreshes surviving native binding shard after retained handle allocation" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
     const id = try helpers.createHandle();
     defer _ = c_api.jsbay_engine_destroy(id);
 
@@ -472,6 +473,7 @@ test "c_api: reset_globals refreshes surviving native binding shard after retain
 }
 
 test "c_api: reset_context discards pending microtask jobs from interrupted checkpoint" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
     const id = try helpers.createHandle();
     defer _ = c_api.jsbay_engine_destroy(id);
 
@@ -502,7 +504,80 @@ test "c_api: reset_context discards pending microtask jobs from interrupted chec
     try helpers.expectEvalEquals(helpers.internalId(id), "typeof globalThis.__leaked_job", "undefined");
 }
 
+test "c_api: reset_context and reset_globals reject calls inside jsbay_engine_with_access" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    const Probe = struct {
+        eng: u64,
+        reset_ctx_status: c_int = API_OK,
+        reset_globals_status: c_int = API_OK,
+        snapshot_status: c_int = API_OK,
+        eval_after_status: c_int = API_INVALID_ARGUMENT,
+
+        fn run(ud: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.reset_ctx_status = c_api.jsbay_engine_reset_context(self.eng);
+            self.reset_globals_status = c_api.jsbay_engine_reset_globals(self.eng);
+            self.snapshot_status = c_api.jsbay_engine_snapshot_globals(self.eng);
+            var out: u64 = 0;
+            var exc: u64 = 0;
+            self.eval_after_status = c_api.jsbay_engine_evaluate(self.eng, textArg("2 + 2"), textArg("probe.js"), null, &out, &exc);
+            if (out != 0) _ = c_api.jsbay_value_release(out);
+            if (exc != 0) _ = c_api.jsbay_value_release(exc);
+        }
+    };
+    var probe = Probe{ .eng = id };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_access(id, Probe.run, &probe));
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, probe.reset_ctx_status);
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, probe.reset_globals_status);
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, probe.snapshot_status);
+    try std.testing.expectEqual(API_OK, probe.eval_after_status);
+}
+
+test "c_api: reset_context releases tsfn handles before replacing context" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const tsfn = @import("../runtime/tsfn.zig");
+    const engine = @import("../engine.zig");
+    const ActiveEngine = @import("../backend.zig").ActiveEngine;
+
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    const internal_id = helpers.internalId(id);
+
+    var out: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(
+        id,
+        textArg("globalThis.__tsfn_cb = (msg) => { globalThis.__tsfn_leaked = msg; }; 1"),
+        textArg("tsfn.js"),
+        null,
+        &out,
+        &exc,
+    ));
+    if (out != 0) _ = c_api.jsbay_value_release(out);
+    if (exc != 0) _ = c_api.jsbay_value_release(exc);
+
+    const ctx = engine.getContext(internal_id) orelse return error.NoContext;
+    const global = ActiveEngine.getGlobalObject(ctx);
+    defer ActiveEngine.freeValue(ctx, global);
+    const fn_val = ActiveEngine.getPropertyVal(ctx, global, "__tsfn_cb") orelse return error.MissingCallback;
+    defer ActiveEngine.freeValue(ctx, fn_val);
+
+    const handle = tsfn.acquire(internal_id, fn_val) orelse return error.AcquireFailed;
+    try std.testing.expect(tsfn.call(handle, "before-reset"));
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_reset_context(id));
+
+    // Handle from the previous context must be invalidated and must not run after reset.
+    try std.testing.expect(!tsfn.call(handle, "after-reset"));
+    try std.testing.expect(!tsfn.runOne(internal_id));
+    try helpers.expectEvalEquals(internal_id, "typeof globalThis.__tsfn_leaked", "undefined");
+}
+
 test "c_api: local_call_fixed clears out_value on QuickJS fast-path OOM" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
     const id = try helpers.createHandle();
     defer _ = c_api.jsbay_engine_destroy(id);
 

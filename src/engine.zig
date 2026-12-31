@@ -859,6 +859,47 @@ fn beginRuntimeTeardown(instance_id: i32, expected_instance: *instance_map.Engin
     return instance;
 }
 
+/// Release all context-bound per-instance resources while the backend context is still valid.
+/// Shared by full engine teardown (reset_shard = false) and warm context reset (reset_shard = true)
+/// so new per-instance resources cannot drift between the two lifecycle paths.
+pub fn releaseContextBoundResources(
+    instance_id: i32,
+    instance: *instance_map.EngineInstance,
+    comptime reset_shard: bool,
+) !void {
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (instance.engine_handles.runtime) |rt| {
+            backend.ActiveEngineModule.c_api.jsbay_qjs_clear_pending_jobs(rt);
+        }
+    }
+    @import("abi/api_async.zig").cancelForInstance(types.InstanceId.fromInt(instance_id));
+    @import("inspector/root.zig").dropInstance(instance_id);
+    debugger_mod.detach(instance_id);
+    timers.cancelAll(instance);
+    @import("abi/api_bind.zig").dropInstance(instance_id);
+    @import("abi/property_keys.zig").dropInstance(instance_id);
+    if (reset_shard) {
+        try @import("abi/api_value.zig").resetShardForInstance(instance);
+    } else {
+        @import("abi/api_value.zig").dropInstance(instance_id);
+    }
+    @import("value/buffers.zig").dropInstance(instance_id);
+    @import("runtime/tsfn.zig").releaseAllForInstance(instance_id);
+    @import("script/cjs.zig").uninstall(instance_id);
+    @import("runtime/ref_admission.zig").forceResetBookkeeping(&instance.ref_bookkeeping);
+    @import("backend/console_timers.zig").deinitInstance(instance_id);
+    @import("inspector/async_stack.zig").deinitInstance(instance_id);
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (instance.global_snapshot_atoms) |atoms| {
+            if (instance.engine_handles.ctx != null) {
+                backend.ActiveEngineModule.c_api.jsbay_qjs_free_global_snapshot(instance.engine_handles.ctx, atoms, instance.global_snapshot_len);
+            }
+            instance.global_snapshot_atoms = null;
+            instance.global_snapshot_len = 0;
+        }
+    }
+}
+
 fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInstance) void {
     instance.task_mutex.lock();
     for (instance.task_queue.pendingSlice()) |task| {
@@ -867,19 +908,10 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     }
     instance.task_queue.clear(instance.allocator);
     instance.task_mutex.unlock();
-    @import("inspector/root.zig").dropInstance(instance_id);
-    timers.cancelAll(instance);
-    @import("abi/api_bind.zig").dropInstance(instance_id);
-    @import("abi/property_keys.zig").dropInstance(instance_id);
-    @import("abi/api_value.zig").dropInstance(instance_id);
-    @import("value/buffers.zig").dropInstance(instance_id);
-    @import("runtime/tsfn.zig").releaseAllForInstance(instance_id);
-    @import("script/cjs.zig").uninstall(instance_id);
+    releaseContextBoundResources(instance_id, instance, false) catch unreachable;
     @import("runtime/promise.zig").dropHermesErrorObserver(instance_id);
     @import("runtime/promise.zig").dropEscargotErrorObserver(instance_id);
     _ = @import("runtime/runtime_control.zig").deinitForInstance(instance_id, instance);
-    @import("runtime/ref_admission.zig").forceResetBookkeeping(&instance.ref_bookkeeping);
-    @import("backend/console_timers.zig").deinitInstance(instance_id);
     @import("runtime/engine_events.zig").clear(instance_id);
 }
 
