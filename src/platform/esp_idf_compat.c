@@ -43,7 +43,9 @@ int64_t jsbay_platform_realtime_ms(void) {
 
 void jsbay_platform_sleep_ms(uint64_t ms) {
     if (ms == 0) {
-        taskYIELD();
+        /* Delay 1 tick instead of taskYIELD() so lower-priority ready tasks (e.g. concurrent
+         * submitters in a spin-wait handoff) are guaranteed CPU time under FreeRTOS scheduling. */
+        vTaskDelay(1);
         return;
     }
     TickType_t ticks = pdMS_TO_TICKS((uint32_t)(ms > 0x7fffffffULL ? 0x7fffffffULL : ms));
