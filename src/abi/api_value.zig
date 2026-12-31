@@ -120,10 +120,6 @@ pub const FastRouteInfo = struct {
     turn_route_id: u16,
 };
 
-pub inline fn instanceForRef(ref: Dir.SlotRef) ?i32 {
-    return Dir.keyForLiveRef(ref);
-}
-
 pub inline fn fastRouteForRef(ref: Dir.SlotRef) ?FastRouteInfo {
     const meta = Dir.metaForLiveRef(ref) orelse return null;
     return .{
@@ -614,21 +610,6 @@ pub inline fn retainRefInShardResult(shard: *ValueShard, ctx: ActiveEngine.Conte
     };
 }
 
-pub inline fn retainRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, ref: Dir.SlotRef) RetainResult {
-    return retainRefInShardResult(shard, ctx, ref);
-}
-
-/// Duplicate a backend value within an already-admitted shard and store the duplicate as a new handle.
-pub fn retainInShard(shard: *ValueShard, ctx: ActiveEngine.Context, value: u64) ?u64 {
-    const val = HyperValue{ .raw = value };
-    if (val.isPrimitive()) return value;
-    const d = Codec.decode(value) orelse return null;
-    return switch (retainRefInShard(shard, ctx, d.ref)) {
-        .ok => |h| h,
-        .stale, .out_of_memory => null,
-    };
-}
-
 /// Duplicate a backend value and store the duplicate as a new handle.
 pub fn retainResult(value: u64) RetainResult {
     const val = HyperValue{ .raw = value };
@@ -655,10 +636,6 @@ pub fn retain(value: u64) ?u64 {
 }
 
 pub const RevokeRefResult = Dir.RevokeResult;
-
-pub inline fn beginRevokeRef(shard: *ValueShard, ref: Dir.SlotRef) RevokeRefResult {
-    return shard.beginRevoke(ref);
-}
 
 pub inline fn beginRevokeFastRef(shard: *ValueShard, ref: Dir.SlotRef) RevokeRefResult {
     return shard.beginRevokeDeferredStamp(ref);
@@ -698,12 +675,6 @@ pub inline fn releaseRefInShard(shard: *ValueShard, ctx: ActiveEngine.Context, r
             break :blk true;
         },
     };
-}
-
-/// Release a public owned handle on an admitted shard, deferring freeValue until active_pins drops to zero.
-pub fn releaseInShard(shard: *ValueShard, ctx: ActiveEngine.Context, value: u64) bool {
-    const d = Codec.decode(value) orelse return false;
-    return releaseRefInShard(shard, ctx, d.ref);
 }
 
 pub fn release(value: u64) bool {

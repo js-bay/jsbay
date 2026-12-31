@@ -1018,13 +1018,6 @@ noinline fn shouldAbortSlow(ctrl: *const InterruptState) bool {
     return false;
 }
 
-/// Snapshot the remaining engine execution budget without entering the VM. Null means no configured deadline; zero means it has already elapsed.
-pub fn remainingExecutionLimitMillis(instance_id: i32) ?u64 {
-    const deadline = executionDeadlineMillis(instance_id) orelse return null;
-    const now: u64 = @intCast(io.monotonicMilliseconds());
-    return if (now >= deadline) 0 else deadline - now;
-}
-
 /// Absolute monotonic deadline snapshot. Null means no configured limit.
 pub fn executionDeadlineMillis(instance_id: i32) ?u64 {
     registry_mutex.lock();

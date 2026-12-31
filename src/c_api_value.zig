@@ -304,7 +304,7 @@ test "c_api: evaluation and cache preserve inspector source contract" {
         try testing.expectEqual(API_OK, jsbay_engine_evaluate(eng, .{ .data = source.ptr, .len = source.len }, .{ .data = requested_filename.ptr, .len = requested_filename.len }, if (index < 2) &options else null, &value, &exception));
         defer _ = jsbay_value_release(value);
         try testing.expectEqual(@as(u64, 0), exception);
-        try testing.expectEqual(@import("build_options").bytecode_cache and backend.active_traits.uses_quickjs_c_api and index == 1, hit);
+        try testing.expectEqual(@import("build_options").bytecode_cache and backend.active_traits.supports_persistent_bytecode_cache and index == 1, hit);
         const script_id = debugger.scriptIdForUrl(id, effective_filename);
         if (comptime inspector_enabled) {
             if (!attached) {

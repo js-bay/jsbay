@@ -179,11 +179,6 @@ pub const WeakCell = struct {
     }
 };
 
-fn ctxForInstance(instance_id: i32) ?ActiveEngine.Context {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return null;
-    return ptrs.ctx;
-}
-
 // ----------------------------------------------------------------------
 // Backend dispatch for weak machinery.
 //

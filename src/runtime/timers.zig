@@ -319,13 +319,6 @@ pub fn endTick(instance_id: i32) void {
         }
     }{});
 }
-pub fn nextDeadlineForInstance(instance_id: i32) ?u64 {
-    return instance_map.withInstanceReturn(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?u64 {
-            return nextDeadline(inst);
-        }
-    }{});
-}
 
 pub fn cancel(instance_id: i32, timer_id: i32) void {
     const data = instance_map.withInstanceReturn(instance_id, struct {

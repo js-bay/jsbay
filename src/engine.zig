@@ -605,10 +605,6 @@ pub fn runEventLoopCheckedForGeneration(instance_id: i32, generation: u64) event
     settleAfterLoopForGeneration(instance_id, generation);
 }
 
-pub fn blockOnLoop(instance_id: i32) void {
-    blockOnLoopChecked(instance_id) catch {};
-}
-
 pub fn blockOnLoopFor(instance_id: i32, timeout_ms: u64) void {
     runBlockingLoop(instance_id, timeout_ms) catch {};
 }
@@ -714,11 +710,6 @@ pub fn isEventLoopSuspended(instance_id: i32) bool {
     const lease = instance_map.beginControlPlane(instance_id) orelse return false;
     defer lease.end();
     return lease.ptrs.loop.isSuspended();
-}
-
-/// The owned wait primitive remains alive for the lifetime of the instance.
-pub fn loopAlive(instance_id: i32) bool {
-    return instance_map.getPtrs(instance_id) != null;
 }
 
 /// Wake a thread blocked in this instance's event loop. Safe from any thread.
@@ -840,10 +831,6 @@ pub fn tryDestroyRuntimeForGeneration(instance_id: i32, generation: u64) bool {
     if (!@import("runtime/owner_admission.zig").isTeardownOwnerThread(instance_id, generation)) return false;
     const claimed_instance = instance_map.claimRuntimeTeardownForGeneration(instance_id, generation) orelse return false;
     return finishClaimedRuntimeTeardown(instance_id, claimed_instance);
-}
-
-pub fn destroyRuntimeGeneration(instance_id: i32, generation: u64) void {
-    destroyRuntimeForGeneration(instance_id, generation);
 }
 
 fn finishClaimedRuntimeTeardown(instance_id: i32, claimed_instance: *instance_map.EngineInstance) bool {

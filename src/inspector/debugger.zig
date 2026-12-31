@@ -650,35 +650,6 @@ pub fn freeScriptSnapshot(scripts: []ScriptInfo) void {
     source_journal.freeScriptSnapshot(std.heap.c_allocator, scripts);
 }
 
-/// Locations use 1-based lines and a 0 column. The caller frees the slice.
-pub fn locationsFor(instance_id: i32, url: []const u8, line: i32) []BreakLocation {
-    const binding = lockBinding(instance_id) orelse return &.{};
-    defer binding.mutex.unlock();
-    var breakpoint_id: u32 = 0;
-    for (binding.breakpoints.items) |bp| {
-        if (bp.line == line and std.mem.eql(u8, bp.url, url)) {
-            breakpoint_id = bp.id;
-            break;
-        }
-    }
-    if (breakpoint_id == 0) return &.{};
-    var list: std.ArrayList(BreakLocation) = .empty;
-    for (binding.journal.scripts.items) |script| {
-        if (!std.mem.eql(u8, script.url, url)) continue;
-        const breakpoint = for (binding.breakpoints.items) |bp| {
-            if (bp.id == breakpoint_id) break bp;
-        } else continue;
-        const resolved = resolveBreakpoint(script, breakpoint) orelse continue;
-        list.append(std.heap.c_allocator, .{
-            .breakpoint_id = breakpoint_id,
-            .script_id = script.id,
-            .line = resolved.line,
-            .column = resolved.column,
-        }) catch {};
-    }
-    return list.toOwnedSlice(std.heap.c_allocator) catch &.{};
-}
-
 /// Breakpoints that match this script's url and fall on a real line. The caller frees the slice.
 pub fn breakpointsOnScript(instance_id: i32, script_id: u32) []BreakLocation {
     const binding = lockBinding(instance_id) orelse return &.{};
@@ -1100,14 +1071,6 @@ fn breakpointHit(binding: *Binding, url: []const u8, line: i32, column: i32, dep
     };
     binding.mutex.unlock();
     return if (stepped) .step else null;
-}
-
-fn scriptByUrlLocked(binding: *Binding, url: []const u8) ?Script {
-    var found: ?Script = null;
-    for (binding.journal.scripts.items) |script| {
-        if (std.mem.eql(u8, script.url, url)) found = script;
-    }
-    return found;
 }
 
 fn urlPatternMatch(bp: Breakpoint, url: []const u8) bool {

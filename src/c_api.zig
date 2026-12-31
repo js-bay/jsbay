@@ -404,11 +404,6 @@ fn publishCachedEvalResult(result: cache_mod.CachedEvalResult, out_error: ?*?[*:
     return publishEvalResult(.{ .result = result.result, .err = result.err, .err_is_heap = result.err_is_heap }, out_error);
 }
 
-fn scriptBytes(script: [*]const u8, script_len: usize) []const u8 {
-    if (script_len == 0) return "";
-    return script[0..script_len];
-}
-
 fn invalidEvalArguments(out_error: ?*?[*:0]const u8, message: []const u8) ?[*:0]const u8 {
     if (out_error) |slot| slot.* = sliceToCString(message);
     return null;
@@ -557,12 +552,6 @@ test "c_api: local_set key allocation failure clears outputs cleanly" {
     try std.testing.expectEqual(API_OK, jsbay_engine_with_turn(eng, Ctx.run, &ctx));
     if (ctx.err) |e| return e;
 }
-
-fn noopLoopSchedule(_: ?*anyopaque, _: u64, _: LoopTask, _: ?*anyopaque) callconv(.c) bool {
-    return false;
-}
-
-fn noopLoopCancel(_: ?*anyopaque) callconv(.c) void {}
 
 fn bindOomCallback(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_value.* = 0;
@@ -714,14 +703,6 @@ pub const jsbay_async_complete = c_api_bind_async.jsbay_async_complete;
 pub const jsbay_async_cancel = c_api_bind_async.jsbay_async_cancel;
 
 // ---- Event loop (optional, for platforms that need it) ----
-
-fn testThreadRun_event_loop_once(instance_id: c_int) void {
-    engine.runEventLoopOnce(@intCast(instance_id));
-}
-
-fn testThreadRun_event_loop(instance_id: c_int) void {
-    engine.runEventLoop(@intCast(instance_id));
-}
 
 pub fn jsbay_engine_stop_event_loop(instance_id: c_int) void {
     engine.stopEventLoop(@intCast(instance_id));

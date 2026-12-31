@@ -206,13 +206,6 @@ pub fn setRefsDrainHookForTesting(instance_id: i32, hook: ?*const fn (?*anyopaqu
     return true;
 }
 
-pub fn exclusiveEvalForTesting(instance_id: i32) bool {
-    if (!builtin.is_test) return false;
-    const state = retain(instance_id) orelse return false;
-    defer release(state);
-    return state.exclusive_eval.load(.seq_cst);
-}
-
 /// Static error used when eval is refused. Not heap-owned.
 pub const foreign_eval_err: []const u8 = "cannot eval from a thread other than the engine thread";
 

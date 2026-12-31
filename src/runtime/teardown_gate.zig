@@ -71,7 +71,3 @@ pub fn lockDestroyGateForGeneration(instance_id: i32, generation: u64, lease: *D
 pub fn unlockGenerationDestroyGate(lease: *DestroyGateLease) void {
     destroy_gate.unlockDestroyGate(lease);
 }
-
-pub fn waitersForTesting(instance_id: i32) u32 {
-    return destroy_gate.destroyGateWaitersForTesting(instance_id);
-}

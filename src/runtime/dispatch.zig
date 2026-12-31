@@ -227,17 +227,6 @@ const TeardownQueue = struct {
         }
     }
 
-    pub fn ensureStarted() !void {
-        mu.lock();
-        defer mu.unlock();
-        if (!initialized) {
-            const t = std.Thread.spawn(.{}, worker, .{}) catch return error.TeardownWorkerStartFailed;
-            t.detach();
-            thread = t;
-            initialized = true;
-        }
-    }
-
     pub fn push(action: DeferredDestroyAction) void {
         mu.lock();
         defer mu.unlock();
@@ -267,10 +256,6 @@ const TeardownQueue = struct {
         cv.signal();
     }
 };
-
-pub fn ensureTeardownWorkerStarted() !void {
-    try TeardownQueue.ensureStarted();
-}
 
 pub fn handOffDeferredDestroy(action: DeferredDestroyAction) void {
     TeardownQueue.push(action);

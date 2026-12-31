@@ -34,11 +34,6 @@ pub fn isJsvmBackend(tag: BackendType) bool {
     return tag == .jsvm;
 }
 
-/// Pointer-handle value backends that are not QuickJS (JSC, Escargot, Hermes, JSVM, V8).
-pub fn isPointerValueBackend(tag: BackendType) bool {
-    return tag == .jsc or tag == .escargot or tag == .hermes or tag == .jsvm or tag == .v8;
-}
-
 /// Whether this engine exposes the bytecode debugger hooks used by debugger.zig.
 pub fn supportsDebugger(tag: BackendType) bool {
     return isQuickJsApiBackend(tag) or tag == .escargot;

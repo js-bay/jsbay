@@ -119,8 +119,3 @@ pub fn resumeJsOwner(ctx: Context) void {
     if (ctx == null) return;
     c_api.jsvm_context_resume_owner(ctx);
 }
-
-pub fn canSuspendJsOwner(ctx: Context) bool {
-    if (ctx == null) return true;
-    return !c_api.jsvm_context_in_active_scope(ctx);
-}

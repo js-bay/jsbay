@@ -367,10 +367,6 @@ pub fn dropEscargotErrorObserver(instance_id: i32) void {
     _ = instance_map.setErrorObserverSlot(instance_id, null, null);
 }
 
-pub fn escargotHasErrorObserver(instance_id: i32) bool {
-    return observerSlot(instance_id) != null;
-}
-
 // ----------------------------------------------------------------------
 // Backend-specific implementations
 // ----------------------------------------------------------------------
@@ -773,8 +769,4 @@ fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.Ac
 pub fn dropHermesErrorObserver(instance_id: i32) void {
     if (comptime !backend.isHermesBackend(backend.active_backend)) return;
     _ = instance_map.setErrorObserverSlot(instance_id, null, null);
-}
-
-pub fn hermesHasErrorObserver(instance_id: i32) bool {
-    return observerSlot(instance_id) != null;
 }

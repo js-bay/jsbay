@@ -345,18 +345,6 @@ pub fn valueToString(ctx_ref: jsc.JSContextRef, val: jsc.JSValueRef) ?[]const u8
     return valueToStringAlloc(std.heap.c_allocator, ctx_ref, val);
 }
 
-fn shrinkOwned(allocator: std.mem.Allocator, buf: []u8, len: usize) ?[]u8 {
-    if (len == buf.len) return buf;
-    if (allocator.resize(buf, len)) {
-        // resize(0) frees the allocation. The empty slice is not a second copy.
-        return if (len == 0) buf[0..0] else buf[0..len];
-    }
-    return allocator.realloc(buf, len) catch {
-        allocator.free(buf);
-        return null;
-    };
-}
-
 pub fn jsonStringify(ctx_ref: jsc.JSContextRef, val: jsc.JSValueRef) ?[]const u8 {
     if (val == null) return null;
     var exc: jsc.JSValueRef = null;

@@ -334,10 +334,6 @@ pub fn acquireCopyScratch(ctx: Context, needed_len: usize) ?CopyScratchLease {
     };
 }
 
-pub fn functionApply(ctx: Context) ?jsc.JSObjectRef {
-    return if (lookupIntrinsics(ctx)) |entry| entry.apply else null;
-}
-
 pub fn functionCall(ctx: Context) ?jsc.JSObjectRef {
     return if (lookupIntrinsics(ctx)) |entry| entry.call else null;
 }

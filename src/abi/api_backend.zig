@@ -524,10 +524,6 @@ pub fn copyBufferIntoWithHints(ctx: ActiveEngine.Context, value: ActiveEngine.Va
     };
 }
 
-pub fn parseJsonLocal(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8) Result {
-    return parseJsonLocalClassified(allocator, ctx, input, false);
-}
-
 pub fn parseJsonLocalClassified(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, input: []const u8, known_ascii_no_nul: bool) Result {
     return switch (backend.active_backend) {
         .jsc => jscParseJson(allocator, ctx, input, false, known_ascii_no_nul),

@@ -117,3 +117,36 @@ test "abi contract: console timers, assert, and circular object fallback do not 
     const script = "console.time('t1'); console.timeEnd('t1'); console.timeEnd('missing_timer'); console.assert(true, 'ignored'); console.assert(false); console.assert(false, 'detail', 123); const cyc = {}; cyc.self = cyc; console.log('circular:', cyc); true";
     try testing.expect(try evalBool(eng, script));
 }
+
+test "abi contract: shared C boundary helpers validate strings and limit structs" {
+    const common = @import("../c_api_common.zig");
+    try testing.expectEqualStrings("", common.checkedUtf8(.{ .data = null, .len = 0 }).?);
+    try testing.expect(common.checkedUtf8(.{ .data = null, .len = 3 }) == null);
+    try testing.expectEqualStrings("abc", common.checkedUtf8(utf8("abc")).?);
+    try testing.expect(common.noEmbeddedNul("plain"));
+    try testing.expect(!common.noEmbeddedNul("a\x00b"));
+
+    // A null limits pointer means defaults; a truncated struct is rejected instead of read past its end.
+    try testing.expect(common.limitsFromC(null) != null);
+    var short = std.mem.zeroes(common.ResourceLimitsC);
+    short.struct_size = @sizeOf(common.ResourceLimitsC) - 1;
+    try testing.expect(common.limitsFromC(&short) == null);
+    var full = std.mem.zeroes(common.ResourceLimitsC);
+    full.struct_size = @sizeOf(common.ResourceLimitsC);
+    full.max_timers = 7;
+    try testing.expectEqual(@as(@TypeOf(full.max_timers), 7), common.limitsFromC(&full).?.max_timers);
+}
+
+test "abi contract: double release reports stale and destroyed engines reject evaluation" {
+    var eng: u64 = 0;
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_create(null, &eng));
+    var obj: u64 = 0;
+    var exc: u64 = 0;
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(eng, utf8("({ v: 1 })"), utf8("<contract>"), null, &obj, &exc));
+    try testing.expectEqual(API_OK, c_api.jsbay_value_release(obj));
+    try testing.expectEqual(API_STALE_VALUE, c_api.jsbay_value_release(obj));
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_destroy(eng));
+    var after: u64 = 0;
+    try testing.expectEqual(API_INSTANCE_NOT_FOUND, c_api.jsbay_engine_evaluate(eng, utf8("1"), utf8("<contract>"), null, &after, &exc));
+    try testing.expectEqual(@as(u64, 0), after);
+}
