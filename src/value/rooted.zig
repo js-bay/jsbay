@@ -181,6 +181,12 @@ pub const Rooted = struct {
             const protected_val = rootBackendProtect(cell.ctx, cell) orelse return;
             cell.val = protected_val;
             cell.protected = true;
+            if (comptime !backend.active_traits.uses_bridge_rooted_values) {
+                if (cell.weak.isStrongObjectFallback()) {
+                    // Release the fallback strong handle once rooted so final unroot() does not pin a non-weak-trackable object (frozen/non-extensible/proxy) until deinit().
+                    cell.weak.deinit();
+                }
+            }
         }
         cell.root_count += 1;
     }

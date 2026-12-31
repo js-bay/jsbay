@@ -51,6 +51,12 @@ const IdleSlot = struct {
     collections: u64 = 0,
 };
 
+pub const EventSlot = struct {
+    handler: ?types.EngineEventHandler = null,
+    user_data: ?*anyopaque = null,
+    active: usize = 0,
+};
+
 pub const EngineInstance = struct {
     /// Called after registry removal and all admitted users have drained.
     pub fn deinitSynchronization(self: *EngineInstance) void {
@@ -140,8 +146,7 @@ pub const EngineInstance = struct {
     error_observer: ?*const anyopaque = null,
     error_observer_userdata: ?*anyopaque = null,
     log_user_data: ?*anyopaque = null,
-    event_handler: ?types.EngineEventHandler = null,
-    event_user_data: ?*anyopaque = null,
+    event_slot: EventSlot = .{},
     /// Bookkeeping list for live Global(T) / Weak(T) references.
     ref_bookkeeping: RefBookkeeping = .{},
 };
