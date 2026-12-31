@@ -656,39 +656,56 @@ pub const Timer = struct {
 
 /// A coalescing native notification owned by a Driver.
 pub const Notifier = struct {
+    const StateClosed: u8 = 0;
+    const StatePendingOpen: u8 = 1;
+    const StateOpened: u8 = 2;
+
     raw: wake_loop.Notifier = .{},
     driver: ?*Driver = null,
     context: ?*anyopaque = null,
     callback: ?*const fn (?*anyopaque, *Notifier) void = null,
-    pending_open: bool = false,
+    open_mutex: wake_loop.Mutex = .{},
+    open_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(StateClosed),
 
-    pub fn init(self: *Notifier, driver: *Driver, context: ?*anyopaque, callback: *const fn (?*anyopaque, *Notifier) void) void {
+    pub fn init(self: *Notifier, driver: *Driver, context: ?*anyopaque, callback: ?*const fn (?*anyopaque, *Notifier) void) void {
+        self.open_mutex.lock();
+        defer self.open_mutex.unlock();
         self.driver = driver;
         self.context = context;
         self.callback = callback;
         if (driver.ensureLoop() catch null) |l| {
-            self.pending_open = false;
             self.raw.open(l, self, onNotifier);
+            self.open_state.store(StateOpened, .release);
         } else {
-            self.pending_open = true;
+            self.open_state.store(StatePendingOpen, .release);
         }
     }
     pub fn notify(self: *Notifier) bool {
-        if (self.pending_open) {
-            if (self.driver) |driver| {
-                if (driver.ensureLoop() catch null) |l| {
-                    self.raw.open(l, self, onNotifier);
-                    self.pending_open = false;
+        var state = self.open_state.load(.acquire);
+        if (state == StatePendingOpen) {
+            self.open_mutex.lock();
+            state = self.open_state.load(.acquire);
+            if (state == StatePendingOpen) {
+                if (self.driver) |driver| {
+                    if (driver.ensureLoop() catch null) |l| {
+                        self.raw.open(l, self, onNotifier);
+                        self.open_state.store(StateOpened, .release);
+                        state = StateOpened;
+                    }
                 }
             }
+            self.open_mutex.unlock();
         }
+        if (state != StateOpened) return false;
         const notified = self.raw.notify();
         // wake_loop already coalesced and woke (or skipped an in-run owner wake).
         if (notified) if (self.driver) |driver| driver.nudgeHost();
         return notified;
     }
     pub fn close(self: *Notifier) void {
-        self.pending_open = false;
+        self.open_mutex.lock();
+        defer self.open_mutex.unlock();
+        self.open_state.store(StateClosed, .release);
         self.raw.close();
         self.driver = null;
     }

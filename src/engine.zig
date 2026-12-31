@@ -867,16 +867,16 @@ pub fn releaseContextBoundResources(
     instance: *instance_map.EngineInstance,
     comptime reset_shard: bool,
 ) !void {
+    @import("inspector/root.zig").dropInstance(instance_id);
+    debugger_mod.detach(instance_id);
+    @import("abi/api_bind.zig").dropInstance(instance_id);
     if (comptime backend.active_traits.uses_quickjs_c_api) {
         if (instance.engine_handles.runtime) |rt| {
             backend.ActiveEngineModule.c_api.jsbay_qjs_clear_pending_jobs(rt);
         }
     }
     @import("abi/api_async.zig").cancelForInstance(types.InstanceId.fromInt(instance_id));
-    @import("inspector/root.zig").dropInstance(instance_id);
-    debugger_mod.detach(instance_id);
     timers.cancelAll(instance);
-    @import("abi/api_bind.zig").dropInstance(instance_id);
     @import("abi/property_keys.zig").dropInstance(instance_id);
     if (reset_shard) {
         try @import("abi/api_value.zig").resetShardForInstance(instance);

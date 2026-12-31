@@ -100,7 +100,7 @@ fn validateResetPreconditions(inst: *@import("runtime/instance_map.zig").EngineI
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
     if (destroySignalsActive(id)) return API_INVALID_ARGUMENT;
-    if (isResetActive(id)) return API_INVALID_ARGUMENT;
+    if (isResetActive(id) or inst.isResetInProgressAtomic()) return API_INVALID_ARGUMENT;
     if (engine_thread.isEvalActiveOnCurrentThread(id)) return API_INVALID_ARGUMENT;
     if (c_api.value_operation.hasActiveAccessFrame(id)) return API_INVALID_ARGUMENT;
     if (@import("runtime/dispatch.zig").isRunningTaskForInstance(id)) return API_INVALID_ARGUMENT;
@@ -130,7 +130,11 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
 
     var reset_frame = ResetGuardFrame{ .instance_id = id, .previous = reset_guard_top };
     reset_guard_top = &reset_frame;
-    defer reset_guard_top = reset_frame.previous;
+    inst.setResetInProgress(true);
+    defer {
+        inst.setResetInProgress(false);
+        reset_guard_top = reset_frame.previous;
+    }
 
     // Release all context-bound per-instance resources via the shared teardown helper
     // while old_ctx is still valid, before replacing the context.
@@ -196,7 +200,11 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
     var reset_frame = ResetGuardFrame{ .instance_id = id, .previous = reset_guard_top };
     reset_guard_top = &reset_frame;
-    defer reset_guard_top = reset_frame.previous;
+    inst.setResetInProgress(true);
+    defer {
+        inst.setResetInProgress(false);
+        reset_guard_top = reset_frame.previous;
+    }
 
     const c = backend.ActiveEngineModule.c_api;
     if (inst.engine_handles.runtime) |rt| c.jsbay_qjs_clear_pending_jobs(rt);

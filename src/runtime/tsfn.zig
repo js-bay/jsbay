@@ -465,8 +465,8 @@ pub const test_only = if (@import("builtin").is_test) struct {
 pub fn releaseAllForInstance(instance_id: i32) void {
     // Teardown owns the context after draining eval leases. An explicit bulk release must acquire its own lease.
     const generation = instance_map.generationOf(instance_id) orelse return;
-    const tearing_down = admission.isTeardownOwnerThread(instance_id, generation);
-    const lease = if (tearing_down) null else admission.beginEvalForGeneration(instance_id, generation);
+    const exclusive_owner = admission.isTeardownOwnerThread(instance_id, generation) or @import("../c_api_lifecycle.zig").isResetActive(instance_id);
+    const lease = if (exclusive_owner) null else admission.beginEvalForGeneration(instance_id, generation);
     if (lease) |eval| {
         if (!eval.allowed) return;
     }
