@@ -27,7 +27,9 @@ pub fn jsbay_qjsWeakGetLive(ctx: lifecycle.Context, cell: *reference_mod.WeakCel
     const weak_ref = wd.native_handle orelse return null;
     const live = c_api.v8_weak_ref_get_live(ctx, weak_ref);
     if (live == null) {
-        wd.markCollected();
+        if (c_api.v8_weak_ref_is_collected(weak_ref)) {
+            wd.markCollected();
+        }
         return null;
     }
     return live;

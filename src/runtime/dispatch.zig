@@ -227,35 +227,53 @@ const TeardownQueue = struct {
         }
     }
 
+    fn tryStartLocked() bool {
+        if (initialized) return true;
+        const t = std.Thread.spawn(.{}, worker, .{}) catch return false;
+        t.detach();
+        thread = t;
+        initialized = true;
+        return true;
+    }
+
+    pub fn ensureStarted() bool {
+        mu.lock();
+        defer mu.unlock();
+        const started = tryStartLocked();
+        if (started and count > 0) cv.signal();
+        return started;
+    }
+
     pub fn push(action: DeferredDestroyAction) void {
         mu.lock();
         defer mu.unlock();
-        if (!initialized) {
-            const t = std.Thread.spawn(.{}, worker, .{}) catch {
-                mu.unlock();
-                action.func(action.instance_id, action.generation);
-                mu.lock();
-                return;
-            };
-            t.detach();
-            thread = t;
-            initialized = true;
-        }
+        const started = tryStartLocked();
         for (0..count) |i| {
             const idx = (head + i) % queue.len;
             if (queue[idx].instance_id == action.instance_id and queue[idx].generation == action.generation) {
+                if (started) cv.signal();
                 return;
             }
         }
-        while (count >= queue.len) {
-            cv_not_full.wait(&mu);
+        if (started) {
+            while (count >= queue.len) {
+                cv_not_full.wait(&mu);
+            }
+        } else if (count >= queue.len) {
+            // Worker startup failed and queue is saturated; never execute synchronously on the callback thread.
+            return;
         }
         queue[tail] = action;
         tail = (tail + 1) % queue.len;
         count += 1;
-        cv.signal();
+        if (started) cv.signal();
     }
 };
+
+/// Pre-start the asynchronous teardown worker during fallible initialization (e.g. inspector startup).
+pub fn ensureTeardownWorkerStarted() bool {
+    return TeardownQueue.ensureStarted();
+}
 
 pub fn handOffDeferredDestroy(action: DeferredDestroyAction) void {
     TeardownQueue.push(action);

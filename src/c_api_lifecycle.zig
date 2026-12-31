@@ -43,6 +43,21 @@ pub fn destroySignalsActive(instance_id: i32) bool {
     return false;
 }
 
+const ResetGuardFrame = struct {
+    instance_id: i32,
+    previous: ?*ResetGuardFrame,
+};
+
+threadlocal var reset_guard_top: ?*ResetGuardFrame = null;
+
+pub fn isResetActive(instance_id: i32) bool {
+    var frame = reset_guard_top;
+    while (frame) |current| : (frame = current.previous) {
+        if (current.instance_id == instance_id) return true;
+    }
+    return false;
+}
+
 pub fn setDestroyAdmissionHookForTesting(hook: ?*const fn (i32, ?*anyopaque) void, context: ?*anyopaque) void {
     if (!builtin.is_test) return;
     destroy_admission_hook_context_for_testing = context;
@@ -85,6 +100,7 @@ fn validateResetPreconditions(inst: *@import("runtime/instance_map.zig").EngineI
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
     if (destroySignalsActive(id)) return API_INVALID_ARGUMENT;
+    if (isResetActive(id)) return API_INVALID_ARGUMENT;
     if (engine_thread.isEvalActiveOnCurrentThread(id)) return API_INVALID_ARGUMENT;
     if (c_api.value_operation.hasActiveAccessFrame(id)) return API_INVALID_ARGUMENT;
     if (@import("runtime/dispatch.zig").isRunningTaskForInstance(id)) return API_INVALID_ARGUMENT;
@@ -111,6 +127,10 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     const runtime = inst.engine_handles.runtime;
     const old_ctx = inst.engine_handles.ctx;
     if (runtime == null or old_ctx == null) return API_INSTANCE_NOT_FOUND;
+
+    var reset_frame = ResetGuardFrame{ .instance_id = id, .previous = reset_guard_top };
+    reset_guard_top = &reset_frame;
+    defer reset_guard_top = reset_frame.previous;
 
     // Release all context-bound per-instance resources via the shared teardown helper
     // while old_ctx is still valid, before replacing the context.
@@ -174,6 +194,10 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     if (gate != API_OK) return gate;
 
     const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
+    var reset_frame = ResetGuardFrame{ .instance_id = id, .previous = reset_guard_top };
+    reset_guard_top = &reset_frame;
+    defer reset_guard_top = reset_frame.previous;
+
     const c = backend.ActiveEngineModule.c_api;
     if (inst.engine_handles.runtime) |rt| c.jsbay_qjs_clear_pending_jobs(rt);
     @import("abi/api_async.zig").cancelForInstance(@import("types.zig").InstanceId.fromInt(id));
@@ -205,7 +229,7 @@ pub export fn jsbay_engine_destroy(engine_raw: u64) c_int {
     const id = decoded.id;
     const generation = decoded.generation;
     if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (destroySignalsActive(id)) return API_INVALID_ARGUMENT;
+    if (destroySignalsActive(id) or isResetActive(id)) return API_INVALID_ARGUMENT;
     // Choose the instance lifetime and close its public admission before touching any ID-indexed host state.
     switch (instance_registry.closeAdmissionForGeneration(id, generation)) {
         .not_found => return API_INSTANCE_NOT_FOUND,
@@ -259,6 +283,7 @@ pub export fn jsbay_engine_inspector_start(engine_raw: u64, port: u16, out_port:
     if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    if (isResetActive(id)) return API_INVALID_ARGUMENT;
     if (lease.inst.monoCtx() == null) return API_INSTANCE_NOT_FOUND;
     const handle = inspector_mod.start(id, .{ .port = port }) catch |err| return switch (err) {
         error.UnsupportedFeature => API_UNSUPPORTED,
