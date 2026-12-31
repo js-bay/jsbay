@@ -52,19 +52,60 @@ pub fn create(
             if (!c.jsIsNull(pending)) c.jsbay_qjs_JS_FreeValue(ctx, pending);
         }
 
-        /// Attach a native JS `WeakRef` wrapper for targets that cannot accept a hidden property (frozen/non-extensible objects, Proxies, or targets with a conflicting own property). The cell retains only the `WeakRef` wrapper, never a strong reference to `target`.
-        fn attachJsWeakRef(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell, target: qjs.JSValue) bool {
+        /// Capture the pristine `WeakRef` constructor and `WeakRef.prototype.deref` method from a fresh context before any guest code runs so host weak references never consult guest-mutable properties.
+        pub fn captureWeakRefIntrinsics(ctx: ?*qjs.JSContext, out_ctor: *qjs.JSValue, out_deref: *qjs.JSValue) bool {
             const global = qjs.JS_GetGlobalObject(ctx);
             defer c.jsbay_qjs_JS_FreeValue(ctx, global);
+
             const ctor = qjs.JS_GetPropertyStr(ctx, global, "WeakRef");
             if (c.jsIsException(ctor)) {
                 drainPendingException(ctx);
                 return false;
             }
-            defer c.jsbay_qjs_JS_FreeValue(ctx, ctor);
             const is_ctor = qjs.JS_IsConstructor(ctx, ctor);
-            if (if (@TypeOf(is_ctor) == bool) !is_ctor else is_ctor == 0) return false;
+            if (if (@TypeOf(is_ctor) == bool) !is_ctor else is_ctor == 0) {
+                c.jsbay_qjs_JS_FreeValue(ctx, ctor);
+                return false;
+            }
 
+            const proto = qjs.JS_GetPropertyStr(ctx, ctor, "prototype");
+            if (c.jsIsException(proto)) {
+                drainPendingException(ctx);
+                c.jsbay_qjs_JS_FreeValue(ctx, ctor);
+                return false;
+            }
+            defer c.jsbay_qjs_JS_FreeValue(ctx, proto);
+
+            const deref = qjs.JS_GetPropertyStr(ctx, proto, "deref");
+            if (c.jsIsException(deref)) {
+                drainPendingException(ctx);
+                c.jsbay_qjs_JS_FreeValue(ctx, ctor);
+                return false;
+            }
+            const is_fn = qjs.JS_IsFunction(ctx, deref);
+            if (if (@TypeOf(is_fn) == bool) !is_fn else is_fn == 0) {
+                c.jsbay_qjs_JS_FreeValue(ctx, deref);
+                c.jsbay_qjs_JS_FreeValue(ctx, ctor);
+                return false;
+            }
+
+            out_ctor.* = ctor;
+            out_deref.* = deref;
+            return true;
+        }
+
+        pub fn releaseWeakRefIntrinsics(ctx: ?*qjs.JSContext, ctor: *qjs.JSValue, deref: *qjs.JSValue, has_intrinsics: *bool) void {
+            if (!has_intrinsics.*) return;
+            has_intrinsics.* = false;
+            c.jsbay_qjs_JS_FreeValue(ctx, ctor.*);
+            c.jsbay_qjs_JS_FreeValue(ctx, deref.*);
+            ctor.* = c.JS_UNDEFINED;
+            deref.* = c.JS_UNDEFINED;
+        }
+
+        /// Attach a native JS `WeakRef` wrapper using the trusted pre-captured `WeakRef` constructor for targets that cannot accept a hidden property (frozen/non-extensible objects, Proxies, or targets with a conflicting own property). The cell retains only the `WeakRef` wrapper, never a strong reference to `target`.
+        fn attachJsWeakRef(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell, target: qjs.JSValue, weakref_ctor: ?qjs.JSValue) bool {
+            const ctor = weakref_ctor orelse return false;
             var argv = [1]qjs.JSValue{target};
             const wr = qjs.JS_CallConstructor(ctx, ctor, 1, &argv);
             if (c.jsIsException(wr)) {
@@ -76,10 +117,10 @@ pub fn create(
             return true;
         }
 
-        /// Install a weak watcher on `target`. For Proxies and targets that refuse the hidden property (e.g. frozen/non-extensible objects), attaches a native JS `WeakRef` instead so the target remains truly weakly tracked across root/unroot cycles without strong retention.
-        pub fn jsbay_qjsWeakAttach(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell, target: qjs.JSValue) bool {
+        /// Install a weak watcher on `target`. For Proxies and targets that refuse the hidden property (e.g. frozen/non-extensible objects), attaches a native JS `WeakRef` via the trusted pre-captured constructor so the target remains truly weakly tracked across root/unroot cycles without strong retention.
+        pub fn jsbay_qjsWeakAttach(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell, target: qjs.JSValue, weakref_ctor: ?qjs.JSValue) bool {
             if (!c.jsIsObject(target)) return false;
-            if (c.JS_IsProxy(ctx, target)) return attachJsWeakRef(ctx, cell, target);
+            if (c.JS_IsProxy(ctx, target)) return attachJsWeakRef(ctx, cell, target, weakref_ctor);
 
             const rt = qjs.JS_GetRuntime(ctx);
             qjsEnsureWeakWatcherClass(rt);
@@ -88,7 +129,7 @@ pub fn create(
             const atom = qjs.JS_NewAtom(ctx, qjs_weak_hidden_prop);
             if (atom == qjs.JS_ATOM_NULL) {
                 drainPendingException(ctx);
-                return attachJsWeakRef(ctx, cell, target);
+                return attachJsWeakRef(ctx, cell, target, weakref_ctor);
             }
             defer qjs.JS_FreeAtom(ctx, atom);
 
@@ -96,7 +137,7 @@ pub fn create(
             const has_own = qjs.JS_GetOwnProperty(ctx, &desc, target, atom);
             if (has_own < 0) {
                 drainPendingException(ctx);
-                return attachJsWeakRef(ctx, cell, target);
+                return attachJsWeakRef(ctx, cell, target, weakref_ctor);
             }
             if (has_own == 1) {
                 defer {
@@ -104,7 +145,7 @@ pub fn create(
                     c.jsbay_qjs_JS_FreeValue(ctx, desc.getter);
                     c.jsbay_qjs_JS_FreeValue(ctx, desc.setter);
                 }
-                if ((desc.flags & qjs.JS_PROP_GETSET) != 0) return attachJsWeakRef(ctx, cell, target);
+                if ((desc.flags & qjs.JS_PROP_GETSET) != 0) return attachJsWeakRef(ctx, cell, target, weakref_ctor);
                 const op = qjs.JS_GetOpaque(desc.value, qjs_weak_watcher_class_id);
                 if (op != null) {
                     const wd: *reference_mod.WatcherData = @ptrCast(@alignCast(op.?));
@@ -113,10 +154,10 @@ pub fn create(
                     return true;
                 }
                 // The own hidden property exists but isn't our class — use native JS WeakRef.
-                return attachJsWeakRef(ctx, cell, target);
+                return attachJsWeakRef(ctx, cell, target, weakref_ctor);
             }
 
-            const wd = reference_mod.WatcherData.create(cell.allocator) orelse return attachJsWeakRef(ctx, cell, target);
+            const wd = reference_mod.WatcherData.create(cell.allocator) orelse return attachJsWeakRef(ctx, cell, target, weakref_ctor);
             // wd.ref_count = 1 (ours). We'll +1 before handing to the watcher.
 
             // Create the watcher object with our class.
@@ -124,7 +165,7 @@ pub fn create(
             if (c.jsIsException(watcher)) {
                 drainPendingException(ctx);
                 wd.release();
-                return attachJsWeakRef(ctx, cell, target);
+                return attachJsWeakRef(ctx, cell, target, weakref_ctor);
             }
             // Transfer ownership of one refcount to the watcher object. Its finalizer calls reference.weakFinalizerCallback, which releases.
             wd.retain();
@@ -136,7 +177,7 @@ pub fn create(
                 // JS_DefinePropertyValueStr consumes `watcher` even on failure, which will eventually invoke our finalizer and release wd's second refcount. We still need to drop our own. Drop pending exception on error to avoid poisoning the caller.
                 if (ok < 0) drainPendingException(ctx);
                 wd.release();
-                return attachJsWeakRef(ctx, cell, target);
+                return attachJsWeakRef(ctx, cell, target, weakref_ctor);
             }
             // Ownership of `watcher` now belongs to the target's property slot.
 
@@ -145,21 +186,17 @@ pub fn create(
         }
 
         /// Return a non-retained JSValue for the target if it is still live; null if it has been collected or the cell has no watcher.
-        pub fn jsbay_qjsWeakGetLive(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell) ?qjs.JSValue {
+        pub fn jsbay_qjsWeakGetLive(ctx: ?*qjs.JSContext, cell: *reference_mod.WeakCell, weakref_deref: ?qjs.JSValue) ?qjs.JSValue {
             if (cell.uses_js_weakref) {
-                const atom = qjs.JS_NewAtom(ctx, "deref");
-                if (atom == qjs.JS_ATOM_NULL) {
-                    drainPendingException(ctx);
-                    return null;
-                }
-                defer qjs.JS_FreeAtom(ctx, atom);
-                const derefed = qjs.JS_Invoke(ctx, cell.val, atom, 0, null);
+                const deref = weakref_deref orelse return null;
+                // Invoke the trusted pre-captured intrinsic WeakRef.prototype.deref directly without prototype lookup.
+                const derefed = qjs.JS_Call(ctx, deref, cell.val, 0, null);
                 if (c.jsIsException(derefed)) {
                     drainPendingException(ctx);
                     return null;
                 }
                 if (c.jsIsUndefined(derefed)) return null;
-                // js_weakref_deref returns a dup'd reference to an already-live target (refcount >= 2).
+                // Native js_weakref_deref returns a dup'd reference to an already-live target (refcount >= 2).
                 // Drop that temporary dup to return a borrowed Local matching Weak.get()'s contract.
                 c.jsbay_qjs_JS_FreeValue(ctx, derefed);
                 return derefed;

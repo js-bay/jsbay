@@ -445,6 +445,45 @@ test "Rooted: frozen object and proxy support full lifecycle (never rooted, nest
     }.run);
 }
 
+test "Rooted: frozen object and proxy resist guest WeakRef and WeakRef.prototype.deref tampering" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            // Tamper with globalThis.WeakRef and WeakRef.prototype.deref BEFORE creating any Weak or Rooted handles.
+            try helpers.evalOk(
+                id,
+                "if (typeof WeakRef === 'function' && WeakRef.prototype) { WeakRef.prototype.deref = function() { return { forged: true }; }; } globalThis.WeakRef = function() { throw new Error('guest WeakRef hijacked'); };",
+            );
+
+            const scripts = [_][]const u8{
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = Object.freeze({ child: c }); })();",
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = new Proxy({ child: c }, {}); })();",
+            };
+            for (scripts) |script| {
+                var pair = try makeRerootWrapperAndChildWeak(id, script);
+                defer pair.rooted.deinit();
+                defer pair.child_weak.deinit();
+
+                try testing.expect(pair.rooted.isEmpty());
+                pair.rooted.root();
+                try testing.expect(!pair.rooted.isEmpty());
+
+                try helpers.evalOk(id, "delete globalThis.__rooted_target;");
+                try forceCollect(id);
+                try expectWeakLive(pair.child_weak);
+
+                pair.rooted.unroot();
+                try testing.expect(pair.rooted.isEmpty());
+                try forceCollect(id);
+                try expectWeakDead(pair.child_weak);
+
+                // Even with WeakRef.prototype.deref returning a fresh object, rooting after collection must stay empty.
+                pair.rooted.root();
+                try testing.expect(pair.rooted.isEmpty());
+            }
+        }
+    }.run);
+}
+
 test "Rooted: re-root after count returns to zero keeps a still-live object" {
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {

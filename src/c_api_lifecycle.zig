@@ -167,6 +167,11 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     ActiveEngine.setContextOpaque(new_ctx, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(id))))));
     ActiveEngine.registerConsole(new_ctx);
     ActiveEngine.registerTimers(new_ctx);
+    inst.has_weakref_intrinsics = backend.ActiveEngineModule.weak.captureWeakRefIntrinsics(
+        new_ctx,
+        &inst.weakref_ctor,
+        &inst.weakref_deref,
+    );
     inst.engine_handles.ctx = new_ctx;
     turn_directory.updateContext(id, inst.generation, new_ctx);
     return API_OK;
