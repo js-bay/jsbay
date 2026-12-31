@@ -78,8 +78,24 @@ const version_z: [:0]const u8 = @import("build_options").package_version ++ "\x0
 const commit_z: [:0]const u8 = @import("build_options").git_commit ++ "\x00";
 const backend_z: [:0]const u8 = @import("build_options").backend_name ++ "\x00";
 
+/// Shared reentrancy and ownership gate for warm context/global reset APIs.
+/// Rejects calls from non-owner threads, during teardown, or inside any active
+/// access frame, eval/turn/local-scope/task callback, wake notification, or buffer borrow.
+fn validateResetPreconditions(inst: *@import("runtime/instance_map.zig").EngineInstance, id: i32) c_int {
+    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
+    if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
+    if (destroySignalsActive(id)) return API_INVALID_ARGUMENT;
+    if (engine_thread.isEvalActiveOnCurrentThread(id)) return API_INVALID_ARGUMENT;
+    if (c_api.value_operation.hasActiveAccessFrame(id)) return API_INVALID_ARGUMENT;
+    if (@import("runtime/dispatch.zig").isRunningTaskForInstance(id)) return API_INVALID_ARGUMENT;
+    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
+    if (local_scope.currentTurnForInstance(inst) != null) return API_INVALID_ARGUMENT;
+    if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
+    return API_OK;
+}
+
 /// Reset an engine's JavaScript context (global object, bindings, retained values, timers) in-place on its warm runtime.
-/// Owner-thread only, outside active turns/local scopes/buffer borrows. Currently supported on QuickJS backends.
+/// Owner-thread only, outside active access scopes/turns/local scopes/buffer borrows. Currently supported on QuickJS backends.
 pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
     if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
@@ -89,35 +105,19 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     const inst = lease.inst;
     if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (local_scope.currentTurnForInstance(inst) != null) return API_INVALID_ARGUMENT;
-    if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
+    const gate = validateResetPreconditions(inst, id);
+    if (gate != API_OK) return gate;
 
     const runtime = inst.engine_handles.runtime;
     const old_ctx = inst.engine_handles.ctx;
     if (runtime == null or old_ctx == null) return API_INSTANCE_NOT_FOUND;
 
-    // Discard any pending microtasks on the warm runtime while the old context is still valid,
-    // then clear context-bound state before replacing the context.
-    backend.ActiveEngineModule.c_api.jsbay_qjs_clear_pending_jobs(runtime);
-    @import("runtime/timers.zig").cancelAll(inst);
-    api_bind.dropInstance(id);
-    @import("abi/property_keys.zig").dropInstance(id);
-    api_value.resetShardForInstance(inst) catch |err| return switch (err) {
+    // Release all context-bound per-instance resources via the shared teardown helper
+    // while old_ctx is still valid, before replacing the context.
+    engine.releaseContextBoundResources(id, inst, true) catch |err| return switch (err) {
         error.OutOfMemory => API_OUT_OF_MEMORY,
         error.Failed => API_INVALID_ARGUMENT,
     };
-    @import("script/cjs.zig").uninstall(id);
-    @import("runtime/ref_admission.zig").forceResetBookkeeping(&inst.ref_bookkeeping);
-    @import("backend/console_timers.zig").deinitInstance(id);
-
-    if (inst.global_snapshot_atoms) |atoms| {
-        backend.ActiveEngineModule.c_api.jsbay_qjs_free_global_snapshot(old_ctx, atoms, inst.global_snapshot_len);
-        inst.global_snapshot_atoms = null;
-        inst.global_snapshot_len = 0;
-    }
 
     ActiveEngine.freeContext(old_ctx);
     const new_ctx = ActiveEngine.newContext(runtime) orelse {
@@ -133,7 +133,7 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
 }
 
 /// Snapshot the current set of own properties on globalThis so jsbay_engine_reset_globals can later delete any user-added globals in microseconds without rebuilding JS intrinsics.
-/// Owner-thread only, outside active turns/local scopes/buffer borrows. Supported on QuickJS backends.
+/// Owner-thread only, outside active access scopes/turns/local scopes/buffer borrows. Supported on QuickJS backends.
 pub export fn jsbay_engine_snapshot_globals(engine_raw: u64) c_int {
     if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
     if (host_wake.isNotifying()) return API_INVALID_ARGUMENT;
@@ -143,11 +143,8 @@ pub export fn jsbay_engine_snapshot_globals(engine_raw: u64) c_int {
     const inst = lease.inst;
     if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (local_scope.currentTurnForInstance(inst) != null) return API_INVALID_ARGUMENT;
-    if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
+    const gate = validateResetPreconditions(inst, id);
+    if (gate != API_OK) return gate;
 
     const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
     const c = backend.ActiveEngineModule.c_api;
@@ -162,7 +159,7 @@ pub export fn jsbay_engine_snapshot_globals(engine_raw: u64) c_int {
     return API_OK;
 }
 
-/// Fast warm-context global reset: deletes any own properties added to globalThis since jsbay_engine_snapshot_globals, cancels pending timers, and revokes retained values without destroying JS intrinsics.
+/// Fast warm-context global reset: deletes any own properties added to globalThis since jsbay_engine_snapshot_globals, cancels pending timers/async promises/jobs, and revokes retained values without destroying JS intrinsics.
 /// Note: does not revert mutations to built-in prototypes (e.g. Object.prototype); use jsbay_engine_reset_context for full intrinsic isolation against untrusted scripts.
 pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
@@ -173,16 +170,15 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     const inst = lease.inst;
     if (inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
     const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
-    if (engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (local_scope.currentTurnForInstance(inst) != null) return API_INVALID_ARGUMENT;
-    if (inst.loop.scheduler.isTurnActive() or !inst.loop.scheduler.allowsQueuedWork()) return API_INVALID_ARGUMENT;
+    const gate = validateResetPreconditions(inst, id);
+    if (gate != API_OK) return gate;
 
     const ctx = inst.engine_handles.ctx orelse return API_INSTANCE_NOT_FOUND;
     const c = backend.ActiveEngineModule.c_api;
     if (inst.engine_handles.runtime) |rt| c.jsbay_qjs_clear_pending_jobs(rt);
+    @import("abi/api_async.zig").cancelForInstance(@import("types.zig").InstanceId.fromInt(id));
     if (inst.timers.entries.count() != 0) @import("runtime/timers.zig").cancelAll(inst);
+    @import("backend/console_timers.zig").deinitInstance(id);
     api_value.resetShardForInstance(inst) catch |err| return switch (err) {
         error.OutOfMemory => API_OUT_OF_MEMORY,
         error.Failed => API_INVALID_ARGUMENT,

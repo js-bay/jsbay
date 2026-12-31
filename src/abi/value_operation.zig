@@ -81,6 +81,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         threadlocal var active_access_frame: ?*AccessFrame = null;
 
+        pub fn hasActiveAccessFrame(id: i32) bool {
+            return findFastFrame(id) != null;
+        }
+
         fn findFastFrame(id: i32) ?*AccessFrame {
             var cur = active_access_frame;
             while (cur) |frame| : (cur = frame.previous) {
