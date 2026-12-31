@@ -425,3 +425,130 @@ test "c_api: reset_context retires CommonJS state so it can be cleanly reinstall
     try std.testing.expect(cjs.install(internal_id, &loader));
     try helpers.expectEvalEquals(internal_id, "typeof require", "function");
 }
+
+test "c_api: reset_globals refreshes surviving native binding shard after retained handle allocation" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    const Host = struct {
+        calls: usize = 0,
+        last_argc: usize = 0,
+        fn cb(_: u64, ud: ?*anyopaque, _: u64, argc: usize, argv: ?[*]const u64, out_val: *u64, out_exc: *u64) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.calls += 1;
+            self.last_argc = argc;
+            out_exc.* = 0;
+            out_val.* = if (argc > 0 and argv != null) argv.?[0] else 0;
+            return API_OK;
+        }
+    };
+    var host = Host{};
+    var fn_h: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_bind_local(id, textArg("survivingHost"), Host.cb, &host, null, &fn_h, &exc));
+    defer if (fn_h != 0) {
+        _ = c_api.jsbay_value_release(fn_h);
+    };
+
+    const snap_rc = c_api.jsbay_engine_snapshot_globals(id);
+    if (snap_rc == c_api.API_UNSUPPORTED) return error.SkipZigTest;
+    try std.testing.expectEqual(API_OK, snap_rc);
+
+    // Allocate a retained object handle so the value shard has allocated pages and reset_globals retires it.
+    var retained_obj: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(id, textArg("globalThis.tmpObj = { a: 1 }; tmpObj"), textArg("alloc.js"), null, &retained_obj, &exc));
+    try std.testing.expect(retained_obj != 0);
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_reset_globals(id));
+
+    // Invoking the surviving binding must use the refreshed shard cleanly without UAF.
+    var res: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(id, textArg("survivingHost({ k: 1 }, { k: 2 }).k"), textArg("call.js"), null, &res, &exc));
+    defer if (res != 0) {
+        _ = c_api.jsbay_value_release(res);
+    };
+    try std.testing.expectEqual(@as(usize, 1), host.calls);
+    try std.testing.expectEqual(@as(usize, 2), host.last_argc);
+}
+
+test "c_api: reset_context discards pending microtask jobs from interrupted checkpoint" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    // Queue a microtask and interrupt before it drains so the runtime retains a pending job.
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_set_execution_time_limit(id, 5));
+    var out: u64 = 0;
+    var exc: u64 = 0;
+    const rc_eval = c_api.jsbay_engine_evaluate(
+        id,
+        textArg("Promise.resolve().then(() => { globalThis.__leaked_job = 1; }); while (true) {}"),
+        textArg("pending_job.js"),
+        null,
+        &out,
+        &exc,
+    );
+    if (out != 0) _ = c_api.jsbay_value_release(out);
+    if (exc != 0) _ = c_api.jsbay_value_release(exc);
+    try std.testing.expect(rc_eval != API_OK);
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_set_execution_time_limit(id, 0));
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_clear_interrupt(id));
+
+    const rc_reset = c_api.jsbay_engine_reset_context(id);
+    if (rc_reset == c_api.API_UNSUPPORTED) return error.SkipZigTest;
+    try std.testing.expectEqual(API_OK, rc_reset);
+
+    // Run a fresh evaluation (which performs a microtask checkpoint) and verify no stale job ran.
+    try helpers.expectEvalEquals(helpers.internalId(id), "1 + 1", "2");
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof globalThis.__leaked_job", "undefined");
+}
+
+test "c_api: local_call_fixed clears out_value on QuickJS fast-path OOM" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    var fn_h: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(id, textArg("(s) => s"), textArg("id.js"), null, &fn_h, &exc));
+    defer if (fn_h != 0) {
+        _ = c_api.jsbay_value_release(fn_h);
+    };
+
+    const Scope = struct {
+        eng: u64,
+        fn_h: u64,
+        hit_oom: bool = false,
+        err: ?anyerror = null,
+
+        fn run(scope: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            var local_fn: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.fn_h, &local_fn) != API_OK) {
+                self.err = error.ImportFailed;
+                return API_OK;
+            }
+            var sso_str: u64 = 0;
+            if (c_api.jsbay_local_new_string(scope, textArg("hello"), &sso_str) != API_OK) {
+                self.err = error.StringCreateFailed;
+                return API_OK;
+            }
+            if (c_api.jsbay_engine_set_memory_limit(self.eng, 1) != API_OK) return API_OK;
+            defer _ = c_api.jsbay_engine_set_memory_limit(self.eng, 0);
+
+            var out_val: u64 = 0xdead_beef;
+            var out_exc: u64 = 0xfeed_face;
+            const status = c_api.jsbay_local_call_1(scope, local_fn, 0, sso_str, &out_val, &out_exc);
+            if (status != API_OK) {
+                if (out_val != 0 or out_exc != 0) {
+                    self.err = error.OutParamNotCleared;
+                    return API_OK;
+                }
+                self.hit_oom = true;
+            }
+            return API_OK;
+        }
+    };
+    var scope_ctx = Scope{ .eng = id, .fn_h = fn_h };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_local_scope(id, Scope.run, &scope_ctx));
+    if (scope_ctx.err) |e| return e;
+    try std.testing.expect(scope_ctx.hit_oom);
+}
