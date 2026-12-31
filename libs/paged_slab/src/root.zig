@@ -651,6 +651,20 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 return .{ .reclaim = .{ .value = payload, .tag = ref.tag } };
             }
 
+            /// Revoke all live/revoked slots, advance slot generations (retiring slots at MAX_GEN), and free all pages in place without reallocating the Shard or retiring its route.
+            /// Infallible and allocation-free; O(1) no-op when no pages have been allocated.
+            pub fn resetInPlace(
+                self: *Shard,
+                destroy_ctx: anytype,
+                comptime destroyFn: anytype,
+            ) void {
+                if (self.pages_head == null) return;
+                releaseShardPages(self, destroy_ctx, destroyFn);
+                self.pages_head = null;
+                self.free_head = SENTINEL_FREE;
+                self.live_count = 0;
+            }
+
             pub fn abortReclaim(self: *Shard, ref: SlotRef, item: ReclaimedItem) void {
                 if (ref.page_id >= Config.max_pages) return;
                 const page = page_ptrs[ref.page_id].load(.monotonic) orelse return;
@@ -950,7 +964,18 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             }
             const s = shard.?;
             const route_id = s.route_id;
+            releaseShardPages(s, destroy_ctx, destroyFn);
+            dir_mutex.lock();
+            finishRouteRetireLocked(route_id);
+            dir_mutex.unlock();
+            s.allocator.destroy(s);
+        }
 
+        fn releaseShardPages(
+            s: *Shard,
+            destroy_ctx: anytype,
+            comptime destroyFn: anytype,
+        ) void {
             var cur_page = s.pages_head;
             while (cur_page) |page| {
                 const meta = &page_metas[page.page_id];
@@ -995,7 +1020,6 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 if (has_usable) releasePageIdLocked(page.page_id);
                 cur_page = page.next_in_shard;
             }
-            finishRouteRetireLocked(route_id);
             dir_mutex.unlock();
 
             var free_page = s.pages_head;
@@ -1004,7 +1028,6 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
                 s.allocator.destroy(page);
                 free_page = next;
             }
-            s.allocator.destroy(s);
         }
 
         inline fn resolveLiveSnapshot(
