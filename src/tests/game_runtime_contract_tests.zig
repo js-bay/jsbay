@@ -588,6 +588,7 @@ test "c_api: reset_context rejects reentrant reset and destroy from binding fina
         nested_reset_globals: c_int = API_OK,
         nested_snapshot: c_int = API_OK,
         nested_destroy: c_int = API_OK,
+        nested_eval: c_int = API_OK,
 
         fn cb(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_val: *u64, out_exc: *u64) callconv(.c) c_int {
             out_val.* = 0;
@@ -602,6 +603,18 @@ test "c_api: reset_context rejects reentrant reset and destroy from binding fina
             self.nested_reset_globals = c_api.jsbay_engine_reset_globals(self.eng);
             self.nested_snapshot = c_api.jsbay_engine_snapshot_globals(self.eng);
             self.nested_destroy = c_api.jsbay_engine_destroy(self.eng);
+            var out: u64 = 0;
+            var exc: u64 = 0;
+            self.nested_eval = c_api.jsbay_engine_evaluate(
+                self.eng,
+                textArg("setTimeout(() => { globalThis.__leaked_timer = 1; }, 0); 1"),
+                textArg("fin_timer.js"),
+                null,
+                &out,
+                &exc,
+            );
+            if (out != 0) _ = c_api.jsbay_value_release(out);
+            if (exc != 0) _ = c_api.jsbay_value_release(exc);
         }
     };
     var st = State{ .eng = id };
@@ -616,6 +629,8 @@ test "c_api: reset_context rejects reentrant reset and destroy from binding fina
     try std.testing.expectEqual(API_INVALID_ARGUMENT, st.nested_reset_globals);
     try std.testing.expectEqual(API_INVALID_ARGUMENT, st.nested_snapshot);
     try std.testing.expectEqual(API_INVALID_ARGUMENT, st.nested_destroy);
+    try std.testing.expect(st.nested_eval != API_OK);
+    try helpers.expectEvalEquals(helpers.internalId(id), "typeof globalThis.__leaked_timer", "undefined");
     try helpers.expectEvalEquals(helpers.internalId(id), "10 + 5", "15");
 }
 

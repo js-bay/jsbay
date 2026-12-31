@@ -82,6 +82,14 @@ pub const EngineInstance = struct {
         return @atomicLoad(bool, &self.teardown_pending, .acquire);
     }
 
+    pub fn isResetInProgressAtomic(self: *const EngineInstance) bool {
+        return @atomicLoad(bool, &self.reset_in_progress, .acquire);
+    }
+
+    pub fn setResetInProgress(self: *EngineInstance, active: bool) void {
+        @atomicStore(bool, &self.reset_in_progress, active, .release);
+    }
+
     pub const OP_FLAG_TEARDOWN: u32 = 1 << 0;
     pub const OP_FLAG_ABORT: u32 = 1 << 1;
     pub const OP_FLAG_LOOP_FAILED: u32 = 1 << 2;
@@ -106,6 +114,7 @@ pub const EngineInstance = struct {
     c_destroy_started: bool = false,
     /// Mirror admission closure for fast paths that cannot take the registry mutex.
     teardown_pending: bool = false,
+    reset_in_progress: bool = false,
     control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
     value_shard: ?*anyopaque = null,
     property_keys: ?*anyopaque = null,
@@ -388,6 +397,14 @@ pub fn isTeardownPending(instance_id: i32) bool {
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return true;
     return inst.lifecycle != .live;
+}
+
+/// Checked by central owner-thread admission to block JS execution and resource creation while context/global reset is cleaning up.
+pub fn isResetInProgress(instance_id: i32) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    return inst.isResetInProgressAtomic();
 }
 
 /// Access an instance with a short operation. Lock is held only for the call. IMPORTANT: Do NOT call JS execution or anything that may trigger JS callbacks inside — that would deadlock.
