@@ -866,7 +866,7 @@ pub fn releaseContextBoundResources(
     instance_id: i32,
     instance: *instance_map.EngineInstance,
     comptime reset_shard: bool,
-) !void {
+) void {
     @import("inspector/root.zig").dropInstance(instance_id);
     debugger_mod.detach(instance_id);
     @import("abi/api_bind.zig").dropInstance(instance_id);
@@ -879,7 +879,7 @@ pub fn releaseContextBoundResources(
     timers.cancelAll(instance);
     @import("abi/property_keys.zig").dropInstance(instance_id);
     if (reset_shard) {
-        try @import("abi/api_value.zig").resetShardForInstance(instance);
+        @import("abi/api_value.zig").resetShardForInstance(instance);
     } else {
         @import("abi/api_value.zig").dropInstance(instance_id);
     }
@@ -908,7 +908,7 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     }
     instance.task_queue.clear(instance.allocator);
     instance.task_mutex.unlock();
-    releaseContextBoundResources(instance_id, instance, false) catch unreachable;
+    releaseContextBoundResources(instance_id, instance, false);
     @import("runtime/promise.zig").dropHermesErrorObserver(instance_id);
     @import("runtime/promise.zig").dropEscargotErrorObserver(instance_id);
     _ = @import("runtime/runtime_control.zig").deinitForInstance(instance_id, instance);

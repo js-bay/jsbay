@@ -150,10 +150,7 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
 
     // Release all context-bound per-instance resources via the shared teardown helper
     // while old_ctx is still valid, before replacing the context.
-    engine.releaseContextBoundResources(id, inst, true) catch |err| return switch (err) {
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.Failed => API_INVALID_ARGUMENT,
-    };
+    engine.releaseContextBoundResources(id, inst, true);
 
     inst.engine_handles.ctx = null;
     ActiveEngine.freeContext(old_ctx);
@@ -230,10 +227,7 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     @import("abi/api_async.zig").cancelForInstance(@import("types.zig").InstanceId.fromInt(id));
     if (inst.timers.entries.count() != 0) @import("runtime/timers.zig").cancelAll(inst);
     @import("backend/console_timers.zig").deinitInstance(id);
-    api_value.resetShardForInstance(inst) catch |err| return switch (err) {
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.Failed => API_INVALID_ARGUMENT,
-    };
+    api_value.resetShardForInstance(inst);
     const rc = c.jsbay_qjs_reset_globals(ctx, inst.global_snapshot_atoms, inst.global_snapshot_len);
     if (rc == -1) return API_OUT_OF_MEMORY;
     if (rc != 0) return API_INVALID_ARGUMENT;
