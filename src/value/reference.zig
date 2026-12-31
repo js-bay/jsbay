@@ -157,6 +157,8 @@ pub const WeakCell = struct {
     val: ActiveEngine.Value,
     /// Non-null for object-kind cells with a successfully-attached watcher.
     watcher: ?*WatcherData = null,
+    /// True when an object target could not attach a true weak watcher (e.g. frozen/non-extensible object or Proxy on QuickJS) and fell back to strong retention.
+    strong_object_fallback: bool = false,
     released: bool = false,
 
     fn releaseValue(entry: *instance_map.RefEntry) void {
@@ -358,6 +360,7 @@ pub fn Weak(comptime T: type) type {
                 if (!weakBackendAttach(ctx, cell, v)) {
                     // Fallback: the backend couldn't install a weak watcher (e.g. non-extensible target). Degrade to strong retention so the Weak is still usable.
                     cell.kind = .primitive;
+                    cell.strong_object_fallback = true;
                     cell.val = ActiveEngine.dupValue(ctx, v);
                 }
             } else {
@@ -378,6 +381,11 @@ pub fn Weak(comptime T: type) type {
 
         pub fn initEmpty(instance_id: i32) Self {
             return Self{ .instance_id = instance_id, .cell = null };
+        }
+
+        pub fn isStrongObjectFallback(self: Self) bool {
+            const cell = self.cell orelse return false;
+            return cell.strong_object_fallback;
         }
 
         /// True when the Weak is unbacked, has been reset, or (for object-kind cells) the target has been collected.
