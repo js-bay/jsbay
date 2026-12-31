@@ -221,6 +221,21 @@ pub fn createWithInitialization(instance_id: i32, config: types.EngineConfig, co
             .log_user_data = config.log_user_data,
         };
         errdefer instance.deinitSynchronization();
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
+            instance.has_weakref_intrinsics = backend.ActiveEngineModule.weak.captureWeakRefIntrinsics(
+                ctx,
+                &instance.weakref_ctor,
+                &instance.weakref_deref,
+            );
+        }
+        errdefer if (comptime backend.active_traits.uses_quickjs_c_api) {
+            backend.ActiveEngineModule.weak.releaseWeakRefIntrinsics(
+                ctx,
+                &instance.weakref_ctor,
+                &instance.weakref_deref,
+                &instance.has_weakref_intrinsics,
+            );
+        };
         loop.setFailFlag(&instance.op_flags, instance_map.EngineInstance.OP_FLAG_LOOP_FAILED);
 
         if (!@import("builtin").is_test) instance.timers.clock_now = loop.now();
@@ -890,6 +905,14 @@ pub fn releaseContextBoundResources(
     @import("backend/console_timers.zig").deinitInstance(instance_id);
     @import("inspector/async_stack.zig").deinitInstance(instance_id);
     if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (instance.engine_handles.ctx != null) {
+            backend.ActiveEngineModule.weak.releaseWeakRefIntrinsics(
+                instance.engine_handles.ctx,
+                &instance.weakref_ctor,
+                &instance.weakref_deref,
+                &instance.has_weakref_intrinsics,
+            );
+        }
         if (instance.global_snapshot_atoms) |atoms| {
             if (instance.engine_handles.ctx != null) {
                 backend.ActiveEngineModule.c_api.jsbay_qjs_free_global_snapshot(instance.engine_handles.ctx, atoms, instance.global_snapshot_len);

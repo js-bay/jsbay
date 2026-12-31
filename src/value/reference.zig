@@ -204,9 +204,9 @@ fn weakBackendIsObject(ctx: ActiveEngine.Context, v: Local) bool {
 }
 
 /// Attempt to install a backend-specific watcher on `v`. On success, populates `cell.watcher` and returns true. On failure (non-extensible target, or alloc failure), returns false and the caller should fall back to strong retention.
-fn weakBackendAttach(ctx: ActiveEngine.Context, cell: *WeakCell, v: Local) bool {
+fn weakBackendAttach(ctx: ActiveEngine.Context, inst: *const instance_map.EngineInstance, cell: *WeakCell, v: Local) bool {
     return switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakAttach(ctx, cell, v),
+        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakAttach(ctx, cell, v, if (inst.has_weakref_intrinsics) inst.weakref_ctor else null),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakAttach(ctx, cell, v),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakAttach(ctx, cell, v),
         .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakAttach(ctx, cell, v),
@@ -215,9 +215,9 @@ fn weakBackendAttach(ctx: ActiveEngine.Context, cell: *WeakCell, v: Local) bool 
 }
 
 /// Return a Value for the target if it is still live, or null if it has been collected / the engine is gone. QuickJS/JSC return a non-retained view; V8/JSVM return an independently retained Value the caller owns.
-fn weakBackendGetLive(ctx: ActiveEngine.Context, cell: *WeakCell) ?Local {
+fn weakBackendGetLive(ctx: ActiveEngine.Context, inst: *const instance_map.EngineInstance, cell: *WeakCell) ?Local {
     return switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakGetLive(ctx, cell),
+        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakGetLive(ctx, cell, if (inst.has_weakref_intrinsics) inst.weakref_deref else null),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakGetLive(ctx, cell),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakGetLive(ctx, cell),
         .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakGetLive(ctx, cell),
@@ -357,7 +357,7 @@ pub fn Weak(comptime T: type) type {
                     .kind = .object,
                     .val = v,
                 };
-                if (!weakBackendAttach(ctx, cell, v)) {
+                if (!weakBackendAttach(ctx, inst, cell, v)) {
                     // Fallback: the backend couldn't install a weak watcher (e.g. non-extensible target). Degrade to strong retention so the Weak is still usable.
                     cell.kind = .primitive;
                     cell.val = ActiveEngine.dupValue(ctx, v);
@@ -390,7 +390,7 @@ pub fn Weak(comptime T: type) type {
             defer op.end();
             if (cell.entry.state.load(.acquire) != @backingInt(instance_map.RefEntryState.linked)) return true;
             if (cell.kind == .object) {
-                return weakBackendGetLive(cell.ctx, cell) == null;
+                return weakBackendGetLive(cell.ctx, op.lease.inst, cell) == null;
             }
             return false;
         }
@@ -405,7 +405,7 @@ pub fn Weak(comptime T: type) type {
             switch (cell.kind) {
                 .primitive => return cell.val,
                 .object => {
-                    return weakBackendGetLive(cell.ctx, cell);
+                    return weakBackendGetLive(cell.ctx, op.lease.inst, cell);
                 },
             }
         }
