@@ -424,8 +424,8 @@ fn testEvalCStringUtf8(
     if (options) |opts| {
         if (opts.out_cache_hit) |hit| hit.* = false;
         if (opts.struct_size < @sizeOf(EvalOptions)) return invalidEvalArguments(out_error, "eval options struct_size is too small");
-        const cache_dir = checkedUtf8(opts.cache_dir) orelse return invalidEvalArguments(out_error, "cache_dir.data is null with non-zero length");
-        const cache_version = checkedUtf8(opts.cache_version) orelse return invalidEvalArguments(out_error, "cache_version.data is null with non-zero length");
+        const cache_dir = checkedUtf8(opts.cache_dir.toUtf8()) orelse return invalidEvalArguments(out_error, "cache_dir.data is null with non-zero length");
+        const cache_version = checkedUtf8(opts.cache_version.toUtf8()) orelse return invalidEvalArguments(out_error, "cache_version.data is null with non-zero length");
         const cache_enabled = cache_dir.len != 0 or cache_version.len != 0;
         if (cache_enabled and (cache_dir.len == 0 or cache_version.len == 0)) return invalidEvalArguments(out_error, "cache_dir and cache_version must both be non-empty");
         if (cache_enabled) {

@@ -150,13 +150,16 @@ fn freeEvalResult(res: types.EvalResult) void {
 const cache_allocator = std.heap.c_allocator;
 
 pub fn readBytes(path: []const u8) ?[]u8 {
+    if (comptime @import("builtin").os.tag == .freestanding) return null;
     return bytecode_cache.read(io.get(), cache_allocator, path);
 }
 
 pub fn writeBytes(path: []const u8, bytes: []const u8) void {
+    if (comptime @import("builtin").os.tag == .freestanding) return;
     bytecode_cache.writeAtomically(io.get(), cache_allocator, path, bytes);
 }
 
 pub fn deleteFile(path: []const u8) void {
+    if (comptime @import("builtin").os.tag == .freestanding) return;
     bytecode_cache.delete(io.get(), cache_allocator, path);
 }

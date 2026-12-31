@@ -180,14 +180,15 @@ pub fn maybeFireMemoryLimit(id: i32, status: c_int) void {
 }
 
 pub const Utf8 = @import("abi/string_types.zig").Utf8;
+pub const Utf8Field = @import("abi/string_types.zig").Utf8Field;
 pub const Utf16 = @import("abi/string_types.zig").Utf16;
 pub const Utf16Buffer = @import("abi/string_types.zig").Utf16Buffer;
 pub const Bytes = @import("abi/string_types.zig").Bytes;
 
 pub const EvalOptions = extern struct {
     struct_size: u32,
-    cache_dir: Utf8,
-    cache_version: Utf8,
+    cache_dir: Utf8Field,
+    cache_version: Utf8Field,
     out_cache_hit: ?*bool,
 };
 

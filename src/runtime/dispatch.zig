@@ -232,6 +232,9 @@ const TeardownQueue = struct {
         defer mu.unlock();
         if (comptime @import("builtin").os.tag == .freestanding) {
             initialized = true;
+            mu.unlock();
+            action.func(action.instance_id, action.generation);
+            mu.lock();
             return;
         }
         if (!initialized) {

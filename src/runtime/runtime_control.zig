@@ -1068,8 +1068,8 @@ pub fn isHardInterruptOrManualLimitExpired(instance_id: i32) bool {
     if (!isHandlerReady(state)) return false;
     const intr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     if (intr.load(.monotonic) != 0) return true;
-    const manual_ptr: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
-    const shutdown_ptr: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const manual_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.deadline_ms);
+    const shutdown_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     const manual = manual_ptr.load(.monotonic);
     const shutdown = shutdown_ptr.load(.monotonic);
     if (manual == 0 and shutdown == 0) return false;

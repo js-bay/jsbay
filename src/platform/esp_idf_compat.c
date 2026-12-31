@@ -96,79 +96,121 @@ void jsbay_platform_mutex_deinit(uintptr_t *slot) {
     }
 }
 
-typedef struct {
-    volatile uint32_t gen;
+/* Allocation-free waiter registry: *slot stores the 32-bit generation directly, and blocked tasks
+ * link stack-allocated static binary semaphores into a list protected by a statically allocated mutex.
+ * Signal, broadcast, generation, and destroy never allocate and never abort under heap pressure. */
+typedef struct jsbay_wait_node {
+    uintptr_t *slot;
     SemaphoreHandle_t sem;
-} jsbay_esp_waiter_t;
+    StaticSemaphore_t sem_buf;
+    struct jsbay_wait_node *next;
+} jsbay_wait_node_t;
 
-static jsbay_esp_waiter_t *ensure_waiter(uintptr_t *slot) {
-    jsbay_esp_waiter_t *w = (jsbay_esp_waiter_t *)(*slot);
-    if (w != NULL) return w;
-    jsbay_esp_waiter_t *created = (jsbay_esp_waiter_t *)calloc(1, sizeof(jsbay_esp_waiter_t));
-    if (created == NULL) abort();
-    created->sem = xSemaphoreCreateBinary();
-    if (created->sem == NULL) abort();
+static StaticSemaphore_t g_waiter_lock_buf;
+static SemaphoreHandle_t g_waiter_lock = NULL;
+static jsbay_wait_node_t *g_waiter_head = NULL;
+
+static SemaphoreHandle_t ensure_waiter_lock(void) {
+    SemaphoreHandle_t lock = g_waiter_lock;
+    if (lock != NULL) return lock;
     portENTER_CRITICAL(&g_init_mux);
-    if (*slot == 0) {
-        *slot = (uintptr_t)created;
-        w = created;
-        created = NULL;
-    } else {
-        w = (jsbay_esp_waiter_t *)(*slot);
+    if (g_waiter_lock == NULL) {
+        g_waiter_lock = xSemaphoreCreateMutexStatic(&g_waiter_lock_buf);
     }
+    lock = g_waiter_lock;
     portEXIT_CRITICAL(&g_init_mux);
-    if (created != NULL) {
-        vSemaphoreDelete(created->sem);
-        free(created);
-    }
-    return w;
+    return lock;
 }
 
 void jsbay_platform_waiter_destroy(uintptr_t *slot) {
-    jsbay_esp_waiter_t *w = (jsbay_esp_waiter_t *)(*slot);
-    if (w != NULL) {
-        *slot = 0;
-        if (w->sem != NULL) vSemaphoreDelete(w->sem);
-        free(w);
-    }
+    SemaphoreHandle_t lock = ensure_waiter_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    *slot = 0;
+    xSemaphoreGive(lock);
 }
 
 uint32_t jsbay_platform_waiter_generation(uintptr_t *slot) {
-    jsbay_esp_waiter_t *w = ensure_waiter(slot);
-    return w->gen;
+    SemaphoreHandle_t lock = ensure_waiter_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    uint32_t gen = (uint32_t)(*slot);
+    xSemaphoreGive(lock);
+    return gen;
 }
 
 void jsbay_platform_waiter_signal(uintptr_t *slot) {
-    jsbay_esp_waiter_t *w = ensure_waiter(slot);
-    portENTER_CRITICAL(&g_atomic64_mux);
-    w->gen += 1;
-    portEXIT_CRITICAL(&g_atomic64_mux);
-    xSemaphoreGive(w->sem);
+    SemaphoreHandle_t lock = ensure_waiter_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    *slot = (uintptr_t)((uint32_t)(*slot) + 1u);
+    for (jsbay_wait_node_t *n = g_waiter_head; n != NULL; n = n->next) {
+        if (n->slot == slot) {
+            xSemaphoreGive(n->sem);
+            break;
+        }
+    }
+    xSemaphoreGive(lock);
 }
 
 void jsbay_platform_waiter_broadcast(uintptr_t *slot) {
-    jsbay_platform_waiter_signal(slot);
+    SemaphoreHandle_t lock = ensure_waiter_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    *slot = (uintptr_t)((uint32_t)(*slot) + 1u);
+    for (jsbay_wait_node_t *n = g_waiter_head; n != NULL; n = n->next) {
+        if (n->slot == slot) {
+            xSemaphoreGive(n->sem);
+        }
+    }
+    xSemaphoreGive(lock);
 }
 
 int jsbay_platform_waiter_wait(uintptr_t *slot, uint32_t expected, int64_t timeout_ms) {
-    jsbay_esp_waiter_t *w = ensure_waiter(slot);
-    if (w->gen != expected) return 1;
-    if (timeout_ms == 0) return w->gen != expected ? 1 : 0;
+    SemaphoreHandle_t lock = ensure_waiter_lock();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if ((uint32_t)(*slot) != expected) {
+        xSemaphoreGive(lock);
+        return 1;
+    }
+    if (timeout_ms == 0) {
+        xSemaphoreGive(lock);
+        return 0;
+    }
+    jsbay_wait_node_t node;
+    node.slot = slot;
+    node.sem = xSemaphoreCreateBinaryStatic(&node.sem_buf);
+    node.next = g_waiter_head;
+    g_waiter_head = &node;
+    xSemaphoreGive(lock);
+
     uint64_t start = jsbay_platform_monotonic_ms();
+    int changed = 0;
     for (;;) {
-        if (w->gen != expected) return 1;
         TickType_t wait_ticks = portMAX_DELAY;
         if (timeout_ms > 0) {
             uint64_t elapsed = jsbay_platform_monotonic_ms() - start;
-            if (elapsed >= (uint64_t)timeout_ms) return w->gen != expected ? 1 : 0;
+            if (elapsed >= (uint64_t)timeout_ms) break;
             uint64_t rem = (uint64_t)timeout_ms - elapsed;
             wait_ticks = pdMS_TO_TICKS((uint32_t)(rem > 0x7fffffffULL ? 0x7fffffffULL : rem));
             if (wait_ticks == 0) wait_ticks = 1;
         }
-        xSemaphoreTake(w->sem, wait_ticks);
-        if (w->gen != expected) return 1;
+        xSemaphoreTake(node.sem, wait_ticks);
+        xSemaphoreTake(lock, portMAX_DELAY);
+        changed = ((uint32_t)(*slot) != expected) ? 1 : 0;
+        xSemaphoreGive(lock);
+        if (changed) break;
         if (timeout_ms > 0 && (jsbay_platform_monotonic_ms() - start) >= (uint64_t)timeout_ms) {
-            return w->gen != expected ? 1 : 0;
+            break;
         }
     }
+
+    xSemaphoreTake(lock, portMAX_DELAY);
+    jsbay_wait_node_t **pp = &g_waiter_head;
+    while (*pp != NULL) {
+        if (*pp == &node) {
+            *pp = node.next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    changed = ((uint32_t)(*slot) != expected) ? 1 : 0;
+    xSemaphoreGive(lock);
+    return changed;
 }

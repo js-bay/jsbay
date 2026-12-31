@@ -28,6 +28,24 @@ else
         }
     };
 
+// Embedded C struct fields (e.g. jsbay_engine_evaluate_options_t) must preserve natural C alignment
+// (4-byte on RV32) rather than packed struct(u64)'s 8-byte alignment used only for by-value parameters.
+pub const Utf8Field = extern struct {
+    data: ?[*]const u8,
+    len: usize,
+
+    pub inline fn ptr(self: @This()) ?[*]const u8 {
+        return self.data;
+    }
+
+    pub inline fn toUtf8(self: @This()) Utf8 {
+        return if (builtin.cpu.arch == .riscv32)
+            .{ .data = if (self.data) |p| @intFromPtr(p) else 0, .len = self.len }
+        else
+            .{ .data = self.data, .len = self.len };
+    }
+};
+
 pub const Utf16 = if (builtin.cpu.arch == .riscv32)
     packed struct(u64) {
         data: usize,
