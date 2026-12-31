@@ -114,10 +114,18 @@ pub fn localCallFixed(
     out_value: *u64,
     out_exception: *u64,
 ) ScopeError!void {
-    out_value.* = 0;
-    out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return error.StaleValue;
-    const op_flags = try checkScopeOperationalWithFlags(frame);
+    const frame = findActiveScope(scope) orelse {
+        @branchHint(.cold);
+        out_value.* = 0;
+        out_exception.* = 0;
+        return error.StaleValue;
+    };
+    const op_flags = checkScopeOperationalWithFlags(frame) catch |err| {
+        @branchHint(.cold);
+        out_value.* = 0;
+        out_exception.* = 0;
+        return err;
+    };
     return localCallFixedWithFrame(argc, frame, op_flags, fn_local, this_local, args_fixed, out_value, out_exception);
 }
 
@@ -235,7 +243,87 @@ inline fn qjsNumberFromHyperDouble(comptime m: type, d: f64) m.qjs.JSValue {
     return .{ .u = .{ .float64 = d }, .tag = m.qjs.JS_TAG_FLOAT64 };
 }
 
+const FastArgResult = enum(u8) { ok, fallback, oom };
+
+noinline fn resolveQjsFastOtherSlow(
+    comptime m: type,
+    frame: *LocalFrame,
+    raw_arg: u64,
+    out_val: *m.qjs.JSValue,
+    sso_mask: *u8,
+    idx: usize,
+) FastArgResult {
+    @branchHint(.cold);
+    const hv = HyperValue{ .raw = raw_arg };
+    if (hv.isSso()) {
+        var sso_buf: [6]u8 = undefined;
+        const bytes = ls.sso_api.copyValidatedSso(hv, &sso_buf) orelse return .fallback;
+        const s = m.qjs.JS_NewStringLen(frame.ctx, if (bytes.len == 0) "" else bytes.ptr, bytes.len);
+        if (m.c_api.jsIsException(s)) {
+            _ = m.qjs.JS_GetException(frame.ctx);
+            return .oom;
+        }
+        out_val.* = s;
+        sso_mask.* |= @as(u8, 1) << @intCast(idx);
+        return .ok;
+    }
+    if (hv.isUndefined()) {
+        out_val.* = m.c_api.JS_UNDEFINED;
+        return .ok;
+    }
+    if (hv.isNull()) {
+        out_val.* = m.c_api.JS_NULL;
+        return .ok;
+    }
+    if (hv.isBool()) {
+        out_val.* = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool()));
+        return .ok;
+    }
+    return .fallback;
+}
+
+inline fn resolveQjsFastArg(
+    comptime m: type,
+    frame: *LocalFrame,
+    raw_arg: u64,
+    out_val: *m.qjs.JSValue,
+    max_ceil: *usize,
+    sso_mask: *u8,
+    idx: usize,
+) FastArgResult {
+    const hv = HyperValue{ .raw = raw_arg };
+    if (hv.isDouble()) {
+        out_val.* = qjsNumberFromHyperDouble(m, hv.asFloat());
+        return .ok;
+    }
+    if (decodeLocalSlot(raw_arg)) |ad| {
+        const ah: usize = ad.hint;
+        if (ah < ls.INLINE_SLOTS_CAP and ah < frame.cursor and frame.inline_tokens[ah] == ad.token) {
+            out_val.* = frame.inline_vals[ah];
+            if (ah + 1 > max_ceil.*) max_ceil.* = ah + 1;
+            return .ok;
+        }
+        return .fallback;
+    }
+    if (hv.isInt32()) {
+        out_val.* = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32());
+        return .ok;
+    }
+    return resolveQjsFastOtherSlow(m, frame, raw_arg, out_val, sso_mask, idx);
+}
+
+noinline fn freeQjsSsoArgs(comptime m: type, ctx: ActiveEngine.Context, arg_vals: *[8]m.qjs.JSValue, sso_mask: u8) void {
+    @branchHint(.cold);
+    var mask = sso_mask;
+    while (mask != 0) {
+        const bit: usize = @ctz(mask);
+        mask &= mask - 1;
+        m.c_api.jsbay_qjs_JS_FreeValue(ctx, arg_vals[bit]);
+    }
+}
+
 inline fn tryQjsFastCall(
+    comptime fixed_argc: ?usize,
     frame: *LocalFrame,
     op_flags: u32,
     fn_local: u64,
@@ -247,7 +335,8 @@ inline fn tryQjsFastCall(
     if (comptime !backend.active_traits.uses_quickjs_c_api) return false;
     const m = backend.ActiveEngineModule;
     if (comptime !(@hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64"))) return false;
-    if (raw_args.len > 8 or this_local != hyper_value.VAL_UNDEFINED.raw or !frame.in_turn) return false;
+    const argc: usize = if (fixed_argc) |n| n else raw_args.len;
+    if (argc > 8 or this_local != hyper_value.VAL_UNDEFINED.raw or !frame.in_turn) return false;
     if ((op_flags & (ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN | ls.instance_map.EngineInstance.OP_FLAG_ABORT)) != 0) return false;
     const ts = frame.turn_state orelse return false;
     if (ts.terminated) return false;
@@ -259,37 +348,48 @@ inline fn tryQjsFastCall(
     const saved_ceil = frame.pinned_ceil;
     var max_ceil = @max(saved_ceil, fn_hint + 1);
     var arg_vals: [8]m.qjs.JSValue = undefined;
-    for (raw_args, 0..) |raw_arg, idx| {
-        if (decodeLocalSlot(raw_arg)) |ad| {
-            const ah: usize = ad.hint;
-            if (ah < ls.INLINE_SLOTS_CAP and ah < frame.cursor and frame.inline_tokens[ah] == ad.token) {
-                arg_vals[idx] = frame.inline_vals[ah];
-                max_ceil = @max(max_ceil, ah + 1);
-                continue;
+    var sso_mask: u8 = 0;
+
+    if (comptime fixed_argc) |n| {
+        inline for (0..n) |idx| {
+            switch (resolveQjsFastArg(m, frame, raw_args[idx], &arg_vals[idx], &max_ceil, &sso_mask, idx)) {
+                .ok => {},
+                .fallback => {
+                    if (sso_mask != 0) freeQjsSsoArgs(m, frame.ctx, &arg_vals, sso_mask);
+                    return false;
+                },
+                .oom => {
+                    if (sso_mask != 0) freeQjsSsoArgs(m, frame.ctx, &arg_vals, sso_mask);
+                    return error.OutOfMemory;
+                },
             }
-            return false;
         }
-        const hv = HyperValue{ .raw = raw_arg };
-        if (hv.isDouble()) {
-            arg_vals[idx] = qjsNumberFromHyperDouble(m, hv.asFloat());
-        } else if (hv.isInt32()) {
-            arg_vals[idx] = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32());
-        } else if (hv.isUndefined()) {
-            arg_vals[idx] = m.c_api.JS_UNDEFINED;
-        } else if (hv.isNull()) {
-            arg_vals[idx] = m.c_api.JS_NULL;
-        } else if (hv.isBool()) {
-            arg_vals[idx] = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool()));
-        } else {
-            return false;
+    } else {
+        for (raw_args, 0..) |raw_arg, idx| {
+            switch (resolveQjsFastArg(m, frame, raw_arg, &arg_vals[idx], &max_ceil, &sso_mask, idx)) {
+                .ok => {},
+                .fallback => {
+                    if (sso_mask != 0) freeQjsSsoArgs(m, frame.ctx, &arg_vals, sso_mask);
+                    return false;
+                },
+                .oom => {
+                    if (sso_mask != 0) freeQjsSsoArgs(m, frame.ctx, &arg_vals, sso_mask);
+                    return error.OutOfMemory;
+                },
+            }
         }
     }
 
-    frame.pinned_ceil = max_ceil;
-    frame.bumpMutationEpoch();
-    const argv_ptr: [*c]m.qjs.JSValue = if (raw_args.len == 0) null else &arg_vals;
-    const raw = m.qjs.JS_Call(frame.ctx, fn_val, m.c_api.JS_UNDEFINED, @intCast(raw_args.len), argv_ptr);
-    frame.pinned_ceil = saved_ceil;
+    const need_ceil = max_ceil != saved_ceil;
+    if (need_ceil) frame.pinned_ceil = max_ceil;
+    if (frame.pending_utf8_bytes != null or frame.pending_json_bytes != null or frame.prev != null) {
+        @branchHint(.cold);
+        frame.bumpMutationEpoch();
+    }
+    const argv_ptr: [*c]m.qjs.JSValue = if (argc == 0) null else &arg_vals;
+    const raw = m.qjs.JS_Call(frame.ctx, fn_val, m.c_api.JS_UNDEFINED, @intCast(argc), argv_ptr);
+    if (need_ceil) frame.pinned_ceil = saved_ceil;
+    if (sso_mask != 0) freeQjsSsoArgs(m, frame.ctx, &arg_vals, sso_mask);
     if (m.c_api.jsIsException(raw)) {
         @branchHint(.cold);
         const exc = m.qjs.JS_GetException(frame.ctx);
@@ -302,17 +402,23 @@ inline fn tryQjsFastCall(
             ActiveEngine.freeValue(frame.ctx, exc);
             return error.InstanceNotFound;
         }
+        out_value.* = 0;
         out_exception.* = captureOwnedBackendResult(frame, exc) orelse return error.OutOfMemory;
         return error.Exception;
     }
     if ((frame.inst.op_flags.load(.acquire) & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) {
         @branchHint(.cold);
+        out_value.* = 0;
         ts.terminated = true;
         ts.aborted_err = error.InstanceNotFound;
         if (raw.tag < 0) ActiveEngine.freeValue(frame.ctx, raw);
         return error.InstanceNotFound;
     }
-    out_value.* = captureOwnedBackendResult(frame, raw) orelse return error.OutOfMemory;
+    out_value.* = captureOwnedBackendResult(frame, raw) orelse {
+        @branchHint(.cold);
+        out_value.* = 0;
+        return error.OutOfMemory;
+    };
     return true;
 }
 
@@ -326,10 +432,23 @@ pub inline fn localCallFixedWithFrame(
     out_value: *u64,
     out_exception: *u64,
 ) ScopeError!void {
-    out_value.* = 0;
     out_exception.* = 0;
+    if (try tryQjsFastCall(argc, frame, op_flags, fn_local, this_local, &args_fixed, out_value, out_exception)) return;
+    return localCallFixedSlow(argc, frame, op_flags, fn_local, this_local, args_fixed, out_value, out_exception);
+}
 
-    if (try tryQjsFastCall(frame, op_flags, fn_local, this_local, &args_fixed, out_value, out_exception)) return;
+noinline fn localCallFixedSlow(
+    comptime argc: usize,
+    frame: *LocalFrame,
+    op_flags: u32,
+    fn_local: u64,
+    this_local: u64,
+    args_fixed: [argc]u64,
+    out_value: *u64,
+    out_exception: *u64,
+) ScopeError!void {
+    @branchHint(.cold);
+    out_value.* = 0;
 
     const fn_op = switch (resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
@@ -419,7 +538,7 @@ pub inline fn localCallWithFrame(frame: *LocalFrame, op_flags: u32, call_flags: 
 
     if (argc <= 8) {
         const arg_slice: []const u64 = if (argc == 0 or args == null) &.{} else args.?[0..argc];
-        if (try tryQjsFastCall(frame, op_flags, fn_local, this_local, arg_slice, out_value, out_exception)) return;
+        if (try tryQjsFastCall(null, frame, op_flags, fn_local, this_local, arg_slice, out_value, out_exception)) return;
     }
 
     const fn_op = switch (resolveLocalOperandPinned(frame, fn_local)) {
@@ -997,8 +1116,36 @@ pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exceptio
         simd_utf.isAscii(input);
     if (!is_ascii_no_nul and !std.unicode.utf8ValidateSlice(input)) return error.InvalidArgument;
     const frame = findActiveScope(scope) orelse return error.StaleValue;
-    try checkScopeOperational(frame);
-    var op_exec = try OpExecution.begin(frame, out_exception);
+    const op_flags = try checkScopeOperationalWithFlags(frame);
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (frame.in_turn and (op_flags & (ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN | ls.instance_map.EngineInstance.OP_FLAG_ABORT)) == 0) {
+            if (frame.turn_state) |ts| {
+                if (!ts.terminated) {
+                    const parsed = api_backend.parseJsonLocalClassified(frame.allocator, frame.ctx, input, is_ascii_no_nul);
+                    if ((frame.inst.op_flags.load(.acquire) & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) {
+                        switch (parsed) {
+                            .ok => |v| ActiveEngine.freeValue(frame.ctx, v),
+                            .exception => |e| ActiveEngine.freeValue(frame.ctx, e),
+                            .out_of_memory => {},
+                        }
+                        return error.InstanceNotFound;
+                    }
+                    switch (parsed) {
+                        .ok => |v| {
+                            out_value.* = captureOwnedBackendResult(frame, v) orelse return error.OutOfMemory;
+                            return;
+                        },
+                        .exception => |e| {
+                            out_exception.* = captureProtectedBackendResult(frame, e) orelse return error.OutOfMemory;
+                            return error.Exception;
+                        },
+                        .out_of_memory => return error.OutOfMemory,
+                    }
+                }
+            }
+        }
+    }
+    var op_exec = try OpExecution.beginWithFlags(frame, op_flags, out_exception);
     defer op_exec.abortEarly();
 
     const parsed = api_backend.parseJsonLocalClassified(frame.allocator, frame.ctx, input, is_ascii_no_nul);

@@ -109,7 +109,6 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
 }
 
 pub fn createWithInitialization(instance_id: i32, config: types.EngineConfig, comptime initializer: ?type) CreateError!u64 {
-    try dispatch.ensureTeardownWorkerStarted();
     @import("runtime/scheduler_gate.zig").set(.{ .enter = @import("runtime/js_scheduler.zig").backendDrainAllowed, .leave = @import("runtime/js_scheduler.zig").backendDrainFinished });
     if (instance_map.getPtrs(instance_id) != null) return error.InstanceAlreadyExists;
 
@@ -222,6 +221,7 @@ pub fn createWithInitialization(instance_id: i32, config: types.EngineConfig, co
             .log_user_data = config.log_user_data,
         };
         errdefer instance.deinitSynchronization();
+        loop.setFailFlag(&instance.op_flags, instance_map.EngineInstance.OP_FLAG_LOOP_FAILED);
 
         if (!@import("builtin").is_test) instance.timers.clock_now = loop.now();
 
@@ -898,10 +898,21 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
 fn freeInstanceRuntime(instance_id: i32, instance: *instance_map.EngineInstance) void {
     debugger_mod.detach(instance_id);
     const handles = instance.engine_handles;
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (instance.global_snapshot_atoms) |atoms| {
+            if (handles.ctx != null) backend.ActiveEngineModule.c_api.jsbay_qjs_free_global_snapshot(handles.ctx, atoms, instance.global_snapshot_len);
+            instance.global_snapshot_atoms = null;
+            instance.global_snapshot_len = 0;
+        }
+    }
     if (handles.ctx != null and handles.runtime != null) {
-        ActiveEngine.runGc(handles.runtime);
-        ActiveEngine.freeContext(handles.ctx);
-        ActiveEngine.runGc(handles.runtime);
+        if (comptime !backend.active_traits.uses_quickjs_c_api) {
+            ActiveEngine.runGc(handles.runtime);
+            ActiveEngine.freeContext(handles.ctx);
+            ActiveEngine.runGc(handles.runtime);
+        } else {
+            ActiveEngine.freeContext(handles.ctx);
+        }
         ActiveEngine.freeRuntime(handles.runtime);
     }
     @import("inspector/async_stack.zig").deinitInstance(instance_id);

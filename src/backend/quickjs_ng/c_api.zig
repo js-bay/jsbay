@@ -32,6 +32,10 @@ pub extern fn jsbay_qjs_JS_IsSymbol(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_JS_IsObject(val: qjs.JSValue) c_int;
 pub extern fn jsbay_qjs_new_utf8_string(ctx: ?*qjs.JSContext, ptr: [*]const u8, len: usize, out_invalid: *c_int) qjs.JSValue;
 pub extern fn jsbay_qjs_copy_utf8_into(val: qjs.JSValue, dst: ?[*]u8, cap: usize, out_len: *usize) c_int;
+pub extern fn jsbay_qjs_free_inline_slots(ctx: ?*qjs.JSContext, vals: [*]const qjs.JSValue, flags: [*]u8, start: usize, end: usize) void;
+pub extern fn jsbay_qjs_snapshot_globals(ctx: ?*qjs.JSContext, out_atoms: *?[*]u32, out_len: *usize) c_int;
+pub extern fn jsbay_qjs_free_global_snapshot(ctx: ?*qjs.JSContext, atoms: ?[*]u32, len: usize) void;
+pub extern fn jsbay_qjs_reset_globals(ctx: ?*qjs.JSContext, snap_atoms: ?[*]const u32, snap_len: usize) c_int;
 
 // ---- ArrayBuffer / TypedArray externs ----
 // These are regular (non-inline) functions exported by quickjs.c, so they can be declared directly as extern without a wrapper. size == 0 frees ptr and returns null. A non-zero size asks for a resize; returning null leaves ptr valid and reports failure.

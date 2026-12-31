@@ -33,10 +33,15 @@ pub fn syncFastBitsLocked(state: *InterruptState) void {
     const bits = computeFastBits(state);
     @atomicStore(u32, &state.fast_abort_bits, bits, .release);
     if (state.op_flags_ptr) |op_flags| {
+        const cur = op_flags.load(.monotonic);
         if ((bits & FAST_ABORT_ANY) != 0) {
-            _ = op_flags.fetchOr(instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            if ((cur & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) {
+                _ = op_flags.fetchOr(instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            }
         } else {
-            _ = op_flags.fetchAnd(~instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            if ((cur & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
+                _ = op_flags.fetchAnd(~instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            }
         }
     }
 }

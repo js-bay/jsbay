@@ -987,3 +987,98 @@ int jsbay_qjs_dv_info(JSValueConst val, uint8_t **out_ab_ptr, size_t *out_ab_len
         return jsbay_qjs_read_dv(p, out_ab_ptr, out_ab_len, out_off, out_len);
     return JSBAY_QJS_BUF_NOT_BUFFER;
 }
+
+/* Batch-free inline local-frame slots in a single C call (avoids N cross-TU JS_FreeValue calls). */
+void jsbay_qjs_free_inline_slots(JSContext *ctx, const JSValue *vals, uint8_t *flags, size_t start, size_t end)
+{
+    size_t i = end;
+    while (i > start) {
+        uint8_t f;
+        i--;
+        f = flags[i];
+        flags[i] = 0;
+        if ((f & 1) != 0) {
+            JSValue v = vals[i];
+            if (JS_VALUE_HAS_REF_COUNT(v))
+                JS_FreeValue(ctx, v);
+        }
+    }
+}
+
+/* Capture all own property atoms on globalThis for fast warm-context global isolation. Returns 0 on success, -1 on OOM/error. */
+int jsbay_qjs_snapshot_globals(JSContext *ctx, uint32_t **out_atoms, size_t *out_len)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSPropertyEnum *tab = NULL;
+    uint32_t len = 0;
+    uint32_t *atoms = NULL;
+    uint32_t i;
+    *out_atoms = NULL;
+    *out_len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, global, JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
+    JS_FreeValue(ctx, global);
+    if (len > 0) {
+        atoms = (uint32_t *)js_malloc(ctx, (size_t)len * sizeof(uint32_t));
+        if (!atoms) {
+            for (i = 0; i < len; i++)
+                JS_FreeAtom(ctx, tab[i].atom);
+            js_free(ctx, tab);
+            return -1;
+        }
+        for (i = 0; i < len; i++)
+            atoms[i] = (uint32_t)tab[i].atom;
+    }
+    js_free(ctx, tab);
+    *out_atoms = atoms;
+    *out_len = (size_t)len;
+    return 0;
+}
+
+void jsbay_qjs_free_global_snapshot(JSContext *ctx, uint32_t *atoms, size_t len)
+{
+    size_t i;
+    if (!atoms)
+        return;
+    if (ctx) {
+        for (i = 0; i < len; i++)
+            JS_FreeAtom(ctx, (JSAtom)atoms[i]);
+        js_free(ctx, atoms);
+    }
+}
+
+/* Delete any own properties on globalThis not present in snap_atoms. Returns 0 on success, -1 on error. */
+int jsbay_qjs_reset_globals(JSContext *ctx, const uint32_t *snap_atoms, size_t snap_len)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSPropertyEnum *tab = NULL;
+    uint32_t len = 0;
+    uint32_t i;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, global, JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
+    for (i = 0; i < len; i++) {
+        uint32_t a = (uint32_t)tab[i].atom;
+        int keep = 0;
+        if (i < snap_len && snap_atoms[i] == a) {
+            keep = 1;
+        } else {
+            size_t j;
+            for (j = 0; j < snap_len; j++) {
+                if (snap_atoms[j] == a) {
+                    keep = 1;
+                    break;
+                }
+            }
+        }
+        if (!keep)
+            JS_DeleteProperty(ctx, global, tab[i].atom, 0);
+        JS_FreeAtom(ctx, tab[i].atom);
+    }
+    js_free(ctx, tab);
+    JS_FreeValue(ctx, global);
+    return 0;
+}

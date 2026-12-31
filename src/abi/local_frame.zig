@@ -19,6 +19,7 @@ const allocLocalToken = ls.allocLocalToken;
 const packLocalSlot = ls.packLocalSlot;
 const DecodedLocal = ls.DecodedLocal;
 const FLAG_OWNED = ls.FLAG_OWNED;
+const FLAG_IS_STR = ls.FLAG_IS_STR;
 const FLAG_JSC_STRING_REF = ls.FLAG_JSC_STRING_REF;
 const TurnState = ls.TurnState;
 
@@ -117,6 +118,45 @@ pub const LocalFrame = struct {
         const ctx = self.ctx;
         if (self.pending_json_bytes != null) self.clearPendingJson();
         if (self.pending_utf8_bytes != null) self.clearPendingUtf8();
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
+            if (self.cursor <= INLINE_SLOTS_CAP) {
+                const end = self.cursor;
+                var needs_reclaim = false;
+                for (self.inline_flags[start..end]) |f| {
+                    if ((f & FLAG_OWNED) != 0 and (f & FLAG_IS_STR) == 0) {
+                        needs_reclaim = true;
+                        break;
+                    }
+                }
+                self.cursor = start;
+                @memset(self.inline_tokens[start..end], 0);
+                if (!needs_reclaim) {
+                    backend.ActiveEngineModule.c_api.jsbay_qjs_free_inline_slots(
+                        ctx,
+                        &self.inline_vals,
+                        &self.inline_flags,
+                        start,
+                        end,
+                    );
+                    return;
+                }
+                const tl_ptr = &tl;
+                self.reclaiming = true;
+                tl_ptr.reclaiming_depth += 1;
+                defer {
+                    tl_ptr.reclaiming_depth -= 1;
+                    self.reclaiming = false;
+                }
+                backend.ActiveEngineModule.c_api.jsbay_qjs_free_inline_slots(
+                    ctx,
+                    &self.inline_vals,
+                    &self.inline_flags,
+                    start,
+                    end,
+                );
+                return;
+            }
+        }
         const tl_ptr = &tl;
         self.reclaiming = true;
         tl_ptr.reclaiming_depth += 1;
@@ -454,8 +494,15 @@ noinline fn hasReclaimingFrameForInstance(instance_id: i32) bool {
 pub inline fn checkScopeOperationalWithFlags(frame: *LocalFrame) ScopeError!u32 {
     if (host_wake.isNotifying() or frame.reclaiming or (tl.reclaiming_depth != 0 and hasReclaimingFrameForInstance(frame.instance_id)) or engine_thread.isBufferBorrowActive(frame.instance_id)) return error.InvalidArgument;
     const flags = frame.inst.op_flags.load(.acquire);
-    if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) return error.InstanceNotFound;
-    if (frame.inst.loop.hasFailedFast()) return error.LoopFailed;
+    if ((flags & (instance_map.EngineInstance.OP_FLAG_TEARDOWN | instance_map.EngineInstance.OP_FLAG_LOOP_FAILED)) != 0) {
+        @branchHint(.cold);
+        if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) return error.InstanceNotFound;
+        return error.LoopFailed;
+    }
+    if (frame.inst.generation != frame.engine_generation) {
+        @branchHint(.cold);
+        return error.InstanceNotFound;
+    }
     if (!frame.in_turn and !engine_thread.canUseFastFrame(frame.thread_state)) return error.InstanceNotFound;
     return flags;
 }

@@ -241,7 +241,17 @@ const TeardownQueue = struct {
     pub fn push(action: DeferredDestroyAction) void {
         mu.lock();
         defer mu.unlock();
-        std.debug.assert(initialized);
+        if (!initialized) {
+            const t = std.Thread.spawn(.{}, worker, .{}) catch {
+                mu.unlock();
+                action.func(action.instance_id, action.generation);
+                mu.lock();
+                return;
+            };
+            t.detach();
+            thread = t;
+            initialized = true;
+        }
         for (0..count) |i| {
             const idx = (head + i) % queue.len;
             if (queue[idx].instance_id == action.instance_id and queue[idx].generation == action.generation) {

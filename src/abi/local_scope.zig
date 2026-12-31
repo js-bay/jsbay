@@ -362,9 +362,16 @@ pub inline fn localNewArrayWithFrame(frame: *LocalFrame, out_arr: *u64) ScopeErr
 }
 
 pub fn localNewString(scope: u64, input: []const u8, out_local: *u64) ScopeError!void {
-    out_local.* = 0;
-    const frame = findActiveScope(scope) orelse return error.StaleValue;
-    try checkScopeOperational(frame);
+    const frame = findActiveScope(scope) orelse {
+        @branchHint(.cold);
+        out_local.* = 0;
+        return error.StaleValue;
+    };
+    checkScopeOperational(frame) catch |err| {
+        @branchHint(.cold);
+        out_local.* = 0;
+        return err;
+    };
     return localNewStringWithFrame(frame, input, out_local);
 }
 
@@ -526,16 +533,44 @@ pub inline fn localToNumberWithFrame(frame: *LocalFrame, local_val: u64, out_num
 }
 
 pub fn localToUtf8Into(scope: u64, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
-    out_len.* = 0;
-    out_exception.* = 0;
-    const frame = findActiveScope(scope) orelse return error.StaleValue;
-    try checkScopeOperational(frame);
+    const frame = findActiveScope(scope) orelse {
+        @branchHint(.cold);
+        out_len.* = 0;
+        out_exception.* = 0;
+        return error.StaleValue;
+    };
+    checkScopeOperational(frame) catch |err| {
+        @branchHint(.cold);
+        out_len.* = 0;
+        out_exception.* = 0;
+        return err;
+    };
     return localToUtf8IntoWithFrame(frame, local_val, dst, capacity, out_len, out_exception);
 }
 
 pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
-    out_len.* = 0;
     out_exception.* = 0;
+    // Fast path for inline QuickJS FLAG_IS_STR slots: copy directly without pinning or operand wrapping.
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (decodeLocalSlot(local_val)) |decoded| {
+            const hint: usize = decoded.hint;
+            if (hint < INLINE_SLOTS_CAP and hint < frame.cursor and frame.inline_tokens[hint] == decoded.token and (frame.inline_flags[hint] & FLAG_IS_STR) != 0) {
+                if (frame.pending_utf8_bytes != null) {
+                    @branchHint(.cold);
+                    frame.clearPendingUtf8();
+                }
+                const m = backend.ActiveEngineModule;
+                const rc = m.c_api.jsbay_qjs_copy_utf8_into(frame.inline_vals[hint], dst, capacity, out_len);
+                if (rc == 0) return;
+                if (rc > 0) return statusToScopeError(rc);
+            }
+        }
+    }
+    return localToUtf8IntoSlow(frame, local_val, dst, capacity, out_len, out_exception);
+}
+
+noinline fn localToUtf8IntoSlow(frame: *LocalFrame, local_val: u64, dst: ?[*]u8, capacity: usize, out_len: *usize, out_exception: *u64) ScopeError!void {
+    out_len.* = 0;
     if (local_val == 0) return error.StaleValue;
     const hv = HyperValue{ .raw = local_val };
     if (hv.isSso()) {
@@ -546,19 +581,6 @@ pub inline fn localToUtf8IntoWithFrame(frame: *LocalFrame, local_val: u64, dst: 
         if (capacity < bytes.len) return error.InvalidArgument;
         if (bytes.len > 0) @memcpy(out_ptr[0..bytes.len], bytes);
         return;
-    }
-
-    // Fast path for inline QuickJS FLAG_IS_STR slots: copy directly without pinning or operand wrapping.
-    if (comptime backend.active_traits.uses_quickjs_c_api) {
-        if (decodeLocalSlot(local_val)) |decoded| {
-            const hint: usize = decoded.hint;
-            if (hint < INLINE_SLOTS_CAP and hint < frame.cursor and frame.inline_tokens[hint] == decoded.token and (frame.inline_flags[hint] & FLAG_IS_STR) != 0) {
-                if (frame.pending_utf8_bytes != null) frame.clearPendingUtf8();
-                const m = backend.ActiveEngineModule;
-                const rc = m.c_api.jsbay_qjs_copy_utf8_into(frame.inline_vals[hint], dst, capacity, out_len);
-                if (rc >= 0) return statusToScopeError(rc);
-            }
-        }
     }
 
     const op = switch (resolveLocalOperandUtf8Pinned(frame, local_val)) {

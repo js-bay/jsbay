@@ -265,3 +265,119 @@ test "c_api: 30-cycle hot-reload and bytecode reload parity contract" {
         }
     }
 }
+
+test "game runtime contract: jsbay_engine_reset_context isolates globals and invalidates retained handles" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    const rc0 = c_api.jsbay_engine_reset_context(id);
+    if (rc0 == c_api.API_UNSUPPORTED) return;
+    try std.testing.expectEqual(API_OK, rc0);
+
+    var v1: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(
+        id,
+        textArg("globalThis.secret = 42; ({ token: 99 });"),
+        textArg("req1.js"),
+        null,
+        &v1,
+        &exc,
+    ));
+    try std.testing.expect(v1 != 0);
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_reset_context(id));
+
+    // Old retained handle must now be stale after context reset.
+    var v1_dup: u64 = 0;
+    try std.testing.expectEqual(c_api.API_STALE_VALUE, c_api.jsbay_value_retain(v1, &v1_dup));
+    _ = c_api.jsbay_value_release(v1);
+
+    // Globals from request 1 must be completely gone, and console/timers must still work.
+    const CheckRunner = struct {
+        ok: bool = false,
+        fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return API_INVALID_ARGUMENT));
+            var out: u64 = 0;
+            var lex: u64 = 0;
+            const st = c_api.jsbay_local_evaluate(
+                scope,
+                textArg("typeof globalThis.secret === 'undefined' && typeof console.log === 'function' && typeof setTimeout === 'function'"),
+                textArg("req2.js"),
+                null,
+                &out,
+                &lex,
+            );
+            if (st != API_OK) return st;
+            var buf: [16]u8 = undefined;
+            var n: usize = 0;
+            if (c_api.jsbay_local_to_utf8_into(scope, out, &buf, buf.len, &n, &lex) != API_OK) return API_INVALID_ARGUMENT;
+            self.ok = std.mem.eql(u8, buf[0..n], "true");
+            return API_OK;
+        }
+    };
+    var check = CheckRunner{};
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, CheckRunner.run, &check));
+    try std.testing.expect(check.ok);
+}
+
+test "game runtime contract: jsbay_engine_snapshot_globals and jsbay_engine_reset_globals isolate per-request globals" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    var eo: u64 = 0;
+    var ee: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(
+        id,
+        textArg("globalThis.handler = function(x) { globalThis.leaked = x; return x * 2; };"),
+        textArg("init.js"),
+        null,
+        &eo,
+        &ee,
+    ));
+    if (eo != 0) _ = c_api.jsbay_value_release(eo);
+
+    const snap_rc = c_api.jsbay_engine_snapshot_globals(id);
+    if (snap_rc == c_api.API_UNSUPPORTED) return;
+    try std.testing.expectEqual(API_OK, snap_rc);
+
+    var v1: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(
+        id,
+        textArg("globalThis.extra = { a: 1 }; handler(21);"),
+        textArg("req1.js"),
+        null,
+        &v1,
+        &ee,
+    ));
+    if (v1 != 0) _ = c_api.jsbay_value_release(v1);
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_reset_globals(id));
+
+    const Verify = struct {
+        ok: bool = false,
+        fn run(scope: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            var g: u64 = 0;
+            var exc: u64 = 0;
+            if (c_api.jsbay_local_global(scope, &g) != API_OK) return -1;
+            var leaked: u64 = 0;
+            var extra: u64 = 0;
+            var handler: u64 = 0;
+            if (c_api.jsbay_local_get(scope, g, textArg("leaked"), &leaked, &exc) != API_OK) return -2;
+            if (c_api.jsbay_local_get(scope, g, textArg("extra"), &extra, &exc) != API_OK) return -3;
+            if (c_api.jsbay_local_get(scope, g, textArg("handler"), &handler, &exc) != API_OK) return -4;
+            var tk_leaked: c_int = 0;
+            var tk_extra: c_int = 0;
+            var tk_handler: c_int = 0;
+            _ = c_api.jsbay_local_type(scope, leaked, &tk_leaked);
+            _ = c_api.jsbay_local_type(scope, extra, &tk_extra);
+            _ = c_api.jsbay_local_type(scope, handler, &tk_handler);
+            self.ok = (tk_leaked == 0) and (tk_extra == 0) and (tk_handler == 7);
+            return API_OK;
+        }
+    };
+    var v = Verify{};
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Verify.run, &v));
+    try std.testing.expect(v.ok);
+}

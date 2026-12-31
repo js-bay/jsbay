@@ -224,6 +224,18 @@ fn destroySlotPayload(ctx_opt: ?ActiveEngine.Context, sv: SlotValue, tag: bool) 
     }
 }
 
+/// Reset all retained value handles in an instance's shard before replacing its backend context.
+/// O(1) no-op when no value pages have been allocated on this shard.
+pub fn resetShardForInstance(inst: *instance_map.EngineInstance) NoteCreatedError!void {
+    if (shardForInst(inst)) |shard| {
+        if (shard.pages_head == null) return;
+        @atomicStore(?*anyopaque, &inst.value_shard, null, .release);
+        const detached = Dir.detachShard(inst.instance_id, shard);
+        Dir.retireDetachedShard(detached, shard.route_id, inst.engine_handles.ctx, destroySlotPayload);
+    }
+    return createShardForInstance(inst);
+}
+
 /// Drop all public API state for an instance before its backend context dies. Never allocates heap memory during teardown.
 pub fn dropInstance(instance_id: i32) void {
     const detached = Dir.detachShard(instance_id, null);

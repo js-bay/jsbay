@@ -502,6 +502,16 @@ pub fn waitAndClearOnDestroy(id: i32, generation: u64) void {
     clearRouteLocked(id, route_id);
 }
 
+pub fn updateContext(id: i32, generation: u64, new_ctx: ActiveEngine.Context) void {
+    pub_mu.lock();
+    defer pub_mu.unlock();
+    const route_id = lookupRouteLocked(id) orelse return;
+    const slot = &slots[route_id];
+    if (slot.instance_id == id and slot.generation == generation) {
+        slot.ctx = new_ctx;
+    }
+}
+
 fn clearRouteLocked(id: i32, route_id: u16) void {
     const slot = &slots[route_id];
     slot.instance_id = 0;

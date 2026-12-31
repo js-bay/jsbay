@@ -7,7 +7,7 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 pub const Driver = struct {
     pub const testing = DriverTesting;
     allocator: std.mem.Allocator,
-    loop: *wake_loop.Loop,
+    loop: ?*wake_loop.Loop = null,
     scheduler: Scheduler = .{},
     state_mutex: wake_loop.Mutex = .{},
     mode: Mode = .idle,
@@ -24,6 +24,8 @@ pub const Driver = struct {
     armed_at: ?u64 = null,
     host_ops_cv: wake_loop.Condition = .init,
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fail_flag_target: ?*std.atomic.Value(u32) = null,
+    fail_flag_bit: u32 = 0,
     last_error: ?Error = null,
     /// Max Notifier+Timer callbacks per turn passed to `wake_loop.Loop.dispatch`. `null` = unlimited.
     dispatch_budget: ?usize = null,
@@ -74,31 +76,56 @@ pub const Driver = struct {
     pub fn create(allocator: std.mem.Allocator) !*Driver {
         const self = try allocator.create(Driver);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .loop = try wake_loop.Loop.create(allocator) };
+        self.* = .{ .allocator = allocator, .loop = null };
         return self;
+    }
+
+    pub inline fn existingLoop(self: *const Driver) ?*wake_loop.Loop {
+        return @atomicLoad(?*wake_loop.Loop, &self.loop, .acquire);
+    }
+
+    pub fn ensureLoop(self: *Driver) !*wake_loop.Loop {
+        if (self.existingLoop()) |l| return l;
+        self.state_mutex.lock();
+        defer self.state_mutex.unlock();
+        return self.ensureLoopLocked();
+    }
+
+    fn ensureLoopLocked(self: *Driver) !*wake_loop.Loop {
+        if (self.loop) |l| return l;
+        const created = try wake_loop.Loop.create(self.allocator);
+        if (self.loop_clock_ms != null) created.setClock(self, readLoopClock);
+        @atomicStore(?*wake_loop.Loop, &self.loop, created, .release);
+        return created;
     }
 
     /// The caller must first detach an attached driver and stop all threads using this driver.
     pub fn destroy(self: *Driver) void {
         self.detach();
-        self.loop.setClock(null, null);
+        if (self.loop) |l| {
+            l.setClock(null, null);
+            l.destroy();
+            self.loop = null;
+        }
         self.loop_clock_ms = null;
-        self.loop.destroy();
         self.host_ops_cv.deinit();
         self.state_mutex.deinit();
         self.allocator.destroy(self);
     }
 
     pub fn now(self: *const Driver) u64 {
-        return self.loop.nowMs();
+        if (self.loop_clock_ms) |ms| return ms;
+        if (self.existingLoop()) |l| return l.nowMs();
+        return wake_loop.monotonicMs();
     }
 
     /// Install or refresh the Loop virtual clock from `loop_clock_ms`. No-op while unset (system clock).
     fn syncLoopClock(self: *Driver) void {
+        const l = self.existingLoop() orelse return;
         if (self.loop_clock_ms != null) {
-            self.loop.setClock(self, readLoopClock);
+            l.setClock(self, readLoopClock);
         } else {
-            self.loop.setClock(null, null);
+            l.setClock(null, null);
         }
     }
 
@@ -125,6 +152,12 @@ pub const Driver = struct {
         return self.last_error;
     }
 
+    pub fn setFailFlag(self: *Driver, target: *std.atomic.Value(u32), bit: u32) void {
+        self.fail_flag_target = target;
+        self.fail_flag_bit = bit;
+        if (self.failed.load(.acquire)) _ = target.fetchOr(bit, .release);
+    }
+
     pub inline fn hasFailedFast(self: *const Driver) bool {
         return self.failed.load(.acquire);
     }
@@ -148,10 +181,12 @@ pub const Driver = struct {
                 const self_adapter: *@This() = @ptrCast(@alignCast(context.?));
                 self_adapter.prepared = if (self_adapter.hooks.prepare) |hook| hook(self_adapter.hooks.context, self_adapter.now) else true;
                 if (!self_adapter.prepared) return;
-                self_adapter.driver.loop.dispatch(.{
-                    .max_callbacks = self_adapter.driver.dispatch_budget,
-                    .max_ms = self_adapter.driver.dispatch_time_budget_ms,
-                });
+                if (self_adapter.driver.existingLoop()) |l| {
+                    l.dispatch(.{
+                        .max_callbacks = self_adapter.driver.dispatch_budget,
+                        .max_ms = self_adapter.driver.dispatch_time_budget_ms,
+                    });
+                }
             }
             fn task(context: ?*anyopaque, source: Scheduler.TaskSource) bool {
                 const self_adapter: *@This() = @ptrCast(@alignCast(context.?));
@@ -181,13 +216,13 @@ pub const Driver = struct {
 
     /// Blocks the current thread until stopped. It cannot run while attached to a platform loop.
     pub fn run(self: *Driver, hooks: Hooks) Error!void {
-        try self.beginRun();
-        defer self.endRun();
+        const l = try self.beginRun();
+        defer self.endRun(l);
         while (true) {
-            const seen = self.loop.wakeGeneration();
+            const seen = l.wakeGeneration();
             if (self.shouldStop(hooks)) break;
             if (self.isSuspended()) {
-                _ = self.loop.waitForWake(seen, null);
+                _ = l.waitForWake(seen, null);
                 continue;
             }
             const next = self.runOnce(hooks);
@@ -197,21 +232,21 @@ pub const Driver = struct {
             const timeout = if (next) |deadline| if (deadline == 0 or deadline <= current) 0 else deadline - current else null;
             // Match Loop.run: a virtual clock must not translate virtual delays into real sleeps.
             if (self.loop_clock_ms != null and (timeout == null or timeout.? > 0)) {
-                _ = self.loop.waitForWake(seen, null);
+                _ = l.waitForWake(seen, null);
                 continue;
             }
-            _ = self.loop.waitForWake(seen, timeout);
+            _ = l.waitForWake(seen, timeout);
         }
     }
 
     /// Runs until the timeout expires, preserving the same self-contained waiting behavior as `run`.
     pub fn runFor(self: *Driver, hooks: Hooks, timeout_ms: u64) Error!void {
         const deadline = std.math.add(u64, self.now(), timeout_ms) catch std.math.maxInt(u64);
-        try self.beginRun();
-        defer self.endRun();
+        const l = try self.beginRun();
+        defer self.endRun(l);
         var first_turn = true;
         while (true) {
-            const seen = self.loop.wakeGeneration();
+            const seen = l.wakeGeneration();
             if (self.shouldStop(hooks)) break;
             if (!first_turn and self.now() >= deadline) break;
             first_turn = false;
@@ -219,9 +254,9 @@ pub const Driver = struct {
                 const current = self.now();
                 if (current >= deadline) break;
                 if (self.loop_clock_ms != null) {
-                    _ = self.loop.waitForWake(seen, null);
+                    _ = l.waitForWake(seen, null);
                 } else {
-                    _ = self.loop.waitForWake(seen, deadline - current);
+                    _ = l.waitForWake(seen, deadline - current);
                 }
                 continue;
             }
@@ -233,10 +268,10 @@ pub const Driver = struct {
             const remaining = deadline - current;
             const timeout = if (own) |delay| @min(delay, remaining) else remaining;
             if (self.loop_clock_ms != null and timeout > 0) {
-                _ = self.loop.waitForWake(seen, null);
+                _ = l.waitForWake(seen, null);
                 continue;
             }
-            _ = self.loop.waitForWake(seen, timeout);
+            _ = l.waitForWake(seen, timeout);
         }
     }
 
@@ -257,7 +292,7 @@ pub const Driver = struct {
         self.clearSchedules(self.armed_at != null);
         _ = self.reconcileHost(null);
         // Wake blocking `run`/`runFor` waiters so they observe the suspended gate instead of sleeping on a timer deadline.
-        self.loop.wake();
+        if (self.existingLoop()) |l| l.wake();
     }
 
     /// Resume scheduling after `suspendScheduling`. Safe from any thread.
@@ -305,7 +340,7 @@ pub const Driver = struct {
     /// Wakes a blocking driver or schedules one attached platform callback. Calls may come from any thread.
     /// While suspended, only the wait primitive is woken; the Host is not scheduled until `resumeScheduling`.
     pub fn wake(self: *Driver) void {
-        self.loop.wake();
+        if (self.existingLoop()) |l| l.wake();
         self.scheduleAttached(0);
     }
 
@@ -328,6 +363,7 @@ pub const Driver = struct {
         }
         self.last_error = null;
         self.failed.store(false, .release);
+        if (self.fail_flag_target) |target| _ = target.fetchAnd(~self.fail_flag_bit, .release);
         self.stop_requested = false;
         self.binding_epoch += 1;
         self.mode = .attached;
@@ -391,20 +427,22 @@ pub const Driver = struct {
         self.host_ops_cv.broadcast();
     }
 
-    fn beginRun(self: *Driver) Error!void {
+    fn beginRun(self: *Driver) Error!*wake_loop.Loop {
         self.state_mutex.lock();
         defer self.state_mutex.unlock();
         if (self.last_error != null) return error.ScheduleFailed;
         if (self.mode == .attached or self.mode == .detaching) return error.Attached;
         if (self.mode == .running) return error.AlreadyRunning;
         if (self.scheduler.isTurnActive() or !self.scheduler.allowsQueuedWork()) return error.AlreadyRunning;
+        const l = self.ensureLoopLocked() catch return error.ScheduleFailed;
         // Keep Loop.run_state aligned so owner wake-skip covers the whole blocking run,
         // including gaps between turns while waitForWake is active on this thread.
-        if (!self.loop.enterDrive()) return error.AlreadyRunning;
+        if (!l.enterDrive()) return error.AlreadyRunning;
         self.mode = .running;
+        return l;
     }
-    fn endRun(self: *Driver) void {
-        self.loop.leaveDrive();
+    fn endRun(self: *Driver, l: *wake_loop.Loop) void {
+        l.leaveDrive();
         self.state_mutex.lock();
         self.mode = .idle;
         self.stop_requested = false;
@@ -427,11 +465,11 @@ pub const Driver = struct {
         // Sample host first: hooks may notify/start timers. Then re-read native so a
         // same-turn pending Notifier reports deadline 0.
         const host = hooks.next_task_deadline(hooks.context);
-        const native: ?u64 = switch (self.loop.nextWake()) {
+        const native: ?u64 = if (self.existingLoop()) |l| switch (l.nextWake()) {
             .ready => 0,
             .at => |at| at,
             .idle => null,
-        };
+        } else null;
         if (native) |deadline| if (deadline == 0) return 0;
         if (host) |deadline| if (deadline == 0) return 0;
         if (native) |left| if (host) |right| return @min(left, right) else return left;
@@ -499,6 +537,7 @@ pub const Driver = struct {
                         if (self.mode == .attached) {
                             self.last_error = error.ScheduleFailed;
                             self.failed.store(true, .release);
+                            if (self.fail_flag_target) |target| _ = target.fetchOr(self.fail_flag_bit, .release);
                             self.desired = .none;
                         }
                     }
@@ -549,7 +588,7 @@ pub const Timer = struct {
         self.last_deadline_ms = 0;
         self.context = context;
         self.callback = callback;
-        self.raw.open(driver.loop, self, onTimer);
+        if (driver.ensureLoop() catch null) |l| self.raw.open(l, self, onTimer);
     }
     pub fn reserve(self: *Timer) !void {
         try self.raw.reserve();
@@ -602,7 +641,7 @@ pub const Notifier = struct {
         self.driver = driver;
         self.context = context;
         self.callback = callback;
-        self.raw.open(driver.loop, self, onNotifier);
+        if (driver.ensureLoop() catch null) |l| self.raw.open(l, self, onNotifier);
     }
     pub fn notify(self: *Notifier) bool {
         const notified = self.raw.notify();
@@ -654,10 +693,12 @@ const DriverTesting = if (builtin.is_test) struct {
     /// L2: clamp-push clock then `Loop.dispatch`, bypassing Scheduler/Driver turn gates. Full bypass set: suspend, SyncWait, hasFailure, before_turn, shouldStop/stop latch, turn_active, execution_depth / checkpoint (allowsQueuedWork). Clock push uses clamp, not `setNow` strict — so callers like `resource_limit(..., 0)` do not hit `ClockRewind`. Never use as an explore/exhaust act.
     pub fn dispatchEventsUngated(driver: *Driver, now: u64) void {
         driver.advanceLoopClock(now);
-        driver.loop.dispatch(.{
-            .max_callbacks = driver.dispatch_budget,
-            .max_ms = driver.dispatch_time_budget_ms,
-        });
+        if (driver.existingLoop()) |l| {
+            l.dispatch(.{
+                .max_callbacks = driver.dispatch_budget,
+                .max_ms = driver.dispatch_time_budget_ms,
+            });
+        }
     }
 
     /// Removed: old name silently bypassed gates. Use L0 (`advance`/`runOnce`) or L2 (`dispatchEventsUngated`).

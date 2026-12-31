@@ -223,21 +223,101 @@ pub fn create(
 
             // ---- API registration ----
 
-            pub fn registerConsole(ctx: Context) void {
-                const global = qjs.JS_GetGlobalObject(ctx);
-                const console = qjs.JS_NewObject(ctx);
+            const LazyConsole = struct {
+                const sync = @import("wake_loop");
+                var class_mu: sync.Mutex = .{};
+                var class_id: qjs.JSClassID = 0;
 
-                for (console_cb.console_bindings) |binding| {
-                    _ = qjs.JS_SetPropertyStr(ctx, console, binding.js_name, c.jsbay_qjs_JS_NewCFunctionMagic(
-                        ctx,
-                        &console_cb.jsConsoleLog,
-                        binding.js_name,
-                        1,
-                        qjs.JS_CFUNC_generic_magic,
-                        binding.magic,
-                    ));
+                fn materializeOnto(ctx: ?*qjs.JSContext, target: qjs.JSValue) void {
+                    for (console_cb.console_bindings) |binding| {
+                        _ = qjs.JS_SetPropertyStr(ctx, target, binding.js_name, c.jsbay_qjs_JS_NewCFunctionMagic(
+                            ctx,
+                            &console_cb.jsConsoleLog,
+                            binding.js_name,
+                            1,
+                            qjs.JS_CFUNC_generic_magic,
+                            binding.magic,
+                        ));
+                    }
+                    const obj_proto = qjs.JS_GetClassProto(ctx, 1); // JS_CLASS_OBJECT
+                    if (!c.jsIsException(obj_proto)) {
+                        _ = qjs.JS_SetPrototype(ctx, target, obj_proto);
+                        c.jsbay_qjs_JS_FreeValue(ctx, obj_proto);
+                    }
                 }
 
+                fn lazyGet(
+                    ctx: ?*qjs.JSContext,
+                    proto: qjs.JSValue,
+                    atom: qjs.JSAtom,
+                    receiver: qjs.JSValue,
+                ) callconv(.c) qjs.JSValue {
+                    // Check if receiver has proto as its direct prototype; if so, materialize all console methods onto receiver once and detach proto.
+                    if (c.jsIsObject(receiver)) {
+                        const r_proto = qjs.JS_GetPrototype(ctx, receiver);
+                        const is_same = !c.jsIsException(r_proto) and value_mixin.sameValue(ctx, r_proto, proto);
+                        if (!c.jsIsException(r_proto)) c.jsbay_qjs_JS_FreeValue(ctx, r_proto);
+                        if (is_same) {
+                            materializeOnto(ctx, receiver);
+                            return qjs.JS_GetProperty(ctx, receiver, atom);
+                        }
+                    }
+                    const name_c = qjs.JS_AtomToCString(ctx, atom);
+                    if (name_c != null) {
+                        defer qjs.JS_FreeCString(ctx, name_c);
+                        const name = std.mem.span(name_c);
+                        for (console_cb.console_bindings) |binding| {
+                            if (std.mem.eql(u8, name, std.mem.span(binding.js_name))) {
+                                return c.jsbay_qjs_JS_NewCFunctionMagic(
+                                    ctx,
+                                    &console_cb.jsConsoleLog,
+                                    binding.js_name,
+                                    1,
+                                    qjs.JS_CFUNC_generic_magic,
+                                    binding.magic,
+                                );
+                            }
+                        }
+                    }
+                    const obj_proto = qjs.JS_GetClassProto(ctx, 1);
+                    if (c.jsIsException(obj_proto)) return c.JS_UNDEFINED;
+                    defer c.jsbay_qjs_JS_FreeValue(ctx, obj_proto);
+                    return qjs.JS_GetProperty(ctx, obj_proto, atom);
+                }
+
+                var exotic = qjs.JSClassExoticMethods{
+                    .get_own_property = null,
+                    .get_own_property_names = null,
+                    .delete_property = null,
+                    .define_own_property = null,
+                    .has_property = null,
+                    .get_property = lazyGet,
+                    .set_property = null,
+                };
+
+                fn ensureClass(rt: ?*qjs.JSRuntime) qjs.JSClassID {
+                    class_mu.lock();
+                    defer class_mu.unlock();
+                    _ = c.JS_NewClassID(rt, &class_id);
+                    const def = qjs.JSClassDef{
+                        .class_name = "JsBayLazyConsoleProto",
+                        .finalizer = null,
+                        .gc_mark = null,
+                        .call = null,
+                        .exotic = &exotic,
+                    };
+                    _ = qjs.JS_NewClass(rt, class_id, &def);
+                    return class_id;
+                }
+            };
+
+            pub fn registerConsole(ctx: Context) void {
+                const rt = qjs.JS_GetRuntime(ctx);
+                const cid = LazyConsole.ensureClass(rt);
+                const global = qjs.JS_GetGlobalObject(ctx);
+                const proto = qjs.JS_NewObjectClass(ctx, @intCast(cid));
+                const console = qjs.JS_NewObjectProto(ctx, proto);
+                c.jsbay_qjs_JS_FreeValue(ctx, proto);
                 _ = qjs.JS_SetPropertyStr(ctx, global, "console", console);
                 c.jsbay_qjs_JS_FreeValue(ctx, global);
             }

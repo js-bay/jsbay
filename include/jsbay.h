@@ -267,6 +267,12 @@ typedef struct {
 jsbay_status_t jsbay_engine_create(const jsbay_engine_options_t *options, jsbay_engine_t *out_engine);
 /* Thread-safe. Joins teardown: when called off the owner thread it waits until the instance is gone (including waking a blocking run_loop). Returns JSBAY_INSTANCE_NOT_FOUND for stale/unknown handles. */
 jsbay_status_t jsbay_engine_destroy(jsbay_engine_t engine);
+/* Owner-thread only, outside active turns/local scopes/buffer borrows. Replaces the JavaScript context in-place on the warm runtime, clearing globals, timers, bindings, and retained values for lightweight per-request isolation. Returns JSBAY_UNSUPPORTED on backends that do not support in-place context reset. */
+jsbay_status_t jsbay_engine_reset_context(jsbay_engine_t engine);
+/* Owner-thread only, outside active turns/local scopes/buffer borrows. Snapshots current globalThis own property keys so jsbay_engine_reset_globals can later remove user-added globals without rebuilding JS intrinsics. */
+jsbay_status_t jsbay_engine_snapshot_globals(jsbay_engine_t engine);
+/* Owner-thread only, outside active turns/local scopes/buffer borrows. Fast warm-context isolation: removes globalThis own properties added since jsbay_engine_snapshot_globals, cancels timers, and revokes retained values. Does not undo prototype mutations; use jsbay_engine_reset_context for full intrinsic isolation. */
+jsbay_status_t jsbay_engine_reset_globals(jsbay_engine_t engine);
 typedef void (*jsbay_value_scope_callback_t)(void *user_data);
 /* Run a synchronous callback on the owner thread while the handle's engine is admitted and pinned. Does not enter JavaScript execution, remains available after loop failure (JSBAY_LOOP_FAILED) so hosts can release values during teardown, and installs a fast access frame so nested C ABI calls inside the callback skip repeated admission. */
 jsbay_status_t jsbay_engine_with_access(jsbay_engine_t engine,

@@ -84,6 +84,7 @@ pub const EngineInstance = struct {
 
     pub const OP_FLAG_TEARDOWN: u32 = 1 << 0;
     pub const OP_FLAG_ABORT: u32 = 1 << 1;
+    pub const OP_FLAG_LOOP_FAILED: u32 = 1 << 2;
 
     allocator: std.mem.Allocator,
     instance_id: i32,
@@ -108,6 +109,8 @@ pub const EngineInstance = struct {
     control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
     value_shard: ?*anyopaque = null,
     property_keys: ?*anyopaque = null,
+    global_snapshot_atoms: ?[*]u32 = null,
+    global_snapshot_len: usize = 0,
     dispatch_mutex: sync.Mutex = .{},
     dispatch_wake: sync.Condition = .init,
     active_dispatch_tasks: usize = 0,
