@@ -179,6 +179,7 @@ typedef struct jsbay_wait_node {
     SemaphoreHandle_t sem;
     StaticSemaphore_t sem_buf;
     struct jsbay_wait_node *next;
+    int notified;
 } jsbay_wait_node_t;
 
 static StaticSemaphore_t g_waiter_lock_buf;
@@ -197,10 +198,34 @@ static SemaphoreHandle_t ensure_waiter_lock(void) {
     return lock;
 }
 
+static void unlink_wait_node_locked(jsbay_wait_node_t *target) {
+    jsbay_wait_node_t **pp = &g_waiter_head;
+    while (*pp != NULL) {
+        if (*pp == target) {
+            *pp = target->next;
+            target->next = NULL;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
 void jsbay_platform_waiter_destroy(uintptr_t *slot) {
     SemaphoreHandle_t lock = ensure_waiter_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
     *slot = 0;
+    jsbay_wait_node_t **pp = &g_waiter_head;
+    while (*pp != NULL) {
+        if ((*pp)->slot == slot) {
+            jsbay_wait_node_t *n = *pp;
+            *pp = n->next;
+            n->next = NULL;
+            n->notified = 1;
+            xSemaphoreGive(n->sem);
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
     xSemaphoreGive(lock);
 }
 
@@ -216,11 +241,17 @@ void jsbay_platform_waiter_signal(uintptr_t *slot) {
     SemaphoreHandle_t lock = ensure_waiter_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
     *slot = (uintptr_t)((uint32_t)(*slot) + 1u);
-    for (jsbay_wait_node_t *n = g_waiter_head; n != NULL; n = n->next) {
-        if (n->slot == slot) {
+    jsbay_wait_node_t **pp = &g_waiter_head;
+    while (*pp != NULL) {
+        if ((*pp)->slot == slot && !(*pp)->notified) {
+            jsbay_wait_node_t *n = *pp;
+            *pp = n->next;
+            n->next = NULL;
+            n->notified = 1;
             xSemaphoreGive(n->sem);
             break;
         }
+        pp = &(*pp)->next;
     }
     xSemaphoreGive(lock);
 }
@@ -229,9 +260,16 @@ void jsbay_platform_waiter_broadcast(uintptr_t *slot) {
     SemaphoreHandle_t lock = ensure_waiter_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
     *slot = (uintptr_t)((uint32_t)(*slot) + 1u);
-    for (jsbay_wait_node_t *n = g_waiter_head; n != NULL; n = n->next) {
-        if (n->slot == slot) {
+    jsbay_wait_node_t **pp = &g_waiter_head;
+    while (*pp != NULL) {
+        if ((*pp)->slot == slot) {
+            jsbay_wait_node_t *n = *pp;
+            *pp = n->next;
+            n->next = NULL;
+            n->notified = 1;
             xSemaphoreGive(n->sem);
+        } else {
+            pp = &(*pp)->next;
         }
     }
     xSemaphoreGive(lock);
@@ -252,40 +290,38 @@ int jsbay_platform_waiter_wait(uintptr_t *slot, uint32_t expected, int64_t timeo
     node.slot = slot;
     node.sem = xSemaphoreCreateBinaryStatic(&node.sem_buf);
     node.next = g_waiter_head;
+    node.notified = 0;
     g_waiter_head = &node;
     xSemaphoreGive(lock);
 
     uint64_t start = jsbay_platform_monotonic_ms();
-    int changed = 0;
     for (;;) {
         TickType_t wait_ticks = portMAX_DELAY;
         if (timeout_ms > 0) {
             uint64_t elapsed = jsbay_platform_monotonic_ms() - start;
-            if (elapsed >= (uint64_t)timeout_ms) break;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                xSemaphoreTake(lock, portMAX_DELAY);
+                int changed = (node.notified || (uint32_t)(*slot) != expected) ? 1 : 0;
+                unlink_wait_node_locked(&node);
+                xSemaphoreGive(lock);
+                return changed;
+            }
             uint64_t rem = (uint64_t)timeout_ms - elapsed;
             wait_ticks = pdMS_TO_TICKS((uint32_t)(rem > 0x7fffffffULL ? 0x7fffffffULL : rem));
             if (wait_ticks == 0) wait_ticks = 1;
         }
         xSemaphoreTake(node.sem, wait_ticks);
         xSemaphoreTake(lock, portMAX_DELAY);
-        changed = ((uint32_t)(*slot) != expected) ? 1 : 0;
-        xSemaphoreGive(lock);
-        if (changed) break;
+        if (node.notified || (uint32_t)(*slot) != expected) {
+            unlink_wait_node_locked(&node);
+            xSemaphoreGive(lock);
+            return 1;
+        }
         if (timeout_ms > 0 && (jsbay_platform_monotonic_ms() - start) >= (uint64_t)timeout_ms) {
-            break;
+            unlink_wait_node_locked(&node);
+            xSemaphoreGive(lock);
+            return 0;
         }
+        xSemaphoreGive(lock);
     }
-
-    xSemaphoreTake(lock, portMAX_DELAY);
-    jsbay_wait_node_t **pp = &g_waiter_head;
-    while (*pp != NULL) {
-        if (*pp == &node) {
-            *pp = node.next;
-            break;
-        }
-        pp = &(*pp)->next;
-    }
-    changed = ((uint32_t)(*slot) != expected) ? 1 : 0;
-    xSemaphoreGive(lock);
-    return changed;
 }
