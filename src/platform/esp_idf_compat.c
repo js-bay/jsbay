@@ -55,6 +55,25 @@ uint64_t jsbay_platform_current_thread_id(void) {
     return (uint64_t)(uintptr_t)xTaskGetCurrentTaskHandle();
 }
 
+static void jsbay_teardown_task_trampoline(void *arg) {
+    void (*entry)(void *) = (void (*)(void *))arg;
+    if (entry != NULL) entry(NULL);
+    vTaskDelete(NULL);
+}
+
+int jsbay_platform_spawn_teardown_worker(void (*entry)(void *)) {
+    if (entry == NULL) return 0;
+    BaseType_t ok = xTaskCreate(
+        jsbay_teardown_task_trampoline,
+        "jsbay_td",
+        4096,
+        (void *)entry,
+        tskIDLE_PRIORITY + 1,
+        NULL
+    );
+    return ok == pdPASS ? 1 : 0;
+}
+
 /* Allocation-free mutex: *slot holds the owning TaskHandle_t (0 = unlocked).
  * Contended waiters link stack-allocated static binary semaphores into a list protected
  * by a statically allocated guard mutex, so lock/trylock/unlock/deinit never allocate or abort. */

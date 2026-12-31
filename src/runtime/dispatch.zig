@@ -211,6 +211,13 @@ const TeardownQueue = struct {
     var tail: usize = 0;
     var count: usize = 0;
 
+    const freestanding_hooks = if (@import("builtin").os.tag == .freestanding) struct {
+        extern "c" fn jsbay_platform_spawn_teardown_worker(entry: *const fn (?*anyopaque) callconv(.c) void) c_int;
+        fn workerEntry(_: ?*anyopaque) callconv(.c) void {
+            worker();
+        }
+    } else struct {};
+
     fn worker() void {
         while (true) {
             mu.lock();
@@ -230,23 +237,26 @@ const TeardownQueue = struct {
     pub fn push(action: DeferredDestroyAction) void {
         mu.lock();
         defer mu.unlock();
-        if (comptime @import("builtin").os.tag == .freestanding) {
-            initialized = true;
-            mu.unlock();
-            action.func(action.instance_id, action.generation);
-            mu.lock();
-            return;
-        }
         if (!initialized) {
-            const t = std.Thread.spawn(.{}, worker, .{}) catch {
-                mu.unlock();
-                action.func(action.instance_id, action.generation);
-                mu.lock();
-                return;
-            };
-            t.detach();
-            thread = t;
-            initialized = true;
+            if (comptime @import("builtin").os.tag == .freestanding) {
+                if (freestanding_hooks.jsbay_platform_spawn_teardown_worker(&freestanding_hooks.workerEntry) == 0) {
+                    mu.unlock();
+                    action.func(action.instance_id, action.generation);
+                    mu.lock();
+                    return;
+                }
+                initialized = true;
+            } else {
+                const t = std.Thread.spawn(.{}, worker, .{}) catch {
+                    mu.unlock();
+                    action.func(action.instance_id, action.generation);
+                    mu.lock();
+                    return;
+                };
+                t.detach();
+                thread = t;
+                initialized = true;
+            }
         }
         for (0..count) |i| {
             const idx = (head + i) % queue.len;
