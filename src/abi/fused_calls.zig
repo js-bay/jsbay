@@ -444,13 +444,14 @@ noinline fn qjsRecordCallManyF64Loop(
     const field_count = raw_atoms.len;
     const use_bulk_f64 = run_count > 1;
     const inst = frame.inst;
+    const engine_gen = frame.engine_generation;
     const in_turn = frame.in_turn;
     const ts = if (in_turn) frame.turn_state else null;
     var run_i: usize = 0;
     while (run_i < run_count) : (run_i += 1) {
         if (run_i > 0) {
             const cur_flags = inst.op_flags.load(.acquire);
-            const blocked = cur_flags != 0 or frame.reclaiming or (if (ts) |t_s| t_s.terminated else false);
+            const blocked = cur_flags != 0 or frame.reclaiming or inst.generation != engine_gen or (if (in_turn) (if (ts) |t_s| t_s.terminated else true) else false);
             if (blocked) {
                 @branchHint(.cold);
                 if (checkStepAbortSlow(frame, cur_flags, run_i, out_completed, out_exception)) |abort_err| return abort_err;
@@ -716,7 +717,7 @@ noinline fn qjsCallManyF64Loop(
     while (call_i < last_i) : (call_i += 1) {
         if (call_i > 0) {
             const cur_flags = inst.op_flags.load(.acquire);
-            const blocked = cur_flags != 0 or frame.reclaiming or (if (ts) |t_s| t_s.terminated else false);
+            const blocked = cur_flags != 0 or frame.reclaiming or inst.generation != engine_gen or (if (in_turn) (if (ts) |t_s| t_s.terminated else true) else false);
             if (blocked) {
                 @branchHint(.cold);
                 if (checkStepAbortSlow(frame, cur_flags, call_i, out_completed, out_exception)) |abort_err| return abort_err;

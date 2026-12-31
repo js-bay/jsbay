@@ -582,19 +582,34 @@ pub const Timer = struct {
     driver: ?*Driver = null,
     context: ?*anyopaque = null,
     callback: ?*const fn (?*anyopaque, *Timer) void = null,
+    pending_open: bool = false,
 
     pub fn init(self: *Timer, driver: *Driver, context: ?*anyopaque, callback: *const fn (?*anyopaque, *Timer) void) void {
         self.driver = driver;
         self.last_deadline_ms = 0;
         self.context = context;
         self.callback = callback;
-        if (driver.ensureLoop() catch null) |l| self.raw.open(l, self, onTimer);
+        if (driver.ensureLoop() catch null) |l| {
+            self.pending_open = false;
+            self.raw.open(l, self, onTimer);
+        } else {
+            self.pending_open = true;
+        }
+    }
+    fn ensureOpen(self: *Timer) !void {
+        if (!self.pending_open) return;
+        const driver = self.driver orelse return error.Closed;
+        const l = try driver.ensureLoop();
+        self.raw.open(l, self, onTimer);
+        self.pending_open = false;
     }
     pub fn reserve(self: *Timer) !void {
+        try self.ensureOpen();
         try self.raw.reserve();
     }
     /// Arm the underlying timer without invoking `Host.schedule`. Callers holding an external lock must call `Driver.nudgeHost()` after releasing that lock.
     pub fn startAtNoNudge(self: *Timer, deadline_ms: u64) !void {
+        try self.ensureOpen();
         try self.raw.startAt(deadline_ms);
         self.last_deadline_ms = deadline_ms;
     }
@@ -603,6 +618,7 @@ pub const Timer = struct {
         if (self.driver) |driver| driver.nudgeHost();
     }
     pub fn startAfter(self: *Timer, delay_ms: u64) !void {
+        try self.ensureOpen();
         try self.raw.startAfter(delay_ms);
         self.last_deadline_ms = @constCast(&self.raw).deadlineMs() orelse self.last_deadline_ms;
         if (self.driver) |driver| driver.nudgeHost();
@@ -614,6 +630,7 @@ pub const Timer = struct {
         return cancelled;
     }
     pub fn close(self: *Timer) void {
+        self.pending_open = false;
         self.raw.close();
         self.driver = null;
     }
@@ -636,20 +653,35 @@ pub const Notifier = struct {
     driver: ?*Driver = null,
     context: ?*anyopaque = null,
     callback: ?*const fn (?*anyopaque, *Notifier) void = null,
+    pending_open: bool = false,
 
     pub fn init(self: *Notifier, driver: *Driver, context: ?*anyopaque, callback: *const fn (?*anyopaque, *Notifier) void) void {
         self.driver = driver;
         self.context = context;
         self.callback = callback;
-        if (driver.ensureLoop() catch null) |l| self.raw.open(l, self, onNotifier);
+        if (driver.ensureLoop() catch null) |l| {
+            self.pending_open = false;
+            self.raw.open(l, self, onNotifier);
+        } else {
+            self.pending_open = true;
+        }
     }
     pub fn notify(self: *Notifier) bool {
+        if (self.pending_open) {
+            if (self.driver) |driver| {
+                if (driver.ensureLoop() catch null) |l| {
+                    self.raw.open(l, self, onNotifier);
+                    self.pending_open = false;
+                }
+            }
+        }
         const notified = self.raw.notify();
         // wake_loop already coalesced and woke (or skipped an in-run owner wake).
         if (notified) if (self.driver) |driver| driver.nudgeHost();
         return notified;
     }
     pub fn close(self: *Notifier) void {
+        self.pending_open = false;
         self.raw.close();
         self.driver = null;
     }

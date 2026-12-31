@@ -342,9 +342,8 @@ inline fn tryQjsFastCall(
     const ts = frame.turn_state orelse return false;
     if (ts.terminated) return false;
     if ((op_flags & ls.instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
-        if (ts.control_state) |ctrl| {
-            if (ls.runtime_control.shouldAbortFast(ctrl)) return false;
-        }
+        const ctrl = ts.control_state orelse return false;
+        if (ls.runtime_control.shouldAbortFast(ctrl)) return false;
     }
     const fn_dec = decodeLocalSlot(fn_local) orelse return false;
     const fn_hint: usize = fn_dec.hint;
@@ -1128,7 +1127,7 @@ pub fn localNewJson(scope: u64, input: []const u8, out_value: *u64, out_exceptio
         if (frame.in_turn and (op_flags & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) == 0) {
             if (frame.turn_state) |ts| {
                 const aborted = (op_flags & ls.instance_map.EngineInstance.OP_FLAG_ABORT) != 0 and
-                    (if (ts.control_state) |ctrl| ls.runtime_control.shouldAbortFast(ctrl) else false);
+                    (if (ts.control_state) |ctrl| ls.runtime_control.shouldAbortFast(ctrl) else true);
                 if (!ts.terminated and !aborted) {
                     const parsed = api_backend.parseJsonLocalClassified(frame.allocator, frame.ctx, input, is_ascii_no_nul);
                     if ((frame.inst.op_flags.load(.acquire) & ls.instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) {
