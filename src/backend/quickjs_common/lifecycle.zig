@@ -228,22 +228,34 @@ pub fn create(
                 var class_mu: sync.Mutex = .{};
                 var class_id: qjs.JSClassID = 0;
 
-                fn materializeOnto(ctx: ?*qjs.JSContext, target: qjs.JSValue) void {
+                const MaterializeStatus = enum { detached, kept_lazy, exception };
+
+                fn materializeOnto(ctx: ?*qjs.JSContext, target: qjs.JSValue) MaterializeStatus {
                     for (console_cb.console_bindings) |binding| {
-                        _ = qjs.JS_SetPropertyStr(ctx, target, binding.js_name, c.jsbay_qjs_JS_NewCFunctionMagic(
+                        const atom = qjs.JS_NewAtom(ctx, binding.js_name);
+                        if (atom == 0) return .exception;
+                        defer qjs.JS_FreeAtom(ctx, atom);
+                        const own = qjs.JS_GetOwnProperty(ctx, null, target, atom);
+                        if (own < 0) return .exception;
+                        if (own > 0) continue; // Preserve host/application-replaced methods.
+                        const func = c.jsbay_qjs_JS_NewCFunctionMagic(
                             ctx,
                             &console_cb.jsConsoleLog,
                             binding.js_name,
                             1,
                             qjs.JS_CFUNC_generic_magic,
                             binding.magic,
-                        ));
+                        );
+                        if (c.jsIsException(func)) return .exception;
+                        const def = qjs.JS_DefinePropertyValue(ctx, target, atom, func, qjs.JS_PROP_C_W_E);
+                        if (def < 0) return .exception;
                     }
                     const obj_proto = qjs.JS_GetClassProto(ctx, 1); // JS_CLASS_OBJECT
-                    if (!c.jsIsException(obj_proto)) {
-                        _ = qjs.JS_SetPrototype(ctx, target, obj_proto);
-                        c.jsbay_qjs_JS_FreeValue(ctx, obj_proto);
-                    }
+                    if (c.jsIsException(obj_proto)) return .exception;
+                    defer c.jsbay_qjs_JS_FreeValue(ctx, obj_proto);
+                    const set_rc = qjs.JS_SetPrototype(ctx, target, obj_proto);
+                    if (set_rc < 0) return .exception;
+                    return if (set_rc > 0) .detached else .kept_lazy;
                 }
 
                 fn lazyGet(
@@ -258,8 +270,11 @@ pub fn create(
                         const is_same = !c.jsIsException(r_proto) and value_mixin.sameValue(ctx, r_proto, proto);
                         if (!c.jsIsException(r_proto)) c.jsbay_qjs_JS_FreeValue(ctx, r_proto);
                         if (is_same) {
-                            materializeOnto(ctx, receiver);
-                            return qjs.JS_GetProperty(ctx, receiver, atom);
+                            switch (materializeOnto(ctx, receiver)) {
+                                .detached => return qjs.JS_GetProperty(ctx, receiver, atom),
+                                .exception => return c.JS_EXCEPTION,
+                                .kept_lazy => {}, // Non-extensible receiver: fall through without recursing.
+                            }
                         }
                     }
                     const name_c = qjs.JS_AtomToCString(ctx, atom);

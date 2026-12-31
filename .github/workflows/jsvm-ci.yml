@@ -133,7 +133,7 @@ jobs:
             --jsbay-src "$GITHUB_WORKSPACE" \
             --test-src "$GITHUB_WORKSPACE/$JSVM_TEST_SOURCE" \
             --out "$RUNNER_TEMP/ohos-jsvm-bundle"
-          rm -rf "$RUNNER_TEMP/$OHOS_QEMU_ASSET" "$RUNNER_TEMP/ohos-sdk"
+          rm -rf "${RUNNER_TEMP:?}/${OHOS_QEMU_ASSET:?}" "${RUNNER_TEMP:?}/ohos-sdk"
 
       - name: Verify minimal bundle
         run: |

@@ -434,7 +434,8 @@ noinline fn qjsRecordCallManyF64Loop(
     values_ptr: ?[*]const f64,
     run_count: usize,
     f64_stride: usize,
-    has_proto_key: bool,
+    obj_proto: ?ActiveEngine.Value,
+    has_proto_key_init: bool,
     out_last: ?*f64,
     out_completed: ?*usize,
     out_exception: *u64,
@@ -447,6 +448,7 @@ noinline fn qjsRecordCallManyF64Loop(
     const engine_gen = frame.engine_generation;
     const in_turn = frame.in_turn;
     const ts = if (in_turn) frame.turn_state else null;
+    var has_proto_key = has_proto_key_init;
     var run_i: usize = 0;
     while (run_i < run_count) : (run_i += 1) {
         if (run_i > 0) {
@@ -455,6 +457,20 @@ noinline fn qjsRecordCallManyF64Loop(
             if (blocked) {
                 @branchHint(.cold);
                 if (checkStepAbortSlow(frame, cur_flags, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+            }
+            if (!has_proto_key and field_count > 0) {
+                if (obj_proto) |proto| {
+                    for (0..field_count) |fi| {
+                        const hp = m.qjs.JS_HasProperty(ctx, proto, raw_atoms[fi]);
+                        if (hp != 0) {
+                            if (hp < 0) ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+                            has_proto_key = true;
+                            break;
+                        }
+                    }
+                } else {
+                    has_proto_key = true;
+                }
             }
         }
         const obj = m.qjs.JS_NewObject(ctx);
@@ -634,26 +650,23 @@ pub fn localRecordCallManyF64(
         var raw_atoms: [MAX_RECORD_FIELDS]m.qjs.JSAtom = undefined;
         for (pins[0..field_count], 0..) |pin, ki| raw_atoms[ki] = @intCast(pin.backend_key.atom);
 
-        // Check once whether Object.prototype defines any of the record keys; when none exist,
+        // Check whether Object.prototype defines any of the record keys; when none exist,
         // JS_DefinePropertyValue skips prototype-chain walks and cannot trigger JS setters.
+        // Keep a reference to Object.prototype so subsequent rows revalidate after JS runs.
         var has_proto_key = false;
+        var obj_proto: ?ActiveEngine.Value = null;
+        defer if (obj_proto) |p| qjsFreeValueFast(ctx, p);
         if (field_count > 0) {
-            const probe = m.qjs.JS_NewObject(ctx);
-            if (!m.c_api.jsIsException(probe)) {
-                const proto = m.qjs.JS_GetPrototype(ctx, probe);
-                ActiveEngine.freeValue(ctx, probe);
-                if (!m.c_api.jsIsException(proto)) {
-                    defer qjsFreeValueFast(ctx, proto);
-                    for (0..field_count) |fi| {
-                        const hp = m.qjs.JS_HasProperty(ctx, proto, raw_atoms[fi]);
-                        if (hp != 0) {
-                            has_proto_key = true;
-                            break;
-                        }
+            const proto = m.qjs.JS_GetClassProto(ctx, 1); // JS_CLASS_OBJECT
+            if (!m.c_api.jsIsException(proto)) {
+                obj_proto = proto;
+                for (0..field_count) |fi| {
+                    const hp = m.qjs.JS_HasProperty(ctx, proto, raw_atoms[fi]);
+                    if (hp != 0) {
+                        if (hp < 0) ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+                        has_proto_key = true;
+                        break;
                     }
-                } else {
-                    ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
-                    has_proto_key = true;
                 }
             } else {
                 ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
@@ -661,7 +674,7 @@ pub fn localRecordCallManyF64(
             }
         }
 
-        return qjsRecordCallManyF64Loop(frame, &op_exec, fn_op.val, this_op.val, raw_atoms[0..field_count], values_ptr, run_count, f64_stride, has_proto_key, out_last, out_completed, out_exception);
+        return qjsRecordCallManyF64Loop(frame, &op_exec, fn_op.val, this_op.val, raw_atoms[0..field_count], values_ptr, run_count, f64_stride, obj_proto, has_proto_key, out_last, out_completed, out_exception);
     }
 
     const active_pins = pins[0..field_count];

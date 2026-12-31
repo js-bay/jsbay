@@ -49,7 +49,14 @@ pub const InstallResult = union(enum) { installed: Installed, exception: backend
 var mutex: sync.Mutex = .{};
 var initialized = std.atomic.Value(bool).init(false);
 var registry_allocator: ?std.mem.Allocator = null;
-var bindings: std.ArrayList(?*Binding) = .empty;
+const SlotEntry = union(enum) {
+    empty,
+    active: *Binding,
+    // Failed publish attempts can leave an escaped JS function referencing this slot index;
+    // keep the slot tombstoned until the owning instance is destroyed.
+    tombstone: i32,
+};
+var bindings: std.ArrayList(SlotEntry) = .empty;
 var jsc_bindings: std.AutoHashMapUnmanaged(usize, *Binding) = .{};
 
 pub fn ensureInitialized(allocator: std.mem.Allocator) void {
@@ -110,13 +117,17 @@ inline fn lookupQjsBindingPtr(slot: usize) ?*const Binding {
     }
     mutex.lock();
     defer mutex.unlock();
-    const item = (if (slot < bindings.items.len) bindings.items[slot] else null) orelse return null;
-    if (!item.alive or !item.committed) return null;
+    const item: ?*Binding = if (slot < bindings.items.len) switch (bindings.items[slot]) {
+        .active => |b| b,
+        .empty, .tombstone => null,
+    } else null;
+    const active = item orelse return null;
+    if (!active.alive or !active.committed) return null;
     if (tag != 0 and binding_epoch.load(.acquire) == cache.epoch) {
         cache.tags[idx] = tag;
-        cache.bindings[idx] = item;
+        cache.bindings[idx] = active;
     }
-    return item;
+    return active;
 }
 
 fn lookupQjsBinding(slot: usize) ?Binding {
@@ -176,8 +187,8 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
     mutex.lock();
     const slot = blk: {
         for (bindings.items, 0..) |*entry, idx| {
-            if (entry.* == null) {
-                entry.* = binding;
+            if (entry.* == .empty) {
+                entry.* = .{ .active = binding };
                 break :blk idx;
             }
         }
@@ -189,7 +200,7 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
             return .out_of_memory;
         }
         const reg_alloc = registry_allocator orelse alloc;
-        bindings.append(reg_alloc, binding) catch {
+        bindings.append(reg_alloc, .{ .active = binding }) catch {
             mutex.unlock();
             alloc.free(name_z);
             alloc.destroy(binding);
@@ -225,14 +236,14 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
     if (m.qjs.JS_SetPropertyStr(ctx, global, name_z.ptr, function_copy) < 0) {
         m.c_api.jsbay_qjs_JS_FreeValue(ctx, global);
         m.c_api.jsbay_qjs_JS_FreeValue(ctx, function);
-        kill(slot);
+        tombstone(slot);
         return .{ .exception = m.qjs.JS_GetException(ctx) };
     }
     const published = m.qjs.JS_GetPropertyStr(ctx, global, name_z.ptr);
     if (m.c_api.jsIsException(published)) {
         m.c_api.jsbay_qjs_JS_FreeValue(ctx, global);
         m.c_api.jsbay_qjs_JS_FreeValue(ctx, function);
-        kill(slot);
+        tombstone(slot);
         return .{ .exception = m.qjs.JS_GetException(ctx) };
     }
     const matches = m.weak.jsbay_qjsStrictEqual(ctx, published, function);
@@ -240,7 +251,7 @@ fn installImpl(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Cont
     if (!matches) {
         m.c_api.jsbay_qjs_JS_FreeValue(ctx, global);
         m.c_api.jsbay_qjs_JS_FreeValue(ctx, function);
-        kill(slot);
+        tombstone(slot);
         _ = m.qjs.JS_ThrowTypeError(ctx, "native binding was not published");
         return .{ .exception = m.qjs.JS_GetException(ctx) };
     }
@@ -267,15 +278,15 @@ fn addBinding(binding: *Binding) ?usize {
     mutex.lock();
     defer mutex.unlock();
     for (bindings.items, 0..) |*entry, idx| {
-        if (entry.* == null) {
-            entry.* = binding;
+        if (entry.* == .empty) {
+            entry.* = .{ .active = binding };
             return idx;
         }
     }
     const slot = bindings.items.len;
     if (slot > std.math.maxInt(i32)) return null;
     const reg_alloc = registry_allocator orelse binding.allocator;
-    bindings.append(reg_alloc, binding) catch return null;
+    bindings.append(reg_alloc, .{ .active = binding }) catch return null;
     return slot;
 }
 
@@ -413,12 +424,12 @@ fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.C
         .ok => |ok_val| backend.ActiveEngine.freeValue(ctx, ok_val),
         .exception => |exception| {
             backend.ActiveEngine.freeValue(ctx, returned);
-            kill(slot);
+            tombstone(slot);
             return .{ .exception = exception };
         },
         .out_of_memory => {
             backend.ActiveEngine.freeValue(ctx, returned);
-            kill(slot);
+            tombstone(slot);
             return .out_of_memory;
         },
     }
@@ -426,19 +437,19 @@ fn spikeInstallEx(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.C
         .ok => |v| v,
         .exception => |exception| {
             backend.ActiveEngine.freeValue(ctx, returned);
-            kill(slot);
+            tombstone(slot);
             return .{ .exception = exception };
         },
         .out_of_memory => {
             backend.ActiveEngine.freeValue(ctx, returned);
-            kill(slot);
+            tombstone(slot);
             return .out_of_memory;
         },
     };
     defer backend.ActiveEngine.freeValue(ctx, published);
     if (!backend.ActiveEngine.sameValue(ctx, published, returned)) {
         backend.ActiveEngine.freeValue(ctx, returned);
-        kill(slot);
+        tombstone(slot);
         const err = api_backend.newError(ctx, "native binding was not published");
         return switch (err) {
             .ok => |ev| .{ .exception = ev },
@@ -651,7 +662,7 @@ fn jscInstall(alloc: std.mem.Allocator, id: i32, ctx: backend.ActiveEngine.Conte
     const jsc_reg_ok = blk: {
         if (jsc_slot > std.math.maxInt(i32)) break :blk false;
         const reg_alloc = registry_allocator orelse alloc;
-        bindings.append(reg_alloc, binding) catch break :blk false;
+        bindings.append(reg_alloc, .{ .active = binding }) catch break :blk false;
         jsc_bindings.put(reg_alloc, binding.function_key, binding) catch {
             _ = bindings.pop();
             break :blk false;
@@ -733,8 +744,28 @@ fn copy(slot: usize) ?Binding {
 fn kill(slot: usize) void {
     mutex.lock();
     _ = binding_epoch.fetchAdd(1, .seq_cst);
-    const binding = if (slot < bindings.items.len) bindings.items[slot] else null;
-    if (slot < bindings.items.len) bindings.items[slot] = null;
+    const binding: ?*Binding = if (slot < bindings.items.len) switch (bindings.items[slot]) {
+        .active => |b| b,
+        .empty, .tombstone => null,
+    } else null;
+    if (slot < bindings.items.len) bindings.items[slot] = .empty;
+    if (binding) |item| {
+        if (item.function_key != 0) _ = jsc_bindings.remove(item.function_key);
+    }
+    mutex.unlock();
+    if (binding) |item| destroyBinding(item, false);
+}
+
+fn tombstone(slot: usize) void {
+    mutex.lock();
+    _ = binding_epoch.fetchAdd(1, .seq_cst);
+    const binding: ?*Binding = if (slot < bindings.items.len) switch (bindings.items[slot]) {
+        .active => |b| b,
+        .empty, .tombstone => null,
+    } else null;
+    if (slot < bindings.items.len) {
+        bindings.items[slot] = if (binding) |item| .{ .tombstone = item.instance_id } else .empty;
+    }
     if (binding) |item| {
         if (item.function_key != 0) _ = jsc_bindings.remove(item.function_key);
     }
@@ -748,10 +779,13 @@ fn killFunction(key: usize) void {
     _ = jsc_bindings.remove(key);
     var retired: ?*Binding = null;
     for (bindings.items) |*entry| {
-        const binding = entry.* orelse continue;
+        const binding = switch (entry.*) {
+            .active => |b| b,
+            .empty, .tombstone => continue,
+        };
         if (binding.function_key == key) {
             retired = binding;
-            entry.* = null;
+            entry.* = .empty;
             break;
         }
     }
@@ -767,9 +801,17 @@ pub fn dropInstance(id: i32) void {
         var retired: ?*Binding = null;
         var provisional: ?*Binding = null;
         for (bindings.items) |*entry| {
-            const binding = entry.* orelse continue;
+            switch (entry.*) {
+                .empty => continue,
+                .tombstone => |tid| {
+                    if (tid == id) entry.* = .empty;
+                    continue;
+                },
+                .active => {},
+            }
+            const binding = entry.active;
             if (binding.instance_id != id) continue;
-            entry.* = null;
+            entry.* = .empty;
             if (binding.function_key != 0) _ = jsc_bindings.remove(binding.function_key);
             // An accessor can request destroy while install() is still waiting to publish its function handle. The caller will shortly abort that provisional binding, so preserve its allocation until then.
             if (!binding.committed and !binding.aborted) {

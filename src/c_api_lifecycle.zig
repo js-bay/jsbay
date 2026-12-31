@@ -183,7 +183,9 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
         error.Failed => API_INVALID_ARGUMENT,
     };
     const c = backend.ActiveEngineModule.c_api;
-    if (c.jsbay_qjs_reset_globals(ctx, inst.global_snapshot_atoms, inst.global_snapshot_len) != 0) return API_OUT_OF_MEMORY;
+    const rc = c.jsbay_qjs_reset_globals(ctx, inst.global_snapshot_atoms, inst.global_snapshot_len);
+    if (rc == -1) return API_OUT_OF_MEMORY;
+    if (rc != 0) return API_INVALID_ARGUMENT;
     return API_OK;
 }
 

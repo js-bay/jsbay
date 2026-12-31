@@ -1060,6 +1060,23 @@ pub fn remainingEffectiveExecutionLimitMillis(instance_id: i32) ?u64 {
     return if (now >= deadline) 0 else deadline - now;
 }
 
+/// True when a hard abort (user interrupt, lifecycle stop, manual execution time limit, or shutdown deadline) has fired, as distinct from a per-entry soft execution budget.
+pub fn isHardInterruptOrManualLimitExpired(instance_id: i32) bool {
+    registry_mutex.lock();
+    defer registry_mutex.unlock();
+    const state = registry.get(instance_id) orelse return false;
+    if (!isHandlerReady(state)) return false;
+    const intr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
+    if (intr.load(.monotonic) != 0) return true;
+    const manual_ptr: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
+    const shutdown_ptr: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const manual = manual_ptr.load(.monotonic);
+    const shutdown = shutdown_ptr.load(.monotonic);
+    if (manual == 0 and shutdown == 0) return false;
+    const now: u64 = @intCast(io.monotonicMilliseconds());
+    return (manual != 0 and now >= manual) or (shutdown != 0 and now >= shutdown);
+}
+
 /// True when a caller-requested interrupt bit is set. Lifecycle stop uses a separate bit (`isStopRequested`); do not treat stop as a user interrupt — waiters must report teardown as instance-gone.
 pub fn isInterruptRequested(instance_id: i32) bool {
     registry_mutex.lock();

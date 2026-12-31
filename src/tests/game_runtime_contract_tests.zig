@@ -4,9 +4,9 @@ const std = @import("std");
 const c_api = @import("../c_api.zig");
 const helpers = @import("test_helpers.zig");
 
-const API_OK: c_int = 0;
-const API_INVALID_ARGUMENT: c_int = 2;
-const API_UNSUPPORTED: c_int = 6;
+const API_OK: c_int = c_api.API_OK;
+const API_INVALID_ARGUMENT: c_int = c_api.API_INVALID_ARGUMENT;
+const API_UNSUPPORTED: c_int = c_api.API_UNSUPPORTED;
 const UNDEFINED_LOCAL: u64 = 0xFFFA_0000_0000_0000;
 
 fn textArg(s: []const u8) c_api.Utf8 {
@@ -380,4 +380,17 @@ test "game runtime contract: jsbay_engine_snapshot_globals and jsbay_engine_rese
     var v = Verify{};
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, Verify.run, &v));
     try std.testing.expect(v.ok);
+
+    // A non-configurable global (such as a top-level var) cannot be deleted, so reset_globals must report failure.
+    var v2: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(
+        id,
+        textArg("var stickyGlobal = 99;"),
+        textArg("req2.js"),
+        null,
+        &v2,
+        &ee,
+    ));
+    if (v2 != 0) _ = c_api.jsbay_value_release(v2);
+    try std.testing.expectEqual(API_INVALID_ARGUMENT, c_api.jsbay_engine_reset_globals(id));
 }

@@ -880,6 +880,7 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     _ = @import("runtime/runtime_control.zig").deinitForInstance(instance_id, instance);
     @import("runtime/ref_admission.zig").forceResetBookkeeping(&instance.ref_bookkeeping);
     @import("backend/console_timers.zig").deinitInstance(instance_id);
+    @import("runtime/engine_events.zig").clear(instance_id);
 }
 
 fn freeInstanceRuntime(instance_id: i32, instance: *instance_map.EngineInstance) void {
