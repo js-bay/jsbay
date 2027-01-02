@@ -662,16 +662,6 @@ pub fn getLength(ctx: Context, obj: Value) ?u32 {
 // ---- Function call ----
 
 pub fn callFunction(ctx: Context, func: Value, this: Value, args: []const Value) ?Value {
-    const instance_id = common.instanceIdFromCtx(@ptrCast(ctx));
-    const allocator = if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst|
-        inst.allocator
-    else
-        // Bare JSC contexts are not registered instances. Reuse this module's existing process allocator.
-        function_apply_by_context.allocator;
-    return callFunctionWithAllocator(allocator, ctx, func, this, args);
-}
-
-fn callFunctionWithAllocator(allocator: std.mem.Allocator, ctx: Context, func: Value, this: Value, args: []const Value) ?Value {
     if (func == null) return null;
     // `null(...)` is a TypeError; surface as "no result" without dereferencing the sentinel inside JSObjectCallAsFunction.
     if (common.isSentinel(func)) return null;
@@ -689,7 +679,8 @@ fn callFunctionWithAllocator(allocator: std.mem.Allocator, ctx: Context, func: V
     }
     var stack_args: [16]jsc.JSValueRef = undefined;
     var heap_args: ?[]jsc.JSValueRef = null;
-    defer if (heap_args) |buf| allocator.free(buf);
+    var heap_allocator: std.mem.Allocator = undefined;
+    defer if (heap_args) |buf| heap_allocator.free(buf);
     const arg_ptr: [*c]const jsc.JSValueRef = if (args.len == 0)
         null
     else if (!has_sentinel)
@@ -698,7 +689,13 @@ fn callFunctionWithAllocator(allocator: std.mem.Allocator, ctx: Context, func: V
         for (args, 0..) |a, i| stack_args[i] = common.liftSentinel(ctx_ref, a);
         break :blk @ptrCast(&stack_args);
     } else blk: {
-        const buf = allocator.alloc(jsc.JSValueRef, args.len) catch return null;
+        const instance_id = common.instanceIdFromCtx(@ptrCast(ctx));
+        heap_allocator = if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst|
+            inst.allocator
+        else
+            // Bare JSC contexts are not registered instances. Reuse this module's existing process allocator.
+            function_apply_by_context.allocator;
+        const buf = heap_allocator.alloc(jsc.JSValueRef, args.len) catch return null;
         heap_args = buf;
         for (args, 0..) |a, i| buf[i] = common.liftSentinel(ctx_ref, a);
         break :blk @ptrCast(buf.ptr);
