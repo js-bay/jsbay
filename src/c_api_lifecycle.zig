@@ -158,7 +158,6 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     const saved_rejections = backend.ActiveEngineModule.exception.saveRejectionRegistrations(id);
     backend.ActiveEngineModule.exception.dropQueuedRejections(old_ctx);
     ActiveEngine.freeContext(old_ctx);
-    backend.ActiveEngineModule.exception.restoreRejectionRegistrations(id, saved_rejections);
     const new_ctx = blk: {
         if (builtin.is_test and fail_next_reset_context_alloc_for_testing) {
             fail_next_reset_context_alloc_for_testing = false;
@@ -175,6 +174,7 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
         turn_directory.setClosing(id, inst.generation);
         return API_OUT_OF_MEMORY;
     };
+    backend.ActiveEngineModule.exception.restoreRejectionRegistrations(id, saved_rejections);
     ActiveEngine.setContextOpaque(new_ctx, @ptrFromInt(@as(usize, @intCast(@as(u32, @bitCast(id))))));
     ActiveEngine.registerConsole(new_ctx);
     ActiveEngine.registerTimers(new_ctx);

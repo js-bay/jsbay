@@ -548,3 +548,63 @@ test "reset_globals and reset_context drop deferred rejections but keep observer
     if (log.value != 0) _ = c_api.jsbay_value_release(log.value);
     if (log.promise != 0) _ = c_api.jsbay_value_release(log.promise);
 }
+
+test "reset_context OOM and destroy do not leak observers or rejection trackers to reused engine ids" {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const exceptions = backend.ActiveEngineModule.exception;
+
+    for ([_]bool{ false, true }) |use_observer| {
+        var tracker = RejectionLog{};
+        var observer = ErrorLog{};
+
+        const id = try helpers.createHandle();
+        var old_alive = true;
+        defer if (old_alive) {
+            _ = c_api.jsbay_engine_destroy(id);
+        };
+        const internal = helpers.internalId(id);
+
+        if (use_observer) {
+            try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &observer));
+        } else {
+            try testing.expect(install(internal, &tracker));
+        }
+
+        // A successful reset must still preserve the registration.
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_context(id));
+        try helpers.evalOk(internal, "Promise.reject('before failed reset');");
+        try testing.expectEqual(@as(u32, 1), if (use_observer) observer.count else tracker.count);
+        if (observer.value != 0) {
+            _ = c_api.jsbay_value_release(observer.value);
+            observer.value = 0;
+        }
+        if (observer.promise != 0) {
+            _ = c_api.jsbay_value_release(observer.promise);
+            observer.promise = 0;
+        }
+
+        @import("../c_api_lifecycle.zig").failNextResetContextAllocForTesting();
+        try testing.expectEqual(c_api.API_OUT_OF_MEMORY, c_api.jsbay_engine_reset_context(id));
+        const after_failure = exceptions.saveRejectionRegistrations(internal);
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_destroy(id));
+        old_alive = false;
+        const after_destroy = exceptions.saveRejectionRegistrations(internal);
+
+        const replacement = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(replacement);
+        try testing.expectEqual(internal, helpers.internalId(replacement));
+        try testing.expect(replacement != id);
+
+        // Enable delivery without replacing either inherited registration.
+        const replacement_registrations = exceptions.saveRejectionRegistrations(internal);
+        exceptions.ensureRejectionTracker(engine.getContext(internal).?);
+        try helpers.evalOk(internal, "Promise.reject('replacement engine');");
+        try testing.expectEqual(@as(u32, 1), if (use_observer) observer.count else tracker.count);
+        try testing.expect(after_failure.host == null);
+        try testing.expect(after_failure.observer == null);
+        try testing.expect(after_destroy.host == null);
+        try testing.expect(after_destroy.observer == null);
+        try testing.expect(replacement_registrations.host == null);
+        try testing.expect(replacement_registrations.observer == null);
+    }
+}

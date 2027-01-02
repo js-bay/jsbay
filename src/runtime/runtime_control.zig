@@ -788,7 +788,7 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
 /// Deadlines expire automatically when monotonic time passes `now + millis` and do not leave a sticky interrupt flag. Setting a non-zero time limit establishes a new execution window and automatically clears any stale user interrupt flag.
 ///
 /// Enforcement precision varies by backend: QuickJS checks interrupts at bytecode safe points (every ~10,000 opcode ticks, sub-millisecond in compute loops); JavaScriptCore (JSC) relies on a watchdog timer checking thread CPU time at min(remaining, 50ms) intervals (clamped to >= 5ms).
-/// Owner-thread lock-free fast path for re-arming a non-zero relative execution limit when deadline tracking is already active and no interrupt is pending.
+/// Owner-thread fast path for re-arming a non-zero relative execution limit when deadline tracking is already active and no interrupt is pending. Deadline updates are serialized with registry_mutex.
 pub fn trySetExecutionTimeLimitFast(inst: *instance_map.EngineInstance, millis: u64) ?u64 {
     if (millis == 0) return null;
     if (comptime backend.isV8Backend(backend.active_backend)) return null;
