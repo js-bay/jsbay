@@ -1,6 +1,9 @@
 //! Bytecode compilation and execution C ABI exports.
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
+const backend = c_api.backend;
+const ActiveEngine = c_api.ActiveEngine;
+const maybeFireInterrupted = c_api.maybeFireInterrupted;
 const typed_bytecode = c_api.typed_bytecode;
 const engine_handle = c_api.engine_handle;
 const Utf8 = c_api.Utf8;
@@ -81,7 +84,10 @@ pub export fn jsbay_engine_run_bytecode(
     };
     defer op.deinit();
     const result = typed_bytecode.run(op.ctx, input);
-    if (!drainApiJobs(&op)) {
+    _ = backend.takePendingJobDrainInterrupted(op.ctx);
+    const drained = drainApiJobs(&op);
+    const drain_interrupted = backend.takePendingJobDrainInterrupted(op.ctx);
+    if (!drained) {
         discardTypedBytecodeResult(op.ctx, result);
         return API_INSTANCE_NOT_FOUND;
     }
@@ -99,6 +105,13 @@ pub export fn jsbay_engine_run_bytecode(
     }
     if (result.exception) |exception| {
         const stored = apiStore(id, exception, out_exception);
+        return if (stored == API_OK) API_EXCEPTION else stored;
+    }
+    if (drain_interrupted) {
+        if (result.value) |value| ActiveEngine.freeValue(op.ctx, value);
+        maybeFireInterrupted(id);
+        const exc = backend.newInterruptedError(op.ctx);
+        const stored = apiStore(id, exc, out_exception);
         return if (stored == API_OK) API_EXCEPTION else stored;
     }
     return apiStore(id, result.value orelse return API_OUT_OF_MEMORY, out_value);

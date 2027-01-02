@@ -66,13 +66,14 @@ test "dispatch stale wake token cannot notify a replacement driver or host" {
     var notifications: usize = 0;
     try host_wake.set(id, Counter.wake, &notifications);
     defer host_wake.drop(id);
-    const before = driver.loop.wakeGeneration();
+    const wake_loop = try driver.ensureLoop();
+    const before = wake_loop.wakeGeneration();
     const initial = notifications;
     dispatch.wakeInstanceWithToken(stale);
-    try testing.expectEqual(before, driver.loop.wakeGeneration());
+    try testing.expectEqual(before, wake_loop.wakeGeneration());
     try testing.expectEqual(initial, notifications);
     dispatch.wakeInstanceWithToken(current);
-    try testing.expect(driver.loop.wakeGeneration() != before);
+    try testing.expect(wake_loop.wakeGeneration() != before);
     try testing.expectEqual(initial + 1, notifications);
 }
 

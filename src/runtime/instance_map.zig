@@ -51,6 +51,12 @@ const IdleSlot = struct {
     collections: u64 = 0,
 };
 
+pub const EventSlot = struct {
+    handler: ?types.EngineEventHandler = null,
+    user_data: ?*anyopaque = null,
+    active: usize = 0,
+};
+
 pub const EngineInstance = struct {
     /// Called after registry removal and all admitted users have drained.
     pub fn deinitSynchronization(self: *EngineInstance) void {
@@ -71,10 +77,16 @@ pub const EngineInstance = struct {
     }
 
     pub fn monoCtx(self: *const EngineInstance) ?ActiveEngine.Context {
+        if (@typeInfo(ActiveEngine.Context) == .optional) {
+            if (self.engine_handles.ctx == null) return null;
+        }
         return self.engine_handles.ctx;
     }
 
     pub fn monoRuntime(self: *const EngineInstance) ?ActiveEngine.Runtime {
+        if (@typeInfo(ActiveEngine.Runtime) == .optional) {
+            if (self.engine_handles.runtime == null) return null;
+        }
         return self.engine_handles.runtime;
     }
 
@@ -82,8 +94,17 @@ pub const EngineInstance = struct {
         return @atomicLoad(bool, &self.teardown_pending, .acquire);
     }
 
+    pub fn isResetInProgressAtomic(self: *const EngineInstance) bool {
+        return @atomicLoad(bool, &self.reset_in_progress, .acquire);
+    }
+
+    pub fn setResetInProgress(self: *EngineInstance, active: bool) void {
+        @atomicStore(bool, &self.reset_in_progress, active, .release);
+    }
+
     pub const OP_FLAG_TEARDOWN: u32 = 1 << 0;
     pub const OP_FLAG_ABORT: u32 = 1 << 1;
+    pub const OP_FLAG_LOOP_FAILED: u32 = 1 << 2;
 
     allocator: std.mem.Allocator,
     instance_id: i32,
@@ -105,9 +126,15 @@ pub const EngineInstance = struct {
     c_destroy_started: bool = false,
     /// Mirror admission closure for fast paths that cannot take the registry mutex.
     teardown_pending: bool = false,
+    reset_in_progress: bool = false,
     control_state: ?*@import("runtime_control_registry.zig").InterruptState = null,
     value_shard: ?*anyopaque = null,
     property_keys: ?*anyopaque = null,
+    global_snapshot_atoms: ?[*]u32 = null,
+    global_snapshot_len: usize = 0,
+    weakref_ctor: ActiveEngine.Value = ActiveEngine.undefinedValue(),
+    weakref_deref: ActiveEngine.Value = ActiveEngine.undefinedValue(),
+    has_weakref_intrinsics: bool = false,
     dispatch_mutex: sync.Mutex = .{},
     dispatch_wake: sync.Condition = .init,
     active_dispatch_tasks: usize = 0,
@@ -122,8 +149,7 @@ pub const EngineInstance = struct {
     error_observer: ?*const anyopaque = null,
     error_observer_userdata: ?*anyopaque = null,
     log_user_data: ?*anyopaque = null,
-    event_handler: ?types.EngineEventHandler = null,
-    event_user_data: ?*anyopaque = null,
+    event_slot: EventSlot = .{},
     /// Bookkeeping list for live Global(T) / Weak(T) references.
     ref_bookkeeping: RefBookkeeping = .{},
 };
@@ -142,6 +168,13 @@ pub const beginRefOp = ref_admission.beginRefOp;
 pub const waitForRefOps = ref_admission.waitForRefOps;
 pub const setRefHooksForTesting = ref_admission.setRefHooksForTesting;
 pub const noteRefBookkeepingDrainedForTesting = ref_admission.noteRefBookkeepingDrainedForTesting;
+
+/// Serialize reset_in_progress visibility with the global registry mutex so concurrent task submissions either queue before reset cancels them or see reset_in_progress and are rejected.
+pub fn setResetInProgressLocked(inst: *EngineInstance, active: bool) void {
+    mutex.lock();
+    defer mutex.unlock();
+    inst.setResetInProgress(active);
+}
 
 pub fn insert(instance: *EngineInstance) InsertError!void {
     return insertWith(instance, struct {
@@ -256,6 +289,10 @@ pub fn getPtrs(instance_id: i32) ?InstancePtrs {
     mutex.lock();
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
+    // A live instance can lose its context when jsbay_engine_reset_context fails to allocate a replacement.
+    //
+    // JS entry points must treat that context-less instance as unavailable instead of passing a null context to the backend.
+    if (inst.monoCtx() == null) return null;
     return .{ .ctx = inst.engine_handles.ctx, .loop = inst.loop };
 }
 
@@ -385,6 +422,38 @@ pub fn isTeardownPending(instance_id: i32) bool {
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return true;
     return inst.lifecycle != .live;
+}
+
+/// Checked by central owner-thread admission to block JS execution and resource creation while context/global reset is cleaning up.
+pub fn isResetInProgress(instance_id: i32) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return false;
+    return inst.isResetInProgressAtomic();
+}
+
+/// Combine the initial evaluation checks into one registry lookup. The instance cannot be removed and freed while its context field is read.
+pub fn blocksInitialEval(instance_id: i32) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return true;
+    return inst.lifecycle != .live or inst.isResetInProgressAtomic() or inst.monoCtx() == null;
+}
+
+/// Copy the current context without dereferencing the instance after releasing the registry lock.
+pub fn snapshotContext(instance_id: i32) ?ActiveEngine.Context {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return inst.monoCtx();
+}
+
+/// Copy the allocator supplied to an instance. The caller remains responsible for keeping an active context alive through use of the allocator.
+pub fn snapshotAllocator(instance_id: i32) ?std.mem.Allocator {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return inst.allocator;
 }
 
 /// Access an instance with a short operation. Lock is held only for the call. IMPORTANT: Do NOT call JS execution or anything that may trigger JS callbacks inside — that would deadlock.

@@ -227,39 +227,52 @@ const TeardownQueue = struct {
         }
     }
 
-    pub fn ensureStarted() !void {
+    fn tryStartLocked() bool {
+        if (initialized) return true;
+        const t = std.Thread.spawn(.{}, worker, .{}) catch return false;
+        t.detach();
+        thread = t;
+        initialized = true;
+        return true;
+    }
+
+    pub fn ensureStarted() bool {
         mu.lock();
         defer mu.unlock();
-        if (!initialized) {
-            const t = std.Thread.spawn(.{}, worker, .{}) catch return error.TeardownWorkerStartFailed;
-            t.detach();
-            thread = t;
-            initialized = true;
-        }
+        const started = tryStartLocked();
+        if (started and count > 0) cv.signal();
+        return started;
     }
 
     pub fn push(action: DeferredDestroyAction) void {
         mu.lock();
         defer mu.unlock();
-        std.debug.assert(initialized);
+        const started = tryStartLocked();
         for (0..count) |i| {
             const idx = (head + i) % queue.len;
             if (queue[idx].instance_id == action.instance_id and queue[idx].generation == action.generation) {
+                if (started) cv.signal();
                 return;
             }
         }
-        while (count >= queue.len) {
-            cv_not_full.wait(&mu);
+        if (started) {
+            while (count >= queue.len) {
+                cv_not_full.wait(&mu);
+            }
+        } else if (count >= queue.len) {
+            // Worker startup failed and queue is saturated; never execute synchronously on the callback thread.
+            return;
         }
         queue[tail] = action;
         tail = (tail + 1) % queue.len;
         count += 1;
-        cv.signal();
+        if (started) cv.signal();
     }
 };
 
-pub fn ensureTeardownWorkerStarted() !void {
-    try TeardownQueue.ensureStarted();
+/// Pre-start the asynchronous teardown worker during fallible initialization (e.g. inspector startup).
+pub fn ensureTeardownWorkerStarted() bool {
+    return TeardownQueue.ensureStarted();
 }
 
 pub fn handOffDeferredDestroy(action: DeferredDestroyAction) void {
@@ -285,20 +298,21 @@ pub fn leaveTaskOwnerFrame(frame: *TaskOwnerFrame) void {
     }
 }
 
-/// Defer instance destruction until the active owner callback has returned, without allocating or queueing work that can be rejected.
+/// Defer instance destruction until the outermost active owner callback for this instance has returned, without allocating or queueing work that can be rejected.
 pub fn deferDestroyForCurrentTask(instance_id: i32, generation: u64, destroy: *const fn (i32, u64) void) bool {
+    var outermost: ?*TaskOwnerFrame = null;
     var frame = active_task_owner_frame;
     while (frame) |current| : (frame = current.parent) {
-        if (current.instance_id != instance_id) continue;
-        if (current.deferred_destroy) |existing| {
-            std.debug.assert(existing == destroy and current.deferred_destroy_generation.? == generation);
-            return true;
-        }
-        current.deferred_destroy_generation = generation;
-        current.deferred_destroy = destroy;
+        if (current.instance_id == instance_id) outermost = current;
+    }
+    const target = outermost orelse return false;
+    if (target.deferred_destroy) |existing| {
+        std.debug.assert(existing == destroy and target.deferred_destroy_generation.? == generation);
         return true;
     }
-    return false;
+    target.deferred_destroy_generation = generation;
+    target.deferred_destroy = destroy;
+    return true;
 }
 
 pub fn isRunningTaskForOwner(owner: *anyopaque) bool {
@@ -391,7 +405,7 @@ pub fn reserveTaskWithToken(token: InstanceToken, kind: resource_limits.Kind, by
         kind: resource_limits.Kind,
         bytes: usize,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.generation != self.generation) return false;
+            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic() or inst.monoCtx() == null or inst.generation != self.generation) return false;
             inst.native_task_queue.mutex.lock();
             defer inst.native_task_queue.mutex.unlock();
             if (inst.native_task_queue.closed) return false;
@@ -418,7 +432,7 @@ pub fn postReservedTaskWithToken(token: InstanceToken, reservation: *TaskReserva
         reservation: *TaskReservation,
         task: NativeTask,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.generation != self.generation) return false;
+            if (inst != self.lease_inst or inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic() or inst.monoCtx() == null or inst.generation != self.generation) return false;
             if (self.task.admission_check) |check| {
                 if (!check(self.task.ctx)) return false;
             }
@@ -458,7 +472,7 @@ fn postTaskCheckedDetailed(instance_id: i32, expected_generation: ?u64, task: Na
         expected_generation: ?u64,
         admitted_token: *InstanceToken,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?PostTaskResult {
-            if (inst.lifecycle != .live or inst.task_admission_closed) return .closed;
+            if (inst.lifecycle != .live or inst.task_admission_closed or inst.isResetInProgressAtomic() or inst.monoCtx() == null) return .closed;
             if (self.expected_generation) |generation| {
                 if (inst.generation != generation) return .closed;
             }
@@ -580,15 +594,19 @@ pub const TaskCompletion = struct {
     instance_lease: *instance_map.EngineInstance,
     task: NativeTask,
     queued: ?@import("js_scheduler.zig").Task = null,
+    deferred_destroy: ?DeferredDestroyAction = null,
     active: bool = true,
 
     pub fn finish(self: *TaskCompletion) void {
         if (!self.active) return;
         self.active = false;
-        defer if (self.task.resources) |resources| resources.release(self.task.resource_kind, self.task.resource_bytes);
+        const deferred = self.deferred_destroy;
+        self.deferred_destroy = null;
         if (self.queued) |*queued| queued.endBudget();
         if (self.task.complete) |complete| complete(self.task.completion_ctx);
+        if (self.task.resources) |resources| resources.release(self.task.resource_kind, self.task.resource_bytes);
         instance_map.endDispatchTask(self.instance_lease);
+        if (deferred) |action| action.func(action.instance_id, action.generation);
     }
 };
 
@@ -611,16 +629,17 @@ pub fn runOneTask(instance_id: i32, completion: *?TaskCompletion) bool {
         return false;
     };
     if (task.thread_id_slot) |slot| slot.store(@intCast(std.Thread.getCurrentId()), .seq_cst);
-    var owner_frame = TaskOwnerFrame{
-        .instance_id = instance_id,
-        .owner = task.owner,
-        .parent = active_task_owner_frame,
-    };
-    active_task_owner_frame = &owner_frame;
+    var owner_frame: TaskOwnerFrame = undefined;
+    enterTaskOwnerFrame(&owner_frame, instance_id, task.owner);
     task.run(task.ctx);
-    active_task_owner_frame = owner_frame.parent;
+    const deferred_destroy = leaveTaskOwnerFrameDeferred(&owner_frame);
     _ = queued.endScheduler();
-    completion.* = .{ .instance_lease = instance_lease, .task = task, .queued = queued };
+    completion.* = .{
+        .instance_lease = instance_lease,
+        .task = task,
+        .queued = queued,
+        .deferred_destroy = deferred_destroy,
+    };
     return true;
 }
 
@@ -772,18 +791,16 @@ pub fn emitGlobal(
 ///
 /// Returns the total number of async calls dispatched. Idempotent and safe to call when there is nothing pending.
 pub fn tickInstance(instance_id: i32) usize {
+    var deferred_destroy: ?DeferredDestroyAction = null;
+    defer if (deferred_destroy) |action| action.func(action.instance_id, action.generation);
     const engine_thread = @import("owner_admission.zig");
     const eval_lease = engine_thread.beginEval(instance_id);
     defer @import("../engine.zig").finishEvalEntry(instance_id, eval_lease);
     if (!eval_lease.allowed) return 0;
     if (!@import("js_scheduler.zig").allowsQueuedWork(instance_id)) return 0;
-    var tick_frame = TaskOwnerFrame{
-        .instance_id = instance_id,
-        .owner = null,
-        .parent = active_task_owner_frame,
-    };
-    active_task_owner_frame = &tick_frame;
-    defer active_task_owner_frame = tick_frame.parent;
+    var tick_frame: TaskOwnerFrame = undefined;
+    enterTaskOwnerFrame(&tick_frame, instance_id, null);
+    defer deferred_destroy = leaveTaskOwnerFrameDeferred(&tick_frame);
     var turn = DispatchTurn{ .instance_id = instance_id };
     _ = @import("js_scheduler.zig").runTurn(instance_id, .{
         .context = &turn,

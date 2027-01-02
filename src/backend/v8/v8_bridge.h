@@ -151,6 +151,7 @@ bool v8_set_index(JsbayV8Context *ctx, V8Value obj, uint32_t index, V8Value val)
 bool v8_set_length(JsbayV8Context *ctx, V8Value obj, uint32_t length);
 bool v8_define_data_property(JsbayV8Context *ctx, V8Value obj, const char *key, V8Value val, bool writable);
 bool v8_strict_equal(JsbayV8Context *ctx, V8Value a, V8Value b);
+bool v8_same_value(JsbayV8Context *ctx, V8Value a, V8Value b);
 V8Value v8_new_symbol(JsbayV8Context *ctx, const char *desc, size_t desc_len);
 V8Value v8_symbol_for(JsbayV8Context *ctx, const char *key, size_t key_len);
 
@@ -297,6 +298,10 @@ bool v8_is_external(JsbayV8Context *ctx, V8Value v);
 
 typedef void (*V8WeakFinalizer)(void *user_data);
 bool v8_weak_attach_finalizer(JsbayV8Context *ctx, V8Value target, void *user_data, V8WeakFinalizer cb);
+void *v8_weak_ref_create(JsbayV8Context *ctx, V8Value target);
+V8Value v8_weak_ref_get_live(JsbayV8Context *ctx, void *weak_ref);
+void v8_weak_ref_release(JsbayV8Context *ctx, void *weak_ref);
+V8Value v8_get_pristine_bind(JsbayV8Context *ctx);
 
 typedef struct V8RootIdentity V8RootIdentity;
 V8RootIdentity *v8_root_identity_create(JsbayV8Context *ctx, V8Value v);

@@ -115,20 +115,28 @@ const WeakKind = enum {
 /// On weak-handle backends, this struct records the weak ref in an opaque slot.
 pub const WatcherData = struct {
     /// True once the backend's finalizer/weak-ref reports the target has been garbage collected. On weak-handle backends this may be implicit (polled null); see `getLive`.
-    target_collected: bool = false,
+    target_collected: std.atomic.Value(bool) = .init(false),
     /// Platform-opaque handle. On weak-handle backends this is the weak ref; on refcount backends it's unused (the watcher JS object owns the lifetime).
     native_handle: ?*anyopaque = null,
-    ref_count: u32 = 1,
+    ref_count: std.atomic.Value(u32) = .init(1),
     allocator: std.mem.Allocator,
 
+    pub fn isCollected(self: *const WatcherData) bool {
+        return self.target_collected.load(.acquire);
+    }
+
+    pub fn markCollected(self: *WatcherData) void {
+        self.target_collected.store(true, .release);
+    }
+
     pub fn retain(self: *WatcherData) void {
-        self.ref_count += 1;
+        _ = self.ref_count.fetchAdd(1, .monotonic);
     }
 
     pub fn release(self: *WatcherData) void {
-        std.debug.assert(self.ref_count > 0);
-        self.ref_count -= 1;
-        if (self.ref_count == 0) self.allocator.destroy(self);
+        const prev = self.ref_count.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+        if (prev == 1) self.allocator.destroy(self);
     }
 
     pub fn create(allocator: std.mem.Allocator) ?*WatcherData {
@@ -149,6 +157,8 @@ pub const WeakCell = struct {
     val: ActiveEngine.Value,
     /// Non-null for object-kind cells with a successfully-attached watcher.
     watcher: ?*WatcherData = null,
+    /// True when the QuickJS/QuickJS-NG backend attached a native JS WeakRef object in `val` instead of a hidden-property watcher (used for frozen/non-extensible objects and Proxies).
+    uses_js_weakref: bool = false,
     released: bool = false,
 
     fn releaseValue(entry: *instance_map.RefEntry) void {
@@ -171,11 +181,6 @@ pub const WeakCell = struct {
     }
 };
 
-fn ctxForInstance(instance_id: i32) ?ActiveEngine.Context {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return null;
-    return ptrs.ctx;
-}
-
 // ----------------------------------------------------------------------
 // Backend dispatch for weak machinery.
 //
@@ -186,7 +191,7 @@ fn ctxForInstance(instance_id: i32) ?ActiveEngine.Context {
 pub fn weakFinalizerCallback(opaque_ptr: ?*anyopaque) callconv(.c) void {
     const wd_ptr = opaque_ptr orelse return;
     const wd: *WatcherData = @ptrCast(@alignCast(wd_ptr));
-    wd.target_collected = true;
+    wd.markCollected();
     wd.release();
 }
 
@@ -199,22 +204,24 @@ fn weakBackendIsObject(ctx: ActiveEngine.Context, v: Local) bool {
 }
 
 /// Attempt to install a backend-specific watcher on `v`. On success, populates `cell.watcher` and returns true. On failure (non-extensible target, or alloc failure), returns false and the caller should fall back to strong retention.
-fn weakBackendAttach(ctx: ActiveEngine.Context, cell: *WeakCell, v: Local) bool {
+fn weakBackendAttach(ctx: ActiveEngine.Context, inst: *const instance_map.EngineInstance, cell: *WeakCell, v: Local) bool {
     return switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakAttach(ctx, cell, v),
+        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakAttach(ctx, cell, v, if (inst.has_weakref_intrinsics) inst.weakref_ctor else null),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakAttach(ctx, cell, v),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakAttach(ctx, cell, v),
-        .escargot, .hermes, .v8 => false,
+        .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakAttach(ctx, cell, v),
+        .escargot, .hermes => false,
     };
 }
 
-/// Return a non-retained Value for the target if it is still live, or null if it has been collected / the engine is gone.
-fn weakBackendGetLive(ctx: ActiveEngine.Context, cell: *WeakCell) ?Local {
+/// Return a Value for the target if it is still live, or null if it has been collected / the engine is gone. QuickJS/JSC return a non-retained view; V8/JSVM return an independently retained Value the caller owns.
+fn weakBackendGetLive(ctx: ActiveEngine.Context, inst: *const instance_map.EngineInstance, cell: *WeakCell) ?Local {
     return switch (backend.active_backend) {
-        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakGetLive(ctx, cell),
+        .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakGetLive(ctx, cell, if (inst.has_weakref_intrinsics) inst.weakref_deref else null),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakGetLive(ctx, cell),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakGetLive(ctx, cell),
-        .escargot, .hermes, .v8 => null,
+        .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakGetLive(ctx, cell),
+        .escargot, .hermes => null,
     };
 }
 
@@ -223,7 +230,8 @@ fn weakBackendRelease(ctx: ActiveEngine.Context, cell: *WeakCell) void {
         .quickjs, .quickjs_ng => @import("../backend.zig").ActiveEngineModule.jsbay_qjsWeakRelease(ctx, cell),
         .jsc => @import("../backend/jsc.zig").jsbay_qjsWeakRelease(ctx, cell),
         .jsvm => @import("../backend/jsvm.zig").jsbay_qjsWeakRelease(ctx, cell),
-        .escargot, .hermes, .v8 => {},
+        .v8 => @import("../backend/v8/weak.zig").jsbay_qjsWeakRelease(ctx, cell),
+        .escargot, .hermes => {},
     }
 }
 
@@ -349,7 +357,7 @@ pub fn Weak(comptime T: type) type {
                     .kind = .object,
                     .val = v,
                 };
-                if (!weakBackendAttach(ctx, cell, v)) {
+                if (!weakBackendAttach(ctx, inst, cell, v)) {
                     // Fallback: the backend couldn't install a weak watcher (e.g. non-extensible target). Degrade to strong retention so the Weak is still usable.
                     cell.kind = .primitive;
                     cell.val = ActiveEngine.dupValue(ctx, v);
@@ -382,7 +390,7 @@ pub fn Weak(comptime T: type) type {
             defer op.end();
             if (cell.entry.state.load(.acquire) != @backingInt(instance_map.RefEntryState.linked)) return true;
             if (cell.kind == .object) {
-                return weakBackendGetLive(cell.ctx, cell) == null;
+                return weakBackendGetLive(cell.ctx, op.lease.inst, cell) == null;
             }
             return false;
         }
@@ -397,7 +405,7 @@ pub fn Weak(comptime T: type) type {
             switch (cell.kind) {
                 .primitive => return cell.val,
                 .object => {
-                    return weakBackendGetLive(cell.ctx, cell);
+                    return weakBackendGetLive(cell.ctx, op.lease.inst, cell);
                 },
             }
         }

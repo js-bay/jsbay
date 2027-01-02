@@ -307,3 +307,33 @@ test "bytecode: the same compiled bytes run again in the same and in another eng
         }
     }.run);
 }
+
+test "bytecode: interior bit-flipped bytecode is rejected cleanly without abort" {
+    if (bytecodeUnsupported()) return error.SkipZigTest;
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            const c = bytecode.compile(id, "function add(a, b) { return a + b; } add(20, 22);", "bitflip.js");
+            defer bytecode.freeCompileResult(c);
+            const bytes = c.bytes orelse return error.ExpectedBytecode;
+            const copy = try testing.allocator.dupe(u8, bytes);
+            defer testing.allocator.free(copy);
+
+            const probe_end = @min(copy.len, 64);
+            for (0..probe_end) |i| {
+                copy[i] ^= 0x55;
+                const res = bytecode.runBytecode(id, copy);
+                defer helpers.freeEvalResult(res);
+                try testing.expect(res.err != null);
+                try testing.expect(res.decode_failed);
+                copy[i] ^= 0x55;
+            }
+
+            const ok = bytecode.runBytecode(id, copy);
+            defer helpers.freeEvalResult(ok);
+            try testing.expect(ok.err == null);
+            try testing.expectEqualStrings("42", ok.result.?);
+        }
+    }.run);
+}

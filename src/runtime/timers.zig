@@ -142,8 +142,8 @@ pub const TimerRegistry = struct {
         data.ready_next = null;
         data.ready_state = .none;
     }
-    fn armPending(self: *TimerRegistry) void {
-        const now = self.clock_now orelse return;
+    fn armPending(self: *TimerRegistry) bool {
+        const now = self.clock_now orelse return false;
         var data = self.pending_head;
         while (data) |item| : (data = item.pending_next) {
             if (item.pending_deadline_ms == null) {
@@ -151,16 +151,19 @@ pub const TimerRegistry = struct {
             }
         }
         data = self.pending_head;
-        while (data) |item| : (data = item.pending_next) item.timer.reserve() catch return;
+        while (data) |item| : (data = item.pending_next) item.timer.reserve() catch return false;
+        var armed_any = false;
         data = self.pending_head;
         while (data) |item| {
             const next = item.pending_next;
             const deadline = item.pending_deadline_ms.?;
-            item.timer.startAt(deadline) catch return;
+            item.timer.startAtNoNudge(deadline) catch return armed_any;
+            armed_any = true;
             self.removePending(item);
             item.pending_deadline_ms = null;
             data = next;
         }
+        return armed_any;
     }
 };
 fn nextId(id: i32) i32 {
@@ -199,6 +202,12 @@ fn ctxToAddr(ctx: ActiveEngine.Context) usize {
     }
 }
 
+fn nudgeInstanceLoop(instance_id: i32) void {
+    const lease = instance_map.beginControlPlane(instance_id) orelse return;
+    defer lease.end();
+    lease.inst.loop.nudgeHost();
+}
+
 /// Schedule a timer with a type-erased callback. `callback_bytes` must contain exactly `@sizeOf(ActiveEngine.Value)` bytes.
 pub fn scheduleOpaque(
     instance_id: i32,
@@ -208,13 +217,14 @@ pub fn scheduleOpaque(
     is_interval: bool,
     async_trace: ?async_stack.Trace,
 ) ?i32 {
-    return instance_map.withInstanceReturn(instance_id, struct {
+    const ScheduleResult = struct { id: i32, armed: bool };
+    const result = instance_map.withInstanceReturn(instance_id, struct {
         ctx_addr: usize,
         callback_bytes: []const u8,
         delay_ms: u64,
         is_interval: bool,
         async_trace: ?async_stack.Trace,
-        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?i32 {
+        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?ScheduleResult {
             const expected = @sizeOf(ActiveEngine.Value);
             if (expected == 0 or self.callback_bytes.len != expected) return null;
             if (inst.teardown_pending or !inst.resources.reserve(.timer, 0)) return null;
@@ -247,23 +257,29 @@ pub fn scheduleOpaque(
                 inst.timers.allocator.destroy(data);
                 return null;
             };
+            var armed = false;
             if (inst.timers.clock_now) |now| {
                 const deadline = std.math.add(u64, now, self.delay_ms) catch std.math.maxInt(u64);
                 if (has_pending) {
                     data.pending_deadline_ms = deadline;
                     inst.timers.appendPending(data);
-                } else data.timer.startAt(deadline) catch {
-                    _ = inst.timers.entries.remove(id);
-                    data.timer.close();
-                    inst.timers.allocator.destroy(data);
-                    return null;
-                };
+                } else {
+                    data.timer.startAtNoNudge(deadline) catch {
+                        _ = inst.timers.entries.remove(id);
+                        data.timer.close();
+                        inst.timers.allocator.destroy(data);
+                        return null;
+                    };
+                    armed = true;
+                }
             } else inst.timers.appendPending(data);
             inst.timers.next_id = nextId(id);
             committed = true;
-            return id;
+            return .{ .id = id, .armed = armed };
         }
-    }{ .ctx_addr = ctx_addr, .callback_bytes = callback_bytes, .delay_ms = delay_ms, .is_interval = is_interval, .async_trace = async_trace });
+    }{ .ctx_addr = ctx_addr, .callback_bytes = callback_bytes, .delay_ms = delay_ms, .is_interval = is_interval, .async_trace = async_trace }) orelse return null;
+    if (result.armed) nudgeInstanceLoop(instance_id);
+    return result.id;
 }
 
 pub fn schedule(instance_id: i32, ctx: ActiveEngine.Context, callback: ActiveEngine.Value, delay_ms: u64, is_interval: bool, async_trace: ?async_stack.Trace) ?i32 {
@@ -281,29 +297,25 @@ fn nativeTimerReady(ctx: ?*anyopaque, _: *event_loop.Timer) void {
 }
 pub const TickStart = struct { now_ms: u64, reentrant: bool };
 pub fn beginTick(instance_id: i32, requested_now_ms: u64) ?TickStart {
-    return instance_map.withInstanceReturn(instance_id, struct {
+    const BeginResult = struct { start: TickStart, armed: bool };
+    const result = instance_map.withInstanceReturn(instance_id, struct {
         requested_now_ms: u64,
-        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?TickStart {
-            if (inst.timers.is_ticking) return .{ .now_ms = inst.timers.clock_now orelse self.requested_now_ms, .reentrant = true };
+        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?BeginResult {
+            if (inst.timers.is_ticking) return .{ .start = .{ .now_ms = inst.timers.clock_now orelse self.requested_now_ms, .reentrant = true }, .armed = false };
             inst.timers.is_ticking = true;
             const now = if (inst.timers.clock_now) |old| @max(old, self.requested_now_ms) else self.requested_now_ms;
             inst.timers.clock_now = now;
-            inst.timers.armPending();
-            return .{ .now_ms = now, .reentrant = false };
+            const armed = inst.timers.armPending();
+            return .{ .start = .{ .now_ms = now, .reentrant = false }, .armed = armed };
         }
-    }{ .requested_now_ms = requested_now_ms });
+    }{ .requested_now_ms = requested_now_ms }) orelse return null;
+    if (result.armed) nudgeInstanceLoop(instance_id);
+    return result.start;
 }
 pub fn endTick(instance_id: i32) void {
     instance_map.withInstance(instance_id, struct {
         pub fn call(_: @This(), inst: *instance_map.EngineInstance) void {
             inst.timers.is_ticking = false;
-        }
-    }{});
-}
-pub fn nextDeadlineForInstance(instance_id: i32) ?u64 {
-    return instance_map.withInstanceReturn(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?u64 {
-            return nextDeadline(inst);
         }
     }{});
 }
@@ -457,17 +469,20 @@ fn fireOne(instance_id: i32, data: *TimerData, now_ms: u64, queued: *@import("js
         destroyTimerData(data);
         return;
     }
-    instance_map.withInstance(instance_id, struct {
+    const rearmed = instance_map.withInstanceReturn(instance_id, struct {
         data: *TimerData,
         now_ms: u64,
-        pub fn call(self: @This(), inst: *instance_map.EngineInstance) void {
+        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
             if (!self.data.closing and !inst.teardown_pending and inst.timers.entries.get(self.data.timer_id) == self.data) {
                 const deadline = std.math.add(u64, self.now_ms, self.data.delay_ms) catch std.math.maxInt(u64);
                 // A live interval keeps its reservation, so this cannot fail from heap growth after the first successful arm.
-                self.data.timer.startAt(deadline) catch unreachable;
+                self.data.timer.startAtNoNudge(deadline) catch unreachable;
+                return true;
             }
+            return false;
         }
-    }{ .data = data, .now_ms = now_ms });
+    }{ .data = data, .now_ms = now_ms }) orelse false;
+    if (rearmed) nudgeInstanceLoop(instance_id);
 }
 pub fn nextDeadline(instance: *const instance_map.EngineInstance) ?u64 {
     const timers = &instance.timers;

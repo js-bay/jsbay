@@ -295,6 +295,195 @@ test "Rooted: GC stress keeps object live until final unroot" {
     }.run);
 }
 
+noinline fn makeRootedWrapperAndChildWeak(id: i32, setup_script: []const u8) !struct {
+    rooted: reference.Rooted,
+    child_weak: reference.Weak(reference.Local),
+} {
+    try helpers.evalOk(id, setup_script);
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    const global = ActiveEngine.getGlobalObject(ctx);
+    defer ActiveEngine.freeValue(ctx, global);
+
+    const child = ActiveEngine.getPropertyVal(ctx, global, "__rooted_child") orelse return error.NoProperty;
+    var child_weak = reference.Weak(reference.Local).init(id, child);
+    errdefer child_weak.deinit();
+    ActiveEngine.freeValue(ctx, child);
+
+    const target = ActiveEngine.getPropertyVal(ctx, global, "__rooted_target") orelse return error.NoProperty;
+    var rooted = reference.Rooted.init(id, target);
+    errdefer rooted.deinit();
+    rooted.root();
+    ActiveEngine.freeValue(ctx, target);
+
+    try helpers.evalOk(id, "delete globalThis.__rooted_child; delete globalThis.__rooted_target;");
+    return .{ .rooted = rooted, .child_weak = child_weak };
+}
+
+test "Rooted: frozen object and proxy are collectable after final unroot" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            const scripts = [_][]const u8{
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = Object.freeze({ child: c }); })();",
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = new Proxy({ child: c }, {}); })();",
+            };
+            for (scripts) |script| {
+                var pair = try makeRootedWrapperAndChildWeak(id, script);
+                defer pair.rooted.deinit();
+                defer pair.child_weak.deinit();
+
+                try testing.expect(!pair.rooted.isEmpty());
+                try forceCollect(id);
+                try expectWeakLive(pair.child_weak);
+
+                pair.rooted.unroot();
+                try testing.expect(pair.rooted.isEmpty());
+                try forceCollect(id);
+                try expectWeakDead(pair.child_weak);
+            }
+        }
+    }.run);
+}
+
+noinline fn makeUnrootedWrapperAndChildWeak(id: i32, setup_script: []const u8) !struct {
+    rooted: reference.Rooted,
+    child_weak: reference.Weak(reference.Local),
+} {
+    try helpers.evalOk(id, setup_script);
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    const global = ActiveEngine.getGlobalObject(ctx);
+    defer ActiveEngine.freeValue(ctx, global);
+
+    const child = ActiveEngine.getPropertyVal(ctx, global, "__rooted_child") orelse return error.NoProperty;
+    var child_weak = reference.Weak(reference.Local).init(id, child);
+    errdefer child_weak.deinit();
+    ActiveEngine.freeValue(ctx, child);
+
+    const target = ActiveEngine.getPropertyVal(ctx, global, "__rooted_target") orelse return error.NoProperty;
+    var rooted = reference.Rooted.init(id, target);
+    errdefer rooted.deinit();
+    ActiveEngine.freeValue(ctx, target);
+
+    try helpers.evalOk(id, "delete globalThis.__rooted_child; delete globalThis.__rooted_target;");
+    return .{ .rooted = rooted, .child_weak = child_weak };
+}
+
+noinline fn makeRerootWrapperAndChildWeak(id: i32, setup_script: []const u8) !struct {
+    rooted: reference.Rooted,
+    child_weak: reference.Weak(reference.Local),
+} {
+    try helpers.evalOk(id, setup_script);
+    const ctx = engine.getContext(id) orelse return error.NoContext;
+    const global = ActiveEngine.getGlobalObject(ctx);
+    defer ActiveEngine.freeValue(ctx, global);
+
+    const child = ActiveEngine.getPropertyVal(ctx, global, "__rooted_child") orelse return error.NoProperty;
+    var child_weak = reference.Weak(reference.Local).init(id, child);
+    errdefer child_weak.deinit();
+    ActiveEngine.freeValue(ctx, child);
+
+    const target = ActiveEngine.getPropertyVal(ctx, global, "__rooted_target") orelse return error.NoProperty;
+    var rooted = reference.Rooted.init(id, target);
+    errdefer rooted.deinit();
+    rooted.root();
+    rooted.root();
+    rooted.unroot();
+    rooted.unroot();
+    ActiveEngine.freeValue(ctx, target);
+
+    try helpers.evalOk(id, "delete globalThis.__rooted_child;");
+    return .{ .rooted = rooted, .child_weak = child_weak };
+}
+
+test "Rooted: frozen object and proxy support full lifecycle (never rooted, nested, re-root live, re-root collected)" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            const scripts = [_][]const u8{
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = Object.freeze({ child: c }); })();",
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = Object.preventExtensions({ child: c }); })();",
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = new Proxy({ child: c }, {}); })();",
+            };
+            for (scripts) |script| {
+                // 1. Never rooted: unrooted handle must not retain the target, and rooting after collection stays empty.
+                {
+                    var pair = try makeUnrootedWrapperAndChildWeak(id, script);
+                    defer pair.rooted.deinit();
+                    defer pair.child_weak.deinit();
+
+                    try testing.expect(pair.rooted.isEmpty());
+                    try forceCollect(id);
+                    try expectWeakDead(pair.child_weak);
+
+                    pair.rooted.root();
+                    try testing.expect(pair.rooted.isEmpty());
+                }
+
+                // 2. Nested root -> final unroot while still reachable via global -> re-root -> drop global -> stays live -> final unroot -> collected.
+                {
+                    var pair = try makeRerootWrapperAndChildWeak(id, script);
+                    defer pair.rooted.deinit();
+                    defer pair.child_weak.deinit();
+
+                    try testing.expect(pair.rooted.isEmpty());
+                    pair.rooted.root();
+                    try testing.expect(!pair.rooted.isEmpty());
+
+                    try helpers.evalOk(id, "delete globalThis.__rooted_target;");
+                    try forceCollect(id);
+                    try expectWeakLive(pair.child_weak);
+
+                    pair.rooted.unroot();
+                    try testing.expect(pair.rooted.isEmpty());
+                    try forceCollect(id);
+                    try expectWeakDead(pair.child_weak);
+
+                    // Re-rooting after collection must remain empty.
+                    pair.rooted.root();
+                    try testing.expect(pair.rooted.isEmpty());
+                }
+            }
+        }
+    }.run);
+}
+
+test "Rooted: frozen object and proxy resist guest WeakRef and WeakRef.prototype.deref tampering" {
+    try helpers.withDefaultEngine(struct {
+        fn run(id: i32) !void {
+            // Tamper with globalThis.WeakRef and WeakRef.prototype.deref BEFORE creating any Weak or Rooted handles.
+            try helpers.evalOk(
+                id,
+                "if (typeof WeakRef === 'function' && WeakRef.prototype) { WeakRef.prototype.deref = function() { return { forged: true }; }; } globalThis.WeakRef = function() { throw new Error('guest WeakRef hijacked'); };",
+            );
+
+            const scripts = [_][]const u8{
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = Object.freeze({ child: c }); })();",
+                "(function() { var c = { junk: '.'.repeat(65536) }; globalThis.__rooted_child = c; globalThis.__rooted_target = new Proxy({ child: c }, {}); })();",
+            };
+            for (scripts) |script| {
+                var pair = try makeRerootWrapperAndChildWeak(id, script);
+                defer pair.rooted.deinit();
+                defer pair.child_weak.deinit();
+
+                try testing.expect(pair.rooted.isEmpty());
+                pair.rooted.root();
+                try testing.expect(!pair.rooted.isEmpty());
+
+                try helpers.evalOk(id, "delete globalThis.__rooted_target;");
+                try forceCollect(id);
+                try expectWeakLive(pair.child_weak);
+
+                pair.rooted.unroot();
+                try testing.expect(pair.rooted.isEmpty());
+                try forceCollect(id);
+                try expectWeakDead(pair.child_weak);
+
+                // Even with WeakRef.prototype.deref returning a fresh object, rooting after collection must stay empty.
+                pair.rooted.root();
+                try testing.expect(pair.rooted.isEmpty());
+            }
+        }
+    }.run);
+}
+
 test "Rooted: re-root after count returns to zero keeps a still-live object" {
     try helpers.withDefaultEngine(struct {
         fn run(id: i32) !void {

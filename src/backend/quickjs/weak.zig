@@ -11,3 +11,5 @@ pub const jsbay_qjsWeakRelease = shared.jsbay_qjsWeakRelease;
 pub const jsbay_qjsRootProtect = shared.jsbay_qjsRootProtect;
 pub const jsbay_qjsRootUnprotect = shared.jsbay_qjsRootUnprotect;
 pub const jsbay_qjsStrictEqual = shared.jsbay_qjsStrictEqual;
+pub const captureWeakRefIntrinsics = shared.captureWeakRefIntrinsics;
+pub const releaseWeakRefIntrinsics = shared.releaseWeakRefIntrinsics;

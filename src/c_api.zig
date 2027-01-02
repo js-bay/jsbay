@@ -32,51 +32,73 @@ pub const fused_calls = @import("abi/fused_calls.zig");
 
 pub const ActiveEngine = backend.ActiveEngine;
 
-var destroy_admission_hook_for_testing: ?*const fn (i32, ?*anyopaque) void = null;
-var destroy_admission_hook_context_for_testing: ?*anyopaque = null;
+const common = @import("c_api_common.zig");
+pub const engine_events = common.engine_events;
+pub const abi_allocator = common.abi_allocator;
+pub const ensureValueRegistry = common.ensureValueRegistry;
+pub const ShutdownStatusC = common.ShutdownStatusC;
+pub const sync_start_observer = common.sync_start_observer;
+pub const resource_limits = common.resource_limits;
+pub const ResourceLimitsC = common.ResourceLimitsC;
+pub const ResourceUsageC = common.ResourceUsageC;
+pub const ResourceGlobalUsageC = common.ResourceGlobalUsageC;
+pub const resource_global_usage_legacy_size = common.resource_global_usage_legacy_size;
+pub const AdmissionClassC = common.AdmissionClassC;
+pub const InstanceSnapshotC = common.InstanceSnapshotC;
+pub const limitsFromC = common.limitsFromC;
+pub const LoopTask = common.LoopTask;
+pub const LoopSchedule = common.LoopSchedule;
+pub const LoopCancel = common.LoopCancel;
+pub const maybeFireInterrupted = common.maybeFireInterrupted;
+pub const maybeFireMemoryLimit = common.maybeFireMemoryLimit;
+pub const Utf8 = common.Utf8;
+pub const Utf16 = common.Utf16;
+pub const Utf16Buffer = common.Utf16Buffer;
+pub const Bytes = common.Bytes;
+pub const EvalOptions = common.EvalOptions;
+pub const checkedUtf8 = common.checkedUtf8;
+pub const abi_status = common.abi_status;
+pub const API_OK = common.API_OK;
+pub const API_EXCEPTION = common.API_EXCEPTION;
+pub const API_INVALID_ARGUMENT = common.API_INVALID_ARGUMENT;
+pub const API_WRONG_THREAD = common.API_WRONG_THREAD;
+pub const API_INSTANCE_NOT_FOUND = common.API_INSTANCE_NOT_FOUND;
+pub const API_STALE_VALUE = common.API_STALE_VALUE;
+pub const API_OUT_OF_MEMORY = common.API_OUT_OF_MEMORY;
+pub const API_UNSUPPORTED = common.API_UNSUPPORTED;
+pub const API_LOOP_FAILED = common.API_LOOP_FAILED;
+pub const value_operation = common.value_operation;
+pub const beginApiOp = common.beginApiOp;
+pub const beginApiOpForGeneration = common.beginApiOpForGeneration;
+pub const beginCleanupApiOp = common.beginCleanupApiOp;
+pub const beginCleanupApiOpForGeneration = common.beginCleanupApiOpForGeneration;
+pub const beginReleaseApiOp = common.beginReleaseApiOp;
+pub const beginReleaseApiOpForGeneration = common.beginReleaseApiOpForGeneration;
+pub const apiStore = common.apiStore;
+pub const drainApiJobs = common.drainApiJobs;
+pub const discardBackendResult = common.discardBackendResult;
+pub const discardTypedBytecodeResult = common.discardTypedBytecodeResult;
+pub const engineBindInternal = common.engineBindInternal;
+pub const engineBindInternalForGeneration = common.engineBindInternalForGeneration;
+pub const noEmbeddedNul = common.noEmbeddedNul;
+const ApiOp = common.ApiOp;
+const ApiOpResult = common.ApiOpResult;
+const beginApiOpMode = common.beginApiOpMode;
+const beginGenerationScopeOp = common.beginGenerationScopeOp;
+const apiContext = common.apiContext;
+const ValueOp = common.ValueOp;
+const beginValueOp = common.beginValueOp;
+const PinnedValue = common.PinnedValue;
+const pinValue = common.pinValue;
+const duplicateForConsume = common.duplicateForConsume;
+const apiStoreOp = common.apiStoreOp;
+const apiStoreScalarOp = common.apiStoreScalarOp;
+const discardBytesResult = common.discardBytesResult;
 
-pub const DestroyStageForTesting = enum { before_detach, after_detach, before_wake_drop, after_wake_drop };
-var destroy_stage_hook_for_testing: ?*const fn (i32, DestroyStageForTesting, ?*anyopaque) void = null;
-var destroy_stage_hook_context_for_testing: ?*anyopaque = null;
-
-const DestroySignalFrame = struct {
-    instance_id: i32,
-    previous: ?*DestroySignalFrame,
-};
-
-threadlocal var destroy_signal_top: ?*DestroySignalFrame = null;
-
-fn destroySignalsActive(instance_id: i32) bool {
-    var frame = destroy_signal_top;
-    while (frame) |current| : (frame = current.previous) {
-        if (current.instance_id == instance_id) return true;
-    }
-    return false;
-}
-
-fn setDestroyAdmissionHookForTesting(hook: ?*const fn (i32, ?*anyopaque) void, context: ?*anyopaque) void {
-    if (!builtin.is_test) return;
-    destroy_admission_hook_context_for_testing = context;
-    destroy_admission_hook_for_testing = hook;
-}
-
-fn notifyDestroyAdmissionHookForTesting(instance_id: i32) void {
-    if (!builtin.is_test) return;
-    if (destroy_admission_hook_for_testing) |hook| hook(instance_id, destroy_admission_hook_context_for_testing);
-}
-
-fn setDestroyStageHookForTesting(hook: ?*const fn (i32, DestroyStageForTesting, ?*anyopaque) void, context: ?*anyopaque) void {
-    if (!builtin.is_test) return;
-    destroy_stage_hook_context_for_testing = context;
-    destroy_stage_hook_for_testing = hook;
-}
-
-fn notifyDestroyStageHookForTesting(instance_id: i32, stage: DestroyStageForTesting) void {
-    if (!builtin.is_test) return;
-    if (destroy_stage_hook_for_testing) |hook| hook(instance_id, stage, destroy_stage_hook_context_for_testing);
-}
-
-// ---- Library identity (compile-time -Dbackend; no instance) ----
+const c_api_lifecycle = @import("c_api_lifecycle.zig");
+pub const DestroyStageForTesting = c_api_lifecycle.DestroyStageForTesting;
+const setDestroyAdmissionHookForTesting = c_api_lifecycle.setDestroyAdmissionHookForTesting;
+const setDestroyStageHookForTesting = c_api_lifecycle.setDestroyStageHookForTesting;
 
 pub const BackendC = backend.BackendC;
 pub const CapabilityFlags = backend.CapabilityFlags;
@@ -142,14 +164,6 @@ pub const EngineOptionsC = extern struct {
     execution_policy: c_int = 0,
 };
 
-pub const abi_allocator: std.mem.Allocator = std.heap.c_allocator;
-
-pub fn ensureValueRegistry() void {
-    _ = api_value.ensureInitialized(abi_allocator);
-    _ = property_keys.ensureInitialized(abi_allocator);
-    api_bind.ensureInitialized(abi_allocator);
-}
-
 pub export fn jsbay_engine_create(
     options_arg: ?*const EngineOptionsC,
     out_engine_arg: ?*u64,
@@ -163,7 +177,7 @@ pub export fn jsbay_engine_create(
     var max_heap_size: usize = 0;
     var exec_policy: types.ExecutionPolicy = .interruptible;
     if (options_arg) |options| {
-        if (options.struct_size < @sizeOf(EngineOptionsC)) return API_INVALID_ARGUMENT;
+        if (options.struct_size != @sizeOf(EngineOptionsC)) return API_INVALID_ARGUMENT;
         log_handler = options.log_handler;
         log_user_data = options.log_user_data;
         limits_arg = options.limits;
@@ -195,36 +209,6 @@ pub export fn jsbay_engine_create(
     return API_OK;
 }
 
-pub const ShutdownStatusC = extern struct {
-    phase: c_int,
-    remaining_ms: u64,
-};
-
-const sync_start_observer = if (builtin.is_test) struct {
-    const Observer = *const fn (?*anyopaque) void;
-
-    var before_register: ?Observer = null;
-    var after_register: ?Observer = null;
-    var context: ?*anyopaque = null;
-
-    fn set(before: ?Observer, after: ?Observer, observer_context: ?*anyopaque) void {
-        before_register = before;
-        after_register = after;
-        context = observer_context;
-    }
-
-    fn notifyBeforeRegister() void {
-        if (before_register) |observer| observer(context);
-    }
-
-    fn notifyAfterRegister() void {
-        if (after_register) |observer| observer(context);
-    }
-} else struct {
-    fn notifyBeforeRegister() void {}
-    fn notifyAfterRegister() void {}
-};
-
 /// Test-only C-string helpers support Zig regression suites. Production imports receive an empty namespace and only expose the typed execution API.
 pub const test_only = if (builtin.is_test) struct {
     pub const advance = testAdvance;
@@ -247,98 +231,6 @@ pub const test_only = if (builtin.is_test) struct {
 // QuickJS measures this budget against the native stack pointer, so it must stay below common host thread stack sizes.
 const C_API_ENGINE_MAX_STACK_SIZE: usize = 1 * 1024 * 1024;
 
-pub const resource_limits = @import("runtime/resource_limits.zig");
-
-pub const ResourceLimitsC = extern struct {
-    struct_size: u32,
-    max_timers: usize,
-    max_tsfn_handles: usize,
-    max_pending_calls: usize,
-    max_pending_bytes: usize,
-    max_pending_tasks: usize,
-};
-
-pub const ResourceUsageC = extern struct {
-    struct_size: u32,
-    timers: usize,
-    tsfn_handles: usize,
-    pending_calls: usize,
-    native_tasks: usize,
-    script_tasks: usize,
-    pending_bytes: usize,
-    max_timers: usize,
-    max_tsfn_handles: usize,
-    max_pending_calls: usize,
-    max_pending_bytes: usize,
-    max_pending_tasks: usize,
-};
-
-pub const ResourceGlobalUsageC = extern struct {
-    struct_size: u32,
-    timers: usize,
-    tsfn_handles: usize,
-    pending_calls: usize,
-    native_tasks: usize,
-    script_tasks: usize,
-    pending_bytes: usize,
-    max_timers: usize,
-    max_tsfn_handles: usize,
-    max_pending_calls: usize,
-    max_native_tasks: usize,
-    max_script_tasks: usize,
-    max_pending_bytes: usize,
-    fg_headroom_timers: usize = 0,
-    fg_headroom_tsfn_handles: usize = 0,
-    fg_headroom_pending_calls: usize = 0,
-    fg_headroom_native_tasks: usize = 0,
-    fg_headroom_script_tasks: usize = 0,
-    fg_headroom_pending_bytes: usize = 0,
-    bg_effective_max_timers: usize = 0,
-    bg_effective_max_tsfn_handles: usize = 0,
-    bg_effective_max_pending_calls: usize = 0,
-    bg_effective_max_native_tasks: usize = 0,
-    bg_effective_max_script_tasks: usize = 0,
-    bg_effective_max_pending_bytes: usize = 0,
-};
-
-/// Legacy C layout ended at max_pending_bytes (before FG headroom fields).
-pub const resource_global_usage_legacy_size = @offsetOf(ResourceGlobalUsageC, "fg_headroom_timers");
-
-pub const AdmissionClassC = enum(c_int) {
-    foreground = 0,
-    background = 1,
-    _,
-};
-
-pub const InstanceSnapshotC = extern struct {
-    struct_size: u32,
-    engine: u64,
-    owner_thread_id: u64,
-    loop_mode: u8,
-    flags: u8,
-    admission_class: AdmissionClassC,
-    timers_reserved: usize,
-    timers_registered: usize,
-    script_tasks_queued: usize,
-    native_tasks_queued: usize,
-    pending_bytes: usize,
-    max_timers: usize,
-    max_pending_tasks: usize,
-    max_pending_bytes: usize,
-};
-
-pub fn limitsFromC(limits: ?*const ResourceLimitsC) ?resource_limits.Limits {
-    const l = limits orelse return resource_limits.Limits{};
-    if (l.struct_size < @sizeOf(ResourceLimitsC)) return null;
-    return .{
-        .max_timers = l.max_timers,
-        .max_tsfn_handles = l.max_tsfn_handles,
-        .max_pending_calls = l.max_pending_calls,
-        .max_pending_bytes = l.max_pending_bytes,
-        .max_pending_tasks = l.max_pending_tasks,
-    };
-}
-
 fn cApiEngineConfig(
     log_handler: ?types.LogHandler,
     log_user_data: ?*anyopaque,
@@ -354,26 +246,16 @@ fn cApiEngineConfig(
 
 // ---- Lifecycle ----
 
-pub const VersionInfo = extern struct {
-    struct_size: u32,
-    version: ?[*:0]const u8 = null,
-    commit: ?[*:0]const u8 = null,
-    backend: ?[*:0]const u8 = null,
-};
-
-const version_z: [:0]const u8 = @import("build_options").package_version ++ "\x00";
-const commit_z: [:0]const u8 = @import("build_options").git_commit ++ "\x00";
-const backend_z: [:0]const u8 = @import("build_options").backend_name ++ "\x00";
-
-/// Fill `out` with process-wide build identity. See `include/jsbay.h`.
-pub export fn jsbay_engine_version(out: ?*VersionInfo) c_int {
-    const info = out orelse return API_INVALID_ARGUMENT;
-    // Do not touch fields when struct_size is too small: a C caller may have allocated only the prefix.
-    if (info.struct_size < @sizeOf(VersionInfo)) return API_INVALID_ARGUMENT;
-    info.version = version_z.ptr;
-    info.commit = commit_z.ptr;
-    info.backend = backend_z.ptr;
-    return API_OK;
+pub const VersionInfo = c_api_lifecycle.VersionInfo;
+pub const jsbay_engine_reset_context = c_api_lifecycle.jsbay_engine_reset_context;
+pub const jsbay_engine_snapshot_globals = c_api_lifecycle.jsbay_engine_snapshot_globals;
+pub const jsbay_engine_reset_globals = c_api_lifecycle.jsbay_engine_reset_globals;
+pub const jsbay_engine_version = c_api_lifecycle.jsbay_engine_version;
+pub const jsbay_engine_destroy = c_api_lifecycle.jsbay_engine_destroy;
+pub const jsbay_engine_inspector_start = c_api_lifecycle.jsbay_engine_inspector_start;
+pub const jsbay_engine_inspector_stop = c_api_lifecycle.jsbay_engine_inspector_stop;
+comptime {
+    _ = c_api_lifecycle;
 }
 
 const LocalScopeAnchorProbe = struct {
@@ -456,96 +338,9 @@ test "c_api: engine creation keeps recursion below native stack limits" {
     try std.testing.expectEqualStrings("42", std.mem.span(result));
 }
 
-pub export fn jsbay_engine_destroy(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    const generation = decoded.generation;
-    if (host_wake.isNotifying() or engine_thread.isBufferBorrowActive(id)) return API_INVALID_ARGUMENT;
-    if (destroySignalsActive(id)) return API_INVALID_ARGUMENT;
-    // Choose the instance lifetime and close its public admission before touching any ID-indexed host state.
-    switch (instance_registry.closeAdmissionForGeneration(id, generation)) {
-        .not_found => return API_INSTANCE_NOT_FOUND,
-        .already_closing => {
-            if (!api_value.isOwner(id) and !engine_thread.isTeardownOwnerThread(id, generation)) {
-                engine_thread.waitGenerationGone(id, generation);
-            }
-            return API_INSTANCE_NOT_FOUND;
-        },
-        .closed_now => {},
-    }
-    notifyDestroyAdmissionHookForTesting(id);
-    notifyDestroyStageHookForTesting(id, .before_detach);
-    notifyDestroyStageHookForTesting(id, .before_wake_drop);
-
-    const signals = instance_registry.beginTeardownSignals(id, generation) orelse {
-        engine.destroyForGeneration(id, generation);
-        return API_OK;
-    };
-    {
-        var frame = DestroySignalFrame{
-            .instance_id = id,
-            .previous = destroy_signal_top,
-        };
-        destroy_signal_top = &frame;
-        defer {
-            destroy_signal_top = frame.previous;
-            signals.end();
-        }
-
-        // Deferred destroy must detach the owner's loop and silence host notifications before returning to the callback.
-        if (api_value.isOwner(id)) {
-            signals.ptrs.loop.detach();
-            notifyDestroyStageHookForTesting(id, .after_detach);
-        }
-        host_wake.drop(id);
-        notifyDestroyStageHookForTesting(id, .after_wake_drop);
-        native_sync.cancelForInstance(id);
-    }
-    engine.destroyForGeneration(id, generation);
-    return API_OK;
-}
-
-/// Listen for a DevTools connection. `port` 0 picks an ephemeral port. On success, `out_port` receives the bound port when it is non-NULL.
-pub export fn jsbay_engine_inspector_start(engine_raw: u64, port: u16, out_port: ?*u16) c_int {
-    if (out_port) |slot| slot.* = 0;
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    if (lease.inst.monoCtx() == null) return API_INSTANCE_NOT_FOUND;
-    const handle = inspector_mod.start(id, .{ .port = port }) catch |err| return switch (err) {
-        error.UnsupportedFeature => API_UNSUPPORTED,
-        error.UnsupportedPlatform => API_UNSUPPORTED,
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.InstanceNotFound => API_INSTANCE_NOT_FOUND,
-        error.AlreadyStarted, error.EngineThreadViolation, error.TransportStartFailed => API_INVALID_ARGUMENT,
-    };
-    if (out_port) |slot| slot.* = inspector_mod.boundPort(handle);
-    return API_OK;
-}
-
-/// Close the inspector for this instance. Safe if none is running.
-pub export fn jsbay_engine_inspector_stop(engine_raw: u64) c_int {
-    const decoded = engine_handle.decode(engine_raw) orelse return API_INSTANCE_NOT_FOUND;
-    const lease = instance_registry.beginControlPlane(decoded.id) orelse return API_INSTANCE_NOT_FOUND;
-    defer lease.end();
-    if (lease.inst.generation != decoded.generation) return API_INSTANCE_NOT_FOUND;
-    const id = decoded.id;
-    if (!api_value.isOwner(id)) return API_WRONG_THREAD;
-    inspector_mod.dropInstance(id);
-    return API_OK;
-}
-
-pub const LoopTask = *const fn (?*anyopaque) callconv(.c) void;
-pub const LoopSchedule = *const fn (?*anyopaque, u64, LoopTask, ?*anyopaque) callconv(.c) bool;
-pub const LoopCancel = *const fn (?*anyopaque) callconv(.c) void;
-
 const c_api_loop = @import("c_api_loop.zig");
 pub const jsbay_engine_request_interrupt = c_api_loop.jsbay_engine_request_interrupt;
 pub const MemoryUsageC = c_api_loop.MemoryUsageC;
-pub const engine_events = c_api_loop.engine_events;
 pub const testSetWakeHandler = c_api_loop.testSetWakeHandler;
 pub const jsbay_engine_attach_loop = c_api_loop.jsbay_engine_attach_loop;
 pub const jsbay_engine_detach_loop = c_api_loop.jsbay_engine_detach_loop;
@@ -581,22 +376,6 @@ comptime {
     _ = c_api_loop;
 }
 
-pub fn maybeFireInterrupted(id: i32) void {
-    if (runtime_control.isInterruptRequested(id)) {
-        engine_events.fireInterrupted(id, 0, "interrupt requested");
-        return;
-    }
-    if (runtime_control.remainingEffectiveExecutionLimitMillis(id)) |remaining| {
-        if (remaining == 0) engine_events.fireInterrupted(id, 0, "execution time limit");
-    }
-}
-
-pub fn maybeFireMemoryLimit(id: i32, status: c_int) void {
-    const usage = runtime_control.getMemoryUsage(id) orelse return;
-    if (usage.malloc_limit == 0) return;
-    engine_events.fireMemoryLimit(id, usage.malloc_limit, @intCast(status));
-}
-
 // ---- Evaluation ----
 
 /// Copy an `EvalResult` into the malloc'd C-string contract used by `testEvalCString`. The caller frees both strings with `testFreeCString`.
@@ -623,28 +402,6 @@ fn publishEvalResult(result: types.EvalResult, out_error: ?*?[*:0]const u8) ?[*:
 
 fn publishCachedEvalResult(result: cache_mod.CachedEvalResult, out_error: ?*?[*:0]const u8) ?[*:0]const u8 {
     return publishEvalResult(.{ .result = result.result, .err = result.err, .err_is_heap = result.err_is_heap }, out_error);
-}
-
-fn scriptBytes(script: [*]const u8, script_len: usize) []const u8 {
-    if (script_len == 0) return "";
-    return script[0..script_len];
-}
-
-pub const Utf8 = @import("abi/string_types.zig").Utf8;
-pub const Utf16 = @import("abi/string_types.zig").Utf16;
-pub const Utf16Buffer = @import("abi/string_types.zig").Utf16Buffer;
-pub const Bytes = @import("abi/string_types.zig").Bytes;
-
-pub const EvalOptions = extern struct {
-    struct_size: u32,
-    cache_dir: Utf8,
-    cache_version: Utf8,
-    out_cache_hit: ?*bool,
-};
-
-pub fn checkedUtf8(value: Utf8) ?[]const u8 {
-    if (value.data) |data| return data[0..value.len];
-    return if (value.len == 0) "" else null;
 }
 
 fn invalidEvalArguments(out_error: ?*?[*:0]const u8, message: []const u8) ?[*:0]const u8 {
@@ -750,70 +507,6 @@ fn testAdvance(instance_id: c_int, now_ms: i64) i64 {
     return engine.testing.advance(id, now_ms);
 }
 
-pub const API_OK: c_int = 0;
-pub const API_EXCEPTION: c_int = 1;
-pub const API_INVALID_ARGUMENT: c_int = 2;
-pub const API_WRONG_THREAD: c_int = 3;
-pub const API_INSTANCE_NOT_FOUND: c_int = 4;
-pub const API_STALE_VALUE: c_int = 5;
-pub const API_OUT_OF_MEMORY: c_int = 6;
-pub const API_UNSUPPORTED: c_int = 7;
-pub const API_LOOP_FAILED: c_int = 8;
-
-pub const value_operation = @import("abi/value_operation.zig").Operations(Bytes, .{
-    .API_OK = API_OK,
-    .API_EXCEPTION = API_EXCEPTION,
-    .API_INVALID_ARGUMENT = API_INVALID_ARGUMENT,
-    .API_WRONG_THREAD = API_WRONG_THREAD,
-    .API_INSTANCE_NOT_FOUND = API_INSTANCE_NOT_FOUND,
-    .API_STALE_VALUE = API_STALE_VALUE,
-    .API_OUT_OF_MEMORY = API_OUT_OF_MEMORY,
-    .API_UNSUPPORTED = API_UNSUPPORTED,
-    .API_LOOP_FAILED = API_LOOP_FAILED,
-});
-
-const ApiOp = value_operation.ApiOp;
-
-const ApiOpResult = value_operation.ApiOpResult;
-
-const beginApiOpMode = value_operation.beginApiOpMode;
-
-pub const beginApiOp = value_operation.beginApiOp;
-pub const beginApiOpForGeneration = value_operation.beginApiOpForGeneration;
-
-pub const beginCleanupApiOp = value_operation.beginCleanupApiOp;
-pub const beginCleanupApiOpForGeneration = value_operation.beginCleanupApiOpForGeneration;
-pub const beginReleaseApiOp = value_operation.beginReleaseApiOp;
-pub const beginReleaseApiOpForGeneration = value_operation.beginReleaseApiOpForGeneration;
-const beginGenerationScopeOp = value_operation.beginGenerationScopeOp;
-
-const apiContext = value_operation.apiContext;
-
-/// Resolve a public handle while keeping the runtime admitted for the whole operation.  A handle lookup alone is not sufficient: a callback may ask to destroy its engine and otherwise leave the remainder of this API call with a freed context.
-const ValueOp = value_operation.ValueOp;
-
-const beginValueOp = value_operation.beginValueOp;
-
-const PinnedValue = value_operation.PinnedValue;
-
-const pinValue = value_operation.pinValue;
-
-const duplicateForConsume = value_operation.duplicateForConsume;
-
-pub const apiStore = value_operation.apiStore;
-
-const apiStoreOp = value_operation.apiStoreOp;
-
-const apiStoreScalarOp = value_operation.apiStoreScalarOp;
-
-pub const drainApiJobs = value_operation.drainApiJobs;
-
-pub const discardBackendResult = value_operation.discardBackendResult;
-
-const discardBytesResult = value_operation.discardBytesResult;
-
-pub const discardTypedBytecodeResult = value_operation.discardTypedBytecodeResult;
-
 const c_api_value = @import("c_api_value.zig");
 pub const BytesDeallocatorFn = c_api_value.BytesDeallocatorFn;
 pub const jsbay_value_retain = c_api_value.jsbay_value_retain;
@@ -822,7 +515,6 @@ pub const jsbay_engine_with_access = c_api_value.jsbay_engine_with_access;
 pub const jsbay_engine_evaluate = c_api_value.jsbay_engine_evaluate;
 pub const jsbay_free_utf16 = c_api_value.jsbay_free_utf16;
 pub const jsbay_free_bytes = c_api_value.jsbay_free_bytes;
-pub const noEmbeddedNul = c_api_value.noEmbeddedNul;
 pub const valueNewJsonInternal = c_api_value.valueNewJsonInternal;
 pub const valueNewErrorInternal = c_api_value.valueNewErrorInternal;
 comptime {
@@ -860,12 +552,6 @@ test "c_api: local_set key allocation failure clears outputs cleanly" {
     try std.testing.expectEqual(API_OK, jsbay_engine_with_turn(eng, Ctx.run, &ctx));
     if (ctx.err) |e| return e;
 }
-
-fn noopLoopSchedule(_: ?*anyopaque, _: u64, _: LoopTask, _: ?*anyopaque) callconv(.c) bool {
-    return false;
-}
-
-fn noopLoopCancel(_: ?*anyopaque) callconv(.c) void {}
 
 fn bindOomCallback(_: u64, _: ?*anyopaque, _: u64, _: usize, _: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
     out_value.* = 0;
@@ -937,37 +623,6 @@ test "c_api: bind_local OOM clears the pending QuickJS exception" {
     return error.NoOom;
 }
 
-pub fn engineBindInternal(instance_id_raw: c_int, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
-    return engineBindInternalForGeneration(instance_id_raw, null, name_arg, callback, user_data, finalize, out_function, out_exception);
-}
-
-pub fn engineBindInternalForGeneration(instance_id_raw: c_int, expected_generation: ?u64, name_arg: Utf8, callback: ?api_bind.Callback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
-    out_function.* = 0;
-    out_exception.* = 0;
-    const name = checkedUtf8(name_arg) orelse return API_INVALID_ARGUMENT;
-    if (name.len == 0 or !std.unicode.utf8ValidateSlice(name) or !noEmbeddedNul(name)) return API_INVALID_ARGUMENT;
-    const cb = callback orelse return API_INVALID_ARGUMENT;
-    const id: i32 = @intCast(instance_id_raw);
-    var op = switch (if (expected_generation) |gen| beginApiOpForGeneration(id, gen) else beginApiOp(id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    const installed = api_bind.install(op.allocator, id, op.ctx, name, cb, user_data, finalize);
-    switch (installed) {
-        .out_of_memory => return API_OUT_OF_MEMORY,
-        .exception => |exception| {
-            const stored = apiStore(id, exception, out_exception);
-            return if (stored == API_OK) 1 else stored;
-        },
-        .installed => |ok| {
-            const stored = apiStore(id, ok.function, out_function);
-            if (stored == API_OK) api_bind.commit(ok.binding) else api_bind.abort(ok.binding);
-            return stored;
-        },
-    }
-}
-
 const c_api_bind_async = @import("c_api_bind_async.zig");
 pub const AsyncPayloadKindC = c_api_bind_async.AsyncPayloadKindC;
 pub const SyncPayloadKindC = c_api_bind_async.SyncPayloadKindC;
@@ -1033,166 +688,11 @@ comptime {
     _ = c_api_local;
 }
 
-pub const NativeSyncStart = *const fn (u64, ?*anyopaque, u64, u64, usize, ?[*]const u64) callconv(.c) void;
-
-pub const SyncBinding = struct {
-    start: NativeSyncStart,
-    user_data: ?*anyopaque,
-    finalize: ?api_bind.Finalize,
-    timeout_ms: u64,
-};
-
-pub fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
-    const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return));
-    if (binding.finalize) |finalize| finalize(binding.user_data);
-    abi_allocator.destroy(binding);
-}
-
-fn syncError(instance_id: i32, message: []const u8, out_exception: *u64) c_int {
-    const status = valueNewErrorInternal(instance_id, .{ .data = message.ptr, .len = message.len }, out_exception);
-    return if (status == API_OK) API_EXCEPTION else status;
-}
-
-fn syncNewStringFromPayload(instance_id: i32, payload: []const u8, out_value: *u64) c_int {
-    out_value.* = 0;
-    var op = switch (beginApiOp(instance_id)) {
-        .status => |status| return status,
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-    // UTF-8 already validated on the completer thread for STRING / EXCEPTION paths.
-    const result = api_backend.newString(op.ctx, payload);
-    return switch (result) {
-        .ok => |val| apiStore(instance_id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-fn syncAdoptOrCopyArrayBuffer(instance_id: i32, payload: []u8, out_value: *u64) c_int {
-    out_value.* = 0;
-    var op = switch (beginApiOp(instance_id)) {
-        .status => |status| {
-            std.heap.c_allocator.free(payload);
-            return status;
-        },
-        .ok => |ok| ok,
-    };
-    defer op.deinit();
-
-    if (comptime backend.active_traits.uses_quickjs_c_api) {
-        const buffers = switch (comptime backend.active_backend) {
-            .quickjs => @import("backend/quickjs/buffers.zig"),
-            .quickjs_ng => @import("backend/quickjs_ng/buffers.zig"),
-            .jsc, .escargot, .hermes, .jsvm, .v8 => unreachable,
-        };
-        const freer = struct {
-            fn f(_: ?*anyopaque, bytes: [*]u8, len: usize) callconv(.c) void {
-                std.heap.c_allocator.free(bytes[0..len]);
-            }
-        }.f;
-        const val = buffers.qjsNewArrayBufferFromBytes(op.ctx, payload.ptr, payload.len, freer, null);
-        if (ActiveEngine.jsIsException(val)) {
-            const exc = backend.ActiveEngineModule.qjs.JS_GetException(op.ctx);
-            ActiveEngine.freeValue(op.ctx, exc);
-            return API_OUT_OF_MEMORY;
-        }
-        return apiStore(instance_id, val, out_value);
-    }
-
-    const result = api_backend.newArrayBuffer(op.ctx, payload);
-    std.heap.c_allocator.free(payload);
-    return switch (result) {
-        .ok => |val| apiStore(instance_id, val, out_value),
-        .exception => |exception| {
-            ActiveEngine.freeValue(op.ctx, exception);
-            return API_OUT_OF_MEMORY;
-        },
-        .out_of_memory => API_OUT_OF_MEMORY,
-    };
-}
-
-pub fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc: usize, args: ?[*]const u64, out_value: *u64, out_exception: *u64) callconv(.c) c_int {
-    out_value.* = 0;
-    out_exception.* = 0;
-    const binding: *SyncBinding = @ptrCast(@alignCast(data orelse return API_INSTANCE_NOT_FOUND));
-    // This covers the host start callback and the native wait. A host may receive queued work while here, but a reentrant tick must not execute it.
-    var sync_wait = @import("runtime/js_scheduler.zig").beginSyncWait(instance_id) orelse return API_INSTANCE_NOT_FOUND;
-    defer sync_wait.end();
-    sync_start_observer.notifyBeforeRegister();
-    const started = native_sync.start(instance_id) orelse return API_OUT_OF_MEMORY;
-    defer native_sync.finish(started.id, started.request);
-    sync_start_observer.notifyAfterRegister();
-
-    const started_at: u64 = @intCast(@import("platform/io.zig").monotonicMilliseconds());
-    var deadline = std.math.add(u64, started_at, binding.timeout_ms) catch std.math.maxInt(u64);
-    if (runtime_control.effectiveExecutionDeadlineMillis(instance_id)) |execution_deadline| deadline = @min(deadline, execution_deadline);
-    native_sync.tightenDeadline(started.request, deadline);
-
-    // The host start callback receives borrowed JS handles only while it is running. It may complete inline, but must otherwise hand only the ID to its system completion path.
-    const shutdown_cancelled = if (runtime_control.shutdownStatus(instance_id)) |shutdown| shutdown.phase == .cancelled else true;
-    // Destroy closes admission before scanning requests. A registration that missed the scan must cancel itself.
-    if (instance_registry.isTeardownPending(instance_id) or shutdown_cancelled or runtime_control.isInterruptRequested(instance_id) or runtime_control.isStopRequested(instance_id)) {
-        native_sync.cancel(started.id);
-    } else {
-        binding.start(engine_handle.handleForInstance(instance_id), binding.user_data, started.id, this_value, argc, args);
-    }
-
-    // A start callback can arm a shorter execution budget. Re-snapshot its absolute deadline after it returns, then tighten the request before waiting; a completion arriving after that deadline cannot win.
-    if (runtime_control.effectiveExecutionDeadlineMillis(instance_id)) |execution_deadline| {
-        deadline = @min(deadline, execution_deadline);
-        native_sync.tightenDeadline(started.request, deadline);
-    }
-    const completed = native_sync.wait(started.request);
-    switch (completed.outcome) {
-        .ok, .exception => {
-            const payload = native_sync.takePayload(started.request) orelse return syncError(instance_id, "native sync completion omitted payload", out_exception);
-            switch (completed.kind) {
-                .json => {
-                    const utf8 = Utf8{ .data = payload.ptr, .len = payload.len };
-                    var parsed: u64 = 0;
-                    var parse_exception: u64 = 0;
-                    const parsed_status = valueNewJsonInternal(instance_id, utf8, &parsed, &parse_exception);
-                    std.heap.c_allocator.free(payload);
-                    if (parsed_status != API_OK) {
-                        out_exception.* = parse_exception;
-                        return if (parsed_status == API_EXCEPTION) API_EXCEPTION else parsed_status;
-                    }
-                    if (completed.outcome == .ok) {
-                        out_value.* = parsed;
-                        return API_OK;
-                    }
-                    out_exception.* = parsed;
-                    return API_EXCEPTION;
-                },
-                .utf8_string => {
-                    if (completed.outcome == .exception) {
-                        const status = syncError(instance_id, payload, out_exception);
-                        std.heap.c_allocator.free(payload);
-                        return status;
-                    }
-                    const status = syncNewStringFromPayload(instance_id, payload, out_value);
-                    std.heap.c_allocator.free(payload);
-                    return if (status == API_OK) API_OK else status;
-                },
-                .bytes => {
-                    if (completed.outcome == .exception) {
-                        const status = syncError(instance_id, payload, out_exception);
-                        std.heap.c_allocator.free(payload);
-                        return status;
-                    }
-                    // BYTES OK: prefer adopt (one engine-owned buffer) on QuickJS backends.
-                    return syncAdoptOrCopyArrayBuffer(instance_id, payload, out_value);
-                },
-            }
-        },
-        .timeout => return syncError(instance_id, "native sync operation timed out", out_exception),
-        .cancelled => return syncError(instance_id, "native sync operation cancelled", out_exception),
-    }
-}
+const c_api_sync = @import("c_api_sync.zig");
+pub const NativeSyncStart = c_api_sync.NativeSyncStart;
+pub const SyncBinding = c_api_sync.SyncBinding;
+pub const syncBindingFinalize = c_api_sync.syncBindingFinalize;
+pub const syncTrampoline = c_api_sync.syncTrampoline;
 
 /// Publish a native operation that synchronously waits for a data-only completion. See include/jsbay_sync.h for the cross-thread contract.
 pub const jsbay_engine_bind_sync = c_api_bind_async.jsbay_engine_bind_sync;
@@ -1203,14 +703,6 @@ pub const jsbay_async_complete = c_api_bind_async.jsbay_async_complete;
 pub const jsbay_async_cancel = c_api_bind_async.jsbay_async_cancel;
 
 // ---- Event loop (optional, for platforms that need it) ----
-
-fn testThreadRun_event_loop_once(instance_id: c_int) void {
-    engine.runEventLoopOnce(@intCast(instance_id));
-}
-
-fn testThreadRun_event_loop(instance_id: c_int) void {
-    engine.runEventLoop(@intCast(instance_id));
-}
 
 pub fn jsbay_engine_stop_event_loop(instance_id: c_int) void {
     engine.stopEventLoop(@intCast(instance_id));

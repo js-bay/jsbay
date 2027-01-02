@@ -221,3 +221,91 @@ test "engine_thread: direct eval deferred destroy preserves a same-id replacemen
     cleanup = false;
     live.closed = true;
 }
+
+test "hostInstall: setter retaining function and throwing cannot invoke a later reused slot" {
+    const Probe = struct {
+        first_calls: usize = 0,
+        second_calls: usize = 0,
+
+        fn first(
+            _: c_int,
+            user: ?*anyopaque,
+            _: u32,
+            _: ?[*]const JsBayHostValue,
+            out: *JsBayHostValue,
+        ) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(user.?));
+            self.first_calls += 1;
+            out.* = .{ .tag = host_number, .reserved = 0, .number = 111, .ptr = null, .len = 0 };
+            return 0;
+        }
+
+        fn second(
+            _: c_int,
+            user: ?*anyopaque,
+            _: u32,
+            _: ?[*]const JsBayHostValue,
+            out: *JsBayHostValue,
+        ) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(user.?));
+            self.second_calls += 1;
+            out.* = .{ .tag = host_number, .reserved = 0, .number = 222, .ptr = null, .len = 0 };
+            return 0;
+        }
+    };
+
+    var probe: Probe = .{};
+    const id = helpers.nextInstanceId();
+    var live = try createInstance(id);
+    defer live.close();
+
+    // Install a global setter that captures the incoming host function, tries invoking it before publication completes, and then throws.
+    try helpers.evalOk(id,
+        \\globalThis.__leaked = null;
+        \\globalThis.__inSetterThrew = false;
+        \\Object.defineProperty(globalThis, '__trapHost', {
+        \\    configurable: true,
+        \\    set: function (fn) {
+        \\        globalThis.__leaked = fn;
+        \\        try { fn(); } catch (_) { globalThis.__inSetterThrew = true; }
+        \\        throw new Error('setter rejected host function');
+        \\    },
+        \\});
+    );
+
+    const trap_installed = engine_thread_mod.hostInstall(id, "__trapHost", Probe.first, &probe);
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        try testing.expect(!trap_installed);
+        try helpers.expectEvalEquals(id, "String(typeof globalThis.__leaked === 'function' && globalThis.__inSetterThrew === true)", "true");
+    } else if (trap_installed) {
+        // Spike backends use defineDataProperty, which replaces the accessor without invoking the setter.
+        return;
+    }
+
+    // A setter may invoke the original callback before publication fails. Later calls must not invoke it again, and must never invoke a replacement that reused its slot.
+    const first_calls_after_install = probe.first_calls;
+
+    // A subsequent installation in the same instance must succeed and must not reuse the tombstoned slot.
+    try testing.expect(engine_thread_mod.hostInstall(id, "__replacementHost", Probe.second, &probe));
+    try helpers.expectEvalEquals(id, "String(__replacementHost())", "222");
+    try testing.expectEqual(first_calls_after_install, probe.first_calls);
+    try testing.expectEqual(@as(usize, 1), probe.second_calls);
+
+    // Invoking the retained function from the failed installation must fail safely and never dispatch to the replacement callback.
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        try helpers.evalErr(id, "__leaked()");
+    } else {
+        _ = engine.evalScript(id, "try { __leaked(); } catch (_) {}", "<leaked>");
+    }
+    try testing.expectEqual(first_calls_after_install, probe.first_calls);
+    try testing.expectEqual(@as(usize, 1), probe.second_calls);
+
+    // Destroying the instance releases its tombstones so later instances can install and invoke normally.
+    live.close();
+    const id2 = helpers.nextInstanceId();
+    var live2 = try createInstance(id2);
+    defer live2.close();
+    try testing.expect(engine_thread_mod.hostInstall(id2, "__freshHost", Probe.second, &probe));
+    try helpers.expectEvalEquals(id2, "String(__freshHost())", "222");
+    try testing.expectEqual(@as(usize, 2), probe.second_calls);
+}

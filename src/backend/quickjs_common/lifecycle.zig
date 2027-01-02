@@ -176,12 +176,19 @@ pub fn create(
                 defer std.heap.c_allocator.free(src);
                 exec.syncStackTopForJs(ctx);
                 const result = qjs.JS_Eval(ctx, src.ptr, src.len, fname.ptr, qjs.JS_EVAL_TYPE_GLOBAL);
-                // JavaScript jobs belong to this eval turn even when evaluation throws.
-                defer processPendingJobs(ctx);
 
                 if (c.jsIsException(result)) {
+                    // JavaScript jobs belong to this eval turn even when evaluation throws.
+                    defer _ = exec.takePendingJobDrainInterrupted(ctx);
+                    defer processPendingJobs(ctx);
                     const msg = exception.getAndFormatException(ctx);
                     return .{ .result = null, .err = msg orelse "JavaScript error", .err_is_heap = msg != null };
+                }
+
+                processPendingJobs(ctx);
+                if (exec.takePendingJobDrainInterrupted(ctx)) {
+                    c.jsbay_qjs_JS_FreeValue(ctx, result);
+                    return .{ .result = null, .err = "InternalError: interrupted", .err_is_heap = false };
                 }
 
                 if (!stringify_result) {
@@ -216,23 +223,240 @@ pub fn create(
 
             // ---- API registration ----
 
-            pub fn registerConsole(ctx: Context) void {
-                const global = qjs.JS_GetGlobalObject(ctx);
-                const console = qjs.JS_NewObject(ctx);
+            // Console functions are created on first use. All console properties are stored separately so that enumeration never changes the set of direct properties while the engine is reading it.
+            const LazyConsole = struct {
+                const sync = @import("wake_loop");
+                var class_mu: sync.Mutex = .{};
+                var class_id: qjs.JSClassID = 0;
 
-                for (console_cb.console_bindings) |binding| {
-                    _ = qjs.JS_SetPropertyStr(ctx, console, binding.js_name, c.jsbay_qjs_JS_NewCFunctionMagic(
-                        ctx,
-                        &console_cb.jsConsoleLog,
-                        binding.js_name,
-                        1,
-                        qjs.JS_CFUNC_generic_magic,
-                        binding.magic,
-                    ));
+                const State = struct {
+                    backing: qjs.JSValue,
+                };
+
+                fn unwrapFn(comptime T: type) type {
+                    return switch (@typeInfo(T)) {
+                        .optional => |info| unwrapFn(info.child),
+                        .pointer => |info| unwrapFn(info.child),
+                        else => T,
+                    };
                 }
 
+                fn Param(comptime T: type, comptime index: usize) type {
+                    const info = @typeInfo(unwrapFn(T)).@"fn";
+                    if (@hasField(@TypeOf(info), "param_types")) return info.param_types[index].?;
+                    return info.params[index].type.?;
+                }
+
+                fn stateOf(obj: qjs.JSValue) ?*State {
+                    const cid = @atomicLoad(qjs.JSClassID, &class_id, .acquire);
+                    const raw = qjs.JS_GetOpaque(obj, cid) orelse return null;
+                    return @ptrCast(@alignCast(raw));
+                }
+
+                fn finalize(rt: ?*qjs.JSRuntime, val: qjs.JSValue) callconv(.c) void {
+                    const state = stateOf(val) orelse return;
+                    _ = qjs.JS_SetOpaque(val, null);
+                    qjs.JS_FreeValueRT(rt, state.backing);
+                    qjs.js_free_rt(rt, state);
+                }
+
+                const GcMark = @FieldType(qjs.JSClassDef, "gc_mark");
+                fn gcMark(rt: Param(GcMark, 0), val: Param(GcMark, 1), mark_func: Param(GcMark, 2)) callconv(.c) void {
+                    const state = stateOf(val) orelse return;
+                    qjs.JS_MarkValue(rt, state.backing, mark_func);
+                }
+
+                fn isConsoleName(ctx: ?*qjs.JSContext, atom: qjs.JSAtom) c_int {
+                    const key = qjs.JS_AtomToValue(ctx, atom);
+                    if (c.jsIsException(key)) return -1;
+                    defer c.jsbay_qjs_JS_FreeValue(ctx, key);
+                    if (c.jsbay_qjs_JS_IsString(key) == 0) return 0;
+                    var len: usize = 0;
+                    const ptr = qjs.JS_AtomToCStringLen(ctx, &len, atom) orelse return -1;
+                    defer c.jsbay_qjs_JS_FreeCString(ctx, @ptrCast(ptr));
+                    const name = ptr[0..len];
+                    for (console_cb.console_bindings) |binding| {
+                        if (std.mem.eql(u8, name, std.mem.span(binding.js_name))) return 1;
+                    }
+                    return 0;
+                }
+
+                fn syncExtensibility(ctx: ?*qjs.JSContext, obj: qjs.JSValue, backing: qjs.JSValue) c_int {
+                    const ext = qjs.JS_IsExtensible(ctx, obj);
+                    if (ext < 0) return -1;
+                    if (ext == 0) {
+                        const result = qjs.JS_PreventExtensions(ctx, backing);
+                        if (result <= 0) return -1;
+                    }
+                    return 0;
+                }
+
+                fn initialize(ctx: ?*qjs.JSContext, obj: qjs.JSValue) ?*State {
+                    if (stateOf(obj)) |state| return state;
+                    const raw = qjs.js_mallocz(ctx, @sizeOf(State)) orelse return null;
+                    var committed = false;
+                    defer if (!committed) qjs.js_free(ctx, raw);
+
+                    const backing = qjs.JS_NewObjectProto(ctx, c.JS_NULL);
+                    if (c.jsIsException(backing)) return null;
+                    defer if (!committed) c.jsbay_qjs_JS_FreeValue(ctx, backing);
+
+                    for (console_cb.console_bindings) |binding| {
+                        const atom = qjs.JS_NewAtom(ctx, binding.js_name);
+                        if (atom == 0) return null;
+                        defer qjs.JS_FreeAtom(ctx, atom);
+                        const func = c.jsbay_qjs_JS_NewCFunctionMagic(
+                            ctx,
+                            &console_cb.jsConsoleLog,
+                            binding.js_name,
+                            1,
+                            qjs.JS_CFUNC_generic_magic,
+                            binding.magic,
+                        );
+                        if (c.jsIsException(func)) return null;
+                        const def = qjs.JS_DefinePropertyValue(ctx, backing, atom, func, qjs.JS_PROP_C_W_E);
+                        if (def <= 0) return null;
+                    }
+                    if (syncExtensibility(ctx, obj, backing) < 0) return null;
+
+                    const state: *State = @ptrCast(@alignCast(raw));
+                    state.* = .{ .backing = backing };
+                    _ = qjs.JS_SetOpaque(obj, state);
+                    committed = true;
+                    return state;
+                }
+
+                fn getOwn(
+                    ctx: ?*qjs.JSContext,
+                    desc: [*c]qjs.JSPropertyDescriptor,
+                    obj: qjs.JSValue,
+                    prop: qjs.JSAtom,
+                ) callconv(.c) c_int {
+                    if (stateOf(obj)) |state| return qjs.JS_GetOwnProperty(ctx, desc, state.backing, prop);
+                    const matched = isConsoleName(ctx, prop);
+                    if (matched <= 0) return matched;
+                    // Existence checks do not need to create the functions.
+                    if (desc == null) return 1;
+                    const state = initialize(ctx, obj) orelse return -1;
+                    return qjs.JS_GetOwnProperty(ctx, desc, state.backing, prop);
+                }
+
+                fn ownNames(
+                    ctx: ?*qjs.JSContext,
+                    ptab: [*c][*c]qjs.JSPropertyEnum,
+                    plen: [*c]u32,
+                    obj: qjs.JSValue,
+                ) callconv(.c) c_int {
+                    ptab.* = null;
+                    plen.* = 0;
+                    if (stateOf(obj)) |state| {
+                        return qjs.JS_GetOwnPropertyNames(ctx, ptab, plen, state.backing, qjs.JS_GPN_STRING_MASK | qjs.JS_GPN_SYMBOL_MASK);
+                    }
+                    const count = console_cb.console_bindings.len;
+                    const raw = qjs.js_malloc(ctx, count * @sizeOf(qjs.JSPropertyEnum)) orelse return -1;
+                    const tab: [*]qjs.JSPropertyEnum = @ptrCast(@alignCast(raw));
+                    var filled: u32 = 0;
+                    for (console_cb.console_bindings) |binding| {
+                        const atom = qjs.JS_NewAtom(ctx, binding.js_name);
+                        if (atom == 0) {
+                            qjs.JS_FreePropertyEnum(ctx, tab, filled);
+                            return -1;
+                        }
+                        tab[filled] = std.mem.zeroes(qjs.JSPropertyEnum);
+                        tab[filled].atom = atom;
+                        filled += 1;
+                    }
+                    ptab.* = tab;
+                    plen.* = filled;
+                    return 0;
+                }
+
+                fn deleteOwn(ctx: ?*qjs.JSContext, obj: qjs.JSValue, prop: qjs.JSAtom) callconv(.c) c_int {
+                    if (stateOf(obj)) |state| return qjs.JS_DeleteProperty(ctx, state.backing, prop, 0);
+                    const matched = isConsoleName(ctx, prop);
+                    if (matched < 0) return -1;
+                    if (matched == 0) return 1;
+                    const state = initialize(ctx, obj) orelse return -1;
+                    return qjs.JS_DeleteProperty(ctx, state.backing, prop, 0);
+                }
+
+                fn defineOwn(
+                    ctx: ?*qjs.JSContext,
+                    obj: qjs.JSValue,
+                    prop: qjs.JSAtom,
+                    val: qjs.JSValue,
+                    getter: qjs.JSValue,
+                    setter: qjs.JSValue,
+                    flags: c_int,
+                ) callconv(.c) c_int {
+                    if (stateOf(obj) == null) {
+                        const ext = qjs.JS_IsExtensible(ctx, obj);
+                        if (ext < 0) return -1;
+                        if (ext == 0) {
+                            const matched = isConsoleName(ctx, prop);
+                            if (matched < 0) return -1;
+                            if (matched == 0) {
+                                return qjs.JS_DefineProperty(ctx, obj, prop, val, getter, setter, flags | qjs.JS_PROP_NO_EXOTIC);
+                            }
+                        }
+                    }
+                    const state = initialize(ctx, obj) orelse return -1;
+                    if (syncExtensibility(ctx, obj, state.backing) < 0) return -1;
+                    return qjs.JS_DefineProperty(ctx, state.backing, prop, val, getter, setter, flags);
+                }
+
+                var exotic = qjs.JSClassExoticMethods{
+                    .get_own_property = getOwn,
+                    .get_own_property_names = ownNames,
+                    .delete_property = deleteOwn,
+                    .define_own_property = defineOwn,
+                    .has_property = null,
+                    .get_property = null,
+                    .set_property = null,
+                };
+
+                fn ensureClass(rt: ?*qjs.JSRuntime) ?qjs.JSClassID {
+                    var cid = @atomicLoad(qjs.JSClassID, &class_id, .acquire);
+                    if (cid == 0) {
+                        class_mu.lock();
+                        defer class_mu.unlock();
+                        cid = @atomicLoad(qjs.JSClassID, &class_id, .monotonic);
+                        if (cid == 0) {
+                            var allocated: qjs.JSClassID = 0;
+                            _ = c.JS_NewClassID(rt, &allocated);
+                            @atomicStore(qjs.JSClassID, &class_id, allocated, .release);
+                            cid = allocated;
+                        }
+                    }
+                    const def = qjs.JSClassDef{
+                        .class_name = "JsBayLazyConsole",
+                        .finalizer = finalize,
+                        .gc_mark = gcMark,
+                        .call = null,
+                        .exotic = &exotic,
+                    };
+                    const registered = qjs.JS_IsRegisteredClass(rt, cid);
+                    const is_registered = if (@TypeOf(registered) == bool) registered else registered != 0;
+                    if (is_registered) return cid;
+                    if (qjs.JS_NewClass(rt, cid, &def) < 0) return null;
+                    return cid;
+                }
+            };
+
+            pub fn registerConsole(ctx: Context) void {
+                const rt = qjs.JS_GetRuntime(ctx);
+                const cid = LazyConsole.ensureClass(rt) orelse {
+                    _ = qjs.JS_ThrowOutOfMemory(ctx);
+                    return;
+                };
+                const global = qjs.JS_GetGlobalObject(ctx);
+                defer c.jsbay_qjs_JS_FreeValue(ctx, global);
+                const proto = qjs.JS_GetClassProto(ctx, 1); // JS_CLASS_OBJECT
+                if (c.jsIsException(proto)) return;
+                defer c.jsbay_qjs_JS_FreeValue(ctx, proto);
+                const console = qjs.JS_NewObjectProtoClass(ctx, proto, @intCast(cid));
+                if (c.jsIsException(console)) return;
                 _ = qjs.JS_SetPropertyStr(ctx, global, "console", console);
-                c.jsbay_qjs_JS_FreeValue(ctx, global);
             }
 
             pub fn registerTimers(ctx: Context) void {

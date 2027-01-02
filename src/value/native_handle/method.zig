@@ -3,6 +3,7 @@
 //! Methods are attached via JS_NewCFunctionData with data[0] = the parent handle object. This guarantees the method always has access to the correct handle even when detached from the object (e.g. `const f = h.m; f()`). It also prevents the parent from being GC'd while any method reference lives.
 
 const types = @import("types.zig");
+const c_api = @import("../../backend.zig").ActiveEngineModule.c_api;
 const class = @import("class.zig");
 
 const c = types.c;
@@ -52,6 +53,10 @@ pub fn setMethod(
 ) void {
     // Create the raw CFunction.
     const raw_fn = c.JS_NewCFunction(ctx, func, name, arg_count);
+    if (c_api.jsIsException(raw_fn)) {
+        c.JS_FreeValue(ctx, c.JS_GetException(ctx));
+        return;
+    }
 
     // Wrap it in a CFunctionData closure that carries the parent object. data[0] = parent handle (prevents GC), data[1] = unused, data[2] = raw_fn.
     var data = [3]c.JSValue{
@@ -63,6 +68,12 @@ pub fn setMethod(
     c.JS_FreeValue(ctx, data[0]);
     c.JS_FreeValue(ctx, data[1]);
     c.JS_FreeValue(ctx, data[2]);
+    if (c_api.jsIsException(bound)) {
+        c.JS_FreeValue(ctx, c.JS_GetException(ctx));
+        return;
+    }
 
-    _ = c.JS_SetPropertyStr(ctx, obj, name, bound);
+    if (c.JS_SetPropertyStr(ctx, obj, name, bound) < 0) {
+        c.JS_FreeValue(ctx, c.JS_GetException(ctx));
+    }
 }

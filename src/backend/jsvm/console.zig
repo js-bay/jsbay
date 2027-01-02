@@ -21,9 +21,16 @@ fn instanceIdFromCtx(ctx: Context) i32 {
     return @bitCast(@as(u32, @truncate(@intFromPtr(p))));
 }
 
+fn contextAllocator(ctx: Context) std.mem.Allocator {
+    const p = c_api.jsvm_context_get_opaque(ctx) orelse return c_api.c_mem;
+    const instance_id: i32 = @bitCast(@as(u32, @truncate(@intFromPtr(p))));
+    if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst| return inst.allocator;
+    return c_api.c_mem;
+}
+
 fn consoleImpl(ctx: ?*c_api.Context, args: ?[*]const Value, argc: usize, level: types.LogLevel) Value {
     const c = ctx orelse return null;
-    const alloc = std.heap.page_allocator;
+    const alloc = contextAllocator(c);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
 

@@ -21,20 +21,49 @@ pub fn create(comptime c: type, comptime exception: type) type {
             return qjs.JS_GetPropertyStr(ctx, global, name);
         }
 
+        fn hasPendingException(ctx: ?*qjs.JSContext) bool {
+            const pending = qjs.JS_HasException(ctx);
+            return if (@TypeOf(pending) == bool) pending else pending != 0;
+        }
+
+        fn drainPendingException(ctx: ?*qjs.JSContext) void {
+            if (!hasPendingException(ctx)) return;
+            const pending = qjs.JS_GetException(ctx);
+            if (!c.jsIsNull(pending)) c.jsbay_qjs_JS_FreeValue(ctx, pending);
+        }
+
         pub fn qjsIsMap(ctx: ?*qjs.JSContext, val: qjs.JSValue) bool {
             if (!c.jsIsObject(val)) return false;
             const ctor = qjsGetGlobalCtor(ctx, "Map");
             defer c.jsbay_qjs_JS_FreeValue(ctx, ctor);
-            if (c.jsIsException(ctor) or c.jsIsUndefined(ctor)) return false;
-            return c.JS_IsInstanceOf(ctx, val, ctor) > 0;
+            if (c.jsIsException(ctor)) {
+                drainPendingException(ctx);
+                return false;
+            }
+            if (c.jsIsUndefined(ctor)) return false;
+            const rc = c.JS_IsInstanceOf(ctx, val, ctor);
+            if (rc < 0) {
+                drainPendingException(ctx);
+                return false;
+            }
+            return rc > 0;
         }
 
         pub fn qjsIsSet(ctx: ?*qjs.JSContext, val: qjs.JSValue) bool {
             if (!c.jsIsObject(val)) return false;
             const ctor = qjsGetGlobalCtor(ctx, "Set");
             defer c.jsbay_qjs_JS_FreeValue(ctx, ctor);
-            if (c.jsIsException(ctor) or c.jsIsUndefined(ctor)) return false;
-            return c.JS_IsInstanceOf(ctx, val, ctor) > 0;
+            if (c.jsIsException(ctor)) {
+                drainPendingException(ctx);
+                return false;
+            }
+            if (c.jsIsUndefined(ctor)) return false;
+            const rc = c.JS_IsInstanceOf(ctx, val, ctor);
+            if (rc < 0) {
+                drainPendingException(ctx);
+                return false;
+            }
+            return rc > 0;
         }
 
         /// Return `JSON.stringify(Array.from(val))` as an owned slice, or null on error. For a Map this yields `[[k,v],...]`; for a Set it yields `[v,...]`.
@@ -46,14 +75,23 @@ pub fn create(comptime c: type, comptime exception: type) type {
             // Array.from(val)
             const array_ctor = qjs.JS_GetPropertyStr(ctx, global, "Array");
             defer c.jsbay_qjs_JS_FreeValue(ctx, array_ctor);
-            if (c.jsIsException(array_ctor) or c.jsIsUndefined(array_ctor)) return null;
+            if (c.jsIsException(array_ctor)) {
+                drainPendingException(ctx);
+                return null;
+            }
+            if (c.jsIsUndefined(array_ctor)) return null;
 
             const from_atom = qjs.JS_NewAtom(ctx, "from");
+            if (from_atom == qjs.JS_ATOM_NULL) {
+                drainPendingException(ctx);
+                return null;
+            }
             defer qjs.JS_FreeAtom(ctx, from_atom);
 
             var argv_from = [_]qjs.JSValue{val};
             const arr = qjs.JS_Invoke(ctx, array_ctor, from_atom, 1, &argv_from);
             if (c.jsIsException(arr)) {
+                drainPendingException(ctx);
                 c.jsbay_qjs_JS_FreeValue(ctx, arr);
                 return null;
             }

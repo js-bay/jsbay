@@ -20,6 +20,23 @@ pub fn sha256Hex(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
     return out;
 }
 
+/// Hash `kind` and `source` separated by a NUL byte so incompatible bytecode artifact formats never collide on disk.
+pub fn sha256TaggedHex(allocator: std.mem.Allocator, kind: []const u8, source: []const u8) ?[]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(kind);
+    hasher.update(&.{0});
+    hasher.update(source);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const out = allocator.alloc(u8, digest.len * 2) catch return null;
+    const digits = "0123456789abcdef";
+    for (digest, 0..) |byte, index| {
+        out[index * 2] = digits[byte >> 4];
+        out[index * 2 + 1] = digits[byte & 0xf];
+    }
+    return out;
+}
+
 /// Version and build fingerprint strings are inserted into a path component. Exact "." and ".." are reserved path components, so they are rejected even though `artifactPath` hyphen-joins each component into one filename.
 pub fn isSafeComponent(value: []const u8) bool {
     if (value.len == 0 or value.len > 64) return false;
@@ -48,7 +65,9 @@ pub fn artifactPath(allocator: std.mem.Allocator, directory: []const u8, version
     if (directory.len == 0) return null;
     if (!isSafeComponent(version) or !isSafeComponent(fingerprint) or !isSha256Hex(source_key) or !isSha256Hex(name_key)) return null;
     // Both keys contribute their full validated 64-character hex, so distinct filename keys never share an artifact path.
-    const total = directory.len + 1 + version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key.len + 3;
+    const basename_len = version.len + 1 + fingerprint.len + 1 + source_key.len + 1 + name_key.len + 3;
+    if (basename_len > 255) return null;
+    const total = directory.len + 1 + basename_len;
     const path = allocator.alloc(u8, total) catch return null;
     var index: usize = 0;
     inline for (.{ directory, "/", version, "-", fingerprint, "-", source_key, "-" }) |part| {

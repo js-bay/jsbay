@@ -693,7 +693,7 @@ pub fn canEnterExecution(instance_id: i32) bool {
     if (state.shutdown_phase == .closing or state.shutdown_phase == .sealed) {
         refreshShutdown(state, @intCast(io.monotonicMilliseconds()));
     }
-    return state.shutdown_phase == .open or state.shutdown_phase == .closing or state.budget_depth != 0;
+    return state.shutdown_phase == .open or state.shutdown_phase == .closing or @atomicLoad(usize, &state.budget_depth, .acquire) != 0;
 }
 
 /// Called in the same instance admission critical section, only after the final fence has successfully entered the FIFO.
@@ -788,6 +788,48 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
 /// Deadlines expire automatically when monotonic time passes `now + millis` and do not leave a sticky interrupt flag. Setting a non-zero time limit establishes a new execution window and automatically clears any stale user interrupt flag.
 ///
 /// Enforcement precision varies by backend: QuickJS checks interrupts at bytecode safe points (every ~10,000 opcode ticks, sub-millisecond in compute loops); JavaScriptCore (JSC) relies on a watchdog timer checking thread CPU time at min(remaining, 50ms) intervals (clamped to >= 5ms).
+///
+/// Owner-thread fast path for re-arming a non-zero relative execution limit when deadline tracking is already active and no interrupt is pending. Deadline updates are serialized with registry_mutex.
+pub fn trySetExecutionTimeLimitFast(inst: *instance_map.EngineInstance, millis: u64) ?u64 {
+    if (millis == 0) return null;
+    if (comptime backend.isV8Backend(backend.active_backend)) return null;
+    const state = @atomicLoad(?*InterruptState, &inst.control_state, .acquire) orelse return null;
+    if (state.cooperative) return null;
+    if (@atomicLoad(HandlerStatus, &state.handler_status, .acquire) != .ready) return null;
+    if (@atomicLoad(u8, &state.interrupt_requested, .acquire) != 0) return null;
+    const fast_bits = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    const want_mask = control_registry.FAST_ABORT_DEADLINE | control_registry.FAST_ABORT_INTERRUPT;
+    if ((fast_bits & want_mask) != control_registry.FAST_ABORT_DEADLINE) return null;
+    if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) return null;
+    // Serialize with thread-safe setExecutionTimeLimit so a concurrent disable cannot clear FAST_ABORT_DEADLINE / OP_FLAG_ABORT between the guard checks and the deadline store.
+    registry_mutex.lock();
+    defer registry_mutex.unlock();
+    const locked_state = registry.get(inst.instance_id) orelse return null;
+    if (locked_state != state) return null;
+    if (state.cooperative) return null;
+    if (@atomicLoad(HandlerStatus, &state.handler_status, .acquire) != .ready) return null;
+    if (@atomicLoad(u8, &state.interrupt_requested, .acquire) != 0) return null;
+    const locked_bits = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    if ((locked_bits & want_mask) != control_registry.FAST_ABORT_DEADLINE) return null;
+    if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) return null;
+    const now: u64 = @intCast(io.monotonicMilliseconds());
+    const deadline = std.math.add(u64, now, millis) catch std.math.maxInt(u64);
+    const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
+    p.store(deadline, .release);
+    control_registry.syncFastBitsLocked(state);
+    return deadline;
+}
+
+/// Owner-thread lock-free fast path for clearing an interrupt when none is pending.
+pub fn tryClearInterruptFast(inst: *instance_map.EngineInstance) bool {
+    if (comptime backend.isV8Backend(backend.active_backend)) return false;
+    const state = @atomicLoad(?*InterruptState, &inst.control_state, .acquire) orelse return false;
+    if (@atomicLoad(HandlerStatus, &state.handler_status, .acquire) != .ready) return false;
+    if (@atomicLoad(u8, &state.interrupt_requested, .acquire) != 0) return false;
+    const fast_bits = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    return (fast_bits & control_registry.FAST_ABORT_INTERRUPT) == 0;
+}
+
 pub fn setExecutionTimeLimit(instance_id: i32, millis: u64) bool {
     return setExecutionTimeLimitStatus(instance_id, millis) == .ok;
 }
@@ -870,7 +912,7 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
     }
     var short_budget_millis: u64 = 0;
     var outer_entry = false;
-    if (state.budget_depth == 0) {
+    if (@atomicLoad(usize, &state.budget_depth, .acquire) == 0) {
         outer_entry = true;
         const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
@@ -885,7 +927,7 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
             if (state.budget_millis < 50) short_budget_millis = state.budget_millis;
         }
     }
-    state.budget_depth += 1;
+    _ = @atomicRmw(usize, &state.budget_depth, .Add, 1, .acq_rel);
     registry_mutex.unlock();
 
     if (short_budget_millis != 0) {
@@ -916,10 +958,10 @@ pub fn endExecutionBudget(instance_id: i32) void {
         registry_mutex.unlock();
         return;
     }
-    std.debug.assert(state.budget_depth != 0);
-    state.budget_depth -= 1;
+    const prev_depth = @atomicRmw(usize, &state.budget_depth, .Sub, 1, .acq_rel);
+    std.debug.assert(prev_depth != 0);
     var outer_exit = false;
-    if (state.budget_depth == 0) {
+    if (prev_depth == 1) {
         outer_exit = true;
         const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
@@ -940,7 +982,18 @@ pub fn endExecutionBudget(instance_id: i32) void {
 
 /// Fast owner-thread check avoiding registry_mutex when runtime is open and no per-entry budget is armed.
 pub inline fn canEnterFast(ctrl: *const InterruptState) bool {
-    if ((@atomicLoad(u32, &ctrl.fast_abort_bits, .acquire) & control_registry.FAST_ENTER_BLOCK_MASK) == 0) return true;
+    if (comptime backend.active_traits.supports_v8_interrupt) {
+        if (@import("../inspector/sample_hook.zig").load() != null) return false;
+    }
+    const fast_bits = @atomicLoad(u32, &ctrl.fast_abort_bits, .acquire);
+    const block_mask = if (comptime backend.active_traits.supports_v8_interrupt)
+        control_registry.FAST_ENTER_BLOCK_MASK | control_registry.FAST_ABORT_DEADLINE
+    else
+        control_registry.FAST_ENTER_BLOCK_MASK;
+    if ((fast_bits & block_mask) == 0) return true;
+    if (comptime backend.active_traits.supports_v8_interrupt) {
+        if ((fast_bits & control_registry.FAST_ABORT_DEADLINE) != 0) return false;
+    }
     if (@atomicLoad(HandlerStatus, &ctrl.handler_status, .acquire) != .ready) return false;
     if (@atomicLoad(ShutdownPhase, &ctrl.shutdown_phase, .acquire) != .open) return false;
     return @atomicLoad(u64, &ctrl.budget_millis, .acquire) == 0;
@@ -948,12 +1001,12 @@ pub inline fn canEnterFast(ctrl: *const InterruptState) bool {
 
 /// Owner-thread fast depth tracking when budget_millis == 0.
 pub inline fn beginExecutionDepthFast(ctrl: *InterruptState) void {
-    ctrl.budget_depth += 1;
+    _ = @atomicRmw(usize, &ctrl.budget_depth, .Add, 1, .acq_rel);
 }
 
 pub inline fn endExecutionDepthFast(ctrl: *InterruptState) void {
-    std.debug.assert(ctrl.budget_depth != 0);
-    ctrl.budget_depth -= 1;
+    const prev_depth = @atomicRmw(usize, &ctrl.budget_depth, .Sub, 1, .acq_rel);
+    std.debug.assert(prev_depth != 0);
 }
 
 pub const FAST_ABORT_ANY: u32 = control_registry.FAST_ABORT_ANY;
@@ -976,13 +1029,6 @@ noinline fn shouldAbortSlow(ctrl: *const InterruptState) bool {
         if ((d1 != 0 and now >= d1) or (d2 != 0 and now >= d2) or (d3 != 0 and now >= d3)) return true;
     }
     return false;
-}
-
-/// Snapshot the remaining engine execution budget without entering the VM. Null means no configured deadline; zero means it has already elapsed.
-pub fn remainingExecutionLimitMillis(instance_id: i32) ?u64 {
-    const deadline = executionDeadlineMillis(instance_id) orelse return null;
-    const now: u64 = @intCast(io.monotonicMilliseconds());
-    return if (now >= deadline) 0 else deadline - now;
 }
 
 /// Absolute monotonic deadline snapshot. Null means no configured limit.
@@ -1025,6 +1071,23 @@ pub fn remainingEffectiveExecutionLimitMillis(instance_id: i32) ?u64 {
     const deadline = effectiveExecutionDeadlineMillis(instance_id) orelse return null;
     const now: u64 = @intCast(io.monotonicMilliseconds());
     return if (now >= deadline) 0 else deadline - now;
+}
+
+/// True when a hard abort (user interrupt, lifecycle stop, manual execution time limit, or shutdown deadline) has fired, as distinct from a per-entry soft execution budget.
+pub fn isHardInterruptOrManualLimitExpired(instance_id: i32) bool {
+    registry_mutex.lock();
+    defer registry_mutex.unlock();
+    const state = registry.get(instance_id) orelse return false;
+    if (!isHandlerReady(state)) return false;
+    const intr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
+    if (intr.load(.monotonic) != 0) return true;
+    const manual_ptr: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
+    const shutdown_ptr: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const manual = manual_ptr.load(.monotonic);
+    const shutdown = shutdown_ptr.load(.monotonic);
+    if (manual == 0 and shutdown == 0) return false;
+    const now: u64 = @intCast(io.monotonicMilliseconds());
+    return (manual != 0 and now >= manual) or (shutdown != 0 and now >= shutdown);
 }
 
 /// True when a caller-requested interrupt bit is set. Lifecycle stop uses a separate bit (`isStopRequested`); do not treat stop as a user interrupt — waiters must report teardown as instance-gone.

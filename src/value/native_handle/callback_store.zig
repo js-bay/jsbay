@@ -62,9 +62,14 @@ pub const CallbackStore = struct {
         self.inner.markAll(rt, mark_func);
     }
 
-    /// Call from finalize_fn to free all stored callbacks and owner.
+    /// Free all stored callbacks and owner while a JSContext is still alive.
     pub fn freeAll(self: *CallbackStore, ctx: ?*c.JSContext) void {
         self.inner.freeAll(ctx);
+    }
+
+    /// Call from finalize_rt_fn to free all stored callbacks and owner safely even during runtime teardown when JSContext has already been freed.
+    pub fn freeAllRT(self: *CallbackStore, rt: ?*c.JSRuntime) void {
+        self.inner.freeAllRT(rt);
     }
 
     /// Check if a callback is registered for the given name.

@@ -1026,6 +1026,8 @@ test "v8 regression: v8_new_string rejects lengths above V8 max without silent t
 }
 
 test "v8 regression: inspector inbound queue closes session on overflow" {
+    // The V8 inspector bridge is compiled only when the inspector build option is enabled.
+    if (comptime !@import("build_options").inspector) return error.SkipZigTest;
     const v8c = backend.EngineModule(.v8).c_api;
     const Probe = struct {
         closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1120,6 +1122,8 @@ test "v8 regression: host object setter keeps non-string objects untyped without
 }
 
 test "v8 regression: inspector outbound queue enforces total byte cap across sessions through delivery" {
+    // The V8 inspector bridge is compiled only when the inspector build option is enabled.
+    if (comptime !@import("build_options").inspector) return error.SkipZigTest;
     const v8c = backend.EngineModule(.v8).c_api;
     const OutProbe = struct {
         drain_fn: ?*const fn (?*anyopaque) callconv(.c) void = null,

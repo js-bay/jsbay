@@ -21,8 +21,6 @@ pub fn jsvmCompileBytecode(
     return .{ .bytes = null, .err = jsvm_bytecode_err_msg };
 }
 
-pub fn jsvmFreeBytecode(_: []u8) void {}
-
 pub fn jsvmRunBytecode(
     _: Context,
     _: []const u8,

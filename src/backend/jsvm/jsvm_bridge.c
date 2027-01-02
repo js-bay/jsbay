@@ -142,6 +142,7 @@ struct JsvmContext {
     JSVM_Ref ref_dv_byte_length_get;
     JSVM_Ref ref_ta_includes;
     JSVM_Ref ref_instanceof_fn;
+    JSVM_Ref ref_function_bind;
 
     JsvmPromiseEntry *promises;
     uint64_t next_identity;
@@ -638,6 +639,14 @@ static void capture_intrinsics(JsvmContext *ctx) {
         capture_ref(ctx->env, global, "EvalError", &ctx->ref_eval_error_ctor);
         capture_ref(ctx->env, global, "AggregateError", &ctx->ref_aggregate_error_ctor);
 
+        JSVM_Value function_ctor = NULL;
+        if (OH_JSVM_GetNamedProperty(ctx->env, global, "Function", &function_ctor) == JSVM_OK && function_ctor != NULL) {
+            JSVM_Value fp = NULL;
+            if (OH_JSVM_GetNamedProperty(ctx->env, function_ctor, "prototype", &fp) == JSVM_OK && fp != NULL) {
+                capture_ref(ctx->env, fp, "bind", &ctx->ref_function_bind);
+            }
+        }
+
         JSVM_Value map_ctor = NULL;
         if (OH_JSVM_GetNamedProperty(ctx->env, global, "Map", &map_ctor) == JSVM_OK && map_ctor != NULL) {
             JSVM_Value mp = NULL;
@@ -853,6 +862,7 @@ void jsvm_context_free(JsvmContext *ctx) {
         delete_ref_if_set(ctx->env, &ctx->ref_dv_byte_length_get);
         delete_ref_if_set(ctx->env, &ctx->ref_ta_includes);
         delete_ref_if_set(ctx->env, &ctx->ref_instanceof_fn);
+        delete_ref_if_set(ctx->env, &ctx->ref_function_bind);
 
         if (in_scope && ctx->env_scope) {
             (void)OH_JSVM_CloseEnvScope(ctx->env, ctx->env_scope);
@@ -1645,6 +1655,64 @@ bool jsvm_strict_equal(JsvmContext *ctx, JsvmValue a, JsvmValue b) {
     }
     jsvm_close_scope(ctx, hs);
     return eq;
+}
+
+bool jsvm_same_value(JsvmContext *ctx, JsvmValue a, JsvmValue b) {
+    if (!ctx || !ctx->env) return false;
+    JsvmValue na = a ? a : JSVM_SENTINEL_UNDEF;
+    JsvmValue nb = b ? b : JSVM_SENTINEL_UNDEF;
+    if (is_sentinel(na) || is_sentinel(nb)) return na == nb;
+    JSVM_HandleScope hs = NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return false;
+    JSVM_Value ja = NULL;
+    JSVM_Value jb = NULL;
+    bool eq = false;
+    if (unwrap(ctx, a, &ja) && unwrap(ctx, b, &jb)) {
+        bool strict = false;
+        if (OH_JSVM_StrictEquals(ctx->env, ja, jb, &strict) == JSVM_OK && strict) {
+            /* Object.is(+0, -0) is false while === is true. */
+            JSVM_ValueType ta = JSVM_UNDEFINED, tb = JSVM_UNDEFINED;
+            if (OH_JSVM_Typeof(ctx->env, ja, &ta) == JSVM_OK && ta == JSVM_NUMBER &&
+                OH_JSVM_Typeof(ctx->env, jb, &tb) == JSVM_OK && tb == JSVM_NUMBER) {
+                double da = 0.0, db = 0.0;
+                if (OH_JSVM_GetValueDouble(ctx->env, ja, &da) == JSVM_OK &&
+                    OH_JSVM_GetValueDouble(ctx->env, jb, &db) == JSVM_OK &&
+                    da == 0.0 && db == 0.0) {
+                    eq = (__builtin_signbit(da) != 0) == (__builtin_signbit(db) != 0);
+                } else {
+                    eq = true;
+                }
+            } else {
+                eq = true;
+            }
+        } else {
+            /* Object.is(NaN, NaN) is true while === is false. */
+            JSVM_ValueType ta = JSVM_UNDEFINED, tb = JSVM_UNDEFINED;
+            if (OH_JSVM_Typeof(ctx->env, ja, &ta) == JSVM_OK && ta == JSVM_NUMBER &&
+                OH_JSVM_Typeof(ctx->env, jb, &tb) == JSVM_OK && tb == JSVM_NUMBER) {
+                double da = 0.0, db = 0.0;
+                if (OH_JSVM_GetValueDouble(ctx->env, ja, &da) == JSVM_OK &&
+                    OH_JSVM_GetValueDouble(ctx->env, jb, &db) == JSVM_OK) {
+                    eq = (da != da) && (db != db);
+                }
+            }
+        }
+    }
+    jsvm_close_scope(ctx, hs);
+    return eq;
+}
+
+JsvmValue jsvm_get_pristine_bind(JsvmContext *ctx) {
+    if (!ctx || !ctx->env || !ctx->ref_function_bind) return NULL;
+    JSVM_HandleScope hs = NULL;
+    if (!jsvm_open_scope(ctx, &hs)) return NULL;
+    JSVM_Value jv = NULL;
+    JsvmValue res = NULL;
+    if (OH_JSVM_GetReferenceValue(ctx->env, ctx->ref_function_bind, &jv) == JSVM_OK && jv) {
+        res = wrap(ctx, jv);
+    }
+    jsvm_close_scope(ctx, hs);
+    return res;
 }
 
 JsvmValue jsvm_new_symbol(JsvmContext *ctx, const char *desc, size_t desc_len) {
@@ -4173,13 +4241,18 @@ JsvmOpResult jsvm_set_property_result(JsvmContext *ctx, JsvmValue obj, const cha
     if (!ctx || !ctx->env || !key) return out;
     JSVM_HandleScope hs = NULL;
     if (!jsvm_open_scope(ctx, &hs)) return out;
-    JSVM_Value jo = NULL, jk = NULL, jv = NULL;
-    if (unwrap(ctx, obj, &jo) && unwrap(ctx, val, &jv) &&
-        create_js_string_utf8(ctx->env, key, strlen(key), &jk) == JSVM_OK) {
-        if (OH_JSVM_SetProperty(ctx->env, jo, jk, jv) == JSVM_OK) {
-            out.value = JSVM_SENTINEL_UNDEF;
-        } else {
+    JSVM_Value jv_in = NULL, jo = NULL, jk = NULL, jv = NULL;
+    if (unwrap(ctx, obj, &jv_in) && unwrap(ctx, val, &jv)) {
+        if (OH_JSVM_CoerceToObject(ctx->env, jv_in, &jo) != JSVM_OK || !jo) {
             out.exception = take_exception_wrapped(ctx);
+            if (!out.exception) out.exception = jsvm_new_error(ctx, 1, "cannot convert value to object", 30);
+        } else if (create_js_string_utf8(ctx->env, key, strlen(key), &jk) == JSVM_OK) {
+            if (OH_JSVM_SetProperty(ctx->env, jo, jk, jv) == JSVM_OK) {
+                out.value = JSVM_SENTINEL_UNDEF;
+            } else {
+                out.exception = take_exception_wrapped(ctx);
+                if (!out.exception) out.exception = jsvm_new_error(ctx, 1, "cannot assign to read only property", 34);
+            }
         }
     }
     jsvm_close_scope(ctx, hs);

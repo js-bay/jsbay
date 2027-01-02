@@ -106,5 +106,6 @@ if [[ "$status" -ne 0 ]]; then
   echo "demo log $demo_log" >&2
   echo "bridge log $bridge_log" >&2
   tail -20 "$demo_log" >&2
+  tail -40 "$bridge_log" >&2
 fi
 exit "$status"

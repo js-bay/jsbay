@@ -987,3 +987,237 @@ int jsbay_qjs_dv_info(JSValueConst val, uint8_t **out_ab_ptr, size_t *out_ab_len
         return jsbay_qjs_read_dv(p, out_ab_ptr, out_ab_len, out_off, out_len);
     return JSBAY_QJS_BUF_NOT_BUFFER;
 }
+
+/* Batch-free inline local-frame slots in a single C call (avoids N cross-TU JS_FreeValue calls). */
+void jsbay_qjs_free_inline_slots(JSContext *ctx, const JSValue *vals, uint8_t *flags, size_t start, size_t end)
+{
+    size_t i = end;
+    while (i > start) {
+        uint8_t f;
+        i--;
+        f = flags[i];
+        flags[i] = 0;
+        if ((f & 1) != 0) {
+            JSValue v = vals[i];
+            if (JS_VALUE_HAS_REF_COUNT(v))
+                JS_FreeValue(ctx, v);
+        }
+    }
+}
+
+/* Capture all own property atoms on globalThis for fast warm-context global isolation. Returns 0 on success, -1 on OOM/error. */
+int jsbay_qjs_snapshot_globals(JSContext *ctx, uint32_t **out_atoms, size_t *out_len)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSPropertyEnum *tab = NULL;
+    uint32_t len = 0;
+    uint32_t *atoms = NULL;
+    uint32_t i;
+    *out_atoms = NULL;
+    *out_len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, global, JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0) {
+        JS_FreeValue(ctx, global);
+        return -1;
+    }
+    JS_FreeValue(ctx, global);
+    if (len > 0) {
+        atoms = (uint32_t *)js_malloc(ctx, (size_t)len * sizeof(uint32_t));
+        if (!atoms) {
+            for (i = 0; i < len; i++)
+                JS_FreeAtom(ctx, tab[i].atom);
+            js_free(ctx, tab);
+            return -1;
+        }
+        for (i = 0; i < len; i++)
+            atoms[i] = (uint32_t)tab[i].atom;
+    }
+    js_free(ctx, tab);
+    *out_atoms = atoms;
+    *out_len = (size_t)len;
+    return 0;
+}
+
+void jsbay_qjs_free_global_snapshot(JSContext *ctx, uint32_t *atoms, size_t len)
+{
+    size_t i;
+    if (!atoms)
+        return;
+    if (ctx) {
+        for (i = 0; i < len; i++)
+            JS_FreeAtom(ctx, (JSAtom)atoms[i]);
+        js_free(ctx, atoms);
+    }
+}
+
+/* Delete any own properties on globalThis not present in snap_atoms without allocating heap memory.
+ *
+ * Returns 0 on success, or -2 if any non-configurable global could not be deleted. */
+int jsbay_qjs_reset_globals(JSContext *ctx, const uint32_t *snap_atoms, size_t snap_len)
+{
+    JSObject *p;
+    JSShape *sh;
+    JSShapeProperty *props;
+    int i;
+    int undeletable = 0;
+
+    if (!ctx || JS_VALUE_GET_TAG(ctx->global_obj) != JS_TAG_OBJECT)
+        return 0;
+
+    p = JS_VALUE_GET_OBJ(ctx->global_obj);
+    sh = p->shape;
+    if (!sh)
+        return 0;
+    if (sh->is_hashed) {
+        /* global_obj is created with an unhashed shape; unlink only if uniquely owned. */
+#ifdef JS_EXTERN
+        if (JS_REF_COUNT(sh) == 1) {
+            js_shape_hash_unlink(ctx->rt, sh);
+            sh->is_hashed = false;
+        }
+#else
+        if (js_rc(sh)->ref_count == 1) {
+            js_shape_hash_unlink(ctx->rt, sh);
+            sh->is_hashed = FALSE;
+        }
+#endif
+    }
+#ifdef JS_EXTERN
+    if (sh->is_hashed || JS_REF_COUNT(sh) != 1)
+        return -1;
+#else
+    if (sh->is_hashed || js_rc(sh)->ref_count != 1)
+        return -1;
+#endif
+
+    props = get_shape_prop(sh);
+    for (i = 0; i < sh->prop_count; i++) {
+        JSShapeProperty *pr = &props[i];
+        JSAtom atom = pr->atom;
+        int keep = 0;
+        if (atom == JS_ATOM_NULL)
+            continue;
+        if (JS_AtomGetKind(ctx, atom) == JS_ATOM_KIND_PRIVATE)
+            continue;
+        if ((size_t)i < snap_len && snap_atoms[i] == (uint32_t)atom) {
+            keep = 1;
+        } else {
+            size_t j;
+            for (j = 0; j < snap_len; j++) {
+                if (snap_atoms[j] == (uint32_t)atom) {
+                    keep = 1;
+                    break;
+                }
+            }
+        }
+        if (keep)
+            continue;
+        if (!(pr->flags & JS_PROP_CONFIGURABLE)) {
+            undeletable = 1;
+            continue;
+        }
+
+        /* Unlink this property from the shape hash chain in place without allocating. */
+        {
+#ifdef JS_EXTERN
+            intptr_t h1 = (intptr_t)hash_atom(atom, sh->prop_hash_mask);
+            intptr_t h = prop_hash_end(sh)[-h1 - 1];
+#else
+            intptr_t h1 = (intptr_t)(atom & sh->prop_hash_mask);
+            intptr_t h = sh->hash_table[h1];
+#endif
+            JSShapeProperty *lpr = NULL;
+            while (h != 0) {
+                JSShapeProperty *cur = &props[h - 1];
+                if (cur == pr) {
+                    if (lpr) {
+                        lpr->hash_next = cur->hash_next;
+                    } else {
+#ifdef JS_EXTERN
+                        prop_hash_end(sh)[-h1 - 1] = cur->hash_next;
+#else
+                        sh->hash_table[h1] = cur->hash_next;
+#endif
+                    }
+                    break;
+                }
+                lpr = cur;
+                h = cur->hash_next;
+            }
+        }
+
+        sh->deleted_prop_count++;
+        {
+            JSProperty *pr1 = &p->prop[i];
+#ifndef JS_EXTERN
+            if (unlikely(p->class_id == JS_CLASS_GLOBAL_OBJECT) &&
+                (pr->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
+                JSVarRef *var_ref = pr1->u.var_ref;
+                if (js_rc(var_ref)->ref_count > 1) {
+                    JSObject *uobj = JS_VALUE_GET_OBJ(p->u.global_object.uninitialized_vars);
+                    if (uobj && uobj->shape && !uobj->shape->is_hashed &&
+                        uobj->shape->prop_count < uobj->shape->prop_size) {
+                        JSProperty *upr = add_property(ctx, uobj, atom, JS_PROP_C_W_E | JS_PROP_VARREF);
+                        if (upr) {
+                            upr->u.var_ref = var_ref;
+                            js_rc(var_ref)->ref_count++;
+                        }
+                    }
+                    JS_FreeValue(ctx, var_ref->value);
+                    var_ref->is_lexical = FALSE;
+                    var_ref->is_const = FALSE;
+                    var_ref->value = JS_UNINITIALIZED;
+                }
+            }
+#endif
+            free_property(ctx->rt, pr1, pr->flags);
+            JS_FreeAtom(ctx, pr->atom);
+            pr->flags = 0;
+            pr->atom = JS_ATOM_NULL;
+            pr1->u.value = JS_UNDEFINED;
+        }
+    }
+
+    /* Drop deleted entries in place so repeated resets cannot grow the global shape or property array. This keeps the existing hash table and allocates nothing. */
+    if (sh->deleted_prop_count > 0) {
+        int j = 0;
+        int old_count = sh->prop_count;
+        props = get_shape_prop(sh);
+        for (i = 0; i < old_count; i++) {
+            if (props[i].atom == JS_ATOM_NULL)
+                continue;
+            if (j != i) {
+                props[j] = props[i];
+                p->prop[j] = p->prop[i];
+            }
+            j++;
+        }
+        for (i = j; i < old_count; i++) {
+            props[i].atom = JS_ATOM_NULL;
+            props[i].flags = 0;
+            props[i].hash_next = 0;
+            p->prop[i].u.value = JS_UNDEFINED;
+        }
+#ifdef JS_EXTERN
+        memset(prop_hash_end(sh) - (sh->prop_hash_mask + 1), 0,
+               sizeof(uint32_t) * (size_t)(sh->prop_hash_mask + 1));
+#else
+        memset(sh->hash_table, 0, sizeof(sh->hash_table[0]) * (size_t)(sh->prop_hash_mask + 1));
+#endif
+        for (i = 0; i < j; i++) {
+            intptr_t h;
+#ifdef JS_EXTERN
+            h = (intptr_t)hash_atom(props[i].atom, sh->prop_hash_mask);
+            props[i].hash_next = prop_hash_end(sh)[-h - 1];
+            prop_hash_end(sh)[-h - 1] = (uint32_t)(i + 1);
+#else
+            h = (intptr_t)((uintptr_t)props[i].atom & sh->prop_hash_mask);
+            props[i].hash_next = sh->hash_table[h];
+            sh->hash_table[h] = (uint32_t)(i + 1);
+#endif
+        }
+        sh->prop_count = j;
+        sh->deleted_prop_count = 0;
+    }
+
+    return undeletable ? -2 : 0;
+}

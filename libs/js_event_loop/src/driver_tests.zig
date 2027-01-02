@@ -1596,7 +1596,7 @@ test "testing.advance installs Loop virtual clock for now and timers" {
         .next_task_deadline = Probe.nextDeadline,
     }, 1_000);
     try std.testing.expectEqual(@as(u64, 1_000), driver.now());
-    try std.testing.expectEqual(@as(u64, 1_000), driver.loop.nowMs());
+    try std.testing.expectEqual(@as(u64, 1_000), (try driver.ensureLoop()).nowMs());
 
     var timer: js_event_loop.Timer = .{};
     timer.init(driver, &probe, Probe.timer);
@@ -1748,16 +1748,16 @@ test "driver notifier pending coalesce does not double-wake the loop waiter" {
         after_first: std.atomic.Value(u32) = .init(0),
         fn send(self: *@This()) void {
             std.debug.assert(self.handle.notify());
-            self.after_first.store(@backingInt(self.handle.driver.?.loop.wakeGeneration()), .release);
+            self.after_first.store(@backingInt(self.handle.driver.?.existingLoop().?.wakeGeneration()), .release);
             std.debug.assert(self.handle.notify());
         }
     };
-    var ctx = Ctx{ .handle = &handle, .before = driver.loop.wakeGeneration() };
+    var ctx = Ctx{ .handle = &handle, .before = driver.existingLoop().?.wakeGeneration() };
     const thread = try std.Thread.spawn(.{}, Ctx.send, .{&ctx});
     thread.join();
     const after_first: u32 = ctx.after_first.load(.acquire);
     try std.testing.expect(after_first == @backingInt(ctx.before) +% 1);
-    try std.testing.expectEqual(after_first, @backingInt(driver.loop.wakeGeneration()));
+    try std.testing.expectEqual(after_first, @backingInt(driver.existingLoop().?.wakeGeneration()));
 
     _ = js_event_loop.Driver.testing.runOnce(driver, .{
         .context = &probe,
@@ -1781,7 +1781,7 @@ test "Driver.run holds the drive session during blocking waits" {
         }
         fn shouldStop(context: ?*anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            if (self.driver.loop.run_state.load(.acquire) != .idle) self.saw_running.store(true, .release);
+            if (self.driver.existingLoop().?.run_state.load(.acquire) != .idle) self.saw_running.store(true, .release);
             return self.saw_running.load(.acquire);
         }
         fn run(self: *@This()) void {
@@ -1801,7 +1801,7 @@ test "Driver.run holds the drive session during blocking waits" {
     const thread = try std.Thread.spawn(.{}, Probe.run, .{&probe});
     thread.join();
     try std.testing.expect(probe.saw_running.load(.acquire));
-    try std.testing.expect(driver.loop.run_state.load(.acquire) == .idle);
+    try std.testing.expect(driver.existingLoop().?.run_state.load(.acquire) == .idle);
 }
 
 test "Driver.runFor releases the drive session on return" {
@@ -1827,7 +1827,7 @@ test "Driver.runFor releases the drive session on return" {
         .next_task_deadline = Probe.nextDeadline,
         .should_stop = Probe.shouldStop,
     }, 1);
-    try std.testing.expect(driver.loop.run_state.load(.acquire) == .idle);
+    try std.testing.expect(driver.existingLoop().?.run_state.load(.acquire) == .idle);
 }
 
 test "Driver.create releases every partial allocation failure" {
@@ -1838,7 +1838,8 @@ test "Driver.create releases every partial allocation failure" {
         fn exercise(allocator: std.mem.Allocator, self: *@This()) !void {
             self.runs += 1;
             const driver = try js_event_loop.Driver.create(allocator);
-            driver.destroy();
+            defer driver.destroy();
+            _ = try driver.ensureLoop();
             self.completed += 1;
         }
     };

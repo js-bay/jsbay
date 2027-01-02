@@ -126,6 +126,7 @@ pub extern fn jsvm_get_length(ctx: ?*Context, obj: Value, out_len: *u32) bool;
 pub extern fn jsvm_set_length(ctx: ?*Context, obj: Value, length: u32) bool;
 pub extern fn jsvm_define_data_property(ctx: ?*Context, obj: Value, key: [*:0]const u8, val: Value, writable: bool) bool;
 pub extern fn jsvm_strict_equal(ctx: ?*Context, a: Value, b: Value) bool;
+pub extern fn jsvm_same_value(ctx: ?*Context, a: Value, b: Value) bool;
 pub extern fn jsvm_new_symbol(ctx: ?*Context, desc: [*]const u8, desc_len: usize) Value;
 pub extern fn jsvm_symbol_for(ctx: ?*Context, key: ?[*]const u8, key_len: usize) Value;
 
@@ -237,6 +238,7 @@ pub extern fn jsvm_new_proxy(ctx: ?*Context, target: Value, handler: Value) Valu
 pub extern fn jsvm_weak_ref_create(ctx: ?*Context, target: Value, watcher_data: ?*anyopaque, on_finalize: ?FinalizeFn) ?*anyopaque;
 pub extern fn jsvm_weak_ref_get_live(ctx: ?*Context, weak_ref: ?*anyopaque) Value;
 pub extern fn jsvm_weak_ref_release(ctx: ?*Context, weak_ref: ?*anyopaque) void;
+pub extern fn jsvm_get_pristine_bind(ctx: ?*Context) Value;
 
 pub extern fn jsvm_root_identity_create(ctx: ?*Context, v: Value) ?*RootIdentity;
 pub extern fn jsvm_root_protect(ctx: ?*Context, id: ?*RootIdentity) Value;

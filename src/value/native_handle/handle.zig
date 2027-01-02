@@ -76,7 +76,9 @@ pub fn setStringProp(
         c.JS_FreeValue(ctx, c.JS_GetException(ctx));
         return;
     }
-    _ = c.JS_SetPropertyStr(ctx, obj, name, js_str);
+    if (c.JS_SetPropertyStr(ctx, obj, name, js_str) < 0) {
+        c.JS_FreeValue(ctx, c.JS_GetException(ctx));
+    }
 }
 
 /// Set an integer property on a NativeHandle instance.
@@ -91,13 +93,16 @@ pub fn setIntProp(
         c.JS_FreeValue(ctx, c.JS_GetException(ctx));
         return;
     }
-    _ = c.JS_SetPropertyStr(ctx, obj, name, js_num);
+    if (c.JS_SetPropertyStr(ctx, obj, name, js_num) < 0) {
+        c.JS_FreeValue(ctx, c.JS_GetException(ctx));
+    }
 }
 
 /// Retrieve the `HandleData` from a NativeHandle JS value.
 ///
 /// Returns `null` if `val` is not a NativeHandle or has no data. Use this in method implementations to access native state.
 pub fn getOpaque(ctx: ?*c.JSContext, val: c.JSValue) ?*types.HandleData {
-    const p = c.JS_GetOpaque2(ctx, val, class.classIdRaw()) orelse return null;
+    _ = ctx;
+    const p = c.JS_GetOpaque(val, class.classIdRaw()) orelse return null;
     return @ptrCast(@alignCast(p));
 }

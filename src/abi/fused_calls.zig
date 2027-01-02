@@ -1,6 +1,7 @@
 //! Fused zero-marshaling host numeric record and call batches (`recordCallF64`, `recordCallManyF64`, `callManyF64`).
 
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const runtime_control = @import("../runtime/runtime_control.zig");
@@ -16,13 +17,14 @@ const ScopeError = local_scope.ScopeError;
 pub const MAX_RECORD_FIELDS: usize = 16;
 pub const MAX_CALL_MANY_ARGC: usize = 8;
 
-inline fn checkStepAbort(
+noinline fn checkStepAbortSlow(
     frame: *ph.LocalFrame,
+    cur_flags: u32,
     completed: usize,
     out_completed: ?*usize,
     out_exception: *u64,
 ) ?ScopeError {
-    const cur_flags = frame.inst.op_flags.load(.acquire);
+    @branchHint(.cold);
     if (frame.reclaiming or (cur_flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) {
         if (out_completed) |c| c.* = completed;
         return error.InstanceNotFound;
@@ -44,6 +46,42 @@ inline fn checkStepAbort(
         }
     }
     return null;
+}
+
+inline fn checkStepAbort(
+    frame: *ph.LocalFrame,
+    completed: usize,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) ?ScopeError {
+    const cur_flags = frame.inst.op_flags.load(.acquire);
+    if (cur_flags == 0 and !frame.reclaiming and frame.inst.generation == frame.engine_generation) {
+        if (!frame.in_turn) return null;
+        if (frame.turn_state) |ts| {
+            if (!ts.terminated) return null;
+        }
+    }
+    return checkStepAbortSlow(frame, cur_flags, completed, out_completed, out_exception);
+}
+
+inline fn checkStepAbortHoisted(
+    frame: *ph.LocalFrame,
+    inst: *const instance_map.EngineInstance,
+    engine_gen: u64,
+    in_turn: bool,
+    ts: ?*local_scope.TurnState,
+    completed: usize,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) ?ScopeError {
+    const cur_flags = inst.op_flags.load(.acquire);
+    if (cur_flags == 0 and !frame.reclaiming and inst.generation == engine_gen) {
+        if (!in_turn) return null;
+        if (ts) |turn_s| {
+            if (!turn_s.terminated) return null;
+        }
+    }
+    return checkStepAbortSlow(frame, cur_flags, completed, out_completed, out_exception);
 }
 
 const AbortBridgeCtx = struct {
@@ -114,7 +152,16 @@ inline fn finishBridgeF64Result(
     }
 }
 
-inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Value {
+inline fn qjsFreeValueFast(ctx: ActiveEngine.Context, val: ActiveEngine.Value) void {
+    const m = backend.ActiveEngineModule;
+    if (comptime @hasField(m.qjs.JSValue, "tag")) {
+        // In QuickJS and QuickJS-NG, all reference-counted tags are strictly negative (JS_TAG_FIRST..=-1).
+        if (val.tag >= 0) return;
+    }
+    ActiveEngine.freeValue(ctx, val);
+}
+
+inline fn backendValueFromF64Bulk(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Value {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
@@ -122,16 +169,33 @@ inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Va
         }
         return m.qjs.JS_NewFloat64(ctx, v);
     }
+    return backendValueFromF64(ctx, v);
+}
+
+inline fn backendValueFromF64(ctx: ActiveEngine.Context, v: f64) ActiveEngine.Value {
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        const m = backend.ActiveEngineModule;
+        if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64") and @hasField(m.qjs.JSValueUnion, "int32")) {
+            if (v >= -2147483648.0 and v <= 2147483647.0) {
+                const i: i32 = @intFromFloat(v);
+                if (@as(f64, @floatFromInt(i)) == v and @as(u64, @bitCast(v)) != @as(u64, @bitCast(@as(f64, -0.0)))) {
+                    return .{ .u = .{ .int32 = i }, .tag = m.qjs.JS_TAG_INT };
+                }
+            }
+            return .{ .u = .{ .float64 = v }, .tag = m.qjs.JS_TAG_FLOAT64 };
+        }
+        return m.qjs.JS_NewFloat64(ctx, v);
+    }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const jsc_val = backend_native.jsc_value;
         if (comptime @sizeOf(usize) == 8) if (jsc_val.hasVerifiedNanBox()) return jsc_val.nanBoxDouble(v);
-        return @import("../backend/jsc.zig").jsc.JSValueMakeNumber(@ptrCast(ctx), v);
+        return backend_native.jsc.jsc.JSValueMakeNumber(@ptrCast(ctx), v);
     }
     if (comptime backend.active_backend == .escargot) {
         return ActiveEngine.newFloat64Val(ctx, v);
     }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
-        return @import("../backend/hermes/c_api.zig").hermes_new_float64(ctx, v);
+        return backend_native.hermes.hermes_new_float64(ctx, v);
     }
     unreachable;
 }
@@ -151,7 +215,7 @@ inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, 
             return error.InvalidArgument;
         }
     } else if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const jsc_val = backend_native.jsc_value;
         if ((comptime @sizeOf(usize) == 8) and jsc_val.hasVerifiedNanBox()) {
             if (jsc_val.decodeVerifiedPrimitive(raw)) |prim| switch (prim) {
                 .int32 => |i| {
@@ -172,7 +236,7 @@ inline fn backendValueToF64(ctx: ActiveEngine.Context, raw: ActiveEngine.Value, 
 }
 
 const JscCallDispatch = struct {
-    const m_jsc = if (backend.isJscApiBackend(backend.active_backend)) @import("../backend/jsc.zig") else struct {
+    const m_jsc = if (backend.isJscApiBackend(backend.active_backend)) backend_native.jsc else struct {
         pub const jsc = struct {
             pub const JSObjectRef = ?*anyopaque;
         };
@@ -192,7 +256,7 @@ fn resolveJscCallDispatch(
     out_exception: *u64,
 ) ScopeError!JscCallDispatch {
     if (comptime !backend.isJscApiBackend(backend.active_backend)) return .{};
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
     if (!fn_op.is_obj and (fn_op.val == null or !m.jsc.JSValueIsObject(ctx_ref, fn_op.val))) {
         return ph.finishTypeError(frame, op_exec, "value is not callable", out_exception);
@@ -222,13 +286,13 @@ inline fn callAndExtractOptionalF64(
         const argv_ptr: ?[*]m.qjs.JSValue = if (arg_vals.len == 0) null else @ptrCast(@constCast(arg_vals.ptr));
         const raw = m.qjs.JS_Call(frame.ctx, fn_val, this_val, @intCast(arg_vals.len), argv_ptr);
         if (m.c_api.jsIsException(raw)) return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(frame.ctx), raw, out_exception);
-        defer ActiveEngine.freeValue(frame.ctx, raw);
+        defer qjsFreeValueFast(frame.ctx, raw);
         if (out_value) |dst| return backendValueToF64(frame.ctx, raw, dst);
         return;
     }
 
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
         var exc: m.jsc.JSValueRef = null;
         var ret: m.jsc.JSValueRef = null;
@@ -246,7 +310,7 @@ inline fn callAndExtractOptionalF64(
         return;
     }
     if (comptime backend.active_backend == .escargot) {
-        const c = @import("../backend/escargot/c_api.zig");
+        const c = backend_native.escargot;
         const r = c.escargot_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
         if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
         // A successful undefined result is a retained undefined value; two null pointers mean the bridge could not allocate.
@@ -259,7 +323,7 @@ inline fn callAndExtractOptionalF64(
         return;
     }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
-        const hc = @import("../backend/hermes/c_api.zig");
+        const hc = backend_native.hermes;
         const r = hc.hermes_call_result(frame.ctx, fn_val, this_val, if (arg_vals.len == 0) null else arg_vals.ptr, arg_vals.len);
         if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
         if (r.value == null) return error.OutOfMemory;
@@ -295,13 +359,13 @@ inline fn buildAndCallRecordRow(
             };
         }
         if (comptime backend.isJscApiBackend(backend.active_backend)) {
-            break :blk @import("../backend/jsc.zig").jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
+            break :blk backend_native.jsc.jsc.JSObjectMake(@ptrCast(frame.ctx), null, null) orelse return error.OutOfMemory;
         }
         if (comptime backend.active_backend == .escargot) {
             break :blk ActiveEngine.newObject(frame.ctx) orelse return error.OutOfMemory;
         }
         if (comptime backend.isHermesBackend(backend.active_backend)) {
-            break :blk @import("../backend/hermes/c_api.zig").hermes_new_object(frame.ctx) orelse return error.OutOfMemory;
+            break :blk backend_native.hermes.hermes_new_object(frame.ctx) orelse return error.OutOfMemory;
         }
         return error.Unsupported;
     };
@@ -318,7 +382,7 @@ inline fn buildAndCallRecordRow(
         } else if (comptime backend.active_backend == .escargot) {
             if (val == null) return error.OutOfMemory;
             defer ActiveEngine.freeValue(frame.ctx, val);
-            const c = @import("../backend/escargot/c_api.zig");
+            const c = backend_native.escargot;
             const key_ptr: ?[*]const u8 = if (pin.backend_key.ptr) |kp| @ptrCast(kp) else null;
             const key_len: usize = pin.backend_key.atom;
             const r = c.escargot_set_property_n_result(frame.ctx, obj, key_ptr, key_len, val);
@@ -328,13 +392,13 @@ inline fn buildAndCallRecordRow(
         } else if (comptime backend.isHermesBackend(backend.active_backend)) {
             if (val == null) return error.OutOfMemory;
             defer ActiveEngine.freeValue(frame.ctx, val);
-            const hc = @import("../backend/hermes/c_api.zig");
+            const hc = backend_native.hermes;
             const r = hc.hermes_set_atom_result(frame.ctx, obj, pin.backend_key.ptr, val);
             if (r.exception != null) return ph.finishBatchOpFailure(frame, op_exec, r.exception, null, out_exception);
             if (r.value == null) return error.OutOfMemory;
             ActiveEngine.freeValue(frame.ctx, r.value);
         } else {
-            const m = @import("../backend/jsc.zig");
+            const m = backend_native.jsc;
             var exc: m.jsc.JSValueRef = null;
             m.jsc.JSObjectSetProperty(@ptrCast(frame.ctx), @ptrCast(@constCast(obj)), @ptrFromInt(pin.backend_key.jsc_str), val, 0, &exc);
             if (exc != null) return ph.finishBatchOpFailure(frame, op_exec, exc, null, out_exception);
@@ -361,6 +425,120 @@ pub fn localRecordCallF64(
     return localRecordCallManyF64(scope, fn_local, this_local, keys_ptr, field_count, values_ptr, 1, field_count, call_flags, out_value, &done, out_exception);
 }
 
+noinline fn qjsRecordCallManyF64Loop(
+    frame: *ph.LocalFrame,
+    op_exec: *ph.OpExecution,
+    fn_val: ActiveEngine.Value,
+    this_val: ActiveEngine.Value,
+    raw_atoms: []const backend.ActiveEngineModule.qjs.JSAtom,
+    values_ptr: ?[*]const f64,
+    run_count: usize,
+    f64_stride: usize,
+    obj_proto: ?ActiveEngine.Value,
+    has_proto_key_init: bool,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) ScopeError!void {
+    const m = backend.ActiveEngineModule;
+    const ctx = frame.ctx;
+    const field_count = raw_atoms.len;
+    const use_bulk_f64 = run_count > 1;
+    const inst = frame.inst;
+    const engine_gen = frame.engine_generation;
+    const in_turn = frame.in_turn;
+    const ts = if (in_turn) frame.turn_state else null;
+    var has_proto_key = has_proto_key_init;
+    var run_i: usize = 0;
+    while (run_i < run_count) : (run_i += 1) {
+        if (run_i > 0) {
+            const cur_flags = inst.op_flags.load(.acquire);
+            const blocked = cur_flags != 0 or frame.reclaiming or inst.generation != engine_gen or (if (in_turn) (if (ts) |t_s| t_s.terminated else true) else false);
+            if (blocked) {
+                @branchHint(.cold);
+                if (checkStepAbortSlow(frame, cur_flags, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+            }
+            if (!has_proto_key and field_count > 0) {
+                if (obj_proto) |proto| {
+                    for (0..field_count) |fi| {
+                        const hp = m.qjs.JS_HasProperty(ctx, proto, raw_atoms[fi]);
+                        if (hp != 0) {
+                            if (hp < 0) ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+                            has_proto_key = true;
+                            break;
+                        }
+                    }
+                } else {
+                    has_proto_key = true;
+                }
+            }
+        }
+        const obj = m.qjs.JS_NewObject(ctx);
+        if (m.c_api.jsIsException(obj)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = run_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), obj, out_exception);
+        }
+        defer ActiveEngine.freeValue(ctx, obj);
+
+        const base = run_i * f64_stride;
+        if (!has_proto_key) {
+            for (0..field_count) |fi| {
+                const val = if (use_bulk_f64)
+                    backendValueFromF64Bulk(ctx, values_ptr.?[base + fi])
+                else
+                    backendValueFromF64(ctx, values_ptr.?[base + fi]);
+                if (m.qjs.JS_DefinePropertyValue(ctx, obj, raw_atoms[fi], val, m.qjs.JS_PROP_C_W_E) < 0) {
+                    @branchHint(.cold);
+                    if (out_completed) |c| c.* = run_i;
+                    return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), null, out_exception);
+                }
+            }
+        } else {
+            for (0..field_count) |fi| {
+                if (fi > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+                const val = backendValueFromF64(ctx, values_ptr.?[base + fi]);
+                if (m.qjs.JS_SetProperty(ctx, obj, raw_atoms[fi], val) < 0) {
+                    @branchHint(.cold);
+                    if (out_completed) |c| c.* = run_i;
+                    return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), null, out_exception);
+                }
+            }
+            if (field_count > 0) if (checkStepAbort(frame, run_i, out_completed, out_exception)) |abort_err| return abort_err;
+        }
+
+        var arg_obj = obj;
+        const raw = m.qjs.JS_Call(ctx, fn_val, this_val, 1, &arg_obj);
+        if (m.c_api.jsIsException(raw)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = run_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
+        }
+        if (run_i + 1 == run_count) {
+            defer qjsFreeValueFast(ctx, raw);
+            if (out_last) |dst| {
+                backendValueToF64(ctx, raw, dst) catch |err| {
+                    if (err == error.InvalidArgument) {
+                        if (!op_exec.finishOkOrTeardown()) {
+                            if (out_completed) |c| c.* = run_i + 1;
+                            return error.InstanceNotFound;
+                        }
+                    }
+                    if (out_completed) |c| c.* = run_i;
+                    return err;
+                };
+            }
+        } else {
+            qjsFreeValueFast(ctx, raw);
+        }
+    }
+    if (!op_exec.finishOkOrTeardown()) {
+        if (out_completed) |c| c.* = run_count;
+        return error.InstanceNotFound;
+    }
+    if (out_completed) |c| c.* = run_count;
+}
+
 pub fn localRecordCallManyF64(
     scope: u64,
     fn_local: u64,
@@ -383,10 +561,10 @@ pub fn localRecordCallManyF64(
     if (field_count != 0 and keys_ptr == null) return error.InvalidArgument;
     const total_vals = std.math.mul(usize, run_count, f64_stride) catch return error.InvalidArgument;
     if (run_count != 0 and field_count != 0 and (values_ptr == null or total_vals == 0)) return error.InvalidArgument;
-    if (run_count == 0) return;
 
     const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
     const op_flags = try ph.checkScopeOperationalWithFlags(frame);
+    if (run_count == 0) return;
     const kt = if (field_count == 0) null else (property_keys.tableForInst(frame.inst) orelse return error.StaleValue);
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
@@ -430,7 +608,7 @@ pub fn localRecordCallManyF64(
             const dst = if (run_i + 1 == run_count) out_last else null;
             var abort_ctx = AbortBridgeCtx{ .frame = frame, .run_i = run_i, .out_completed = out_completed };
             const r = if (comptime backend.isV8Backend(backend.active_backend))
-                @import("../backend/v8/c_api.zig").v8_record_call_f64_result(
+                backend_native.v8.v8_record_call_f64_result(
                     frame.ctx,
                     fn_op.val,
                     this_op.val,
@@ -442,7 +620,7 @@ pub fn localRecordCallManyF64(
                     dst != null,
                 )
             else
-                @import("../backend/jsvm/c_api.zig").jsvm_record_call_f64_result(
+                backend_native.jsvm.jsvm_record_call_f64_result(
                     frame.ctx,
                     fn_op.val,
                     this_op.val,
@@ -464,6 +642,39 @@ pub fn localRecordCallManyF64(
         }
         if (out_completed) |c| c.* = run_count;
         return;
+    }
+
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        const m = backend.ActiveEngineModule;
+        const ctx = frame.ctx;
+        var raw_atoms: [MAX_RECORD_FIELDS]m.qjs.JSAtom = undefined;
+        for (pins[0..field_count], 0..) |pin, ki| raw_atoms[ki] = @intCast(pin.backend_key.atom);
+
+        // Check whether Object.prototype defines any of the record keys; when none exist, JS_DefinePropertyValue skips prototype-chain walks and cannot trigger JS setters.
+        //
+        // Keep a reference to Object.prototype so subsequent rows revalidate after JS runs.
+        var has_proto_key = false;
+        var obj_proto: ?ActiveEngine.Value = null;
+        defer if (obj_proto) |p| qjsFreeValueFast(ctx, p);
+        if (field_count > 0) {
+            const proto = m.qjs.JS_GetClassProto(ctx, 1); // JS_CLASS_OBJECT
+            if (!m.c_api.jsIsException(proto)) {
+                obj_proto = proto;
+                for (0..field_count) |fi| {
+                    const hp = m.qjs.JS_HasProperty(ctx, proto, raw_atoms[fi]);
+                    if (hp != 0) {
+                        if (hp < 0) ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+                        has_proto_key = true;
+                        break;
+                    }
+                }
+            } else {
+                ActiveEngine.freeValue(ctx, m.qjs.JS_GetException(ctx));
+                has_proto_key = true;
+            }
+        }
+
+        return qjsRecordCallManyF64Loop(frame, &op_exec, fn_op.val, this_op.val, raw_atoms[0..field_count], values_ptr, run_count, f64_stride, obj_proto, has_proto_key, out_last, out_completed, out_exception);
     }
 
     const active_pins = pins[0..field_count];
@@ -491,6 +702,91 @@ pub fn localRecordCallManyF64(
     if (out_completed) |c| c.* = run_count;
 }
 
+noinline fn qjsCallManyF64Loop(
+    frame: *ph.LocalFrame,
+    op_exec: *ph.OpExecution,
+    fn_val: ActiveEngine.Value,
+    this_val: ActiveEngine.Value,
+    args_ptr: ?[*]const f64,
+    call_count: usize,
+    argc_per_call: usize,
+    out_last: ?*f64,
+    out_completed: ?*usize,
+    out_exception: *u64,
+) ScopeError!void {
+    const m = backend.ActiveEngineModule;
+    const ctx = frame.ctx;
+    const argc_c: c_int = @intCast(argc_per_call);
+    const use_bulk_f64 = call_count > 1;
+    const inst = frame.inst;
+    const engine_gen = frame.engine_generation;
+    const in_turn = frame.in_turn;
+    const ts = if (in_turn) frame.turn_state else null;
+    var arg_vals: [MAX_CALL_MANY_ARGC]m.qjs.JSValue = undefined;
+    const argv_ptr: ?[*]m.qjs.JSValue = if (argc_per_call == 0) null else &arg_vals;
+    const last_i = call_count - 1;
+    var call_i: usize = 0;
+    var cur_args = args_ptr;
+    while (call_i < last_i) : (call_i += 1) {
+        if (call_i > 0) {
+            const cur_flags = inst.op_flags.load(.acquire);
+            const blocked = cur_flags != 0 or frame.reclaiming or inst.generation != engine_gen or (if (in_turn) (if (ts) |t_s| t_s.terminated else true) else false);
+            if (blocked) {
+                @branchHint(.cold);
+                if (checkStepAbortSlow(frame, cur_flags, call_i, out_completed, out_exception)) |abort_err| return abort_err;
+            }
+        }
+        if (cur_args) |ap| {
+            for (0..argc_per_call) |ai| {
+                arg_vals[ai] = backendValueFromF64Bulk(ctx, ap[ai]);
+            }
+            cur_args = ap + argc_per_call;
+        }
+        const raw = m.qjs.JS_Call(ctx, fn_val, this_val, argc_c, argv_ptr);
+        if (m.c_api.jsIsException(raw)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = call_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
+        }
+        qjsFreeValueFast(ctx, raw);
+    }
+    if (last_i > 0) if (checkStepAbortHoisted(frame, inst, engine_gen, in_turn, ts, last_i, out_completed, out_exception)) |abort_err| return abort_err;
+    {
+        if (cur_args) |ap| {
+            for (0..argc_per_call) |ai| {
+                arg_vals[ai] = if (use_bulk_f64)
+                    backendValueFromF64Bulk(ctx, ap[ai])
+                else
+                    backendValueFromF64(ctx, ap[ai]);
+            }
+        }
+        const raw = m.qjs.JS_Call(ctx, fn_val, this_val, argc_c, argv_ptr);
+        if (m.c_api.jsIsException(raw)) {
+            @branchHint(.cold);
+            if (out_completed) |c| c.* = last_i;
+            return ph.finishBatchOpFailure(frame, op_exec, m.qjs.JS_GetException(ctx), raw, out_exception);
+        }
+        defer qjsFreeValueFast(ctx, raw);
+        if (out_last) |dst| {
+            backendValueToF64(ctx, raw, dst) catch |err| {
+                if (err == error.InvalidArgument) {
+                    if (!op_exec.finishOkOrTeardown()) {
+                        if (out_completed) |c| c.* = call_count;
+                        return error.InstanceNotFound;
+                    }
+                }
+                if (out_completed) |c| c.* = last_i;
+                return err;
+            };
+        }
+    }
+    if (!op_exec.finishOkOrTeardown()) {
+        if (out_completed) |c| c.* = call_count;
+        return error.InstanceNotFound;
+    }
+    if (out_completed) |c| c.* = call_count;
+}
+
 pub fn localCallManyF64(
     scope: u64,
     fn_local: u64,
@@ -510,10 +806,10 @@ pub fn localCallManyF64(
     if (argc_per_call > MAX_CALL_MANY_ARGC) return error.InvalidArgument;
     _ = std.math.mul(usize, call_count, argc_per_call) catch return error.InvalidArgument;
     if (call_count != 0 and argc_per_call != 0 and args_ptr == null) return error.InvalidArgument;
-    if (call_count == 0) return;
 
     const frame = ph.findActiveScope(scope) orelse return error.StaleValue;
     const op_flags = try ph.checkScopeOperationalWithFlags(frame);
+    if (call_count == 0) return;
     const fn_op = switch (ph.resolveLocalOperandPinned(frame, fn_local)) {
         .ok => |v| v,
         .stale => return error.StaleValue,
@@ -544,9 +840,9 @@ pub fn localCallManyF64(
             const dst = if (call_i + 1 == call_count) out_last else null;
             const args_slice_ptr: ?[*]const f64 = if (argc_per_call == 0) null else args_ptr.? + base;
             const r = if (comptime backend.isV8Backend(backend.active_backend))
-                @import("../backend/v8/c_api.zig").v8_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null)
+                backend_native.v8.v8_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null)
             else
-                @import("../backend/jsvm/c_api.zig").jsvm_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null);
+                backend_native.jsvm.jsvm_call_f64_result(frame.ctx, fn_op.val, this_op.val, args_slice_ptr, argc_per_call, dst != null);
             finishBridgeF64Result(frame, &op_exec, r.status, r.value, r.exception, call_i, out_completed, dst, out_exception) catch |err| {
                 if (out_completed) |c| c.* = call_i;
                 return err;
@@ -558,6 +854,10 @@ pub fn localCallManyF64(
         }
         if (out_completed) |c| c.* = call_count;
         return;
+    }
+
+    if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+        return qjsCallManyF64Loop(frame, &op_exec, fn_op.val, this_op.val, args_ptr, call_count, argc_per_call, out_last, out_completed, out_exception);
     }
 
     const owns_arg_handles = comptime (backend.active_backend == .escargot or backend.isHermesBackend(backend.active_backend));

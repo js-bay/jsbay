@@ -34,11 +34,6 @@ pub fn isJsvmBackend(tag: BackendType) bool {
     return tag == .jsvm;
 }
 
-/// Pointer-handle value backends that are not QuickJS (JSC, Escargot, Hermes, JSVM, V8).
-pub fn isPointerValueBackend(tag: BackendType) bool {
-    return tag == .jsc or tag == .escargot or tag == .hermes or tag == .jsvm or tag == .v8;
-}
-
 /// Whether this engine exposes the bytecode debugger hooks used by debugger.zig.
 pub fn supportsDebugger(tag: BackendType) bool {
     return isQuickJsApiBackend(tag) or tag == .escargot;
@@ -579,3 +574,33 @@ pub fn traitsFor(comptime tag: BackendType) Traits {
 }
 
 pub const active_traits: Traits = traitsFor(active_backend);
+
+pub fn takePendingJobDrainInterrupted(ctx: ActiveEngine.Context) bool {
+    if (comptime isQuickJsApiBackend(active_backend)) {
+        return ActiveEngineModule.takePendingJobDrainInterrupted(ctx);
+    }
+    return false;
+}
+
+pub fn newInterruptedError(ctx: ActiveEngine.Context) ActiveEngine.Value {
+    if (comptime isQuickJsApiBackend(active_backend)) {
+        _ = ActiveEngineModule.qjs.JS_ThrowInternalError(ctx, "interrupted");
+        return ActiveEngineModule.qjs.JS_GetException(ctx);
+    }
+    return ActiveEngine.newStringVal(ctx, "InternalError: interrupted");
+}
+
+/// Concrete backend native entry points for the ABI layer. Declarations are analyzed lazily, so only the active backend's branches reference them.
+pub const native = struct {
+    pub const escargot = @import("backend/escargot/c_api.zig");
+    pub const hermes = @import("backend/hermes/c_api.zig");
+    pub const hermes_local_ops = @import("backend/hermes/local_ops.zig");
+    pub const jsc = @import("backend/jsc.zig");
+    pub const jsc_c = @import("backend/jsc/jsc_c.zig");
+    pub const jsc_common = @import("backend/jsc/common.zig");
+    pub const jsc_object_intrinsics = @import("backend/jsc/object_intrinsics.zig");
+    pub const jsc_value = @import("backend/jsc/value.zig");
+    pub const jsc_weak = @import("backend/jsc/weak.zig");
+    pub const jsvm = @import("backend/jsvm/c_api.zig");
+    pub const v8 = @import("backend/v8/c_api.zig");
+};

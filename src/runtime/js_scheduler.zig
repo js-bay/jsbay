@@ -201,7 +201,12 @@ pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
     defer guard.end();
     if (!instance.loop.scheduler.beginBackendDrain()) return;
     defer instance.loop.scheduler.endBackendDrain();
-    if (!instance_map.isTeardownPending(instance_id)) {
+    const can_drain = instance_map.withInstanceReturn(instance_id, struct {
+        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?bool {
+            return inst.lifecycle == .live and inst.monoCtx() != null;
+        }
+    }{}) orelse false;
+    if (can_drain) {
         if (!@import("runtime_control.zig").beginExecutionBudget(instance_id)) return;
         defer @import("runtime_control.zig").endExecutionBudget(instance_id);
         ActiveEngine.processPendingJobs(ctx);
@@ -210,6 +215,10 @@ pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
 
 /// Drain microtasks for the instance.
 pub fn checkpointInstance(instance_id: i32) void {
+    const gate = @import("scheduler_gate.zig");
+    const previous = gate.preserve_interrupted_jobs;
+    gate.preserve_interrupted_jobs = true;
+    defer gate.preserve_interrupted_jobs = previous;
     const instance = instance_map.getInstance(instance_id) orelse return;
     var cpu_scope = if (instance.execution_cpu) |ledger| execution_cpu.begin(ledger) else execution_cpu.Scope{};
     defer cpu_scope.end();

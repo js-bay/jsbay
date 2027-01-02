@@ -17,6 +17,7 @@ comptime {
     _ = @import("value_scope_lifecycle_tests.zig");
     _ = @import("local_scope_tests.zig");
     _ = @import("fused_calls_tests.zig");
+    _ = @import("game_runtime_contract_tests.zig");
     _ = @import("native_cdp_lifecycle_tests.zig");
     if (build_options.inspector and build_options.inspector_transport and backend.supportsDebugger(backend.active_backend)) {
         _ = @import("step_control_tests.zig");
@@ -245,6 +246,8 @@ comptime {
     _ = @import("jsc_sentinel_tests.zig");
     _ = @import("jsc_typed_text_oom_tests.zig");
     _ = @import("jsc_copy_buffer_tests.zig");
+    _ = @import("../abi/status.zig");
+    _ = @import("abi_contract_tests.zig");
     _ = @import("c_api_utf16_tests.zig");
     _ = @import("quickjs_utf16_rope_tests.zig");
     // C copyBuffer contract: Escargot/Hermes have getArrayBufferSlice + transfer; exercise on spike too.

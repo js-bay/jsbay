@@ -1799,3 +1799,122 @@ test "c_api: with_access preserves wrong-thread status for a live handle" {
     try std.testing.expectEqual(@as(c_int, 3), probe.status);
     try std.testing.expect(!probe.called);
 }
+
+test "c_api: interior bit-flipped bytecode is rejected with invalid argument" {
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    var eng: u64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
+    defer _ = c_api.jsbay_engine_destroy(eng);
+
+    const src = "function add(a, b) { return a + b; } add(20, 22);";
+    const fname = "bitflip_c_api.js";
+    var bc = c_api.Bytes{ .data = null, .len = 0 };
+    var exc: u64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_compile_bytecode(
+        eng,
+        .{ .data = src.ptr, .len = src.len },
+        .{ .data = fname.ptr, .len = fname.len },
+        &bc,
+        &exc,
+    ));
+    defer c_api.jsbay_free_bytes(bc);
+    try std.testing.expectEqual(@as(u64, 0), exc);
+    try std.testing.expect(bc.len > 48);
+
+    const copy = try std.testing.allocator.dupe(u8, bc.data.?[0..bc.len]);
+    defer std.testing.allocator.free(copy);
+
+    for (0..@min(copy.len, 64)) |i| {
+        copy[i] ^= 0x55;
+        var out_val: u64 = 0;
+        var out_exc: u64 = 0;
+        const st = c_api.jsbay_engine_run_bytecode(eng, copy.ptr, copy.len, &out_val, &out_exc);
+        if (out_val != 0) _ = c_api.jsbay_value_release(out_val);
+        if (out_exc != 0) _ = c_api.jsbay_value_release(out_exc);
+        try std.testing.expectEqual(c_api.API_INVALID_ARGUMENT, st);
+        copy[i] ^= 0x55;
+    }
+
+    var ok_val: u64 = 0;
+    var ok_exc: u64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_run_bytecode(eng, copy.ptr, copy.len, &ok_val, &ok_exc));
+    defer _ = c_api.jsbay_value_release(ok_val);
+    try std.testing.expectEqual(@as(u64, 0), ok_exc);
+}
+
+test "c_api: infinite promise microtask flood under time limit returns error and does not hang subsequent eval" {
+    if (comptime !backend.isQuickJsApiBackend(backend.active_backend)) return error.SkipZigTest;
+    const scripts = [_][]const u8{
+        "let n = 0; function flood() { n++; Promise.resolve().then(flood); } flood();",
+        "let n = 0; function flood() { n++; Promise.resolve().then(flood); } flood(); throw new Error('script failed');",
+    };
+    for (scripts) |flood| {
+        var eng: u64 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
+        defer _ = c_api.jsbay_engine_destroy(eng);
+
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(eng, 40));
+
+        const fname = "flood.js";
+        var val: u64 = 0;
+        var exc: u64 = 0;
+        const status = c_api.jsbay_engine_evaluate(
+            eng,
+            .{ .data = flood.ptr, .len = flood.len },
+            .{ .data = fname.ptr, .len = fname.len },
+            null,
+            &val,
+            &exc,
+        );
+        if (val != 0) _ = c_api.jsbay_value_release(val);
+        if (exc != 0) _ = c_api.jsbay_value_release(exc);
+        try std.testing.expect(status != 0);
+
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(eng, 0));
+
+        const benign = "21 + 21";
+        var ok_val: u64 = 0;
+        var ok_exc: u64 = 0;
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_evaluate(
+            eng,
+            .{ .data = benign.ptr, .len = benign.len },
+            .{ .data = "benign.js".ptr, .len = 9 },
+            null,
+            &ok_val,
+            &ok_exc,
+        ));
+        defer _ = c_api.jsbay_value_release(ok_val);
+        try std.testing.expectEqual(@as(u64, 0), ok_exc);
+        var number: f64 = 0;
+        const ReadNumber = struct {
+            handle: u64,
+            out: *f64,
+            fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                var local: u64 = 0;
+                const import_status = c_api.jsbay_local_import(scope, self.handle, &local);
+                if (import_status != 0) return import_status;
+                return c_api.jsbay_local_to_number(scope, local, self.out);
+            }
+        };
+        var reader = ReadNumber{ .handle = ok_val, .out = &number };
+        try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_with_turn(eng, ReadNumber.run, &reader));
+        try std.testing.expectEqual(@as(f64, 42), number);
+    }
+}
+
+test "c_api: struct_size rejects partial-field and oversized options" {
+    var eng: u64 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_create(null, &eng));
+    defer _ = c_api.jsbay_engine_destroy(eng);
+
+    for ([_]u32{ 0, 4, 8, @sizeOf(c_api.MemoryUsageC) - 1 }) |bad_mem_size| {
+        var mem = c_api.MemoryUsageC{ .struct_size = bad_mem_size };
+        try std.testing.expectEqual(c_api.API_INVALID_ARGUMENT, c_api.jsbay_engine_get_memory_usage(eng, &mem));
+    }
+
+    var oversized = c_api.EngineOptionsC{ .struct_size = @sizeOf(c_api.EngineOptionsC) + 8 };
+    var out_eng: u64 = 0;
+    try std.testing.expectEqual(c_api.API_INVALID_ARGUMENT, c_api.jsbay_engine_create(&oversized, &out_eng));
+    try std.testing.expectEqual(@as(u64, 0), out_eng);
+}

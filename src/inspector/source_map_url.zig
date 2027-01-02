@@ -1,7 +1,6 @@
 //! Finds the sourceMappingURL comment in a script source, honoring line and block comment introducers.
 
 const std = @import("std");
-const prepare = @import("source_journal.zig").prepare;
 
 pub fn find(source: []const u8) []const u8 {
     const marker = "sourceMappingURL=";
@@ -43,15 +42,11 @@ fn sourceMapCommentKind(source: []const u8, marker_at: usize) ?SourceMapCommentK
 }
 
 test "source journal: block source-map comment does not keep the closer" {
-    const prepared = prepare("x.js", "const a = 1;\n/*# sourceMappingURL=test.map */");
-    try std.testing.expectEqualStrings("test.map", prepared.source_map_url);
+    try std.testing.expectEqualStrings("test.map", find("const a = 1;\n/*# sourceMappingURL=test.map */"));
 }
 
 test "source journal: source-map URL ignores a later string literal" {
-    const only_string = prepare("x.js", "const s = \"sourceMappingURL=evil.map\";");
-    try std.testing.expectEqualStrings("", only_string.source_map_url);
-    const comment_then_string = prepare("x.js", "//# sourceMappingURL=real.map\nconst s = \"sourceMappingURL=evil.map\";");
-    try std.testing.expectEqualStrings("real.map", comment_then_string.source_map_url);
-    const at_comment = prepare("x.js", "const a = 1;\n//@ sourceMappingURL=legacy.map");
-    try std.testing.expectEqualStrings("legacy.map", at_comment.source_map_url);
+    try std.testing.expectEqualStrings("", find("const s = \"sourceMappingURL=evil.map\";"));
+    try std.testing.expectEqualStrings("real.map", find("//# sourceMappingURL=real.map\nconst s = \"sourceMappingURL=evil.map\";"));
+    try std.testing.expectEqualStrings("legacy.map", find("const a = 1;\n//@ sourceMappingURL=legacy.map"));
 }

@@ -1,5 +1,6 @@
 //! LocalFrame lifecycle, chunked slot storage, and active scope lookup.
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const builtin = @import("builtin");
 const ls = @import("local_scope.zig");
 const backend = ls.backend;
@@ -19,6 +20,7 @@ const allocLocalToken = ls.allocLocalToken;
 const packLocalSlot = ls.packLocalSlot;
 const DecodedLocal = ls.DecodedLocal;
 const FLAG_OWNED = ls.FLAG_OWNED;
+const FLAG_IS_STR = ls.FLAG_IS_STR;
 const FLAG_JSC_STRING_REF = ls.FLAG_JSC_STRING_REF;
 const TurnState = ls.TurnState;
 
@@ -57,9 +59,12 @@ pub const LocalFrame = struct {
     current_gen: LocalToken = 0,
     jsc_call_fn_ptr: if (backend.active_traits.uses_jsc_c_api) ?*anyopaque else void = if (backend.active_traits.uses_jsc_c_api) null else {},
     jsc_set_strict_ptr: if (backend.active_traits.uses_jsc_c_api) ?*anyopaque else void = if (backend.active_traits.uses_jsc_c_api) null else {},
+    mutation_epoch: u64 = 0,
     pending_json_local: u64 = 0,
+    pending_json_epoch: u64 = 0,
     pending_json_bytes: ?[]u8 = null,
     pending_utf8_local: u64 = 0,
+    pending_utf8_epoch: u64 = 0,
     pending_utf8_bytes: ?[]u8 = null,
     inline_vals: [INLINE_SLOTS_CAP]ActiveEngine.Value = undefined,
     inline_tokens: [INLINE_SLOTS_CAP]LocalToken = undefined,
@@ -112,8 +117,47 @@ pub const LocalFrame = struct {
             return;
         }
         const ctx = self.ctx;
-        self.clearPendingJson();
-        self.clearPendingUtf8();
+        if (self.pending_json_bytes != null) self.clearPendingJson();
+        if (self.pending_utf8_bytes != null) self.clearPendingUtf8();
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
+            if (self.cursor <= INLINE_SLOTS_CAP) {
+                const end = self.cursor;
+                var needs_reclaim = false;
+                for (self.inline_flags[start..end]) |f| {
+                    if ((f & FLAG_OWNED) != 0 and (f & FLAG_IS_STR) == 0) {
+                        needs_reclaim = true;
+                        break;
+                    }
+                }
+                self.cursor = start;
+                @memset(self.inline_tokens[start..end], 0);
+                if (!needs_reclaim) {
+                    backend.ActiveEngineModule.c_api.jsbay_qjs_free_inline_slots(
+                        ctx,
+                        &self.inline_vals,
+                        &self.inline_flags,
+                        start,
+                        end,
+                    );
+                    return;
+                }
+                const tl_ptr = &tl;
+                self.reclaiming = true;
+                tl_ptr.reclaiming_depth += 1;
+                defer {
+                    tl_ptr.reclaiming_depth -= 1;
+                    self.reclaiming = false;
+                }
+                backend.ActiveEngineModule.c_api.jsbay_qjs_free_inline_slots(
+                    ctx,
+                    &self.inline_vals,
+                    &self.inline_flags,
+                    start,
+                    end,
+                );
+                return;
+            }
+        }
         const tl_ptr = &tl;
         self.reclaiming = true;
         tl_ptr.reclaiming_depth += 1;
@@ -134,7 +178,7 @@ pub const LocalFrame = struct {
                 chunk.flags[off] = 0;
                 if (comptime backend.active_traits.uses_jsc_c_api) {
                     if ((flags & FLAG_JSC_STRING_REF) != 0) {
-                        @import("../backend/jsc.zig").jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
+                        backend_native.jsc.jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
                     } else if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
                 } else {
                     if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
@@ -146,10 +190,19 @@ pub const LocalFrame = struct {
                 self.inline_flags[idx] = 0;
                 if (comptime backend.active_traits.uses_jsc_c_api) {
                     if ((flags & FLAG_JSC_STRING_REF) != 0) {
-                        @import("../backend/jsc.zig").jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
+                        backend_native.jsc.jsc.JSStringRelease(@ptrFromInt(@intFromPtr(v)));
                     } else if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
                     const slot_ptr: *volatile ActiveEngine.Value = &self.inline_vals[idx];
                     slot_ptr.* = null;
+                } else if (comptime backend.active_traits.uses_quickjs_c_api) {
+                    if ((flags & FLAG_OWNED) != 0) {
+                        const m = backend.ActiveEngineModule;
+                        if (comptime @hasField(m.qjs.JSValue, "tag")) {
+                            if (v.tag < 0) ActiveEngine.freeValue(ctx, v);
+                        } else {
+                            ActiveEngine.freeValue(ctx, v);
+                        }
+                    }
                 } else {
                     if ((flags & FLAG_OWNED) != 0) ActiveEngine.freeValue(ctx, v);
                 }
@@ -170,14 +223,24 @@ pub const LocalFrame = struct {
             self.allocator.free(buf);
             self.pending_json_bytes = null;
             self.pending_json_local = 0;
+            self.pending_json_epoch = 0;
         }
         if (self.pending_utf8_bytes) |buf| {
             self.allocator.free(buf);
             self.pending_utf8_bytes = null;
             self.pending_utf8_local = 0;
+            self.pending_utf8_epoch = 0;
         }
         if (self.cursor != 0) self.deinitSlotsFrom(0);
         if (self.chunks.items.len != 0) self.deinitChunksSlow();
+    }
+
+    pub inline fn bumpMutationEpoch(self: *LocalFrame) void {
+        self.mutation_epoch +%= 1;
+        var cur = self.prev;
+        while (cur) |f| : (cur = f.prev) {
+            if (f.instance_id == self.instance_id) f.mutation_epoch +%= 1;
+        }
     }
 
     pub fn clearPendingJson(self: *LocalFrame) void {
@@ -185,6 +248,7 @@ pub const LocalFrame = struct {
             self.allocator.free(buf);
             self.pending_json_bytes = null;
             self.pending_json_local = 0;
+            self.pending_json_epoch = 0;
         }
     }
 
@@ -193,21 +257,22 @@ pub const LocalFrame = struct {
             self.allocator.free(buf);
             self.pending_utf8_bytes = null;
             self.pending_utf8_local = 0;
+            self.pending_utf8_epoch = 0;
         }
     }
 
-    pub inline fn getJscCallFn(self: *LocalFrame) ?@import("../backend/jsc.zig").jsc.JSObjectRef {
+    pub inline fn getJscCallFn(self: *LocalFrame) ?backend_native.jsc.jsc.JSObjectRef {
         if (comptime !backend.active_traits.uses_jsc_c_api) return null;
-        if (self.jsc_call_fn_ptr) |p| return @as(@import("../backend/jsc.zig").jsc.JSObjectRef, @ptrCast(p));
-        const call_fn = @import("../backend/jsc/value.zig").functionCall(self.ctx) orelse return null;
+        if (self.jsc_call_fn_ptr) |p| return @as(backend_native.jsc.jsc.JSObjectRef, @ptrCast(p));
+        const call_fn = backend_native.jsc_value.functionCall(self.ctx) orelse return null;
         self.jsc_call_fn_ptr = @ptrCast(@constCast(call_fn));
         return call_fn;
     }
 
-    pub inline fn getJscSetStrict(self: *LocalFrame) ?@import("../backend/jsc.zig").jsc.JSObjectRef {
+    pub inline fn getJscSetStrict(self: *LocalFrame) ?backend_native.jsc.jsc.JSObjectRef {
         if (comptime !backend.active_traits.uses_jsc_c_api) return null;
-        if (self.jsc_set_strict_ptr) |p| return @as(@import("../backend/jsc.zig").jsc.JSObjectRef, @ptrCast(p));
-        const intrinsics = @import("../backend/jsc/object_intrinsics.zig").get(@ptrCast(self.ctx)) orelse return null;
+        if (self.jsc_set_strict_ptr) |p| return @as(backend_native.jsc.jsc.JSObjectRef, @ptrCast(p));
+        const intrinsics = backend_native.jsc_object_intrinsics.get(@ptrCast(self.ctx)) orelse return null;
         self.jsc_set_strict_ptr = @ptrCast(@constCast(intrinsics.set_strict));
         return intrinsics.set_strict;
     }
@@ -430,8 +495,15 @@ noinline fn hasReclaimingFrameForInstance(instance_id: i32) bool {
 pub inline fn checkScopeOperationalWithFlags(frame: *LocalFrame) ScopeError!u32 {
     if (host_wake.isNotifying() or frame.reclaiming or (tl.reclaiming_depth != 0 and hasReclaimingFrameForInstance(frame.instance_id)) or engine_thread.isBufferBorrowActive(frame.instance_id)) return error.InvalidArgument;
     const flags = frame.inst.op_flags.load(.acquire);
-    if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0 or frame.inst.generation != frame.engine_generation) return error.InstanceNotFound;
-    if (frame.inst.loop.hasFailedFast()) return error.LoopFailed;
+    if ((flags & (instance_map.EngineInstance.OP_FLAG_TEARDOWN | instance_map.EngineInstance.OP_FLAG_LOOP_FAILED)) != 0) {
+        @branchHint(.cold);
+        if ((flags & instance_map.EngineInstance.OP_FLAG_TEARDOWN) != 0) return error.InstanceNotFound;
+        return error.LoopFailed;
+    }
+    if (frame.inst.generation != frame.engine_generation) {
+        @branchHint(.cold);
+        return error.InstanceNotFound;
+    }
     if (!frame.in_turn and !engine_thread.canUseFastFrame(frame.thread_state)) return error.InstanceNotFound;
     return flags;
 }

@@ -95,6 +95,7 @@ pub const JS_ToBigUint64 = c_api.JS_ToBigUint64;
 pub const JS_IsInstanceOf = c_api.JS_IsInstanceOf;
 // from quickjs/lifecycle.zig
 pub const processPendingJobsImpl = lifecycle.processPendingJobsImpl;
+pub const takePendingJobDrainInterrupted = lifecycle.takePendingJobDrainInterrupted;
 pub const debugStackAnchorThread = lifecycle.debugStackAnchorThread;
 pub const debugStackAnchorSp = lifecycle.debugStackAnchorSp;
 pub const QuickJsBackend = lifecycle.QuickJsBackend;
@@ -137,6 +138,7 @@ pub const qjsNewDataView = dataview.qjsNewDataView;
 pub const QjsExternalFinalizer = external.QjsExternalFinalizer;
 pub const qjsNewExternal = external.qjsNewExternal;
 pub const qjsGetExternal = external.qjsGetExternal;
+pub const qjsGetExternalForCtx = external.qjsGetExternalForCtx;
 pub const qjsIsExternal = external.qjsIsExternal;
 // from quickjs/module.zig
 pub const QJS_EVAL_TYPE_MODULE = module.QJS_EVAL_TYPE_MODULE;

@@ -569,3 +569,107 @@ test "paged_slab: encodeWords and decodeWords handle under-aligned extern struct
     try std.testing.expectEqual(input.tag, decoded.tag);
     try std.testing.expectEqual(input.value, decoded.value);
 }
+
+test "paged_slab: resetInPlace is allocation-free, invalidates old handles, and prevents generation wraparound" {
+    const ToggleAllocator = struct {
+        backing: std.mem.Allocator,
+        fail: bool = false,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return null;
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail and new_len > memory.len) return false;
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail and new_len > memory.len) return null;
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    TestDir.init(std.testing.allocator);
+    defer TestDir.deinit();
+
+    var toggle = ToggleAllocator{ .backing = std.testing.allocator };
+    const shard = TestDir.createShard(toggle.allocator(), 7, .{ .gen = 1, .tid = 1 }).?;
+    defer {
+        toggle.fail = false;
+        const detached = TestDir.detachShard(7, shard);
+        var cleanup_dc = DestroyCounter{};
+        TestDir.retireDetachedShard(detached, null, &cleanup_dc, DestroyCounter.destroy);
+    }
+
+    var dc = DestroyCounter{};
+    const first_ref = try shard.allocLive(111, false);
+    const second_ref = try shard.allocLive(222, false);
+    try std.testing.expect(TestDir.resolveMetadata(first_ref) != null);
+
+    // Block all allocations: resetInPlace must succeed without allocating and keep the shard open.
+    toggle.fail = true;
+    shard.resetInPlace(&dc, DestroyCounter.destroy);
+    try std.testing.expectEqual(@as(usize, 2), dc.count);
+    try std.testing.expect(shard.pages_head == null);
+    try std.testing.expectEqual(@as(usize, 0), shard.live_count);
+    try std.testing.expectEqual(shard, TestDir.shardForKey(7).?);
+    try std.testing.expect(TestDir.resolveMetadata(first_ref) == null);
+    try std.testing.expect(TestDir.resolveMetadata(second_ref) == null);
+    try std.testing.expect(shard.lookupLive(first_ref) == null);
+    // Resetting an already-empty shard is an allocation-free no-op.
+    shard.resetInPlace(&dc, DestroyCounter.destroy);
+    try std.testing.expectEqual(@as(usize, 2), dc.count);
+
+    // Re-enable allocation and exhaust slot 0's 4-bit generation (MAX_GEN = 15) across repeated resets.
+    //
+    // Every historical handle must stay invalid and slot 0 must retire instead of wrapping around.
+    toggle.fail = false;
+    var seen_refs: [16]TestDir.SlotRef = undefined;
+    var seen_count: usize = 0;
+    seen_refs[seen_count] = first_ref;
+    seen_count += 1;
+
+    var cycle: usize = 0;
+    while (cycle < 15) : (cycle += 1) {
+        const ref = try shard.allocLive(1000 + cycle, false);
+        if (cycle < 14) {
+            try std.testing.expectEqual(first_ref.page_id, ref.page_id);
+            try std.testing.expectEqual(first_ref.offset, ref.offset);
+            try std.testing.expect(ref.generation > seen_refs[seen_count - 1].generation);
+            seen_refs[seen_count] = ref;
+            seen_count += 1;
+        } else {
+            // Slot 0 reached MAX_GEN and retired; allocation must move on without wrapping generation.
+            try std.testing.expect(ref.page_id != first_ref.page_id or ref.offset != first_ref.offset);
+        }
+        for (seen_refs[0 .. seen_count - 1]) |old_ref| {
+            try std.testing.expect(TestDir.resolveMetadata(old_ref) == null);
+            try std.testing.expect(shard.lookupLive(old_ref) == null);
+        }
+        toggle.fail = true;
+        shard.resetInPlace(&dc, DestroyCounter.destroy);
+        toggle.fail = false;
+    }
+}

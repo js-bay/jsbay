@@ -279,13 +279,37 @@ test "debugger: script info clone releases every partial allocation on OOM" {
 fn scriptEnd(source: []const u8) struct { line: i32, column: i32 } {
     var line: i32 = 0;
     var column: i32 = 0;
-    for (source) |byte| {
+    var i: usize = 0;
+    while (i < source.len) {
+        const byte = source[i];
         if (byte == '\n') {
             line += 1;
             column = 0;
-        } else {
-            column += 1;
+            i += 1;
+            continue;
         }
+        if (byte < 0x80) {
+            column += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(byte) catch {
+            column += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > source.len) {
+            column += 1;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(source[i .. i + seq_len]) catch {
+            column += 1;
+            i += 1;
+            continue;
+        };
+        column += if (cp > 0xFFFF) 2 else 1;
+        i += seq_len;
     }
     return .{ .line = line, .column = column };
 }

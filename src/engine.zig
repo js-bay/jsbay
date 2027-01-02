@@ -109,9 +109,8 @@ pub fn createWithError(instance_id: i32, config: types.EngineConfig) CreateError
 }
 
 pub fn createWithInitialization(instance_id: i32, config: types.EngineConfig, comptime initializer: ?type) CreateError!u64 {
-    try dispatch.ensureTeardownWorkerStarted();
     @import("runtime/scheduler_gate.zig").set(.{ .enter = @import("runtime/js_scheduler.zig").backendDrainAllowed, .leave = @import("runtime/js_scheduler.zig").backendDrainFinished });
-    if (instance_map.getPtrs(instance_id) != null) return error.InstanceAlreadyExists;
+    if (instance_map.getInstance(instance_id) != null) return error.InstanceAlreadyExists;
 
     const alloc = config.allocator orelse std.heap.c_allocator;
     const loop = event_loop.Driver.create(alloc) catch return error.OutOfMemory;
@@ -222,6 +221,22 @@ pub fn createWithInitialization(instance_id: i32, config: types.EngineConfig, co
             .log_user_data = config.log_user_data,
         };
         errdefer instance.deinitSynchronization();
+        if (comptime backend.active_traits.uses_quickjs_c_api) {
+            instance.has_weakref_intrinsics = backend.ActiveEngineModule.weak.captureWeakRefIntrinsics(
+                ctx,
+                &instance.weakref_ctor,
+                &instance.weakref_deref,
+            );
+        }
+        errdefer if (comptime backend.active_traits.uses_quickjs_c_api) {
+            backend.ActiveEngineModule.weak.releaseWeakRefIntrinsics(
+                ctx,
+                &instance.weakref_ctor,
+                &instance.weakref_deref,
+                &instance.has_weakref_intrinsics,
+            );
+        };
+        loop.setFailFlag(&instance.op_flags, instance_map.EngineInstance.OP_FLAG_LOOP_FAILED);
 
         if (!@import("builtin").is_test) instance.timers.clock_now = loop.now();
 
@@ -284,20 +299,17 @@ pub fn evalScriptWithOptions(instance_id: i32, script: []const u8, filename: []c
             .err_is_heap = false,
         };
     }
-    const ptrs = instance_map.getPtrs(instance_id) orelse
-        return missingInstanceResult();
-    const inst = instance_map.getInstance(instance_id) orelse return missingInstanceResult();
+    const ctx = instance_map.snapshotContext(instance_id) orelse return missingInstanceResult();
     var execution = @import("runtime/js_scheduler.zig").beginExecution(instance_id) orelse return missingInstanceResult();
     @import("inspector/root.zig").drainRetired(instance_id);
     reconcileInspectorBeforeEvaluation(instance_id);
     debugger_mod.noteScript(instance_id, filename, script);
     debugger_mod.clearExceptionHold(instance_id);
     const result = if (options.stringify_result)
-        ActiveEngine.eval(inst.engine_handles.ctx, script, filename)
+        ActiveEngine.eval(ctx, script, filename)
     else
-        ActiveEngine.evalDiscardingResult(inst.engine_handles.ctx, script, filename);
+        ActiveEngine.evalDiscardingResult(ctx, script, filename);
     @import("runtime/js_scheduler.zig").checkpointInstanceAfterExecution(&execution);
-    _ = ptrs;
     if (options.report_uncaught) {
         if (result.err) |message| @import("inspector/root.zig").exceptions.reportUncaught(instance_id, message, filename);
     }
@@ -605,10 +617,6 @@ pub fn runEventLoopCheckedForGeneration(instance_id: i32, generation: u64) event
     settleAfterLoopForGeneration(instance_id, generation);
 }
 
-pub fn blockOnLoop(instance_id: i32) void {
-    blockOnLoopChecked(instance_id) catch {};
-}
-
 pub fn blockOnLoopFor(instance_id: i32, timeout_ms: u64) void {
     runBlockingLoop(instance_id, timeout_ms) catch {};
 }
@@ -716,11 +724,6 @@ pub fn isEventLoopSuspended(instance_id: i32) bool {
     return lease.ptrs.loop.isSuspended();
 }
 
-/// The owned wait primitive remains alive for the lifetime of the instance.
-pub fn loopAlive(instance_id: i32) bool {
-    return instance_map.getPtrs(instance_id) != null;
-}
-
 /// Wake a thread blocked in this instance's event loop. Safe from any thread.
 pub fn wakeAsync(instance_id: i32) void {
     dispatch.wakeInstance(instance_id);
@@ -752,7 +755,7 @@ pub fn dispatchTask(instance_id: i32, script: [*:0]const u8) bool {
     const dispatched = instance_map.withInstanceReturn(instance_id, struct {
         script: []const u8,
         pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            if (inst.task_admission_closed or inst.teardown_pending) return false;
+            if (inst.task_admission_closed or inst.teardown_pending or inst.isResetInProgressAtomic() or inst.monoCtx() == null) return false;
             inst.task_mutex.lock();
             defer inst.task_mutex.unlock();
             if (!inst.resources.reserve(.script_task, self.script.len)) return false;
@@ -842,10 +845,6 @@ pub fn tryDestroyRuntimeForGeneration(instance_id: i32, generation: u64) bool {
     return finishClaimedRuntimeTeardown(instance_id, claimed_instance);
 }
 
-pub fn destroyRuntimeGeneration(instance_id: i32, generation: u64) void {
-    destroyRuntimeForGeneration(instance_id, generation);
-}
-
 fn finishClaimedRuntimeTeardown(instance_id: i32, claimed_instance: *instance_map.EngineInstance) bool {
     const inspector_state = @import("inspector/root.zig").state;
     var inspector_destroy_lease: inspector_state.EngineDestroyLease = .{};
@@ -872,7 +871,10 @@ fn beginRuntimeTeardown(instance_id: i32, expected_instance: *instance_map.Engin
     return instance;
 }
 
-fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInstance) void {
+/// Release all context-bound per-instance resources while the backend context is still valid.
+///
+/// Shared by full engine teardown (reset_shard = false) and warm context reset (reset_shard = true) so new per-instance resources cannot drift between the two lifecycle paths.
+pub fn cancelQueuedSubmissions(instance_id: i32, instance: *instance_map.EngineInstance) void {
     instance.task_mutex.lock();
     for (instance.task_queue.pendingSlice()) |task| {
         instance.allocator.free(task);
@@ -880,28 +882,84 @@ fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInsta
     }
     instance.task_queue.clear(instance.allocator);
     instance.task_mutex.unlock();
+    dispatch.releaseAllTasksForInstance(instance_id);
+}
+
+pub fn releaseContextBoundResources(
+    instance_id: i32,
+    instance: *instance_map.EngineInstance,
+    comptime reset_shard: bool,
+) void {
+    cancelQueuedSubmissions(instance_id, instance);
     @import("inspector/root.zig").dropInstance(instance_id);
-    timers.cancelAll(instance);
+    debugger_mod.detach(instance_id);
     @import("abi/api_bind.zig").dropInstance(instance_id);
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (instance.engine_handles.runtime) |rt| {
+            backend.ActiveEngineModule.c_api.jsbay_qjs_clear_pending_jobs(rt);
+        }
+    }
+    @import("abi/api_async.zig").cancelForInstance(types.InstanceId.fromInt(instance_id));
+    timers.cancelAll(instance);
     @import("abi/property_keys.zig").dropInstance(instance_id);
-    @import("abi/api_value.zig").dropInstance(instance_id);
+    if (reset_shard) {
+        @import("abi/api_value.zig").resetShardForInstance(instance);
+    } else {
+        @import("abi/api_value.zig").dropInstance(instance_id);
+    }
     @import("value/buffers.zig").dropInstance(instance_id);
     @import("runtime/tsfn.zig").releaseAllForInstance(instance_id);
     @import("script/cjs.zig").uninstall(instance_id);
+    @import("runtime/ref_admission.zig").forceResetBookkeeping(&instance.ref_bookkeeping);
+    @import("backend/console_timers.zig").deinitInstance(instance_id);
+    @import("inspector/async_stack.zig").deinitInstance(instance_id);
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (instance.engine_handles.ctx != null) {
+            backend.ActiveEngineModule.weak.releaseWeakRefIntrinsics(
+                instance.engine_handles.ctx,
+                &instance.weakref_ctor,
+                &instance.weakref_deref,
+                &instance.has_weakref_intrinsics,
+            );
+        }
+        if (instance.global_snapshot_atoms) |atoms| {
+            if (instance.engine_handles.ctx != null) {
+                backend.ActiveEngineModule.c_api.jsbay_qjs_free_global_snapshot(instance.engine_handles.ctx, atoms, instance.global_snapshot_len);
+            }
+            instance.global_snapshot_atoms = null;
+            instance.global_snapshot_len = 0;
+        }
+    }
+}
+
+fn releaseRuntimeResources(instance_id: i32, instance: *instance_map.EngineInstance) void {
+    releaseContextBoundResources(instance_id, instance, false);
     @import("runtime/promise.zig").dropHermesErrorObserver(instance_id);
     @import("runtime/promise.zig").dropEscargotErrorObserver(instance_id);
     _ = @import("runtime/runtime_control.zig").deinitForInstance(instance_id, instance);
-    @import("runtime/ref_admission.zig").forceResetBookkeeping(&instance.ref_bookkeeping);
-    @import("backend/console_timers.zig").deinitInstance(instance_id);
+    @import("runtime/engine_events.zig").clear(instance_id);
 }
 
 fn freeInstanceRuntime(instance_id: i32, instance: *instance_map.EngineInstance) void {
     debugger_mod.detach(instance_id);
     const handles = instance.engine_handles;
-    if (handles.ctx != null and handles.runtime != null) {
-        ActiveEngine.runGc(handles.runtime);
-        ActiveEngine.freeContext(handles.ctx);
-        ActiveEngine.runGc(handles.runtime);
+    if (comptime backend.active_traits.uses_quickjs_c_api) {
+        if (instance.global_snapshot_atoms) |atoms| {
+            if (handles.ctx != null) backend.ActiveEngineModule.c_api.jsbay_qjs_free_global_snapshot(handles.ctx, atoms, instance.global_snapshot_len);
+            instance.global_snapshot_atoms = null;
+            instance.global_snapshot_len = 0;
+        }
+    }
+    if (handles.runtime != null) {
+        if (handles.ctx != null) {
+            if (comptime !backend.active_traits.uses_quickjs_c_api) {
+                ActiveEngine.runGc(handles.runtime);
+                ActiveEngine.freeContext(handles.ctx);
+                ActiveEngine.runGc(handles.runtime);
+            } else {
+                ActiveEngine.freeContext(handles.ctx);
+            }
+        }
         ActiveEngine.freeRuntime(handles.runtime);
     }
     @import("inspector/async_stack.zig").deinitInstance(instance_id);
@@ -921,8 +979,7 @@ fn finishInstanceTeardown(instance_id: i32, instance: *instance_map.EngineInstan
 
 /// Get the JS context for an instance. Used by consumers to register custom APIs.
 pub fn getContext(instance_id: i32) ?ActiveEngine.Context {
-    const instance = instance_map.getInstance(instance_id) orelse return null;
-    return instance.monoCtx();
+    return instance_map.snapshotContext(instance_id);
 }
 
 /// Get the JS runtime for an instance. Inspector startup uses this to create a short-lived clean realm in the same runtime before retaining reflection intrinsics for its own lifetime.
@@ -934,7 +991,7 @@ pub fn getRuntime(instance_id: i32) ?ActiveEngine.Runtime {
 // ---- Event-loop work ----
 
 fn runOneAsync(instance_id: i32) bool {
-    const ptrs = instance_map.getPtrs(instance_id) orelse return false;
+    if (instance_map.getPtrs(instance_id) == null) return false;
     var queued = @import("runtime/js_scheduler.zig").beginQueuedTask(instance_id) orelse return false;
     const PendingScript = struct { script: [:0]const u8, resources: *@import("runtime/resource_limits.zig").Budget, allocator: std.mem.Allocator };
     const task = instance_map.withInstanceReturn(instance_id, struct {
@@ -953,7 +1010,11 @@ fn runOneAsync(instance_id: i32) bool {
         task.allocator.free(script);
         task.resources.release(.script_task, script.len);
     }
-    const result = ActiveEngine.eval(ptrs.ctx, script, "<dispatch>");
+    const ctx = instance_map.snapshotContext(instance_id) orelse {
+        _ = queued.end();
+        return false;
+    };
+    const result = ActiveEngine.eval(ctx, script, "<dispatch>");
     if (result.result) |value| std.heap.c_allocator.free(@constCast(value));
     if (result.err_is_heap) if (result.err) |value| std.heap.c_allocator.free(@constCast(value));
     _ = queued.end();

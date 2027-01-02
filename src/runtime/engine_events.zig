@@ -1,36 +1,63 @@
 //! Best-effort engine telemetry events for host reporting.
 //!
-//! Handlers are snapshotted under the instance-map lock and invoked outside it so a
-//! re-entrant host callback cannot deadlock. Handlers must not call engine/Value APIs.
+//! Each engine instance owns its telemetry slot inside `EngineInstance`, so no process-global map or allocator is needed and teardown clears the slot before the instance is destroyed. Handlers run outside all locks; replacing or removing a handler waits for admitted callbacks to finish. Handlers must not call engine/Value APIs.
 
+const std = @import("std");
+const sync = @import("wake_loop");
 const types = @import("../types.zig");
 const instance_map = @import("instance_map.zig");
 
-const Snapshot = struct {
+const AdmittedEvent = struct {
+    slot: *instance_map.EventSlot,
     engine: u64,
     handler: types.EngineEventHandler,
     user_data: ?*anyopaque,
 };
 
-fn snapshot(instance_id: i32) ?Snapshot {
-    return instance_map.withInstanceReturn(instance_id, struct {
-        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?Snapshot {
-            const handler = inst.event_handler orelse return null;
-            return .{ .engine = inst.handle(), .handler = handler, .user_data = inst.event_user_data };
-        }
-    }{});
+var events_mutex: sync.Mutex = .{};
+var events_changed: sync.Condition = .init;
+threadlocal var firing_depth: usize = 0;
+
+pub inline fn isFiring() bool {
+    return firing_depth != 0;
 }
 
 pub fn setHandler(instance_id: i32, handler: ?types.EngineEventHandler, user_data: ?*anyopaque) bool {
-    return instance_map.withInstanceReturn(instance_id, struct {
-        handler: ?types.EngineEventHandler,
-        user_data: ?*anyopaque,
-        pub fn call(self: @This(), inst: *instance_map.EngineInstance) ?bool {
-            inst.event_handler = self.handler;
-            inst.event_user_data = if (self.handler != null) self.user_data else null;
-            return true;
+    if (isFiring()) return false;
+    const lease = instance_map.beginControlPlane(instance_id) orelse return false;
+    defer instance_map.endControlPlane(lease.inst);
+
+    const slot = &lease.inst.event_slot;
+    events_mutex.lock();
+    defer events_mutex.unlock();
+    while (true) {
+        slot.handler = null;
+        if (slot.active != 0) {
+            events_changed.wait(&events_mutex);
+            continue;
         }
-    }{ .handler = handler, .user_data = user_data }) orelse false;
+        slot.handler = handler;
+        slot.user_data = if (handler != null) user_data else null;
+        break;
+    }
+    return true;
+}
+
+pub fn clear(instance_id: i32) void {
+    if (isFiring()) return;
+    const inst = instance_map.getInstance(instance_id) orelse return;
+    const slot = &inst.event_slot;
+    events_mutex.lock();
+    defer events_mutex.unlock();
+    while (true) {
+        slot.handler = null;
+        if (slot.active != 0) {
+            events_changed.wait(&events_mutex);
+            continue;
+        }
+        slot.user_data = null;
+        break;
+    }
 }
 
 pub fn fire(
@@ -40,16 +67,39 @@ pub fn fire(
     detail: u64,
     message: ?[*:0]const u8,
 ) void {
-    const target = snapshot(instance_id) orelse return;
+    const admitted = instance_map.withInstanceReturn(instance_id, struct {
+        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?AdmittedEvent {
+            events_mutex.lock();
+            defer events_mutex.unlock();
+            const handler = inst.event_slot.handler orelse return null;
+            inst.event_slot.active += 1;
+            return .{
+                .slot = &inst.event_slot,
+                .engine = inst.handle(),
+                .handler = handler,
+                .user_data = inst.event_slot.user_data,
+            };
+        }
+    }{}) orelse return;
+
+    firing_depth += 1;
+    defer {
+        firing_depth -= 1;
+        events_mutex.lock();
+        admitted.slot.active -= 1;
+        if (admitted.slot.active == 0) events_changed.broadcast();
+        events_mutex.unlock();
+    }
+
     var event = types.EngineEvent{
         .struct_size = @sizeOf(types.EngineEvent),
         .kind = kind,
-        .engine = target.engine,
+        .engine = admitted.engine,
         .status = status,
         .detail = detail,
         .message = message,
     };
-    target.handler(&event, target.user_data);
+    admitted.handler(&event, admitted.user_data);
 }
 
 pub fn fireLog(instance_id: i32, message: ?[*:0]const u8) void {

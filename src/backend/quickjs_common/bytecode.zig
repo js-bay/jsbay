@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const types_mod = @import("../../types.zig");
+const bytecode_envelope = @import("../../script/bytecode_envelope.zig");
 
 /// Each native API namespace gets its own types, callbacks, and mutable storage. Engine-bound collaborators remain explicit arguments.
 pub fn create(comptime c: type, comptime exception: type, comptime lifecycle: type, comptime module_mod: type) type {
@@ -78,15 +79,12 @@ pub fn create(comptime c: type, comptime exception: type, comptime lifecycle: ty
                 return .{ .err = msg };
             }
 
-            // Copy into c_allocator memory so the API boundary doesn't leak the js_free ownership requirement.
-            const owned = std.heap.c_allocator.alloc(u8, out_size) catch {
+            // Wrap in an integrity envelope in c_allocator memory so the API boundary doesn't leak js_free and corrupted bytes are rejected before JS_ReadObject.
+            const owned = bytecode_envelope.wrap(std.heap.c_allocator, raw_ptr[0..out_size]) catch {
                 qjs.js_free(ctx, raw_ptr);
                 c.jsbay_qjs_JS_FreeValue(ctx, compiled);
                 return .{ .err = null };
             };
-            if (out_size > 0) {
-                @memcpy(owned, raw_ptr[0..out_size]);
-            }
             qjs.js_free(ctx, raw_ptr);
             c.jsbay_qjs_JS_FreeValue(ctx, compiled);
             return .{ .bytes = owned };
@@ -107,8 +105,11 @@ pub fn create(comptime c: type, comptime exception: type, comptime lifecycle: ty
                 // An empty buffer is undecodable, not a script that threw: flag decode_failed so a cache consumer deletes the empty artifact and rebuilds instead of failing on every subsequent replay.
                 return .{ .result = null, .err = "bytecode buffer is empty", .err_is_heap = false, .decode_failed = true };
             }
+            const payload = bytecode_envelope.unwrap(bytes) orelse {
+                return .{ .result = null, .err = "bytecode integrity check failed", .err_is_heap = false, .decode_failed = true };
+            };
             // JS_ReadObject is safe to call with a non-NUL-terminated buffer (unlike JS_Eval); no copy required.
-            const fn_obj = qjs.JS_ReadObject(ctx, bytes.ptr, bytes.len, QJS_READ_OBJ_BYTECODE);
+            const fn_obj = qjs.JS_ReadObject(ctx, payload.ptr, payload.len, QJS_READ_OBJ_BYTECODE);
             if (c.jsIsException(fn_obj)) {
                 const msg = exception.getAndFormatException(ctx);
                 c.jsbay_qjs_JS_FreeValue(ctx, fn_obj);
@@ -127,6 +128,10 @@ pub fn create(comptime c: type, comptime exception: type, comptime lifecycle: ty
 
             // Drain microtasks queued by the executed bytecode.
             lifecycle.processPendingJobsImpl(ctx);
+            if (lifecycle.takePendingJobDrainInterrupted(ctx)) {
+                c.jsbay_qjs_JS_FreeValue(ctx, result);
+                return .{ .result = null, .err = "InternalError: interrupted", .err_is_heap = false };
+            }
 
             const ret: ?[]const u8 = if (c.jsIsUndefined(result) or c.jsIsNull(result))
                 null
@@ -158,8 +163,13 @@ pub fn create(comptime c: type, comptime exception: type, comptime lifecycle: ty
             if (bytes.len == 0) {
                 return .{ .err = null, .decode_failed = true };
             }
+            const payload = bytecode_envelope.unwrap(bytes) orelse {
+                _ = qjs.JS_ThrowInternalError(ctx, "bytecode integrity check failed");
+                const msg = exception.getAndFormatException(ctx);
+                return .{ .err = msg orelse "bytecode integrity check failed", .err_is_heap = msg != null, .decode_failed = true };
+            };
 
-            const fn_obj = qjs.JS_ReadObject(ctx, bytes.ptr, bytes.len, QJS_READ_OBJ_BYTECODE);
+            const fn_obj = qjs.JS_ReadObject(ctx, payload.ptr, payload.len, QJS_READ_OBJ_BYTECODE);
             if (c.jsIsException(fn_obj)) {
                 const msg = exception.getAndFormatException(ctx);
                 c.jsbay_qjs_JS_FreeValue(ctx, fn_obj);

@@ -25,7 +25,7 @@ pub extern "c" fn JSSynchronousGarbageCollectForDebugging(ctx: jsc.JSContextRef)
 pub extern "c" fn JSSynchronousEdenCollectForDebugging(ctx: jsc.JSContextRef) void;
 
 pub fn jsbay_qjsWeakAttach(ctx: jsc.JSGlobalContextRef, cell: *reference_mod.WeakCell, target: jsc.JSValueRef) bool {
-    if (target == null) return false;
+    if (target == null or common.isSentinel(target)) return false;
     const ctx_ref: jsc.JSContextRef = @ptrCast(ctx);
     if (!jsc.JSValueIsObject(ctx_ref, target)) return false;
 
@@ -54,7 +54,7 @@ pub fn jsbay_qjsWeakGetLive(ctx: jsc.JSGlobalContextRef, cell: *reference_mod.We
     const obj = JSWeakGetObject(weak);
     if (obj == null) {
         // Target has been collected. Flip the flag for parity with QJS.
-        wd.target_collected = true;
+        wd.markCollected();
         return null;
     }
     // JSObjectRef → JSValueRef is an upcast; the ABI is identical but Zig treats them as distinct optional pointer types.
@@ -80,7 +80,7 @@ pub fn jsbay_qjsRootUnprotect(ctx: jsc.JSGlobalContextRef, val: jsc.JSValueRef) 
 
 /// JavaScript `===` via JSC. No extra NaN case: a NaN is not equal to itself.
 pub fn jsbay_qjsStrictEqual(ctx: jsc.JSContextRef, a: jsc.JSValueRef, b: jsc.JSValueRef) bool {
-    return JSValueIsStrictEqual(ctx, a, b);
+    return JSValueIsStrictEqual(ctx, common.liftSentinel(ctx, a), common.liftSentinel(ctx, b));
 }
 
 pub fn jsbay_qjsWeakRelease(ctx: ?jsc.JSGlobalContextRef, cell: *reference_mod.WeakCell) void {
@@ -154,7 +154,7 @@ pub fn jscWeakAttachFinalizer(
     user_data: ?*anyopaque,
     on_finalize: JscWeakFinalizeCallback,
 ) bool {
-    if (target == null) return false;
+    if (target == null or common.isSentinel(target)) return false;
     if (!jsc.JSValueIsObject(ctx, target)) return false;
 
     const cls = jscWeakEnsureClass();

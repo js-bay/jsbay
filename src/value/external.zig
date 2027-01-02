@@ -76,10 +76,9 @@ pub fn newExternal(
 /// Extract the pointer from a previously-created External value. Returns `null` if `value` is not an External (including when it was created for a different engine instance — External values are not portable across engines because the class registration is per-process but the backing object lives in a specific runtime).
 pub fn getExternal(instance_id: i32, value: ActiveEngine.Value) ?*anyopaque {
     if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
-        // Class id is process-wide; no ctx needed. We still require the instance to exist so callers can't query after destroy().
-        _ = engine.getContext(instance_id) orelse return null;
+        const ctx = engine.getContext(instance_id) orelse return null;
         const qjs_mod = @import("../backend.zig").ActiveEngineModule;
-        return qjs_mod.qjsGetExternal(value);
+        return qjs_mod.qjsGetExternalForCtx(ctx, value);
     } else if (comptime backend.isJscApiBackend(backend.active_backend)) {
         const ctx = engine.getContext(instance_id) orelse return null;
         const jsc_mod = @import("../backend/jsc.zig");

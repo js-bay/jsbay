@@ -256,7 +256,7 @@ pub fn getBufferView(instance_id: i32, value: ActiveEngine.Value) ?BufferView {
 //
 // Hermes object identities restart at 1 per context, so the instance id is part of the key to prevent cross-instance pin collisions.
 
-const PinKey = struct { instance_id: i32, object_key: usize };
+const PinKey = struct { instance_id: i32, generation: u64, object_key: usize };
 
 var pin_counts: std.AutoHashMap(PinKey, u32) = std.AutoHashMap(PinKey, u32).init(std.heap.c_allocator);
 var pin_mutex: @import("wake_loop").Mutex = .{};
@@ -301,10 +301,12 @@ fn bufferObjectKey(ctx: ActiveEngine.Context, value: ActiveEngine.Value) ?usize 
 
 /// Hold an ArrayBuffer for host-side lifecycle coordination. Returns false if the instance is gone or `value` is not an ArrayBuffer. Pins nest: each `pin` needs a matching `unpin`.
 pub fn pin(instance_id: i32, value: ActiveEngine.Value) bool {
+    const generation = @import("../runtime/instance_map.zig").captureGeneration(instance_id) orelse return false;
+    if (generation == 0) return false;
     const ctx = engine.getContext(instance_id) orelse return false;
     if (!ActiveEngine.isArrayBufferVal(ctx, value)) return false;
     const object_key = bufferObjectKey(ctx, value) orelse return false;
-    const key = PinKey{ .instance_id = instance_id, .object_key = object_key };
+    const key = PinKey{ .instance_id = instance_id, .generation = generation, .object_key = object_key };
     pin_mutex.lock();
     defer pin_mutex.unlock();
     const entry = pin_counts.getPtr(key);
@@ -318,9 +320,11 @@ pub fn pin(instance_id: i32, value: ActiveEngine.Value) bool {
 
 /// Drop one pin taken by `pin`. Returns false if it was not pinned.
 pub fn unpin(instance_id: i32, value: ActiveEngine.Value) bool {
+    const generation = @import("../runtime/instance_map.zig").captureGeneration(instance_id) orelse return false;
+    if (generation == 0) return false;
     const ctx = engine.getContext(instance_id) orelse return false;
     const object_key = bufferObjectKey(ctx, value) orelse return false;
-    const key = PinKey{ .instance_id = instance_id, .object_key = object_key };
+    const key = PinKey{ .instance_id = instance_id, .generation = generation, .object_key = object_key };
     pin_mutex.lock();
     defer pin_mutex.unlock();
     const count = pin_counts.getPtr(key) orelse return false;
@@ -334,9 +338,11 @@ pub fn unpin(instance_id: i32, value: ActiveEngine.Value) bool {
 
 /// True while at least one `pin` is outstanding for this ArrayBuffer.
 pub fn isPinned(instance_id: i32, value: ActiveEngine.Value) bool {
+    const generation = @import("../runtime/instance_map.zig").captureGeneration(instance_id) orelse return false;
+    if (generation == 0) return false;
     const ctx = engine.getContext(instance_id) orelse return false;
     const object_key = bufferObjectKey(ctx, value) orelse return false;
-    const key = PinKey{ .instance_id = instance_id, .object_key = object_key };
+    const key = PinKey{ .instance_id = instance_id, .generation = generation, .object_key = object_key };
     pin_mutex.lock();
     defer pin_mutex.unlock();
     const count = pin_counts.get(key) orelse return false;

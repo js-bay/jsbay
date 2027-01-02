@@ -497,3 +497,156 @@ test "error observer: destroying instances without unregistering releases Hermes
         try testing.expectEqual(@as(c_int, 0), registered);
     }
 }
+
+test "reset_globals and reset_context drop deferred rejections but keep observer registration" {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    var log = ErrorLog{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log));
+    defer _ = c_api.jsbay_engine_set_error_observer(id, null, null);
+
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot_globals(id));
+    try helpers.evalOk(helpers.internalId(id),
+        \\setTimeout(function () {
+        \\  Promise.reject({ marker: 'prior-request' });
+        \\  queueMicrotask(function () { while (true) {} });
+        \\}, 0);
+    );
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 20));
+    engine.runEventLoopOnce(helpers.internalId(id));
+    try testing.expectEqual(@as(u32, 0), log.count);
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 0));
+
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_globals(id));
+    try helpers.evalOk(helpers.internalId(id), "void 0;");
+    try testing.expectEqual(@as(u32, 0), log.count);
+
+    try helpers.evalOk(helpers.internalId(id), "Promise.reject({ marker: 'after-reset' });");
+    try testing.expectEqual(@as(u32, 1), log.count);
+    if (log.value != 0) _ = c_api.jsbay_value_release(log.value);
+    if (log.promise != 0) _ = c_api.jsbay_value_release(log.promise);
+
+    log.count = 0;
+    try helpers.evalOk(helpers.internalId(id),
+        \\setTimeout(function () {
+        \\  Promise.reject({ marker: 'prior-context' });
+        \\  queueMicrotask(function () { while (true) {} });
+        \\}, 0);
+    );
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 20));
+    engine.runEventLoopOnce(helpers.internalId(id));
+    try testing.expectEqual(@as(u32, 0), log.count);
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 0));
+
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_context(id));
+    try helpers.evalOk(helpers.internalId(id), "void 0;");
+    try testing.expectEqual(@as(u32, 0), log.count);
+
+    try helpers.evalOk(helpers.internalId(id), "Promise.reject({ marker: 'after-context-reset' });");
+    try testing.expectEqual(@as(u32, 1), log.count);
+    if (log.value != 0) _ = c_api.jsbay_value_release(log.value);
+    if (log.promise != 0) _ = c_api.jsbay_value_release(log.promise);
+}
+
+test "reset_context OOM and destroy do not leak observers or rejection trackers to reused engine ids" {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const exceptions = backend.ActiveEngineModule.exception;
+
+    for ([_]bool{ false, true }) |use_observer| {
+        var tracker = RejectionLog{};
+        var observer = ErrorLog{};
+
+        const id = try helpers.createHandle();
+        var old_alive = true;
+        defer if (old_alive) {
+            _ = c_api.jsbay_engine_destroy(id);
+        };
+        const internal = helpers.internalId(id);
+
+        if (use_observer) {
+            try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &observer));
+        } else {
+            try testing.expect(install(internal, &tracker));
+        }
+
+        // A successful reset must still preserve the registration.
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_context(id));
+        try helpers.evalOk(internal, "Promise.reject('before failed reset');");
+        try testing.expectEqual(@as(u32, 1), if (use_observer) observer.count else tracker.count);
+        if (observer.value != 0) {
+            _ = c_api.jsbay_value_release(observer.value);
+            observer.value = 0;
+        }
+        if (observer.promise != 0) {
+            _ = c_api.jsbay_value_release(observer.promise);
+            observer.promise = 0;
+        }
+
+        @import("../c_api_lifecycle.zig").failNextResetContextAllocForTesting();
+        try testing.expectEqual(c_api.API_OUT_OF_MEMORY, c_api.jsbay_engine_reset_context(id));
+        const after_failure = exceptions.saveRejectionRegistrations(internal);
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_destroy(id));
+        old_alive = false;
+        const after_destroy = exceptions.saveRejectionRegistrations(internal);
+
+        const replacement = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(replacement);
+        try testing.expectEqual(internal, helpers.internalId(replacement));
+        try testing.expect(replacement != id);
+
+        // Enable delivery without replacing either inherited registration.
+        const replacement_registrations = exceptions.saveRejectionRegistrations(internal);
+        exceptions.ensureRejectionTracker(engine.getContext(internal).?);
+        try helpers.evalOk(internal, "Promise.reject('replacement engine');");
+        try testing.expectEqual(@as(u32, 1), if (use_observer) observer.count else tracker.count);
+        try testing.expect(after_failure.host == null);
+        try testing.expect(after_failure.observer == null);
+        try testing.expect(after_destroy.host == null);
+        try testing.expect(after_destroy.observer == null);
+        try testing.expect(replacement_registrations.host == null);
+        try testing.expect(replacement_registrations.observer == null);
+    }
+}
+
+test "reset_globals discards finalization callbacks of the previous request" {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    // The registry stays reachable through Object.prototype, which reset_globals deliberately keeps, so its cleanup callbacks would otherwise run in the next request.
+    const cases = [_][]const u8{
+        \\Object.defineProperty(Object.prototype, '__fr_reset', { value: new FinalizationRegistry(function (h) { Promise.reject('finrec-' + h); }), configurable: true, writable: true });
+        \\globalThis.victim = {};
+        \\Object.prototype.__fr_reset.register(victim, 'prior-secret');
+        ,
+        \\globalThis.fr = new FinalizationRegistry(function (h) { Promise.reject('finrec-' + h); });
+        \\globalThis.victim = {};
+        \\fr.register(victim, 'prior-secret');
+        \\Object.prototype.__fr_reset = fr;
+        ,
+        \\Object.defineProperty(Object.prototype, '__fr_reset', { value: new FinalizationRegistry(function (h) { globalThis.leakedFinalization = h; }), configurable: true, writable: true });
+        \\globalThis.cyc = {}; cyc.self = cyc;
+        \\Object.prototype.__fr_reset.register(cyc, 'prior-cycle');
+        ,
+    };
+    for (cases) |src| {
+        const id = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(id);
+        const internal = helpers.internalId(id);
+        var log = RejectionLog{};
+        if (!install(internal, &log)) return error.SkipZigTest;
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot_globals(id));
+        try helpers.evalOk(internal, src);
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_globals(id));
+        try helpers.evalOk(internal, "void 0;");
+        try helpers.evalOk(internal, "for (var i = 0; i < 3; i++) { var a = []; for (var j = 0; j < 1000; j++) a.push({j: j}); }");
+        engine.runGc(internal);
+        try helpers.evalOk(internal, "void 0;");
+        try testing.expectEqual(@as(u32, 0), log.count);
+        try helpers.expectEvalEquals(internal, "typeof leakedFinalization", "undefined");
+        _ = helpers.evalOk(internal, "delete Object.prototype.__fr_reset;") catch {};
+
+        // The registration survives, so a rejection raised by the next request is still reported.
+        try helpers.evalOk(internal, "Promise.reject('after-reset');");
+        try testing.expectEqual(@as(u32, 1), log.count);
+        try testing.expectEqualStrings("after-reset", log.text(0));
+    }
+}

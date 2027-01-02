@@ -81,6 +81,10 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
 
         threadlocal var active_access_frame: ?*AccessFrame = null;
 
+        pub fn hasActiveAccessFrame(id: i32) bool {
+            return findFastFrame(id) != null;
+        }
+
         fn findFastFrame(id: i32) ?*AccessFrame {
             var cur = active_access_frame;
             while (cur) |frame| : (cur = frame.previous) {
@@ -127,14 +131,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
             return admission.hasActiveHooksForTesting();
         }
 
-        pub fn tryRunFastTurn(
-            id: i32,
-            callback: @import("local_scope.zig").LocalScopeCallback,
-            user_data: ?*anyopaque,
-        ) ?c_int {
-            return tryRunFastScopeOrTurn(id, true, callback, user_data);
-        }
-
         fn mapScopeError(err: @import("local_scope.zig").ScopeError) c_int {
             return switch (err) {
                 error.Exception => API_EXCEPTION,
@@ -146,15 +142,6 @@ pub fn Operations(comptime Bytes: type, comptime codes: StatusCodes) type {
                 error.Unsupported => API_UNSUPPORTED,
                 error.LoopFailed => API_LOOP_FAILED,
             };
-        }
-
-        pub fn tryRunFastScopeOrTurn(
-            id: i32,
-            comptime as_turn: bool,
-            callback: @import("local_scope.zig").LocalScopeCallback,
-            user_data: ?*anyopaque,
-        ) ?c_int {
-            return tryRunFastScopeOrTurnImpl(id, null, as_turn, callback, user_data);
         }
 
         pub fn tryRunFastScopeOrTurnForGeneration(

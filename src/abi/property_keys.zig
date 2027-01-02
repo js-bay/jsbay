@@ -3,6 +3,7 @@
 //! Property keys intern a QuickJS JSAtom or JSC JSStringRef once and attach it to a paged generational table bound to a single EngineInstance lifetime. Cross-thread staleness checks delegate to paged_slab without touching shard memory.
 
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const backend = @import("../backend.zig");
 const instance_map = @import("../runtime/instance_map.zig");
 const paged_slab = @import("paged_slab");
@@ -119,8 +120,8 @@ fn allocBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, name
         return .{ .atom = @intCast(atom) };
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const m = @import("../backend/jsc.zig");
-        const common = @import("../backend/jsc/common.zig");
+        const m = backend_native.jsc;
+        const common = backend_native.jsc_common;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
         const js_str = common.jsStringFromSlice(name) orelse return null;
         const prop_val = m.jsc.JSValueMakeString(ctx_ref, js_str);
@@ -135,7 +136,7 @@ fn allocBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, name
         };
     }
     if (comptime backend.isV8Backend(backend.active_backend)) {
-        const ptr = @import("../backend/v8/c_api.zig").v8_key_create(ctx, name.ptr, name.len) orelse return null;
+        const ptr = backend_native.v8.v8_key_create(ctx, name.ptr, name.len) orelse return null;
         return .{ .ptr = ptr };
     }
     if (comptime backend.active_backend == .escargot) {
@@ -148,12 +149,12 @@ fn allocBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, name
     }
     if (comptime backend.isJsvmBackend(backend.active_backend)) {
         const ptr_arg: [*]const u8 = if (name.len > 0) name.ptr else @as([*]const u8, @ptrCast(""));
-        const ptr = @import("../backend/jsvm/c_api.zig").jsvm_key_create(ctx, ptr_arg, name.len) orelse return null;
+        const ptr = backend_native.jsvm.jsvm_key_create(ctx, ptr_arg, name.len) orelse return null;
         return .{ .ptr = ptr };
     }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
         const ptr_arg: [*]const u8 = if (name.len > 0) name.ptr else @as([*]const u8, @ptrCast(""));
-        const ptr = @import("../backend/hermes/c_api.zig").hermes_atom_new(ctx, ptr_arg, name.len) orelse return null;
+        const ptr = backend_native.hermes.hermes_atom_new(ctx, ptr_arg, name.len) orelse return null;
         return .{ .ptr = ptr };
     }
     _ = .{ ctx, name };
@@ -166,18 +167,18 @@ fn freeBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, bk: B
         return;
     }
     if (comptime backend.isJscApiBackend(backend.active_backend)) {
-        const m = @import("../backend/jsc.zig");
+        const m = backend_native.jsc;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(ctx);
         if (bk.jsc_val != 0) m.jsc.JSValueUnprotect(ctx_ref, @ptrFromInt(bk.jsc_val));
         if (bk.jsc_str != 0) m.jsc.JSStringRelease(@ptrFromInt(bk.jsc_str));
         return;
     }
     if (comptime backend.isV8Backend(backend.active_backend)) {
-        if (bk.ptr) |p| @import("../backend/v8/c_api.zig").v8_key_free(ctx, p);
+        if (bk.ptr) |p| backend_native.v8.v8_key_free(ctx, p);
         return;
     }
     if (comptime backend.isJsvmBackend(backend.active_backend)) {
-        if (bk.ptr) |p| @import("../backend/jsvm/c_api.zig").jsvm_key_free(ctx, p);
+        if (bk.ptr) |p| backend_native.jsvm.jsvm_key_free(ctx, p);
         return;
     }
     if (comptime backend.active_backend == .escargot) {
@@ -188,7 +189,7 @@ fn freeBackendKey(allocator: std.mem.Allocator, ctx: ActiveEngine.Context, bk: B
         return;
     }
     if (comptime backend.isHermesBackend(backend.active_backend)) {
-        @import("../backend/hermes/c_api.zig").hermes_atom_free(bk.ptr);
+        backend_native.hermes.hermes_atom_free(bk.ptr);
         return;
     }
     _ = .{ ctx, bk };

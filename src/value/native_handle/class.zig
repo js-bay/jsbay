@@ -20,7 +20,9 @@ var class_id_mutex: sync.Mutex = .{};
 fn classFinalizer(rt: ?*c.JSRuntime, val: c.JSValue) callconv(.c) void {
     const p = c.JS_GetOpaque(val, class_id) orelse return;
     const data: *types.HandleData = @ptrCast(@alignCast(p));
-    if (data.finalize_fn) |fin| {
+    if (data.finalize_rt_fn) |fin_rt| {
+        fin_rt(rt, data.ptr);
+    } else if (data.finalize_fn) |fin| {
         fin(data.ptr);
     }
     c.js_free_rt(rt, p);

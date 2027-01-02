@@ -118,7 +118,7 @@ pub fn build(b: *std.Build) void {
     const spike_escargot_install: []const u8 = escargot_install_opt orelse "vendor/escargot-install";
     const spike_hermes_install: []const u8 = hermes_install_opt orelse "vendor/hermes-install";
     const v8_install: []const u8 = v8_install_opt orelse b.graph.environ_map.get("JSBAY_V8_INSTALL") orelse "/opt/homebrew/opt/v8";
-    const v8_cfg = resolveV8Config(b, v8_install, v8_compress_opt, v8_cppgc_opt, v8_icu_opt, target);
+    const v8_cfg = resolveV8Config(b, v8_install, v8_compress_opt, v8_cppgc_opt, v8_icu_opt, target, spike_libstdcxx);
     const apple_host = os == .macos or os == .ios;
     if ((backend == .escargot or backend == .hermes) and spike_libstdcxx == null and !apple_host) {
         std.process.fatal("-Dbackend={s} needs -Dlibstdcxx=/path/to/libstdc++.a or JSBAY_LIBSTDCXX on Linux/Windows (Zig must not use libc++)", .{@tagName(backend)});
@@ -962,6 +962,7 @@ fn preparePatchedQuickJsNg(b: *std.Build, tool: *std.Build.Step.Compile) std.Bui
     run.addFileArg(b.path("vendor/quickjs-ng-dataview-native.patch"));
     run.addFileArg(b.path("vendor/quickjs-ng-error-stack-header.patch"));
     run.addFileArg(b.path("vendor/quickjs-ng-debugger.patch"));
+    run.addFileArg(b.path("vendor/quickjs-ng-clear-pending-jobs.patch"));
     return out;
 }
 
@@ -976,6 +977,7 @@ fn preparePatchedQuickJs(b: *std.Build, tool: *std.Build.Step.Compile) std.Build
     run.addFileArg(b.path("vendor/quickjs-dataview-native.patch"));
     run.addFileArg(b.path("vendor/quickjs-error-stack-header.patch"));
     run.addFileArg(b.path("vendor/quickjs-debugger.patch"));
+    run.addFileArg(b.path("vendor/quickjs-clear-pending-jobs.patch"));
     return out;
 }
 
@@ -986,6 +988,10 @@ const V8Config = struct {
     compress_pointers: bool,
     cppgc_microtask_queue: bool,
     icu_data_path: []const u8,
+    /// True when the V8 library uses the libc++ ABI (std::__1, Apple/libc++ builds); false for GCC libstdc++ builds (typical on Linux).
+    uses_libcxx: bool,
+    /// libstdc++ to link for libstdc++ V8 on Linux (-Dlibstdcxx / JSBAY_LIBSTDCXX, else the system libstdc++.so found by the C++ driver).
+    libstdcxx: ?[]const u8,
 };
 
 fn v8PathExists(b: *std.Build, install_prefix: []const u8, rel: []const u8) bool {
@@ -995,6 +1001,44 @@ fn v8PathExists(b: *std.Build, install_prefix: []const u8, rel: []const u8) bool
     return true;
 }
 
+/// Detects the C++ standard library ABI of the installed V8 from its exported symbols.
+///
+/// libc++ mangles std names under std::__1 (St3__1); libstdc++ does not.
+fn v8UsesLibcxx(b: *std.Build, install_prefix: []const u8, os: std.Target.Os.Tag) bool {
+    if (os == .macos or os == .ios) return true;
+    const candidates = [_][]const u8{
+        "lib/libv8.so",
+        "libexec/libv8.so",
+        "lib/libv8_monolith.a",
+        "libexec/libv8_monolith.a",
+        "lib/libv8.dylib",
+        "lib/v8.dll",
+        "bin/v8.dll",
+    };
+    for (candidates) |rel| {
+        const joined = std.fs.path.join(b.allocator, &.{ install_prefix, rel }) catch @panic("OOM");
+        const resolved = if (std.fs.path.isAbsolute(joined)) joined else b.root.joinString(b.allocator, joined) catch @panic("OOM");
+        const data = std.Io.Dir.cwd().readFileAlloc(b.graph.io, resolved, b.allocator, .limited(1 << 31)) catch continue;
+        if (std.mem.indexOf(u8, data, "St3__1") != null) return true;
+        if (std.mem.indexOf(u8, data, "__cxx11") != null or std.mem.indexOf(u8, data, "St15__exception_ptr") != null) return false;
+        // No C++ standard library symbols found: fall back to the platform default below.
+        break;
+    }
+    return os != .linux;
+}
+
+fn findSystemLibstdcxx(b: *std.Build) ?[]const u8 {
+    var exit_code: u8 = 0;
+    for ([_][]const u8{ "g++", "c++", "clang++" }) |driver| {
+        const out = b.runAllowFail(&.{ driver, "-print-file-name=libstdc++.so" }, &exit_code, .ignore) catch continue;
+        const path = std.mem.trim(u8, out, " \r\n\t");
+        if (path.len == 0 or !std.fs.path.isAbsolute(path)) continue;
+        std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch continue;
+        return b.dupe(path);
+    }
+    return null;
+}
+
 fn resolveV8Config(
     b: *std.Build,
     install_prefix: []const u8,
@@ -1002,6 +1046,7 @@ fn resolveV8Config(
     cppgc_opt: ?bool,
     icu_opt: ?[]const u8,
     target: std.Build.ResolvedTarget,
+    libstdcxx_opt: ?[]const u8,
 ) V8Config {
     const has_monolith = v8PathExists(b, install_prefix, "lib/libv8_monolith.a") or
         v8PathExists(b, install_prefix, "libexec/libv8_monolith.a");
@@ -1015,6 +1060,8 @@ fn resolveV8Config(
         }
         break :blk "";
     };
+    const uses_libcxx = v8UsesLibcxx(b, install_prefix, target.result.os.tag);
+    const libstdcxx: ?[]const u8 = if (uses_libcxx) null else (libstdcxx_opt orelse findSystemLibstdcxx(b));
     return .{
         .install_prefix = install_prefix,
         .has_gn_header = v8PathExists(b, install_prefix, "include/v8-gn.h"),
@@ -1022,6 +1069,8 @@ fn resolveV8Config(
         .compress_pointers = compress_opt orelse (target.result.ptrBitWidth() == 64),
         .cppgc_microtask_queue = cppgc_opt orelse true,
         .icu_data_path = icu_data_path,
+        .uses_libcxx = uses_libcxx,
+        .libstdcxx = libstdcxx,
     };
 }
 
@@ -1174,7 +1223,31 @@ fn linkV8Libraries(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, os: st
         m.linkSystemLibrary("v8_libplatform", .{});
         m.linkSystemLibrary("v8_libbase", .{});
     }
-    m.link_libcpp = true;
+    if (v8_cfg.uses_libcxx) {
+        m.link_libcpp = true;
+    } else {
+        // Zig compiles C++ against libc++ and maps -lstdc++ to libc++, so link libstdc++ by path (same approach as Escargot).
+        m.link_libcpp = false;
+        const libstdcxx = v8_cfg.libstdcxx orelse std.process.fatal("-Dbackend=v8 with a libstdc++ V8 needs libstdc++: pass -Dlibstdcxx=/path/to/libstdc++ or set JSBAY_LIBSTDCXX", .{});
+        m.addObjectFile(.{ .cwd_relative = libstdcxx });
+        if (os == .linux) m.linkSystemLibrary("gcc_s", .{});
+    }
+}
+
+/// Compiles one V8 bridge source with the system GCC driver so the object uses the libstdc++ ABI of a libstdc++-built V8.
+fn compileV8SourceWithLibstdcxx(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, src: []const u8, flags: []const []const u8, inspector_enabled: bool) void {
+    const install: std.Build.LazyPath = if (std.fs.path.isAbsolute(v8_cfg.install_prefix)) .{ .cwd_relative = v8_cfg.install_prefix } else b.path(v8_cfg.install_prefix);
+    const cmd = b.addSystemCommand(&.{ "g++", "-c", "-fPIC" });
+    cmd.addArgs(flags);
+    cmd.addArg(if (inspector_enabled) "-DJSBAY_INSPECTOR=1" else "-DJSBAY_INSPECTOR=0");
+    cmd.addPrefixedDirectoryArg("-I", b.path("src/backend/v8"));
+    cmd.addPrefixedDirectoryArg("-I", install.path(b, "include"));
+    cmd.addFileArg(b.path(src));
+    // Track bridge headers so edits to them rebuild the g++ object.
+    for ([_][]const u8{ "src/backend/v8/v8_bridge.h", "src/backend/v8/v8_compat.h" }) |hdr| cmd.addFileInput(b.path(hdr));
+    cmd.addArg("-o");
+    const obj = cmd.addOutputFileArg(b.fmt("{s}.o", .{std.fs.path.stem(src)}));
+    m.addObjectFile(obj);
 }
 
 fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector_enabled: bool, os: std.Target.Os.Tag) void {
@@ -1197,9 +1270,17 @@ fn addV8Sources(b: *std.Build, m: *std.Build.Module, v8_cfg: V8Config, inspector
     if (v8_cfg.icu_data_path.len > 0) {
         cxx_flags_list.append(b.allocator, b.fmt("-DJSBAY_V8_ICU_DATA_PATH=\"{s}\"", .{v8_cfg.icu_data_path})) catch @panic("OOM");
     }
-    m.addCSourceFile(.{ .file = b.path("src/backend/v8/v8_bridge.cpp"), .flags = cxx_flags_list.items });
-    if (inspector_enabled) {
-        m.addCSourceFile(.{ .file = b.path("src/backend/v8/v8_inspector.cpp"), .flags = cxx_flags_list.items });
+    if (os == .linux and !v8_cfg.uses_libcxx) {
+        // Zig's bundled Clang always compiles C++ against libc++ (std::__1), which cannot link a GCC libstdc++ V8.
+        compileV8SourceWithLibstdcxx(b, m, v8_cfg, "src/backend/v8/v8_bridge.cpp", cxx_flags_list.items, inspector_enabled);
+        if (inspector_enabled) {
+            compileV8SourceWithLibstdcxx(b, m, v8_cfg, "src/backend/v8/v8_inspector.cpp", cxx_flags_list.items, inspector_enabled);
+        }
+    } else {
+        m.addCSourceFile(.{ .file = b.path("src/backend/v8/v8_bridge.cpp"), .flags = cxx_flags_list.items });
+        if (inspector_enabled) {
+            m.addCSourceFile(.{ .file = b.path("src/backend/v8/v8_inspector.cpp"), .flags = cxx_flags_list.items });
+        }
     }
     linkV8Libraries(b, m, v8_cfg, os);
 }
@@ -1361,6 +1442,7 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
             hash.update(@embedFile("vendor/quickjs-dataview-native.patch"));
             hash.update(@embedFile("vendor/quickjs-error-stack-header.patch"));
             hash.update(@embedFile("vendor/quickjs-debugger.patch"));
+            hash.update(@embedFile("vendor/quickjs-clear-pending-jobs.patch"));
             hash.update(@embedFile("src/backend/quickjs/quickjs_shim.h"));
             hash.update(@embedFile("src/backend/quickjs/qjs_wrapper_quickjs.c"));
             hash.update(@embedFile("src/backend/quickjs/bytecode.zig"));
@@ -1372,6 +1454,7 @@ fn bytecodeFingerprint(b: *std.Build, target: std.Target, backend: Backend, opti
             hash.update(@embedFile("vendor/quickjs-ng-dataview-native.patch"));
             hash.update(@embedFile("vendor/quickjs-ng-error-stack-header.patch"));
             hash.update(@embedFile("vendor/quickjs-ng-debugger.patch"));
+            hash.update(@embedFile("vendor/quickjs-ng-clear-pending-jobs.patch"));
             hash.update(@embedFile("src/backend/quickjs_ng/qjs_wrapper_ng.c"));
             hash.update(@embedFile("src/backend/quickjs_ng/bytecode.zig"));
             hash.update(@embedFile("src/backend/quickjs_common/bytecode.zig"));

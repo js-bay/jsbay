@@ -33,10 +33,15 @@ pub fn syncFastBitsLocked(state: *InterruptState) void {
     const bits = computeFastBits(state);
     @atomicStore(u32, &state.fast_abort_bits, bits, .release);
     if (state.op_flags_ptr) |op_flags| {
+        const cur = op_flags.load(.monotonic);
         if ((bits & FAST_ABORT_ANY) != 0) {
-            _ = op_flags.fetchOr(instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            if ((cur & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) {
+                _ = op_flags.fetchOr(instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            }
         } else {
-            _ = op_flags.fetchAnd(~instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            if ((cur & instance_map.EngineInstance.OP_FLAG_ABORT) != 0) {
+                _ = op_flags.fetchAnd(~instance_map.EngineInstance.OP_FLAG_ABORT, .release);
+            }
         }
     }
 }
@@ -365,6 +370,7 @@ pub fn deinitForInstanceWithWaitObserver(
     observer_context: ?*anyopaque,
     observer: ?DeinitWaitObserver,
 ) bool {
+    if (@import("owner_admission.zig").hasFastEvalOnCurrentThread(instance_id)) return false;
     registry_mutex.lock();
     while (registry.get(instance_id)) |pending| {
         if (pending.handler_status != .installing and pending.handler_status != .removing and pending.handler_status != .failed and pending.registration_waiters == 0) break;

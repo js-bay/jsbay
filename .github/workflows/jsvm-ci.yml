@@ -1,0 +1,206 @@
+# OpenHarmony JSVM backend CI.
+#
+# Runs the jsbay JSVM C ABI suite natively on a standard Linux runner through the OpenHarmony musl loader. No emulator, KVM, or root is required: the pinned ohos-qemu image and the OpenHarmony native SDK are downloaded once, reduced to a minimal runtime and compile bundle (about 22 MB compressed), and cached for later runs.
+
+name: JSVM CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'libs/**'
+      - 'build.zig'
+      - 'build.zig.zon'
+      - 'tests/jsvm_cabi_test.c'
+      - 'scripts/ci/extract-minimal-jsvm-sysroot.sh'
+      - '.github/workflows/jsvm-ci.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'libs/**'
+      - 'build.zig'
+      - 'build.zig.zon'
+      - 'tests/jsvm_cabi_test.c'
+      - 'scripts/ci/extract-minimal-jsvm-sysroot.sh'
+      - '.github/workflows/jsvm-ci.yml'
+  schedule:
+    # Nightly run so an upstream image or SDK change is noticed even without source changes.
+    - cron: '30 18 * * *'
+  workflow_dispatch:
+    inputs:
+      bundle_url:
+        description: Optional URL of a prebuilt minimal JSVM bundle (.tar.gz). Requires bundle_sha256. When empty, the bundle is rebuilt from the pinned image and SDK on a cache miss.
+        required: false
+        default: ''
+      bundle_sha256:
+        description: Required lowercase SHA-256 hex digest of the archive at bundle_url whenever bundle_url is provided.
+        required: false
+        default: ''
+
+concurrency:
+  group: jsvm-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  OHOS_QEMU_RELEASE: v20261213
+  OHOS_QEMU_ASSET: openharmony-qemu-x86_64-x86_64_virt-phone.tar.gz
+  OHOS_QEMU_SHA256: 6c5c07a928dd027cdf21dd4ba44424ecc324139c167cd8390925a8f3bdbe68bb
+  OHOS_SDK_URL: https://repo.huaweicloud.com/openharmony/os/7.0-Release/ohos-sdk-windows_linux-public.tar.gz
+  OHOS_SDK_SHA256: 130a438cbcddd46a2a5b09ee9925339cddf4cca99223329b860f96a5c72f338f
+  JSVM_BUNDLE_VERSION: v1
+  JSVM_TEST_SOURCE: tests/jsvm_cabi_test.c
+
+jobs:
+  jsvm-native:
+    name: jsvm (native musl loader)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: 0.17.0
+          cache-scope: jsvm
+
+      - name: Validate optional prebuilt bundle inputs
+        if: github.event.inputs.bundle_url != ''
+        env:
+          BUNDLE_SHA256: ${{ github.event.inputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$BUNDLE_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "bundle_sha256 must be a 64-character SHA-256 hex digest when bundle_url is provided" >&2
+            exit 1
+          fi
+
+      - name: Restore minimal JSVM bundle
+        id: bundle-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/ohos-jsvm-bundle
+          key: ${{ github.event.inputs.bundle_url != '' && format('ohos-jsvm-x86_64-custom-{0}-{1}', env.JSVM_BUNDLE_VERSION, github.event.inputs.bundle_sha256) || format('ohos-jsvm-x86_64-{0}-{1}-{2}-{3}', env.JSVM_BUNDLE_VERSION, env.OHOS_QEMU_RELEASE, env.OHOS_SDK_SHA256, hashFiles('scripts/ci/extract-minimal-jsvm-sysroot.sh')) }}
+
+      - name: Download optional prebuilt minimal bundle
+        if: steps.bundle-cache.outputs.cache-hit != 'true' && github.event.inputs.bundle_url != ''
+        env:
+          BUNDLE_URL: ${{ github.event.inputs.bundle_url }}
+          BUNDLE_SHA256: ${{ github.event.inputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ohos-jsvm-bundle"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/bundle.tar.gz" "$BUNDLE_URL"
+          printf '%s  %s\n' "$BUNDLE_SHA256" "$RUNNER_TEMP/bundle.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/bundle.tar.gz" -C "$RUNNER_TEMP/ohos-jsvm-bundle"
+
+      - name: Download pinned OpenHarmony x86_64 image
+        if: steps.bundle-cache.outputs.cache-hit != 'true' && github.event.inputs.bundle_url == ''
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output "$OHOS_QEMU_ASSET" "https://github.com/harmony-contrib/ohos-qemu/releases/download/$OHOS_QEMU_RELEASE/$OHOS_QEMU_ASSET"
+          printf '%s  %s\n' "$OHOS_QEMU_SHA256" "$OHOS_QEMU_ASSET" | sha256sum -c -
+
+      - name: Download pinned OpenHarmony native SDK
+        if: steps.bundle-cache.outputs.cache-hit != 'true' && github.event.inputs.bundle_url == ''
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/ohos-sdk"
+          mkdir -p "$sdk"
+          curl --fail --location --retry 3 --output "$sdk/sdk.tar.gz" "$OHOS_SDK_URL"
+          printf '%s  %s\n' "$OHOS_SDK_SHA256" "$sdk/sdk.tar.gz" | sha256sum -c -
+          tar -xzf "$sdk/sdk.tar.gz" -C "$sdk"
+          native_zip="$(find "$sdk" -path '*/linux/*' -name 'native*.zip' -print -quit)"
+          test -n "$native_zip"
+          unzip -q "$native_zip" -d "$sdk/linux-native"
+          test -d "$sdk/linux-native/native/sysroot/usr/include/ark_runtime"
+
+      - name: Extract minimal musl JSVM runtime and compile sysroot
+        if: steps.bundle-cache.outputs.cache-hit != 'true' && github.event.inputs.bundle_url == ''
+        run: |
+          set -euo pipefail
+          bash scripts/ci/extract-minimal-jsvm-sysroot.sh \
+            --image-tar "$RUNNER_TEMP/$OHOS_QEMU_ASSET" \
+            --sdk-native "$RUNNER_TEMP/ohos-sdk/linux-native/native" \
+            --jsbay-src "$GITHUB_WORKSPACE" \
+            --test-src "$GITHUB_WORKSPACE/$JSVM_TEST_SOURCE" \
+            --out "$RUNNER_TEMP/ohos-jsvm-bundle"
+          rm -rf "${RUNNER_TEMP:?}/${OHOS_QEMU_ASSET:?}" "${RUNNER_TEMP:?}/ohos-sdk"
+
+      - name: Verify minimal bundle
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/ohos-jsvm-bundle"
+          ( cd "$bundle" && sha256sum -c --quiet SHA256SUMS )
+          test -x "$bundle/system/lib/ld-musl-x86_64.so.1"
+          test -f "$bundle/lib/libjsvm.so"
+          test -f "$bundle/lib/libv8_shared.so"
+          du -sb "$bundle"
+
+      - name: Build libjsbay.a for x86_64-linux-ohos (JSVM backend)
+        run: |
+          set -euo pipefail
+          start="$(date +%s%N)"
+          zig build -Dtarget=x86_64-linux-ohos -Dbackend=jsvm \
+            -Dohos-sysroot="$RUNNER_TEMP/ohos-jsvm-bundle/sysroot" \
+            -Doptimize=ReleaseFast -Dlibrary-only=true \
+            --prefix "$RUNNER_TEMP/jsvm-prefix" --summary all
+          echo "libjsbay.a build: $(( ($(date +%s%N) - start) / 1000000 )) ms"
+
+      - name: Link the JSVM C ABI test with Zig's compiler and linker
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/ohos-jsvm-bundle"
+          sysroot="$bundle/sysroot"
+          libdir="$sysroot/usr/lib/x86_64-linux-ohos"
+          out="$RUNNER_TEMP/jsvm-test"
+          mkdir -p "$out"
+          start="$(date +%s%N)"
+          zig cc -target x86_64-linux-ohos -fPIC -c -O2 \
+            -I "$RUNNER_TEMP/jsvm-prefix/include" \
+            -isystem "$sysroot/usr/include/x86_64-linux-ohos" \
+            -isystem "$sysroot/usr/include" \
+            "$JSVM_TEST_SOURCE" -o "$out/jsvm_cabi_test.o"
+          zig ld.lld --sysroot="$sysroot" -pie -z now -z relro -z max-page-size=4096 \
+            --hash-style=both --enable-new-dtags --eh-frame-hdr -m elf_x86_64 \
+            -dynamic-linker /lib/ld-musl-x86_64.so.1 \
+            -o "$out/jsbay_jsvm_cabi_test" \
+            "$libdir/Scrt1.o" "$libdir/crti.o" "$bundle/link/clang_rt.crtbegin.o" \
+            -L "$bundle/link" -L "$libdir" \
+            "$out/jsvm_cabi_test.o" "$RUNNER_TEMP/jsvm-prefix/lib/libjsbay.a" \
+            -ljsvm -lm -lpthread -ldl \
+            "$bundle/link/libclang_rt.builtins.a" -l:libunwind.a -lc \
+            "$bundle/link/clang_rt.crtend.o" "$libdir/crtn.o"
+          echo "test link: $(( ($(date +%s%N) - start) / 1000000 )) ms"
+          readelf -l "$out/jsbay_jsvm_cabi_test" | grep -F '/lib/ld-musl-x86_64.so.1'
+
+      - name: Run the JSVM C ABI suite under the bundled musl loader
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/ohos-jsvm-bundle"
+          loader="$bundle/system/lib/ld-musl-x86_64.so.1"
+          bin="$RUNNER_TEMP/jsvm-test/jsbay_jsvm_cabi_test"
+          "$loader" --library-path "$bundle/lib" --list "$bin" | tee "$RUNNER_TEMP/jsvm-libs.txt"
+          if grep -E "=> " "$RUNNER_TEMP/jsvm-libs.txt" | grep -vF "$bundle/lib/" | grep -vE "^[[:space:]]*libc\.so => /lib/ld-musl-x86_64\.so\.1"; then
+            echo "a shared library resolved outside the minimal bundle"
+            exit 1
+          fi
+          start="$(date +%s%N)"
+          set +e
+          "$loader" --library-path "$bundle/lib" "$bin" 2>&1 | tee "$RUNNER_TEMP/jsvm-test.log"
+          status="${PIPESTATUS[0]}"
+          set -e
+          echo "test execution: $(( ($(date +%s%N) - start) / 1000000 )) ms"
+          test "$status" -eq 0
+          grep -Eq 'RESULT: [0-9]+ passed, 0 failed' "$RUNNER_TEMP/jsvm-test.log"
+          passed="$(sed -n 's/.*RESULT: \([0-9][0-9]*\) passed, 0 failed.*/\1/p' "$RUNNER_TEMP/jsvm-test.log")"
+          test "$passed" -ge 13
+          echo "JSVM C ABI suite: $passed passed"

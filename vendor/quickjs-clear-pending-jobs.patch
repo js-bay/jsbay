@@ -1,0 +1,26 @@
+diff --git a/quickjs.c b/quickjs.c
+index 84f35f5..a1133a8 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2385,6 +2385,21 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
+     return ret;
+ }
+ 
++void jsbay_qjs_clear_pending_jobs(JSRuntime *rt)
++{
++    struct list_head *el, *el1;
++    int i;
++    if (!rt) return;
++    list_for_each_safe(el, el1, &rt->job_list) {
++        JSJobEntry *e = list_entry(el, JSJobEntry, link);
++        for (i = 0; i < e->argc; i++)
++            JS_FreeValueRT(rt, e->argv[i]);
++        JS_FreeContext(e->realm);
++        js_free_rt(rt, e);
++    }
++    init_list_head(&rt->job_list);
++}
++
+ static inline uint32_t atom_get_free(const JSAtomStruct *p)
+ {
+     return (uintptr_t)p >> 1;

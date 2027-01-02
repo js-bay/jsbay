@@ -206,13 +206,6 @@ pub fn setRefsDrainHookForTesting(instance_id: i32, hook: ?*const fn (?*anyopaqu
     return true;
 }
 
-pub fn exclusiveEvalForTesting(instance_id: i32) bool {
-    if (!builtin.is_test) return false;
-    const state = retain(instance_id) orelse return false;
-    defer release(state);
-    return state.exclusive_eval.load(.seq_cst);
-}
-
 /// Static error used when eval is refused. Not heap-owned.
 pub const foreign_eval_err: []const u8 = "cannot eval from a thread other than the engine thread";
 
@@ -427,7 +420,7 @@ pub fn beginEval(instance_id: i32) EvalLease {
 }
 
 pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalLease {
-    if (instance_map.isTeardownPending(instance_id)) return .{ .allowed = false };
+    if (instance_map.blocksInitialEval(instance_id)) return .{ .allowed = false };
     const state = retainOrEnsureState(instance_id) catch |err| return switch (err) {
         error.InstanceNotFound => .{ .allowed = false },
         error.OutOfMemory => .{ .allowed = false, .failure = .out_of_memory },
@@ -444,7 +437,7 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
         }
     }
 
-    if (instance_map.isTeardownPending(instance_id) or state.stopping.load(.seq_cst)) {
+    if (instance_map.isTeardownPending(instance_id) or instance_map.isResetInProgress(instance_id) or state.stopping.load(.seq_cst)) {
         release(state);
         return .{ .allowed = false };
     }
@@ -469,7 +462,8 @@ pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalL
             state.external_eval_mu.lock();
             if (state.exclusive_eval.load(.seq_cst) or
                 state.stopping.load(.seq_cst) or
-                instance_map.isTeardownPending(instance_id))
+                instance_map.isTeardownPending(instance_id) or
+                instance_map.isResetInProgress(instance_id))
             {
                 state.external_eval_mu.unlock();
                 if (turn_exclusive) turn_directory.leaveExclusive(instance_id, state.generation);

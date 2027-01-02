@@ -16,6 +16,7 @@ pub fn create(comptime c: type) type {
         const QjsExternalBox = extern struct {
             ptr: ?*anyopaque,
             finalizer: ?QjsExternalFinalizer,
+            ctx: ?*qjs.JSContext,
         };
 
         var qjs_external_class_id: qjs.JSClassID = 0;
@@ -64,7 +65,7 @@ pub fn create(comptime c: type) type {
                 return qjs.JS_ThrowOutOfMemory(ctx);
             }
             const box: *QjsExternalBox = @ptrCast(@alignCast(raw.?));
-            box.* = .{ .ptr = ptr, .finalizer = finalizer };
+            box.* = .{ .ptr = ptr, .finalizer = finalizer, .ctx = ctx };
             _ = qjs.JS_SetOpaque(obj, raw);
             return obj;
         }
@@ -74,6 +75,14 @@ pub fn create(comptime c: type) type {
             if (qjs_external_class_id == 0) return null;
             const p = qjs.JS_GetOpaque(val, qjs_external_class_id) orelse return null;
             const box: *QjsExternalBox = @ptrCast(@alignCast(p));
+            return box.ptr;
+        }
+
+        pub fn qjsGetExternalForCtx(ctx: ?*qjs.JSContext, val: qjs.JSValue) ?*anyopaque {
+            if (qjs_external_class_id == 0) return null;
+            const p = qjs.JS_GetOpaque(val, qjs_external_class_id) orelse return null;
+            const box: *QjsExternalBox = @ptrCast(@alignCast(p));
+            if (box.ctx != ctx) return null;
             return box.ptr;
         }
 

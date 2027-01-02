@@ -1,6 +1,7 @@
 //! Host function binding, scope entry, synchronous bridge, and async Promise C ABI exports.
 const std = @import("std");
-const c_api = @import("c_api.zig");
+const c_api = @import("c_api_common.zig");
+const c_api_sync = @import("c_api_sync.zig");
 const types = c_api.types;
 const api_bind = c_api.api_bind;
 const native_sync = c_api.native_sync;
@@ -25,10 +26,10 @@ const beginCleanupApiOpForGeneration = c_api.beginCleanupApiOpForGeneration;
 const apiStore = c_api.apiStore;
 const noEmbeddedNul = c_api.noEmbeddedNul;
 const engineBindInternalForGeneration = c_api.engineBindInternalForGeneration;
-const NativeSyncStart = c_api.NativeSyncStart;
-const SyncBinding = c_api.SyncBinding;
-const syncBindingFinalize = c_api.syncBindingFinalize;
-const syncTrampoline = c_api.syncTrampoline;
+const NativeSyncStart = c_api_sync.NativeSyncStart;
+const SyncBinding = c_api_sync.SyncBinding;
+const syncBindingFinalize = c_api_sync.syncBindingFinalize;
+const syncTrampoline = c_api_sync.syncTrampoline;
 
 pub export fn jsbay_engine_bind_local(engine_raw: u64, name_arg: Utf8, callback: ?api_bind.LocalCallback, user_data: ?*anyopaque, finalize: ?api_bind.Finalize, out_function: *u64, out_exception: *u64) c_int {
     out_function.* = 0;
@@ -124,18 +125,7 @@ pub export fn jsbay_engine_with_turn(engine_raw: u64, callback: ?local_scope.Loc
     return runScopeOrTurn(engine_raw, true, callback, user_data);
 }
 
-pub fn mapScopeError(err: local_scope.ScopeError) c_int {
-    return switch (err) {
-        error.Exception => API_EXCEPTION,
-        error.InvalidArgument => API_INVALID_ARGUMENT,
-        error.WrongThread => API_WRONG_THREAD,
-        error.InstanceNotFound => API_INSTANCE_NOT_FOUND,
-        error.StaleValue => API_STALE_VALUE,
-        error.OutOfMemory => API_OUT_OF_MEMORY,
-        error.Unsupported => API_UNSUPPORTED,
-        error.LoopFailed => API_LOOP_FAILED,
-    };
-}
+pub const mapScopeError = c_api.abi_status.scopeErrorToStatus;
 
 pub export fn jsbay_scope_mark(scope: u64, out_mark: *u64) c_int {
     local_scope.scopeMark(scope, out_mark) catch |err| return mapScopeError(err);

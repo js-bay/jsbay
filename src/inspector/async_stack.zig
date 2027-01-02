@@ -425,6 +425,7 @@ pub fn onJob(instance_id: i32, phase: i32, kind: []const u8) bool {
 pub fn dropQueuedJobs(instance_id: i32) void {
     mutex.lock();
     defer mutex.unlock();
+    _ = queue_drop_epoch.fetchAdd(1, .acq_rel);
     const queues = if (job_queues) |*value| value else return;
     if (queues.fetchRemove(instance_id)) |entry| {
         var queue = entry.value;
@@ -438,15 +439,26 @@ pub fn dropQueuedJobs(instance_id: i32) void {
 }
 
 fn enqueueJob(instance_id: i32, kind: []const u8) bool {
+    const epoch = queue_drop_epoch.load(.acquire);
     const trace = capture(instance_id);
     mutex.lock();
+    const previous_epoch = enqueue_epoch;
+    enqueue_epoch = epoch;
     const queued = appendJob(instance_id, kind, trace);
+    enqueue_epoch = previous_epoch;
     mutex.unlock();
     if (!queued) if (trace) |parent| freeTrace(parent);
     return queued;
 }
 
+/// Counts queue drops (`dropQueuedJobs` / `deinitInstance`) across instances. `enqueueJob` snapshots it before capturing the trace, and `appendJob` refuses to queue when a drop happened in between, so a concurrent disable or destroy cannot leave an orphaned queue entry. Depth zero alone is not a rejection: the queue seam still records FIFO null-trace placeholders. A drop on another instance can at worst discard one debugger-only parent trace.
+var queue_drop_epoch: std.atomic.Value(u64) = .init(0);
+threadlocal var enqueue_epoch: ?u64 = null;
+
 fn appendJob(instance_id: i32, kind: []const u8, trace: ?Trace) bool {
+    if (enqueue_epoch) |expected| {
+        if (queue_drop_epoch.load(.acquire) != expected) return false;
+    }
     // A native QuickJS job has already been accepted when its phase-0 hook reaches us. Tests use this seam to exercise loss of only this Zig-side metadata entry without affecting the engine's own queue.
     if (@import("../tests/inspector_test_faults.zig").take(instance_id, .async_job_metadata_enqueue)) return false;
     const queues = jobQueues();
@@ -495,6 +507,7 @@ fn popJob(instance_id: i32) Pending {
 pub fn deinitInstance(instance_id: i32) void {
     mutex.lock();
     defer mutex.unlock();
+    _ = queue_drop_epoch.fetchAdd(1, .acq_rel);
     if (job_queues) |*queues| {
         if (queues.fetchRemove(instance_id)) |entry| {
             var queue = entry.value;

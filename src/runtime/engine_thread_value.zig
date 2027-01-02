@@ -61,14 +61,6 @@ pub fn adoptTypedValue(ctx: ActiveEngine.Context, value: ActiveEngine.Value, sta
     return .{ .status = status_exception, .result = null, .err = fallback };
 }
 
-pub fn adoptTypedEval(instance_id: i32, result: @import("../script/typed_eval.zig").Result) Adopted {
-    if (result.out_of_memory) return .{ .status = status_out_of_memory, .result = null, .err = null };
-    const ctx = engine.getContext(instance_id) orelse return .{ .status = status_destroyed, .result = null, .err = null };
-    if (result.exception) |exception| return adoptTypedValue(ctx, exception, status_exception);
-    if (result.value) |value| return adoptTypedValue(ctx, value, status_ok);
-    return .{ .status = status_out_of_memory, .result = null, .err = null };
-}
-
 pub fn adoptEval(res: types.EvalResult) Adopted {
     if (res.err) |err_slice| {
         const owned: ?[]u8 = if (res.err_is_heap)

@@ -315,11 +315,11 @@ pub fn jsbay_qjsWeakAttach(ctx: lifecycle.Context, cell: *@import("../value/refe
 
 pub fn jsbay_qjsWeakGetLive(ctx: lifecycle.Context, cell: *@import("../value/reference.zig").WeakCell) ?value_mod.Value {
     const wd = cell.watcher orelse return null;
-    if (wd.target_collected) return null;
+    if (wd.isCollected()) return null;
     const weak_ref = wd.native_handle orelse return null;
     const live = c_api.jsvm_weak_ref_get_live(ctx, weak_ref);
     if (live == null) {
-        wd.target_collected = true;
+        wd.markCollected();
         return null;
     }
     return live;

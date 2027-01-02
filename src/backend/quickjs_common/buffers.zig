@@ -96,12 +96,27 @@ pub fn create(comptime c: type) type {
             return c.JS_NewTypedArray(ctx, 3, &argv, c.QJS_TYPED_ARRAY_UINT8);
         }
 
+        fn hasPendingException(ctx: ?*qjs.JSContext) bool {
+            const pending = qjs.JS_HasException(ctx);
+            return if (@TypeOf(pending) == bool) pending else pending != 0;
+        }
+
+        fn drainPendingException(ctx: ?*qjs.JSContext) void {
+            if (!hasPendingException(ctx)) return;
+            const pending = qjs.JS_GetException(ctx);
+            if (!c.jsIsNull(pending)) c.jsbay_qjs_JS_FreeValue(ctx, pending);
+        }
+
         /// Return a borrowed visible byte window for an ArrayBuffer or typed-array view. Keep the value alive and do not detach or resize its backing storage while using the pointer.
         pub fn qjsGetBufferView(ctx: ?*qjs.JSContext, val: qjs.JSValue) ?struct { ptr: [*]u8, len: usize } {
             if (c.JS_IsArrayBuffer(ctx, val)) {
                 var size: usize = 0;
                 const p = c.JS_GetArrayBuffer(ctx, &size, val);
                 if (p == null) {
+                    if (hasPendingException(ctx)) {
+                        drainPendingException(ctx);
+                        return null;
+                    }
                     if (size == 0) return .{ .ptr = @ptrFromInt(@alignOf(u8)), .len = 0 };
                     return null;
                 }
@@ -114,14 +129,22 @@ pub fn create(comptime c: type) type {
             var bpe: usize = 0;
             const ab = c.JS_GetTypedArrayBuffer(ctx, val, &offset, &byte_len, &bpe);
             if (c.jsIsException(ab)) {
+                drainPendingException(ctx);
                 c.jsbay_qjs_JS_FreeValue(ctx, ab);
                 return null;
             }
             defer c.jsbay_qjs_JS_FreeValue(ctx, ab);
             var size: usize = 0;
             const base = c.JS_GetArrayBuffer(ctx, &size, ab);
-            if (base == null) return null;
-            if (offset + byte_len > size) return null;
+            if (base == null) {
+                if (hasPendingException(ctx)) {
+                    drainPendingException(ctx);
+                    return null;
+                }
+                if (byte_len == 0 and offset <= size) return .{ .ptr = @ptrFromInt(@alignOf(u8)), .len = 0 };
+                return null;
+            }
+            if (offset > size or byte_len > size - offset) return null;
             return .{ .ptr = base + offset, .len = byte_len };
         }
     };

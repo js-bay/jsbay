@@ -6,9 +6,23 @@ pub fn create(comptime c: type) type {
     const qjs = c.qjs;
 
     return struct {
+        fn hasPendingException(ctx: ?*qjs.JSContext) bool {
+            const pending = qjs.JS_HasException(ctx);
+            return if (@TypeOf(pending) == bool) pending else pending != 0;
+        }
+
+        fn drainPendingException(ctx: ?*qjs.JSContext) void {
+            if (!hasPendingException(ctx)) return;
+            const pending = qjs.JS_GetException(ctx);
+            if (!c.jsIsNull(pending)) c.jsbay_qjs_JS_FreeValue(ctx, pending);
+        }
+
         fn appendCStringLen(ctx: ?*qjs.JSContext, buf: *std.ArrayList(u8), val: qjs.JSValue) bool {
             var len: usize = 0;
-            const ptr = qjs.JS_ToCStringLen(ctx, &len, val) orelse return false;
+            const ptr = qjs.JS_ToCStringLen(ctx, &len, val) orelse {
+                drainPendingException(ctx);
+                return false;
+            };
             defer qjs.JS_FreeCString(ctx, ptr);
             buf.appendSlice(std.heap.c_allocator, ptr[0..len]) catch return false;
             return true;
@@ -47,7 +61,9 @@ pub fn create(comptime c: type) type {
             }
 
             const stack = qjs.JS_GetPropertyStr(ctx, exc, "stack");
-            if (!c.jsIsUndefined(stack) and !c.jsIsNull(stack)) {
+            if (c.jsIsException(stack)) {
+                drainPendingException(ctx);
+            } else if (!c.jsIsUndefined(stack) and !c.jsIsNull(stack)) {
                 var stack_text: std.ArrayList(u8) = .empty;
                 defer stack_text.deinit(std.heap.c_allocator);
                 if (appendCStringLen(ctx, &stack_text, stack)) {
@@ -70,11 +86,13 @@ pub fn create(comptime c: type) type {
         pub fn jsonStringify(ctx: ?*qjs.JSContext, val: qjs.JSValue) ?[]const u8 {
             const json = qjs.JS_JSONStringify(ctx, val, c.JS_UNDEFINED, c.JS_UNDEFINED);
             if (c.jsIsException(json)) {
+                drainPendingException(ctx);
                 c.jsbay_qjs_JS_FreeValue(ctx, json);
                 return null;
             }
             var len: usize = 0;
             const ptr = qjs.JS_ToCStringLen(ctx, &len, json) orelse {
+                drainPendingException(ctx);
                 c.jsbay_qjs_JS_FreeValue(ctx, json);
                 return null;
             };
@@ -85,7 +103,10 @@ pub fn create(comptime c: type) type {
 
         pub fn valueToStringAlloc(allocator: std.mem.Allocator, ctx: ?*qjs.JSContext, val: qjs.JSValue) ?[]u8 {
             var len: usize = 0;
-            const ptr = qjs.JS_ToCStringLen(ctx, &len, val) orelse return null;
+            const ptr = qjs.JS_ToCStringLen(ctx, &len, val) orelse {
+                drainPendingException(ctx);
+                return null;
+            };
             defer qjs.JS_FreeCString(ctx, ptr);
             return allocator.dupe(u8, ptr[0..len]) catch null;
         }

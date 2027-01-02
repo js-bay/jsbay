@@ -138,19 +138,21 @@ pub const Deferred = struct {
 
     /// Release the promise Local and any still-held resolving callbacks. Safe to call multiple times, and safe if the promise was already settled.
     pub fn deinit(self: *Deferred) void {
-        if (backend.active_traits.uses_jsc_c_api) {
-            if (ctxFor(self.instance_id)) |ctx| forgetJscPromise(ctx, self.promise);
-        }
-        if (comptime backend.active_backend == .hermes) {
-            if (ctxFor(self.instance_id)) |ctx| {
-                const c = @import("../backend/hermes/c_api.zig");
-                c.hermes_promise_forget(ctx, self.promise);
-            }
-        }
-        if (comptime backend.active_backend == .jsvm) {
-            if (ctxFor(self.instance_id)) |ctx| {
-                const c = @import("../backend/jsvm/c_api.zig");
-                c.jsvm_promise_forget(ctx, self.promise);
+        if (comptime backend.active_traits.uses_jsc_c_api or backend.active_backend == .hermes or backend.active_backend == .jsvm) {
+            const lease = engine_thread.beginEval(self.instance_id);
+            defer engine.finishEvalEntry(self.instance_id, lease);
+            if (lease.allowed) {
+                if (ctxFor(self.instance_id)) |ctx| {
+                    if (comptime backend.active_traits.uses_jsc_c_api) {
+                        forgetJscPromise(ctx, self.promise);
+                    } else if (comptime backend.active_backend == .hermes) {
+                        const c = @import("../backend/hermes/c_api.zig");
+                        c.hermes_promise_forget(ctx, self.promise);
+                    } else if (comptime backend.active_backend == .jsvm) {
+                        const c = @import("../backend/jsvm/c_api.zig");
+                        c.jsvm_promise_forget(ctx, self.promise);
+                    }
+                }
             }
         }
         self.promise_keep.reset();
@@ -363,10 +365,6 @@ fn escargotObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.
 pub fn dropEscargotErrorObserver(instance_id: i32) void {
     if (comptime backend.active_backend != .escargot) return;
     _ = instance_map.setErrorObserverSlot(instance_id, null, null);
-}
-
-pub fn escargotHasErrorObserver(instance_id: i32) bool {
-    return observerSlot(instance_id) != null;
 }
 
 // ----------------------------------------------------------------------
@@ -771,8 +769,4 @@ fn hermesObserverTrampoline(instance_id: i32, kind: i32, promise_val: backend.Ac
 pub fn dropHermesErrorObserver(instance_id: i32) void {
     if (comptime !backend.isHermesBackend(backend.active_backend)) return;
     _ = instance_map.setErrorObserverSlot(instance_id, null, null);
-}
-
-pub fn hermesHasErrorObserver(instance_id: i32) bool {
-    return observerSlot(instance_id) != null;
 }

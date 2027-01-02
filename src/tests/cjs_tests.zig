@@ -558,6 +558,7 @@ test "cjs: __jsbay_cjsCache isolates identical bodies by filename on disk and in
     defer engine.destroy(id);
     try testing.expect(cjs.install(id, &loader));
     defer cjs.uninstall(id);
+    try testing.expect(cjs.setCacheDir(id, cdir));
 
     const source = "throw new Error('filename-cache-isolation');";
     const persistent_cache = @import("build_options").bytecode_cache;
@@ -610,9 +611,8 @@ fn evalCjsCacheThrow(id: i32, src: []const u8, filename: []const u8, cache_dir: 
     try appendJsStringLiteral(&driver, src);
     try driver.appendSlice(testing.allocator, "\"; __jsbay_cjsCache(src, noopRequire, \"");
     try appendJsStringLiteral(&driver, filename);
-    try driver.appendSlice(testing.allocator, "\", \"");
-    try appendJsStringLiteral(&driver, cache_dir);
     try driver.appendSlice(testing.allocator, "\");");
+    _ = cache_dir;
     const owned = try driver.toOwnedSlice(testing.allocator);
     defer testing.allocator.free(owned);
     return engine.evalScript(id, owned, "<cjs-cache-filename-test>");

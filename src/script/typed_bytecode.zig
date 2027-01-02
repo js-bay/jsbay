@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const backend = @import("../backend.zig");
+const bytecode_envelope = @import("bytecode_envelope.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
@@ -65,16 +66,15 @@ fn compileQuickJs(ctx: ActiveEngine.Context, source: []const u8, filename: []con
         return .{ .exception = module.qjs.JS_GetException(ctx) };
     defer module.qjs.js_free(ctx, raw);
 
-    const owned = std.heap.c_allocator.alloc(u8, raw_len) catch return .{ .out_of_memory = true };
-    @memcpy(owned, raw[0..raw_len]);
+    const owned = bytecode_envelope.wrap(std.heap.c_allocator, raw[0..raw_len]) catch return .{ .out_of_memory = true };
     return .{ .bytes = owned };
 }
 
 fn runQuickJs(ctx: ActiveEngine.Context, bytes: []const u8) Result {
     const module = backend.ActiveEngineModule;
-    if (bytes.len == 0) return .{ .invalid_argument = true };
+    const payload = bytecode_envelope.unwrap(bytes) orelse return .{ .invalid_argument = true };
 
-    const compiled = module.qjs.JS_ReadObject(ctx, bytes.ptr, bytes.len, 1);
+    const compiled = module.qjs.JS_ReadObject(ctx, payload.ptr, payload.len, 1);
     if (module.c_api.jsIsException(compiled)) return .{ .exception = module.qjs.JS_GetException(ctx) };
     // JS_EvalFunction consumes `compiled`, including when execution throws.
     const value = module.qjs.JS_EvalFunction(ctx, compiled);

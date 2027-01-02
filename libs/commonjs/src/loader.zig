@@ -30,6 +30,10 @@ pub fn resolveSpecifier(
     specifier: []const u8,
     referrer: []const u8,
 ) !ResolvedId {
+    // Reject embedded NUL bytes before passing C strings to host callbacks.
+    if (std.mem.indexOfScalar(u8, specifier, 0) != null or std.mem.indexOfScalar(u8, referrer, 0) != null) {
+        return .{ .id = specifier, .allocator = allocator, .buf = null };
+    }
     const resolve = loader.vtable.resolve orelse {
         return .{ .id = specifier, .allocator = allocator, .buf = null };
     };
@@ -54,6 +58,7 @@ pub fn resolveSpecifier(
 }
 
 pub fn loadSource(allocator: std.mem.Allocator, loader: *const Loader, canonical_id: []const u8) std.mem.Allocator.Error!?[]u8 {
+    if (std.mem.indexOfScalar(u8, canonical_id, 0) != null) return null;
     const id_z = try allocator.dupeSentinel(u8, canonical_id, 0);
     defer allocator.free(id_z);
 

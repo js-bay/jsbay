@@ -1,4 +1,5 @@
 const std = @import("std");
+const zig_scope = @import("../zig_scope.zig");
 const api_value = @import("../abi/api_value.zig");
 const backend = @import("../backend.zig");
 const c_api = @import("../c_api.zig");
@@ -2352,10 +2353,10 @@ test "zig_scope: typed native Scope executes turn ops, batching, and typed excep
         json_len: usize = 0,
     };
     var ctx = Ctx{ .key_val = key_val };
-    try local_scope.zig_scope.withTurn(id, &ctx, struct {
-        fn run(s: *local_scope.zig_scope.Scope, st: *Ctx) !void {
+    try zig_scope.withTurn(id, &ctx, struct {
+        fn run(s: *zig_scope.Scope, st: *Ctx) !void {
             const obj = try s.newObject();
-            try s.setKey(obj, st.key_val, local_scope.zig_scope.Scope.int32(42));
+            try s.setKey(obj, st.key_val, zig_scope.Scope.int32(42));
             const got = try s.getKey(obj, st.key_val);
             st.sum = try s.toNumber(got);
             st.json_len = try s.toJsonInto(obj, &st.json_buf);
@@ -2669,4 +2670,74 @@ test "c_api: rejected property writes on frozen objects throw instead of succeed
     var probe = RejectedWriteProbe{ .key_mark = key_mark };
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, RejectedWriteProbe.run, &probe));
     try std.testing.expect(!probe.failed);
+}
+
+const ArmedDeadlineFastPathProbe = struct {
+    fn_ok_hv: u64,
+    fn_spin_hv: u64,
+    pre_call_ok: bool = false,
+    pre_json_ok: bool = false,
+    spin_status: c_int = -1,
+    spin_has_exc: bool = false,
+    post_call_status: c_int = -1,
+    post_json_status: c_int = -1,
+
+    fn run(scope: u64, raw: ?*anyopaque) callconv(.c) c_int {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        var fn_ok: u64 = 0;
+        var fn_spin: u64 = 0;
+        if (c_api.jsbay_local_import(scope, self.fn_ok_hv, &fn_ok) != API_OK or
+            c_api.jsbay_local_import(scope, self.fn_spin_hv, &fn_spin) != API_OK)
+        {
+            return API_INVALID_ARGUMENT;
+        }
+        var res: u64 = 0;
+        var exc: u64 = 0;
+        var num: f64 = 0;
+        if (c_api.jsbay_local_call_1(scope, fn_ok, hyper_value.VAL_UNDEFINED.raw, hyper_value.Value.fromInt32(20).raw, &res, &exc) == API_OK and
+            exc == 0 and
+            c_api.jsbay_local_to_number(scope, res, &num) == API_OK and
+            num == 21.0)
+        {
+            self.pre_call_ok = true;
+        }
+        var parsed: u64 = 0;
+        exc = 0;
+        if (c_api.jsbay_local_new_json(scope, textArg("{\"ok\":true}"), &parsed, &exc) == API_OK and exc == 0) {
+            self.pre_json_ok = true;
+        }
+        res = 0;
+        exc = 0;
+        self.spin_status = c_api.jsbay_local_call_1(scope, fn_spin, hyper_value.VAL_UNDEFINED.raw, hyper_value.Value.fromInt32(1).raw, &res, &exc);
+        self.spin_has_exc = exc != 0;
+        res = 0;
+        exc = 0;
+        self.post_call_status = c_api.jsbay_local_call_1(scope, fn_ok, hyper_value.VAL_UNDEFINED.raw, hyper_value.Value.fromInt32(1).raw, &res, &exc);
+        parsed = 0;
+        exc = 0;
+        self.post_json_status = c_api.jsbay_local_new_json(scope, textArg("{\"after\":1}"), &parsed, &exc);
+        return API_OK;
+    }
+};
+
+test "c_api: local_call_1 and local_new_json honor armed execution_time_limit before and after expiry" {
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    const fn_ok_hv = try evalLocal(id, "(function(x){ return x + 1; })");
+    defer _ = c_api.jsbay_value_release(fn_ok_hv);
+    const fn_spin_hv = try evalLocal(id, "(function(x){ while (x > 0) {} return x; })");
+    defer _ = c_api.jsbay_value_release(fn_spin_hv);
+
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 40));
+    var probe = ArmedDeadlineFastPathProbe{ .fn_ok_hv = fn_ok_hv, .fn_spin_hv = fn_spin_hv };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_turn(id, ArmedDeadlineFastPathProbe.run, &probe));
+    try std.testing.expect(probe.pre_call_ok);
+    try std.testing.expect(probe.pre_json_ok);
+    try std.testing.expectEqual(API_EXCEPTION, probe.spin_status);
+    try std.testing.expect(probe.spin_has_exc);
+    try std.testing.expectEqual(API_EXCEPTION, probe.post_call_status);
+    try std.testing.expectEqual(API_EXCEPTION, probe.post_json_status);
+
+    try std.testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 0));
 }

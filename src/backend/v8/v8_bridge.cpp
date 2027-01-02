@@ -65,6 +65,7 @@ enum : uint32_t {
     kFlagLazyPrimitive = 1u << 7,
     kFlagBorrowedLocal = 1u << 8,
     kFlagStackBorrowed = 1u << 9,
+    kFlagWeakBorrowed = 1u << 10,
 };
 
 int kNullSentinelStorage = 0;
@@ -109,6 +110,8 @@ inline int32_t jsDoubleToInt32(double d) {
     return static_cast<int32_t>(static_cast<uint32_t>(rem));
 }
 
+struct WeakNode;
+
 struct V8ValBox {
     v8::Isolate *isolate = nullptr;
     v8::Global<v8::Value> global;
@@ -120,6 +123,7 @@ struct V8ValBox {
     V8ValBox *prev = nullptr;
     V8ValBox *next = nullptr;
     bool unlinked = false;
+    WeakNode *borrowed_weak = nullptr;
 };
 
 struct TlsBoxPool {
@@ -152,6 +156,7 @@ inline V8ValBox *allocBox() {
         b->prev = nullptr;
         b->next = nullptr;
         b->unlinked = false;
+        b->borrowed_weak = nullptr;
         return b;
     }
     return new (std::nothrow) V8ValBox();
@@ -180,6 +185,9 @@ struct WeakNode {
     bool fired = false;
     WeakNode *prev = nullptr;
     WeakNode *next = nullptr;
+    V8ValBox *borrowed = nullptr;
+
+    ~WeakNode() { delete borrowed; }
 };
 
 struct ExternalBox {
@@ -390,9 +398,12 @@ struct JsbayV8Context {
     v8::Global<v8::Function> pristine_stringify;
     v8::Global<v8::Function> pristine_parse;
     v8::Global<v8::Function> pristine_object_keys;
+    // Pristine Reflect.set captured at context creation: strict [[Set]] that keeps a primitive receiver as the setter's this (ignore page-replaced Reflect).
+    v8::Global<v8::Function> pristine_reflect_set;
     v8::Global<v8::Object> pristine_v8_console;
     v8::Global<v8::Function> pristine_ta_includes;
     v8::Global<v8::Function> pristine_dv_byte_length;
+    v8::Global<v8::Function> pristine_function_bind;
     v8::Global<v8::ObjectTemplate> tmpl_internal1;
     v8::Global<v8::ObjectTemplate> tmpl_host_obj;
     void *opaque = nullptr;
@@ -403,6 +414,7 @@ struct JsbayV8Context {
     V8ValBox *boxes_head = nullptr;
     V8KeyBox *keys_head = nullptr;
     WeakNode *weak_head = nullptr;
+    WeakNode *weak_ref_head = nullptr;
     V8RootIdentity *root_id_head = nullptr;
     ExternalBox *ext_head = nullptr;
     NativeFnBox *fn_head = nullptr;
@@ -580,6 +592,11 @@ v8::Local<v8::Value> toLocal(JsbayV8Context *c, V8Value v) {
     if (v == kFalseSentinel) return v8::False(isolate);
     if (v == kTrueSentinel) return v8::True(isolate);
     auto *box = static_cast<V8ValBox *>(v);
+    if ((box->flags & kFlagWeakBorrowed) != 0) {
+        WeakNode *node = box->borrowed_weak;
+        if (!node || !node->ctx || node->fired || node->weak.IsEmpty()) return v8::Undefined(isolate);
+        return node->weak.Get(isolate);
+    }
     if ((box->flags & kFlagBorrowedLocal) != 0) return box->borrowed_local;
     if ((box->flags & kFlagLazyPrimitive) != 0) return v8::Number::New(isolate, box->num_val);
     if (box->unlinked || box->global.IsEmpty()) return v8::Undefined(isolate);
@@ -2332,6 +2349,23 @@ extern "C" JsbayV8Context *v8_context_new(JsbayV8Runtime *rt) {
             c->pristine_object_keys.Reset(rt->isolate, keys_fn.As<v8::Function>());
         }
     }
+    v8::Local<v8::Value> reflect_val;
+    if (global->Get(ctx, newV8String(rt->isolate, "Reflect", 7)).ToLocal(&reflect_val) && reflect_val->IsObject()) {
+        v8::Local<v8::Value> set_fn;
+        if (reflect_val.As<v8::Object>()->Get(ctx, newV8String(rt->isolate, "set", 3)).ToLocal(&set_fn) && set_fn->IsFunction()) {
+            c->pristine_reflect_set.Reset(rt->isolate, set_fn.As<v8::Function>());
+        }
+    }
+    v8::Local<v8::Value> fn_ctor_val;
+    if (global->Get(ctx, newV8String(rt->isolate, "Function", 8)).ToLocal(&fn_ctor_val) && fn_ctor_val->IsObject()) {
+        v8::Local<v8::Value> proto_val;
+        if (fn_ctor_val.As<v8::Object>()->Get(ctx, newV8String(rt->isolate, "prototype", 9)).ToLocal(&proto_val) && proto_val->IsObject()) {
+            v8::Local<v8::Value> bind_fn;
+            if (proto_val.As<v8::Object>()->Get(ctx, newV8String(rt->isolate, "bind", 4)).ToLocal(&bind_fn) && bind_fn->IsFunction()) {
+                c->pristine_function_bind.Reset(rt->isolate, bind_fn.As<v8::Function>());
+            }
+        }
+    }
     v8::Local<v8::Value> console_val;
     if (global->Get(ctx, newV8String(rt->isolate, "console", 7)).ToLocal(&console_val) && console_val->IsObject()) {
         c->pristine_v8_console.Reset(rt->isolate, console_val.As<v8::Object>());
@@ -2373,6 +2407,13 @@ extern "C" void v8_context_free(JsbayV8Context *c) {
             unlinkNode(c->weak_head, n);
             n->ctx = nullptr;
             releaseWeakNode(n);
+            delete n;
+        }
+        while (WeakNode *n = c->weak_ref_head) {
+            unlinkNode(c->weak_ref_head, n);
+            n->ctx = nullptr;
+            n->fired = true;
+            n->weak.Reset();
             delete n;
         }
         while (ExternalBox *e = c->ext_head) {
@@ -2462,6 +2503,7 @@ extern "C" void v8_context_free(JsbayV8Context *c) {
         c->pristine_stringify.Reset();
         c->pristine_parse.Reset();
         c->pristine_object_keys.Reset();
+        c->pristine_reflect_set.Reset();
         c->pristine_v8_console.Reset();
         c->pristine_ta_includes.Reset();
         c->pristine_dv_byte_length.Reset();
@@ -2695,6 +2737,15 @@ extern "C" V8Value v8_new_array(JsbayV8Context *c, uint32_t len) {
 extern "C" V8Value v8_dup(JsbayV8Context *c, V8Value v) {
     if (isPrimitiveSentinel(v)) return v;
     auto *box = static_cast<V8ValBox *>(v);
+    if ((box->flags & kFlagWeakBorrowed) != 0) {
+        WeakNode *node = box->borrowed_weak;
+        if (!node || !node->ctx || !node->ctx->rt || node->fired || node->weak.IsEmpty()) return nullptr;
+        JsbayV8Context *owner = node->ctx;
+        ScopeGuard guard(owner);
+        v8::Local<v8::Value> lv = node->weak.Get(owner->rt->isolate);
+        if (lv.IsEmpty()) return nullptr;
+        return retainLocal(owner, lv);
+    }
     if ((box->flags & kFlagStackBorrowed) != 0) {
         JsbayV8Context *owner = box->owner_ctx ? box->owner_ctx : c;
         if (!owner || !owner->rt) return nullptr;
@@ -2715,7 +2766,7 @@ extern "C" V8Value v8_dup(JsbayV8Context *c, V8Value v) {
 extern "C" void v8_free_value(JsbayV8Context *c, V8Value v) {
     if (isPrimitiveSentinel(v)) return;
     auto *box = static_cast<V8ValBox *>(v);
-    if ((box->flags & kFlagStackBorrowed) != 0) return;
+    if ((box->flags & (kFlagStackBorrowed | kFlagWeakBorrowed)) != 0) return;
     if (box->refcount.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (!box->unlinked && box->owner_ctx && (!c || c == box->owner_ctx)) {
         JsbayV8Context *owner = box->owner_ctx;
@@ -2917,6 +2968,40 @@ extern "C" V8Value v8_get_property(JsbayV8Context *c, V8Value obj, const char *k
     if (!target->Get(ctx, newV8String(isolate, key, std::strlen(key))).ToLocal(&prop)) return nullptr;
     return retainLocal(c, prop);
 }
+
+// Strict property write (OrdinarySet with Throw=true), matching the other backends:
+//  - null/undefined receivers throw TypeError via ToObject;
+//  - other primitive receivers are boxed only for the lookup, while an inherited setter still receives the original primitive as `this`; a write that no setter handles creates no property and is rejected;
+//  - a rejected write (frozen/non-writable/sealed/proxy trap returning false) throws TypeError instead of silently succeeding as V8's sloppy Object::Set does.
+//
+// Returns true on success. On failure returns false and stores the exception in *out_exc (empty when the failure carries no JS exception, e.g. termination).
+static bool v8StrictSet(JsbayV8Context *c, v8::Local<v8::Context> ctx, v8::Local<v8::Value> base,
+                        v8::Local<v8::Value> key, v8::Local<v8::Value> val, v8::TryCatch &tc,
+                        v8::Local<v8::Value> *out_exc) {
+    v8::Isolate *isolate = c->rt->isolate;
+    *out_exc = v8::Local<v8::Value>();
+    if (base.IsEmpty() || key.IsEmpty()) return false;
+    if (val.IsEmpty()) val = v8::Undefined(isolate);
+    v8::Local<v8::Object> target;
+    if (!base->ToObject(ctx).ToLocal(&target)) {
+        if (tc.HasCaught()) *out_exc = tc.Exception();
+        return false;
+    }
+    if (c->pristine_reflect_set.IsEmpty()) return false;
+    const bool primitive_receiver = !base->IsObject();
+    v8::Local<v8::Value> args[4] = {target, key, val, base};
+    v8::Local<v8::Value> result;
+    if (!c->pristine_reflect_set.Get(isolate)->Call(ctx, v8::Undefined(isolate), primitive_receiver ? 4 : 3, args).ToLocal(&result)) {
+        if (tc.HasCaught()) *out_exc = tc.Exception();
+        return false;
+    }
+    if (!result->BooleanValue(isolate)) {
+        *out_exc = v8::Exception::TypeError(newV8String(isolate, "cannot assign to read only property", 34));
+        return false;
+    }
+    return true;
+}
+
 extern "C" bool v8_set_property(JsbayV8Context *c, V8Value obj, const char *key, V8Value val) {
     if (!c || !c->rt || !obj || obj == kNullSentinel || !key) return false;
     ScopeGuard guard(c);
@@ -3063,6 +3148,13 @@ extern "C" bool v8_strict_equal(JsbayV8Context *c, V8Value a, V8Value b) {
     if (!c || !c->rt) return a == b;
     ScopeGuard guard(c);
     return toLocal(c, a)->StrictEquals(toLocal(c, b));
+}
+extern "C" bool v8_same_value(JsbayV8Context *c, V8Value a, V8Value b) {
+    if (isUndefinedLike(a) && isUndefinedLike(b)) return true;
+    if (isPrimitiveSentinel(a) || isPrimitiveSentinel(b)) return a == b;
+    if (!c || !c->rt) return a == b;
+    ScopeGuard guard(c);
+    return toLocal(c, a)->SameValue(toLocal(c, b));
 }
 extern "C" V8Value v8_new_symbol(JsbayV8Context *c, const char *desc, size_t desc_len) {
     if (!c || !c->rt) return nullptr;
@@ -3731,14 +3823,9 @@ extern "C" V8OpResult v8_set_key_result(JsbayV8Context *c, V8Value obj, void *ke
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!toLocal(c, obj)->ToObject(ctx).ToLocal(&target)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, kbox->key.Get(isolate), toLocal(c, val)).To(&ok)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, toLocal(c, obj), kbox->key.Get(isolate), toLocal(c, val), tc, &exc)) {
+        if (!exc.IsEmpty()) out.exception = retainLocal(c, exc);
         return out;
     }
     out.value = kUndefinedSentinel;
@@ -3839,13 +3926,9 @@ extern "C" V8LocalValueC v8_set_key_local(JsbayV8Context *c, V8LocalValueC obj, 
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, kbox->key.Get(isolate), bridgeValToV8Local(isolate, c, val)).To(&ok)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, bridgeValToV8Local(isolate, c, obj), kbox->key.Get(isolate), bridgeValToV8Local(isolate, c, val), tc, &exc)) {
+        return exc.IsEmpty() ? out : v8LocalToBridgeResult(c, exc, 1);
     }
     out.status = 0;
     out.kind = 1;
@@ -3901,13 +3984,9 @@ extern "C" V8LocalValueC v8_set_index_local(JsbayV8Context *c, V8LocalValueC obj
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!bridgeValToV8Local(isolate, c, obj)->ToObject(ctx).ToLocal(&target)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, index, bridgeValToV8Local(isolate, c, val)).To(&ok)) {
-        return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, bridgeValToV8Local(isolate, c, obj), v8::Integer::NewFromUnsigned(isolate, index), bridgeValToV8Local(isolate, c, val), tc, &exc)) {
+        return exc.IsEmpty() ? out : v8LocalToBridgeResult(c, exc, 1);
     }
     out.status = 0;
     out.kind = 1;
@@ -3932,9 +4011,15 @@ extern "C" V8LocalValueC v8_call_local(JsbayV8Context *c, V8Value fn, V8LocalVal
         argv_ptr[i] = args ? bridgeValToV8Local(isolate, c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
     v8::Local<v8::Value> recv = bridgeValToV8Local(isolate, c, this_val);
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!fn_lv.As<v8::Function>()->Call(ctx, recv, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+        }
         return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
     }
     return v8LocalToBridgeResult(c, res, 0);
@@ -3957,9 +4042,15 @@ extern "C" V8LocalValueC v8_construct_local(JsbayV8Context *c, V8Value ctor, con
     for (size_t i = 0; i < argc; ++i) {
         argv_ptr[i] = args ? bridgeValToV8Local(isolate, c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!lv.As<v8::Object>()->CallAsConstructor(ctx, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            return v8LocalToBridgeResult(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)), 1);
+        }
         return tc.HasCaught() ? v8LocalToBridgeResult(c, tc.Exception(), 1) : out;
     }
     return v8LocalToBridgeResult(c, res, 0);
@@ -3972,14 +4063,9 @@ extern "C" V8OpResult v8_set_index_result(JsbayV8Context *c, V8Value obj, uint32
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!toLocal(c, obj)->ToObject(ctx).ToLocal(&target)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    bool ok = false;
-    if (!target->Set(ctx, index, toLocal(c, val)).To(&ok)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, toLocal(c, obj), v8::Integer::NewFromUnsigned(isolate, index), toLocal(c, val), tc, &exc)) {
+        if (!exc.IsEmpty()) out.exception = retainLocal(c, exc);
         return out;
     }
     out.value = kUndefinedSentinel;
@@ -4304,17 +4390,12 @@ extern "C" V8OpResult v8_set_property_result(JsbayV8Context *c, V8Value obj, con
     v8::Isolate *isolate = c->rt->isolate;
     v8::Local<v8::Context> ctx = c->context.Get(isolate);
     v8::TryCatch tc(isolate);
-    v8::Local<v8::Object> target;
-    if (!toLocal(c, obj)->ToObject(ctx).ToLocal(&target)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+    v8::Local<v8::Value> exc;
+    if (!v8StrictSet(c, ctx, toLocal(c, obj), newV8String(isolate, key, std::strlen(key)), toLocal(c, val), tc, &exc)) {
+        if (!exc.IsEmpty()) out.exception = retainLocal(c, exc);
         return out;
     }
-    bool ok = false;
-    if (!target->Set(ctx, newV8String(isolate, key, std::strlen(key)), toLocal(c, val)).To(&ok)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
-        return out;
-    }
-    out.value = v8_new_bool(c, ok);
+    out.value = kUndefinedSentinel;
     return out;
 }
 extern "C" V8OpResult v8_call_result(JsbayV8Context *c, V8Value fn, V8Value this_val, const V8Value *args, size_t argc) {
@@ -4335,10 +4416,18 @@ extern "C" V8OpResult v8_call_result(JsbayV8Context *c, V8Value fn, V8Value this
         argv_ptr[i] = (args && args[i]) ? toLocal(c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
     v8::Local<v8::Value> recv = this_val ? toLocal(c, this_val) : v8::Undefined(isolate).As<v8::Value>();
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        return out;
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!fn_lv.As<v8::Function>()->Call(ctx, recv, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        } else if (tc.HasCaught()) {
+            out.exception = retainLocal(c, tc.Exception());
+        }
         return out;
     }
     out.value = retainLocal(c, res);
@@ -4361,10 +4450,18 @@ extern "C" V8OpResult v8_construct(JsbayV8Context *c, V8Value ctor, const V8Valu
     for (size_t i = 0; i < argc; ++i) {
         argv_ptr[i] = (args && args[i]) ? toLocal(c, args[i]) : v8::Undefined(isolate).As<v8::Value>();
     }
+    if (c->rt->terminate_requested.load(std::memory_order_acquire)) {
+        out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        return out;
+    }
     v8::TryCatch tc(isolate);
     v8::Local<v8::Value> res;
     if (!lv.As<v8::Object>()->CallAsConstructor(ctx, static_cast<int>(argc), argc > 0 ? argv_ptr : nullptr).ToLocal(&res)) {
-        if (tc.HasCaught()) out.exception = retainLocal(c, tc.Exception());
+        if (tc.HasTerminated() || c->rt->terminate_requested.load(std::memory_order_acquire)) {
+            out.exception = retainLocal(c, v8::Exception::Error(newV8String(isolate, "Script execution terminated", 28)));
+        } else if (tc.HasCaught()) {
+            out.exception = retainLocal(c, tc.Exception());
+        }
         return out;
     }
     out.value = retainLocal(c, res);
@@ -4656,6 +4753,99 @@ extern "C" bool v8_weak_attach_finalizer(JsbayV8Context *c, V8Value target, void
     node->weak.Reset(c->rt->isolate, lv);
     node->weak.SetWeak(node, weakNodeCallback, v8::WeakCallbackType::kParameter);
     return true;
+}
+
+void weakRefPass2(const v8::WeakCallbackInfo<WeakNode> &data) {
+    WeakNode *node = data.GetParameter();
+    node->fired = true;
+}
+
+void weakRefCallback(const v8::WeakCallbackInfo<WeakNode> &data) {
+    WeakNode *node = data.GetParameter();
+    node->weak.Reset();
+    data.SetSecondPassCallback(weakRefPass2);
+}
+
+extern "C" void *v8_weak_ref_create(JsbayV8Context *c, V8Value target) {
+    if (!c || !c->rt || !target || target == kNullSentinel) return nullptr;
+    ScopeGuard guard(c);
+    v8::Local<v8::Value> lv = toLocal(c, target);
+    if (!lv->IsObject()) return nullptr;
+    auto *node = new (std::nothrow) WeakNode{};
+    if (!node) return nullptr;
+    auto *box = new (std::nothrow) V8ValBox();
+    if (!box) {
+        delete node;
+        return nullptr;
+    }
+    box->isolate = c->rt->isolate;
+    box->flags = valueTypeFlags(lv) | kFlagWeakBorrowed;
+    box->owner_ctx = c;
+    box->unlinked = true;
+    box->borrowed_weak = node;
+    node->borrowed = box;
+    node->ctx = c;
+    node->user_data = nullptr;
+    node->fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(c->box_mu);
+        linkNode(c->weak_ref_head, node);
+    }
+    node->weak.Reset(c->rt->isolate, lv);
+    node->weak.SetWeak(node, weakRefCallback, v8::WeakCallbackType::kParameter);
+    return node;
+}
+
+extern "C" bool v8_weak_ref_is_collected(const void *weak_ref) {
+    const auto *node = static_cast<const WeakNode *>(weak_ref);
+    return !node || node->fired || node->weak.IsEmpty();
+}
+
+extern "C" V8Value v8_weak_ref_get_live(JsbayV8Context *c, void *weak_ref) {
+    auto *node = static_cast<WeakNode *>(weak_ref);
+    if (!c || !c->rt || !node || node->fired || node->weak.IsEmpty()) return nullptr;
+    ScopeGuard guard(c);
+    v8::Local<v8::Value> lv = node->weak.Get(c->rt->isolate);
+    if (lv.IsEmpty()) {
+        node->fired = true;
+        return nullptr;
+    }
+    if (!node->borrowed) {
+        auto *box = new (std::nothrow) V8ValBox();
+        if (!box) return nullptr;
+        box->isolate = c->rt->isolate;
+        box->flags = valueTypeFlags(lv) | kFlagWeakBorrowed;
+        box->owner_ctx = c;
+        box->unlinked = true;
+        box->borrowed_weak = node;
+        node->borrowed = box;
+    }
+    return node->borrowed;
+}
+
+extern "C" void v8_weak_ref_release(JsbayV8Context *c, void *weak_ref) {
+    auto *node = static_cast<WeakNode *>(weak_ref);
+    if (!node) return;
+    if (c && node->ctx == c) {
+        std::lock_guard<std::mutex> lock(c->box_mu);
+        if (node->ctx == c) {
+            unlinkNode(c->weak_ref_head, node);
+            node->ctx = nullptr;
+        }
+    } else if (node->ctx) {
+        std::lock_guard<std::mutex> lock(node->ctx->box_mu);
+        unlinkNode(node->ctx->weak_ref_head, node);
+        node->ctx = nullptr;
+    }
+    node->fired = true;
+    node->weak.Reset();
+    delete node;
+}
+
+extern "C" V8Value v8_get_pristine_bind(JsbayV8Context *c) {
+    if (!c || !c->rt || c->pristine_function_bind.IsEmpty()) return nullptr;
+    ScopeGuard guard(c);
+    return retainLocal(c, c->pristine_function_bind.Get(c->rt->isolate));
 }
 
 extern "C" V8RootIdentity *v8_root_identity_create(JsbayV8Context *c, V8Value v) {

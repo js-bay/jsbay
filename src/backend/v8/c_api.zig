@@ -170,6 +170,7 @@ pub extern fn v8_set_index(ctx: ?*Context, obj: Value, index: u32, val: Value) b
 pub extern fn v8_set_length(ctx: ?*Context, obj: Value, length: u32) bool;
 pub extern fn v8_define_data_property(ctx: ?*Context, obj: Value, key: [*:0]const u8, val: Value, writable: bool) bool;
 pub extern fn v8_strict_equal(ctx: ?*Context, a: Value, b: Value) bool;
+pub extern fn v8_same_value(ctx: ?*Context, a: Value, b: Value) bool;
 pub extern fn v8_new_symbol(ctx: ?*Context, desc: ?[*]const u8, desc_len: usize) Value;
 pub extern fn v8_symbol_for(ctx: ?*Context, key: ?[*]const u8, key_len: usize) Value;
 
@@ -270,6 +271,11 @@ pub extern fn v8_new_external(ctx: ?*Context, ptr: ?*anyopaque, fin: ?ExternalFi
 pub extern fn v8_get_external(ctx: ?*Context, v: Value) ?*anyopaque;
 pub extern fn v8_is_external(ctx: ?*Context, v: Value) bool;
 pub extern fn v8_weak_attach_finalizer(ctx: ?*Context, target: Value, user_data: ?*anyopaque, cb: WeakFinalizer) bool;
+pub extern fn v8_weak_ref_create(ctx: ?*Context, target: Value) ?*anyopaque;
+pub extern fn v8_weak_ref_is_collected(weak_ref: ?*const anyopaque) bool;
+pub extern fn v8_weak_ref_get_live(ctx: ?*Context, weak_ref: ?*anyopaque) Value;
+pub extern fn v8_weak_ref_release(ctx: ?*Context, weak_ref: ?*anyopaque) void;
+pub extern fn v8_get_pristine_bind(ctx: ?*Context) Value;
 
 pub const RootIdentity = opaque {};
 pub extern fn v8_root_identity_create(ctx: ?*Context, v: Value) ?*RootIdentity;

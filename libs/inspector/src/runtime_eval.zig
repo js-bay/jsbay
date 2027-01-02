@@ -114,6 +114,27 @@ pub fn Module(comptime Host: type) type {
             }
         }
 
+        fn deleteSentinelProperty(state: *InspectorState, ctx: ActiveEngine.Context, global: ActiveEngine.Value, comptime sentinel: [:0]const u8) void {
+            if (comptime backend.isQuickJsApiBackend(backend.active_backend)) {
+                const qjs = backend.ActiveEngineModule.qjs;
+                const atom = qjs.JS_NewAtomLen(ctx, sentinel.ptr, sentinel.len);
+                defer qjs.JS_FreeAtom(ctx, atom);
+                _ = qjs.JS_DeleteProperty(ctx, global, atom, 0);
+            } else if (comptime backend.isJscApiBackend(backend.active_backend)) {
+                const jsc = backend.ActiveEngineModule.jsc;
+                const prop = jsc.JSStringCreateWithUTF8CString(sentinel.ptr);
+                defer jsc.JSStringRelease(prop);
+                var exc: jsc.JSValueRef = null;
+                _ = jsc.JSObjectDeleteProperty(@ptrCast(ctx), @ptrCast(@constCast(global)), prop, &exc);
+            } else {
+                const del_res = engine.evalScriptWithOptions(state.instance_id, "delete globalThis." ++ sentinel, "<inspector>", .{ .report_uncaught = false });
+                if (del_res.result) |s| std.c.free(@constCast(s.ptr));
+                if (del_res.err_is_heap) {
+                    if (del_res.err) |e| std.c.free(@constCast(e.ptr));
+                }
+            }
+        }
+
         fn runEvaluate(box: *RequestBox, ctx: ActiveEngine.Context) void {
             const state = box.state;
 
@@ -143,6 +164,7 @@ pub fn Module(comptime Host: type) type {
             const global = ActiveEngine.getGlobalObject(ctx);
             defer ActiveEngine.freeValue(ctx, global);
             const value_opt = ActiveEngine.getPropertyVal(ctx, global, sentinel);
+            deleteSentinelProperty(state, ctx, global, sentinel);
 
             if (box.await_promise) {
                 if (value_opt) |value| {
@@ -360,7 +382,9 @@ pub fn Module(comptime Host: type) type {
 
             const global = ActiveEngine.getGlobalObject(ctx);
             defer ActiveEngine.freeValue(ctx, global);
-            const fn_val = ActiveEngine.getPropertyVal(ctx, global, sentinel) orelse {
+            const fn_val_opt = ActiveEngine.getPropertyVal(ctx, global, sentinel);
+            deleteSentinelProperty(state, ctx, global, sentinel);
+            const fn_val = fn_val_opt orelse {
                 sendEvalException(state, box.session_id, box.request_id, "functionDeclaration did not evaluate to a function");
                 return;
             };

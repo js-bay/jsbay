@@ -1,5 +1,6 @@
 //! Backend value boxing, unboxing, operand resolution, and type-error adaptation.
 const std = @import("std");
+const backend_native = @import("../backend.zig").native;
 const builtin = @import("builtin");
 const ls = @import("local_scope.zig");
 const backend = ls.backend;
@@ -83,9 +84,9 @@ noinline fn boxQjsRefValue(frame: *LocalFrame, raw_val: ActiveEngine.Value, owne
 }
 
 pub fn boxJscValue(frame: *LocalFrame, raw_val: ActiveEngine.Value) ?u64 {
-    const m = @import("../backend/jsc.zig");
-    const common = @import("../backend/jsc/common.zig");
-    const jsc_val = @import("../backend/jsc/value.zig");
+    const m = backend_native.jsc;
+    const common = backend_native.jsc_common;
+    const jsc_val = backend_native.jsc_value;
     if (raw_val == null) return hyper_value.VAL_UNDEFINED.raw;
     if (common.isSentinel(raw_val)) return hyper_value.VAL_NULL.raw;
     if (comptime @sizeOf(usize) == 8) {
@@ -159,8 +160,8 @@ pub fn captureProtectedBackendResult(frame: *LocalFrame, val: ActiveEngine.Value
         return boxQjsValue(frame, val, true);
     }
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
-        const common = @import("../backend/jsc/common.zig");
+        const m = backend_native.jsc;
+        const common = backend_native.jsc_common;
         if (val == null) return hyper_value.VAL_UNDEFINED.raw;
         if (common.isSentinel(val)) return hyper_value.VAL_NULL.raw;
         const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
@@ -267,7 +268,7 @@ pub fn promoteJscStringSlot(owner: *LocalFrame, slot_idx: usize, raw_str_ptr: Ac
         _ = .{ owner, slot_idx };
         return raw_str_ptr;
     }
-    const m = @import("../backend/jsc.zig");
+    const m = backend_native.jsc;
     const ctx_ref: m.jsc.JSContextRef = @ptrCast(owner.ctx);
     const js_str: m.jsc.JSStringRef = @ptrFromInt(@intFromPtr(raw_str_ptr));
     const val = m.jsc.JSValueMakeString(ctx_ref, js_str) orelse return null;
@@ -338,13 +339,22 @@ pub inline fn resolveLocalOperandImpl(frame: *LocalFrame, raw: u64, pin_slot: bo
         const m = backend.ActiveEngineModule;
         if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
             if (hv.isInt32()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32()) } };
-            if (hv.isDouble()) return .{ .ok = .{ .val = .{ .u = .{ .float64 = hv.asFloat() }, .tag = m.qjs.JS_TAG_FLOAT64 } } };
+            if (hv.isDouble()) {
+                const d = hv.asFloat();
+                if (d >= -2147483648.0 and d <= 2147483647.0) {
+                    const i: i32 = @intFromFloat(d);
+                    if (@as(f64, @floatFromInt(i)) == d and @as(u64, @bitCast(d)) != 0x8000_0000_0000_0000) {
+                        return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_INT, i) } };
+                    }
+                }
+                return .{ .ok = .{ .val = .{ .u = .{ .float64 = d }, .tag = m.qjs.JS_TAG_FLOAT64 } } };
+            }
             if (hv.isUndefined()) return .{ .ok = .{ .val = m.c_api.JS_UNDEFINED } };
             if (hv.isNull()) return .{ .ok = .{ .val = m.c_api.JS_NULL } };
             if (hv.isBool()) return .{ .ok = .{ .val = qjsMkValInt32(m.qjs.JS_TAG_BOOL, @intFromBool(hv.asBool())) } };
         }
     } else if (comptime backend.active_traits.uses_jsc_c_api) {
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const jsc_val = backend_native.jsc_value;
         if (comptime @sizeOf(usize) == 8) {
             if (jsc_val.hasVerifiedNanBox()) {
                 if (hv.isInt32()) return .{ .ok = .{ .val = jsc_val.nanBoxInt32(hv.asInt32()) } };
@@ -372,8 +382,8 @@ pub noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_sl
         }
     }
     if (comptime backend.active_traits.uses_jsc_c_api) {
-        const m = @import("../backend/jsc.zig");
-        const jsc_val = @import("../backend/jsc/value.zig");
+        const m = backend_native.jsc;
+        const jsc_val = backend_native.jsc_value;
         if (comptime @sizeOf(usize) == 8) {
             if (jsc_val.hasVerifiedNanBox()) {
                 if (hv.isUndefined()) return .{ .ok = .{ .val = jsc_val.NANBOX_UNDEFINED } };
@@ -411,8 +421,8 @@ pub noinline fn resolvePrimitiveOperandSlow(frame: *LocalFrame, raw: u64, pin_sl
         var sso_buf: [6]u8 = undefined;
         const slice = sso_api.copyValidatedSso(hv, &sso_buf) orelse return .stale;
         if (comptime backend.active_traits.uses_jsc_c_api) {
-            const m = @import("../backend/jsc.zig");
-            const common = @import("../backend/jsc/common.zig");
+            const m = backend_native.jsc;
+            const common = backend_native.jsc_common;
             const ctx_ref: m.jsc.JSContextRef = @ptrCast(frame.ctx);
             const js_str = common.jsStringFromSlice(slice) orelse return .oom;
             defer m.jsc.JSStringRelease(js_str);
