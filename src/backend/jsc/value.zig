@@ -662,6 +662,12 @@ pub fn getLength(ctx: Context, obj: Value) ?u32 {
 // ---- Function call ----
 
 pub fn callFunction(ctx: Context, func: Value, this: Value, args: []const Value) ?Value {
+    const instance_id = common.instanceIdFromCtx(@ptrCast(ctx));
+    const inst = @import("../../runtime/instance_map.zig").getInstance(instance_id) orelse return null;
+    return callFunctionWithAllocator(inst.allocator, ctx, func, this, args);
+}
+
+fn callFunctionWithAllocator(allocator: std.mem.Allocator, ctx: Context, func: Value, this: Value, args: []const Value) ?Value {
     if (func == null) return null;
     // `null(...)` is a TypeError; surface as "no result" without dereferencing the sentinel inside JSObjectCallAsFunction.
     if (common.isSentinel(func)) return null;
@@ -679,7 +685,7 @@ pub fn callFunction(ctx: Context, func: Value, this: Value, args: []const Value)
     }
     var stack_args: [16]jsc.JSValueRef = undefined;
     var heap_args: ?[]jsc.JSValueRef = null;
-    defer if (heap_args) |buf| std.heap.page_allocator.free(buf);
+    defer if (heap_args) |buf| allocator.free(buf);
     const arg_ptr: [*c]const jsc.JSValueRef = if (args.len == 0)
         null
     else if (!has_sentinel)
@@ -688,7 +694,7 @@ pub fn callFunction(ctx: Context, func: Value, this: Value, args: []const Value)
         for (args, 0..) |a, i| stack_args[i] = common.liftSentinel(ctx_ref, a);
         break :blk @ptrCast(&stack_args);
     } else blk: {
-        const buf = std.heap.page_allocator.alloc(jsc.JSValueRef, args.len) catch return null;
+        const buf = allocator.alloc(jsc.JSValueRef, args.len) catch return null;
         heap_args = buf;
         for (args, 0..) |a, i| buf[i] = common.liftSentinel(ctx_ref, a);
         break :blk @ptrCast(buf.ptr);

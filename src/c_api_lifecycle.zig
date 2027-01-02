@@ -153,7 +153,12 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     engine.releaseContextBoundResources(id, inst, true);
 
     inst.engine_handles.ctx = null;
+    // freeContext drops rejection registrations. Keep them across a warm context reset,
+    // but discard queued rejection values from the previous context.
+    const saved_rejections = backend.ActiveEngineModule.exception.saveRejectionRegistrations(id);
+    backend.ActiveEngineModule.exception.dropQueuedRejections(old_ctx);
     ActiveEngine.freeContext(old_ctx);
+    backend.ActiveEngineModule.exception.restoreRejectionRegistrations(id, saved_rejections);
     const new_ctx = blk: {
         if (builtin.is_test and fail_next_reset_context_alloc_for_testing) {
             fail_next_reset_context_alloc_for_testing = false;
@@ -236,6 +241,8 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     engine.cancelQueuedSubmissions(id, inst);
     const c = backend.ActiveEngineModule.c_api;
     if (inst.engine_handles.runtime) |rt| c.jsbay_qjs_clear_pending_jobs(rt);
+    if (comptime @import("build_options").inspector) @import("inspector/async_stack.zig").dropQueuedJobs(id);
+    backend.ActiveEngineModule.exception.dropQueuedRejections(ctx);
     @import("abi/api_async.zig").cancelForInstance(@import("types.zig").InstanceId.fromInt(id));
     if (inst.timers.entries.count() != 0) @import("runtime/timers.zig").cancelAll(inst);
     @import("backend/console_timers.zig").deinitInstance(id);

@@ -497,3 +497,54 @@ test "error observer: destroying instances without unregistering releases Hermes
         try testing.expectEqual(@as(c_int, 0), registered);
     }
 }
+
+test "reset_globals and reset_context drop deferred rejections but keep observer registration" {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    var log = ErrorLog{};
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_error_observer(id, ErrorLog.handler, &log));
+    defer _ = c_api.jsbay_engine_set_error_observer(id, null, null);
+
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot_globals(id));
+    try helpers.evalOk(helpers.internalId(id),
+        \\setTimeout(function () {
+        \\  Promise.reject({ marker: 'prior-request' });
+        \\  queueMicrotask(function () { while (true) {} });
+        \\}, 0);
+    );
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 20));
+    engine.runEventLoopOnce(helpers.internalId(id));
+    try testing.expectEqual(@as(u32, 0), log.count);
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 0));
+
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_globals(id));
+    try helpers.evalOk(helpers.internalId(id), "void 0;");
+    try testing.expectEqual(@as(u32, 0), log.count);
+
+    try helpers.evalOk(helpers.internalId(id), "Promise.reject({ marker: 'after-reset' });");
+    try testing.expectEqual(@as(u32, 1), log.count);
+    if (log.value != 0) _ = c_api.jsbay_value_release(log.value);
+    if (log.promise != 0) _ = c_api.jsbay_value_release(log.promise);
+
+    log.count = 0;
+    try helpers.evalOk(helpers.internalId(id),
+        \\setTimeout(function () {
+        \\  Promise.reject({ marker: 'prior-context' });
+        \\  queueMicrotask(function () { while (true) {} });
+        \\}, 0);
+    );
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 20));
+    engine.runEventLoopOnce(helpers.internalId(id));
+    try testing.expectEqual(@as(u32, 0), log.count);
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_set_execution_time_limit(id, 0));
+
+    try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_context(id));
+    try helpers.evalOk(helpers.internalId(id), "void 0;");
+    try testing.expectEqual(@as(u32, 0), log.count);
+
+    try helpers.evalOk(helpers.internalId(id), "Promise.reject({ marker: 'after-context-reset' });");
+    try testing.expectEqual(@as(u32, 1), log.count);
+    if (log.value != 0) _ = c_api.jsbay_value_release(log.value);
+    if (log.promise != 0) _ = c_api.jsbay_value_release(log.promise);
+}

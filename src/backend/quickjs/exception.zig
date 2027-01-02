@@ -31,6 +31,10 @@ pub const hasAnyQueuedRejections = shared.hasAnyQueuedRejections;
 pub const clearPendingException = shared.clearPendingException;
 pub const flushPendingRejections = shared.flushPendingRejections;
 pub const dropRejectionState = shared.dropRejectionState;
+pub const dropQueuedRejections = shared.dropQueuedRejections;
+pub const saveRejectionRegistrations = shared.saveRejectionRegistrations;
+pub const restoreRejectionRegistrations = shared.restoreRejectionRegistrations;
+pub const SavedRejectionRegistrations = shared.SavedRejectionRegistrations;
 pub const forgetRejectionRuntime = shared.forgetRejectionRuntime;
 
 test {

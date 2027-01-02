@@ -261,7 +261,8 @@ noinline fn resolveQjsFastOtherSlow(
         const bytes = ls.sso_api.copyValidatedSso(hv, &sso_buf) orelse return .fallback;
         const s = m.qjs.JS_NewStringLen(frame.ctx, if (bytes.len == 0) "" else bytes.ptr, bytes.len);
         if (m.c_api.jsIsException(s)) {
-            _ = m.qjs.JS_GetException(frame.ctx);
+            const pending = m.qjs.JS_GetException(frame.ctx);
+            m.c_api.jsbay_qjs_JS_FreeValue(frame.ctx, pending);
             return .oom;
         }
         out_val.* = s;

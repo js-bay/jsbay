@@ -399,6 +399,37 @@ pub fn create(
             clearPendingException(ctx);
         }
 
+        /// Free queued rejection values for this instance without removing tracker or observer registrations.
+        pub fn dropQueuedRejections(ctx: ?*qjs.JSContext) void {
+            if (ctx == null) return;
+            const id = instanceIdFromCtx(ctx);
+            while (takeInstanceQueue(id)) |queue_value| {
+                var queue = queue_value;
+                freeQueue(ctx, &queue);
+            }
+        }
+
+        pub const SavedRejectionRegistrations = struct {
+            host: ?Host = null,
+            observer: ?ErrorObserver = null,
+        };
+
+        pub fn saveRejectionRegistrations(instance_id: i32) SavedRejectionRegistrations {
+            rejection_lock.lock();
+            defer rejection_lock.unlock();
+            return .{
+                .host = if (hosts) |*map| map.get(instance_id) else null,
+                .observer = if (error_observers) |*map| map.get(instance_id) else null,
+            };
+        }
+
+        pub fn restoreRejectionRegistrations(instance_id: i32, saved: SavedRejectionRegistrations) void {
+            rejection_lock.lock();
+            defer rejection_lock.unlock();
+            if (saved.host) |host| hostMap().put(instance_id, host) catch {};
+            if (saved.observer) |observer| _ = registerObserver(errorObserverMap(), instance_id, observer);
+        }
+
         /// Free still-queued rejection values. Called while `ctx` is alive.
         pub fn dropRejectionState(ctx: ?*qjs.JSContext) void {
             if (ctx == null) return;
