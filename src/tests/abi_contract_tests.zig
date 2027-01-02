@@ -150,3 +150,232 @@ test "abi contract: double release reports stale and destroyed engines reject ev
     try testing.expectEqual(API_INSTANCE_NOT_FOUND, c_api.jsbay_engine_evaluate(eng, utf8("1"), utf8("<contract>"), null, &after, &exc));
     try testing.expectEqual(@as(u64, 0), after);
 }
+
+test "abi contract: reset_globals succeeds under 1-byte memory limit and deletes request globals" {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+
+    var eng: u64 = 0;
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_create(null, &eng));
+    defer _ = c_api.jsbay_engine_destroy(eng);
+
+    try testing.expect(try evalBool(eng, "globalThis.__baseline = 100; globalThis.__baseSyms = Object.getOwnPropertySymbols(globalThis).length; true"));
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_snapshot_globals(eng));
+
+    try testing.expect(try evalBool(eng,
+        \\(function () {
+        \\    for (var i = 0; i < 40; i++) globalThis['__req_' + i] = { n: i, arr: [i, i + 1] };
+        \\    globalThis.__captured = 99;
+        \\    globalThis.__reader = function () { return __captured; };
+        \\    globalThis.__sym = Symbol('req');
+        \\    globalThis[globalThis.__sym] = 'secret';
+        \\    return globalThis.__reader() === 99;
+        \\})()
+    ));
+
+    // Force OOM on every new JS heap allocation before calling reset_globals.
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_set_memory_limit(eng, 1));
+    const reset_rc = c_api.jsbay_engine_reset_globals(eng);
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_set_memory_limit(eng, 0));
+    try testing.expectEqual(API_OK, reset_rc);
+
+    try testing.expect(try evalBool(eng,
+        \\globalThis.__baseline === 100 &&
+        \\typeof globalThis.__req_0 === 'undefined' &&
+        \\typeof globalThis.__req_39 === 'undefined' &&
+        \\typeof globalThis.__captured === 'undefined' &&
+        \\typeof globalThis.__reader === 'undefined' &&
+        \\typeof globalThis.__sym === 'undefined' &&
+        \\Object.getOwnPropertySymbols(globalThis).length === globalThis.__baseSyms
+    ));
+
+    // Non-configurable request globals still return API_INVALID_ARGUMENT without allocating, while configurable globals are deleted.
+    try testing.expect(try evalBool(eng,
+        \\Object.defineProperty(globalThis, '__pinned', { value: 7, configurable: false });
+        \\globalThis.__ephemeral = 8;
+        \\true
+    ));
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_set_memory_limit(eng, 1));
+    const pinned_rc = c_api.jsbay_engine_reset_globals(eng);
+    try testing.expectEqual(API_OK, c_api.jsbay_engine_set_memory_limit(eng, 0));
+    try testing.expectEqual(abi_status.API_INVALID_ARGUMENT, pinned_rc);
+    try testing.expect(try evalBool(eng, "globalThis.__pinned === 7 && typeof globalThis.__ephemeral === 'undefined'"));
+}
+
+const ResetGlobalsZeroAllocTests = if (backend.isQuickJsApiBackend(backend.active_backend)) struct {
+    const m = backend.ActiveEngineModule;
+    const qjs = m.qjs;
+    const c = m.c_api;
+
+    fn unwrap(comptime T: type) type {
+        return switch (@typeInfo(T)) {
+            .optional => |info| unwrap(info.child),
+            .pointer => |info| unwrap(info.child),
+            else => T,
+        };
+    }
+    fn Param(comptime field: []const u8, comptime index: usize) type {
+        const info = @typeInfo(unwrap(@FieldType(qjs.JSMallocFunctions, field))).@"fn";
+        if (@hasField(@TypeOf(info), "param_types")) return info.param_types[index].?;
+        return info.params[index].type.?;
+    }
+
+    const CountingAllocator = struct {
+        fail_all: bool = false,
+        alloc_calls: usize = 0,
+        live: usize = 0,
+
+        const header = 16;
+
+        fn from(owner: anytype) *CountingAllocator {
+            if (comptime backend.active_backend == .quickjs) {
+                const ms: *qjs.JSMallocState = @ptrCast(@alignCast(owner));
+                return @ptrCast(@alignCast(ms.@"opaque".?));
+            }
+            return @ptrCast(@alignCast(owner.?));
+        }
+
+        fn prefix(ptr: anytype) *usize {
+            const bytes: [*]u8 = @ptrCast(@constCast(ptr));
+            return @ptrCast(@alignCast(bytes - header));
+        }
+
+        fn account(owner: anytype, old_size: usize, new_size: usize, added: bool, removed: bool) void {
+            if (comptime backend.active_backend == .quickjs) {
+                const s: *qjs.JSMallocState = @ptrCast(@alignCast(owner));
+                s.malloc_size = s.malloc_size - old_size + new_size;
+                if (added) s.malloc_count += 1;
+                if (removed) s.malloc_count -= 1;
+            }
+        }
+
+        fn allocate(owner: anytype, size: usize) ?*anyopaque {
+            const self = from(owner);
+            self.alloc_calls += 1;
+            if (self.fail_all) return null;
+            const raw = std.c.malloc(size + header) orelse return null;
+            const bytes: [*]u8 = @ptrCast(raw);
+            const ptr: *anyopaque = @ptrCast(bytes + header);
+            prefix(ptr).* = size;
+            self.live += 1;
+            account(owner, 0, size, true, false);
+            return ptr;
+        }
+
+        fn release(owner: anytype, ptr: ?*anyopaque) void {
+            const p = ptr orelse return;
+            const self = from(owner);
+            const base: [*]u8 = @ptrCast(prefix(p));
+            account(owner, prefix(p).*, 0, false, true);
+            self.live -= 1;
+            std.c.free(base);
+        }
+
+        fn malloc(owner: Param("js_malloc", 0), size: usize) callconv(.c) ?*anyopaque {
+            return allocate(owner, size);
+        }
+        fn calloc(owner: ?*anyopaque, count: usize, size: usize) callconv(.c) ?*anyopaque {
+            const total = std.math.mul(usize, count, size) catch return null;
+            const ptr = allocate(owner, total) orelse return null;
+            const bytes: [*]u8 = @ptrCast(ptr);
+            @memset(bytes[0..total], 0);
+            return ptr;
+        }
+        fn free(owner: Param("js_free", 0), ptr: Param("js_free", 1)) callconv(.c) void {
+            release(owner, ptr);
+        }
+        fn realloc(owner: Param("js_realloc", 0), ptr: Param("js_realloc", 1), size: usize) callconv(.c) ?*anyopaque {
+            const p = ptr orelse return if (size == 0) null else allocate(owner, size);
+            if (size == 0 and backend.active_backend == .quickjs) {
+                release(owner, p);
+                return null;
+            }
+            const self = from(owner);
+            self.alloc_calls += 1;
+            if (self.fail_all) return null;
+            const base: [*]u8 = @ptrCast(prefix(p));
+            const old_size = prefix(p).*;
+            const raw = std.c.realloc(base, size + header) orelse return null;
+            const bytes: [*]u8 = @ptrCast(raw);
+            const result: *anyopaque = @ptrCast(bytes + header);
+            prefix(result).* = size;
+            account(owner, old_size, size, false, false);
+            return result;
+        }
+        fn usable(ptr: Param("js_malloc_usable_size", 0)) callconv(.c) usize {
+            const p = ptr orelse return 0;
+            return prefix(p).*;
+        }
+
+        const functions: qjs.JSMallocFunctions = blk: {
+            var f: qjs.JSMallocFunctions = std.mem.zeroes(qjs.JSMallocFunctions);
+            f.js_malloc = malloc;
+            f.js_free = free;
+            f.js_realloc = realloc;
+            f.js_malloc_usable_size = usable;
+            if (@hasField(qjs.JSMallocFunctions, "js_calloc")) f.js_calloc = calloc;
+            break :blk f;
+        };
+    };
+
+    fn evalOkRaw(ctx: ?*qjs.JSContext, source: [:0]const u8) !void {
+        const res = qjs.JS_Eval(ctx, source.ptr, source.len, "<reset-oom>", qjs.JS_EVAL_TYPE_GLOBAL);
+        defer c.jsbay_qjs_JS_FreeValue(ctx, res);
+        if (c.jsIsException(res)) return error.JSException;
+    }
+
+    test "abi contract: jsbay_qjs_reset_globals performs zero heap allocations and leaks nothing" {
+        var alloc: CountingAllocator = .{};
+        {
+            const rt = qjs.JS_NewRuntime2(&CountingAllocator.functions, &alloc) orelse return error.NoRuntime;
+            defer qjs.JS_FreeRuntime(rt);
+            const ctx = qjs.JS_NewContext(rt) orelse return error.NoContext;
+            defer qjs.JS_FreeContext(ctx);
+
+            try evalOkRaw(ctx, "globalThis.__keep = 777; globalThis.__baseSyms = Object.getOwnPropertySymbols(globalThis).length;");
+            var snap_atoms: ?[*]u32 = null;
+            var snap_len: usize = 0;
+            try testing.expectEqual(@as(c_int, 0), c.jsbay_qjs_snapshot_globals(ctx, &snap_atoms, &snap_len));
+            defer c.jsbay_qjs_free_global_snapshot(ctx, snap_atoms, snap_len);
+
+            // Repeat multiple cycles with enough globals to exceed QuickJS's compaction threshold and exercise captured global vars.
+            for (0..3) |_| {
+                try evalOkRaw(ctx,
+                    \\(function () {
+                    \\    for (var i = 0; i < 50; i++) globalThis['__g_' + i] = { idx: i, text: 'payload-' + i };
+                    \\    globalThis.__v0 = 1; globalThis.__v1 = 2; globalThis.__v2 = 3;
+                    \\    globalThis.__v3 = 4; globalThis.__v4 = 5; globalThis.__v5 = 6;
+                    \\    globalThis.__closures = [
+                    \\        function () { return __v0 + __v1; },
+                    \\        function () { return __v2 + __v3; },
+                    \\        function () { return __v4 + __v5; },
+                    \\    ];
+                    \\    globalThis[Symbol('req')] = 42;
+                    \\})();
+                );
+
+                alloc.alloc_calls = 0;
+                alloc.fail_all = true;
+                const rc = c.jsbay_qjs_reset_globals(ctx, snap_atoms, snap_len);
+                alloc.fail_all = false;
+                try testing.expectEqual(@as(c_int, 0), rc);
+                try testing.expectEqual(@as(usize, 0), alloc.alloc_calls);
+
+                const pending = qjs.JS_HasException(ctx);
+                const has_exc = if (@TypeOf(pending) == bool) pending else pending != 0;
+                try testing.expect(!has_exc);
+
+                try evalOkRaw(ctx,
+                    \\if (globalThis.__keep !== 777) throw new Error('lost baseline');
+                    \\if ('__g_0' in globalThis || '__g_49' in globalThis) throw new Error('request global leaked');
+                    \\if ('__v0' in globalThis || '__closures' in globalThis) throw new Error('captured var leaked');
+                    \\if (Object.getOwnPropertySymbols(globalThis).length !== globalThis.__baseSyms) throw new Error('symbol global leaked');
+                );
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), alloc.live);
+    }
+} else struct {};
+
+comptime {
+    _ = ResetGlobalsZeroAllocTests;
+}
