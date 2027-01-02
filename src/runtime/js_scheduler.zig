@@ -202,7 +202,12 @@ pub fn checkpoint(instance_id: i32, ctx: ActiveEngine.Context) void {
     defer guard.end();
     if (!instance.loop.scheduler.beginBackendDrain()) return;
     defer instance.loop.scheduler.endBackendDrain();
-    if (!instance_map.isTeardownPending(instance_id) and instance.monoCtx() != null) {
+    const can_drain = instance_map.withInstanceReturn(instance_id, struct {
+        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?bool {
+            return inst.lifecycle == .live and inst.monoCtx() != null;
+        }
+    }{}) orelse false;
+    if (can_drain) {
         if (!@import("runtime_control.zig").beginExecutionBudget(instance_id)) return;
         defer @import("runtime_control.zig").endExecutionBudget(instance_id);
         ActiveEngine.processPendingJobs(ctx);

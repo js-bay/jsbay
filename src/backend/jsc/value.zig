@@ -690,10 +690,8 @@ pub fn callFunction(ctx: Context, func: Value, this: Value, args: []const Value)
         break :blk @ptrCast(&stack_args);
     } else blk: {
         const instance_id = common.instanceIdFromCtx(@ptrCast(ctx));
-        heap_allocator = if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst|
-            inst.allocator
-        else
-            // Bare JSC contexts are not registered instances. Reuse this module's existing process allocator.
+        // Bare JSC contexts are not registered instances. Reuse this module's existing process allocator for them.
+        heap_allocator = @import("../../runtime/instance_map.zig").snapshotAllocator(instance_id) orelse
             function_apply_by_context.allocator;
         const buf = heap_allocator.alloc(jsc.JSValueRef, args.len) catch return null;
         heap_args = buf;
