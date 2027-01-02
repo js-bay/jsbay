@@ -223,6 +223,7 @@ const ResetGlobalsZeroAllocTests = if (backend.isQuickJsApiBackend(backend.activ
         fail_all: bool = false,
         alloc_calls: usize = 0,
         live: usize = 0,
+        live_bytes: usize = 0,
 
         const header = 16;
 
@@ -257,6 +258,7 @@ const ResetGlobalsZeroAllocTests = if (backend.isQuickJsApiBackend(backend.activ
             const ptr: *anyopaque = @ptrCast(bytes + header);
             prefix(ptr).* = size;
             self.live += 1;
+            self.live_bytes += size;
             account(owner, 0, size, true, false);
             return ptr;
         }
@@ -267,6 +269,7 @@ const ResetGlobalsZeroAllocTests = if (backend.isQuickJsApiBackend(backend.activ
             const base: [*]u8 = @ptrCast(prefix(p));
             account(owner, prefix(p).*, 0, false, true);
             self.live -= 1;
+            self.live_bytes -= prefix(p).*;
             std.c.free(base);
         }
 
@@ -298,6 +301,8 @@ const ResetGlobalsZeroAllocTests = if (backend.isQuickJsApiBackend(backend.activ
             const bytes: [*]u8 = @ptrCast(raw);
             const result: *anyopaque = @ptrCast(bytes + header);
             prefix(result).* = size;
+            const self_bytes = from(owner);
+            self_bytes.live_bytes = self_bytes.live_bytes - old_size + size;
             account(owner, old_size, size, false, false);
             return result;
         }
@@ -371,6 +376,53 @@ const ResetGlobalsZeroAllocTests = if (backend.isQuickJsApiBackend(backend.activ
                     \\if (Object.getOwnPropertySymbols(globalThis).length !== globalThis.__baseSyms) throw new Error('symbol global leaked');
                 );
             }
+        }
+        try testing.expectEqual(@as(usize, 0), alloc.live);
+    }
+
+    test "abi contract: repeated reset_globals keeps global shape memory bounded" {
+        var alloc: CountingAllocator = .{};
+        {
+            const rt = qjs.JS_NewRuntime2(&CountingAllocator.functions, &alloc) orelse return error.NoRuntime;
+            defer qjs.JS_FreeRuntime(rt);
+            const ctx = qjs.JS_NewContext(rt) orelse return error.NoContext;
+            defer qjs.JS_FreeContext(ctx);
+
+            try evalOkRaw(ctx, "globalThis.__keep = 777; globalThis.__keepObj = { a: 1, b: 2 };");
+            var snap_atoms: ?[*]u32 = null;
+            var snap_len: usize = 0;
+            try testing.expectEqual(@as(c_int, 0), c.jsbay_qjs_snapshot_globals(ctx, &snap_atoms, &snap_len));
+            defer c.jsbay_qjs_free_global_snapshot(ctx, snap_atoms, snap_len);
+
+            var baseline_bytes: usize = 0;
+            var cycle: usize = 0;
+            while (cycle < 2000) : (cycle += 1) {
+                var buf: [161]u8 = undefined;
+                const source = try std.fmt.bufPrint(&buf,
+                    \\(function () {{
+                    \\  globalThis['__cycle_{d}_a'] = {d};
+                    \\  globalThis['__cycle_{d}_b'] = {{ n: {d} }};
+                    \\  globalThis['__cycle_{d}_c'] = 'x';
+                    \\}})();
+                , .{ cycle, cycle, cycle, cycle, cycle });
+                buf[source.len] = 0;
+                try evalOkRaw(ctx, buf[0..source.len :0]);
+                try testing.expectEqual(@as(c_int, 0), c.jsbay_qjs_reset_globals(ctx, snap_atoms, snap_len));
+                try evalOkRaw(ctx, "if (globalThis.__keep !== 777 || globalThis.__keepObj.a !== 1 || globalThis.__keepObj.b !== 2) throw new Error('snapshot global lost');");
+                if (cycle == 20) {
+                    qjs.JS_RunGC(rt);
+                    baseline_bytes = alloc.live_bytes;
+                    // Keep the remaining cycles under a tight cap so unbounded shape growth fails instead of merely growing slowly.
+                    qjs.JS_SetMemoryLimit(rt, baseline_bytes + 64 * 1024);
+                }
+                if (cycle == 1999) {
+                    qjs.JS_RunGC(rt);
+                    // Distinct names are interned, so atom storage can grow. The global shape and property array must not grow with the number of cycles.
+                    try testing.expect(alloc.live_bytes < baseline_bytes + 64 * 1024);
+                }
+            }
+            qjs.JS_SetMemoryLimit(rt, 0);
+            try evalOkRaw(ctx, "if (globalThis.__keep !== 777 || Object.keys(globalThis).indexOf('__cycle_1999_a') >= 0) throw new Error('reset left request globals');");
         }
         try testing.expectEqual(@as(usize, 0), alloc.live);
     }
