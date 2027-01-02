@@ -828,3 +828,93 @@ test "c_api: failed reset_context OOM rejects later eval and posted scripts with
 
     try std.testing.expectEqual(API_OK, c_api.jsbay_engine_destroy(id));
 }
+
+test "c_api: fast SSO argument OOM releases the consumed QuickJS exception" {
+    if (comptime !@import("../backend.zig").active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+
+    var fn_h: u64 = 0;
+    var exc: u64 = 0;
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_evaluate(id, textArg("(s) => s"), textArg("id.js"), null, &fn_h, &exc));
+    defer if (fn_h != 0) {
+        _ = c_api.jsbay_value_release(fn_h);
+    };
+
+    const Scope = struct {
+        eng: u64,
+        fn_h: u64,
+        hit_oom: bool = false,
+        follow_up_ok: bool = false,
+
+        fn run(scope: u64, ud: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            var local_fn: u64 = 0;
+            if (c_api.jsbay_local_import(scope, self.fn_h, &local_fn) != API_OK) return API_OK;
+            var sso_str: u64 = 0;
+            if (c_api.jsbay_local_new_string(scope, textArg("hello"), &sso_str) != API_OK) return API_OK;
+            if (c_api.jsbay_engine_set_memory_limit(self.eng, 1) != API_OK) return API_OK;
+            var out_val: u64 = 0;
+            var out_exc: u64 = 0;
+            const status = c_api.jsbay_local_call_1(scope, local_fn, 0, sso_str, &out_val, &out_exc);
+            _ = c_api.jsbay_engine_set_memory_limit(self.eng, 0);
+            self.hit_oom = status != API_OK;
+            var next: u64 = 0;
+            var next_exc: u64 = 0;
+            const follow = c_api.jsbay_local_evaluate(scope, textArg("1 + 1"), textArg("after-oom.js"), null, &next, &next_exc);
+            self.follow_up_ok = follow == API_OK and next_exc == 0;
+            return API_OK;
+        }
+    };
+    var scope_ctx = Scope{ .eng = id, .fn_h = fn_h };
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_with_local_scope(id, Scope.run, &scope_ctx));
+    try std.testing.expect(scope_ctx.hit_oom);
+    try std.testing.expect(scope_ctx.follow_up_ok);
+}
+
+test "runtime_control: fast deadline rearm keeps abort summaries consistent" {
+    const runtime_control = @import("../runtime/runtime_control.zig");
+    const instance_map = @import("../runtime/instance_map.zig");
+    const registry = @import("../runtime/runtime_control_registry.zig");
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    const internal = helpers.internalId(id);
+
+    try std.testing.expectEqual(API_OK, c_api.jsbay_engine_set_execution_time_limit(id, 60_000));
+    const inst = instance_map.getInstance(internal) orelse return error.MissingInstance;
+    const armed = runtime_control.trySetExecutionTimeLimitFast(inst, 60_000);
+    try std.testing.expect(armed != null);
+    const state = inst.control_state orelse return error.MissingControlState;
+    const bits = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    try std.testing.expect((bits & registry.FAST_ABORT_DEADLINE) != 0);
+    try std.testing.expect((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) != 0);
+
+    try std.testing.expect(runtime_control.setExecutionTimeLimit(internal, 0));
+    try std.testing.expect(runtime_control.trySetExecutionTimeLimitFast(inst, 60_000) == null);
+    const cleared = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    try std.testing.expect((cleared & registry.FAST_ABORT_DEADLINE) == 0);
+}
+
+test "async_stack: dropping queued jobs clears debugger metadata" {
+    if (comptime !@import("build_options").inspector) return error.SkipZigTest;
+    const async_stack = @import("../inspector/async_stack.zig");
+    const instance_id: i32 = 91001;
+    async_stack.setDepth(instance_id, 1);
+    defer async_stack.deinitInstance(instance_id);
+    _ = async_stack.onJob(instance_id, 0, "Promise");
+    try std.testing.expect(async_stack.hasJobQueueForTesting(instance_id));
+    async_stack.dropQueuedJobs(instance_id);
+    try std.testing.expect(!async_stack.hasJobQueueForTesting(instance_id));
+}
+
+test "jsc: calls with more than 16 arguments and a null sentinel use the instance allocator" {
+    if (comptime @import("../backend.zig").active_backend != .jsc) return error.SkipZigTest;
+    const engine = @import("../engine.zig");
+    const id = try helpers.createHandle();
+    defer _ = c_api.jsbay_engine_destroy(id);
+    const internal = helpers.internalId(id);
+    const result = engine.evalScript(internal, "function f(){ return arguments.length; } f(null,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)", "jsc-args.js");
+    defer result.deinit(std.heap.c_allocator);
+    try std.testing.expect(result.err == null);
+    try std.testing.expectEqualStrings("17", result.result.?);
+}

@@ -800,10 +800,23 @@ pub fn trySetExecutionTimeLimitFast(inst: *instance_map.EngineInstance, millis: 
     const want_mask = control_registry.FAST_ABORT_DEADLINE | control_registry.FAST_ABORT_INTERRUPT;
     if ((fast_bits & want_mask) != control_registry.FAST_ABORT_DEADLINE) return null;
     if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) return null;
+    // Serialize with thread-safe setExecutionTimeLimit so a concurrent disable cannot clear
+    // FAST_ABORT_DEADLINE / OP_FLAG_ABORT between the guard checks and the deadline store.
+    registry_mutex.lock();
+    defer registry_mutex.unlock();
+    const locked_state = registry.get(inst.instance_id) orelse return null;
+    if (locked_state != state) return null;
+    if (state.cooperative) return null;
+    if (@atomicLoad(HandlerStatus, &state.handler_status, .acquire) != .ready) return null;
+    if (@atomicLoad(u8, &state.interrupt_requested, .acquire) != 0) return null;
+    const locked_bits = @atomicLoad(u32, &state.fast_abort_bits, .acquire);
+    if ((locked_bits & want_mask) != control_registry.FAST_ABORT_DEADLINE) return null;
+    if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) return null;
     const now: u64 = @intCast(io.monotonicMilliseconds());
     const deadline = std.math.add(u64, now, millis) catch std.math.maxInt(u64);
     const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
     p.store(deadline, .release);
+    control_registry.syncFastBitsLocked(state);
     return deadline;
 }
 
