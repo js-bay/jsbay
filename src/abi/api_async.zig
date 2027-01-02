@@ -293,8 +293,16 @@ fn runDelivery(context: ?*anyopaque) void {
     defer release(delivery.request); // map reference
     defer dropForOwner(delivery.request);
     if (taken == .cancelled) return;
-    const inst = instance_map.getInstance(delivery.request.instance_id.toInt()) orelse return;
-    const ctx = inst.monoCtx() orelse return;
+    const Snapshot = struct {
+        ctx: @FieldType(instance_map.InstancePtrs, "ctx"),
+        allocator: std.mem.Allocator,
+    };
+    const snapshot = instance_map.withInstanceReturn(delivery.request.instance_id.toInt(), struct {
+        pub fn call(_: @This(), inst: *instance_map.EngineInstance) ?Snapshot {
+            return .{ .ctx = inst.monoCtx() orelse return null, .allocator = inst.allocator };
+        }
+    }{}) orelse return;
+    const ctx = snapshot.ctx;
     var value: ActiveEngine.Value = undefined;
     const making_error = delivery.action == .cancel or (delivery.outcome == .exception and delivery.kind != .json);
     const made: api_backend.Result = if (delivery.action == .cancel)
@@ -305,7 +313,7 @@ fn runDelivery(context: ?*anyopaque) void {
         .undefined => .{ .ok = ActiveEngine.newUndefinedVal(ctx) },
         .utf8_string => api_backend.newString(ctx, delivery.data),
         .bytes => api_backend.newArrayBuffer(ctx, delivery.data),
-        .json => api_backend.parseJson(inst.allocator, ctx, delivery.data),
+        .json => api_backend.parseJson(snapshot.allocator, ctx, delivery.data),
     };
     switch (made) {
         .ok => |made_value| {

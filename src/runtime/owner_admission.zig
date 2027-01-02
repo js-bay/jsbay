@@ -420,10 +420,7 @@ pub fn beginEval(instance_id: i32) EvalLease {
 }
 
 pub fn beginEvalForGeneration(instance_id: i32, expected_generation: ?u64) EvalLease {
-    if (instance_map.isTeardownPending(instance_id) or instance_map.isResetInProgress(instance_id)) return .{ .allowed = false };
-    if (instance_map.getInstance(instance_id)) |inst| {
-        if (inst.monoCtx() == null) return .{ .allowed = false };
-    }
+    if (instance_map.blocksInitialEval(instance_id)) return .{ .allowed = false };
     const state = retainOrEnsureState(instance_id) catch |err| return switch (err) {
         error.InstanceNotFound => .{ .allowed = false },
         error.OutOfMemory => .{ .allowed = false, .failure = .out_of_memory },

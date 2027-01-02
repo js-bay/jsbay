@@ -299,10 +299,7 @@ pub fn evalScriptWithOptions(instance_id: i32, script: []const u8, filename: []c
             .err_is_heap = false,
         };
     }
-    const ptrs = instance_map.getPtrs(instance_id) orelse
-        return missingInstanceResult();
-    const inst = instance_map.getInstance(instance_id) orelse return missingInstanceResult();
-    const ctx = inst.monoCtx() orelse return missingInstanceResult();
+    const ctx = instance_map.snapshotContext(instance_id) orelse return missingInstanceResult();
     var execution = @import("runtime/js_scheduler.zig").beginExecution(instance_id) orelse return missingInstanceResult();
     @import("inspector/root.zig").drainRetired(instance_id);
     reconcileInspectorBeforeEvaluation(instance_id);
@@ -313,7 +310,6 @@ pub fn evalScriptWithOptions(instance_id: i32, script: []const u8, filename: []c
     else
         ActiveEngine.evalDiscardingResult(ctx, script, filename);
     @import("runtime/js_scheduler.zig").checkpointInstanceAfterExecution(&execution);
-    _ = ptrs;
     if (options.report_uncaught) {
         if (result.err) |message| @import("inspector/root.zig").exceptions.reportUncaught(instance_id, message, filename);
     }
@@ -983,8 +979,7 @@ fn finishInstanceTeardown(instance_id: i32, instance: *instance_map.EngineInstan
 
 /// Get the JS context for an instance. Used by consumers to register custom APIs.
 pub fn getContext(instance_id: i32) ?ActiveEngine.Context {
-    const instance = instance_map.getInstance(instance_id) orelse return null;
-    return instance.monoCtx();
+    return instance_map.snapshotContext(instance_id);
 }
 
 /// Get the JS runtime for an instance. Inspector startup uses this to create a short-lived clean realm in the same runtime before retaining reflection intrinsics for its own lifetime.
@@ -1015,10 +1010,7 @@ fn runOneAsync(instance_id: i32) bool {
         task.allocator.free(script);
         task.resources.release(.script_task, script.len);
     }
-    const ctx = blk: {
-        const live = instance_map.getInstance(instance_id) orelse break :blk null;
-        break :blk live.monoCtx();
-    } orelse {
+    const ctx = instance_map.snapshotContext(instance_id) orelse {
         _ = queued.end();
         return false;
     };

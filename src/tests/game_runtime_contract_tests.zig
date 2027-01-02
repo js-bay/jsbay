@@ -918,3 +918,75 @@ test "jsc: calls with more than 16 arguments and a null sentinel use the instanc
     try std.testing.expect(result.err == null);
     try std.testing.expectEqualStrings("17", result.result.?);
 }
+
+test "evaluation admission and context snapshots remain safe during concurrent engine destruction" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const admission = @import("../runtime/owner_admission.zig");
+    const engine = @import("../engine.zig");
+    const instance_map = @import("../runtime/instance_map.zig");
+
+    const Worker = struct {
+        internal: i32,
+        iterations: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const lease = admission.beginEval(self.internal);
+                // Foreign threads must not enter an engine owned by the destroying thread.
+                _ = engine.finishEvalEntry(self.internal, lease);
+                _ = engine.getContext(self.internal);
+                _ = instance_map.snapshotAllocator(self.internal);
+                _ = self.iterations.fetchAdd(1, .release);
+            }
+        }
+    };
+
+    for (0..16) |cycle| {
+        const handle = try helpers.createHandle();
+        const internal = helpers.internalId(handle);
+
+        const expected_allocator = instance_map.getInstance(internal).?.allocator;
+        const copied_allocator = instance_map.snapshotAllocator(internal).?;
+        if (copied_allocator.ptr != expected_allocator.ptr or copied_allocator.vtable != expected_allocator.vtable) {
+            _ = c_api.jsbay_engine_destroy(handle);
+            return error.TestUnexpectedResult;
+        }
+
+        if (comptime @import("../backend.zig").active_traits.uses_quickjs_c_api) {
+            if (cycle % 2 == 1) {
+                @import("../c_api_lifecycle.zig").failNextResetContextAllocForTesting();
+                const rc = c_api.jsbay_engine_reset_context(handle);
+                if (rc != c_api.API_OUT_OF_MEMORY) {
+                    _ = c_api.jsbay_engine_destroy(handle);
+                    return error.TestUnexpectedResult;
+                }
+                const lease = admission.beginEval(internal);
+                const allowed = lease.allowed;
+                _ = engine.finishEvalEntry(internal, lease);
+                if (allowed or engine.getContext(internal) != null) {
+                    _ = c_api.jsbay_engine_destroy(handle);
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+
+        var worker = Worker{ .internal = internal };
+        const thread = std.Thread.spawn(.{}, Worker.run, .{&worker}) catch |err| {
+            _ = c_api.jsbay_engine_destroy(handle);
+            return err;
+        };
+        while (worker.iterations.load(.acquire) == 0) std.atomic.spinLoopHint();
+        const destroyed = c_api.jsbay_engine_destroy(handle);
+        worker.stop.store(true, .release);
+        thread.join();
+
+        try std.testing.expectEqual(API_OK, destroyed);
+        const after = admission.beginEval(internal);
+        try std.testing.expect(!after.allowed);
+        _ = engine.finishEvalEntry(internal, after);
+        try std.testing.expect(engine.getContext(internal) == null);
+        try std.testing.expect(instance_map.snapshotAllocator(internal) == null);
+        try std.testing.expect(instance_map.snapshotContext(internal) == null);
+    }
+}

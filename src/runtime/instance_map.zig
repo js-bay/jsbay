@@ -431,6 +431,30 @@ pub fn isResetInProgress(instance_id: i32) bool {
     return inst.isResetInProgressAtomic();
 }
 
+/// Combine the initial evaluation checks into one registry lookup. The instance cannot be removed and freed while its context field is read.
+pub fn blocksInitialEval(instance_id: i32) bool {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return true;
+    return inst.lifecycle != .live or inst.isResetInProgressAtomic() or inst.monoCtx() == null;
+}
+
+/// Copy the current context without dereferencing the instance after releasing the registry lock.
+pub fn snapshotContext(instance_id: i32) ?ActiveEngine.Context {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return inst.monoCtx();
+}
+
+/// Copy the allocator supplied to an instance. The caller remains responsible for keeping an active context alive through use of the allocator.
+pub fn snapshotAllocator(instance_id: i32) ?std.mem.Allocator {
+    mutex.lock();
+    defer mutex.unlock();
+    const inst = instances.get(instance_id) orelse return null;
+    return inst.allocator;
+}
+
 /// Access an instance with a short operation. Lock is held only for the call. IMPORTANT: Do NOT call JS execution or anything that may trigger JS callbacks inside — that would deadlock.
 pub fn withInstance(instance_id: i32, op: anytype) void {
     mutex.lock();
