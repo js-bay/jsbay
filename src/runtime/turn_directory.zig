@@ -10,11 +10,11 @@ const engine_thread = @import("owner_admission.zig");
 
 const ActiveEngine = backend.ActiveEngine;
 
-pub const SLOTS_CAP: usize = 8192;
+pub const SLOTS_CAP: usize = if (@import("builtin").os.tag == .freestanding) 16 else 8192;
 pub const DIRECT_CAP: usize = SLOTS_CAP;
 pub const NO_ROUTE: u16 = std.math.maxInt(u16);
 
-const HASH_CAP: usize = 16384;
+const HASH_CAP: usize = if (@import("builtin").os.tag == .freestanding) 32 else 16384;
 const HASH_MASK: usize = HASH_CAP - 1;
 const BUCKET_EMPTY: u64 = 0;
 const BUCKET_TOMB: u64 = 1;
@@ -38,7 +38,7 @@ const SlotFlags = packed struct(u32) {
 };
 
 const Slot = struct {
-    gate: std.atomic.Value(u64) align(64) = std.atomic.Value(u64).init(0),
+    gate: @import("../platform/atomic64.zig").Value(u64) align(64) = @import("../platform/atomic64.zig").Value(u64).init(0),
     inst: ?*instance_map.EngineInstance = null,
     state: ?*engine_thread.InstanceThreadState = null,
     ctx: ActiveEngine.Context = undefined,
@@ -67,8 +67,8 @@ pub const FastTurnLease = struct {
 };
 
 var slots: [SLOTS_CAP]Slot align(64) = @splat(.{});
-var hash_seq: std.atomic.Value(u64) align(64) = std.atomic.Value(u64).init(0);
-var hash_buckets: [HASH_CAP]std.atomic.Value(u64) align(64) = @splat(std.atomic.Value(u64).init(BUCKET_EMPTY));
+var hash_seq: @import("../platform/atomic64.zig").Value(u64) align(64) = @import("../platform/atomic64.zig").Value(u64).init(0);
+var hash_buckets: [HASH_CAP]@import("../platform/atomic64.zig").Value(u64) align(64) = @splat(@import("../platform/atomic64.zig").Value(u64).init(BUCKET_EMPTY));
 var hash_live_count: usize = 0;
 var hash_tomb_count: usize = 0;
 var rehash_scratch: [SLOTS_CAP]struct { id: i32, route_id: u16 } = undefined;

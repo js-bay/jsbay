@@ -59,7 +59,7 @@ const State = struct {
     refs_drain_hook_data_for_testing: ?*anyopaque = null,
     /// Serializes evaluations on this instance across host threads.
     external_eval_mu: sync.Mutex = .{},
-    external_eval_owner: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    external_eval_owner: @import("../platform/atomic64.zig").Value(u64) = @import("../platform/atomic64.zig").Value(u64).init(0),
     external_eval_depth: u32 = 0,
     exclusive_eval: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Public event-loop calls hold an owner inside a blocking wait. Track their nested scope and owner.
@@ -81,7 +81,7 @@ threadlocal var tl_current_tid: u64 = 0;
 pub inline fn currentThreadIdFast() u64 {
     const cached = tl_current_tid;
     if (cached != 0) return cached;
-    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    const tid: u64 = @import("../platform/io.zig").currentThreadId();
     tl_current_tid = tid;
     return tid;
 }

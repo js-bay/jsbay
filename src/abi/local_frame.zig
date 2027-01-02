@@ -197,7 +197,7 @@ pub const LocalFrame = struct {
                 } else if (comptime backend.active_traits.uses_quickjs_c_api) {
                     if ((flags & FLAG_OWNED) != 0) {
                         const m = backend.ActiveEngineModule;
-                        if (comptime @hasField(m.qjs.JSValue, "tag")) {
+                        if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag")) {
                             if (v.tag < 0) ActiveEngine.freeValue(ctx, v);
                         } else {
                             ActiveEngine.freeValue(ctx, v);

@@ -1,5 +1,6 @@
 //! Root adapter from engine ownership to the engine-independent scheduler.
 const std = @import("std");
+const platform_io = @import("../platform/io.zig");
 const backend = @import("../backend.zig");
 const instance_map = @import("instance_map.zig");
 const js_event_loop = @import("js_event_loop");
@@ -19,7 +20,7 @@ pub const ContextExecution = struct {
 
     /// The eval lease retains the instance allocator. Standalone contexts have no instance budget.
     pub fn scratchAllocator(self: *const ContextExecution) std.mem.Allocator {
-        const lease = self.lease orelse return std.heap.page_allocator;
+        const lease = self.lease orelse return platform_io.backingAllocator();
         return lease.state.?.allocator;
     }
 

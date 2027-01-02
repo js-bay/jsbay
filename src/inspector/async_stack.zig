@@ -452,7 +452,7 @@ fn enqueueJob(instance_id: i32, kind: []const u8) bool {
 }
 
 /// Counts queue drops (`dropQueuedJobs` / `deinitInstance`) across instances. `enqueueJob` snapshots it before capturing the trace, and `appendJob` refuses to queue when a drop happened in between, so a concurrent disable or destroy cannot leave an orphaned queue entry. Depth zero alone is not a rejection: the queue seam still records FIFO null-trace placeholders. A drop on another instance can at worst discard one debugger-only parent trace.
-var queue_drop_epoch: std.atomic.Value(u64) = .init(0);
+var queue_drop_epoch: @import("../platform/atomic64.zig").Value(u64) = .init(0);
 threadlocal var enqueue_epoch: ?u64 = null;
 
 fn appendJob(instance_id: i32, kind: []const u8, trace: ?Trace) bool {

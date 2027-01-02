@@ -85,7 +85,7 @@ const GlobalCell = struct {
     released: bool = false,
 
     fn releaseValue(entry: *instance_map.RefEntry) void {
-        const cell: *GlobalCell = @fieldParentPtr("entry", entry);
+        const cell: *GlobalCell = @alignCast(@fieldParentPtr("entry", entry));
         if (cell.released) return;
         if (builtin.is_test) if (global_release_hook_for_testing) |hook| hook(global_release_hook_context_for_testing);
         ActiveEngine.freeValue(cell.ctx, cell.val);
@@ -93,7 +93,7 @@ const GlobalCell = struct {
     }
 
     fn freeCell(entry: *instance_map.RefEntry) void {
-        const cell: *GlobalCell = @fieldParentPtr("entry", entry);
+        const cell: *GlobalCell = @alignCast(@fieldParentPtr("entry", entry));
         cell.allocator.destroy(cell);
     }
 };

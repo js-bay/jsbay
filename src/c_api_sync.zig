@@ -38,7 +38,7 @@ pub fn syncBindingFinalize(data: ?*anyopaque) callconv(.c) void {
 }
 
 fn syncError(instance_id: i32, message: []const u8, out_exception: *u64) c_int {
-    const status = valueNewErrorInternal(instance_id, .{ .data = message.ptr, .len = message.len }, out_exception);
+    const status = valueNewErrorInternal(instance_id, Utf8.fromSlice(message), out_exception);
     return if (status == API_OK) API_EXCEPTION else status;
 }
 
@@ -141,7 +141,7 @@ pub fn syncTrampoline(instance_id: i32, data: ?*anyopaque, this_value: u64, argc
             const payload = native_sync.takePayload(started.request) orelse return syncError(instance_id, "native sync completion omitted payload", out_exception);
             switch (completed.kind) {
                 .json => {
-                    const utf8 = Utf8{ .data = payload.ptr, .len = payload.len };
+                    const utf8 = Utf8.fromSlice(payload);
                     var parsed: u64 = 0;
                     var parse_exception: u64 = 0;
                     const parsed_status = valueNewJsonInternal(instance_id, utf8, &parsed, &parse_exception);

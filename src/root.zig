@@ -2,6 +2,35 @@
 //!
 //! Provides a unified API for embedding JavaScript engines (QuickJS, QuickJS-NG, JavaScriptCore, Escargot, Hermes, JSVM, and V8) with an event loop, timers, and console support. Host apps build on top of this.
 
+const std = @import("std");
+const builtin = @import("builtin");
+
+fn freestandingLogFn(
+    comptime _: std.log.Level,
+    comptime _: @EnumLiteral(),
+    comptime _: []const u8,
+    _: anytype,
+) void {}
+
+pub const std_options: std.Options = if (builtin.os.tag == .freestanding) .{
+    .page_size_min = 4096,
+    .page_size_max = 4096,
+    .logFn = freestandingLogFn,
+} else .{};
+
+extern "c" fn jsbay_platform_panic(msg_ptr: [*]const u8, msg_len: usize) noreturn;
+
+fn freestandingPanic(msg: []const u8, _: ?usize) noreturn {
+    jsbay_platform_panic(msg.ptr, msg.len);
+}
+
+pub const panic = if (builtin.os.tag == .freestanding)
+    std.debug.FullPanic(freestandingPanic)
+else switch (builtin.zig_backend) {
+    .stage2_loongarch, .stage2_powerpc, .stage2_riscv64 => std.debug.simple_panic,
+    else => std.debug.FullPanic(std.debug.defaultPanic),
+};
+
 const backend_mod = @import("backend.zig");
 
 pub const types = @import("types.zig");

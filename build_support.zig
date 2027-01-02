@@ -19,6 +19,7 @@ pub fn linkConsumer(consumer: *std.Build.Step.Compile, dependency: *std.Build.De
 
 pub fn linkMathLibrary(module: *std.Build.Module, os: std.Target.Os.Tag) void {
     if (os == .windows) return;
+    if (os == .freestanding) return;
     module.linkSystemLibrary("m", .{});
 }
 

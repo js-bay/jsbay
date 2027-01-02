@@ -133,8 +133,8 @@ pub fn requestInterruptStatus(instance_id: i32) ControlRequestResult {
         registry_mutex.unlock();
         return .unsupported;
     }
-    const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
-    const target_ptr: *std.atomic.Value(u64) = @ptrCast(&state.interrupt_target);
+    const epoch_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.exec_epoch);
+    const target_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.interrupt_target);
     const cur_epoch = epoch_ptr.load(.monotonic);
     const target_epoch = if (cur_epoch % 2 == 1) cur_epoch else cur_epoch + 1;
     _ = target_ptr.fetchMax(target_epoch, .monotonic);
@@ -630,7 +630,7 @@ fn cancelShutdownState(state: *InterruptState) void {
 
 fn refreshShutdown(state: *InterruptState, now: u64) void {
     if (state.shutdown_phase != .closing and state.shutdown_phase != .sealed) return;
-    const deadline: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const deadline: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     const at = deadline.load(.monotonic);
     if (at != 0 and now >= at) cancelShutdownState(state);
 }
@@ -654,7 +654,7 @@ pub fn beginShutdown(instance_id: i32, millis: u64) bool {
         registry_mutex.unlock();
         return active;
     }
-    const deadline: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const deadline: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     deadline.store(std.math.add(u64, now, millis) catch std.math.maxInt(u64), .monotonic);
     @atomicStore(ShutdownPhase, &state.shutdown_phase, .closing, .release);
     control_registry.syncFastBitsLocked(state);
@@ -674,7 +674,7 @@ pub fn shutdownStatus(instance_id: i32) ?ShutdownStatus {
     if (!isHandlerReady(state)) return null;
     const now: u64 = @intCast(io.monotonicMilliseconds());
     refreshShutdown(state, now);
-    const deadline: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const deadline: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     return .{ .phase = state.shutdown_phase, .remaining_ms = deadline.load(.monotonic) -| now };
 }
 
@@ -814,7 +814,7 @@ pub fn trySetExecutionTimeLimitFast(inst: *instance_map.EngineInstance, millis: 
     if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) return null;
     const now: u64 = @intCast(io.monotonicMilliseconds());
     const deadline = std.math.add(u64, now, millis) catch std.math.maxInt(u64);
-    const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
+    const p: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.deadline_ms);
     p.store(deadline, .release);
     control_registry.syncFastBitsLocked(state);
     return deadline;
@@ -848,7 +848,7 @@ pub fn setExecutionTimeLimitStatus(instance_id: i32, millis: u64) ControlRequest
         registry_mutex.unlock();
         return .unsupported;
     }
-    const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
+    const p: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.deadline_ms);
     if (millis == 0) {
         p.store(0, .monotonic);
         control_registry.syncFastBitsLocked(state);
@@ -888,7 +888,7 @@ pub fn setExecutionBudgetStatus(instance_id: i32, millis: u64) ControlRequestRes
         registry_mutex.unlock();
         return .unsupported;
     }
-    @atomicStore(u64, &state.budget_millis, millis, .release);
+    @import("../platform/atomic64.zig").storeU64(&state.budget_millis, millis, .release);
     if (millis != 0) {
         const req_ptr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
         _ = req_ptr.fetchAnd(~@as(u8, 1), .monotonic);
@@ -914,14 +914,14 @@ pub fn beginExecutionBudget(instance_id: i32) bool {
     var outer_entry = false;
     if (@atomicLoad(usize, &state.budget_depth, .acquire) == 0) {
         outer_entry = true;
-        const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
+        const epoch_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
         const next_odd = if (cur % 2 == 0) cur + 1 else cur + 2;
         epoch_ptr.store(next_odd, .monotonic);
         if (state.budget_millis != 0) {
             const now: u64 = @intCast(io.monotonicMilliseconds());
             const deadline: u64 = std.math.add(u64, now, state.budget_millis) catch std.math.maxInt(u64);
-            const deadline_ptr: *std.atomic.Value(u64) = @ptrCast(&state.budget_deadline_ms);
+            const deadline_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.budget_deadline_ms);
             deadline_ptr.store(deadline, .monotonic);
             control_registry.syncFastBitsLocked(state);
             if (state.budget_millis < 50) short_budget_millis = state.budget_millis;
@@ -963,11 +963,11 @@ pub fn endExecutionBudget(instance_id: i32) void {
     var outer_exit = false;
     if (prev_depth == 1) {
         outer_exit = true;
-        const epoch_ptr: *std.atomic.Value(u64) = @ptrCast(&state.exec_epoch);
+        const epoch_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.exec_epoch);
         const cur = epoch_ptr.load(.monotonic);
         const next_even = if (cur % 2 == 1) cur + 1 else cur + 2;
         epoch_ptr.store(next_even, .monotonic);
-        const deadline_ptr: *std.atomic.Value(u64) = @ptrCast(&state.budget_deadline_ms);
+        const deadline_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.budget_deadline_ms);
         deadline_ptr.store(0, .monotonic);
         control_registry.syncFastBitsLocked(state);
     }
@@ -996,7 +996,7 @@ pub inline fn canEnterFast(ctrl: *const InterruptState) bool {
     }
     if (@atomicLoad(HandlerStatus, &ctrl.handler_status, .acquire) != .ready) return false;
     if (@atomicLoad(ShutdownPhase, &ctrl.shutdown_phase, .acquire) != .open) return false;
-    return @atomicLoad(u64, &ctrl.budget_millis, .acquire) == 0;
+    return @import("../platform/atomic64.zig").loadU64(&ctrl.budget_millis, .acquire) == 0;
 }
 
 /// Owner-thread fast depth tracking when budget_millis == 0.
@@ -1021,9 +1021,9 @@ noinline fn shouldAbortSlow(ctrl: *const InterruptState) bool {
     if (@atomicLoad(u8, &ctrl.interrupt_requested, .monotonic) != 0) return true;
     const phase = @atomicLoad(ShutdownPhase, &ctrl.shutdown_phase, .acquire);
     if (phase == .cancelled or phase == .drained) return true;
-    const d1 = @atomicLoad(u64, &ctrl.deadline_ms, .monotonic);
-    const d2 = @atomicLoad(u64, &ctrl.budget_deadline_ms, .monotonic);
-    const d3 = @atomicLoad(u64, &ctrl.shutdown_deadline_ms, .monotonic);
+    const d1 = @import("../platform/atomic64.zig").loadU64(&ctrl.deadline_ms, .monotonic);
+    const d2 = @import("../platform/atomic64.zig").loadU64(&ctrl.budget_deadline_ms, .monotonic);
+    const d3 = @import("../platform/atomic64.zig").loadU64(&ctrl.shutdown_deadline_ms, .monotonic);
     if (d1 != 0 or d2 != 0 or d3 != 0) {
         const now: u64 = @intCast(io.monotonicMilliseconds());
         if ((d1 != 0 and now >= d1) or (d2 != 0 and now >= d2) or (d3 != 0 and now >= d3)) return true;
@@ -1042,7 +1042,7 @@ pub fn executionDeadlineMillis(instance_id: i32) ?u64 {
         registry_mutex.unlock();
         return null;
     }
-    const p: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
+    const p: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.deadline_ms);
     const deadline = p.load(.monotonic);
     registry_mutex.unlock();
     return if (deadline == 0) null else deadline;
@@ -1054,11 +1054,11 @@ pub fn effectiveExecutionDeadlineMillis(instance_id: i32) ?u64 {
     defer registry_mutex.unlock();
     const state = registry.get(instance_id) orelse return null;
     if (!isHandlerReady(state)) return null;
-    const manual_ptr: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
-    const budget_ptr: *std.atomic.Value(u64) = @ptrCast(&state.budget_deadline_ms);
+    const manual_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.deadline_ms);
+    const budget_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.budget_deadline_ms);
     const manual = manual_ptr.load(.monotonic);
     const budget = budget_ptr.load(.monotonic);
-    const shutdown_ptr: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const shutdown_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     const shutdown = shutdown_ptr.load(.monotonic);
     var earliest: u64 = 0;
     for ([_]u64{ manual, budget, shutdown }) |deadline| {
@@ -1081,8 +1081,8 @@ pub fn isHardInterruptOrManualLimitExpired(instance_id: i32) bool {
     if (!isHandlerReady(state)) return false;
     const intr: *std.atomic.Value(u8) = @ptrCast(&state.interrupt_requested);
     if (intr.load(.monotonic) != 0) return true;
-    const manual_ptr: *std.atomic.Value(u64) = @ptrCast(&state.deadline_ms);
-    const shutdown_ptr: *std.atomic.Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
+    const manual_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.deadline_ms);
+    const shutdown_ptr: *@import("../platform/atomic64.zig").Value(u64) = @ptrCast(&state.shutdown_deadline_ms);
     const manual = manual_ptr.load(.monotonic);
     const shutdown = shutdown_ptr.load(.monotonic);
     if (manual == 0 and shutdown == 0) return false;

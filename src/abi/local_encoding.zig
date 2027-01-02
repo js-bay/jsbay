@@ -18,8 +18,8 @@ pub const statusToScopeError = abi_status.statusToScopeError;
 pub const LocalScopeCallback = *const fn (u64, ?*anyopaque) callconv(.c) c_int;
 pub const LocalCallback = *const fn (u64, ?*anyopaque, u64, usize, ?[*]const u64, *u64, *u64) callconv(.c) c_int;
 
-var next_token_block = std.atomic.Value(u64).init(1);
-var next_scope_block = std.atomic.Value(u64).init(0x1000);
+var next_token_block = @import("../platform/atomic64.zig").Value(u64).init(1);
+var next_scope_block = @import("../platform/atomic64.zig").Value(u64).init(0x1000);
 
 const CounterState = struct {
     token_cur: u64 = 0,
@@ -30,7 +30,7 @@ const CounterState = struct {
 
 threadlocal var tl: CounterState = .{};
 
-pub fn allocLocalTokenFromCounter(counter: *std.atomic.Value(u64), cur_ref: *u64, end_ref: *u64) ?LocalToken {
+pub fn allocLocalTokenFromCounter(counter: *@import("../platform/atomic64.zig").Value(u64), cur_ref: *u64, end_ref: *u64) ?LocalToken {
     if (cur_ref.* >= end_ref.*) {
         var cur = counter.load(.monotonic);
         while (true) {

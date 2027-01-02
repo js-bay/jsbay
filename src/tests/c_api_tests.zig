@@ -528,7 +528,7 @@ test "c_api: typed bytecode compile and run preserve value ownership" {
     }
     try testing.expectEqual(@as(c_int, 0), compile_status);
     try testing.expect(bytes.data != null and bytes.len > 0 and exception == 0);
-    defer c_api.jsbay_free_bytes(bytes);
+    defer c_api.jsbay_free_bytes(bytes.toArg());
 
     var value: u64 = 1;
     const run_status = c_api.jsbay_engine_run_bytecode(id, bytes.data, bytes.len, &value, &exception);
@@ -583,7 +583,7 @@ test "c_api: typed bytecode returns raw compile and run exceptions" {
         &bytes,
         &run_exception,
     ));
-    defer c_api.jsbay_free_bytes(bytes);
+    defer c_api.jsbay_free_bytes(bytes.toArg());
     var value: u64 = 1;
     try testing.expectEqual(@as(c_int, 1), c_api.jsbay_engine_run_bytecode(id, bytes.data, bytes.len, &value, &run_exception));
     try testing.expect(value == 0 and run_exception != 0);
@@ -1817,7 +1817,7 @@ test "c_api: interior bit-flipped bytecode is rejected with invalid argument" {
         &bc,
         &exc,
     ));
-    defer c_api.jsbay_free_bytes(bc);
+    defer c_api.jsbay_free_bytes(bc.toArg());
     try std.testing.expectEqual(@as(u64, 0), exc);
     try std.testing.expect(bc.len > 48);
 

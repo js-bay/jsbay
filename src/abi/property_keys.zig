@@ -14,9 +14,9 @@ const ActiveEngine = backend.ActiveEngine;
 
 pub const KEY_KIND_BITS: u64 = @as(u64, 0b10) << 20;
 pub const KEY_KIND_MASK: u64 = @as(u64, 0b11) << 20;
-pub const MAX_KEY_PAGES: usize = 4096;
+pub const MAX_KEY_PAGES: usize = if (@import("builtin").os.tag == .freestanding) 32 else 4096;
 pub const KEYS_PER_PAGE: usize = paged_slab.SLOTS_PER_PAGE;
-pub const MAX_KEY_ROUTES: usize = 8192;
+pub const MAX_KEY_ROUTES: usize = if (@import("builtin").os.tag == .freestanding) 16 else 8192;
 pub const MAX_KEY_GEN: u26 = std.math.maxInt(u26);
 
 pub const DecodedKey = struct {
@@ -214,7 +214,7 @@ pub fn ensureTableForInstance(inst: *instance_map.EngineInstance) ?*KeyTable {
     defer init_mu.unlock();
     if (tableFromOpaque(@atomicLoad(?*anyopaque, &inst.property_keys, .acquire))) |t| return t;
     if (!Dir.isInitialized()) return null;
-    const tid: u64 = @intCast(std.Thread.getCurrentId());
+    const tid: u64 = @import("../platform/io.zig").currentThreadId();
     const table = Dir.createShard(inst.allocator, inst.instance_id, .{
         .instance_id = inst.instance_id,
         .engine_generation = inst.generation,

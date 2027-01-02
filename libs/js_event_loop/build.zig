@@ -12,7 +12,19 @@ pub fn build(b: *std.Build) void {
         .tsan = false,
         .@"ohos-sysroot" = if (ohos) ohos_sysroot else null,
     });
-    const wake_loop = wake_loop_dep.module("wake_loop");
+    const wake_loop = if (target.result.os.tag == .freestanding) blk: {
+        const wake_native = b.createModule(.{
+            .root_source_file = b.path("src/freestanding_wake_native.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        break :blk b.createModule(.{
+            .root_source_file = wake_loop_dep.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wake_native", .module = wake_native }},
+        });
+    } else wake_loop_dep.module("wake_loop");
     const js_event_loop = b.addModule("js_event_loop", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,

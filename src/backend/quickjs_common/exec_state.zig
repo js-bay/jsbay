@@ -24,7 +24,7 @@ pub fn create(
             job_drain_depth: u32 = 0,
             job_drain_interrupted: bool = false,
             owner: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-            anchor_thread: ?std.Thread.Id = null,
+            anchor_thread: ?u64 = null,
             anchor_sp: usize = 0,
             /// True after [syncStackTopForJs] has absorbed Zig frames for the current [anchor_sp]. Prevents repeated `JS_UpdateStackTop` on depth==1 re-entry after `leaveJs` (unwrapped host getter recursion) from chasing the native stack into a segfault.
             synced_for_anchor: bool = false,
@@ -39,7 +39,7 @@ pub fn create(
 
         var install_mutex: sync.Mutex = .{};
         var state_map: StateMap = .{};
-        var state_registry_epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+        var state_registry_epoch: @import("../../platform/atomic64.zig").Value(u64) = @import("../../platform/atomic64.zig").Value(u64).init(1);
 
         const ExecStateCacheSlot = struct {
             rt: ?*qjs.JSRuntime = null,
@@ -154,7 +154,7 @@ pub fn create(
         pub inline fn enterJsWithStateOpaque(ctx: ?*qjs.JSContext, opaque_state: *anyopaque) bool {
             if (ctx == null) return true;
             const st: *ExecState = @ptrCast(@alignCast(opaque_state));
-            return enterJsWithStateWithTid(ctx, st, std.Thread.getCurrentId());
+            return enterJsWithStateWithTid(ctx, st, @import("../../platform/io.zig").currentThreadId());
         }
 
         pub inline fn enterJsWithStateOpaqueTid(ctx: ?*qjs.JSContext, opaque_state: *anyopaque, tid_bits: u64) bool {
@@ -174,11 +174,11 @@ pub fn create(
             if (ctx == null) return true;
             const rt = qjs.JS_GetRuntime(ctx);
             const st = execState(rt) orelse return false;
-            return enterJsWithStateWithTid(ctx, st, std.Thread.getCurrentId());
+            return enterJsWithStateWithTid(ctx, st, @import("../../platform/io.zig").currentThreadId());
         }
 
-        inline fn enterJsWithStateWithTid(ctx: ?*qjs.JSContext, st: *ExecState, cur: std.Thread.Id) bool {
-            const cur_bits: usize = @intCast(cur);
+        inline fn enterJsWithStateWithTid(ctx: ?*qjs.JSContext, st: *ExecState, cur: u64) bool {
+            const cur_bits: usize = @truncate(cur);
             const sp = anchorFrame();
 
             const owner_now = st.owner.load(.acquire);
@@ -223,7 +223,7 @@ pub fn create(
         const SuspendedOwner = struct {
             depth: u32,
             anchor_sp: usize,
-            anchor_thread: ?std.Thread.Id,
+            anchor_thread: ?u64,
         };
 
         threadlocal var suspended_owner: ?SuspendedOwner = null;
@@ -233,7 +233,7 @@ pub fn create(
             if (ctx == null or suspended_owner != null) return;
             const rt = qjs.JS_GetRuntime(ctx);
             const st = execState(rt) orelse return;
-            const cur_bits: usize = @intCast(std.Thread.getCurrentId());
+            const cur_bits: usize = @truncate(@import("../../platform/io.zig").currentThreadId());
             if (st.owner.load(.acquire) != cur_bits or st.depth == 0) return;
             suspended_owner = .{
                 .depth = st.depth,
@@ -252,10 +252,10 @@ pub fn create(
             const rt = qjs.JS_GetRuntime(ctx);
             const st = execState(rt) orelse return;
             if (st.owner.load(.acquire) != 0) return;
-            const cur_bits: usize = @intCast(std.Thread.getCurrentId());
+            const cur_bits: usize = @truncate(@import("../../platform/io.zig").currentThreadId());
             const sp = anchorFrame();
             st.anchor_sp = sp;
-            st.anchor_thread = std.Thread.getCurrentId();
+            st.anchor_thread = @import("../../platform/io.zig").currentThreadId();
             st.synced_for_anchor = false;
             st.depth = saved.depth;
             st.owner.store(cur_bits, .release);
@@ -288,7 +288,7 @@ pub fn create(
         }
 
         /// Test-only: the thread id this instance's JS-stack limit is currently anchored to, or null if never anchored.
-        pub fn debugStackAnchorThread(ctx: ?*qjs.JSContext) ?std.Thread.Id {
+        pub fn debugStackAnchorThread(ctx: ?*qjs.JSContext) ?u64 {
             if (ctx == null) return null;
             const st = execState(qjs.JS_GetRuntime(ctx)) orelse return null;
             return st.anchor_thread;

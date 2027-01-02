@@ -259,7 +259,7 @@ inline fn runLocalCallbackInFrame(
         if (comptime backend.active_traits.uses_quickjs_c_api) {
             if (out_local == hyper_value.VAL_UNDEFINED.raw) return .{ .ok = backend.ActiveEngineModule.c_api.JS_UNDEFINED };
             const m = backend.ActiveEngineModule;
-            if (comptime @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
+            if (comptime @typeInfo(m.qjs.JSValue) == .@"struct" and @hasField(m.qjs.JSValue, "tag") and @hasField(m.qjs.JSValueUnion, "float64")) {
                 if (decodeLocalSlot(out_local) == null) {
                     const hv = HyperValue{ .raw = out_local };
                     if (hv.isInt32()) return .{ .ok = qjsMkValInt32(m.qjs.JS_TAG_INT, hv.asInt32()) };

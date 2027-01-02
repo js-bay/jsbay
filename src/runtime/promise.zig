@@ -521,7 +521,7 @@ fn jscIsPromise(ctx: ActiveEngine.Context, value: Local) bool {
 fn clearStaleQuickJsException(ctx: ActiveEngine.Context) void {
     const qjs_mod = backend.ActiveEngineModule;
     const pending = qjs_mod.qjs.JS_GetException(ctx);
-    if (pending.tag != qjs_mod.qjs.JS_TAG_UNINITIALIZED and !qjs_mod.Backend.jsIsNull(pending)) {
+    if (qjs_mod.c_api.jsValueTag(pending) != qjs_mod.qjs.JS_TAG_UNINITIALIZED and !qjs_mod.Backend.jsIsNull(pending)) {
         qjs_mod.jsbay_qjs_JS_FreeValue(ctx, pending);
     }
 }

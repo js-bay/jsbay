@@ -395,7 +395,7 @@ pub fn deinitForInstanceWithWaitObserver(
     registry_mutex.unlock();
 
     // Drain any fast-turn frames that read `inst.control_state` before uninstalling or freeing `InterruptState`.
-    const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+    const cur_tid: u64 = @import("../platform/io.zig").currentThreadId();
     const drained_turn = @import("turn_directory.zig").enterExclusiveWait(instance_id, inst.generation, cur_tid);
     defer if (drained_turn) @import("turn_directory.zig").leaveExclusive(instance_id, inst.generation);
 

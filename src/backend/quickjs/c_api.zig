@@ -169,3 +169,19 @@ pub fn jsIsObject(val: qjs.JSValue) bool {
 }
 
 pub extern fn jsbay_qjs_clear_pending_jobs(rt: ?*qjs.JSRuntime) void;
+
+pub inline fn jsValueTag(val: qjs.JSValue) i64 {
+    if (comptime @typeInfo(qjs.JSValue) == .@"struct") {
+        return val.tag;
+    } else {
+        return @as(i32, @bitCast(@as(u32, @truncate(val >> 32))));
+    }
+}
+
+pub inline fn jsValuePtr(val: qjs.JSValue) ?*anyopaque {
+    if (comptime @typeInfo(qjs.JSValue) == .@"struct") {
+        return val.u.ptr;
+    } else {
+        return @ptrFromInt(@as(usize, @truncate(val)));
+    }
+}

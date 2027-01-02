@@ -379,7 +379,7 @@ test "adversarial: Hermes public bytecode ABI compile and run" {
             var bytes: c_api.Bytes = .{ .data = null, .len = 0 };
             var exception: u64 = 0;
             const st = c_api.jsbay_engine_compile_bytecode(id, utf8("1+1"), utf8("<bc>"), &bytes, &exception);
-            defer c_api.jsbay_free_bytes(bytes);
+            defer c_api.jsbay_free_bytes(bytes.toArg());
             defer releaseValue(exception);
             try testing.expectEqual(API_OK, st);
             try testing.expect(bytes.data != null);

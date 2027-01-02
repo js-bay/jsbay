@@ -215,7 +215,7 @@ test "c_api: 30-cycle hot-reload and bytecode reload parity contract" {
             try std.testing.expectEqual(API_UNSUPPORTED, bc_status);
         }
     }
-    defer if (has_bytecode) c_api.jsbay_free_bytes(bytecode);
+    defer if (has_bytecode) c_api.jsbay_free_bytes(bytecode.toArg());
 
     var expected_result: ?f64 = null;
     for (0..30) |cycle| {
