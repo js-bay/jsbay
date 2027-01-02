@@ -650,8 +650,8 @@ pub fn localRecordCallManyF64(
         var raw_atoms: [MAX_RECORD_FIELDS]m.qjs.JSAtom = undefined;
         for (pins[0..field_count], 0..) |pin, ki| raw_atoms[ki] = @intCast(pin.backend_key.atom);
 
-        // Check whether Object.prototype defines any of the record keys; when none exist,
-        // JS_DefinePropertyValue skips prototype-chain walks and cannot trigger JS setters.
+        // Check whether Object.prototype defines any of the record keys; when none exist, JS_DefinePropertyValue skips prototype-chain walks and cannot trigger JS setters.
+        //
         // Keep a reference to Object.prototype so subsequent rows revalidate after JS runs.
         var has_proto_key = false;
         var obj_proto: ?ActiveEngine.Value = null;

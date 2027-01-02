@@ -217,6 +217,7 @@ pub fn spikeToJsonInto(
         .v8 => backend_native.v8.v8_string_copy_utf8_into(ctx, json_val, dst, capacity, out_len),
     };
     // Match `jsbay_status_t` codes returned by `jsvm_string_copy_utf8_into` / `v8_string_copy_utf8_into`.
+    //
     // `JSBAY_INVALID_ARGUMENT` (2) is overloaded by both bridges to report an undersized buffer.
     const status_ok: c_int = 0;
     const status_buffer_too_small: c_int = 2; // jsbay_status_t.JSBAY_INVALID_ARGUMENT

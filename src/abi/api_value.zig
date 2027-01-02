@@ -221,6 +221,7 @@ fn destroySlotPayload(ctx_opt: ?ActiveEngine.Context, sv: SlotValue, tag: bool) 
 }
 
 /// Reset all retained value handles in an instance's shard in place without allocating a replacement shard.
+///
 /// Allocation-free and infallible; O(1) no-op when no value pages have been allocated on this shard.
 pub fn resetShardForInstance(inst: *instance_map.EngineInstance) void {
     if (shardForInst(inst)) |shard| {

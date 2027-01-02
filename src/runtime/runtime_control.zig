@@ -788,6 +788,7 @@ fn armJscWatchdogShortLimit(instance_id: i32, millis: u64) void {
 /// Deadlines expire automatically when monotonic time passes `now + millis` and do not leave a sticky interrupt flag. Setting a non-zero time limit establishes a new execution window and automatically clears any stale user interrupt flag.
 ///
 /// Enforcement precision varies by backend: QuickJS checks interrupts at bytecode safe points (every ~10,000 opcode ticks, sub-millisecond in compute loops); JavaScriptCore (JSC) relies on a watchdog timer checking thread CPU time at min(remaining, 50ms) intervals (clamped to >= 5ms).
+///
 /// Owner-thread fast path for re-arming a non-zero relative execution limit when deadline tracking is already active and no interrupt is pending. Deadline updates are serialized with registry_mutex.
 pub fn trySetExecutionTimeLimitFast(inst: *instance_map.EngineInstance, millis: u64) ?u64 {
     if (millis == 0) return null;
@@ -800,8 +801,7 @@ pub fn trySetExecutionTimeLimitFast(inst: *instance_map.EngineInstance, millis: 
     const want_mask = control_registry.FAST_ABORT_DEADLINE | control_registry.FAST_ABORT_INTERRUPT;
     if ((fast_bits & want_mask) != control_registry.FAST_ABORT_DEADLINE) return null;
     if ((inst.op_flags.load(.acquire) & instance_map.EngineInstance.OP_FLAG_ABORT) == 0) return null;
-    // Serialize with thread-safe setExecutionTimeLimit so a concurrent disable cannot clear
-    // FAST_ABORT_DEADLINE / OP_FLAG_ABORT between the guard checks and the deadline store.
+    // Serialize with thread-safe setExecutionTimeLimit so a concurrent disable cannot clear FAST_ABORT_DEADLINE / OP_FLAG_ABORT between the guard checks and the deadline store.
     registry_mutex.lock();
     defer registry_mutex.unlock();
     const locked_state = registry.get(inst.instance_id) orelse return null;

@@ -1,8 +1,8 @@
 //! True-weak references for the V8 backend via `v8::Global::SetWeak`.
 //!
 //! Polling model (JSC-like): the weak handle stays alive until `jsbay_qjsWeakRelease`.
-//! Collection flips an internal flag; `getLive` returns null afterwards. No extra
-//! WatcherData retain for a finalizer — only the WeakCell holds a WatcherData ref.
+//!
+//! Collection flips an internal flag; `getLive` returns null afterwards. No extra WatcherData retain for a finalizer — only the WeakCell holds a WatcherData ref.
 
 const reference_mod = @import("../../value/reference.zig");
 const c_api = @import("c_api.zig");

@@ -320,9 +320,7 @@ pub fn create(
             if (st) |state| {
                 c.jsbay_qjs_clear_pending_jobs(rt);
                 if (comptime @import("build_options").inspector) @import("../../inspector/async_stack.zig").dropQueuedJobs(instance_id);
-                // When a host event loop is attached and only the per-entry soft execution budget
-                // expired during post-eval microtask draining, stop the runaway microtask chain so
-                // scheduled timers can still run without failing the already-succeeded sync eval.
+                // When a host event loop is attached and only the per-entry soft execution budget expired during post-eval microtask draining, stop the runaway microtask chain so scheduled timers can still run without failing the already-succeeded sync eval.
                 const attached_loop = if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst|
                     inst.loop.isAttached()
                 else

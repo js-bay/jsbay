@@ -1050,6 +1050,7 @@ void jsbay_qjs_free_global_snapshot(JSContext *ctx, uint32_t *atoms, size_t len)
 }
 
 /* Delete any own properties on globalThis not present in snap_atoms.
+ *
  * Returns 0 on success, -1 on allocation/enumeration error, -2 if any non-configurable global could not be deleted. */
 int jsbay_qjs_reset_globals(JSContext *ctx, const uint32_t *snap_atoms, size_t snap_len)
 {

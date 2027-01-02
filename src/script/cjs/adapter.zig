@@ -169,7 +169,6 @@ pub fn evalAsCjs(instance_id: i32, source: []const u8, filename: []const u8) typ
     return .{ .result = ret_str, .err = null };
 }
 
-/// Empty the per-instance require cache. Does NOT uninstall the global `require` function — subsequent `require` calls will re-load modules and repopulate the cache.
 /// Configure the host-owned bytecode cache directory used by `__jsbay_cjsCache`. Passing an empty slice disables disk persistence (in-memory only).
 pub fn setCacheDir(instance_id: i32, dir: []const u8) bool {
     cjs_mutex.lock();
@@ -186,6 +185,7 @@ pub fn setCacheDir(instance_id: i32, dir: []const u8) bool {
     return true;
 }
 
+/// Empty the per-instance require cache. Does NOT uninstall the global `require` function — subsequent `require` calls will re-load modules and repopulate the cache.
 pub fn clearCache(instance_id: i32) void {
     const state = getState(instance_id) orelse return;
     clearCacheState(state);

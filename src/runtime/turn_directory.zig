@@ -508,6 +508,7 @@ pub fn waitAndClearOnDestroy(id: i32, generation: u64) void {
 }
 
 /// Atomically disable fast-turn admission and drain active fast leases before freeing or replacing the backend context.
+///
 /// Leaves BIT_FAST_READY cleared until updateContext publishes a valid replacement context.
 pub fn invalidateFastContext(id: i32, generation: u64) void {
     pub_mu.lock();

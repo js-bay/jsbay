@@ -643,6 +643,7 @@ test "paged_slab: resetInPlace is allocation-free, invalidates old handles, and 
     try std.testing.expectEqual(@as(usize, 2), dc.count);
 
     // Re-enable allocation and exhaust slot 0's 4-bit generation (MAX_GEN = 15) across repeated resets.
+    //
     // Every historical handle must stay invalid and slot 0 must retire instead of wrapping around.
     toggle.fail = false;
     var seen_refs: [16]TestDir.SlotRef = undefined;

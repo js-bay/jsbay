@@ -290,6 +290,7 @@ pub fn getPtrs(instance_id: i32) ?InstancePtrs {
     defer mutex.unlock();
     const inst = instances.get(instance_id) orelse return null;
     // A live instance can lose its context when jsbay_engine_reset_context fails to allocate a replacement.
+    //
     // JS entry points must treat that context-less instance as unavailable instead of passing a null context to the backend.
     if (inst.monoCtx() == null) return null;
     return .{ .ctx = inst.engine_handles.ctx, .loop = inst.loop };
