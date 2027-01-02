@@ -51,7 +51,7 @@ test "c_api: local UTF-16 string input and output preserve code units" {
                 self.err = e;
                 return 0;
             };
-            defer c_api.jsbay_free_utf16(output);
+            defer c_api.jsbay_free_utf16(output.toArg());
             testing.expectEqual(@as(u64, 0), exception) catch |e| {
                 self.err = e;
                 return 0;
@@ -99,7 +99,7 @@ test "c_api: local UTF-16 string input accepts empty strings and rejects invalid
                 self.err = e;
                 return 0;
             };
-            defer c_api.jsbay_free_utf16(output);
+            defer c_api.jsbay_free_utf16(output.toArg());
             testing.expectEqual(@as(u64, 0), exception) catch |e| {
                 self.err = e;
                 return 0;
@@ -145,7 +145,7 @@ test "c_api: UTF-8 and SSO local strings can be read as UTF-16" {
                 self.err = e;
                 return 0;
             };
-            defer c_api.jsbay_free_utf16(output);
+            defer c_api.jsbay_free_utf16(output.toArg());
             testing.expectEqualSlices(u16, &[_]u16{ 'A', 0xD83D, 0xDE00 }, output.data.?[0..output.len]) catch |e| {
                 self.err = e;
                 return 0;
@@ -161,7 +161,7 @@ test "c_api: UTF-8 and SSO local strings can be read as UTF-16" {
                 self.err = e;
                 return 0;
             };
-            defer c_api.jsbay_free_utf16(sso_output);
+            defer c_api.jsbay_free_utf16(sso_output.toArg());
             testing.expectEqualSlices(u16, &[_]u16{ 'o', 'k' }, sso_output.data.?[0..sso_output.len]) catch |e| {
                 self.err = e;
                 return 0;
@@ -213,7 +213,7 @@ test "c_api: local UTF-16 output preserves toString exceptions" {
                 self.err = e;
                 return 0;
             };
-            defer c_api.jsbay_free_utf16(exc_text);
+            defer c_api.jsbay_free_utf16(exc_text.toArg());
             testing.expectEqual(@as(u64, 0), nested) catch |e| {
                 self.err = e;
                 return 0;
@@ -316,7 +316,7 @@ test "local UTF-16 conversion uses the supplied allocator" {
                 self.err = e;
                 return 0;
             };
-            defer c_api.jsbay_free_utf16(c_utf16);
+            defer c_api.jsbay_free_utf16(c_utf16.toArg());
             testing.expectEqualSlices(u16, &expected_long, c_utf16.data.?[0..c_utf16.len]) catch |e| {
                 self.err = e;
                 return 0;

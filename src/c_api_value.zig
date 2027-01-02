@@ -384,9 +384,11 @@ pub fn valueNewErrorInternal(instance_id_raw: c_int, message_arg: Utf8, out_valu
         .out_of_memory => API_OUT_OF_MEMORY,
     };
 }
-pub export fn jsbay_free_utf16(text: Utf16Buffer) void {
-    if (text.data) |data| c_api.abi_allocator.free(data[0..text.len]);
+pub export fn jsbay_free_utf16(text: @import("abi/string_types.zig").Utf16BufferArg) void {
+    const data_ptr = if (comptime builtin.cpu.arch == .riscv32) text.ptr() else text.data;
+    if (data_ptr) |data| c_api.abi_allocator.free(data[0..text.len]);
 }
-pub export fn jsbay_free_bytes(bytes: Bytes) void {
-    if (bytes.data) |data| c_api.abi_allocator.free(data[0..bytes.len]);
+pub export fn jsbay_free_bytes(bytes: @import("abi/string_types.zig").BytesArg) void {
+    const data_ptr = if (comptime builtin.cpu.arch == .riscv32) bytes.ptr() else bytes.data;
+    if (data_ptr) |data| c_api.abi_allocator.free(data[0..bytes.len]);
 }

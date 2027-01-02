@@ -231,7 +231,7 @@ fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
                             var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
                             if (c_api.jsbay_local_to_utf16(scope, loc, &u16_buf, &lex) == 0) {
                                 ctx.succeeded = true;
-                                c_api.jsbay_free_utf16(u16_buf);
+                                c_api.jsbay_free_utf16(u16_buf.toArg());
                             }
                         } else {
                             var u8_buf: [64]u8 = undefined;
@@ -272,7 +272,7 @@ fn runLifecycleSteps(state: *PersistentEngine, steps: []const u8) !void {
                         var u16_buf: c_api.Utf16Buffer = .{ .data = null, .len = 0 };
                         if (c_api.jsbay_local_to_utf16(scope, loc, &u16_buf, &lex) == 0) {
                             ctx.utf16_ok = (u16_buf.len == text.len);
-                            c_api.jsbay_free_utf16(u16_buf);
+                            c_api.jsbay_free_utf16(u16_buf.toArg());
                         }
                         var retained: u64 = 0;
                         if (c_api.jsbay_local_retain(scope, loc, &retained) == 0 and retained != 0 and !(js_value.Value{ .raw = retained }).isSso()) {

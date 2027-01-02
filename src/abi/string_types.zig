@@ -65,5 +65,62 @@ else
         }
     };
 
-pub const Utf16Buffer = extern struct { data: ?[*]u16, len: usize };
-pub const Bytes = extern struct { data: ?[*]u8, len: usize };
+// Output-pointer buffers keep the natural C layout and alignment (4-byte on RV32).
+pub const Utf16Buffer = extern struct {
+    data: ?[*]u16,
+    len: usize,
+
+    pub inline fn toArg(self: @This()) Utf16BufferArg {
+        return if (builtin.cpu.arch == .riscv32)
+            .{ .data = if (self.data) |p| @intFromPtr(p) else 0, .len = self.len }
+        else
+            self;
+    }
+};
+pub const Bytes = extern struct {
+    data: ?[*]u8,
+    len: usize,
+
+    pub inline fn toArg(self: @This()) BytesArg {
+        return if (builtin.cpu.arch == .riscv32)
+            .{ .data = if (self.data) |p| @intFromPtr(p) else 0, .len = self.len }
+        else
+            self;
+    }
+};
+
+// By-value deallocator arguments use the same RV32 lowering workaround as Utf8/Utf16.
+pub const Utf16BufferArg = if (builtin.cpu.arch == .riscv32)
+    packed struct(u64) {
+        data: usize,
+        len: usize,
+
+        pub inline fn ptr(self: @This()) ?[*]u16 {
+            return if (self.data == 0) null else @ptrFromInt(self.data);
+        }
+    }
+else
+    Utf16Buffer;
+
+pub const BytesArg = if (builtin.cpu.arch == .riscv32)
+    packed struct(u64) {
+        data: usize,
+        len: usize,
+
+        pub inline fn ptr(self: @This()) ?[*]u8 {
+            return if (self.data == 0) null else @ptrFromInt(self.data);
+        }
+    }
+else
+    Bytes;
+
+comptime {
+    if (builtin.cpu.arch == .riscv32) {
+        if (@alignOf(Utf16Buffer) != 4 or @alignOf(Bytes) != 4) {
+            @compileError("output buffer structs must keep the natural 4-byte RV32 alignment");
+        }
+        if (@sizeOf(Utf16BufferArg) != 8 or @sizeOf(BytesArg) != 8) {
+            @compileError("by-value buffer arguments must stay 8 bytes on RV32");
+        }
+    }
+}
