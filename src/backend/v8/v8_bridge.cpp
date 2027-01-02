@@ -2971,13 +2971,10 @@ extern "C" V8Value v8_get_property(JsbayV8Context *c, V8Value obj, const char *k
 
 // Strict property write (OrdinarySet with Throw=true), matching the other backends:
 //  - null/undefined receivers throw TypeError via ToObject;
-//  - other primitive receivers are boxed only for the lookup, while an inherited setter still
-//    receives the original primitive as `this`; a write that no setter handles creates no
-//    property and is rejected;
-//  - a rejected write (frozen/non-writable/sealed/proxy trap returning false) throws TypeError
-//    instead of silently succeeding as V8's sloppy Object::Set does.
-// Returns true on success. On failure returns false and stores the exception in *out_exc
-// (empty when the failure carries no JS exception, e.g. termination).
+//  - other primitive receivers are boxed only for the lookup, while an inherited setter still receives the original primitive as `this`; a write that no setter handles creates no property and is rejected;
+//  - a rejected write (frozen/non-writable/sealed/proxy trap returning false) throws TypeError instead of silently succeeding as V8's sloppy Object::Set does.
+//
+// Returns true on success. On failure returns false and stores the exception in *out_exc (empty when the failure carries no JS exception, e.g. termination).
 static bool v8StrictSet(JsbayV8Context *c, v8::Local<v8::Context> ctx, v8::Local<v8::Value> base,
                         v8::Local<v8::Value> key, v8::Local<v8::Value> val, v8::TryCatch &tc,
                         v8::Local<v8::Value> *out_exc) {

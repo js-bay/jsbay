@@ -180,7 +180,6 @@ fn consumeSpikeResult(ctx: ActiveEngine.Context, result: anytype, exception_sink
     return error.CallFailed;
 }
 
-/// Shared framing bytes remain fingerprinted through the existing cjs_wrapper.zig path.
 /// Validate a freshly allocated engine value, draining any parked QuickJS exception on OOM.
 pub fn checkAllocatedValue(ctx: ActiveEngine.Context, value: ActiveEngine.Value) error{OutOfMemory}!ActiveEngine.Value {
     if (comptime backend.active_traits.uses_quickjs_c_api) {
@@ -195,6 +194,7 @@ pub fn checkAllocatedValue(ctx: ActiveEngine.Context, value: ActiveEngine.Value)
     return value;
 }
 
+/// Shared framing bytes remain fingerprinted through the existing cjs_wrapper.zig path.
 pub fn appendSource(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), source: []const u8) std.mem.Allocator.Error!void {
     const cjs_wrapper = @import("../cjs_wrapper.zig");
     try buf.appendSlice(allocator, cjs_wrapper.prefix);

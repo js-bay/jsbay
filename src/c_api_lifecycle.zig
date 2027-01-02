@@ -101,8 +101,8 @@ const commit_z: [:0]const u8 = @import("build_options").git_commit ++ "\x00";
 const backend_z: [:0]const u8 = @import("build_options").backend_name ++ "\x00";
 
 /// Shared reentrancy and ownership gate for warm context/global reset APIs.
-/// Rejects calls from non-owner threads, during teardown, or inside any active
-/// access frame, eval/turn/local-scope/task callback, wake notification, or buffer borrow.
+///
+/// Rejects calls from non-owner threads, during teardown, or inside any active access frame, eval/turn/local-scope/task callback, wake notification, or buffer borrow.
 fn validateResetPreconditions(inst: *@import("runtime/instance_map.zig").EngineInstance, id: i32) c_int {
     if (!api_value.isOwner(id)) return API_WRONG_THREAD;
     if (inst.isTeardownPendingAtomic()) return API_INSTANCE_NOT_FOUND;
@@ -118,6 +118,7 @@ fn validateResetPreconditions(inst: *@import("runtime/instance_map.zig").EngineI
 }
 
 /// Reset an engine's JavaScript context (global object, bindings, retained values, timers) in-place on its warm runtime.
+///
 /// Owner-thread only, outside active access scopes/turns/local scopes/buffer borrows. Currently supported on QuickJS backends.
 pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
@@ -144,17 +145,14 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
     }
 
     const turn_directory = @import("runtime/turn_directory.zig");
-    // Invalidate and drain fast-turn metadata before freeing or mutating context-bound state
-    // so no subsequent fast-turn admission can ever observe the retired old_ctx.
+    // Invalidate and drain fast-turn metadata before freeing or mutating context-bound state so no subsequent fast-turn admission can ever observe the retired old_ctx.
     turn_directory.invalidateFastContext(id, inst.generation);
 
-    // Release all context-bound per-instance resources via the shared teardown helper
-    // while old_ctx is still valid, before replacing the context.
+    // Release all context-bound per-instance resources via the shared teardown helper while old_ctx is still valid, before replacing the context.
     engine.releaseContextBoundResources(id, inst, true);
 
     inst.engine_handles.ctx = null;
-    // freeContext drops rejection registrations. Keep them across a warm context reset,
-    // but discard queued rejection values from the previous context.
+    // freeContext drops rejection registrations. Keep them across a warm context reset, but discard queued rejection values from the previous context.
     const saved_rejections = backend.ActiveEngineModule.exception.saveRejectionRegistrations(id);
     backend.ActiveEngineModule.exception.dropQueuedRejections(old_ctx);
     ActiveEngine.freeContext(old_ctx);
@@ -165,8 +163,7 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
         }
         break :blk ActiveEngine.newContext(runtime);
     } orelse {
-        // The old context is already gone. Close task admission so no later submission can be queued
-        // against a context-less instance; destroy still works because it looks the instance up by generation.
+        // The old context is already gone. Close task admission so no later submission can be queued against a context-less instance; destroy still works because it looks the instance up by generation.
         inst.task_admission_closed = true;
         inst.native_task_queue.mutex.lock();
         inst.native_task_queue.closed = true;
@@ -189,6 +186,7 @@ pub export fn jsbay_engine_reset_context(engine_raw: u64) c_int {
 }
 
 /// Snapshot the current set of own properties on globalThis so jsbay_engine_reset_globals can later delete any user-added globals in microseconds without rebuilding JS intrinsics.
+///
 /// Owner-thread only, outside active access scopes/turns/local scopes/buffer borrows. Supported on QuickJS backends.
 pub export fn jsbay_engine_snapshot_globals(engine_raw: u64) c_int {
     if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;
@@ -216,6 +214,7 @@ pub export fn jsbay_engine_snapshot_globals(engine_raw: u64) c_int {
 }
 
 /// Fast warm-context global reset: deletes any own properties added to globalThis since jsbay_engine_snapshot_globals, cancels pending timers/async promises/jobs, and revokes retained values without destroying JS intrinsics.
+///
 /// Note: does not revert mutations to built-in prototypes (e.g. Object.prototype); use jsbay_engine_reset_context for full intrinsic isolation against untrusted scripts.
 pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     if (comptime !backend.active_traits.uses_quickjs_c_api) return API_UNSUPPORTED;

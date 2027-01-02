@@ -1047,6 +1047,7 @@ fn v8PathExists(b: *std.Build, install_prefix: []const u8, rel: []const u8) bool
 }
 
 /// Detects the C++ standard library ABI of the installed V8 from its exported symbols.
+///
 /// libc++ mangles std names under std::__1 (St3__1); libstdc++ does not.
 fn v8UsesLibcxx(b: *std.Build, install_prefix: []const u8, os: std.Target.Os.Tag) bool {
     if (os == .macos or os == .ios) return true;

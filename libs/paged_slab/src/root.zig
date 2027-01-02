@@ -652,6 +652,7 @@ pub fn Directory(comptime T: type, comptime RouteMeta: type, comptime Config: Di
             }
 
             /// Revoke all live/revoked slots, advance slot generations (retiring slots at MAX_GEN), and free all pages in place without reallocating the Shard or retiring its route.
+            ///
             /// Infallible and allocation-free; O(1) no-op when no pages have been allocated.
             pub fn resetInPlace(
                 self: *Shard,

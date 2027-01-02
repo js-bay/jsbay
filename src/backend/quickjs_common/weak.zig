@@ -197,6 +197,7 @@ pub fn create(
                 }
                 if (c.jsIsUndefined(derefed)) return null;
                 // Native js_weakref_deref returns a dup'd reference to an already-live target (refcount >= 2).
+                //
                 // Drop that temporary dup to return a borrowed Local matching Weak.get()'s contract.
                 c.jsbay_qjs_JS_FreeValue(ctx, derefed);
                 return derefed;

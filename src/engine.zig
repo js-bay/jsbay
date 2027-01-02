@@ -872,8 +872,8 @@ fn beginRuntimeTeardown(instance_id: i32, expected_instance: *instance_map.Engin
 }
 
 /// Release all context-bound per-instance resources while the backend context is still valid.
-/// Shared by full engine teardown (reset_shard = false) and warm context reset (reset_shard = true)
-/// so new per-instance resources cannot drift between the two lifecycle paths.
+///
+/// Shared by full engine teardown (reset_shard = false) and warm context reset (reset_shard = true) so new per-instance resources cannot drift between the two lifecycle paths.
 pub fn cancelQueuedSubmissions(instance_id: i32, instance: *instance_map.EngineInstance) void {
     instance.task_mutex.lock();
     for (instance.task_queue.pendingSlice()) |task| {

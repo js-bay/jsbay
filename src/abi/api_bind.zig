@@ -52,8 +52,7 @@ var registry_allocator: ?std.mem.Allocator = null;
 const SlotEntry = union(enum) {
     empty,
     active: *Binding,
-    // Failed publish attempts can leave an escaped JS function referencing this slot index;
-    // keep the slot tombstoned until the owning instance is destroyed.
+    // Failed publish attempts can leave an escaped JS function referencing this slot index; keep the slot tombstoned until the owning instance is destroyed.
     tombstone: i32,
 };
 var bindings: std.ArrayList(SlotEntry) = .empty;
