@@ -43,8 +43,7 @@ int64_t jsbay_platform_realtime_ms(void) {
 
 void jsbay_platform_sleep_ms(uint64_t ms) {
     if (ms == 0) {
-        /* Delay 1 tick instead of taskYIELD() so lower-priority ready tasks (e.g. concurrent
-         * submitters in a spin-wait handoff) are guaranteed CPU time under FreeRTOS scheduling. */
+        /* Delay 1 tick instead of taskYIELD() so lower-priority ready tasks (e.g. concurrent submitters in a spin-wait handoff) are guaranteed CPU time under FreeRTOS scheduling. */
         vTaskDelay(1);
         return;
     }
@@ -77,8 +76,8 @@ int jsbay_platform_spawn_teardown_worker(void (*entry)(void *)) {
 }
 
 /* Allocation-free mutex: *slot holds the owning TaskHandle_t (0 = unlocked).
- * Contended waiters link stack-allocated static binary semaphores into a list protected
- * by a statically allocated guard mutex, so lock/trylock/unlock/deinit never allocate or abort. */
+ *
+ * Contended waiters link stack-allocated static binary semaphores into a list protected by a statically allocated guard mutex, so lock/trylock/unlock/deinit never allocate or abort. */
 typedef struct jsbay_mutex_waiter {
     uintptr_t *slot;
     SemaphoreHandle_t sem;
@@ -171,8 +170,8 @@ void jsbay_platform_mutex_deinit(uintptr_t *slot) {
     xSemaphoreGive(lock);
 }
 
-/* Allocation-free waiter registry: *slot stores the 32-bit generation directly, and blocked tasks
- * link stack-allocated static binary semaphores into a list protected by a statically allocated mutex.
+/* Allocation-free waiter registry: *slot stores the 32-bit generation directly, and blocked tasks link stack-allocated static binary semaphores into a list protected by a statically allocated mutex.
+ *
  * Signal, broadcast, generation, and destroy never allocate and never abort under heap pressure. */
 typedef struct jsbay_wait_node {
     uintptr_t *slot;

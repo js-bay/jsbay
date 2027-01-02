@@ -28,8 +28,7 @@ else
         }
     };
 
-// Embedded C struct fields (e.g. jsbay_engine_evaluate_options_t) must preserve natural C alignment
-// (4-byte on RV32) rather than packed struct(u64)'s 8-byte alignment used only for by-value parameters.
+// Embedded C struct fields (e.g. jsbay_engine_evaluate_options_t) must preserve natural C alignment (4-byte on RV32) rather than packed struct(u64)'s 8-byte alignment used only for by-value parameters.
 pub const Utf8Field = extern struct {
     data: ?[*]const u8,
     len: usize,
