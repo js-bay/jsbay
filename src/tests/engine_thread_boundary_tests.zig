@@ -282,10 +282,13 @@ test "hostInstall: setter retaining function and throwing cannot invoke a later 
         return;
     }
 
+    // A setter may invoke the original callback before publication fails. Later calls must not invoke it again, and must never invoke a replacement that reused its slot.
+    const first_calls_after_install = probe.first_calls;
+
     // A subsequent installation in the same instance must succeed and must not reuse the tombstoned slot.
     try testing.expect(engine_thread_mod.hostInstall(id, "__replacementHost", Probe.second, &probe));
     try helpers.expectEvalEquals(id, "String(__replacementHost())", "222");
-    try testing.expectEqual(@as(usize, 0), probe.first_calls);
+    try testing.expectEqual(first_calls_after_install, probe.first_calls);
     try testing.expectEqual(@as(usize, 1), probe.second_calls);
 
     // Invoking the retained function from the failed installation must fail safely and never dispatch to the replacement callback.
@@ -294,7 +297,7 @@ test "hostInstall: setter retaining function and throwing cannot invoke a later 
     } else {
         _ = engine.evalScript(id, "try { __leaked(); } catch (_) {}", "<leaked>");
     }
-    try testing.expectEqual(@as(usize, 0), probe.first_calls);
+    try testing.expectEqual(first_calls_after_install, probe.first_calls);
     try testing.expectEqual(@as(usize, 1), probe.second_calls);
 
     // Destroying the instance releases its tombstones so later instances can install and invoke normally.

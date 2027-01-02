@@ -1081,6 +1081,13 @@ int jsbay_qjs_reset_globals(JSContext *ctx, const uint32_t *snap_atoms, size_t s
         }
 #endif
     }
+#ifdef JS_EXTERN
+    if (sh->is_hashed || JS_REF_COUNT(sh) != 1)
+        return -1;
+#else
+    if (sh->is_hashed || js_rc(sh)->ref_count != 1)
+        return -1;
+#endif
 
     props = get_shape_prop(sh);
     for (i = 0; i < sh->prop_count; i++) {
@@ -1168,6 +1175,48 @@ int jsbay_qjs_reset_globals(JSContext *ctx, const uint32_t *snap_atoms, size_t s
             pr->atom = JS_ATOM_NULL;
             pr1->u.value = JS_UNDEFINED;
         }
+    }
+
+    /* Drop deleted entries in place so repeated resets cannot grow the global shape or property array. This keeps the existing hash table and allocates nothing. */
+    if (sh->deleted_prop_count > 0) {
+        int j = 0;
+        int old_count = sh->prop_count;
+        props = get_shape_prop(sh);
+        for (i = 0; i < old_count; i++) {
+            if (props[i].atom == JS_ATOM_NULL)
+                continue;
+            if (j != i) {
+                props[j] = props[i];
+                p->prop[j] = p->prop[i];
+            }
+            j++;
+        }
+        for (i = j; i < old_count; i++) {
+            props[i].atom = JS_ATOM_NULL;
+            props[i].flags = 0;
+            props[i].hash_next = 0;
+            p->prop[i].u.value = JS_UNDEFINED;
+        }
+#ifdef JS_EXTERN
+        memset(prop_hash_end(sh) - (sh->prop_hash_mask + 1), 0,
+               sizeof(uint32_t) * (size_t)(sh->prop_hash_mask + 1));
+#else
+        memset(sh->hash_table, 0, sizeof(sh->hash_table[0]) * (size_t)(sh->prop_hash_mask + 1));
+#endif
+        for (i = 0; i < j; i++) {
+            intptr_t h;
+#ifdef JS_EXTERN
+            h = (intptr_t)hash_atom(props[i].atom, sh->prop_hash_mask);
+            props[i].hash_next = prop_hash_end(sh)[-h - 1];
+            prop_hash_end(sh)[-h - 1] = (uint32_t)(i + 1);
+#else
+            h = (intptr_t)((uintptr_t)props[i].atom & sh->prop_hash_mask);
+            props[i].hash_next = sh->hash_table[h];
+            sh->hash_table[h] = (uint32_t)(i + 1);
+#endif
+        }
+        sh->prop_count = j;
+        sh->deleted_prop_count = 0;
     }
 
     return undeletable ? -2 : 0;
