@@ -663,8 +663,12 @@ pub fn getLength(ctx: Context, obj: Value) ?u32 {
 
 pub fn callFunction(ctx: Context, func: Value, this: Value, args: []const Value) ?Value {
     const instance_id = common.instanceIdFromCtx(@ptrCast(ctx));
-    const inst = @import("../../runtime/instance_map.zig").getInstance(instance_id) orelse return null;
-    return callFunctionWithAllocator(inst.allocator, ctx, func, this, args);
+    const allocator = if (@import("../../runtime/instance_map.zig").getInstance(instance_id)) |inst|
+        inst.allocator
+    else
+        // Bare JSC contexts are not registered instances. Reuse this module's existing process allocator.
+        function_apply_by_context.allocator;
+    return callFunctionWithAllocator(allocator, ctx, func, this, args);
 }
 
 fn callFunctionWithAllocator(allocator: std.mem.Allocator, ctx: Context, func: Value, this: Value, args: []const Value) ?Value {
