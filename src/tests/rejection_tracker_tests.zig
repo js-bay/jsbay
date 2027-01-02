@@ -608,3 +608,45 @@ test "reset_context OOM and destroy do not leak observers or rejection trackers 
         try testing.expect(replacement_registrations.observer == null);
     }
 }
+
+test "reset_globals discards finalization callbacks of the previous request" {
+    if (comptime !backend.active_traits.uses_quickjs_c_api) return error.SkipZigTest;
+    // The registry stays reachable through Object.prototype, which reset_globals deliberately keeps, so its cleanup callbacks would otherwise run in the next request.
+    const cases = [_][]const u8{
+        \\Object.defineProperty(Object.prototype, '__fr_reset', { value: new FinalizationRegistry(function (h) { Promise.reject('finrec-' + h); }), configurable: true, writable: true });
+        \\globalThis.victim = {};
+        \\Object.prototype.__fr_reset.register(victim, 'prior-secret');
+        ,
+        \\globalThis.fr = new FinalizationRegistry(function (h) { Promise.reject('finrec-' + h); });
+        \\globalThis.victim = {};
+        \\fr.register(victim, 'prior-secret');
+        \\Object.prototype.__fr_reset = fr;
+        ,
+        \\Object.defineProperty(Object.prototype, '__fr_reset', { value: new FinalizationRegistry(function (h) { globalThis.leakedFinalization = h; }), configurable: true, writable: true });
+        \\globalThis.cyc = {}; cyc.self = cyc;
+        \\Object.prototype.__fr_reset.register(cyc, 'prior-cycle');
+        ,
+    };
+    for (cases) |src| {
+        const id = try helpers.createHandle();
+        defer _ = c_api.jsbay_engine_destroy(id);
+        const internal = helpers.internalId(id);
+        var log = RejectionLog{};
+        if (!install(internal, &log)) return error.SkipZigTest;
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_snapshot_globals(id));
+        try helpers.evalOk(internal, src);
+        try testing.expectEqual(@as(c_int, 0), c_api.jsbay_engine_reset_globals(id));
+        try helpers.evalOk(internal, "void 0;");
+        try helpers.evalOk(internal, "for (var i = 0; i < 3; i++) { var a = []; for (var j = 0; j < 1000; j++) a.push({j: j}); }");
+        engine.runGc(internal);
+        try helpers.evalOk(internal, "void 0;");
+        try testing.expectEqual(@as(u32, 0), log.count);
+        try helpers.expectEvalEquals(internal, "typeof leakedFinalization", "undefined");
+        _ = helpers.evalOk(internal, "delete Object.prototype.__fr_reset;") catch {};
+
+        // The registration survives, so a rejection raised by the next request is still reported.
+        try helpers.evalOk(internal, "Promise.reject('after-reset');");
+        try testing.expectEqual(@as(u32, 1), log.count);
+        try testing.expectEqualStrings("after-reset", log.text(0));
+    }
+}

@@ -213,6 +213,10 @@ pub export fn jsbay_engine_snapshot_globals(engine_raw: u64) c_int {
     return API_OK;
 }
 
+fn pendingJobs(pending: anytype) bool {
+    return if (@TypeOf(pending) == bool) pending else pending != 0;
+}
+
 /// Fast warm-context global reset: deletes any own properties added to globalThis since jsbay_engine_snapshot_globals, cancels pending timers/async promises/jobs, and revokes retained values without destroying JS intrinsics.
 ///
 /// Note: does not revert mutations to built-in prototypes (e.g. Object.prototype); use jsbay_engine_reset_context for full intrinsic isolation against untrusted scripts.
@@ -247,6 +251,25 @@ pub export fn jsbay_engine_reset_globals(engine_raw: u64) c_int {
     @import("backend/console_timers.zig").deinitInstance(id);
     api_value.resetShardForInstance(inst);
     const rc = c.jsbay_qjs_reset_globals(ctx, inst.global_snapshot_atoms, inst.global_snapshot_len);
+    // Releasing deleted globals, timers, and retained handles can free FinalizationRegistry targets whose cleanup callbacks belong to the previous request. QuickJS-NG queues those callbacks when the target is freed, while QuickJS queues them during GC, so collect and discard jobs until none remain. Discarding a job can free more targets and queue more callbacks, and a host finalizer can queue a deferred rejection, so drop queued rejections again afterwards while keeping tracker and observer registrations.
+    if (inst.engine_handles.runtime) |rt| {
+        var quiet_collections: u8 = 0;
+        while (quiet_collections < 2) {
+            if (pendingJobs(c.qjs.JS_IsJobPending(rt))) {
+                c.jsbay_qjs_clear_pending_jobs(rt);
+                quiet_collections = 0;
+                continue;
+            }
+            ActiveEngine.runGc(rt);
+            if (pendingJobs(c.qjs.JS_IsJobPending(rt))) {
+                quiet_collections = 0;
+            } else {
+                quiet_collections += 1;
+            }
+        }
+        if (comptime @import("build_options").inspector) @import("inspector/async_stack.zig").dropQueuedJobs(id);
+    }
+    backend.ActiveEngineModule.exception.dropQueuedRejections(ctx);
     if (rc == -1) return API_OUT_OF_MEMORY;
     if (rc != 0) return API_INVALID_ARGUMENT;
     return API_OK;
